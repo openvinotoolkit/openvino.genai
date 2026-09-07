@@ -61,6 +61,27 @@ To use multinomial sampling, set `enable_prefix_caching` to `false`; `LLMPipelin
 
 With MTP, DFlash, DSpark and DFlash-2 drafting, the main and draft models must use the same `enable_prefix_caching` setting.
 The pipeline restores both models to a common reusable prefix before processing a request.
+Gemma4 MTP is an exception: its assistant has no KV cache, so prefix caching and cache eviction
+must be disabled for the target while the assistant reads the target's paged KV cache.
+
+## Gemma4 MTP with Paged Attention
+
+For a compatible decomposed Gemma4 VLM export (`openvino_language_model.xml` and
+`openvino_text_embeddings_model.xml`), pass its Gemma4 assistant export as `draft_model`
+and select `ATTENTION_BACKEND="PA"` in `LLMPipeline`, or pass the same draft model
+to `VLMPipeline` for image inputs or `ContinuousBatchingPipeline` for direct
+multi-request serving. The target uses paged attention and supports
+multiple concurrent requests; the cacheless assistant also uses paged attention,
+reading the target's paged key/value cache through read-only PA cache inputs
+without maintaining its own KV state. The target and assistant must use the
+same execution device and compatible cache layouts. Both models must have the same text hidden size
+and tokenizer. Only greedy decoding with a fixed positive `num_assistant_tokens`
+is supported.
+With quantized target caches, multi-token verification may not be numerically
+identical to target-only sequential decoding; use an f16 cache when exact
+greedy agreement is required.
+Set `SchedulerConfig.max_num_batched_tokens` above `num_assistant_tokens` so the
+target can verify a complete candidate window in one scheduling step.
 
 ## Speculative Decoding (Fast Draft)
 
