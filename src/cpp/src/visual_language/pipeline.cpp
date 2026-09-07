@@ -1239,24 +1239,16 @@ VLMPipeline::VLMPipeline(
 
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         if (utils::explicitly_requires_paged_attention(user_properties)) {
-            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, default_scheduler);
-            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
-                                                                     models_dir,
-                                                                     scheduler_config,
-                                                                     device,
-                                                                     plugin_properties);
+            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config(properties));
+            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_dir, scheduler_config, device, plugin_properties);
         } else if (attention_backend == PA_BACKEND && !requires_sdpa(models_dir)) {
             // try to call CB adapter one more time, but with safe guard to silent exception
             try {
-                auto [plugin_properties, scheduler_config] =
-                    utils::extract_scheduler_config(properties, default_scheduler);
-                // We need CB only for x86 and arm64. Other architectures can create a PA model but cannot run it.
-#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
-                                                                         models_dir,
-                                                                         scheduler_config,
-                                                                         device,
-                                                                         plugin_properties);
+                auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config(properties));
+                // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
+                // but cannot perform its inference later
+    #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
+                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_dir, scheduler_config, device, plugin_properties);
 #endif
             } catch (const ov::Exception& exception) {
                 utils::log_paged_attention_fallback(exception);
