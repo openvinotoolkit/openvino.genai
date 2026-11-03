@@ -53,6 +53,12 @@ Set the pooling strategy via the `pooling_type` parameter.
 
 L2 normalization can be applied to the output embeddings for improved retrieval performance. Enable it with the `normalize` parameter.
 
+### Matryoshka Embedding Size
+
+Models trained with [Matryoshka Representation Learning](https://arxiv.org/abs/2205.13147) (for example `nomic-embed-text` or `mxbai-embed-large`) keep most of their quality when only the leading dimensions of the embedding are used.
+Set `matryoshka_size` to the number of dimensions to keep. The embedding is truncated after pooling and before L2 normalization, so the shorter vectors are still normalized when `normalize` is enabled.
+`matryoshka_size` should not exceed the model hidden size.
+
 ### Input Size and Padding
 
 You can control how input texts are tokenized and padded:

@@ -485,6 +485,37 @@ def test_embedding_pipeline_honors_wrapped_text_embedding_config(emb_model):
     )
 
 
+@pytest.mark.parametrize("emb_model", [EMBEDDINGS_TEST_MODELS[0]], indirect=True)
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize("task", ["embed_documents", "embed_query"])
+def test_text_embedding_matryoshka_size(emb_model, dataset_documents, normalize, task):
+    matryoshka_size = 128
+    full_config = TextEmbeddingPipeline.Config(normalize=False)
+    truncated_config = TextEmbeddingPipeline.Config(normalize=normalize, matryoshka_size=matryoshka_size)
+
+    full_result = np.array(run_text_embedding_genai(emb_model.models_path, dataset_documents, full_config, task))
+    truncated_result = np.array(
+        run_text_embedding_genai(emb_model.models_path, dataset_documents, truncated_config, task)
+    )
+
+    # Matryoshka truncation keeps the leading dimensions of the pooled embedding, then re-normalizes
+    reference = full_result[..., :matryoshka_size]
+    if normalize:
+        reference = reference / np.linalg.norm(reference, axis=-1, keepdims=True)
+
+    assert truncated_result.shape[-1] == matryoshka_size
+    validate_embedding_results(truncated_result, reference)
+
+
+@pytest.mark.parametrize("emb_model", [EMBEDDINGS_TEST_MODELS[0]], indirect=True)
+def test_text_embedding_matryoshka_size_validation(emb_model):
+    with pytest.raises(RuntimeError, match="matryoshka_size should be greater than 0"):
+        TextEmbeddingPipeline(emb_model.models_path, "CPU", TextEmbeddingPipeline.Config(matryoshka_size=0))
+
+    with pytest.raises(RuntimeError, match="should not exceed the model hidden size"):
+        TextEmbeddingPipeline(emb_model.models_path, "CPU", TextEmbeddingPipeline.Config(matryoshka_size=100000))
+
+
 @pytest.mark.parametrize("emb_model", ["BAAI/bge-small-en-v1.5"], indirect=True)
 def test_embedding_pipeline_prompt_matches_embed_instruction(emb_model):
     text = "What is OpenVINO?"
