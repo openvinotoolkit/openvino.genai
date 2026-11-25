@@ -42,14 +42,13 @@ pipeline and IR contract of a task. Build tiny models with the
    [tasks.md](tasks.md)).
 4. Take the IR contract from the pipeline's C++ loader, or from an optimum-intel export of a similar model: file names,
    input and output names, shapes, states, and the config files next to the IRs.
-5. Pin `TRANSFORMERS_VERSION` to a version the export was run and verified with, never to a placeholder.
+5. Pin `TRANSFORMERS_VERSION` to a version the export was run and verified with, never to a placeholder. Set it to `None` when the export does not use transformers.
 
 `get_native_exporter` returns `None` for any `--library` other than `transformers`, so such exports always go to
 optimum-intel. These capabilities are **not** in `base.py` and `main.py` yet. Add one generically when a model needs it:
 
 - Extra requirements in the uv overlay. `main.py` overlays only `transformers==<TRANSFORMERS_VERSION>`.
-- `TRANSFORMERS_VERSION = None` for models that do not use transformers.
-- Recognising diffusers repositories, which have no `config.json`, by the `_class_name` of `model_index.json`.
+- Recognising diffusers repositories by the `_class_name` of `model_index.json`. Other checkpoints without `config.json` are recognized by overriding `NativeExporter.recognizes`, as `fsmn_vad` does with `config.yaml`.
 
 ## Step 2: Add the exporter package
 
