@@ -706,6 +706,29 @@ def load_reranking_csv(dataset_path):
     return {"query": [str(query) for query in df["query"]], "passages": passages}
 
 
+def load_reranking_hf_dataset(data, query_field):
+    # Each record needs a query field (--dataset-field, "query" by default) and a "passages" field
+    # holding either a list of strings or an MS MARCO style dict with a "passage_text" list.
+    missing = {query_field, "passages"} - set(data.column_names)
+    if missing:
+        raise ValueError(
+            f"Dataset for text-reranking must contain '{query_field}' and 'passages' columns, "
+            f"got columns: {data.column_names}."
+        )
+
+    passages = []
+    for row, value in enumerate(data["passages"], start=1):
+        docs = value.get("passage_text") if isinstance(value, dict) else value
+        if not isinstance(docs, list) or not docs or not all(isinstance(doc, str) for doc in docs):
+            raise ValueError(
+                f"Row {row}: 'passages' must be a non-empty list of strings or a dict with a "
+                f"'passage_text' list of strings, got {value!r}."
+            )
+        passages.append(docs)
+
+    return {"query": [str(query) for query in data[query_field]], "passages": passages}
+
+
 def patch_transformers_gguf_support():
     try:
         gguf_version = importlib.metadata.version("gguf")

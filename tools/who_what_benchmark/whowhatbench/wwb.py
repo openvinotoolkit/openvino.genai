@@ -25,6 +25,7 @@ from whowhatbench.utils import (
     get_json_config,
     load_audio_dataset,
     load_reranking_csv,
+    load_reranking_hf_dataset,
     load_video_prompts,
     read_json_dataset,
     resolve_json_dataset_path,
@@ -210,14 +211,16 @@ def parse_args():
         "Image-to-image model types also accept a local .json/.jsonl manifest. "
         "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
         "messages/tools records. For text-reranking, this can be a local .csv file with 'query' and 'passages' "
-        "columns, where 'passages' is a JSON list of strings. If not provided, built-in defaults are used.",
+        "columns, where 'passages' is a JSON list of strings, or a Hugging Face dataset with a 'passages' column "
+        "(see README). If not provided, built-in defaults are used.",
     )
     parser.add_argument(
         "--dataset-field",
         type=str,
         default=None,
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
-        "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
+        "(for example question or context in squad). Defaults to 'text' for prompt-based tasks, "
+        "to 'query' for text-reranking "
         "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
         "Ignored for text-agent/visual-text-agent JSON datasets.",
     )
@@ -655,7 +658,9 @@ def check_args(args):
     if args.llamacpp_chat and not args.llamacpp:
         raise ValueError("--llamacpp-chat requires --llamacpp")
 
-    if args.dataset_field is None and args.model_type != "speech-recognition":
+    if args.dataset_field is None and args.model_type == "text-reranking":
+        args.dataset_field = "query"
+    elif args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 
     if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text":
@@ -665,15 +670,17 @@ def check_args(args):
 def load_prompts_reranking(args):
     if args.dataset is None:
         return None
-    # For text-reranking, --dataset is only supported as a local CSV file with "query" and
-    # "passages" columns (see load_reranking_csv).
+    # A local CSV file (see load_reranking_csv) or a Hugging Face dataset (see load_reranking_hf_dataset).
     dataset_path = Path(args.dataset)
     if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
         return load_reranking_csv(dataset_path)
-    raise ValueError(
-        f"--dataset '{args.dataset}' is not supported for --model-type text-reranking for now. "
-        "Only a local .csv file with 'query' and 'passages' columns is supported."
-    )
+
+    path, _, name = args.dataset.partition(",")
+    split = args.split if args.split is not None else "validation"
+    data = load_dataset(path=path, name=name or None, split=split)
+    prompts = load_reranking_hf_dataset(data, args.dataset_field)
+    logger.info("Reranking dataset source path %s name %s split %s: count=%d", path, name or None, split, len(data))
+    return prompts
 
 
 def load_prompts(args):
