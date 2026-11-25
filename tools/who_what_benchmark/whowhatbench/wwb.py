@@ -1900,6 +1900,8 @@ def main():
                 output_dir=args.output,
                 verbose=args.verbose,
             )
+            if args.target_data:
+                evaluator.dump_predictions(args.target_data)
         logger.info("Metrics for model: %s", args.target_model)
         if args.model_type == "speech-generation":
             _log_speech_metrics_summary(all_metrics)
