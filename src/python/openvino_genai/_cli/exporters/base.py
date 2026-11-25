@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from argparse import Namespace
+from collections.abc import Callable
+from pathlib import Path
 
 from openvino_genai._cli.exporters.common import validate_weight_compression_args
 
@@ -12,13 +14,22 @@ class NativeExporter:
     MODEL_TYPE: str
     # Tasks the exporter produces; the first one is used for `--task auto`.
     TASKS: tuple[str, ...]
-    # The transformers version the model is exported with, provided by a uv overlay when not installed.
-    TRANSFORMERS_VERSION: str
+    # The transformers version the model is exported with, provided by a uv overlay when not installed; None when the
+    # export does not use transformers.
+    TRANSFORMERS_VERSION: str | None
     # Whether the modeling code is only available as remote code in the model repository.
     REQUIRES_REMOTE_CODE: bool = False
 
     def __init__(self, args: Namespace):
         self.args = args
+
+    @classmethod
+    def recognizes(cls, find_file: Callable[[str], Path | None]) -> bool:
+        """Whether a checkpoint without config.json holds a model of this exporter. ``find_file(name)`` returns the
+        local path of the checkpoint file ``name``, downloaded from the Hub if needed, or None when the file cannot be
+        obtained (missing from the checkpoint, or the lookup failed). Runs before validate_args and must only read
+        small configuration files."""
+        return False
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:

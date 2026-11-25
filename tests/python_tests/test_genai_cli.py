@@ -523,6 +523,24 @@ def test_molmo2_hub_download_includes_pytorch_weights():
     assert downloaded == set(files) - {"model_and_optim/__0_0.distcp", "model_and_optim/.metadata", "config.yaml"}
 
 
+@pytest.mark.parametrize(
+    "config_yaml",
+    [
+        None,
+        "",
+        "model: SenseVoiceSmall\n",
+        "model: [FsmnVADStreaming]\n",
+        "model: [FsmnVADStreaming\n",
+    ],
+)
+def test_config_yaml_of_other_models_keeps_the_fallback(tmp_path, config_yaml):
+    model_dir = tmp_path / "checkpoint"
+    model_dir.mkdir()
+    if config_yaml is not None:
+        (model_dir / "config.yaml").write_text(config_yaml)
+    assert cli_main.native_exporter_for_model(str(model_dir)) == (None, None)
+
+
 def test_uv_resolves_requirements_without_excluded_distributions():
     pins = uv_env.compile_requirements(["transformers==4.57.6"], exclude=["numpy", "torch"])
     assert pins["transformers"] == "transformers==4.57.6"
