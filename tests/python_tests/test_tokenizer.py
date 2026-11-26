@@ -95,6 +95,13 @@ def test_encode(ov_hf_tokenizers, prompt):
 
 
 @pytest.mark.parametrize("ov_hf_tokenizers", get_models_list(), indirect=True)
+def test_encode_empty_batch_raises(ov_hf_tokenizers):
+    ov_tokenizer, _ = ov_hf_tokenizers
+    with pytest.raises(RuntimeError, match="prompts must not be empty"):
+        ov_tokenizer.encode([])
+
+
+@pytest.mark.parametrize("ov_hf_tokenizers", get_models_list(), indirect=True)
 @pytest.mark.parametrize(
     "encoded_prompt", 
     [
