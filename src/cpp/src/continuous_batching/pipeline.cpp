@@ -66,6 +66,21 @@ void assert_supported_add_request_lora_modes(const std::optional<AdapterConfig>&
     assert_supported_add_request_lora_mode(sampling_params.adapters);
 }
 
+// The main model, plus, for a .gguf with an MTP draft, its token lookup: GenAI's MTP feeds inputs_embeds, so the
+// language model is converted for embeddings input and the lookup becomes the InputsEmbedder.
+std::pair<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> read_main_model(
+    const std::filesystem::path& models_path,
+    const ov::AnyMap& language_model_properties,
+    const ExtensionList& frontend_extensions,
+    bool mtp_draft) {
+    if (is_gguf_model(models_path) && mtp_draft) {
+        auto gguf_models = gguf_utils::read_gguf_models_with_embeddings(
+            models_path, gguf_utils::extract_gguf_properties(language_model_properties), frontend_extensions);
+        return {gguf_models.at("language"), gguf_models.at("text_embeddings")};
+    }
+    return {utils::read_model(models_path, language_model_properties, frontend_extensions), nullptr};
+}
+
 } // namespace
 
 ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::path& models_path,
@@ -89,8 +104,13 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
         !gguf_utils::extract_gguf_properties(properties_without_draft_model).use_legacy_reader();
     const auto frontend_extensions =
         utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
-    auto model = utils::read_model(models_path,
-        utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
+    auto main_models = read_main_model(models_path,
+                                                         utils::get_model_properties(properties_without_draft_model, "language_model"),
+                                                         frontend_extensions,
+                                                         draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode);
+    std::shared_ptr<ov::Model> model = main_models.first;
+    std::shared_ptr<ov::Model> gguf_text_embeddings = main_models.second;
+    main_models = {};
     const auto gguf_properties = gguf_utils::extract_gguf_properties(properties_without_draft_model);
     auto properties_without_draft_model_without_gguf = gguf_properties.rest;
     properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
@@ -104,7 +124,11 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
     auto generation_config = utils::from_config_json_if_exists(models_path);
 
     std::shared_ptr<InputsEmbedder> embedder;
-    if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
+    if (gguf_text_embeddings) {
+        embedder = std::make_shared<InputsEmbedder>(gguf_text_embeddings, tokenizer, device,
+                                                    forward_adapters_to_submodels(gguf_properties.rest));
+        gguf_text_embeddings.reset();
+    } else if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
                                                     forward_adapters_to_submodels(properties_without_draft_model));
     }
@@ -236,14 +260,25 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         !gguf_utils::extract_gguf_properties(properties_without_draft_model).use_legacy_reader();
     const auto frontend_extensions =
         utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
-    auto model = utils::read_model(models_path,
-        utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
-    auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
+    auto main_models = read_main_model(models_path,
+                                                         utils::get_model_properties(properties_without_draft_model, "language_model"),
+                                                         frontend_extensions,
+                                                         draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode);
+    std::shared_ptr<ov::Model> model = main_models.first;
+    std::shared_ptr<ov::Model> gguf_text_embeddings = main_models.second;
+    main_models = {};
+    erase_gguf_tokenizer_metadata(model);  // the caller's tokenizer is used
+    auto gguf_rest = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
+    auto properties_without_draft_model_without_gguf = gguf_rest;
     properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
 
     auto generation_config = utils::from_config_json_if_exists(models_path);
     std::shared_ptr<InputsEmbedder> embedder;
-    if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
+    if (gguf_text_embeddings) {
+        embedder = std::make_shared<InputsEmbedder>(gguf_text_embeddings, tokenizer, device,
+                                                    forward_adapters_to_submodels(gguf_rest));
+        gguf_text_embeddings.reset();
+    } else if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
                                                     forward_adapters_to_submodels(properties_without_draft_model_without_gguf));
     }

@@ -29,6 +29,14 @@ public:
         ): LLMPipelineImplBase{dont_construct(), GenerationConfig{}},
         m_impl{std::make_unique<ContinuousBatchingPipeline>(std::filesystem::path{}, SchedulerConfig{}, std::string{})} { }
         
+    /// Wraps a pipeline that is already built (e.g. from a .gguf, whose tokenizer the pipeline makes itself).
+    explicit ContinuousBatchingAdapter(std::unique_ptr<ContinuousBatchingPipeline> pipeline)
+        : LLMPipelineImplBase{pipeline->get_tokenizer(), GenerationConfig()} {
+        set_attention_backend(PA_BACKEND);
+        m_impl = std::move(pipeline);
+        m_generation_config = m_impl->get_config();
+    }
+
     ContinuousBatchingAdapter(
         const std::filesystem::path& models_path,
         const Tokenizer& tokenizer,

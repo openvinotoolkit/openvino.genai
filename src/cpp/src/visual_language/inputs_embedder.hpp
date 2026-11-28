@@ -61,6 +61,13 @@ public:
                    const std::string& device,
                    const ov::AnyMap device_config);
 
+    /// Text-only embedder over a text embeddings model in memory, for language models that take inputs_embeds
+    /// without a vision part (e.g. a GGUF decoder converted for MTP).
+    InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings_model,
+                   const Tokenizer& tokenizer,
+                   const std::string& device,
+                   const ov::AnyMap device_config);
+
     // compute input embedding for prompt and multiple images
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {});
 
@@ -479,6 +486,7 @@ private:
 
     std::shared_ptr<IInputsEmbedder> m_impl;
 
+    friend class InputsEmbedderText;
     friend class InputsEmbedderMiniCPM;
     friend class InputsEmbedderMiniCPMV4_6;
     friend class InputsEmbedderLLaVA;
