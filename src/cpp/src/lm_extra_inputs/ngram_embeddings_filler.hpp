@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -47,23 +48,36 @@ public:
         m_filled_tokens_offset = 0;
         m_per_token_size = 0;
 
-        // Only the first scheduled group decides presence and dimensions.
-        const ov::Tensor& prompt_ngram_embeddings = scheduled_groups[0]->get_ngram_embeddings();
-        if (!prompt_ngram_embeddings) {
+        // A batch may mix groups with and without ngram_embeddings; all carrying groups must share dimensions.
+        std::optional<ov::Shape> dims;
+        for (const auto& group : scheduled_groups) {
+            const ov::Tensor& prompt_ngram_embeddings = group->get_ngram_embeddings();
+            if (!prompt_ngram_embeddings) {
+                continue;
+            }
+            OPENVINO_ASSERT(m_ngram_embeds_callback,
+                "ngram_embeddings_callback is not set while ngram_embeddings are provided");
+            OPENVINO_ASSERT(prompt_ngram_embeddings.get_element_type() == ov::element::f32,
+                "ngram_embeddings must have element type f32, got ", prompt_ngram_embeddings.get_element_type());
+
+            const auto& prompt_ngram_embeddings_shape = prompt_ngram_embeddings.get_shape();
+            OPENVINO_ASSERT(prompt_ngram_embeddings_shape.size() == 4 && prompt_ngram_embeddings_shape[0] == 1,
+                "ngram_embeddings must have shape [1, tokens, num_layers, embed_dim], got ",
+                prompt_ngram_embeddings_shape);
+            const ov::Shape group_dims{prompt_ngram_embeddings_shape[2], prompt_ngram_embeddings_shape[3]};
+            if (!dims) {
+                dims = group_dims;
+            }
+            OPENVINO_ASSERT(group_dims == *dims,
+                "ngram_embeddings [num_layers, embed_dim] differ between scheduled groups: ",
+                *dims, " and ", group_dims);
+        }
+        if (!dims) {
             return {};
         }
 
-        OPENVINO_ASSERT(m_ngram_embeds_callback,
-            "ngram_embeddings_callback is not set while ngram_embeddings are provided");
-        OPENVINO_ASSERT(prompt_ngram_embeddings.get_element_type() == ov::element::f32,
-            "ngram_embeddings must have element type f32, got ", prompt_ngram_embeddings.get_element_type());
-
-        const auto& prompt_ngram_embeddings_shape = prompt_ngram_embeddings.get_shape();
-        OPENVINO_ASSERT(prompt_ngram_embeddings_shape.size() == 4 && prompt_ngram_embeddings_shape[0] == 1,
-            "ngram_embeddings must have shape [1, tokens, num_layers, embed_dim], got ", prompt_ngram_embeddings_shape);
-
-        const size_t num_layers = prompt_ngram_embeddings_shape[2];
-        const size_t embed_dim = prompt_ngram_embeddings_shape[3];
+        const size_t num_layers = (*dims)[0];
+        const size_t embed_dim = (*dims)[1];
         m_per_token_size = num_layers * embed_dim;
         // PA model expects [total_num_tokens, 1, num_layers, embed_dim] input shape
         return {{"ngram_embeddings", {total_num_tokens, 1, num_layers, embed_dim}, ov::element::f32}};
@@ -84,10 +98,16 @@ public:
         const size_t num_generated_tokens = num_scheduled_tokens - num_scheduled_prompt_tokens;
 
         float* dst = m_ngram_embeddings.data<float>() + m_filled_tokens_offset * m_per_token_size;
+        m_filled_tokens_offset += num_scheduled_tokens;
+
+        const ov::Tensor& prompt_ngram_embeddings = sequence_group->get_ngram_embeddings();
+        if (!prompt_ngram_embeddings) {
+            // Request tensors keep rows of earlier steps, so a group without the input must clear its own rows.
+            std::fill_n(dst, num_scheduled_tokens * m_per_token_size, 0.0f);
+            return;
+        }
 
         if (num_scheduled_prompt_tokens > 0) {
-            const ov::Tensor& prompt_ngram_embeddings = sequence_group->get_ngram_embeddings();
-            OPENVINO_ASSERT(prompt_ngram_embeddings, "ngram_embeddings not stored for sequence group in prompt phase");
             OPENVINO_ASSERT(prompt_ngram_embeddings.get_size() == prompt_len * m_per_token_size,
                 "stored ngram_embeddings have ", prompt_ngram_embeddings.get_size(), " elements, expected ",
                 prompt_len * m_per_token_size);
@@ -123,8 +143,6 @@ public:
                         num_generated_tokens * m_per_token_size,
                         dst + num_scheduled_prompt_tokens * m_per_token_size);
         }
-
-        m_filled_tokens_offset += num_scheduled_tokens;
     }
 
 private:
