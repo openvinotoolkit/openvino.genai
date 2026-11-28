@@ -31,8 +31,9 @@ public:
         m_last_group = nullptr;
         m_group_index = 0;
 
+        m_deepstack_group_data_list.reserve(scheduled_groups.size());
         for (const auto& sequence_group : scheduled_groups) {
-            aggregate_deepstack_data(sequence_group, scheduled_groups.size());
+            aggregate_deepstack_data(sequence_group);
         }
         if (!m_have_deepstack_visual_inputs) {
             return {};
@@ -64,23 +65,30 @@ public:
             m_last_group = sequence_group.get();
         }
 
+        OPENVINO_ASSERT(
+            m_group_index < m_deepstack_group_data_list.size(),
+            "Deepstack group data list does not contain data for group index " + std::to_string(m_group_index));
+
+        const auto& deepstack_group_data = m_deepstack_group_data_list[m_group_index];
         const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
         const size_t group_position_id = sequence_group->get_num_processed_tokens();
         const auto& mask = sequence_group->get_visual_pos_masks();
         bool* mask_dst = m_visual_pos_masks_data + m_visual_pos_masks_offset;
         for (size_t j = 0; j < num_scheduled_tokens; ++j) {
             const size_t pos = group_position_id + j;
-            mask_dst[j] = (mask && pos < mask->size()) ? (*mask)[pos] : false;
+            // A mask without embeds would mark rows that are never written, so only carrying groups use it.
+            mask_dst[j] = (deepstack_group_data.carries && pos < mask->size()) ? (*mask)[pos] : false;
         }
         m_visual_pos_masks_offset += num_scheduled_tokens;
 
-        fill_deepstack_visual_embeds(sequence_group);
+        fill_deepstack_visual_embeds(sequence_group, deepstack_group_data);
     }
 
 private:
     struct DeepstackGroupData {
         size_t scheduled_vision_tokens_num = 0;
         size_t vision_tokens_offset = 0;
+        bool carries = false;
     };
 
     std::vector<DeepstackGroupData> m_deepstack_group_data_list;
@@ -97,15 +105,16 @@ private:
     const SequenceGroup* m_last_group = nullptr;
     size_t m_group_index = 0;
 
-    void aggregate_deepstack_data(const SequenceGroup::CPtr& sequence_group, size_t num_sequence_groups) {
-        if (sequence_group->get_deepstack_visual_embeds() && sequence_group->get_visual_pos_masks()) {
-            m_have_deepstack_visual_inputs = true;
-            m_deepstack_group_data_list.reserve(num_sequence_groups);
-        }
-
-        if (!m_have_deepstack_visual_inputs) {
+    // Records one entry per group, so fill() can look it up by batch position.
+    void aggregate_deepstack_data(const SequenceGroup::CPtr& sequence_group) {
+        DeepstackGroupData deepstack_group_data{};
+        deepstack_group_data.carries =
+            sequence_group->get_deepstack_visual_embeds() && sequence_group->get_visual_pos_masks();
+        if (!deepstack_group_data.carries) {
+            m_deepstack_group_data_list.push_back(deepstack_group_data);
             return;
         }
+        m_have_deepstack_visual_inputs = true;
 
         const size_t num_sequences = sequence_group->num_running_seqs();
         const auto& deepstack_shape = sequence_group->get_deepstack_visual_embeds().get_shape();
@@ -117,39 +126,33 @@ private:
         }
 
         // Count scheduled vision tokens based on visual_pos_masks to sync with deepstack_visual_embeds
-        DeepstackGroupData deepstack_group_data{};
-        if (const auto& mask = sequence_group->get_visual_pos_masks()) {
-            const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
-            const size_t group_position_id = sequence_group->get_num_processed_tokens();
-            const size_t prompt_len = sequence_group->get_prompt_len();
+        const auto& mask = *sequence_group->get_visual_pos_masks();
+        const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
+        const size_t group_position_id = sequence_group->get_num_processed_tokens();
+        const size_t prompt_len = sequence_group->get_prompt_len();
 
-            // Count vision tokens before the scheduled window
-            for (size_t pos = 0; pos < group_position_id && pos < mask->size(); ++pos) {
-                if ((*mask)[pos]) {
-                    deepstack_group_data.vision_tokens_offset++;
-                }
+        // Count vision tokens before the scheduled window
+        for (size_t pos = 0; pos < group_position_id && pos < mask.size(); ++pos) {
+            if (mask[pos]) {
+                deepstack_group_data.vision_tokens_offset++;
             }
-
-            // Count vision tokens within the scheduled window
-            for (size_t j = 0; j < num_scheduled_tokens; ++j) {
-                const size_t pos = group_position_id + j;
-                if (pos < prompt_len && pos < mask->size() && (*mask)[pos]) {
-                    deepstack_group_data.scheduled_vision_tokens_num++;
-                }
-            }
-
-            m_total_scheduled_vision_tokens += deepstack_group_data.scheduled_vision_tokens_num * num_sequences;
         }
+
+        // Count vision tokens within the scheduled window
+        for (size_t j = 0; j < num_scheduled_tokens; ++j) {
+            const size_t pos = group_position_id + j;
+            if (pos < prompt_len && pos < mask.size() && mask[pos]) {
+                deepstack_group_data.scheduled_vision_tokens_num++;
+            }
+        }
+
+        m_total_scheduled_vision_tokens += deepstack_group_data.scheduled_vision_tokens_num * num_sequences;
         m_deepstack_group_data_list.push_back(deepstack_group_data);
     }
 
     // Copies the vision rows of one sequence; the rows of a group's sequences follow each other.
-    void fill_deepstack_visual_embeds(const SequenceGroup::CPtr& sequence_group) {
-        OPENVINO_ASSERT(m_group_index < m_deepstack_group_data_list.size(),
-            "Deepstack group data list does not contain data for group index " + std::to_string(m_group_index));
-
-        const auto& deepstack_group_data = m_deepstack_group_data_list[m_group_index];
-
+    void fill_deepstack_visual_embeds(const SequenceGroup::CPtr& sequence_group,
+                                      const DeepstackGroupData& deepstack_group_data) {
         if (m_total_scheduled_vision_tokens == 0) {
             OPENVINO_ASSERT(m_deepstack_visual_embeds.get_shape()[1] == 1,
                 "Unexpected deepstack_visual_embeds shape when no vision tokens are scheduled");
