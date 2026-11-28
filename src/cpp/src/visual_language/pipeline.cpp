@@ -7,6 +7,7 @@
 #include <random>
 
 #include "lm_encoding.hpp"
+#include "lm_extra_inputs/extra_input_fillers.hpp"
 #include "lora/helper.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/tokenizer.hpp"
@@ -1117,9 +1118,6 @@ private:
 
         const auto& lm_extra_inputs = m_inputs_embedder->get_lm_extra_inputs();
 
-        auto per_layer_callback = m_inputs_embedder->get_per_layer_embeddings_callback();
-        auto ngram_embeddings_callback = m_inputs_embedder->get_ngram_embeddings_callback();
-
         if (m_sampler.get_seed() != generation_config.rng_seed) {
             m_sampler.set_seed(generation_config.rng_seed);
         }
@@ -1142,8 +1140,8 @@ private:
             max_kv_cache_size,
             use_intermediate_remote_tensor,
             lm_extra_inputs,
-            std::move(per_layer_callback),
-            std::move(ngram_embeddings_callback)
+            create_extra_input_fillers(m_inputs_embedder->get_per_layer_embeddings_callback(),
+                                       m_inputs_embedder->get_ngram_embeddings_callback())
         );
     }
 

@@ -7,7 +7,6 @@
 
 #include "utils.hpp"
 #include "lm_encoding.hpp"
-#include "lm_extra_inputs/ngram_embeddings_filler.hpp"
 #include "openvino/genai/perf_metrics.hpp"
 #include "openvino/genai/streamer_base.hpp"
 
@@ -101,8 +100,7 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     const size_t max_kv_cache_size,
     const bool use_intermediate_remote_tensor,
     const std::unordered_map<std::string, ov::Tensor>& lm_extra_inputs,
-    std::function<ov::Tensor(const ov::Tensor& new_input_ids)> per_layer_embeddings_callback,
-    std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)> ngram_embeddings_callback
+    const std::vector<std::shared_ptr<ExtraInputFiller>>& extra_input_fillers
 ) {
     std::vector<GenerationHandle> generations;
     for (SequenceGroup::Ptr sequence_group : sequence_groups) {
@@ -146,14 +144,6 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
 
     ov::Shape prompts_shape = input_ids.get_shape();
     const size_t batch_size = prompts_shape[0];
-
-    ov::Tensor prompt_ngram_history;
-    if (ngram_embeddings_callback) {
-        const auto ngram_history_it = lm_extra_inputs.find("ngram_history");
-        OPENVINO_ASSERT(ngram_history_it != lm_extra_inputs.end(),
-            "ngram_history extra input is required to compute ngram embeddings of generated tokens");
-        prompt_ngram_history = ngram_history_it->second;
-    }
 
     // Initialize results and performance metrics.
 
@@ -234,13 +224,7 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
         ov::Tensor new_input_ids(ov::element::i64, {total_num_tokens, 1});
         int64_t * input_ids_data = new_input_ids.data<int64_t>();
 
-        ov::Tensor ngram_history;
-        int64_t* ngram_history_data = nullptr;
-        if (ngram_embeddings_callback) {
-            ngram_history = ov::Tensor(ov::element::i64, {total_num_tokens, prompt_ngram_history.get_size()});
-            ngram_history_data = ngram_history.data<int64_t>();
-        }
-
+        std::vector<SdpaGenerationRow> rows;
         std::vector<int32_t> next_beams;
         size_t current_batch_size = 0;
 
@@ -265,16 +249,7 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
                 // apply strides to shift to a next sequence
                 input_ids_data += num_scheduled_tokens;
 
-                if (ngram_embeddings_callback) {
-                    const size_t generated_offset_from_prompt = group_position_id - sequence_group->get_prompt_len();
-                    fill_ngram_history(
-                        prompt_ngram_history,
-                        sequence->get_generated_ids(),
-                        generated_offset_from_prompt,
-                        ngram_history_data
-                    );
-                    ngram_history_data += prompt_ngram_history.get_size();
-                }
+                rows.push_back({sequence_group, sequence});
 
                 // for different sequences iteration of beams started from 0, but we collect it to one input_ids
                 next_beams.push_back(beam_idxs[sequence->get_id()] + beam_offsets.at(sequence_group->get_request_id()));
@@ -293,28 +268,14 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
             const ov::Tensor& embed_prompt_tensor = m_embedding->infer(req, new_input_ids, use_intermediate_remote_tensor);
             m_llm.set_tensor("inputs_embeds", embed_prompt_tensor);
 
-            // Update extra inputs for LLM if any
-            for (const auto& [name, tensor] : lm_extra_inputs) {
-                if (name == "deepstack_visual_embeds") {
-                    ov::Shape new_shape = tensor.get_shape();
-                    new_shape[1] = 1;
-                    ov::Tensor new_deepstack_visual_embeds{tensor.get_element_type(), new_shape};
-                    std::fill_n(new_deepstack_visual_embeds.data<float>(), new_deepstack_visual_embeds.get_size(), 0.0f);
-                    m_llm.set_tensor(name, new_deepstack_visual_embeds);
-                } else if (name == "visual_pos_masks") {
-                    ov::Tensor new_visual_pos_masks{tensor.get_element_type(), {batch_size, 1}};
-                    std::fill_n(new_visual_pos_masks.data<bool>(), new_visual_pos_masks.get_size(), false);
-                    m_llm.set_tensor(name, new_visual_pos_masks);
-                } else if (name == "per_layer_inputs" && per_layer_embeddings_callback) {
-                    m_llm.set_tensor(name, per_layer_embeddings_callback(new_input_ids));
-                } else if (name == "token_type_ids") {
-                    ov::Tensor new_token_type_ids(tensor.get_element_type(), {total_num_tokens, 1});
-                    std::fill_n(new_token_type_ids.data<int64_t>(), new_token_type_ids.get_size(), 0);
-                    m_llm.set_tensor(name, new_token_type_ids);
-                } else if (name == "ngram_embeddings" && ngram_embeddings_callback) {
-                    // TODO Unify callbacks handling (per_layer_embeddings_callback, ngram_embeddings_callback)
-                    m_llm.set_tensor(name, ngram_embeddings_callback(new_input_ids, ngram_history));
-                }
+            const auto token_type_ids_it = lm_extra_inputs.find("token_type_ids");
+            if (token_type_ids_it != lm_extra_inputs.end()) {
+                ov::Tensor new_token_type_ids(token_type_ids_it->second.get_element_type(), {total_num_tokens, 1});
+                std::fill_n(new_token_type_ids.data<int64_t>(), new_token_type_ids.get_size(), 0);
+                m_llm.set_tensor("token_type_ids", new_token_type_ids);
+            }
+            for (const auto& filler : extra_input_fillers) {
+                filler->set_generation_step_inputs(m_llm, {lm_extra_inputs, new_input_ids, rows, batch_size});
             }
         } else {
             m_llm.set_tensor("input_ids", new_input_ids);
