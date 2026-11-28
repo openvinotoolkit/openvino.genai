@@ -362,6 +362,7 @@ public:
         size_t hidden_size = 0;
         bool have_token_type_ids = false;
         std::vector<SequenceGroup::CPtr> scheduled_groups;
+        std::vector<std::optional<std::vector<int64_t>>> group_token_type_ids;
 
         OPENVINO_ASSERT(sequence_groups.size() > 0);
         auto sequence_group_type = sequence_groups[0]->get_sequence_group_type();
@@ -395,6 +396,8 @@ public:
 
             if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
                 scheduled_groups.push_back(sequence_group);
+                group_token_type_ids.push_back(sequence_group->get_token_type_ids());
+                have_token_type_ids = have_token_type_ids || group_token_type_ids.back().has_value();
             }
         }
 
@@ -530,13 +533,14 @@ public:
                 Sequence::CPtr sequence = running_sequences[seq_idx];
 
                 if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
-                    // compute token_type_ids for current sequence
-                    if (auto token_type_ids = sequence_group->get_token_type_ids()) {
-                        have_token_type_ids = true;
-                        OPENVINO_ASSERT(token_type_ids->size() >= prompt_len, "Token type IDs size is smaller than prompt_len");
+                    // Groups without types write zeros too, so the cursor stays aligned and no rows keep stale values.
+                    if (have_token_type_ids) {
+                        const auto& token_type_ids = group_token_type_ids[i];
+                        OPENVINO_ASSERT(!token_type_ids || token_type_ids->size() >= prompt_len,
+                                        "Token type IDs size is smaller than prompt_len");
                         for (size_t j = 0; j < num_scheduled_tokens; ++j) {
                             size_t pos = group_position_id + j;
-                            token_type_ids_data[j] = (pos < prompt_len ? (*token_type_ids)[pos] : 0);
+                            token_type_ids_data[j] = (token_type_ids && pos < prompt_len ? (*token_type_ids)[pos] : 0);
                         }
                     }
 
