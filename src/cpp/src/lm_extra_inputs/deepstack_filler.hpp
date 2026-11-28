@@ -9,41 +9,110 @@
 
 #include <openvino/runtime/tensor.hpp>
 
+#include "lm_extra_inputs/extra_input_filler.hpp"
 #include "sequence_group.hpp"
 
 namespace ov::genai {
 
-/**
- * @brief Per-forward-call context for aggregating and filling deepstack visual embedding inputs.
- */
-struct DeepstackContext {
+// Fills deepstack_visual_embeds and visual_pos_masks (e.g. Qwen3-VL).
+class DeepstackFiller : public ExtraInputFiller {
+public:
+    std::vector<ExtraInputTensorDesc> plan(const std::vector<SequenceGroup::CPtr>& scheduled_groups,
+                                           size_t total_num_tokens) override {
+        m_deepstack_group_data_list.clear();
+        m_deepstack_layers_num = 0;
+        m_total_scheduled_vision_tokens = 0;
+        m_deepstack_embeds_write_offset = 0;
+        m_have_deepstack_visual_inputs = false;
+        m_hidden_size = 0;
+        m_deepstack_visual_embeds = {};
+        m_visual_pos_masks_data = nullptr;
+        m_visual_pos_masks_offset = 0;
+        m_last_group = nullptr;
+        m_group_index = 0;
+
+        for (const auto& sequence_group : scheduled_groups) {
+            aggregate_deepstack_data(sequence_group, scheduled_groups.size());
+        }
+        if (!m_have_deepstack_visual_inputs) {
+            return {};
+        }
+
+        m_hidden_size = scheduled_groups[0]->get_hidden_size();
+        return {
+            {"deepstack_visual_embeds",
+             {m_deepstack_layers_num, std::max(m_total_scheduled_vision_tokens, size_t(1)), m_hidden_size},
+             ov::element::f32},
+            {"visual_pos_masks", {1, total_num_tokens}, ov::element::boolean},
+        };
+    }
+
+    void bind(std::vector<ov::Tensor> tensors) override {
+        OPENVINO_ASSERT(tensors.size() == 2, "DeepstackFiller expects 2 tensors, got ", tensors.size());
+        m_deepstack_visual_embeds = tensors[0];
+        std::fill_n(m_deepstack_visual_embeds.data<float>(), m_deepstack_visual_embeds.get_size(), 0.0f);
+        m_visual_pos_masks_data = tensors[1].data<bool>();
+        std::fill_n(m_visual_pos_masks_data, tensors[1].get_size(), false);
+    }
+
+    void fill(const SequenceGroup::CPtr& sequence_group, const Sequence::CPtr& /*sequence*/) override {
+        // The group data is indexed by batch position, so count group changes across calls.
+        if (sequence_group.get() != m_last_group) {
+            if (m_last_group) {
+                ++m_group_index;
+            }
+            m_last_group = sequence_group.get();
+        }
+
+        const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
+        const size_t group_position_id = sequence_group->get_num_processed_tokens();
+        const auto& mask = sequence_group->get_visual_pos_masks();
+        bool* mask_dst = m_visual_pos_masks_data + m_visual_pos_masks_offset;
+        for (size_t j = 0; j < num_scheduled_tokens; ++j) {
+            const size_t pos = group_position_id + j;
+            mask_dst[j] = (mask && pos < mask->size()) ? (*mask)[pos] : false;
+        }
+        m_visual_pos_masks_offset += num_scheduled_tokens;
+
+        fill_deepstack_visual_embeds(sequence_group);
+    }
+
+private:
     struct DeepstackGroupData {
         size_t scheduled_vision_tokens_num = 0;
         size_t vision_tokens_offset = 0;
     };
 
-    std::vector<DeepstackGroupData> deepstack_group_data_list;
-    size_t deepstack_layers_num = 0;
-    size_t total_scheduled_vision_tokens = 0;
-    size_t deepstack_embeds_write_offset = 0;
-    bool have_deepstack_visual_inputs = false;
+    std::vector<DeepstackGroupData> m_deepstack_group_data_list;
+    size_t m_deepstack_layers_num = 0;
+    size_t m_total_scheduled_vision_tokens = 0;
+    size_t m_deepstack_embeds_write_offset = 0;
+    bool m_have_deepstack_visual_inputs = false;
+    size_t m_hidden_size = 0;
+
+    ov::Tensor m_deepstack_visual_embeds;
+    bool* m_visual_pos_masks_data = nullptr;
+    size_t m_visual_pos_masks_offset = 0;
+
+    const SequenceGroup* m_last_group = nullptr;
+    size_t m_group_index = 0;
 
     void aggregate_deepstack_data(const SequenceGroup::CPtr& sequence_group, size_t num_sequence_groups) {
         if (sequence_group->get_deepstack_visual_embeds() && sequence_group->get_visual_pos_masks()) {
-            have_deepstack_visual_inputs = true;
-            deepstack_group_data_list.reserve(num_sequence_groups);
+            m_have_deepstack_visual_inputs = true;
+            m_deepstack_group_data_list.reserve(num_sequence_groups);
         }
 
-        if (!have_deepstack_visual_inputs) {
+        if (!m_have_deepstack_visual_inputs) {
             return;
         }
 
         const size_t num_sequences = sequence_group->num_running_seqs();
         const auto& deepstack_shape = sequence_group->get_deepstack_visual_embeds().get_shape();
-        if (deepstack_layers_num == 0) {
-            deepstack_layers_num = deepstack_shape[0];
+        if (m_deepstack_layers_num == 0) {
+            m_deepstack_layers_num = deepstack_shape[0];
         } else {
-            OPENVINO_ASSERT(deepstack_layers_num == deepstack_shape[0],
+            OPENVINO_ASSERT(m_deepstack_layers_num == deepstack_shape[0],
                 "Inconsistent number of deepstack layers across sequence groups");
         }
 
@@ -69,46 +138,38 @@ struct DeepstackContext {
                 }
             }
 
-            total_scheduled_vision_tokens += deepstack_group_data.scheduled_vision_tokens_num * num_sequences;
+            m_total_scheduled_vision_tokens += deepstack_group_data.scheduled_vision_tokens_num * num_sequences;
         }
-        deepstack_group_data_list.push_back(deepstack_group_data);
+        m_deepstack_group_data_list.push_back(deepstack_group_data);
     }
 
-    void fill_deepstack_visual_embeds(
-        ov::Tensor& deepstack_visual_embeds,
-        const SequenceGroup::CPtr& sequence_group,
-        size_t group_index,
-        size_t hidden_size,
-        size_t num_running_sequences
-    ) {
-        OPENVINO_ASSERT(have_deepstack_visual_inputs, "No deepstack visual inputs to fill");
-        OPENVINO_ASSERT(group_index < deepstack_group_data_list.size(),
-            "Deepstack group data list does not contain data for group index " + std::to_string(group_index));
+    // Copies the vision rows of one sequence; the rows of a group's sequences follow each other.
+    void fill_deepstack_visual_embeds(const SequenceGroup::CPtr& sequence_group) {
+        OPENVINO_ASSERT(m_group_index < m_deepstack_group_data_list.size(),
+            "Deepstack group data list does not contain data for group index " + std::to_string(m_group_index));
 
-        const auto& deepstack_group_data = deepstack_group_data_list[group_index];
+        const auto& deepstack_group_data = m_deepstack_group_data_list[m_group_index];
 
-        if (total_scheduled_vision_tokens == 0) {
-            OPENVINO_ASSERT(deepstack_visual_embeds.get_shape()[1] == 1,
+        if (m_total_scheduled_vision_tokens == 0) {
+            OPENVINO_ASSERT(m_deepstack_visual_embeds.get_shape()[1] == 1,
                 "Unexpected deepstack_visual_embeds shape when no vision tokens are scheduled");
         } else if (deepstack_group_data.scheduled_vision_tokens_num > 0) {
             const auto& deepstack = sequence_group->get_deepstack_visual_embeds();
-            
+
             const float* src = deepstack.data<const float>();
             const size_t src_vision_tokens_num = deepstack.get_shape()[1];
-            float* dst = deepstack_visual_embeds.data<float>();
+            float* dst = m_deepstack_visual_embeds.data<float>();
 
             // Copy block of vision tokens within scheduled window per each deepstack layer
             const size_t vision_tokens_copy_num = deepstack_group_data.scheduled_vision_tokens_num;
-            for (size_t seq_idx = 0; seq_idx < num_running_sequences; ++seq_idx) {
-                for (size_t layer = 0; layer < deepstack_layers_num; ++layer) {
-                    const size_t src_offset = layer * src_vision_tokens_num * hidden_size
-                                            + deepstack_group_data.vision_tokens_offset * hidden_size;
-                    const size_t dst_offset = layer * total_scheduled_vision_tokens * hidden_size
-                                            + (deepstack_embeds_write_offset + seq_idx * vision_tokens_copy_num) * hidden_size;
-                    std::copy_n(src + src_offset, vision_tokens_copy_num * hidden_size, dst + dst_offset);
-                }
+            for (size_t layer = 0; layer < m_deepstack_layers_num; ++layer) {
+                const size_t src_offset = layer * src_vision_tokens_num * m_hidden_size
+                                        + deepstack_group_data.vision_tokens_offset * m_hidden_size;
+                const size_t dst_offset = layer * m_total_scheduled_vision_tokens * m_hidden_size
+                                        + m_deepstack_embeds_write_offset * m_hidden_size;
+                std::copy_n(src + src_offset, vision_tokens_copy_num * m_hidden_size, dst + dst_offset);
             }
-            deepstack_embeds_write_offset += vision_tokens_copy_num * num_running_sequences;
+            m_deepstack_embeds_write_offset += vision_tokens_copy_num;
         }
     }
 };

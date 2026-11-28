@@ -6,9 +6,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <utility>
+#include <vector>
 
 #include <openvino/runtime/tensor.hpp>
 
+#include "lm_extra_inputs/extra_input_filler.hpp"
 #include "sequence_group.hpp"
 
 namespace ov::genai {
@@ -32,28 +35,25 @@ inline void fill_ngram_history(
     }
 }
 
-/**
- * @brief Per-forward-call context for ngram embedding inputs (e.g. Qwen4Exp).
- */
-struct NgramEmbeddingsContext {
-    size_t num_layers = 0;
-    size_t embed_dim = 0;
-    size_t per_token_size = 0; // num_layers * embed_dim
+// Fills ngram_embeddings (e.g. Qwen4Exp): prompt rows come from the group, generated rows from the callback.
+class NgramEmbeddingsFiller : public ExtraInputFiller {
+public:
+    explicit NgramEmbeddingsFiller(std::function<ov::Tensor(const ov::Tensor&, const ov::Tensor&)> callback)
+        : m_ngram_embeds_callback(std::move(callback)) {}
 
-    std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)> ngram_embeds_callback;
+    std::vector<ExtraInputTensorDesc> plan(const std::vector<SequenceGroup::CPtr>& scheduled_groups,
+                                           size_t total_num_tokens) override {
+        m_ngram_embeddings = {};
+        m_filled_tokens_offset = 0;
+        m_per_token_size = 0;
 
-    size_t filled_tokens_offset = 0;
-    bool has_ngram_embeddings = false;
-
-    void init(
-        const ov::Tensor& prompt_ngram_embeddings,
-        const std::function<ov::Tensor(const ov::Tensor&, const ov::Tensor&)>& ngram_embeddings_callback
-    ) {
+        // Only the first scheduled group decides presence and dimensions.
+        const ov::Tensor& prompt_ngram_embeddings = scheduled_groups[0]->get_ngram_embeddings();
         if (!prompt_ngram_embeddings) {
-            return;
+            return {};
         }
 
-        OPENVINO_ASSERT(ngram_embeddings_callback,
+        OPENVINO_ASSERT(m_ngram_embeds_callback,
             "ngram_embeddings_callback is not set while ngram_embeddings are provided");
         OPENVINO_ASSERT(prompt_ngram_embeddings.get_element_type() == ov::element::f32,
             "ngram_embeddings must have element type f32, got ", prompt_ngram_embeddings.get_element_type());
@@ -62,18 +62,19 @@ struct NgramEmbeddingsContext {
         OPENVINO_ASSERT(prompt_ngram_embeddings_shape.size() == 4 && prompt_ngram_embeddings_shape[0] == 1,
             "ngram_embeddings must have shape [1, tokens, num_layers, embed_dim], got ", prompt_ngram_embeddings_shape);
 
-        num_layers = prompt_ngram_embeddings_shape[2];
-        embed_dim = prompt_ngram_embeddings_shape[3];
-        per_token_size = num_layers * embed_dim;
-        ngram_embeds_callback = ngram_embeddings_callback;
-        has_ngram_embeddings = true;
+        const size_t num_layers = prompt_ngram_embeddings_shape[2];
+        const size_t embed_dim = prompt_ngram_embeddings_shape[3];
+        m_per_token_size = num_layers * embed_dim;
+        // PA model expects [total_num_tokens, 1, num_layers, embed_dim] input shape
+        return {{"ngram_embeddings", {total_num_tokens, 1, num_layers, embed_dim}, ov::element::f32}};
     }
 
-    void fill_ngram_embeddings(
-        ov::Tensor& ngram_embeddings,
-        const SequenceGroup::CPtr& sequence_group,
-        Sequence::CPtr sequence
-    ) {
+    void bind(std::vector<ov::Tensor> tensors) override {
+        OPENVINO_ASSERT(tensors.size() == 1, "NgramEmbeddingsFiller expects 1 tensor, got ", tensors.size());
+        m_ngram_embeddings = tensors[0];
+    }
+
+    void fill(const SequenceGroup::CPtr& sequence_group, const Sequence::CPtr& sequence) override {
         const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
         const size_t num_processed_tokens = sequence_group->get_num_processed_tokens();
         const size_t prompt_len = sequence_group->get_prompt_len();
@@ -82,16 +83,16 @@ struct NgramEmbeddingsContext {
             num_processed_tokens < prompt_len ? std::min(num_scheduled_tokens, prompt_len - num_processed_tokens) : 0;
         const size_t num_generated_tokens = num_scheduled_tokens - num_scheduled_prompt_tokens;
 
-        float* dst = ngram_embeddings.data<float>() + filled_tokens_offset * per_token_size;
+        float* dst = m_ngram_embeddings.data<float>() + m_filled_tokens_offset * m_per_token_size;
 
         if (num_scheduled_prompt_tokens > 0) {
             const ov::Tensor& prompt_ngram_embeddings = sequence_group->get_ngram_embeddings();
             OPENVINO_ASSERT(prompt_ngram_embeddings, "ngram_embeddings not stored for sequence group in prompt phase");
-            OPENVINO_ASSERT(prompt_ngram_embeddings.get_size() == prompt_len * per_token_size,
+            OPENVINO_ASSERT(prompt_ngram_embeddings.get_size() == prompt_len * m_per_token_size,
                 "stored ngram_embeddings have ", prompt_ngram_embeddings.get_size(), " elements, expected ",
-                prompt_len * per_token_size);
-            std::copy_n(prompt_ngram_embeddings.data<const float>() + num_processed_tokens * per_token_size,
-                        num_scheduled_prompt_tokens * per_token_size,
+                prompt_len * m_per_token_size);
+            std::copy_n(prompt_ngram_embeddings.data<const float>() + num_processed_tokens * m_per_token_size,
+                        num_scheduled_prompt_tokens * m_per_token_size,
                         dst);
         }
 
@@ -112,19 +113,26 @@ struct NgramEmbeddingsContext {
                 ngram_history.data<int64_t>()
             );
 
-            const ov::Tensor new_ngram_embeddings = ngram_embeds_callback(input_ids, ngram_history);
+            const ov::Tensor new_ngram_embeddings = m_ngram_embeds_callback(input_ids, ngram_history);
             OPENVINO_ASSERT(new_ngram_embeddings.get_element_type() == ov::element::f32,
                 "ngram_embeddings_callback must return a tensor with element type f32");
-            OPENVINO_ASSERT(new_ngram_embeddings.get_size() == num_generated_tokens * per_token_size,
+            OPENVINO_ASSERT(new_ngram_embeddings.get_size() == num_generated_tokens * m_per_token_size,
                 "ngram_embeddings_callback returned ", new_ngram_embeddings.get_size(), " elements, expected ",
-                num_generated_tokens * per_token_size);
+                num_generated_tokens * m_per_token_size);
             std::copy_n(new_ngram_embeddings.data<const float>(),
-                        num_generated_tokens * per_token_size,
-                        dst + num_scheduled_prompt_tokens * per_token_size);
+                        num_generated_tokens * m_per_token_size,
+                        dst + num_scheduled_prompt_tokens * m_per_token_size);
         }
 
-        filled_tokens_offset += num_scheduled_tokens;
+        m_filled_tokens_offset += num_scheduled_tokens;
     }
+
+private:
+    std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)> m_ngram_embeds_callback;
+
+    ov::Tensor m_ngram_embeddings;
+    size_t m_filled_tokens_offset = 0;
+    size_t m_per_token_size = 0;  // num_layers * embed_dim
 };
 
 }  // namespace ov::genai
