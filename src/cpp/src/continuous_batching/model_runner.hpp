@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <optional>
 #include <set>
+#include <unordered_map>
 
 #include <openvino/runtime/infer_request.hpp>
 
@@ -20,9 +21,7 @@
 
 #include "continuous_batching/attention_output.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
-#include "lm_extra_inputs/deepstack_filler.hpp"
-#include "lm_extra_inputs/ngram_embeddings_filler.hpp"
-#include "lm_extra_inputs/per_layer_inputs_filler.hpp"
+#include "lm_extra_inputs/extra_input_fillers.hpp"
 
 namespace ov::genai {
 
@@ -146,6 +145,7 @@ class ModelRunner {
     std::unordered_map<size_t, ov::Tensor> m_initial_hidden_states; // shape: [N, seq_len, hidden_size]
 
     std::shared_ptr<InputsEmbedder> m_inputs_embedder;
+    std::vector<std::shared_ptr<ExtraInputFiller>> m_extra_input_fillers;
 
     // Cached pre-allocated tensors to avoid CPU->GPU copy
     ov::Tensor m_cached_input_ids;
@@ -157,10 +157,7 @@ class ModelRunner {
     ov::Tensor m_cached_max_context_len;
     ov::Tensor m_cached_score_aggregation_window;
     ov::Tensor m_cached_token_type_ids;
-    ov::Tensor m_cached_deepstack_visual_embeds;
-    ov::Tensor m_cached_visual_pos_masks;
-    ov::Tensor m_cached_per_layer_inputs;
-    ov::Tensor m_cached_ngram_embeddings;
+    std::unordered_map<std::string, ov::Tensor> m_cached_extra_inputs;
 public:
     /**
      * Constructs the ModelRunner.
@@ -297,6 +294,13 @@ public:
     void set_inputs_embedder(const std::shared_ptr<InputsEmbedder>& inputs_embedder) {
         m_inputs_embedder = inputs_embedder;
         m_embedding = inputs_embedder->get_embedding_model();
+        // The callbacks capture the embedder impl, which m_inputs_embedder keeps alive.
+        set_extra_input_fillers(create_extra_input_fillers(inputs_embedder->get_per_layer_embeddings_callback(),
+                                                           inputs_embedder->get_ngram_embeddings_callback()));
+    }
+
+    void set_extra_input_fillers(std::vector<std::shared_ptr<ExtraInputFiller>> fillers) {
+        m_extra_input_fillers = std::move(fillers);
     }
 
     /**
@@ -357,27 +361,14 @@ public:
         size_t max_context_len_val = 0;
         size_t hidden_size = 0;
         bool have_token_type_ids = false;
-
-        DeepstackContext deepstack_context;
-        PerLayerInputsContext per_layer_inputs_context;
-        NgramEmbeddingsContext ngram_embeddings_context;
+        std::vector<SequenceGroup::CPtr> scheduled_groups;
 
         OPENVINO_ASSERT(sequence_groups.size() > 0);
         auto sequence_group_type = sequence_groups[0]->get_sequence_group_type();
         if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
-            OPENVINO_ASSERT(m_inputs_embedder, "Inputs embedder is not set for embeddings-based model");
+            OPENVINO_ASSERT(!m_extra_input_fillers.empty(), "Extra input fillers are not set for embeddings-based model");
 
             hidden_size = sequence_groups[0]->get_hidden_size();
-
-            const size_t first_sequence_groups_id = scheduler_output.m_scheduled_sequence_groups_ids[0];
-            per_layer_inputs_context.init(
-                sequence_groups[first_sequence_groups_id]->get_per_layer_inputs(),
-                m_inputs_embedder->get_per_layer_embeddings_callback()
-            );
-            ngram_embeddings_context.init(
-                sequence_groups[first_sequence_groups_id]->get_ngram_embeddings(),
-                m_inputs_embedder->get_ngram_embeddings_callback()
-            );
         }
 
 
@@ -403,7 +394,7 @@ public:
             max_context_len_val = std::max(max_context_len_val, sequence_group->get_context_len());
 
             if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
-                deepstack_context.aggregate_deepstack_data(sequence_group, num_sequence_groups);
+                scheduled_groups.push_back(sequence_group);
             }
         }
 
@@ -451,13 +442,8 @@ public:
         // token_type_ids_data; each request writes at its first row, dflash_token_type_ids_data + current_token_idx.
         int64_t *dflash_token_type_ids_data = m_dflash_draft ? token_type_ids.data<int64_t>() : nullptr;
 
-        ov::Tensor deepstack_visual_embeds;
-        ov::Tensor visual_pos_masks;
-        bool *visual_pos_masks_data = nullptr;
-
-        ov::Tensor per_layer_inputs;
-
-        ov::Tensor ngram_embeddings;
+        std::vector<std::shared_ptr<ExtraInputFiller>> active_extra_input_fillers;
+        std::vector<std::pair<std::string, ov::Tensor>> planned_extra_inputs;
 
         ov::Tensor position_ids;
         if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
@@ -478,36 +464,21 @@ public:
             }
             position_ids = _get_or_resize_tensor(m_cached_position_ids, "position_ids", position_ids_shape, ov::element::i64);
 
-            if (deepstack_context.have_deepstack_visual_inputs) {
-                const ov::Shape deepstack_embeds_shape{
-                    deepstack_context.deepstack_layers_num,
-                    std::max(deepstack_context.total_scheduled_vision_tokens, size_t(1)),
-                    hidden_size
-                };
-                deepstack_visual_embeds = _get_or_resize_tensor(m_cached_deepstack_visual_embeds, "deepstack_visual_embeds",
-                    deepstack_embeds_shape, ov::element::f32);
-                
-                std::fill_n(deepstack_visual_embeds.data<float>(), deepstack_visual_embeds.get_size(), 0.0f);
-                
-                visual_pos_masks = _get_or_resize_tensor(m_cached_visual_pos_masks, "visual_pos_masks",
-                    {1, total_num_tokens}, ov::element::boolean);
-
-                visual_pos_masks_data = visual_pos_masks.data<bool>();
-                std::fill_n(visual_pos_masks_data, total_num_tokens, false);
-            }
-
-            if (per_layer_inputs_context.has_per_layer_inputs) {
-                // PA model expects [total_num_tokens, 1, num_hidden_layers, hidden_size] input shape
-                per_layer_inputs = _get_or_resize_tensor(m_cached_per_layer_inputs, "per_layer_inputs",
-                    {total_num_tokens, 1, per_layer_inputs_context.num_hidden_layers, per_layer_inputs_context.hidden_size},
-                    ov::element::f32);
-            }
-
-            if (ngram_embeddings_context.has_ngram_embeddings) {
-                // PA model expects [total_num_tokens, 1, num_layers, embed_dim] input shape
-                ngram_embeddings = _get_or_resize_tensor(m_cached_ngram_embeddings, "ngram_embeddings",
-                    {total_num_tokens, 1, ngram_embeddings_context.num_layers, ngram_embeddings_context.embed_dim},
-                    ov::element::f32);
+            for (const auto& filler : m_extra_input_fillers) {
+                const std::vector<ExtraInputTensorDesc> descs = filler->plan(scheduled_groups, total_num_tokens);
+                if (descs.empty()) {
+                    continue;
+                }
+                std::vector<ov::Tensor> tensors;
+                for (const auto& desc : descs) {
+                    tensors.push_back(_get_or_resize_tensor(m_cached_extra_inputs[desc.name],
+                                                            desc.name,
+                                                            desc.shape,
+                                                            desc.element_type));
+                    planned_extra_inputs.emplace_back(desc.name, tensors.back());
+                }
+                filler->bind(std::move(tensors));
+                active_extra_input_fillers.push_back(filler);
             }
         } else if (sequence_group_type == SequenceGroupType::TOKENS) {
             input_ids_data = input_ids.data<int64_t>();
@@ -554,18 +525,6 @@ public:
             const bool sampling_is_required = sequence_group->requires_sampling();
             size_t tokens_to_sample_per_sequence = 1 + sequence_group->get_num_tokens_to_validate();
 
-            if (sequence_group_type == SequenceGroupType::EMBEDDINGS 
-                && deepstack_context.have_deepstack_visual_inputs
-            ) {
-                deepstack_context.fill_deepstack_visual_embeds(
-                    deepstack_visual_embeds,
-                    sequence_group,
-                    i,
-                    hidden_size,
-                    num_running_sequences
-                );
-            }
-
             for (size_t seq_idx = 0; seq_idx < num_running_sequences; ++seq_idx) {
                 output_seq_len = 0;
                 Sequence::CPtr sequence = running_sequences[seq_idx];
@@ -581,21 +540,8 @@ public:
                         }
                     }
 
-                    if (deepstack_context.have_deepstack_visual_inputs) {
-                        // Fill visual_pos_masks_data
-                        const auto& mask = sequence_group->get_visual_pos_masks();
-                        for (size_t j = 0; j < num_scheduled_tokens; ++j) {
-                            size_t pos = group_position_id + j;
-                            visual_pos_masks_data[j] = (mask && pos < mask->size()) ? (*mask)[pos] : false;
-                        }
-                    }
-
-                    if (per_layer_inputs_context.has_per_layer_inputs) {
-                        per_layer_inputs_context.fill_per_layer_inputs(per_layer_inputs, sequence_group, sequence);
-                    }
-
-                    if (ngram_embeddings_context.has_ngram_embeddings) {
-                        ngram_embeddings_context.fill_ngram_embeddings(ngram_embeddings, sequence_group, sequence);
+                    for (const auto& filler : active_extra_input_fillers) {
+                        filler->fill(sequence_group, sequence);
                     }
                 }
 
@@ -776,10 +722,6 @@ public:
 
                     if (have_token_type_ids)
                         token_type_ids_data += num_scheduled_tokens;
-                    
-                    if (deepstack_context.have_deepstack_visual_inputs) {
-                        visual_pos_masks_data += num_scheduled_tokens;
-                    }
                 }
 
                 if (m_is_aggregate_attention_scores) {
@@ -817,23 +759,11 @@ public:
             if (have_token_type_ids && !m_cached_token_type_ids) {
                 m_request.set_tensor("token_type_ids", token_type_ids);
             }
-            
-            if (deepstack_context.have_deepstack_visual_inputs) {
-                if (!m_cached_deepstack_visual_embeds) {
-                    m_request.set_tensor("deepstack_visual_embeds", deepstack_visual_embeds);
+
+            for (const auto& [name, tensor] : planned_extra_inputs) {
+                if (!m_cached_extra_inputs[name]) {
+                    m_request.set_tensor(name, tensor);
                 }
-
-                if (!m_cached_visual_pos_masks) {
-                    m_request.set_tensor("visual_pos_masks", visual_pos_masks);
-                }
-            }
-
-            if (per_layer_inputs_context.has_per_layer_inputs && !m_cached_per_layer_inputs) {
-                m_request.set_tensor("per_layer_inputs", per_layer_inputs);
-            }
-
-            if (ngram_embeddings_context.has_ngram_embeddings && !m_cached_ngram_embeddings) {
-                m_request.set_tensor("ngram_embeddings", ngram_embeddings);
             }
         }
         if (hidden_state_input && hidden_state_input.get_size() > 0) {
