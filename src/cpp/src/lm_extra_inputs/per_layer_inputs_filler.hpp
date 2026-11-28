@@ -29,24 +29,38 @@ public:
         m_filled_tokens_offset = 0;
         m_per_token_size = 0;
 
-        // Only the first scheduled group decides presence and dimensions.
-        const ov::Tensor& initial_per_layer_inputs = scheduled_groups[0]->get_per_layer_inputs();
-        if (!initial_per_layer_inputs) {
+        // Any carrying group activates the filler, since a batch may mix requests with and without per_layer_inputs.
+        ov::Shape carrying_shape;
+        for (const auto& sequence_group : scheduled_groups) {
+            if (!carries_per_layer_inputs(sequence_group)) {
+                continue;
+            }
+            const ov::Tensor& per_layer_inputs = sequence_group->get_per_layer_inputs();
+            OPENVINO_ASSERT(per_layer_inputs.get_element_type() == ov::element::f32,
+                            "per_layer_inputs must have element type f32");
+            const ov::Shape& shape = per_layer_inputs.get_shape();
+            OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1,
+                            "per_layer_inputs must have shape [1, tokens, num_hidden_layers, hidden_size]");
+            if (carrying_shape.empty()) {
+                carrying_shape = shape;
+                continue;
+            }
+            OPENVINO_ASSERT(
+                shape[2] == carrying_shape[2] && shape[3] == carrying_shape[3],
+                "per_layer_inputs of scheduled groups must have the same num_hidden_layers and hidden_size, got ",
+                carrying_shape,
+                " and ",
+                shape);
+        }
+        if (carrying_shape.empty()) {
             return {};
         }
 
         OPENVINO_ASSERT(m_embeds_callback,
             "per_layer_embeddings_callback is not set while per_layer_inputs is provided");
-        OPENVINO_ASSERT(initial_per_layer_inputs.get_element_type() == ov::element::f32,
-            "per_layer_inputs must have element type f32");
 
-        const auto& initial_per_layer_inputs_shape = initial_per_layer_inputs.get_shape();
-
-        OPENVINO_ASSERT(initial_per_layer_inputs_shape.size() == 4 && initial_per_layer_inputs_shape[0] == 1,
-            "initial_per_layer_inputs must have shape [1, tokens, num_hidden_layers, hidden_size]");
-
-        const size_t num_hidden_layers = initial_per_layer_inputs_shape.at(2);
-        const size_t hidden_size = initial_per_layer_inputs_shape.at(3);
+        const size_t num_hidden_layers = carrying_shape[2];
+        const size_t hidden_size = carrying_shape[3];
         m_per_token_size = num_hidden_layers * hidden_size;
         // PA model expects [total_num_tokens, 1, num_hidden_layers, hidden_size] input shape
         return {{"per_layer_inputs", {total_num_tokens, 1, num_hidden_layers, hidden_size}, ov::element::f32}};
@@ -63,6 +77,14 @@ public:
         const size_t prompt_len = sequence_group->get_prompt_len();
 
         float* dst = m_per_layer_inputs.data<float>() + m_filled_tokens_offset * m_per_token_size;
+
+        // Request buffers keep rows from earlier steps, so a group without per_layer_inputs gets zeros.
+        if (!carries_per_layer_inputs(sequence_group)) {
+            std::fill_n(dst, num_scheduled_tokens * m_per_token_size, 0.0f);
+            m_filled_tokens_offset += num_scheduled_tokens;
+            return;
+        }
+
         // A recompute after preemption can schedule the prompt tail and generated tokens in one chunk.
         const size_t num_prompt_tokens =
             num_processed_tokens < prompt_len ? std::min(num_scheduled_tokens, prompt_len - num_processed_tokens) : 0;
@@ -73,7 +95,6 @@ public:
         if (num_prompt_tokens > 0) {
             // prompt tokens: copy from stored per_layer_inputs
             const auto& initial_per_layer_inputs = sequence_group->get_per_layer_inputs();
-            OPENVINO_ASSERT(initial_per_layer_inputs, "per_layer_inputs not stored for sequence group in prompt phase");
             OPENVINO_ASSERT(initial_per_layer_inputs.get_element_type() == ov::element::f32,
                 "per_layer_inputs must have element type f32");
             OPENVINO_ASSERT(initial_per_layer_inputs.get_size() >= (num_processed_tokens + num_prompt_tokens) * m_per_token_size,
@@ -103,6 +124,11 @@ public:
     }
 
 private:
+    static bool carries_per_layer_inputs(const SequenceGroup::CPtr& sequence_group) {
+        const ov::Tensor& per_layer_inputs = sequence_group->get_per_layer_inputs();
+        return per_layer_inputs && per_layer_inputs.get_size() > 0;
+    }
+
     std::function<ov::Tensor(const ov::Tensor& input_ids)> m_embeds_callback;
 
     ov::Tensor m_per_layer_inputs;
