@@ -145,6 +145,30 @@ public:
         }
     }
 
+    void set_generation_step_inputs(ov::InferRequest& request, const SdpaGenerationStep& step) const override {
+        if (!step.lm_extra_inputs.count("ngram_embeddings") || !m_ngram_embeds_callback) {
+            return;
+        }
+        const auto ngram_history_it = step.lm_extra_inputs.find("ngram_history");
+        OPENVINO_ASSERT(ngram_history_it != step.lm_extra_inputs.end(),
+            "ngram_history extra input is required to compute ngram embeddings of generated tokens");
+        const ov::Tensor& prompt_ngram_history = ngram_history_it->second;
+        const size_t ngram_history_size = prompt_ngram_history.get_size();
+
+        ov::Tensor ngram_history(ov::element::i64, {step.rows.size(), ngram_history_size});
+        int64_t* ngram_history_data = ngram_history.data<int64_t>();
+        for (const auto& row : step.rows) {
+            const size_t generated_offset_from_prompt =
+                row.sequence_group->get_num_processed_tokens() - row.sequence_group->get_prompt_len();
+            fill_ngram_history(prompt_ngram_history,
+                               row.sequence->get_generated_ids(),
+                               generated_offset_from_prompt,
+                               ngram_history_data);
+            ngram_history_data += ngram_history_size;
+        }
+        request.set_tensor("ngram_embeddings", m_ngram_embeds_callback(step.new_input_ids, ngram_history));
+    }
+
 private:
     std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)> m_ngram_embeds_callback;
 

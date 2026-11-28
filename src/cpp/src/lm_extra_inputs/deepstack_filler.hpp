@@ -84,6 +84,24 @@ public:
         fill_deepstack_visual_embeds(sequence_group, deepstack_group_data);
     }
 
+    void set_generation_step_inputs(ov::InferRequest& request, const SdpaGenerationStep& step) const override {
+        const auto deepstack_it = step.lm_extra_inputs.find("deepstack_visual_embeds");
+        if (deepstack_it != step.lm_extra_inputs.end()) {
+            const ov::Tensor& tensor = deepstack_it->second;
+            ov::Shape new_shape = tensor.get_shape();
+            new_shape[1] = 1;
+            ov::Tensor new_deepstack_visual_embeds{tensor.get_element_type(), new_shape};
+            std::fill_n(new_deepstack_visual_embeds.data<float>(), new_deepstack_visual_embeds.get_size(), 0.0f);
+            request.set_tensor("deepstack_visual_embeds", new_deepstack_visual_embeds);
+        }
+        const auto mask_it = step.lm_extra_inputs.find("visual_pos_masks");
+        if (mask_it != step.lm_extra_inputs.end()) {
+            ov::Tensor new_visual_pos_masks{mask_it->second.get_element_type(), {step.prompt_batch_size, 1}};
+            std::fill_n(new_visual_pos_masks.data<bool>(), new_visual_pos_masks.get_size(), false);
+            request.set_tensor("visual_pos_masks", new_visual_pos_masks);
+        }
+    }
+
 private:
     struct DeepstackGroupData {
         size_t scheduled_vision_tokens_num = 0;

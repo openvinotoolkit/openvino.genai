@@ -123,6 +123,13 @@ public:
         m_filled_tokens_offset += num_scheduled_tokens;
     }
 
+    // One batched callback call for all rows keeps get_lm_encoded_results() outputs unchanged.
+    void set_generation_step_inputs(ov::InferRequest& request, const SdpaGenerationStep& step) const override {
+        if (step.lm_extra_inputs.count("per_layer_inputs") && m_embeds_callback) {
+            request.set_tensor("per_layer_inputs", m_embeds_callback(step.new_input_ids));
+        }
+    }
+
 private:
     static bool carries_per_layer_inputs(const SequenceGroup::CPtr& sequence_group) {
         const ov::Tensor& per_layer_inputs = sequence_group->get_per_layer_inputs();
