@@ -7,6 +7,7 @@
 
 #include "utils.hpp"
 #include "lm_encoding.hpp"
+#include "lm_extra_inputs/ngram_embeddings_filler.hpp"
 #include "openvino/genai/perf_metrics.hpp"
 #include "openvino/genai/streamer_base.hpp"
 
@@ -85,25 +86,6 @@ void update_attention_mask_with_beams(ov::Tensor&& attention_mask, std::vector<i
 
 namespace ov {
 namespace genai {
-
-void fill_ngram_history(
-    const ov::Tensor& prompt_ngram_history,
-    const TokenIds& generated_ids,
-    const size_t generated_offset,
-    int64_t* dst
-) {
-    OPENVINO_ASSERT(prompt_ngram_history.get_element_type() == ov::element::i64,
-        "ngram_history must have element type i64, got ", prompt_ngram_history.get_element_type());
-    const size_t ngram_history_size = prompt_ngram_history.get_size();
-    const int64_t* prompt_ngram_history_data = prompt_ngram_history.data<const int64_t>();
-    // Window [generated_offset, generated_offset + ngram_history_size) of prompt_ngram_history followed by generated_ids
-    for (size_t i = 0; i < ngram_history_size; ++i) {
-        const size_t index = generated_offset + i;
-        dst[i] = index < ngram_history_size
-            ? prompt_ngram_history_data[index]
-            : generated_ids.at(index - ngram_history_size);
-    }
-}
 
 ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     ov::InferRequest& m_llm,
