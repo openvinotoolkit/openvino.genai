@@ -1,14 +1,16 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "gtest/gtest.h"
 #include "openvino/genai/gguf.hpp"
 
 namespace {
-ov::genai::GGUFTokenizerParameters sentencepiece_config() {
+ov::genai::GGUFTokenizerParameters sentencepiece_config(size_t extra_control_tokens = 0) {
     std::vector<std::string> vocab{"<unk>",
                                    "<bos>",
                                    "<eos>",
@@ -29,6 +31,15 @@ ov::genai::GGUFTokenizerParameters sentencepiece_config() {
     }
     vocab.emplace_back("<é>");
     types.push_back(4);
+    if (extra_control_tokens > 0) {
+        for (size_t i = 0; i < extra_control_tokens; ++i) {
+            vocab.emplace_back("<unused" + std::to_string(i) + ">");
+            types.push_back(3);
+        }
+        // A special token that starts with whitespace makes the split regex try every alternative at each newline.
+        vocab.emplace_back("\n\n");
+        types.push_back(4);
+    }
     ov::Tensor type_tensor(ov::element::i32, {types.size()});
     std::memcpy(type_tensor.data(), types.data(), type_tensor.get_byte_size());
     ov::Tensor scores(ov::element::f32, {types.size()});
@@ -92,6 +103,29 @@ TEST(GGUFTokenizer, SentencePieceControlTokensUseTheirVocabularyIds) {
     EXPECT_EQ(tokenizer.get_eos_token(), "<eos>");
     EXPECT_EQ(tokenizer.apply_chat_template({{{"role", "user"}, {"content", "a"}}}, false),
               "<bos><start_of_turn>a<end_of_turn>");
+}
+
+TEST(GGUFTokenizer, ManyControlTokensDoNotSlowDownEncoding) {
+    constexpr size_t n_extra = 6000;
+    const auto first_extra_id =
+        static_cast<int64_t>(sentencepiece_config().config.at("tokens").as<std::vector<std::string>>().size());
+    ov::genai::GGUFTokenizer tokenizer(sentencepiece_config(n_extra));
+    std::string text = "<unused5999>";
+    for (int i = 0; i < 200; ++i) {
+        text += "ab\n";
+    }
+    text += "<end_of_turn><unused0>";
+    const auto start = std::chrono::steady_clock::now();
+    auto encoded = tokenizer.encode(text, ov::genai::add_special_tokens(false));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const int64_t* ids = encoded.input_ids.data<int64_t>();
+    const size_t n = encoded.input_ids.get_size();
+    ASSERT_GT(n, 3);
+    EXPECT_EQ(ids[0], first_extra_id + 5999);
+    EXPECT_EQ(ids[n - 2], 5);
+    EXPECT_EQ(ids[n - 1], first_extra_id);
+    // One capture group per special token made this take about 10 s.
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 2000);
 }
 
 TEST(GGUFTokenizer, MetadataRejectsModelsWithoutTokenizerInfo) {
