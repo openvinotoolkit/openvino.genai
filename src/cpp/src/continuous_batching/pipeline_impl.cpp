@@ -22,6 +22,7 @@
 #include "continuous_batching/paged_attention_transformations.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "lora/helper.hpp"
+#include "omni/omni_streamer_step_hook.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "utils.hpp"
@@ -1140,129 +1141,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_adapters(const std:
     }
 }
 
-namespace {
-
-/// @brief Forwards the thinker's per-step output to a talker bridge while the decode loop is still
-/// running. No-op (and zero cost beyond a null check) when no bridge was passed.
-///
-/// The batch path hands the talker two co-indexed arrays: the full token ids (prompt ids followed
-/// by generated ids) and the intermediate hidden states. Both only ever grow, so this tracks a
-/// cursor into each and writes whatever tail is new. Concatenating every write reproduces both
-/// arrays exactly as the batch path would have built them.
-///
-/// The two cursors move independently on purpose: the arrays are the same length only in the
-/// middle of generation. A hidden state at position i is what *predicted* the token at position
-/// i + 1, so the very last generated token (typically EOS) is sampled from position n-1's state and
-/// never fed back — it never gets a hidden state of its own. Clamping tokens to the hidden-state
-/// count would silently drop it, and the talker would speak a sentence short of its ending.
-///
-/// Generated tokens follow the text streamer's buffering: one is written once
-/// SequenceGroup::prepare_notification() has released it to the generation stream, which holds back
-/// the tokens a stop string can still remove. The bridge therefore never carries text that is cut
-/// from the result.
-class OmniStepForwarder {
-public:
-    /// @param requests Exactly one request with one running sequence; checked by the caller before
-    ///                 the request was added, so a rejected call leaves no request behind.
-    OmniStepForwarder(std::shared_ptr<OmniStreamerBase> streamer,
-                      const std::vector<SequenceGroup::Ptr>& requests)
-        : m_streamer(std::move(streamer)) {
-        if (!m_streamer) {
-            return;
-        }
-        m_request = requests.front();
-        const auto& running_sequences = m_request->get_running_sequences();
-        OPENVINO_ASSERT(requests.size() == 1 && running_sequences.size() == 1,
-                        "Internal error: the omni_streamer constraints were supposed to be validated before add_request");
-        // Held by shared_ptr so it stays reachable after the group drops it from the running list.
-        m_sequence = running_sequences.front();
-        m_prompt_ids = m_request->get_prompt_ids();
-    }
-
-    OmniStepForwarder(const OmniStepForwarder&) = delete;
-    OmniStepForwarder& operator=(const OmniStepForwarder&) = delete;
-
-    /// @brief A bridge still open here was neither ended nor abandoned by the decode loop, so the
-    /// loop left through an exception the loop's own catch did not see (a throwing text streamer,
-    /// or the bridge's write()). Abandon it so the reader does not block forever.
-    ~OmniStepForwarder() noexcept {
-        abandon();
-    }
-
-    /// @brief Write whatever the last step released, if anything.
-    /// @return What the bridge asked the decode loop to do; RUNNING when there is no bridge.
-    StreamingStatus flush() {
-        if (!m_streamer) {
-            return StreamingStatus::RUNNING;
-        }
-        return write(std::min(m_request->get_num_streamed_tokens(), m_sequence->get_generated_ids().size()));
-    }
-
-    /// @brief Write the generated tokens that were still held back, then close the write end. A
-    /// finished sequence has released everything already; a stopped one keeps its held back tokens
-    /// in the result, so the talker gets them too. Idempotent.
-    void end() {
-        if (m_streamer) {
-            write(m_sequence->get_generated_ids().size());
-            // Released first, so an end() that throws is not followed by abandon() in the destructor.
-            std::exchange(m_streamer, nullptr)->end();
-        }
-    }
-
-    /// @brief Close the write end after the decode loop threw or the request was cancelled, so the
-    /// talker can tell the tokens it got are a prefix and stop instead of speaking a half sentence to
-    /// its end. @see end.
-    void abandon() {
-        if (m_streamer) {
-            auto streamer = std::exchange(m_streamer, nullptr);
-            try {
-                streamer->abandon();
-            } catch (...) {
-            }
-        }
-    }
-
-private:
-    /// @param num_generated How many of the sequence's generated tokens may be on the bridge after
-    ///                      this write.
-    StreamingStatus write(size_t num_generated) {
-        const auto& hidden_states = m_sequence->get_all_intermediate_hidden_states();
-        const auto& generated_ids = m_sequence->get_generated_ids();
-        const size_t total_tokens = m_prompt_ids.size() + num_generated;
-        const size_t new_tokens = total_tokens > m_forwarded_tokens ? total_tokens - m_forwarded_tokens : 0;
-        const size_t new_hidden_states = hidden_states.size() - m_forwarded_hidden_states;
-        if (new_tokens == 0 && new_hidden_states == 0) {
-            return StreamingStatus::RUNNING;
-        }
-
-        std::vector<int64_t> step_tokens;
-        step_tokens.reserve(new_tokens);
-        for (size_t pos = m_forwarded_tokens; pos < m_forwarded_tokens + new_tokens; ++pos) {
-            step_tokens.push_back(pos < m_prompt_ids.size() ? m_prompt_ids[pos]
-                                                            : generated_ids[pos - m_prompt_ids.size()]);
-        }
-        std::vector<ov::Tensor> step_hidden_states(hidden_states.begin() + m_forwarded_hidden_states,
-                                                   hidden_states.end());
-        m_forwarded_tokens += new_tokens;
-        m_forwarded_hidden_states = hidden_states.size();
-
-        return m_streamer->write({omni_stream::tokens(step_tokens),
-                                  omni_stream::hidden_states(step_hidden_states),
-                                  omni_stream::prompt_length(m_prompt_ids.size())});
-    }
-
-    std::shared_ptr<OmniStreamerBase> m_streamer;
-    SequenceGroup::Ptr m_request;
-    Sequence::Ptr m_sequence;
-    TokenIds m_prompt_ids;
-    /// How far into each stream the writes have gotten. Kept apart because the streams end at
-    /// different lengths — see the class comment.
-    size_t m_forwarded_tokens = 0;
-    size_t m_forwarded_hidden_states = 0;
-};
-
-}  // namespace
-
 std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatchingImpl::generate(
     const std::vector<ov::Tensor>& input_ids,
     const std::vector<GenerationConfig>& sampling_params,
@@ -1337,6 +1215,18 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                     "Streaming the thinker's output to a talker requires a single sequence per request "
                     "(num_return_sequences == 1, no beam search)");
 
+    std::vector<std::shared_ptr<StepRequestPayload>> request_payloads = step_payloads;
+    if (omni_streamer) {
+        OPENVINO_ASSERT(step_payloads.empty(),
+                        "Streaming the thinker's output to a talker cannot be combined with step payloads");
+        if (!m_step_hook) {
+            set_step_hook(std::make_shared<OmniStreamerStepHook>());
+        }
+        OPENVINO_ASSERT(std::dynamic_pointer_cast<OmniStreamerStepHook>(m_step_hook),
+                        "Streaming the thinker's output to a talker cannot be combined with this model's step work");
+        request_payloads = {std::make_shared<OmniStreamerPayload>(omni_streamer)};
+    }
+
     OPENVINO_ASSERT(!position_ids_list || m_inputs_embedder,
                     "A pipeline without an inputs embedder takes prefill position ids from its step hook");
 
@@ -1362,7 +1252,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                 sampling_params[request_id],
                 has_valid_prompt_ids ? std::make_optional((*prompt_ids)[request_id]) : std::nullopt,
                 has_valid_lm_extra_inputs ? std::make_optional((*lm_extra_inputs_list)[request_id]) : std::nullopt,
-                step_payloads.empty() ? nullptr : step_payloads[request_id]));
+                request_payloads.empty() ? nullptr : request_payloads[request_id]));
         }
     } catch (...) {
         for (size_t request_id = 0; request_id < generations.size(); ++request_id) {
@@ -1370,17 +1260,14 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         }
         throw;
     }
+    // The request's hook state owns the bridge now and closes it when the request is removed.
+    omni_streamer.reset();
+    request_payloads.clear();
 
     auto all_requests =
         get_awaiting_requests();  // we need to store all requests to get results from them once generation has finished
 
     GenerationHandle& generation = generations.at(0);
-
-    // Build the bridge forwarder after add_request so the sequence it follows exists.
-    OmniStepForwarder omni_forwarder(omni_streamer, all_requests);
-    omni_streamer.reset();
-    // The last step finishes the request before the bridge sees its tokens, and cancel() cannot undo that.
-    bool cancelled_by_omni_streamer = false;
 
     streamer_ptr->start();
     m_sampler->clear_structured_output_compile_times();
@@ -1402,21 +1289,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
             }
 
             stream_tokens(streamer_ptr, generation);
-
-            switch (omni_forwarder.flush()) {
-            case StreamingStatus::CANCEL:
-                generation->cancel();
-                cancelled_by_omni_streamer = true;
-                break;
-            case StreamingStatus::STOP:
-                generation->stop();
-                break;
-            case StreamingStatus::TOOL_CALL_STOP:
-                generation->stop(GenerationFinishReason::TOOL_CALL);
-                break;
-            default:
-                break;
-            }
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             bool pipeline_failed = false;
@@ -1430,8 +1302,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                 } catch (...) {
                 }
             }
-            // Released before the text streamer is joined, so the talker never waits on user callbacks.
-            omni_forwarder.abandon();
             try {
                 streamer_ptr->end();
             } catch (...) {
@@ -1446,16 +1316,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         raw_perf_counters.m_grammar_compile_times.emplace_back(t);
     }
 
-    // Closed before the text streamer: joining that one waits on user callbacks, which must neither
-    // delay the talker's last read nor, by throwing, abandon a finished run. A cancelled response is
-    // dropped, so the talker must not voice it to its end.
-    const auto final_status = generation->get_status();
-    if (cancelled_by_omni_streamer || final_status == GenerationStatus::CANCEL ||
-        final_status == GenerationStatus::FAILED) {
-        omni_forwarder.abandon();
-    } else {
-        omni_forwarder.end();
-    }
     // waiting for completion of streaming
     streamer_ptr->end();
 

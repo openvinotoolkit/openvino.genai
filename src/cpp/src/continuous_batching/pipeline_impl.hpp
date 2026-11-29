@@ -62,7 +62,8 @@ protected:
 
     std::shared_ptr<ov::genai::CacheRotationCalculator> m_cache_rotation_calculator;
 
-    // Model-specific step work (LFM3-Omni speech frames); null for other models.
+    // Model-specific step work (LFM3-Omni speech frames), or the omni streamer hook installed by the first
+    // generate_with_omni_streamer() call; null otherwise.
     std::shared_ptr<IStepHook> m_step_hook;
 
 
