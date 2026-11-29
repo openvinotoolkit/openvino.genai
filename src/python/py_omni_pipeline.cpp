@@ -435,7 +435,9 @@ void init_omni_pipeline(py::module_& m) {
                 Talker constructor.
                 model_dir (os.PathLike): Folder with Qwen3-Omni speech submodels + config.json.
                 device (str): Device to run inference on (e.g., CPU, GPU).
-                kwargs: Device properties.
+                kwargs: Device properties. ATTENTION_BACKEND="PA" or a scheduler_config runs the talker
+                    model on continuous batching (PagedAttention) instead of a stateful infer request;
+                    CPU only is validated.
              )")
         .def(py::init([](const ov::genai::ModelsMap& models_map,
                          const OmniTalkerSpeechConfig& config,
@@ -464,7 +466,8 @@ void init_omni_pipeline(py::module_& m) {
                 config_dir_path (os.PathLike): Folder with config.json and optional generation_config.json.
                 device_mapping (dict[str, str]): Submodel name -> device; entries absent from this map
                     fall back to CPU, while submodels absent from models_map stay unavailable.
-                kwargs: Device properties.
+                kwargs: Device properties. ATTENTION_BACKEND="PA" or a scheduler_config runs the talker
+                    model on continuous batching, as in the constructor above.
              )");
 
     talker_base.def("generate",

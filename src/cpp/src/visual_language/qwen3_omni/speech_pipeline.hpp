@@ -14,11 +14,14 @@
 #include <utility>
 #include <vector>
 
+#include "openvino/core/model.hpp"
 #include "openvino/genai/common_types.hpp"
+#include "openvino/genai/generation_config.hpp"
 #include "openvino/genai/omni/speech_streamer_base.hpp"
 #include "openvino/genai/omni/talker.hpp"
 #include "openvino/genai/omni/talker_speech_config.hpp"
 #include "openvino/genai/omni/text_source_base.hpp"
+#include "openvino/genai/scheduler_config.hpp"
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "visual_language/qwen3_omni/talker_step_hook.hpp"
@@ -91,8 +94,13 @@ void pad_code2wav_codes(const ov::Tensor& codes, size_t bucket, ov::Tensor& padd
 /// @brief Copy of the code2wav @p waveform without its last @p padded_samples samples.
 ov::Tensor trim_code2wav_waveform(const ov::Tensor& waveform, size_t padded_samples);
 
+/// @brief Continuous batching core of the talker; defined in the .cpp.
+class Qwen3OmniTalkerContinuousBatching;
+
 /// @brief Speech generation pipeline for Qwen3-Omni.
 /// Runs Talker + CodePredictor + Code2Wav after the Thinker completes text generation.
+/// The talker runs on continuous batching when the properties carry ATTENTION_BACKEND="PA" or a scheduler_config,
+/// else on a stateful infer request.
 class Qwen3OmniSpeechPipeline : public Qwen3OmniTalkerFrameModel {
 public:
     Qwen3OmniSpeechPipeline(const std::filesystem::path& model_dir,
@@ -114,6 +122,8 @@ public:
                             const std::map<std::string, std::string>& device_mapping,
                             const std::string& default_device,
                             const ov::AnyMap& properties);
+
+    ~Qwen3OmniSpeechPipeline() override;
 
     /// @brief Check if all speech models were loaded successfully.
     bool is_available() const {
@@ -195,13 +205,19 @@ private:
     /// @brief TrailingSupply that pulls one token per step off a ThinkerStream (streaming path).
     class StreamingTrailingSupply;
 
+    /// @brief Streams codec frames as audio chunks and assembles the final waveform; shared by both talker loops.
+    class AudioChunker;
+
     Qwen3OmniSpeechConfig m_config;
     bool m_talker_available = false;
 
     // Thinker text embeddings (for embedding TTS special tokens)
     ov::InferRequest m_thinker_text_embeddings;
 
+    /// @brief Stateful talker; empty when the talker runs on continuous batching.
     ov::InferRequest m_talker;
+    /// @brief Talker on continuous batching with a Qwen3OmniTalkerStepHook; null for the stateful talker.
+    std::unique_ptr<Qwen3OmniTalkerContinuousBatching> m_talker_cb;
     ov::InferRequest m_talker_text_embeddings;
     ov::InferRequest m_talker_projections;  // dual-output: text_projection + hidden_projection
     ov::InferRequest m_code_predictor;
@@ -245,6 +261,13 @@ private:
     /// present under `config_dir`), and precomputes constant embeddings. Requires the six
     /// InferRequest members to already be populated.
     void initialize(const std::filesystem::path& config_dir);
+
+    /// @brief Compile the talker as a stateful infer request, or on continuous batching when scheduler_config is set,
+    /// and derive the talker vocab size and suppressed first codes from its logits.
+    void load_talker(const std::shared_ptr<ov::Model>& model,
+                     const std::string& device,
+                     const ov::AnyMap& properties,
+                     const std::optional<SchedulerConfig>& scheduler_config);
 
     /// @brief Resolve speaker name to codec token ID.
     int64_t resolve_speaker_id(const std::string& speaker) const;
@@ -332,6 +355,15 @@ private:
                              SpeechStreamerGuard& streamer_guard,
                              const OmniTalkerSpeechConfig& talker_speech_config,
                              std::chrono::steady_clock::time_point start_time);
+
+    /// @brief The decode loop of run_talker() on continuous batching: one request, one step() per frame, with the
+    /// trailing row of the next frame handed over before each step.
+    /// @param payload The request; codes and the code predictor settings are read and written by the step hook.
+    /// @return False when the trailing supply ran dry because the thinker died.
+    bool run_talker_on_continuous_batching(const std::shared_ptr<Qwen3OmniTalkerPayload>& payload,
+                                           const GenerationConfig& generation_config,
+                                           TrailingSupply& trailing,
+                                           AudioChunker& chunker);
 
     /// @brief Run the CodePredictor mini-loop for one talker step.
     /// Drives the single-step stateful CodePredictor graph num_code_groups-1 times. Sampling and
