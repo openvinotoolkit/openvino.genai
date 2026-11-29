@@ -361,29 +361,21 @@ protected:
         bool stepping_reached = false;
     };
 
-    class GeneratePipeline : public ContinuousBatchingImpl {
+    // A pipeline without a model: it takes requests, but cannot step.
+    template <typename Base>
+    class WithScheduler : public Base {
     public:
-        explicit GeneratePipeline(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler) {
-            m_scheduler = scheduler;
-            m_sampler = std::make_shared<ov::genai::Sampler>();
+        explicit WithScheduler(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler) {
+            this->m_scheduler = scheduler;
+            this->m_sampler = std::make_shared<ov::genai::Sampler>();
         }
 
         size_t awaiting_count() const {
-            return m_awaiting_requests.size();
+            return this->m_awaiting_requests.size();
         }
     };
-
-    class GenerateChild : public ContinuousBatchingForSpeculativeDecodingImpl {
-    public:
-        explicit GenerateChild(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler) {
-            m_scheduler = scheduler;
-            m_sampler = std::make_shared<ov::genai::Sampler>();
-        }
-
-        size_t awaiting_count() const {
-            return m_awaiting_requests.size();
-        }
-    };
+    using GeneratePipeline = WithScheduler<ContinuousBatchingImpl>;
+    using GenerateChild = WithScheduler<ContinuousBatchingForSpeculativeDecodingImpl>;
 
     class SpeculativeGeneratePipeline : public SpeculativeDecodingImpl {
     public:

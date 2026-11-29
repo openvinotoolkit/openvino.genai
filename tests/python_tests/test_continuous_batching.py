@@ -1997,20 +1997,21 @@ def test_cb_generate_discards_its_requests_when_one_is_rejected(
         scheduler_config.max_num_batched_tokens = 4
         rejected = make_config(num_assistant_tokens=4)
         error = "is too small to ever schedule the speculative validation windows"
-    elif rejection == "i32_prompt":
-        rejected = make_config()
-        error = "input_ids must hold i64 token IDs or f32 input embeddings"
     else:
         rejected = make_config()
-        error = "input_ids shape is invalid for creating eagle3 draft input_ids"
+        error = {
+            "i32_prompt": "input_ids must hold i64 token IDs or f32 input embeddings",
+            "rank3_prompt": "input_ids shape is invalid for creating eagle3 draft input_ids",
+        }[rejection]
     pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU", properties=properties)
-    if rejection == "i32_prompt":
+    if rejection in ("i32_prompt", "rank3_prompt"):
         token_ids = pipe.get_tokenizer().encode("test prompt").input_ids
-        inputs = [token_ids, ov.Tensor(token_ids.data.astype(np.int32))]
-    elif rejection == "rank3_prompt":
-        # the prompt length is the second dimension, but Eagle3 takes the draft prompt along the last one
-        token_ids = pipe.get_tokenizer().encode("test prompt").input_ids
-        inputs = [token_ids, ov.Tensor(token_ids.data.reshape(1, -1, 1))]
+        if rejection == "i32_prompt":
+            rejected_ids = token_ids.data.astype(np.int32)
+        else:
+            # the prompt length is the second dimension, but Eagle3 takes the draft prompt along the last one
+            rejected_ids = token_ids.data.reshape(1, -1, 1)
+        inputs = [token_ids, ov.Tensor(rejected_ids)]
 
     with pytest.raises(RuntimeError, match=error):
         pipe.generate(inputs, [make_config(), rejected])
