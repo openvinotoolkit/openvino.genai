@@ -6037,7 +6037,9 @@ class Talker(TalkerBase):
                         Talker constructor.
                         model_dir (os.PathLike): Folder with Qwen3-Omni speech submodels + config.json.
                         device (str): Device to run inference on (e.g., CPU, GPU).
-                        kwargs: Device properties.
+                        kwargs: Device properties. ATTENTION_BACKEND="PA" or a scheduler_config runs the talker
+                            model on continuous batching (PagedAttention) instead of a stateful infer request;
+                            CPU only is validated.
         """
     @typing.overload
     def __init__(self, models_map: collections.abc.Mapping[str, tuple[str, openvino._pyopenvino.Tensor]], config: OmniTalkerSpeechConfig, config_dir_path: os.PathLike | str | bytes, device_mapping: collections.abc.Mapping[str, str], **kwargs) -> None:
@@ -6049,7 +6051,8 @@ class Talker(TalkerBase):
                         config_dir_path (os.PathLike): Folder with config.json and optional generation_config.json.
                         device_mapping (dict[str, str]): Submodel name -> device; entries absent from this map
                             fall back to CPU, while submodels absent from models_map stay unavailable.
-                        kwargs: Device properties.
+                        kwargs: Device properties. ATTENTION_BACKEND="PA" or a scheduler_config runs the talker
+                            model on continuous batching, as in the constructor above.
         """
 class TalkerBase:
     """
@@ -6353,6 +6356,9 @@ class Text2SpeechPipeline:
                     Text2SpeechPipeline class constructor.
                     models_path (os.PathLike): Path to the model file.
                     device (str): Device to run the model on (e.g., CPU, GPU).
+                    kwargs: Device properties. For Qwen3-TTS, ATTENTION_BACKEND="PA" or a scheduler_config runs the talker
+                        with continuous batching (PagedAttention) and batches all texts of one generate() call. The stateful
+                        SDPA talker is the default.
         """
     @typing.overload
     def generate(self, text: str, speaker_embedding: typing.Any = None, generation_config: openvino_genai.py_openvino_genai.SpeechGenerationConfig | None = None, **kwargs) -> Text2SpeechDecodedResults:
