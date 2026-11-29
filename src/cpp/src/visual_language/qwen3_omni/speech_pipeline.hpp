@@ -21,6 +21,7 @@
 #include "openvino/genai/omni/text_source_base.hpp"
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/tensor.hpp"
+#include "visual_language/qwen3_omni/talker_step_hook.hpp"
 #include "visual_language/vlm_config.hpp"
 
 namespace ov::genai {
@@ -92,7 +93,7 @@ ov::Tensor trim_code2wav_waveform(const ov::Tensor& waveform, size_t padded_samp
 
 /// @brief Speech generation pipeline for Qwen3-Omni.
 /// Runs Talker + CodePredictor + Code2Wav after the Thinker completes text generation.
-class Qwen3OmniSpeechPipeline {
+class Qwen3OmniSpeechPipeline : public Qwen3OmniTalkerFrameModel {
 public:
     Qwen3OmniSpeechPipeline(const std::filesystem::path& model_dir,
                             const VLMConfig& config,
@@ -340,12 +341,18 @@ private:
     /// @param first_code The first codec code from talker sampling.
     /// @param cp_temperature Resolved CodePredictor temperature for this call.
     /// @param cp_top_k Resolved CodePredictor top-k for this call.
+    /// @param rng Draws the seed of each CodePredictor step.
     /// @return Pair of (additional_codes, codec_embeddings_sum) where codec_embeddings_sum is the
     ///         first-code embedding plus all step-specific codec embeddings [1, 1, hidden_size].
     std::pair<std::vector<int64_t>, ov::Tensor> predict_codes(const ov::Tensor& talker_hidden_state,
                                                               int64_t first_code,
                                                               float cp_temperature,
-                                                              size_t cp_top_k);
+                                                              size_t cp_top_k,
+                                                              std::mt19937& rng) override;
+
+    const std::vector<int64_t>& talker_suppress_tokens() const override {
+        return m_config.talker_suppress_tokens;
+    }
 
     /// @brief Whether code2wav runs at bucketed frame counts right now, see code2wav_uses_frame_buckets().
     /// Asked again for every decode instead of once at load: with an AUTO device, the execution device
