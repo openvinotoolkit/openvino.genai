@@ -1254,6 +1254,8 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                 has_valid_lm_extra_inputs ? std::make_optional((*lm_extra_inputs_list)[request_id]) : std::nullopt,
                 request_payloads.empty() ? nullptr : request_payloads[request_id]));
         }
+        // A throwing start() must fail the added requests too, so their hook states close the omni bridge.
+        streamer_ptr->start();
     } catch (...) {
         for (size_t request_id = 0; request_id < generations.size(); ++request_id) {
             discard_awaiting_request(request_id);
@@ -1269,7 +1271,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
 
     GenerationHandle& generation = generations.at(0);
 
-    streamer_ptr->start();
     m_sampler->clear_structured_output_compile_times();
     while (has_non_finished_requests()) {
         try {
