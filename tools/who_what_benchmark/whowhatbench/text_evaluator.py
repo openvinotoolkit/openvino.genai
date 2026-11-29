@@ -134,6 +134,14 @@ class TextEvaluator(BaseEvaluator):
     def score(self, model_or_data, gen_answer_fn=None, output_dir="wwb_target", **kwargs):
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
+            # CSV metrics compare overlapping rows by position.
+            for row, (reference_prompt, target_prompt) in enumerate(
+                zip(self.gt_data["prompts"], predictions["prompts"]), start=1
+            ):
+                if reference_prompt != target_prompt:
+                    raise ValueError(
+                        f"Prompt mismatch at data row {row}: reference and target prompts must match in the same order."
+                    )
         else:
             reference_token_ids_path = None
             if isinstance(self.gt_data, pd.DataFrame) and "prompt_input_ids_path" in self.gt_data.columns:
