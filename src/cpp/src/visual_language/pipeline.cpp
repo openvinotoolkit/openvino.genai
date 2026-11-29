@@ -1095,15 +1095,17 @@ private:
             if (last_prompt_token >= 0) {
                 prompt_ids.data<int64_t>()[prompt_size - 1] = last_prompt_token;
             }
-            std::optional<ov::Tensor> ids = prompt_ids;
-            SamplingOverrides overrides;
-            auto state = m_speech_hook->before_add_request(inputs_embeds, ids, overrides, payload);
-            if (ids->get_size() > prompt_size) {
-                cache_state.add_inputs(ov::Tensor(*ids, {0, prompt_size}, {1, ids->get_size()}));
+            StepRequestInputs request{inputs_embeds, prompt_ids, {}, std::nullopt};
+            auto state = m_speech_hook->before_add_request(request, payload);
+            OPENVINO_ASSERT(!request.position_ids, "SDPA step hooks do not support custom prefill position ids");
+            inputs_embeds = request.inputs;
+            const ov::Tensor& ids = *request.prompt_ids;
+            if (ids.get_size() > prompt_size) {
+                cache_state.add_inputs(ov::Tensor(ids, {0, prompt_size}, {1, ids.get_size()}));
             }
-            group = std::make_shared<SequenceGroup>(0, *ids, m_speech_hook->sampling_config(generation_config));
+            group = std::make_shared<SequenceGroup>(0, ids, m_speech_hook->sampling_config(generation_config));
             group->set_step_state(std::move(state));
-            group->set_sampling_overrides(std::move(overrides));
+            group->set_sampling_overrides(std::move(request.sampling_overrides));
         } else {
             group = std::make_shared<SequenceGroup>(0, prompt_ids, generation_config);
         }
