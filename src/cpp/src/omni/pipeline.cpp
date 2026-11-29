@@ -34,7 +34,12 @@ OmniPipeline::OmniPipeline(const std::filesystem::path& models_path,
           if (vlm_config.model_type == VLMModelType::LFM3_OMNI) {
               return std::make_unique<OmniPipelineImpl>(vlm);
           }
-          return std::make_unique<OmniPipelineImpl>(vlm, std::make_shared<Talker>(models_path, device, properties));
+          // These properties pick the thinker's backend; the talker opts into continuous batching only through its own.
+          ov::AnyMap talker_properties = properties;
+          talker_properties.erase("ATTENTION_BACKEND");
+          talker_properties.erase(ov::genai::scheduler_config.name());
+          return std::make_unique<OmniPipelineImpl>(vlm,
+                                                    std::make_shared<Talker>(models_path, device, talker_properties));
       }()) {}
 
 OmniPipeline::OmniPipeline(const std::shared_ptr<VLMPipelineBase>& vlm,
