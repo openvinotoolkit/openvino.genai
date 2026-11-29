@@ -1254,6 +1254,8 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                 has_valid_lm_extra_inputs ? std::make_optional((*lm_extra_inputs_list)[request_id]) : std::nullopt,
                 request_payloads.empty() ? nullptr : request_payloads[request_id]));
         }
+        // The request's hook state owns the bridge now and closes it when the request is removed.
+        omni_streamer.reset();
         // A throwing start() must fail the added requests too, so their hook states close the omni bridge.
         streamer_ptr->start();
     } catch (...) {
@@ -1262,8 +1264,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         }
         throw;
     }
-    // The request's hook state owns the bridge now and closes it when the request is removed.
-    omni_streamer.reset();
     request_payloads.clear();
 
     auto all_requests =
