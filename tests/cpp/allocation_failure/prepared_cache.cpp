@@ -407,36 +407,32 @@ protected:
         return std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_orchestrator(), ov::genai::SchedulerConfig{});
     }
 
-    // Runs generate() for two requests, failing the allocations after the first allocation_index ones, for each
-    // allocation_index up to the first step. make_pipeline gives a StopsAtFirstStep pipeline without requests;
-    // a generate() that fails must leave it without requests.
-    template <typename MakePipeline>
-    void expect_failed_generate_leaves_no_request(const MakePipeline& make_pipeline,
-                                                  const ov::genai::GenerationConfig& config) {
-        ov::Tensor prompt(ov::element::i64, {1, 4});
-        std::iota(prompt.data<int64_t>(), prompt.data<int64_t>() + prompt.get_size(), int64_t{1});
-        const std::vector<ov::Tensor> prompts(2, prompt);
-        const std::vector<ov::genai::GenerationConfig> configs(2, config);
+    // Runs admit(pipeline), failing the allocations after the first allocation_index ones, for each allocation_index
+    // until admit() returns or the pipeline steps. make_pipeline gives a StopsAtFirstStep pipeline without requests;
+    // an admit() that fails must leave it without requests.
+    template <typename MakePipeline, typename Admit>
+    void expect_failed_admission_leaves_no_request(const MakePipeline& make_pipeline, const Admit& admit) {
         size_t failures = 0;
-        bool stepping_reached = false;
-        for (size_t allocation_index = 0; allocation_index < 2048 && !stepping_reached; ++allocation_index) {
+        bool admitted = false;
+        for (size_t allocation_index = 0; allocation_index < 2048 && !admitted; ++allocation_index) {
             SCOPED_TRACE(allocation_index);
             auto pipeline = make_pipeline();
             pipeline->successful_allocations = allocation_index;
             try {
                 // the pipeline starts the budget, this ends it
                 FailAllocation budget_end(std::numeric_limits<size_t>::max());
-                pipeline->generate(prompts, configs, std::monostate{});
+                admit(*pipeline);
+                admitted = true;
             } catch (const std::bad_alloc&) {
                 ++failures;
             } catch (const SteppingReached&) {
             }
-            stepping_reached = pipeline->stepping_reached;
-            if (!stepping_reached) {
+            admitted |= pipeline->stepping_reached;
+            if (!admitted) {
                 ASSERT_EQ(pipeline->awaiting_count(), 0u);
             }
         }
-        EXPECT_TRUE(stepping_reached);
+        EXPECT_TRUE(admitted);
         EXPECT_GT(failures, 0u);
     }
 
@@ -743,28 +739,45 @@ TEST_P(PreparedCacheAllocationFailure, MtpPairedAdmissionRollsBackAcrossInjected
     }
 }
 
-TEST_P(PreparedCacheAllocationFailure, FailedGenerateLeavesNoRequestAcrossInjectedAllocationFailures) {
+TEST_P(PreparedCacheAllocationFailure, FailedAdmissionLeavesNoRequestAcrossInjectedAllocationFailures) {
     ov::genai::GenerationConfig config;
     config.max_new_tokens = 8;
     config.set_eos_token_id(0);
+    ov::Tensor prompt(ov::element::i64, {1, 4});
+    std::iota(prompt.data<int64_t>(), prompt.data<int64_t>() + prompt.get_size(), int64_t{1});
+    // a failed generate() of two requests could leave the first one queued
+    const auto run_generate = [&](auto& pipeline) {
+        const std::vector<ov::Tensor> prompts(2, prompt);
+        const std::vector<ov::genai::GenerationConfig> configs(2, config);
+        pipeline.generate(prompts, configs, std::monostate{});
+    };
+    // a failed add_request() of a speculative pipeline could leave the draft request queued
+    const auto run_add_request = [&](auto& pipeline) {
+        const auto handle = pipeline.add_request(0, prompt, config);
+        // the budget ends here: releasing the handle and the queued request is not under test
+        allocations_remaining = std::numeric_limits<size_t>::max();
+    };
+    const auto make_speculative_pipeline = [this] {
+        return std::make_shared<StopsAtFirstStep<SpeculativeGeneratePipeline>>(
+            std::make_shared<GenerateChild>(make_scheduler()),
+            std::make_shared<GenerateChild>(make_scheduler()));
+    };
     {
-        SCOPED_TRACE("continuous batching");
-        expect_failed_generate_leaves_no_request(
+        SCOPED_TRACE("continuous batching generate()");
+        expect_failed_admission_leaves_no_request(
             [this] {
                 return std::make_shared<StopsAtFirstStep<GeneratePipeline>>(make_scheduler());
             },
-            config);
+            run_generate);
+    }
+    config.num_assistant_tokens = 4;
+    {
+        SCOPED_TRACE("speculative decoding generate()");
+        expect_failed_admission_leaves_no_request(make_speculative_pipeline, run_generate);
     }
     {
-        SCOPED_TRACE("speculative decoding");
-        config.num_assistant_tokens = 4;
-        expect_failed_generate_leaves_no_request(
-            [this] {
-                return std::make_shared<StopsAtFirstStep<SpeculativeGeneratePipeline>>(
-                    std::make_shared<GenerateChild>(make_scheduler()),
-                    std::make_shared<GenerateChild>(make_scheduler()));
-            },
-            config);
+        SCOPED_TRACE("speculative decoding add_request()");
+        expect_failed_admission_leaves_no_request(make_speculative_pipeline, run_add_request);
     }
 }
 
