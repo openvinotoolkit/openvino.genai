@@ -8,13 +8,25 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <vector>
 
+#include "continuous_batching/pipeline_impl.hpp"
+#include "continuous_batching/scheduler.hpp"
 #include "continuous_batching/step_hook.hpp"
+#include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "openvino/genai/omni/streamer_base.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
+#include "utils.hpp"
 
 using namespace ov::genai;
 
@@ -43,7 +55,7 @@ public:
         }
         recorded.prompt_length = data.at(omni_stream::prompt_length.name()).as<size_t>();
         writes.push_back(recorded);
-        return status;
+        return writes.size() > running_writes ? status : StreamingStatus::RUNNING;
     }
 
     void end() override {
@@ -72,6 +84,8 @@ public:
 
     std::vector<RecordedWrite> writes;
     StreamingStatus status = StreamingStatus::RUNNING;
+    // How many writes return RUNNING before status is returned.
+    size_t running_writes = 0;
     bool throw_on_write = false;
     size_t num_ends = 0;
     size_t num_abandons = 0;
@@ -380,4 +394,256 @@ TEST_F(TestOmniStreamerStepHook, throwing_write_fails_only_its_request) {
     EXPECT_EQ(failing.streamer->num_ends, 0u);
 }
 
+// Greedy always picks 7; 0 is never the argmax, so only max_new_tokens or the omni streamer ends a request.
+const std::vector<float> LOGITS_ROW{0, 0, 0, 0, 0, 0, 0.5f, 1};
+const std::vector<int64_t> PIPELINE_PROMPT{1, 2, 3};
+constexpr int64_t SAMPLED_TOKEN = 7;
+constexpr size_t MAX_NEW_TOKENS = 4;
+
+GenerationConfig make_config() {
+    auto config = utils::get_greedy_config();
+    config.max_new_tokens = MAX_NEW_TOKENS;
+    config.eos_token_id = 0;
+    config.stop_token_ids = {0};
+    return config;
+}
+
+ov::Tensor prompt_tensor() {
+    ov::Tensor tensor(ov::element::i64, {1, PIPELINE_PROMPT.size()});
+    std::copy(PIPELINE_PROMPT.begin(), PIPELINE_PROMPT.end(), tensor.data<int64_t>());
+    return tensor;
+}
+
+class PassiveStepHook : public IStepHook {
+public:
+    std::unique_ptr<StepRequestState> before_add_request(StepRequestInputs&,
+                                                         const std::shared_ptr<StepRequestPayload>&) override {
+        return nullptr;
+    }
+    void after_remove_request(StepRequestState&, GenerationStatus) override {}
+    std::vector<RequestOutcome> after_sampling(const std::vector<SequenceGroup::Ptr>& requests) override {
+        return std::vector<RequestOutcome>(requests.size());
+    }
+};
+
 }  // namespace
+
+class TestOmniStreamerStepHookPipeline : public ::testing::Test, public ContinuousBatchingPipeline {
+protected:
+    class PipelineTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
+    public:
+        explicit PipelineTestInstance(const std::shared_ptr<IStepHook>& step_hook = nullptr) {
+            SchedulerConfig scheduler_config;
+            scheduler_config.num_kv_blocks = 16;
+            scheduler_config.max_num_batched_tokens = 16;
+            scheduler_config.max_num_seqs = 4;
+            m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, 4, 1),
+                                                                        scheduler_config);
+            m_sampler = std::make_shared<Sampler>();
+            const auto request = ov::Core().compile_model(make_model(), "CPU").create_infer_request();
+            m_model_runner = std::make_shared<ModelRunner>(request, 4, 1);
+            if (step_hook) {
+                set_step_hook(step_hook);
+            }
+        }
+
+        ~PipelineTestInstance() override {
+            drop_requests();
+        }
+
+        GenerationHandle add(std::shared_ptr<StepRequestPayload> step_payload) {
+            return _add_request(0, prompt_tensor(), make_config(), std::nullopt, std::nullopt, std::move(step_payload));
+        }
+
+        bool has_step_hook() const {
+            return m_step_hook != nullptr;
+        }
+
+    private:
+        // Both hidden outputs carry the fed token's id, so a test can tell which rows reached the streamer.
+        static std::shared_ptr<ov::Model> make_model() {
+            ov::ParameterVector parameters;
+            const auto add_input = [&parameters](const std::string& name,
+                                                 const ov::element::Type& type,
+                                                 const ov::PartialShape& shape) {
+                auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
+                parameter->output(0).get_tensor().set_names({name});
+                parameters.push_back(parameter);
+            };
+            add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+            add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+            add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
+            add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+            add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
+            add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+            add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+
+            const auto ids = std::make_shared<ov::op::v0::Convert>(parameters[0], ov::element::f32);
+            const auto column_shape = ov::op::v0::Constant::create(ov::element::i64, {3}, {-1, 1, 1});
+            const auto hidden = std::make_shared<ov::op::v1::Reshape>(ids, column_shape, false);
+            hidden->output(0).get_tensor().set_names({"hidden_states"});
+            const auto intermediate = std::make_shared<ov::op::v1::Reshape>(ids, column_shape, false);
+            intermediate->output(0).get_tensor().set_names({"intermediate_hidden_states"});
+            const auto zeros = ov::op::v0::Constant::create(ov::element::f32, {1, 1, LOGITS_ROW.size()}, {0.0f});
+            const auto bias = ov::op::v0::Constant::create(ov::element::f32, {1, 1, LOGITS_ROW.size()}, LOGITS_ROW);
+            const auto logits =
+                std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(hidden, zeros), bias);
+            logits->output(0).get_tensor().set_names({"logits"});
+            return std::make_shared<ov::Model>(ov::OutputVector{logits, hidden, intermediate}, parameters);
+        }
+    };
+
+    static std::vector<int64_t> expected_tokens(size_t num_generated) {
+        std::vector<int64_t> tokens = PIPELINE_PROMPT;
+        tokens.insert(tokens.end(), num_generated, SAMPLED_TOKEN);
+        return tokens;
+    }
+
+    // The last generated token is never fed back, so it has no row.
+    static std::vector<float> expected_rows(size_t num_generated) {
+        std::vector<float> rows(PIPELINE_PROMPT.begin(), PIPELINE_PROMPT.end());
+        rows.insert(rows.end(), num_generated - 1, static_cast<float>(SAMPLED_TOKEN));
+        return rows;
+    }
+
+    std::vector<EncodedGenerationResult> generate(PipelineTestInstance& pipeline) {
+        return pipeline.generate_with_omni_streamer({prompt_tensor()}, {make_config()}, std::monostate{}, streamer);
+    }
+
+    std::shared_ptr<RecordingStreamer> streamer = std::make_shared<RecordingStreamer>();
+};
+
+TEST_F(TestOmniStreamerStepHookPipeline, generate_streams_every_token_and_ends) {
+    PipelineTestInstance pipeline;
+    const auto results = generate(pipeline);
+
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].m_status, GenerationStatus::FINISHED);
+    EXPECT_EQ(results[0].m_generation_ids[0], std::vector<int64_t>(MAX_NEW_TOKENS, SAMPLED_TOKEN));
+    EXPECT_EQ(streamer->all_tokens(), expected_tokens(MAX_NEW_TOKENS));
+    EXPECT_EQ(streamer->all_hidden_rows(), expected_rows(MAX_NEW_TOKENS));
+    EXPECT_EQ(streamer->writes.front().prompt_length, PIPELINE_PROMPT.size());
+    EXPECT_EQ(streamer->num_ends, 1u);
+    EXPECT_EQ(streamer->num_abandons, 0u);
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, generate_without_omni_streamer_installs_no_hook) {
+    PipelineTestInstance pipeline;
+    const auto results = pipeline.generate({prompt_tensor()}, {make_config()}, std::monostate{});
+
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].m_generation_ids[0].size(), MAX_NEW_TOKENS);
+    EXPECT_FALSE(pipeline.has_step_hook());
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, rejects_other_step_work_and_abandons_the_streamer) {
+    PipelineTestInstance pipeline(std::make_shared<PassiveStepHook>());
+
+    EXPECT_THROW(generate(pipeline), ov::Exception);
+    EXPECT_EQ(streamer->num_abandons, 1u);
+    EXPECT_EQ(streamer->num_ends, 0u);
+    EXPECT_TRUE(streamer->writes.empty());
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, rejects_step_payloads_and_abandons_the_streamer) {
+    PipelineTestInstance pipeline;
+
+    EXPECT_THROW(pipeline.generate_with_omni_streamer({prompt_tensor()},
+                                                      {make_config()},
+                                                      std::monostate{},
+                                                      streamer,
+                                                      std::nullopt,
+                                                      std::nullopt,
+                                                      std::nullopt,
+                                                      {std::make_shared<StepRequestPayload>()}),
+                 ov::Exception);
+    EXPECT_EQ(streamer->num_abandons, 1u);
+    EXPECT_FALSE(pipeline.has_step_hook());
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, rejects_a_batch_and_abandons_the_streamer) {
+    PipelineTestInstance pipeline;
+
+    EXPECT_THROW(pipeline.generate_with_omni_streamer({prompt_tensor(), prompt_tensor()},
+                                                      {make_config(), make_config()},
+                                                      std::monostate{},
+                                                      streamer),
+                 ov::Exception);
+    EXPECT_EQ(streamer->num_abandons, 1u);
+    EXPECT_FALSE(pipeline.has_step_hook());
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, added_request_streams_through_installed_hook) {
+    PipelineTestInstance pipeline(std::make_shared<OmniStreamerStepHook>());
+    const auto handle = pipeline.add(std::make_shared<OmniStreamerPayload>(streamer));
+    while (pipeline.has_non_finished_requests()) {
+        pipeline.step();
+    }
+
+    EXPECT_EQ(handle->get_status(), GenerationStatus::FINISHED);
+    EXPECT_EQ(streamer->all_tokens(), expected_tokens(MAX_NEW_TOKENS));
+    EXPECT_EQ(streamer->all_hidden_rows(), expected_rows(MAX_NEW_TOKENS));
+    EXPECT_EQ(streamer->num_ends, 1u);
+    EXPECT_EQ(streamer->num_abandons, 0u);
+}
+
+struct PipelineStatusCase {
+    StreamingStatus streamer_status;
+    GenerationStatus request_status;
+    GenerationFinishReason finish_reason;
+    bool abandons;
+};
+
+class TestOmniStreamerStepHookPipelineStatus : public TestOmniStreamerStepHookPipeline,
+                                               public ::testing::WithParamInterface<PipelineStatusCase> {
+protected:
+    // The status comes with the second write, after two generated tokens.
+    void SetUp() override {
+        streamer->status = GetParam().streamer_status;
+        streamer->running_writes = 1;
+    }
+
+    void expect_streamer_outcome() const {
+        const auto& param = GetParam();
+        EXPECT_EQ(streamer->all_tokens(), expected_tokens(2));
+        EXPECT_EQ(streamer->all_hidden_rows(), expected_rows(2));
+        EXPECT_EQ(streamer->num_abandons, param.abandons ? 1u : 0u);
+        EXPECT_EQ(streamer->num_ends, param.abandons ? 0u : 1u);
+    }
+};
+
+TEST_P(TestOmniStreamerStepHookPipelineStatus, generate_applies_streamer_status) {
+    const auto& param = GetParam();
+    PipelineTestInstance pipeline;
+    const auto results = generate(pipeline);
+
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].m_status, param.request_status);
+    if (param.request_status == GenerationStatus::STOP) {
+        ASSERT_EQ(results[0].m_finish_reasons.size(), 1u);
+        EXPECT_EQ(results[0].m_finish_reasons[0], param.finish_reason);
+    }
+    expect_streamer_outcome();
+}
+
+TEST_P(TestOmniStreamerStepHookPipelineStatus, step_applies_streamer_status) {
+    PipelineTestInstance pipeline(std::make_shared<OmniStreamerStepHook>());
+    const auto handle = pipeline.add(std::make_shared<OmniStreamerPayload>(streamer));
+    while (pipeline.has_non_finished_requests()) {
+        pipeline.step();
+    }
+
+    EXPECT_EQ(handle->get_status(), GetParam().request_status);
+    expect_streamer_outcome();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OmniStreamerStepHook,
+    TestOmniStreamerStepHookPipelineStatus,
+    ::testing::Values(
+        PipelineStatusCase{StreamingStatus::STOP, GenerationStatus::STOP, GenerationFinishReason::STOP, false},
+        PipelineStatusCase{StreamingStatus::TOOL_CALL_STOP,
+                           GenerationStatus::STOP,
+                           GenerationFinishReason::TOOL_CALL,
+                           false},
+        PipelineStatusCase{StreamingStatus::CANCEL, GenerationStatus::CANCEL, GenerationFinishReason::NONE, true}));
