@@ -95,7 +95,10 @@ Text2SpeechPipeline::Text2SpeechPipeline(const std::filesystem::path& root_dir,
         // SDPA stays the default; PagedAttention runs only on request and fails loudly instead of falling back.
         const auto properties_without_backend = utils::extract_attention_backend(properties).first;
         if (utils::explicitly_requires_paged_attention(properties)) {
-            m_impl = std::make_shared<Qwen3TTSContinuousBatchingImpl>(root_dir, device, properties_without_backend, tokenizer);
+            m_impl = std::make_shared<Qwen3TTSContinuousBatchingImpl>(root_dir,
+                                                                      device,
+                                                                      properties_without_backend,
+                                                                      tokenizer);
         } else {
             m_impl = std::make_shared<Qwen3TTSImpl>(root_dir, device, properties_without_backend, tokenizer);
         }
