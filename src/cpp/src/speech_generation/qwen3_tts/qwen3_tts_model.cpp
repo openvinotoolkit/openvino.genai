@@ -239,10 +239,10 @@ Qwen3TTSResolvedInputs resolve_qwen3_tts_inputs(Qwen3TTSCodecEngine& engine,
 
         for (const auto& text : texts) {
             auto prefill = engine.build_voice_clone_prefill(text,
-                                                           generation_config.ref_text,
-                                                           effective_speaker_embedding,
-                                                           resolved_ref_code,
-                                                           generation_config);
+                                                            generation_config.ref_text,
+                                                            effective_speaker_embedding,
+                                                            resolved_ref_code,
+                                                            generation_config);
             inputs.texts.push_back({std::move(prefill.prefill), std::move(prefill.ref_codec_ids)});
         }
         return inputs;
@@ -255,8 +255,12 @@ Qwen3TTSResolvedInputs resolve_qwen3_tts_inputs(Qwen3TTSCodecEngine& engine,
         auto tokenization_end = std::chrono::steady_clock::now();
         inputs.tokenization_durations.emplace_back(PerfMetrics::get_microsec(tokenization_end - tokenization_start));
 
-        auto prefill = engine.build_prefill(input.input_ids, effective_speaker_embedding, generation_config,
-                                            language, speaker, base_model);
+        auto prefill = engine.build_prefill(input.input_ids,
+                                            effective_speaker_embedding,
+                                            generation_config,
+                                            language,
+                                            speaker,
+                                            base_model);
         inputs.texts.push_back({std::move(prefill), ov::Tensor{}});
     }
     return inputs;

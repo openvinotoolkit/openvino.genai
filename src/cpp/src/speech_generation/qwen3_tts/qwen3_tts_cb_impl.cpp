@@ -17,8 +17,8 @@ namespace ov::genai {
 
 namespace {
 
-// The talker request of one text. Qwen3TTSStepHook ends it on codec EOS and at its frame cap, so the core limit only has
-// to leave room for the frame sampled at the cap.
+// The talker request of one text. Qwen3TTSStepHook ends it on codec EOS and at its frame cap, so the core limit only
+// has to leave room for the frame sampled at the cap.
 GenerationConfig make_talker_config(const SpeechGenerationConfig& config) {
     GenerationConfig talker_config = config;
     size_t max_new_tokens = config.get_max_new_tokens();
@@ -78,8 +78,9 @@ Text2SpeechDecodedResults Qwen3TTSContinuousBatchingImpl::generate(const std::ve
         // The hook sets the same prefill again; the core only needs its length here.
         talker_inputs.push_back(text.prefill.talker_prefill);
         talker_prefill_tokens += static_cast<int64_t>(text.prefill.talker_prefill.get_shape()[1]);
-        payloads.push_back(
-            std::make_shared<Qwen3TTSPayload>(std::move(text.prefill), generation_config, std::move(text.ref_codec_ids)));
+        payloads.push_back(std::make_shared<Qwen3TTSPayload>(std::move(text.prefill),
+                                                             generation_config,
+                                                             std::move(text.ref_codec_ids)));
     }
 
     m_talker->generate_with_omni_streamer(talker_inputs,
