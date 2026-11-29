@@ -43,9 +43,7 @@ public:
         return m_models->config();
     }
 
-    std::unique_ptr<StepRequestState> before_add_request(ov::Tensor& inputs_embeds,
-                                                         std::optional<ov::Tensor>& prompt_ids,
-                                                         SamplingOverrides& sampling_overrides,
+    std::unique_ptr<StepRequestState> before_add_request(StepRequestInputs& request,
                                                          const std::shared_ptr<StepRequestPayload>& payload) override;
     void after_remove_request(StepRequestState& state,
                               const SequenceGroup::Ptr& request,

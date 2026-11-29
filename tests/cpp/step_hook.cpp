@@ -115,16 +115,15 @@ public:
     using Outcomes = std::function<std::vector<RequestOutcome>(const Requests&)>;
 
     std::unique_ptr<StepRequestState> before_add_request(
-        ov::Tensor&,
-        std::optional<ov::Tensor>&,
-        SamplingOverrides& sampling_overrides,
+        StepRequestInputs& request,
         const std::shared_ptr<StepRequestPayload>& step_payload) override {
         created_payloads.push_back(step_payload);
         const auto payload = std::dynamic_pointer_cast<Payload>(step_payload);
         if (decline || !payload) {
             return nullptr;
         }
-        sampling_overrides = overrides;
+        request.sampling_overrides = overrides;
+        request.position_ids = prefill_position_ids;
         return std::make_unique<CountedState>(payload->tag, destroyed);
     }
 
@@ -157,6 +156,7 @@ public:
 
     bool decline = false;
     SamplingOverrides overrides;
+    std::optional<ov::Tensor> prefill_position_ids;
     Outcomes outcomes;
     GenerationStatus failing_status = GenerationStatus::RUNNING;
     std::exception_ptr remove_failure;
@@ -467,6 +467,17 @@ TEST_F(CBStepHookAddRequestTest, request_without_payload_gets_no_state) {
 
     ASSERT_EQ(pipeline.awaiting().size(), 1);
     EXPECT_EQ(pipeline.awaiting().front()->get_step_state(), nullptr);
+}
+
+TEST_F(CBStepHookAddRequestTest, rejects_prefill_positions_on_token_pipeline) {
+    PipelineTestInstance pipeline(hook);
+    hook->prefill_position_ids = token_tensor({0}, {1, 1});
+
+    expect_ov_failure_mentioning(capture_failure([&pipeline, this] {
+                                     pipeline.add(0, {1}, make_config(4), payload(1));
+                                 }),
+                                 "only an embeddings pipeline takes");
+    EXPECT_TRUE(pipeline.awaiting().empty());
 }
 
 TEST_F(CBStepHookAddRequestTest, overrides_from_hook_reach_sampler) {
@@ -1446,3 +1457,272 @@ TEST_F(CBStepHookFailureTest, generate_rejects_payload_count_mismatch) {
                                  "one step payload per request");
     EXPECT_TRUE(hook->remove_calls.empty());
 }
+
+namespace {
+
+ov::Tensor f32_tensor(const std::vector<float>& values, const ov::Shape& shape) {
+    ov::Tensor tensor(ov::element::f32, shape);
+    std::copy(values.begin(), values.end(), tensor.data<float>());
+    return tensor;
+}
+
+std::vector<int64_t> tensor_values(const ov::Tensor& tensor) {
+    const auto* data = tensor.data<const int64_t>();
+    return {data, data + tensor.get_size()};
+}
+
+// The rows of M-RoPE position ids differ, so a test can tell them apart.
+ov::Tensor position_tensor(const std::vector<int64_t>& positions, bool mrope) {
+    if (!mrope) {
+        return token_tensor(positions, {1, positions.size()});
+    }
+    std::vector<int64_t> rows;
+    for (int64_t row = 0; row < 3; ++row) {
+        for (const auto position : positions) {
+            rows.push_back(position + 100 * row);
+        }
+    }
+    return token_tensor(rows, {3, 1, positions.size()});
+}
+
+}  // namespace
+
+class CBStepHookEmbeddingsBase : public CBStepHookTest {
+protected:
+    // The EMBEDDINGS constructor's setup with a null inputs embedder, on a model that is already PA-shaped.
+    class EmbeddingsPipelineTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
+    public:
+        EmbeddingsPipelineTestInstance(bool mrope, const std::string& hidden_output_name) {
+            SchedulerConfig scheduler_config;
+            scheduler_config.num_kv_blocks = 16;
+            scheduler_config.max_num_batched_tokens = 16;
+            scheduler_config.max_num_seqs = 4;
+            m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, 4, 1),
+                                                                        scheduler_config);
+            m_sampler = std::make_shared<Sampler>();
+            const auto request =
+                ov::Core().compile_model(make_model(mrope, hidden_output_name), "CPU").create_infer_request();
+            m_model_runner = std::make_shared<ModelRunner>(request, 4, 1);
+            _init_embeddings_inputs();
+        }
+
+        ~EmbeddingsPipelineTestInstance() override {
+            drop_requests();
+        }
+
+        GenerationHandle add(uint64_t request_id,
+                             const std::vector<float>& prompt_embeds,
+                             const GenerationConfig& config,
+                             std::shared_ptr<StepRequestPayload> step_payload = nullptr) {
+            return m_handles.emplace_back(_add_request(request_id,
+                                                       f32_tensor(prompt_embeds, {1, prompt_embeds.size(), 1}),
+                                                       config,
+                                                       std::nullopt,
+                                                       std::nullopt,
+                                                       std::move(step_payload)));
+        }
+
+        std::vector<int64_t> last_position_ids() {
+            return tensor_values(m_model_runner->get_infer_request().get_tensor("position_ids"));
+        }
+
+        const std::vector<SequenceGroup::Ptr>& requests() const {
+            return m_requests;
+        }
+
+        const std::vector<SequenceGroup::Ptr>& awaiting() const {
+            return m_awaiting_requests;
+        }
+
+    private:
+        // Hidden size 1: the hidden row of a token is its input embedding, and the logits are LOGITS_ROW.
+        static std::shared_ptr<ov::Model> make_model(bool mrope, const std::string& hidden_output_name) {
+            ov::ParameterVector parameters;
+            const auto add_input =
+                [&parameters](const std::string& name, const ov::element::Type& type, const ov::PartialShape& shape) {
+                    auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
+                    parameter->output(0).get_tensor().set_names({name});
+                    parameters.push_back(parameter);
+                };
+            add_input("inputs_embeds", ov::element::f32, ov::PartialShape{-1, 1});
+            add_input("position_ids", ov::element::i64, mrope ? ov::PartialShape{3, -1} : ov::PartialShape::dynamic(1));
+            add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
+            add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+            add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
+            add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+            add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+
+            const auto column =
+                std::make_shared<ov::op::v1::Reshape>(parameters[0],
+                                                      ov::op::v0::Constant::create(ov::element::i64, {3}, {-1, 1, 1}),
+                                                      false);
+            const auto zeros = ov::op::v0::Constant::create(ov::element::f32, {1, 1, LOGITS_ROW.size()}, {0.0f});
+            const auto bias = ov::op::v0::Constant::create(ov::element::f32, {1, 1, LOGITS_ROW.size()}, LOGITS_ROW);
+            const auto logits =
+                std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(column, zeros), bias);
+            logits->output(0).get_tensor().set_names({"logits"});
+            if (hidden_output_name.empty()) {
+                return std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
+            }
+            column->output(0).get_tensor().set_names({hidden_output_name});
+            return std::make_shared<ov::Model>(ov::OutputVector{logits, column}, parameters);
+        }
+
+        std::vector<GenerationHandle> m_handles;
+    };
+};
+
+TEST_F(CBStepHookEmbeddingsBase, set_step_hook_needs_a_hidden_output) {
+    EmbeddingsPipelineTestInstance pipeline(false, "");
+
+    expect_ov_failure_mentioning(capture_failure([this, &pipeline] {
+                                     pipeline.set_step_hook(hook);
+                                 }),
+                                 "neither a hidden_states nor a last_hidden_state output");
+}
+
+class CBStepHookEmbeddingsTest : public CBStepHookEmbeddingsBase, public testing::WithParamInterface<bool> {
+protected:
+    void SetUp() override {
+        pipeline.set_step_hook(hook);
+    }
+
+    // The next input of step k is embedding 10 + k at position 7 + k, so each step shows which outcome it ran.
+    FakeStepHook::Outcomes next_inputs() const {
+        return [this](const FakeStepHook::Requests& requests) {
+            const auto step = static_cast<int64_t>(hook->after_sampling_calls.size());
+            std::vector<IStepHook::RequestOutcome> outcomes(requests.size());
+            for (auto& outcome : outcomes) {
+                outcome.next_embedding = f32_tensor({10.0f + step}, {1, 1, 1});
+                outcome.position_ids = position_tensor({7 + step}, GetParam());
+            }
+            return outcomes;
+        };
+    }
+
+    EmbeddingsPipelineTestInstance pipeline{GetParam(), "last_hidden_state"};
+};
+
+TEST_P(CBStepHookEmbeddingsTest, hook_drives_prefill_and_generation) {
+    const auto prefill_positions = position_tensor({3, 4}, GetParam());
+    hook->prefill_position_ids = prefill_positions;
+    hook->outcomes = next_inputs();
+    const auto handle = pipeline.add(0, {1.0f, 2.0f}, make_config(3), payload(1));
+    const auto sequence = pipeline.awaiting().front()->get_sequences().front();
+
+    pipeline.step();
+    EXPECT_EQ(pipeline.last_position_ids(), tensor_values(prefill_positions));
+    EXPECT_EQ(last_hidden_value(sequence), 2.0f);
+
+    pipeline.step();
+    EXPECT_EQ(pipeline.last_position_ids(), tensor_values(position_tensor({8}, GetParam())));
+    EXPECT_EQ(last_hidden_value(sequence), 11.0f);
+
+    pipeline.step();
+    EXPECT_EQ(pipeline.last_position_ids(), tensor_values(position_tensor({9}, GetParam())));
+    EXPECT_EQ(last_hidden_value(sequence), 12.0f);
+
+    EXPECT_EQ(sequence->get_generated_ids(), TokenIds({7, 7, 7}));
+    EXPECT_EQ(handle->get_status(), GenerationStatus::FINISHED);
+}
+
+TEST_P(CBStepHookEmbeddingsTest, rejects_prefill_positions_of_other_length) {
+    hook->prefill_position_ids = position_tensor({3, 4, 5}, GetParam());
+
+    expect_ov_failure_mentioning(capture_failure([this] {
+                                     pipeline.add(0, {1.0f, 2.0f}, make_config(3), payload(1));
+                                 }),
+                                 "Prefill position ids of request 0 cover 3 tokens, but the prompt has 2");
+    EXPECT_TRUE(pipeline.awaiting().empty());
+}
+
+TEST_P(CBStepHookEmbeddingsTest, rejects_prefill_positions_of_wrong_type) {
+    ov::Tensor positions(ov::element::i32, {1, 2});
+    hook->prefill_position_ids = positions;
+
+    expect_ov_failure_mentioning(capture_failure([this] {
+                                     pipeline.add(0, {1.0f, 2.0f}, make_config(3), payload(1));
+                                 }),
+                                 "Prefill position ids of request 0 must be i64 [1, n] or [3, 1, n]");
+    EXPECT_TRUE(pipeline.awaiting().empty());
+}
+
+TEST_P(CBStepHookEmbeddingsTest, rejects_missing_prefill_positions) {
+    expect_ov_failure_mentioning(capture_failure([this] {
+                                     pipeline.add(0, {1.0f}, make_config(3), payload(1));
+                                 }),
+                                 "Request 0 needs prefill position ids from the step hook");
+    EXPECT_TRUE(pipeline.awaiting().empty());
+}
+
+TEST_P(CBStepHookEmbeddingsTest, rejects_request_without_hook_state) {
+    expect_ov_failure_mentioning(capture_failure([this] {
+                                     pipeline.add(0, {1.0f}, make_config(3));
+                                 }),
+                                 "Request 0 needs a step hook state");
+    EXPECT_TRUE(pipeline.awaiting().empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(StepHook,
+                         CBStepHookEmbeddingsTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "mrope" : "flat";
+                         });
+
+namespace {
+
+struct MissingNextInputCase {
+    std::string name;
+    bool mrope;
+    bool drop_embedding;
+};
+
+}  // namespace
+
+class CBStepHookMissingNextInputTest : public CBStepHookEmbeddingsBase,
+                                       public testing::WithParamInterface<MissingNextInputCase> {};
+
+TEST_P(CBStepHookMissingNextInputTest, fails_only_that_request) {
+    const auto& param = GetParam();
+    EmbeddingsPipelineTestInstance pipeline(param.mrope, "last_hidden_state");
+    pipeline.set_step_hook(hook);
+    hook->prefill_position_ids = position_tensor({0}, param.mrope);
+    hook->outcomes = [&param](const FakeStepHook::Requests& requests) {
+        std::vector<IStepHook::RequestOutcome> outcomes(requests.size());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            outcomes[i].next_embedding = f32_tensor({5.0f}, {1, 1, 1});
+            outcomes[i].position_ids = position_tensor({1}, param.mrope);
+            if (requests[i]->get_request_id() == 0) {
+                param.drop_embedding ? outcomes[i].next_embedding.reset() : outcomes[i].position_ids.reset();
+            }
+        }
+        return outcomes;
+    };
+    const auto failed_handle = pipeline.add(0, {1.0f}, make_config(3), payload(1));
+    const auto other_handle = pipeline.add(1, {2.0f}, make_config(2), payload(2));
+
+    EXPECT_NO_THROW(pipeline.step());
+
+    EXPECT_EQ(failed_handle->get_status(), GenerationStatus::FAILED);
+    expect_ov_failure_mentioning(capture_failure([&failed_handle] {
+                                     std::ignore = failed_handle->read_all();
+                                 }),
+                                 "Request 0 goes on but its step hook outcome lacks next_embedding or position_ids");
+    ASSERT_EQ(pipeline.requests().size(), 1);
+    EXPECT_EQ(pipeline.requests().front()->get_request_id(), 1);
+
+    pipeline.step();
+
+    EXPECT_EQ(other_handle->get_status(), GenerationStatus::FINISHED);
+}
+
+INSTANTIATE_TEST_SUITE_P(StepHook,
+                         CBStepHookMissingNextInputTest,
+                         testing::Values(MissingNextInputCase{"no_embedding_flat", false, true},
+                                         MissingNextInputCase{"no_position_ids_flat", false, false},
+                                         MissingNextInputCase{"no_embedding_mrope", true, true},
+                                         MissingNextInputCase{"no_position_ids_mrope", true, false}),
+                         [](const testing::TestParamInfo<MissingNextInputCase>& info) {
+                             return info.param.name;
+                         });

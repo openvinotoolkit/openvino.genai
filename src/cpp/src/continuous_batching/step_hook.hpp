@@ -24,6 +24,18 @@ public:
     virtual void finish_generation(EncodedGenerationResult&) {}
 };
 
+/// @brief The request add_request() builds; before_add_request() may change it.
+struct StepRequestInputs {
+    /// @brief Embeddings [1, n, hidden_size] or token ids; the hook may replace it.
+    ov::Tensor inputs;
+    /// @brief Appended prompt rows must also extend it.
+    std::optional<ov::Tensor> prompt_ids;
+    /// @brief Output: sampling rules of this request only, a forced token among them.
+    SamplingOverrides sampling_overrides;
+    /// @brief Output: prefill position ids, i64 [1, n] or M-RoPE [3, 1, n]; required without an inputs embedder.
+    std::optional<ov::Tensor> position_ids;
+};
+
 /// @brief Model-specific work inside a continuous batching step, for models whose next input is not always the
 /// embedding of a sampled token: LFM3-Omni feeds back speech frames.
 class IStepHook {
@@ -39,7 +51,8 @@ public:
     struct RequestOutcome {
         /// @brief Next input [1, 1, hidden_size] instead of the sampled token's embedding.
         std::optional<ov::Tensor> next_embedding;
-        /// @brief Position ids of that input, copied; computed by the inputs embedder when absent.
+        /// @brief Position ids of that input, copied; computed by the inputs embedder when absent. Without an inputs
+        /// embedder a request that goes on must return both this and next_embedding.
         std::optional<ov::Tensor> position_ids;
         /// @brief Ends the request in this step; must come without a next input.
         std::optional<Ending> ending;
@@ -49,15 +62,12 @@ public:
 
     virtual ~IStepHook() = default;
 
-    /// @brief Called by add_request() on the caller's thread, before the request is built. inputs are embeddings
-    /// [1, n, hidden_size] or token ids; appended prompt rows must also extend prompt_ids.
-    /// @param sampling_overrides Output: sampling rules of this request only, a forced token among them.
+    /// @brief Called by add_request() on the caller's thread, before the request is built.
+    /// @param request The request add_request() builds; the hook may change it.
     /// @param payload May be null.
     /// @return The state of a request the hook takes, else null.
     virtual std::unique_ptr<StepRequestState> before_add_request(
-        ov::Tensor& inputs,
-        std::optional<ov::Tensor>& prompt_ids,
-        SamplingOverrides& sampling_overrides,
+        StepRequestInputs& request,
         const std::shared_ptr<StepRequestPayload>& payload) = 0;
 
     /// @brief Called once per removed request with state, on the step thread or under the queue lock; for FAILED no

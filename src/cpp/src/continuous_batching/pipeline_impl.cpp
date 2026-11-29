@@ -99,6 +99,18 @@ void set_finish_reason(const std::vector<Sequence::Ptr>& sequences, GenerationFi
     }
 }
 
+// ov::Exception has no public constructor, so the error that fails only this request is thrown and caught.
+std::exception_ptr missing_next_input_error(uint64_t request_id) {
+    try {
+        OPENVINO_THROW("Request ",
+                       request_id,
+                       " goes on but its step hook outcome lacks next_embedding or position_ids, which a pipeline "
+                       "without an inputs embedder needs");
+    } catch (...) {
+        return std::current_exception();
+    }
+}
+
 }  // namespace
 template <class... Ts>
 overloaded(Ts...) -> overloaded<Ts...>;
@@ -156,10 +168,18 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::ContinuousBatchingImpl(
 
     prepare_model_for_paged_attention(model, scheduler_config);
     initialize_pipeline(model, scheduler_config, device, properties);
-    m_sampler->set_suppressed_token_ids(inputs_embedder->get_suppressed_token_ids());
+    _init_embeddings_inputs();
+}
 
-    // Note: set_inputs_embedder also sets the embedding model internally.
-    m_model_runner->set_inputs_embedder(inputs_embedder);
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_init_embeddings_inputs() {
+    if (m_inputs_embedder) {
+        m_sampler->set_suppressed_token_ids(m_inputs_embedder->get_suppressed_token_ids());
+        // Note: set_inputs_embedder also sets the embedding model internally.
+        m_model_runner->set_inputs_embedder(m_inputs_embedder);
+    } else {
+        // forward() needs the fillers for embeddings inputs; null callbacks fail only if a request carries their input.
+        m_model_runner->set_extra_input_fillers(create_extra_input_fillers(nullptr, nullptr));
+    }
     m_model_input_type = ModelInputType::EMBEDDINGS;
     m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
 }
@@ -411,12 +431,12 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
         utils::assert_logprob_token_ids_in_vocab(sampling_params_copy, m_vocab_size);
     }
 
-    ov::Tensor inputs = input_ids;
-    SamplingOverrides sampling_overrides;
+    StepRequestInputs request_inputs{input_ids, std::move(prompt_ids), {}, std::nullopt};
     std::unique_ptr<StepRequestState> step_state;
     if (m_step_hook) {
-        step_state = m_step_hook->before_add_request(inputs, prompt_ids, sampling_overrides, step_payload);
+        step_state = m_step_hook->before_add_request(request_inputs, step_payload);
     }
+    const ov::Tensor& inputs = request_inputs.inputs;
     // Step work assumes one running sequence per request.
     OPENVINO_ASSERT(!step_state ||
                         ((sampling_params_copy.is_greedy_decoding() || sampling_params_copy.is_multinomial()) &&
@@ -427,6 +447,15 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
                     "search, tree search, assisted generation or prompt lookup");
     OPENVINO_ASSERT(!step_payload || step_state,
                     "Request ", request_id, " carries a step payload that no step hook took");
+    OPENVINO_ASSERT(m_inputs_embedder || m_model_input_type != ModelInputType::EMBEDDINGS || step_state,
+                    "Request ",
+                    request_id,
+                    " needs a step hook state on a pipeline without an inputs embedder");
+    OPENVINO_ASSERT(
+        m_inputs_embedder || m_model_input_type != ModelInputType::EMBEDDINGS || request_inputs.position_ids,
+        "Request ",
+        request_id,
+        " needs prefill position ids from the step hook on a pipeline without an inputs embedder");
 
     size_t prompt_len;
     if (inputs.get_shape().size() > 1) {
@@ -451,23 +480,52 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
                         "; increase max_num_batched_tokens to at least (num_assistant_tokens + 1) * num_return_sequences");
     }
 
+    OPENVINO_ASSERT(!request_inputs.position_ids || m_model_input_type == ModelInputType::EMBEDDINGS,
+                    "Request ",
+                    request_id,
+                    " got prefill position ids from the step hook, which only an embeddings pipeline takes");
     std::shared_ptr<SequenceGroup> sequence_group;
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
-        const auto [position_ids, rope_delta] = m_inputs_embedder->get_position_ids(inputs.get_shape()[1], 0);
+        ov::Tensor position_ids;
+        std::optional<int64_t> rope_delta;
+        if (request_inputs.position_ids) {
+            const auto& hook_position_ids = *request_inputs.position_ids;
+            const auto rank = hook_position_ids.get_shape().size();
+            OPENVINO_ASSERT(hook_position_ids.get_element_type() == ov::element::i64 && (rank == 2 || rank == 3),
+                            "Prefill position ids of request ",
+                            request_id,
+                            " must be i64 [1, n] or [3, 1, n], got ",
+                            hook_position_ids.get_element_type(),
+                            " ",
+                            hook_position_ids.get_shape());
+            // The sequence keeps a one-token tensor as is, and the hook may reuse its buffer.
+            position_ids = ov::Tensor(ov::element::i64, hook_position_ids.get_shape());
+            hook_position_ids.copy_to(position_ids);
+            OPENVINO_ASSERT(position_ids.get_shape().back() == prompt_len,
+                            "Prefill position ids of request ",
+                            request_id,
+                            " cover ",
+                            position_ids.get_shape().back(),
+                            " tokens, but the prompt has ",
+                            prompt_len);
+            rope_delta = 0;
+        } else {
+            std::tie(position_ids, rope_delta) = m_inputs_embedder->get_position_ids(prompt_len, 0);
+        }
         sequence_group = std::make_shared<SequenceGroup>(request_id,
                                                          inputs,
                                                          sampling_params_copy,
                                                          lm_extra_inputs,
                                                          position_ids,
                                                          rope_delta,
-                                                         prompt_ids);
+                                                         request_inputs.prompt_ids);
     }
     else {
         sequence_group = std::make_shared<SequenceGroup>(request_id,
                                                          inputs,
                                                          sampling_params_copy);
     }
-    sequence_group->set_sampling_overrides(std::move(sampling_overrides));
+    sequence_group->set_sampling_overrides(std::move(request_inputs.sampling_overrides));
     // Until the queue push below, a throw destroys the state without after_remove_request().
     sequence_group->set_step_state(std::move(step_state));
 
@@ -1006,7 +1064,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     // candidate tokens instead of committing them here. prompt_lookup is the exception:
     // it appends validation candidates after sampling and must keep embeddings in sync
     // before the next scheduling/hash step.
-    if (m_model_input_type == ModelInputType::EMBEDDINGS && sync_embeddings_after_candidates()) {
+    // Without an inputs embedder the step hook has set every next input, and the requests it did not are ending.
+    if (m_model_input_type == ModelInputType::EMBEDDINGS && m_inputs_embedder && sync_embeddings_after_candidates()) {
         m_model_runner->append_embeddings(m_requests, scheduler_output);
     }
 
@@ -1277,6 +1336,9 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                         sampling_params[0].num_return_sequences == 1 && !sampling_params[0].is_beam_search(),
                     "Streaming the thinker's output to a talker requires a single sequence per request "
                     "(num_return_sequences == 1, no beam search)");
+
+    OPENVINO_ASSERT(!position_ids_list || m_inputs_embedder,
+                    "A pipeline without an inputs embedder takes prefill position ids from its step hook");
 
     std::vector<GenerationHandle> generations;
     try {
@@ -1713,6 +1775,14 @@ std::vector<SequenceGroup::Ptr> ContinuousBatchingPipeline::ContinuousBatchingIm
         OPENVINO_ASSERT(!(outcome.ending && outcome.next_embedding),
                         "A request that ends must not return a next input, request ",
                         request_id);
+        const bool goes_on = !outcome.ending && !sequence->has_finished();
+        if (m_model_input_type == ModelInputType::EMBEDDINGS && !m_inputs_embedder && goes_on &&
+            !(outcome.next_embedding && outcome.position_ids)) {
+            GENAI_DEBUG("A step hook gave no next input to request %lu", static_cast<unsigned long>(request_id));
+            request->fail_generation(missing_next_input_error(request_id));
+            failed.push_back(request);
+            continue;
+        }
         OPENVINO_ASSERT(!outcome.position_ids || outcome.next_embedding,
                         "Position ids need a next input, request ",
                         request_id);

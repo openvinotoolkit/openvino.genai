@@ -100,13 +100,14 @@ LFM3SpeechStepHook::RequestState& LFM3SpeechStepHook::as_request_state(const Seq
 }
 
 std::unique_ptr<StepRequestState> LFM3SpeechStepHook::before_add_request(
-    ov::Tensor& inputs_embeds,
-    std::optional<ov::Tensor>& prompt_ids,
-    SamplingOverrides& sampling_overrides,
+    StepRequestInputs& request,
     const std::shared_ptr<StepRequestPayload>& payload) {
     if (!payload) {
         return nullptr;
     }
+    auto& inputs_embeds = request.inputs;
+    auto& prompt_ids = request.prompt_ids;
+    auto& sampling_overrides = request.sampling_overrides;
     auto speech_payload = std::dynamic_pointer_cast<LFM3SpeechPayload>(payload);
     OPENVINO_ASSERT(speech_payload, "The LFM3-Omni speech hook got a step payload that is not LFM3-Omni speech");
     auto state = std::make_unique<RequestState>(m_models->config(), std::move(speech_payload));

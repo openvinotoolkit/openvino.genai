@@ -113,6 +113,9 @@ protected:
     void _prepare_rotation_data_storage(const SchedulerConfig& normalized_config, size_t embedding_size);
     void _set_adaptive_rkv_diversity_blocks(const SchedulerConfig& sched_config, const ContinuousBatchingScheduler::Output& scheduler_output);
 
+    /// Switches to embeddings inputs; without m_inputs_embedder a step hook supplies every input and position id.
+    void _init_embeddings_inputs();
+
     void _validate_linear_verifier_constraints() const;
 
     /// Reserves LA live + scratch rows for speculative verification.
@@ -240,8 +243,9 @@ public:
 
     void step() override;
 
-    /// @brief Installs model-specific step work. The "hidden_states" output is exported for the steps the hook needs.
-    /// @throws ov::Exception if the language model has no "hidden_states" output.
+    /// @brief Installs model-specific step work. The "hidden_states" output, else "last_hidden_state", is exported for
+    /// the steps the hook needs. Without an inputs embedder the hook supplies every input embedding and position id.
+    /// @throws ov::Exception if the language model has neither a "hidden_states" nor a "last_hidden_state" output.
     void set_step_hook(std::shared_ptr<IStepHook> hook);
 
     /// @brief The token embedding of a model with embedding inputs, else null.
