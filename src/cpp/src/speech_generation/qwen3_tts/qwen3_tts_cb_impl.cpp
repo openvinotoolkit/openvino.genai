@@ -19,16 +19,18 @@ namespace {
 
 // The talker request of one text. Qwen3TTSStepHook ends it on codec EOS and at its frame cap, so the core limit only
 // has to leave room for the frame sampled at the cap.
-GenerationConfig make_talker_config(const SpeechGenerationConfig& config) {
+GenerationConfig make_talker_config(const SpeechGenerationConfig& config, int64_t codec_eos_token_id) {
     GenerationConfig talker_config = config;
     size_t max_new_tokens = config.get_max_new_tokens();
     if (max_new_tokens == SIZE_MAX) {
         max_new_tokens = 2048;
     }
     talker_config.max_new_tokens = std::max(max_new_tokens, size_t{1});
+    // The text tokenizer EOS is not a codec id, so name the codec EOS; ignore_eos leaves the stop to the hook.
     talker_config.ignore_eos = true;
+    talker_config.eos_token_id = codec_eos_token_id;
+    talker_config.stop_token_ids = {codec_eos_token_id};
     talker_config.stop_strings.clear();
-    talker_config.stop_token_ids.clear();
     return talker_config;
 }
 
@@ -68,7 +70,7 @@ Text2SpeechDecodedResults Qwen3TTSContinuousBatchingImpl::generate(const std::ve
     result.ref_codec_ids = inputs.ref_codec_ids;
     result.perf_metrics.raw_metrics.tokenization_durations = inputs.tokenization_durations;
 
-    const GenerationConfig talker_config = make_talker_config(generation_config);
+    const GenerationConfig talker_config = make_talker_config(generation_config, m_engine->codec_eos_token_id());
     std::vector<ov::Tensor> talker_inputs;
     std::vector<std::shared_ptr<Qwen3TTSPayload>> payloads;
     talker_inputs.reserve(inputs.texts.size());
