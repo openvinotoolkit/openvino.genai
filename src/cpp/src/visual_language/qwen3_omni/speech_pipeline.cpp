@@ -765,7 +765,8 @@ std::pair<std::vector<int64_t>, ov::Tensor> Qwen3OmniSpeechPipeline::predict_cod
     const ov::Tensor& talker_hidden_state,
     int64_t first_code,
     float cp_temperature,
-    size_t cp_top_k) {
+    size_t cp_top_k,
+    std::mt19937& rng) {
     const size_t num_cp_steps = m_config.num_code_groups - 1;
     std::vector<int64_t> codes;
     codes.reserve(num_cp_steps);
@@ -819,8 +820,8 @@ std::pair<std::vector<int64_t>, ov::Tensor> Qwen3OmniSpeechPipeline::predict_cod
         }
 
         step_tensor.data<int64_t>()[0] = static_cast<int64_t>(step);
-        // Per-step seed drawn from the shared RNG so one rng_seed reproduces the whole audio.
-        seed_tensor.data<int64_t>()[0] = static_cast<int64_t>(m_rng());
+        // Per-step seed drawn from the caller's RNG so one rng_seed reproduces the whole audio.
+        seed_tensor.data<int64_t>()[0] = static_cast<int64_t>(rng());
 
         m_code_predictor.set_tensor("inputs_embeds", input_embeds);
         m_code_predictor.set_tensor("attention_mask", attn_mask);
@@ -1381,7 +1382,7 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
 
         // Run CodePredictor for additional code groups
         auto [additional_codes, cp_embed_sum] =
-            predict_codes(last_hidden, first_code, cp_temp, cp_top_k_resolved);
+            predict_codes(last_hidden, first_code, cp_temp, cp_top_k_resolved, m_rng);
 
         // F8: Emplace directly into all_codes (no intermediate step_codes copy)
         all_codes.emplace_back();
