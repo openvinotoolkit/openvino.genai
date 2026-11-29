@@ -380,8 +380,8 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
     };
     // a request is in both pipelines or in none
     RollbackGuard discard_request{[&] {
-        discard_awaiting_request(request_id);
         restore_main_position_ids();
+        discard_awaiting_request(request_id);
     }};
     // The speculative draft path only uses language-model inputs. Multimodal auxiliary inputs such as
     // deepstack/visual tensors are consumed only by the main model, so lm_extra_inputs are not forwarded here.

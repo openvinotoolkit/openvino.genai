@@ -184,10 +184,10 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
     }
     // a request is in both pipelines or in none
     RollbackGuard discard_request{[&] {
-        discard_awaiting_request(request_id);
         if (main_position_ids) {
             m_inputs_embedder->set_position_ids(main_position_ids);
         }
+        discard_awaiting_request(request_id);
     }};
     if (main_position_ids) {
         m_inputs_embedder->set_position_ids(create_draft_position_ids(main_position_ids));
