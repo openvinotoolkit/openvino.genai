@@ -265,6 +265,9 @@ void init_speech_generation_pipeline(py::module_& m) {
             Text2SpeechPipeline class constructor.
             models_path (os.PathLike): Path to the model file.
             device (str): Device to run the model on (e.g., CPU, GPU).
+            kwargs: Device properties. For Qwen3-TTS, ATTENTION_BACKEND="PA" or a scheduler_config runs the talker
+                with continuous batching (PagedAttention) and batches all texts of one generate() call. The stateful
+                SDPA talker is the default.
         )")
 
         .def(
