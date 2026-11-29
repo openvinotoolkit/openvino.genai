@@ -589,6 +589,11 @@ public:
                             (element_type == ov::element::f32 && input_shape.size() == 3),
                         "input_ids must hold i64 token IDs or f32 input embeddings [1, seq_len, hidden_size], got ",
                         element_type, " of shape ", input_shape);
+        // the constructor reads prompt_len token IDs, or prompt_len rows of hidden_size values
+        const size_t row_size = element_type == ov::element::i64 ? 1 : input_shape[2];
+        OPENVINO_ASSERT(input_ids.get_size() >= prompt_len * row_size,
+                        "input_ids of shape ", input_shape, " hold fewer elements than a prompt of ", prompt_len,
+                        " tokens");
         // the constructor reads prompt IDs and extra inputs only with input embeddings
         if (element_type == ov::element::i64) {
             return;
