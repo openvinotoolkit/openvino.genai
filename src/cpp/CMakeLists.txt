@@ -144,6 +144,15 @@ if(ENABLE_GGUF)
     add_library(gguflib STATIC ${gguflib_SOURCE_DIR}/fp16.c ${gguflib_SOURCE_DIR}/gguflib.c)
     set_target_properties(gguflib PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(gguflib PUBLIC "${gguflib_SOURCE_DIR}")
+    if(WIN32 AND CMAKE_C_COMPILER_ID MATCHES "Clang|IntelLLVM")
+        # gguflib's Windows append path calls write() without including io.h (an implicit
+        # declaration is an error under clang-cl; MSVC only warns) and passes a HANDLE
+        # (void*) where write(int, ...) expects a descriptor. The append path is not
+        # exercised by the runtime (reads use CreateFileMapping), so force-include io.h
+        # and keep the conversion diagnostics non-fatal for this third-party source.
+        target_compile_options(gguflib PRIVATE /FIio.h
+                                               -Wno-error=int-conversion -Wno-int-conversion)
+    endif()
 endif()
 
 # Disable XGrammar for Android platform, causes issues in CI
