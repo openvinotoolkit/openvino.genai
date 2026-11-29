@@ -15,12 +15,33 @@
 namespace ov {
 namespace genai {
 
+// The codec work of one talker frame that a continuous batching step hook needs, so tests can replace it.
+class Qwen3TTSFrameCodec {
+public:
+    virtual ~Qwen3TTSFrameCodec() = default;
+
+    virtual int64_t codec_eos_token_id() const = 0;
+    virtual std::vector<bool> compute_suppress_tokens() const = 0;
+    virtual std::vector<int64_t> generate_codec_groups(const ov::Tensor& past_hidden,
+                                                       int64_t first_codec_token,
+                                                       const SpeechGenerationConfig& generation_config,
+                                                       std::mt19937& rng) = 0;
+    virtual ov::Tensor make_next_talker_embedding(const std::vector<int64_t>& codec_groups,
+                                                  size_t generation_step,
+                                                  const ov::Tensor& tts_pad,
+                                                  const ov::Tensor& trailing_text_hidden,
+                                                  bool non_streaming_mode) = 0;
+    virtual std::vector<float> decode_speech_tokenizer(const std::vector<int64_t>& codes) = 0;
+    virtual std::vector<float> decode_speech_tokenizer_with_reference(const ov::Tensor& ref_codec_ids,
+                                                                      const std::vector<int64_t>& generated_codes) = 0;
+};
+
 // Shared Qwen3-TTS codec subsystem: every submodel EXCEPT the talker backbone (talker embedding
 // table, text embedding/projection, code predictor, speech tokenizer encoder/decoder, speaker
 // encoder), plus the per-frame code-predictor decode loop, sampling, prefill-assembly helpers and
 // waveform decoding built on top of them. Keeping codec work separate from talker inference lets
 // alternate talker backends reuse the same implementation.
-class Qwen3TTSCodecEngine {
+class Qwen3TTSCodecEngine : public Qwen3TTSFrameCodec {
 public:
     struct QwenIds {
         int64_t tts_bos_token_id = -1;
@@ -58,6 +79,10 @@ public:
 
     const QwenIds& ids() const {
         return m_ids;
+    }
+
+    int64_t codec_eos_token_id() const override {
+        return m_ids.codec_eos_token_id;
     }
 
     Tokenizer& tokenizer() {
@@ -124,17 +149,17 @@ public:
     std::vector<int64_t> generate_codec_groups(const ov::Tensor& past_hidden,
                                                int64_t first_codec_token,
                                                const SpeechGenerationConfig& generation_config,
-                                               std::mt19937& rng);
+                                               std::mt19937& rng) override;
 
     ov::Tensor make_next_talker_embedding(const std::vector<int64_t>& codec_groups,
                                           size_t generation_step,
                                           const ov::Tensor& tts_pad,
                                           const ov::Tensor& trailing_text_hidden,
-                                          bool non_streaming_mode);
+                                          bool non_streaming_mode) override;
 
-    std::vector<float> decode_speech_tokenizer(const std::vector<int64_t>& codes);
+    std::vector<float> decode_speech_tokenizer(const std::vector<int64_t>& codes) override;
 
-    std::vector<bool> compute_suppress_tokens() const;
+    std::vector<bool> compute_suppress_tokens() const override;
     std::vector<int64_t> make_speaker_and_codec_prefill_ids(const std::string& language,
                                                             const std::string& speaker) const;
     std::string normalize_text_language(const std::string& language) const;
@@ -180,7 +205,7 @@ public:
                                                       const SpeechGenerationConfig& generation_config);
 
     std::vector<float> decode_speech_tokenizer_with_reference(const ov::Tensor& ref_codec_ids,
-                                                              const std::vector<int64_t>& generated_codes);
+                                                              const std::vector<int64_t>& generated_codes) override;
 
 private:
     void init_config(const std::filesystem::path& models_path);
