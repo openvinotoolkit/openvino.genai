@@ -396,7 +396,7 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     }
 
     const auto sampling_params_copy = _with_default_stop_tokens(sampling_params);
-    validate_request(request_id, input_ids, sampling_params_copy);
+    validate_request(request_id, input_ids, sampling_params_copy, prompt_ids, lm_extra_inputs);
 
     std::shared_ptr<SequenceGroup> sequence_group;
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
