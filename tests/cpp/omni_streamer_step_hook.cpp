@@ -463,13 +463,12 @@ protected:
         // Both hidden outputs carry the fed token's id, so a test can tell which rows reached the streamer.
         static std::shared_ptr<ov::Model> make_model() {
             ov::ParameterVector parameters;
-            const auto add_input = [&parameters](const std::string& name,
-                                                 const ov::element::Type& type,
-                                                 const ov::PartialShape& shape) {
-                auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-                parameter->output(0).get_tensor().set_names({name});
-                parameters.push_back(parameter);
-            };
+            const auto add_input =
+                [&parameters](const std::string& name, const ov::element::Type& type, const ov::PartialShape& shape) {
+                    auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
+                    parameter->output(0).get_tensor().set_names({name});
+                    parameters.push_back(parameter);
+                };
             add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
             add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
             add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
@@ -525,6 +524,19 @@ TEST_F(TestOmniStreamerStepHookPipeline, generate_streams_every_token_and_ends) 
     EXPECT_EQ(streamer->writes.front().prompt_length, PIPELINE_PROMPT.size());
     EXPECT_EQ(streamer->num_ends, 1u);
     EXPECT_EQ(streamer->num_abandons, 0u);
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, cancel_in_the_last_step_cancels_the_request) {
+    streamer->status = StreamingStatus::CANCEL;
+    streamer->running_writes = MAX_NEW_TOKENS - 1;
+    PipelineTestInstance pipeline;
+    const auto results = generate(pipeline);
+
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].m_status, GenerationStatus::CANCEL);
+    EXPECT_EQ(streamer->all_tokens(), expected_tokens(MAX_NEW_TOKENS));
+    EXPECT_EQ(streamer->num_abandons, 1u);
+    EXPECT_EQ(streamer->num_ends, 0u);
 }
 
 TEST_F(TestOmniStreamerStepHookPipeline, generate_without_omni_streamer_installs_no_hook) {
