@@ -432,10 +432,11 @@ class TestOmniStreamerStepHookPipeline : public ::testing::Test, public Continuo
 protected:
     class PipelineTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
     public:
-        explicit PipelineTestInstance(const std::shared_ptr<IStepHook>& step_hook = nullptr) {
+        explicit PipelineTestInstance(const std::shared_ptr<IStepHook>& step_hook = nullptr,
+                                      size_t max_num_batched_tokens = 16) {
             SchedulerConfig scheduler_config;
             scheduler_config.num_kv_blocks = 16;
-            scheduler_config.max_num_batched_tokens = 16;
+            scheduler_config.max_num_batched_tokens = max_num_batched_tokens;
             scheduler_config.max_num_seqs = 4;
             m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, 4, 1),
                                                                         scheduler_config);
@@ -583,6 +584,39 @@ TEST_F(TestOmniStreamerStepHookPipeline, rejects_a_batch_and_abandons_the_stream
                  ov::Exception);
     EXPECT_EQ(streamer->num_abandons, 1u);
     EXPECT_FALSE(pipeline.has_step_hook());
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, chunked_prefill_keeps_every_prompt_row) {
+    PipelineTestInstance pipeline(nullptr, /*max_num_batched_tokens=*/2);
+    generate(pipeline);
+
+    EXPECT_EQ(streamer->all_tokens(), expected_tokens(MAX_NEW_TOKENS));
+    EXPECT_EQ(streamer->all_hidden_rows(), expected_rows(MAX_NEW_TOKENS));
+    EXPECT_EQ(streamer->num_ends, 1u);
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, installed_hook_serves_later_calls) {
+    PipelineTestInstance pipeline;
+    generate(pipeline);
+    const auto second = std::make_shared<RecordingStreamer>();
+    pipeline.generate_with_omni_streamer({prompt_tensor()}, {make_config()}, std::monostate{}, second);
+    const auto plain = pipeline.generate({prompt_tensor()}, {make_config()}, std::monostate{});
+
+    EXPECT_EQ(second->all_tokens(), expected_tokens(MAX_NEW_TOKENS));
+    EXPECT_EQ(second->all_hidden_rows(), expected_rows(MAX_NEW_TOKENS));
+    EXPECT_EQ(second->num_ends, 1u);
+    EXPECT_EQ(streamer->num_ends, 1u);
+    EXPECT_EQ(plain[0].m_generation_ids[0].size(), MAX_NEW_TOKENS);
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, throwing_write_fails_the_call_and_abandons) {
+    streamer->throw_on_write = true;
+    PipelineTestInstance pipeline;
+
+    EXPECT_THROW(generate(pipeline), std::exception);
+    EXPECT_EQ(streamer->num_abandons, 1u);
+    EXPECT_EQ(streamer->num_ends, 0u);
+    EXPECT_FALSE(pipeline.has_non_finished_requests());
 }
 
 TEST_F(TestOmniStreamerStepHookPipeline, added_request_streams_through_installed_hook) {
