@@ -203,8 +203,8 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::validate_request(
     const ov::genai::GenerationConfig& sampling_params,
     const std::optional<ov::Tensor>& prompt_ids,
     const std::optional<std::unordered_map<std::string, ov::Tensor>>& lm_extra_inputs) const {
-    const size_t prompt_len = ContinuousBatchingImpl::get_prompt_len(input_ids);
-    m_draft_pipeline->validate_request(request_id, prompt_len, make_draft_sampling_params(sampling_params));
+    // the draft request takes the prompt of the main request, see add_request()
+    m_draft_pipeline->validate_request(request_id, input_ids, make_draft_sampling_params(sampling_params), prompt_ids);
     m_main_pipeline->validate_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
 }
 

@@ -340,10 +340,6 @@ GenerationConfig ContinuousBatchingPipeline::ContinuousBatchingImpl::_with_defau
     return sampling_params;
 }
 
-size_t ContinuousBatchingPipeline::ContinuousBatchingImpl::get_prompt_len(const ov::Tensor& input_ids) {
-    return input_ids.get_shape().size() > 1 ? input_ids.get_shape()[1] : input_ids.get_size();
-}
-
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::validate_request(
     uint64_t request_id,
     size_t prompt_len,
@@ -383,7 +379,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::validate_request(
     } else {
         SequenceGroup::validate_inputs(input_ids);
     }
-    validate_request(request_id, get_prompt_len(input_ids), sampling_params);
+    // input_ids have shape [seq_len], [1, seq_len] or [1, seq_len, hidden_size]
+    const size_t prompt_len = input_ids.get_shape().size() > 1 ? input_ids.get_shape()[1] : input_ids.get_size();
+    validate_request(request_id, prompt_len, sampling_params);
 }
 
 GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request(

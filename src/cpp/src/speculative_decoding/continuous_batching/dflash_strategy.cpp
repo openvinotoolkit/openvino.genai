@@ -332,8 +332,9 @@ void ContinuousBatchingPipeline::DFlashDecodingImpl::validate_request(
                     "when prefix caching is enabled; set enable_prefix_caching to false to use multinomial sampling.");
     if (has_draft_request(main_sampling_params)) {
         m_draft_pipeline->validate_request(request_id,
-                                           input_shape[1],
-                                           make_draft_generation_config(main_sampling_params));
+                                           input_ids,
+                                           make_draft_generation_config(main_sampling_params),
+                                           prompt_ids);
     }
     m_main_pipeline->validate_request(request_id, input_ids, main_sampling_params, prompt_ids, lm_extra_inputs);
 }

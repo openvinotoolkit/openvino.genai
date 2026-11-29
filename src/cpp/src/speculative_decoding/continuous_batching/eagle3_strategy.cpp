@@ -28,6 +28,25 @@ ov::Tensor extract_draft_embeddings(std::optional<std::unordered_map<std::string
     return draft_embeddings;
 }
 
+// The shape of the input IDs of a request, which the draft needs with more than one token.
+ov::Shape get_input_ids_shape(const ov::Tensor& input_ids) {
+    const auto shape = input_ids.get_shape();
+    OPENVINO_ASSERT(shape.size() != 0u && shape.back() > 1u,
+                    "input_ids shape is invalid for creating eagle3 draft input_ids");
+    return shape;
+}
+
+// The shape of the input embeddings of a request, which the draft needs with more than one row.
+ov::Shape get_input_embeddings_shape(const ov::Tensor& input_embeddings) {
+    const auto shape = input_embeddings.get_shape();
+    OPENVINO_ASSERT(shape.size() == 3u, "Input embedding tensor shape size should be 3.");
+    OPENVINO_ASSERT(shape[0] == 1u, "Input embedding tensor only supports batch == 1.");
+    OPENVINO_ASSERT(shape[1] > 1u,
+                    "Input embedding tensor sequence length must be greater than 1 for creating eagle3 draft input "
+                    "embeddings.");
+    return shape;
+}
+
 // The main model's KV cache update after every step handles one sequence per request, so this holds also for a
 // request that runs the main model only.
 void validate_single_sequence(const GenerationConfig& sampling_params) {
@@ -158,7 +177,7 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
     update_eagle_pipeline_params(d2t_tensor);
 }
 
-ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input(const ov::Tensor& original_input) const {
+ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input(const ov::Tensor& original_input) {
     if (m_model_input_type == ModelInputType::TOKENS) {
         return create_draft_input_ids(original_input);
     } else {
@@ -166,9 +185,8 @@ ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input(co
     }
 }
 
-ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input_ids(const ov::Tensor& original_input_ids) const {
-    auto shape = original_input_ids.get_shape();
-    OPENVINO_ASSERT(shape.size() != 0u && shape.back() > 1u, "input_ids shape is invalid for creating eagle3 draft input_ids");
+ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input_ids(const ov::Tensor& original_input_ids) {
+    auto shape = get_input_ids_shape(original_input_ids);
 
     size_t original_length = shape.back();
     size_t new_length = original_length - 1;
@@ -270,13 +288,8 @@ void ContinuousBatchingPipeline::Eagle3DecodingImpl::validate_awaiting_requests(
                     " (number of main requests with speculative decoding enabled).");
 }
 
-ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input_embeddings(const ov::Tensor& original_input_embeddings) const {
-    auto shape = original_input_embeddings.get_shape();
-
-    OPENVINO_ASSERT(shape.size() == 3u, "Input embedding tensor shape size should be 3.");
-    OPENVINO_ASSERT(shape[0] == 1u, "Input embedding tensor only supports batch == 1.");
-    OPENVINO_ASSERT(shape[1] > 1u,
-                    "Input embedding tensor sequence length must be greater than 1 for creating eagle3 draft input embeddings.");
+ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input_embeddings(const ov::Tensor& original_input_embeddings) {
+    auto shape = get_input_embeddings_shape(original_input_embeddings);
 
     // Return a ROI tensor that skips the first token row, i.e. embeddings[1:, :].
     return ov::Tensor(original_input_embeddings,
@@ -428,13 +441,16 @@ void ContinuousBatchingPipeline::Eagle3DecodingImpl::validate_request(
     const ov::Tensor draft_embeddings = extract_draft_embeddings(main_lm_extra_inputs);
     m_main_pipeline->validate_request(request_id, input_ids, sampling_params, prompt_ids, main_lm_extra_inputs);
     if (!sampling_params.num_assistant_tokens.has_value() || sampling_params.num_assistant_tokens.value() != 0) {
-        // The draft request is made as in add_request(), so that what cannot be made is rejected here.
-        m_draft_pipeline->validate_request(
-            request_id,
-            create_draft_input(draft_embeddings ? draft_embeddings : input_ids),
-            make_draft_sampling_params(sampling_params),
-            prompt_ids.has_value() ? std::make_optional(trim_first_token_sequence_tensor(*prompt_ids, "prompt_ids"))
-                                   : std::nullopt);
+        // The draft prompt is the prompt without its first token, see create_draft_input().
+        const ov::Tensor& draft_source = draft_embeddings ? draft_embeddings : input_ids;
+        const size_t prompt_len = m_model_input_type == ModelInputType::TOKENS
+                                      ? get_input_ids_shape(draft_source).back()
+                                      : get_input_embeddings_shape(draft_source)[1];
+        m_draft_pipeline->validate_request(request_id, prompt_len - 1, make_draft_sampling_params(sampling_params));
+        if (prompt_ids.has_value()) {
+            // throws for the prompt IDs that add_request() cannot trim for the draft
+            trim_first_token_sequence_tensor(*prompt_ids, "prompt_ids");
+        }
     }
 }
 
