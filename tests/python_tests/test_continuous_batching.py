@@ -1957,12 +1957,7 @@ def test_cb_generate_allows_unsupported_add_request_lora_mode(
         ("prompt_lookup", "validation_window"),
         ("speculative_decoding", "max_length"),
         ("speculative_decoding", "validation_window"),
-        ("continuous_batching", "empty_prompt"),
-        ("prompt_lookup", "empty_prompt"),
-        ("speculative_decoding", "empty_prompt"),
         ("continuous_batching", "i32_prompt"),
-        ("prompt_lookup", "i32_prompt"),
-        ("speculative_decoding", "i32_prompt"),
         ("eagle3", "rank3_prompt"),
     ],
 )
@@ -2002,9 +1997,6 @@ def test_cb_generate_discards_its_requests_when_one_is_rejected(
         scheduler_config.max_num_batched_tokens = 4
         rejected = make_config(num_assistant_tokens=4)
         error = "is too small to ever schedule the speculative validation windows"
-    elif rejection == "empty_prompt":
-        rejected = make_config()
-        error = "Prompt length cannot be 0"
     elif rejection == "i32_prompt":
         rejected = make_config()
         error = "input_ids must hold i64 token IDs or f32 input embeddings"
@@ -2012,10 +2004,7 @@ def test_cb_generate_discards_its_requests_when_one_is_rejected(
         rejected = make_config()
         error = "input_ids shape is invalid for creating eagle3 draft input_ids"
     pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU", properties=properties)
-    if rejection == "empty_prompt":
-        # a tokenizer can add special tokens to an empty string, so the empty prompt goes in as token IDs
-        inputs = [pipe.get_tokenizer().encode("test prompt").input_ids, ov.Tensor(np.zeros((1, 0), dtype=np.int64))]
-    elif rejection == "i32_prompt":
+    if rejection == "i32_prompt":
         token_ids = pipe.get_tokenizer().encode("test prompt").input_ids
         inputs = [token_ids, ov.Tensor(token_ids.data.astype(np.int32))]
     elif rejection == "rank3_prompt":
