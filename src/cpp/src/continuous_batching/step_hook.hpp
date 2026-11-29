@@ -71,7 +71,8 @@ public:
         const std::shared_ptr<StepRequestPayload>& payload) = 0;
 
     /// @brief Called once per removed request with state, on the step thread or under the queue lock; for FAILED no
-    /// model or user callback may run. A throw fails this request, or the step for FAILED or a FINISHED/IGNORED handle.
+    /// model or user callback may run, except a non-throwing release such as OmniStreamerBase::abandon().
+    /// A throw fails this request, or the step for FAILED or a FINISHED/IGNORED handle.
     /// @param request The removed request, for its id and finish reason.
     /// @param status FINISHED, IGNORED, STOP, CANCEL or FAILED.
     virtual void after_remove_request(StepRequestState& state,
