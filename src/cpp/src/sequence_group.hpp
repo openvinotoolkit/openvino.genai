@@ -941,6 +941,8 @@ public:
         m_stream_window_size = k;
     }
 
+    size_t get_stream_window_size() const { return m_stream_window_size; }
+
     /// @brief Number of generated tokens prepare_notification() has released to the generation stream.
     size_t get_num_streamed_tokens() const {
         return m_num_streamed_tokens;
