@@ -21,24 +21,29 @@ struct BagelImageGenerationConfig {
     // Output side for text-to-image; 0 selects 512 capped to the largest side the model supports.
     // Image editing keeps the VAE resolution of the input image
     size_t size = 0;
+    // Denoising steps of the flow-matching sampler
     size_t num_inference_steps = 50;
+    // Shifts the timestep schedule toward noise; 1 is the uniform schedule
     float timestep_shift = 3.0f;
+    // Text guidance scale, 1 disables text guidance
     float cfg_text_scale = 4.0f;
-    // Image editing only; applied on top of text guidance, so it needs cfg_text_scale > 1
+    // Image editing and frames only; applied on top of text guidance, so it needs cfg_text_scale > 1
     float cfg_img_scale = 2.0f;
     // Guidance is applied for timesteps t with low < t <= high; defaults to (0.4, 1.0] for text-to-image and
-    // (0.0, 1.0] for image editing
+    // (0.0, 1.0] for image editing and frames
     std::optional<std::pair<float, float>> cfg_interval;
+    // Lower bound of the renormalization below, see cfg_renorm_type
     float cfg_renorm_min = 0.0f;
     // Rescales the guided velocity to at most the norm of the conditional one: "global" over all latent tokens,
-    // "channel" per token, or "text_channel" per token on the text-guided velocity, before image guidance (the
-    // image editing default of BAGEL)
-    std::string cfg_renorm_type = "global";
+    // "channel" per token, or "text_channel" per token on the text-guided velocity, before image guidance; defaults
+    // to "global" for text-to-image and "text_channel" for image editing and frames, as BAGEL
+    std::optional<std::string> cfg_renorm_type;
     // Initial noise matches numpy.random.RandomState(seed).randn
     uint32_t seed = 0;
-    // generate_frames only: one text per input frame, prefilled before the frame of that window slot, e.g.
-    // {"Frame 1 (t-2):", "Frame 2 (t-1):", "Frame 3 (t, current):"} as the original OpenVINO BAGEL world model demo
-    std::vector<std::string> frame_labels;
+    // generate_frames only: one text per input frame, prefilled before the frame of that window slot. Defaults to
+    // the labels of the original OpenVINO BAGEL world model demo, {"Frame 1 (t-2):", "Frame 2 (t-1):",
+    // "Frame 3 (t, current):"} for 3 frames; an empty list prefills no labels
+    std::optional<std::vector<std::string>> frame_labels;
 };
 
 struct BagelPerfMetrics {
@@ -136,8 +141,8 @@ public:
      * latents only, without a decode / re-encode, and all of them are decoded at the end, in one VAE decoder call
      * (one call per frame on NPU). As the batch decode of the original OpenVINO BAGEL world model demo, an export
      * with N-frame models (`vision_embeddings_<N>img`, `vae_encoder_<N>img`, `vae_decoder_<N>img`, e.g. optimum-intel
-     * `--model-kwargs '{"num_frames": 3}'`) encodes N same-size input frames and decodes N generated frames in one call
-     * each, also on NPU
+     * `--model-kwargs '{"num_frames": 3}'`) encodes N same-size input frames in one call and decodes the generated
+     * frames in one call per N frames, also on NPU
      * @param frames u8 RGB frames, oldest first
      * @param prompt instruction for the next frames, e.g. the task and the action of a robot
      * @param num_frames number of frames to generate

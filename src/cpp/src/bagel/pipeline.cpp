@@ -207,7 +207,8 @@ void renorm(std::vector<float>& guided, const std::vector<float>& v, size_t dim,
             norm_v += static_cast<double>(v[k]) * v[k];
             norm_guided += static_cast<double>(guided[k]) * guided[k];
         }
-        const float ratio = static_cast<float>(std::sqrt(norm_v)) / (static_cast<float>(std::sqrt(norm_guided)) + 1e-8f);
+        const float ratio =
+            static_cast<float>(std::sqrt(norm_v)) / (static_cast<float>(std::sqrt(norm_guided)) + 1e-8f);
         const float scale = std::max(std::min(ratio, 1.0f), min_scale);
         for (size_t k = begin; k < begin + group; ++k) {
             guided[k] *= scale;
@@ -305,18 +306,55 @@ void read_image_processor(const std::filesystem::path& models_dir, BagelConfig& 
 
 // Image generation parameters are checked before any model call
 void validate(const BagelImageGenerationConfig& config) {
-    OPENVINO_ASSERT(config.num_inference_steps >= 2, "num_inference_steps must be at least 2");
+    OPENVINO_ASSERT(config.num_inference_steps >= 2,
+                    "num_inference_steps must be at least 2, got ",
+                    config.num_inference_steps);
     OPENVINO_ASSERT(std::isfinite(config.timestep_shift) && config.timestep_shift > 0.0f,
                     "timestep_shift must be finite and positive, got ",
                     config.timestep_shift);
+    OPENVINO_ASSERT(std::isfinite(config.cfg_text_scale) && config.cfg_text_scale >= 1.0f,
+                    "cfg_text_scale must be finite and at least 1.0, got ",
+                    config.cfg_text_scale);
+    OPENVINO_ASSERT(std::isfinite(config.cfg_img_scale) && config.cfg_img_scale >= 1.0f,
+                    "cfg_img_scale must be finite and at least 1.0, got ",
+                    config.cfg_img_scale);
+    OPENVINO_ASSERT(std::isfinite(config.cfg_renorm_min) && config.cfg_renorm_min >= 0.0f,
+                    "cfg_renorm_min must be finite and at least 0.0, got ",
+                    config.cfg_renorm_min);
     if (config.cfg_interval) {
         const auto [low, high] = *config.cfg_interval;
-        OPENVINO_ASSERT(low <= high, "cfg_interval must be (low, high), got (", low, ", ", high, ")");
+        OPENVINO_ASSERT(std::isfinite(low) && std::isfinite(high) && low >= 0.0f && high <= 1.0f && low <= high,
+                        "cfg_interval must be (low, high) within [0, 1], got (",
+                        low,
+                        ", ",
+                        high,
+                        ")");
     }
-    OPENVINO_ASSERT(config.cfg_renorm_type == "global" || config.cfg_renorm_type == "channel" ||
-                        config.cfg_renorm_type == "text_channel",
-                    "cfg_renorm_type must be global, channel or text_channel, got ",
-                    config.cfg_renorm_type);
+    if (config.cfg_renorm_type) {
+        const auto& type = *config.cfg_renorm_type;
+        OPENVINO_ASSERT(type == "global" || type == "channel" || type == "text_channel",
+                        "cfg_renorm_type must be global, channel or text_channel, got ",
+                        type);
+    }
+}
+
+// Guidance defaults of BAGEL's inferencer for text-to-image and for image editing (also used for frames)
+struct GuidanceDefaults {
+    std::pair<float, float> interval;
+    const char* renorm_type;
+};
+constexpr GuidanceDefaults T2I_GUIDANCE{{0.4f, 1.0f}, "global"};
+constexpr GuidanceDefaults EDIT_GUIDANCE{{0.0f, 1.0f}, "text_channel"};
+
+// {"Frame 1 (t-2):", "Frame 2 (t-1):", "Frame 3 (t, current):"} for 3 frames, as the original OpenVINO BAGEL world
+// model demo
+std::vector<std::string> default_frame_labels(size_t num_frames) {
+    std::vector<std::string> labels;
+    for (size_t i = 1; i <= num_frames; ++i) {
+        labels.push_back("Frame " + std::to_string(i) +
+                         (i == num_frames ? " (t, current):" : " (t-" + std::to_string(num_frames - i) + "):"));
+    }
+    return labels;
 }
 
 // Sizes from the model files are used as divisors, strides and allocation sizes
@@ -371,7 +409,9 @@ BagelConfig read_bagel_config(const std::filesystem::path& models_dir) {
     const auto head_dim = has_head_dim ? text.at("head_dim").get<size_t>() : hidden / num_heads;
     const auto latent_patch = cfg.at("latent_patch_size").get<size_t>();
     const auto num_resolutions = vae.at("channel_multiplier").size();
-    OPENVINO_ASSERT(num_resolutions > 0 && num_resolutions < 16, "vae_config.channel_multiplier must not be empty");
+    OPENVINO_ASSERT(num_resolutions > 0 && num_resolutions < 16,
+                    "vae_config.channel_multiplier must have 1..15 entries, got ",
+                    num_resolutions);
     const size_t vae_downsample = size_t{1} << (num_resolutions - 1);
     // <|im_start|> / <|im_end|> wrap every prompt; the converted checkpoint stores them as bos / eos
     const auto generation = read_json(models_dir / "generation_config.json");
@@ -451,6 +491,8 @@ public:
         // exports before the dynamic decoder batch decode one image per call; on NPU (driver 1.38) a batched VAE
         // decoder returns NaN for all but the first image, so NPU also decodes one image per call
         m_batched_decode = !m_npu && m_vae_dec.get_compiled_model().input().get_partial_shape()[0].is_dynamic();
+        // the image-block boundary embeddings are the same for every call
+        load_soi_eoi();
     }
 
     std::string generate_text(const std::string& prompt,
@@ -504,7 +546,7 @@ public:
         if (config.cfg_text_scale > 1.0f) {
             cfg_text = Context{empty_kv(), 0, 0};
         }
-        return decode({denoise(side, side, main, cfg_text, std::nullopt, config, {0.4f, 1.0f})}, side, side);
+        return decode({denoise(side, side, main, cfg_text, std::nullopt, config, T2I_GUIDANCE)}, side, side);
     }
 
     // As BAGEL's interleaved inference: each image adds a VAE and a ViT block, the output takes the last image's size
@@ -534,7 +576,7 @@ public:
             prefill_text(prompt);
             cfg_img = m_ctx;
         }
-        const auto x = denoise(hw.first, hw.second, main, cfg_text, cfg_img, config, {0.0f, 1.0f});
+        const auto x = denoise(hw.first, hw.second, main, cfg_text, cfg_img, config, EDIT_GUIDANCE);
         return decode({x}, hw.first, hw.second);
     }
 
@@ -545,7 +587,7 @@ public:
         OPENVINO_ASSERT(!frames.empty(), "generate_frames needs at least one input frame");
         OPENVINO_ASSERT(num_frames > 0, "num_frames must be positive");
         validate(config);
-        const auto& labels = config.frame_labels;
+        const auto labels = config.frame_labels.value_or(default_frame_labels(frames.size()));
         OPENVINO_ASSERT(labels.empty() || labels.size() == frames.size(),
                         "frame_labels needs one label per input frame, got ",
                         labels.size(),
@@ -588,7 +630,7 @@ public:
             prefill_text(prompt);
             auto frame_config = config;
             frame_config.seed = config.seed + static_cast<uint32_t>(k);
-            latents.push_back(denoise(h, w, m_ctx, cfg_text, cfg_img, frame_config, {0.0f, 1.0f}));
+            latents.push_back(denoise(h, w, m_ctx, cfg_text, cfg_img, frame_config, EDIT_GUIDANCE));
             window.pop_front();
             window.push_back({latents.back(), {h, w}, std::nullopt});
         }
@@ -616,8 +658,9 @@ private:
             model_config[key] = value;
         }
         const auto t0 = Clock::now();
-        auto compiled = utils::singleton_core().compile_model(
-            (m_models_dir / model_file(m_models_dir, name)).string(), device, model_config);
+        auto compiled = utils::singleton_core().compile_model((m_models_dir / model_file(m_models_dir, name)).string(),
+                                                              device,
+                                                              model_config);
         add_compile_ms("compile_model " + model, ms_since(t0));
         return compiled.create_infer_request();
     }
@@ -687,7 +730,8 @@ private:
         });
         for (size_t i = 0; i < n; ++i) {
             auto [latent, hw] = latent_tokens(enc->get_tensor("latent_" + std::to_string(i)), img_h, img_w);
-            window.push_back({std::move(latent), hw, copy_tensor(vit->get_tensor("image_embeds_" + std::to_string(i)))});
+            window.push_back(
+                {std::move(latent), hw, copy_tensor(vit->get_tensor("image_embeds_" + std::to_string(i)))});
         }
         return window;
     }
@@ -905,7 +949,6 @@ private:
     }
 
     void prefill_vit_embeds(const ov::Tensor& img_emb) {
-        load_soi_eoi();
         const size_t n = img_emb.get_shape()[0];
         const size_t s = n + 2;
         ov::Tensor seq(ov::element::f32, {s, m_hidden});
@@ -962,7 +1005,6 @@ private:
 
     // Clean (timestep 0) latent tokens as a [soi, latent, eoi] block on top of the context
     Context latent_prefill(const ov::Tensor& x_t, std::pair<size_t, size_t> hw, const Context& ctx) {
-        load_soi_eoi();
         auto out = gen(x_t, 0.0f, ctx, vae_position_ids(hw.first, hw.second), true, "vae_prefill");
         return Context{std::move(out.present), ctx.rope + 1, ctx.len + hw.first * hw.second + 2};
     }
@@ -982,12 +1024,12 @@ private:
                        const std::optional<Context>& cfg_text,
                        const std::optional<Context>& cfg_img,
                        const BagelImageGenerationConfig& config,
-                       std::pair<float, float> default_interval) {
+                       const GuidanceDefaults& defaults) {
         const size_t n = h * w;
         const size_t dim = latent_dim();
         const auto vae_pos = vae_position_ids(h, w);
-        const auto interval = config.cfg_interval.value_or(default_interval);
-        load_soi_eoi();
+        const auto interval = config.cfg_interval.value_or(defaults.interval);
+        const std::string renorm_type = config.cfg_renorm_type.value_or(defaults.renorm_type);
 
         ov::Tensor x(ov::element::f32, {n, dim});
         float* xd = x.data<float>();
@@ -1018,7 +1060,7 @@ private:
                 for (size_t k = 0; k < v.size(); ++k) {
                     guided[k] = vt[k] + config.cfg_text_scale * (v[k] - vt[k]);
                 }
-                const bool text_channel = config.cfg_renorm_type == "text_channel";
+                const bool text_channel = renorm_type == "text_channel";
                 if (text_channel) {
                     renorm(guided, v, dim, true, config.cfg_renorm_min);
                 }
@@ -1029,7 +1071,7 @@ private:
                     }
                 }
                 if (!text_channel) {
-                    renorm(guided, v, dim, config.cfg_renorm_type == "channel", config.cfg_renorm_min);
+                    renorm(guided, v, dim, renorm_type == "channel", config.cfg_renorm_min);
                 }
                 v = std::move(guided);
             }
@@ -1042,8 +1084,8 @@ private:
         return x;
     }
 
-    // N x [h * w, p * p * c] latent tokens -> u8 [N, H, W, 3] images, in one call of the N-frame VAE decoder if the
-    // export has it (also on NPU), else of the VAE decoder if its batch is dynamic
+    // N x [h * w, p * p * c] latent tokens -> u8 [N, H, W, 3] images, in chunks of the largest N-frame VAE decoder the
+    // export has (also on NPU), else in one call of the VAE decoder if its batch is dynamic
     ov::Tensor decode(const std::vector<ov::Tensor>& xs, size_t h, size_t w) {
         const size_t p = m_latent_patch, c = m_latent_channel;
         const size_t lh = h * p, lw = w * p;
@@ -1082,18 +1124,28 @@ private:
                 }
             }
         };
-        if (auto* dec = xs.size() > 1 ? frames_model("vae_decoder", xs.size()) : nullptr) {
-            const auto variant = "vae_decoder_" + std::to_string(xs.size()) + "img " + std::to_string(lh) + "x" +
-                                 std::to_string(lw);
-            timed("vae_dec", variant, [&] {
-                for (size_t b = 0; b < xs.size(); ++b) {
-                    dec->set_tensor("latent_" + std::to_string(b),
-                                    ov::Tensor(ov::element::f32, {1, c, lh, lw}, lat.data<float>() + b * frame));
+        // the largest N-frame decoder for up to xs.size() frames
+        size_t n = xs.size();
+        ov::InferRequest* dec = nullptr;
+        for (; n > 1 && !(dec = frames_model("vae_decoder", n)); --n) {
+        }
+        if (dec) {
+            const auto variant =
+                "vae_decoder_" + std::to_string(n) + "img " + std::to_string(lh) + "x" + std::to_string(lw);
+            for (size_t b = 0; b < xs.size(); b += n) {
+                const size_t count = std::min(n, xs.size() - b);
+                timed("vae_dec", variant, [&] {
+                    // a partial last chunk repeats its last latent, so every call keeps the compiled N-frame shape
+                    for (size_t k = 0; k < n; ++k) {
+                        float* src = lat.data<float>() + (b + std::min(k, count - 1)) * frame;
+                        dec->set_tensor("latent_" + std::to_string(k),
+                                        ov::Tensor(ov::element::f32, {1, c, lh, lw}, src));
+                    }
+                    dec->infer();
+                });
+                for (size_t k = 0; k < count; ++k) {
+                    write(dec->get_tensor("image_" + std::to_string(k)), b + k, 1);
                 }
-                dec->infer();
-            });
-            for (size_t b = 0; b < xs.size(); ++b) {
-                write(dec->get_tensor("image_" + std::to_string(b)), b, 1);
             }
             return *out;
         }

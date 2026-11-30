@@ -1045,7 +1045,7 @@ class BagelImageGenerationConfig:
     @property
     def cfg_img_scale(self) -> float:
         """
-        Image editing only; applied on top of text guidance, so it needs cfg_text_scale > 1.
+        Image editing and frames only; applied on top of text guidance, so it needs cfg_text_scale > 1.
         """
     @cfg_img_scale.setter
     def cfg_img_scale(self, arg0: typing.SupportsFloat) -> None:
@@ -1053,42 +1053,48 @@ class BagelImageGenerationConfig:
     @property
     def cfg_interval(self) -> tuple[float, float] | None:
         """
-        Guidance is applied for timesteps t with low < t <= high; defaults to (0.4, 1.0] for text-to-image and (0.0, 1.0] for image editing.
+        Guidance is applied for timesteps t with low < t <= high; defaults to (0.4, 1.0] for text-to-image and (0.0, 1.0] for image editing and frames.
         """
     @cfg_interval.setter
     def cfg_interval(self, arg0: tuple[typing.SupportsFloat, typing.SupportsFloat] | None) -> None:
         ...
     @property
     def cfg_renorm_min(self) -> float:
-        ...
+        """
+        Lower bound of the renormalization below, see cfg_renorm_type.
+        """
     @cfg_renorm_min.setter
     def cfg_renorm_min(self, arg0: typing.SupportsFloat) -> None:
         ...
     @property
-    def cfg_renorm_type(self) -> str:
+    def cfg_renorm_type(self) -> str | None:
         """
-        global (all latent tokens), channel (per token) or text_channel (per token, on the text-guided velocity before image guidance, the image editing default of BAGEL).
+        global (all latent tokens), channel (per token) or text_channel (per token, on the text-guided velocity before image guidance). None selects global for text-to-image and text_channel for image editing and frames, as BAGEL.
         """
     @cfg_renorm_type.setter
-    def cfg_renorm_type(self, arg0: str) -> None:
+    def cfg_renorm_type(self, arg0: str | None) -> None:
         ...
     @property
     def cfg_text_scale(self) -> float:
-        ...
+        """
+        Text guidance scale, 1 disables text guidance.
+        """
     @cfg_text_scale.setter
     def cfg_text_scale(self, arg0: typing.SupportsFloat) -> None:
         ...
     @property
-    def frame_labels(self) -> list[str]:
+    def frame_labels(self) -> list[str] | None:
         """
-        generate_frames only: one text per input frame, prefilled before the frame of that window slot, e.g. ['Frame 1 (t-2):', 'Frame 2 (t-1):', 'Frame 3 (t, current):'].
+        generate_frames only: one text per input frame, prefilled before the frame of that window slot. None selects the labels of the original OpenVINO BAGEL world model demo, ['Frame 1 (t-2):', 'Frame 2 (t-1):', 'Frame 3 (t, current):'] for 3 frames; [] prefills no labels.
         """
     @frame_labels.setter
-    def frame_labels(self, arg0: collections.abc.Sequence[str]) -> None:
+    def frame_labels(self, arg0: collections.abc.Sequence[str] | None) -> None:
         ...
     @property
     def num_inference_steps(self) -> int:
-        ...
+        """
+        Denoising steps of the flow-matching sampler.
+        """
     @num_inference_steps.setter
     def num_inference_steps(self, arg0: typing.SupportsInt) -> None:
         ...
@@ -1110,7 +1116,9 @@ class BagelImageGenerationConfig:
         ...
     @property
     def timestep_shift(self) -> float:
-        ...
+        """
+        Shifts the timestep schedule toward noise; 1 is the uniform schedule.
+        """
     @timestep_shift.setter
     def timestep_shift(self, arg0: typing.SupportsFloat) -> None:
         ...
@@ -1158,7 +1166,7 @@ class BagelPipeline:
         """
     def generate_frames(self, frames: collections.abc.Sequence[openvino._pyopenvino.Tensor], prompt: str, num_frames: typing.SupportsInt, config: openvino_genai.py_openvino_genai.BagelImageGenerationConfig | None = None) -> openvino._pyopenvino.Tensor:
         """
-        Predicts the next num_frames frames of u8 RGB frames (oldest first) as a world model; returns a u8 [num_frames, H, W, 3] RGB tensor at the VAE resolution of the last frame, decoded in one call (one call per frame on NPU, unless the export has the N-frame VAE decoder). Each generated frame replaces the oldest one of the window; frame k uses seed + k. Default config if None.
+        Predicts the next num_frames frames of u8 RGB frames (oldest first) as a world model; returns a u8 [num_frames, H, W, 3] RGB tensor at the VAE resolution of the last frame, decoded in one call (one call per frame on NPU, unless the export has the N-frame VAE decoder: one call per N frames). Each generated frame replaces the oldest one of the window; frame k uses seed + k. Default config if None.
         """
     def generate_image(self, prompt: str, config: openvino_genai.py_openvino_genai.BagelImageGenerationConfig | None = None) -> openvino._pyopenvino.Tensor:
         """

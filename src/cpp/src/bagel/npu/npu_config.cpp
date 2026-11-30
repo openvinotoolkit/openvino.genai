@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <sstream>
 
+#include "openvino/core/except.hpp"
+
 namespace ov::genai::bagel::npu {
 namespace {
 
@@ -13,7 +15,15 @@ std::vector<size_t> parse_buckets(const std::string& text) {
     std::vector<size_t> buckets;
     std::stringstream ss(text);
     for (std::string item; std::getline(ss, item, ',');) {
-        buckets.push_back(std::stoul(item));
+        try {
+            buckets.push_back(std::stoul(item));
+        } catch (const std::exception&) {
+            OPENVINO_THROW("Invalid bucket '",
+                           item,
+                           "' in the bucket list '",
+                           text,
+                           "', expected comma-separated sizes");
+        }
     }
     // as NPUW_BAGEL, which picks the smallest bucket that fits
     std::sort(buckets.begin(), buckets.end());

@@ -99,6 +99,7 @@ visual_language:
   revalidate:
     - VLM_samples
     - omni
+    - BAGEL_samples
     - llm_bench
     - WWB
 
@@ -178,10 +179,12 @@ automatic_speech_recognition_samples:
   revalidate: []
 
 Image_generation_samples:
-  revalidate: []
+  revalidate:
+    - BAGEL_samples
 
 VLM_samples:
-  revalidate: []
+  revalidate:
+    - BAGEL_samples
 
 RAG_samples:
   revalidate: []

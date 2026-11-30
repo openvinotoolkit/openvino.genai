@@ -12,9 +12,6 @@ import openvino_genai
 from openvino import Tensor
 from PIL import Image
 
-# as the original OpenVINO BAGEL world model demo
-FRAME_LABELS = ["Frame 1 (t-2):", "Frame 2 (t-1):", "Frame 3 (t, current):"]
-
 
 def run_task(pipe, args, images, config):
     if args.task == "vqa":
@@ -74,7 +71,8 @@ def main():
     parser.add_argument(
         "--frame-labels",
         nargs="*",
-        help="Text before each input frame (frames), one per frame; defaults to 'Frame 1 (t-2):' .. for 3 frames",
+        help="Text before each input frame (frames), one per frame; defaults to 'Frame 1 (t-2):' .. 'Frame 3 (t, "
+        "current):' for 3 frames, no values for none",
     )
     parser.add_argument("--image-size", type=int, help="Resize the input images to SIZE x SIZE")
     parser.add_argument("--props", default="", help="Device properties K=V;K=V, e.g. NPUW_BAGEL_MAX_LM_VARIANTS=2")
@@ -97,13 +95,9 @@ def main():
     config.num_inference_steps = args.steps
     config.cfg_text_scale = args.cfg_text
     config.cfg_img_scale = args.cfg_img
-    config.cfg_renorm_type = args.cfg_renorm or ("text_channel" if args.task in ("edit", "frames") else "global")
+    config.cfg_renorm_type = args.cfg_renorm
     config.seed = args.seed
-    if args.task == "frames":
-        if args.frame_labels is not None:
-            config.frame_labels = args.frame_labels
-        elif len(images) == len(FRAME_LABELS):
-            config.frame_labels = FRAME_LABELS
+    config.frame_labels = args.frame_labels
 
     for _ in range(args.warmup):
         run_task(pipe, args, images, config)

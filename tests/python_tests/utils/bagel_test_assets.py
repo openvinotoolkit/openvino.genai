@@ -38,6 +38,7 @@ def generate_tiny_bagel_model(output_dir: Path) -> Path:
         )
         from transformers.models.bagel.convert_bagel_weights_to_hf import CHAT_TEMPLATE
     except ImportError as error:
+        # TODO(CVS-199445): drop once a transformers release includes BAGEL (huggingface/optimum-intel#2126)
         pytest.skip(f"transformers with BAGEL support is required: {error}")
 
     tokenizer_path = retry_request(lambda: snapshot_download(BAGEL_TOKENIZER_ID, revision=BAGEL_TOKENIZER_REVISION))

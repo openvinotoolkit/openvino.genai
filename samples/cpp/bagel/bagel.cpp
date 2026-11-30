@@ -26,7 +26,7 @@ int32_t main(int32_t argc, char* argv[]) try {
     } else if (task == "t2i") {
         imwrite("image_%d.bmp", pipe.generate_image(prompt), true);
     } else if (task == "frames") {
-        // the 3 frames that follow the input frames, decoded together at the end
+        // the 3 frames that follow the input frames, with text and image guidance and a label before each input frame
         imwrite("next_frame_%d.bmp", pipe.generate_frames(images, prompt, 3), true);
     } else {
         imwrite("image_%d.bmp", pipe.edit_image(images, prompt), true);

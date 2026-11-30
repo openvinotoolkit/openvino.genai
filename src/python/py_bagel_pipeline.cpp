@@ -24,26 +24,37 @@ void init_bagel_pipeline(py::module_& m) {
         .def_readwrite("size",
                        &BagelImageGenerationConfig::size,
                        "Text-to-image output side; 0 selects 512 capped to the largest side the model supports.")
-        .def_readwrite("num_inference_steps", &BagelImageGenerationConfig::num_inference_steps)
-        .def_readwrite("timestep_shift", &BagelImageGenerationConfig::timestep_shift)
-        .def_readwrite("cfg_text_scale", &BagelImageGenerationConfig::cfg_text_scale)
+        .def_readwrite("num_inference_steps",
+                       &BagelImageGenerationConfig::num_inference_steps,
+                       "Denoising steps of the flow-matching sampler.")
+        .def_readwrite("timestep_shift",
+                       &BagelImageGenerationConfig::timestep_shift,
+                       "Shifts the timestep schedule toward noise; 1 is the uniform schedule.")
+        .def_readwrite("cfg_text_scale",
+                       &BagelImageGenerationConfig::cfg_text_scale,
+                       "Text guidance scale, 1 disables text guidance.")
         .def_readwrite("cfg_img_scale",
                        &BagelImageGenerationConfig::cfg_img_scale,
-                       "Image editing only; applied on top of text guidance, so it needs cfg_text_scale > 1.")
+                       "Image editing and frames only; applied on top of text guidance, so it needs "
+                       "cfg_text_scale > 1.")
         .def_readwrite("cfg_interval",
                        &BagelImageGenerationConfig::cfg_interval,
                        "Guidance is applied for timesteps t with low < t <= high; defaults to (0.4, 1.0] for "
-                       "text-to-image and (0.0, 1.0] for image editing.")
-        .def_readwrite("cfg_renorm_min", &BagelImageGenerationConfig::cfg_renorm_min)
+                       "text-to-image and (0.0, 1.0] for image editing and frames.")
+        .def_readwrite("cfg_renorm_min",
+                       &BagelImageGenerationConfig::cfg_renorm_min,
+                       "Lower bound of the renormalization below, see cfg_renorm_type.")
         .def_readwrite("cfg_renorm_type",
                        &BagelImageGenerationConfig::cfg_renorm_type,
                        "global (all latent tokens), channel (per token) or text_channel (per token, on the "
-                       "text-guided velocity before image guidance, the image editing default of BAGEL).")
+                       "text-guided velocity before image guidance). None selects global for text-to-image and "
+                       "text_channel for image editing and frames, as BAGEL.")
         .def_readwrite("seed", &BagelImageGenerationConfig::seed, "Matches numpy.random.RandomState(seed).randn.")
         .def_readwrite("frame_labels",
                        &BagelImageGenerationConfig::frame_labels,
                        "generate_frames only: one text per input frame, prefilled before the frame of that window "
-                       "slot, e.g. ['Frame 1 (t-2):', 'Frame 2 (t-1):', 'Frame 3 (t, current):'].");
+                       "slot. None selects the labels of the original OpenVINO BAGEL world model demo, ['Frame 1 "
+                       "(t-2):', 'Frame 2 (t-1):', 'Frame 3 (t, current):'] for 3 frames; [] prefills no labels.");
 
     py::class_<BagelPerfMetrics>(m, "BagelPerfMetrics", "BAGEL compile and per-stage inference times.")
         .def_readonly("compile_ms",
@@ -148,7 +159,7 @@ void init_bagel_pipeline(py::module_& m) {
              py::arg("config") = py::none(),
              "Predicts the next num_frames frames of u8 RGB frames (oldest first) as a world model; returns a u8 "
              "[num_frames, H, W, 3] RGB tensor at the VAE resolution of the last frame, decoded in one call (one "
-             "call per frame on NPU, unless the export has the N-frame VAE decoder). Each "
+             "call per frame on NPU, unless the export has the N-frame VAE decoder: one call per N frames). Each "
              "generated frame replaces the oldest one of the window; frame k uses seed + k. Default config if None.")
         .def("get_perf_metrics", &BagelPipeline::get_perf_metrics, "Snapshot of the timings; safe during generation.")
         .def("reset_perf_metrics", &BagelPipeline::reset_perf_metrics);

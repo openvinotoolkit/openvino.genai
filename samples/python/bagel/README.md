@@ -64,9 +64,11 @@ python bagel.py BAGEL-7B-MoT-ov-int4 CPU edit "Generate the next frame of this r
 
 `frames` predicts the next 3 frames as a world model and writes `next_frame_0.bmp` .. `next_frame_2.bmp`. Each
 generated frame replaces the oldest one of the window and joins the context as VAE latents only, without a decode and
-re-encode; the 3 frames are decoded at the end, in one VAE decoder call (one call per frame on NPU). As the original
-OpenVINO BAGEL world model demo, each frame of the window follows the label `Frame 1 (t-2):`, `Frame 2 (t-1):`,
-`Frame 3 (t, current):` for 3 input frames; `--frame-labels` sets other ones:
+re-encode; the 3 frames are decoded at the end, in one VAE decoder call (one call per frame on NPU). By default the
+pipeline runs `frames` as the original OpenVINO BAGEL world model demo: text and image guidance with `text_channel`
+renormalization, and each frame of the window follows the label `Frame 1 (t-2):`, `Frame 2 (t-1):`,
+`Frame 3 (t, current):` for 3 input frames (`Frame 1 (t-1):`, `Frame 2 (t, current):` for 2, and so on).
+`--frame-labels` sets other labels, `--frame-labels` without values none:
 
 ```sh
 python bagel.py BAGEL-7B-MoT-ov-int4 CPU frames "Generate the next frame of this robot video. The task of the robot is: put the white mug on the left plate. In the next frame the robot arm lifts the white mug. Keep the camera viewpoint, the scene and all other objects unchanged." frame_0.png frame_1.png frame_2.png
@@ -92,7 +94,7 @@ python bagel.py BAGEL-7B-MoT-ov-int4 NPU frames "Generate the next frame of this
 ```
 
 An export with the 3-frame models of the demo's batch decode (optimum-intel `--model-kwargs '{"num_frames": 3}'`)
-encodes the 3 input frames and decodes the 3 generated frames in one call each, also on NPU.
+encodes the 3 input frames in one call and decodes the generated frames in one call per 3 frames, also on NPU.
 
 On NPU the language, vision and VAE models run through NPUW (`NPUW_BAGEL`), which compiles a static variant of a model
 the first time an input size is used, so the first run is slower than the next ones. `--props` passes device

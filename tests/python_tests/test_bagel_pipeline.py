@@ -157,6 +157,7 @@ def test_edit_image_matches_optimum(genai_pipe, optimum_model, processor, image)
             guidance_scale=config.cfg_text_scale,
             image_guidance_scale=cfg_img_scale,
             cfg_interval=(0.0, 1.0),
+            cfg_renorm_type="text_channel",
             latents=latents,
         )
 
@@ -202,6 +203,7 @@ def test_multi_image_edit_matches_reference(genai_pipe, optimum_model, processor
         guidance_scale=config.cfg_text_scale,
         image_guidance_scale=config.cfg_img_scale,
         cfg_interval=(0.0, 1.0),
+        cfg_renorm_type="text_channel",
         latents=latents,
     )
 
@@ -245,6 +247,7 @@ def reference_frames(optimum_model, processor, frames, prompt, num_frames, confi
             guidance_scale=config.cfg_text_scale,
             image_guidance_scale=config.cfg_img_scale,
             cfg_interval=(0.0, 1.0),
+            cfg_renorm_type="text_channel",
             latents=torch.from_numpy(noise.astype(np.float32)),
             output_type="latent",
         ).numpy()
@@ -267,6 +270,8 @@ def test_generate_frames_matches_reference(genai_pipe, optimum_model, processor,
     config = ov_genai.BagelImageGenerationConfig()
     config.num_inference_steps = NUM_STEPS
     config.seed = 11
+    # the reference has no frame labels
+    config.frame_labels = []
     genai_pipe.reset_perf_metrics()
     genai_frames = genai_pipe.generate_frames([ov.Tensor(i[None]) for i in images], EDIT_PROMPT, num_frames, config)
     decoder_calls = [stage for stage, _ in genai_pipe.get_perf_metrics().infer_ms if stage == "vae_dec"]
@@ -335,15 +340,24 @@ def test_generate_frames_with_frames_models(genai_pipe, images):
     frames_pipe.generate_frames(frames, EDIT_PROMPT, 2, config)
     assert [stage for stage, _ in frames_pipe.get_perf_metrics().infer_ms].count("vae_dec") == 1
 
+    # 4 generated frames: a full 3-frame chunk and a padded one, both through the 3-frame decoder
+    frames_pipe.reset_perf_metrics()
+    chunked = frames_pipe.generate_frames(frames, EDIT_PROMPT, 4, config).data
+    assert [stage for stage, _ in frames_pipe.get_perf_metrics().infer_ms].count("vae_dec") == 2
+    single = genai_pipe.generate_frames(frames, EDIT_PROMPT, 4, config).data
+    assert chunked.shape == single.shape
+    diff = np.abs(chunked.astype(np.int32) - single.astype(np.int32))
+    assert diff.max() <= 1, f"max abs pixel diff {diff.max()}"
+
 
 def test_generate_frames_labels_match_optimum(genai_pipe, optimum_model, processor, images):
-    """Frame labels as the original OpenVINO BAGEL world model demo, with text and image guidance."""
+    """The default frame labels and guidance are the original OpenVINO BAGEL world model demo's."""
     frames = [np.ascontiguousarray(i[:20, :20]) for i in images]
     labels = ["Frame 1 (t-2):", "Frame 2 (t-1):", "Frame 3 (t, current):"]
     config = ov_genai.BagelImageGenerationConfig()
+    assert config.frame_labels is None and config.cfg_renorm_type is None
     config.num_inference_steps = NUM_STEPS
     config.seed = 3
-    config.frame_labels = labels
     genai_frames = genai_pipe.generate_frames([ov.Tensor(f[None]) for f in frames], EDIT_PROMPT, 2, config).data
 
     inputs = processor(
@@ -356,6 +370,7 @@ def test_generate_frames_labels_match_optimum(genai_pipe, optimum_model, process
         num_inference_steps=NUM_STEPS,
         guidance_scale=config.cfg_text_scale,
         image_guidance_scale=config.cfg_img_scale,
+        cfg_renorm_type="text_channel",
         seed=config.seed,
         frame_labels=label_ids,
     )
@@ -363,6 +378,9 @@ def test_generate_frames_labels_match_optimum(genai_pipe, optimum_model, process
         diff = np.abs(genai_frame.astype(np.int32) - to_uint8(frame[None]).astype(np.int32))
         assert diff.max() <= 1, f"frame {k}: max abs pixel diff {diff.max()}"
 
+    config.frame_labels = labels
+    labeled = genai_pipe.generate_frames([ov.Tensor(f[None]) for f in frames], EDIT_PROMPT, 2, config).data
+    assert np.array_equal(labeled, genai_frames)
     config.frame_labels = []
     unlabeled = genai_pipe.generate_frames([ov.Tensor(f[None]) for f in frames], EDIT_PROMPT, 2, config).data
     assert not np.array_equal(unlabeled, genai_frames)
@@ -371,7 +389,7 @@ def test_generate_frames_labels_match_optimum(genai_pipe, optimum_model, process
         genai_pipe.generate_frames([ov.Tensor(f[None]) for f in frames], EDIT_PROMPT, 2, config)
 
 
-@pytest.mark.parametrize("renorm", ["channel", "text_channel"])
+@pytest.mark.parametrize("renorm", ["global", "channel", "text_channel"])
 def test_edit_image_renorm_matches_optimum(genai_pipe, optimum_model, processor, image, renorm):
     config = ov_genai.BagelImageGenerationConfig()
     config.num_inference_steps = NUM_STEPS
@@ -414,6 +432,12 @@ def test_config_file(bagel_ov_path, image, tmp_path):
     config = ov_genai.BagelImageGenerationConfig()
     config.num_inference_steps = NUM_STEPS
     assert pipe.edit_image(ov.Tensor(image[None]), EDIT_PROMPT, config).get_element_type() == ov.Type.u8
+
+    # a property of the pipeline wins over the file: the invalid file value is never passed to the compiler
+    config_file.write_text(json.dumps({"NUM_STREAMS": "invalid"}))
+    with pytest.raises(RuntimeError):
+        ov_genai.BagelPipeline(bagel_ov_path, "CPU", BAGEL_CONFIG_FILE=str(config_file))
+    ov_genai.BagelPipeline(bagel_ov_path, "CPU", NUM_STREAMS="1", BAGEL_CONFIG_FILE=str(config_file))
 
     config_file.write_text(json.dumps({"vae_decoder_x": {"NUM_STREAMS": 1}}))
     with pytest.raises(RuntimeError, match="unknown model 'vae_decoder_x'"):
