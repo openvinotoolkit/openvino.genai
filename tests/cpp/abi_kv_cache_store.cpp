@@ -279,6 +279,71 @@ TEST(TestAbiFileStoreProvider, ReadReportsMissForUnknownHash) {
 
 namespace {
 
+/// A plugin whose every entry fails, to check that the store turns it into misses instead of exceptions.
+struct FailingPlugin {
+    static OvKVCacheStatus has_blocks(void*, const OvKVCacheBlockKey*, uint8_t*, size_t) {
+        return OV_KVCACHE_ERR_IO;
+    }
+    static OvKVCacheStatus read_blocks(void*, const OvKVCacheStoreReadRequest*, OvKVCacheStoreReadResult*, size_t) {
+        return OV_KVCACHE_ERR_IO;
+    }
+    static OvKVCacheStatus write_blocks(void*, const OvKVCacheStoreWriteRequest*, OvKVCacheStoreWriteResult*, size_t) {
+        return OV_KVCACHE_ERR_IO;
+    }
+    static OvKVCacheStatus drop_blocks(void*, const OvKVCacheBlockKey*, size_t) {
+        return OV_KVCACHE_ERR_IO;
+    }
+    static OvKVCacheStatus flush(void*) {
+        return OV_KVCACHE_ERR_IO;
+    }
+};
+
+}  // namespace
+
+TEST(TestAbiFileStoreProvider, AFailingPluginMakesMissesAndFailedWritesButNeverThrows) {
+    const OvKVCacheStoreProviderDescriptor* provider = get_file_store_provider_module_info()->get_provider(0);
+    const std::string block_size_str = std::to_string(BLOCK_SIZE);
+    const OvKVCacheProperty properties[] = {{"block_size_bytes", block_size_str.c_str()}};
+    OvKVCacheStoreOpenOptions options{};
+    options.capacity_bytes = BLOCK_SIZE * 4;
+    options.properties = properties;
+    options.property_count = 1;
+    OvKVCacheStoreOpenResult opened{};
+    ASSERT_EQ(provider->vtable->open(provider->self, nullptr, &options, &opened), OV_KVCACHE_OK);
+
+    OvKVCacheStoreVTable failing = *opened.vtable;
+    failing.has_blocks = &FailingPlugin::has_blocks;
+    failing.read_blocks = &FailingPlugin::read_blocks;
+    failing.write_blocks = &FailingPlugin::write_blocks;
+    failing.drop_blocks = &FailingPlugin::drop_blocks;
+    failing.flush = &FailingPlugin::flush;
+
+    AbiKVCacheStore store(&failing, opened.store, "kv", BLOCK_SIZE, 4, {0, std::nullopt});
+    ASSERT_FALSE(store.uses_async_io());
+
+    const auto block = make_block(1);
+    EXPECT_EQ(has_many(store, {1, 2}), (std::vector<bool>{false, false}));
+    EXPECT_EQ(write_many(store, {1, 2}, {&block, &block}), (std::vector<bool>{false, false}));
+    std::vector<std::vector<uint8_t>> data;
+    EXPECT_EQ(read_many(store, {1, 2}, data), (std::vector<bool>{false, false}));
+    ASSERT_EQ(data.size(), 2u);
+    EXPECT_TRUE(data[0].empty());
+    drop_one(store, 1);
+    store.flush();
+}
+
+TEST(TestAbiFileStoreProvider, ABlockOfTheWrongSizeIsNotWrittenAndTheRestOfTheBatchIs) {
+    auto store = open_store(/*num_blocks=*/4);
+    const auto good = make_block(1);
+    const std::vector<uint8_t> too_short(BLOCK_SIZE - 1, 0);
+
+    EXPECT_EQ(write_many(*store, {1, 2}, {&too_short, &good}), (std::vector<bool>{false, true}));
+    EXPECT_TRUE(has_one(*store, 2));
+    EXPECT_FALSE(has_one(*store, 1));
+}
+
+namespace {
+
 /// Returns the stored blocks with a damaged witness, the way a corrupted store would.
 struct CorruptWitnessPlugin {
     static inline const OvKVCacheStoreVTable* inner = nullptr;

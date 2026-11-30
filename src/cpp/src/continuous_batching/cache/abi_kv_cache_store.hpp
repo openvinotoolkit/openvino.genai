@@ -27,7 +27,7 @@ struct AbiStoreInstance {
     AbiStoreInstance& operator=(const AbiStoreInstance&) = delete;
 
     /// Makes what was written durable. Throws on failure.
-    void flush();
+    void flush() noexcept;
 
     const OvKVCacheStoreVTable* vtable;
     void* store;
@@ -78,16 +78,19 @@ public:
     AbiKVCacheStore& operator=(const AbiKVCacheStore&) = delete;
 
     /// The plugin addresses a block by its 128-bit digest, so a block without one is never stored or found.
-    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const override;
+    /// This class is where a plugin's status codes become the store interface's per-block results: a failed call, a
+    /// failed item or a block that fails its witness check is a miss (or a block that is not stored), logged and never
+    /// thrown.
+    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const noexcept override;
     std::vector<bool> write_blocks(const std::vector<PrefixKey>& keys,
-                                   const std::vector<const std::vector<uint8_t>*>& data) override;
+                                   const std::vector<const std::vector<uint8_t>*>& data) noexcept override;
     std::vector<bool> read_blocks(const std::vector<PrefixKey>& keys,
-                                  std::vector<std::vector<uint8_t>>& data) const override;
-    void invalidate(const PrefixKey& key) override;
+                                  std::vector<std::vector<uint8_t>>& data) const noexcept override;
+    void invalidate(const PrefixKey& key) noexcept override;
 
-    size_t block_bytes() const override;
-    size_t capacity_blocks_hint() const override;
-    void flush() override;
+    size_t block_bytes() const noexcept override;
+    size_t capacity_blocks_hint() const noexcept override;
+    void flush() noexcept override;
 
     /// A plugin store is assumed to outlive the pipeline and wants the chain before a write (ABI contract).
     bool is_persistent() const override {
@@ -102,14 +105,14 @@ public:
     size_t get_num_free_blocks() const;
 
     /// Calls the plugin's `on_restore_finish`. @return false when the plugin has no such entry.
-    bool report_restore_stats(const RestoreStats& stats) override;
+    bool report_restore_stats(const RestoreStats& stats) noexcept override;
 
     bool wants_prefix_tokens() const override {
         return m_takes_prefix_tokens;
     }
 
     /// Calls the plugin's `announce_prefix_tokens`; a failure is logged and otherwise ignored.
-    void announce_prefix_tokens(const std::vector<PrefixTokens>& prefixes) override;
+    void announce_prefix_tokens(const std::vector<PrefixTokens>& prefixes) noexcept override;
 
     /// Whether the plugin takes restore reports.
     bool takes_restore_stats() const {

@@ -58,7 +58,7 @@ public:
     bool is_plugin_backed() const override {
         return m_persistent;
     }
-    bool report_restore_stats(const RestoreStats&) override {
+    bool report_restore_stats(const RestoreStats&) noexcept override {
         ++num_reports;
         return m_reports;
     }

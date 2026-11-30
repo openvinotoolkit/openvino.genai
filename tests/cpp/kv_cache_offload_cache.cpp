@@ -630,7 +630,7 @@ public:
     size_t get_num_free_blocks() const override {
         return m_inner->get_num_free_blocks();
     }
-    void flush() override {
+    void flush() noexcept override {
         m_inner->flush();
     }
 
@@ -729,14 +729,14 @@ public:
     size_t get_num_free_blocks() const override {
         return m_inner->get_num_free_blocks();
     }
-    void flush() override {
+    void flush() noexcept override {
         m_events.push_back("flush");
         m_inner->flush();
     }
     bool is_plugin_backed() const override {
         return m_plugin_backed;
     }
-    bool report_restore_stats(const RestoreStats& stats) override {
+    bool report_restore_stats(const RestoreStats& stats) noexcept override {
         m_events.push_back("restore_stats " + std::to_string(stats.prompt_tokens) + " " +
                            std::to_string(stats.device_hit_tokens) + " " + std::to_string(stats.store_hit_tokens) + " " +
                            std::to_string(stats.reused_tokens));
@@ -745,7 +745,7 @@ public:
     bool wants_prefix_tokens() const override {
         return m_wants_prefix_tokens;
     }
-    void announce_prefix_tokens(const std::vector<PrefixTokens>& prefixes) override {
+    void announce_prefix_tokens(const std::vector<PrefixTokens>& prefixes) noexcept override {
         std::string event = "announce";
         for (const PrefixTokens& prefix : prefixes) {
             event += " " + std::to_string(prefix.key.hash) + ":" + std::to_string(prefix.token_ids->size());
@@ -896,21 +896,21 @@ public:
     void drop_block(size_t hash) override {
         m_inner->drop_block(hash);
     }
-    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const override {
+    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const noexcept override {
         m_events.push_back(describe("has", chain));
         return m_inner->has_blocks(hashes_of(chain));
     }
     std::vector<bool> write_blocks(const std::vector<PrefixKey>& keys,
-                                          const std::vector<const std::vector<uint8_t>*>& data) override {
+                                          const std::vector<const std::vector<uint8_t>*>& data) noexcept override {
         m_events.push_back(describe("write", keys));
         return m_inner->write_blocks(hashes_of(keys), data);
     }
     std::vector<bool> read_blocks(const std::vector<PrefixKey>& keys,
-                                         std::vector<std::vector<uint8_t>>& data) const override {
+                                         std::vector<std::vector<uint8_t>>& data) const noexcept override {
         m_events.push_back(describe("read", keys));
         return m_inner->read_blocks(hashes_of(keys), data);
     }
-    void invalidate(const PrefixKey& key) override {
+    void invalidate(const PrefixKey& key) noexcept override {
         m_events.push_back("drop " + describe(key));
         m_inner->drop_block(key.hash);
     }
@@ -1181,7 +1181,7 @@ public:
     size_t get_capacity_blocks() const override {
         return m_inner->get_capacity_blocks();
     }
-    void flush() override {
+    void flush() noexcept override {
         m_inner->flush();
     }
 
@@ -1686,8 +1686,10 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheTreatsBlocksAsMissesWhenTheBatchRea
 
     struct BatchFailsStore : SharedStore {
         using SharedStore::SharedStore;
-        std::vector<bool> read_blocks(const std::vector<size_t>&, std::vector<std::vector<uint8_t>>&) const override {
-            throw std::runtime_error("batch read is down");
+        // A store never throws: a batch that failed to read is reported as blocks that were not found.
+        std::vector<bool> read_blocks(const std::vector<size_t>& hashes, std::vector<std::vector<uint8_t>>& data) const override {
+            data.assign(hashes.size(), {});
+            return std::vector<bool>(hashes.size(), false);
         }
     };
     KVCacheOffloadCache offload_cache(*fixture.cache_manager,

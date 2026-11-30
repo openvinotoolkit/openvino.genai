@@ -58,17 +58,17 @@ public:
         return found;
     }
 
-    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const override {
+    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const noexcept override {
         return has_blocks(hashes_of(chain));
     }
     std::vector<bool> write_blocks(const std::vector<PrefixKey>& keys,
-                                   const std::vector<const std::vector<uint8_t>*>& data) override {
+                                   const std::vector<const std::vector<uint8_t>*>& data) noexcept override {
         return write_blocks(hashes_of(keys), data);
     }
-    std::vector<bool> read_blocks(const std::vector<PrefixKey>& keys, std::vector<std::vector<uint8_t>>& data) const override {
+    std::vector<bool> read_blocks(const std::vector<PrefixKey>& keys, std::vector<std::vector<uint8_t>>& data) const noexcept override {
         return read_blocks(hashes_of(keys), data);
     }
-    void invalidate(const PrefixKey& key) override {
+    void invalidate(const PrefixKey& key) noexcept override {
         drop_block(key.hash);
     }
     size_t block_bytes() const override {
@@ -126,7 +126,7 @@ public:
         const auto* files = dynamic_cast<const DefaultFileGroupStore*>(m_inner.get());
         return files != nullptr ? files->get_num_free_blocks() : 0;
     }
-    void flush() override {
+    void flush() noexcept override {
         m_inner->flush();
     }
 

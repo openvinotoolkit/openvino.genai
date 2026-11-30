@@ -220,7 +220,7 @@ public:
         if (chain.empty()) {
             return present;
         }
-        std::vector<bool> in_store(chain.size(), false);
+        std::vector<bool> in_store;
         // The digests are resolved here, once, and pinned with the chain links below, so later requests for these
         // blocks name them by the same key even if the registry has moved on.
         std::vector<std::optional<ContentHash>> digests(chain.size());
@@ -232,12 +232,9 @@ public:
         for (std::size_t i = 0; i < chain.size(); ++i) {
             keys.push_back(PrefixKey{chain[i], digests[i]});
         }
-        try {
-            announce_prefix_tokens(keys);
-            in_store = m_store->has_blocks(keys);
-        } catch (const std::exception& error) {
-            GENAI_WARN("%s store probe failed: %s", Traits::kKind, error.what());
-        }
+        announce_prefix_tokens(keys);
+        // A store reports a failed probe as blocks it does not have.
+        in_store = m_store->has_blocks(keys);
         std::lock_guard<std::mutex> lock(m_mutex);
         for (std::size_t i = 0; i < chain.size(); ++i) {
             const bool stored = i < in_store.size() && in_store[i];
@@ -335,29 +332,19 @@ public:
         }
 
         std::vector<std::vector<uint8_t>> data;
-        std::vector<bool> found;
-        bool read_succeeded = true;
         const auto started = std::chrono::steady_clock::now();
-        try {
-            found = m_store->read_blocks(wanted_keys, data);
-        } catch (const std::exception& error) {
-            // Nothing was read ahead, so load_into reports these blocks as misses.
-            GENAI_WARN("%s prefetch failed: %s", Traits::kKind, error.what());
-            read_succeeded = false;
-        }
+        // A block the store failed to read is reported as not found, and load_into reports it as a miss.
+        const std::vector<bool> found = m_store->read_blocks(wanted_keys, data);
         const auto read_us = static_cast<std::size_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
 
         std::lock_guard<std::mutex> lock(m_mutex);
         m_statistics.load_disk_us += read_us;
-        if (!read_succeeded) {
-            return;
-        }
         for (std::size_t i = 0; i < wanted.size(); ++i) {
             if (found[i]) {
                 m_prefetched.emplace(wanted[i], std::move(data[i]));
             } else {
-                // Not found, or the store gave up on the batch; either way this warm-up cannot use the block.
+                // Not found, or the store failed to read it; either way this warm-up cannot use the block.
                 m_store_hits.erase(wanted[i]);
             }
         }
@@ -531,7 +518,7 @@ private:
 
             const auto write_started = std::chrono::steady_clock::now();
             lock.unlock();
-            try {
+            {
                 std::vector<PrefixKey> keys;
                 std::vector<const std::vector<uint8_t>*> data;
                 std::vector<std::size_t> to_write;
@@ -551,6 +538,7 @@ private:
                 }
                 if (!to_write.empty()) {
                     announce_prefix_tokens(keys);
+                    // A store reports a block it failed to write as false, so a failed write only costs a recompute.
                     const std::vector<bool> written = m_store->write_blocks(keys, data);
                     for (std::size_t i = 0; i < to_write.size(); ++i) {
                         stored[to_write[i]] = written[i];
@@ -559,9 +547,6 @@ private:
                         }
                     }
                 }
-            } catch (const std::exception& error) {
-                GENAI_WARN("%s store failed for a batch of %zu blocks: %s", Traits::kKind, batch.size(), error.what());
-                std::fill(stored.begin(), stored.end(), false);
             }
             // Stop the clock before re-taking the mutex, so lock contention is not counted as write time.
             const auto write_us = static_cast<std::size_t>(

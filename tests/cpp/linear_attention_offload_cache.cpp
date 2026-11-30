@@ -303,7 +303,7 @@ public:
     size_t get_num_free_blocks() const override {
         return m_inner->get_num_free_blocks();
     }
-    void flush() override {
+    void flush() noexcept override {
         m_inner->flush();
     }
 

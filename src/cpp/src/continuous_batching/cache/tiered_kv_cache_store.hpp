@@ -32,7 +32,7 @@ public:
         }
     }
 
-    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const override {
+    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const noexcept override {
         std::vector<bool> present(chain.size(), false);
         for (const auto& tier : m_tiers) {
             // A chain is probed from block 0, so the deeper tier gets the whole chain, but a block an earlier tier
@@ -51,7 +51,7 @@ public:
     }
 
     std::vector<bool> read_blocks(const std::vector<PrefixKey>& keys,
-                                  std::vector<std::vector<uint8_t>>& data) const override {
+                                  std::vector<std::vector<uint8_t>>& data) const noexcept override {
         std::vector<bool> found(keys.size(), false);
         data.assign(keys.size(), {});
         for (size_t tier_index = 0; tier_index < m_tiers.size(); ++tier_index) {
@@ -79,7 +79,7 @@ public:
     }
 
     std::vector<bool> write_blocks(const std::vector<PrefixKey>& keys,
-                                   const std::vector<const std::vector<uint8_t>*>& data) override {
+                                   const std::vector<const std::vector<uint8_t>*>& data) noexcept override {
         std::vector<bool> written(keys.size(), false);
         for (auto& tier : m_tiers) {
             const std::vector<bool> in_tier = tier->write_blocks(keys, data);
@@ -90,7 +90,7 @@ public:
         return written;
     }
 
-    void invalidate(const PrefixKey& key) override {
+    void invalidate(const PrefixKey& key) noexcept override {
         for (auto& tier : m_tiers) {
             tier->invalidate(key);
         }
@@ -121,14 +121,14 @@ public:
         });
     }
 
-    void flush() override {
+    void flush() noexcept override {
         for (auto& tier : m_tiers) {
             tier->flush();
         }
     }
 
     /// Every tier gets the report; the caller reports the metrics unless some tier does.
-    bool report_restore_stats(const RestoreStats& stats) override {
+    bool report_restore_stats(const RestoreStats& stats) noexcept override {
         bool taken = false;
         for (auto& tier : m_tiers) {
             taken = tier->report_restore_stats(stats) || taken;
@@ -142,7 +142,7 @@ public:
         });
     }
 
-    void announce_prefix_tokens(const std::vector<PrefixTokens>& prefixes) override {
+    void announce_prefix_tokens(const std::vector<PrefixTokens>& prefixes) noexcept override {
         for (auto& tier : m_tiers) {
             if (tier->wants_prefix_tokens()) {
                 tier->announce_prefix_tokens(prefixes);

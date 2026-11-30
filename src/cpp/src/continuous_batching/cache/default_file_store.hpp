@@ -305,7 +305,7 @@ public:
                    m_index.size());
     }
 
-    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const override {
+    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const noexcept override {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<bool> present;
         present.reserve(chain.size());
@@ -317,7 +317,7 @@ public:
     }
 
     std::vector<bool> write_blocks(const std::vector<PrefixKey>& keys,
-                                   const std::vector<const std::vector<uint8_t>*>& data) override {
+                                   const std::vector<const std::vector<uint8_t>*>& data) noexcept override {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<bool> written;
         written.reserve(keys.size());
@@ -330,7 +330,7 @@ public:
     }
 
     std::vector<bool> read_blocks(const std::vector<PrefixKey>& keys,
-                                  std::vector<std::vector<uint8_t>>& data) const override {
+                                  std::vector<std::vector<uint8_t>>& data) const noexcept override {
         std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<bool> found;
         found.reserve(keys.size());
@@ -342,7 +342,7 @@ public:
         return found;
     }
 
-    void invalidate(const PrefixKey& key) override {
+    void invalidate(const PrefixKey& key) noexcept override {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (const auto id = key_of(key)) {
             discard_locked(*id);
@@ -363,7 +363,7 @@ public:
         return m_free_slots.size();
     }
 
-    void flush() override {
+    void flush() noexcept override {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_file.flush();
     }

@@ -70,24 +70,22 @@ AbiStoreInstance::~AbiStoreInstance() {
         return;
     }
     // Teardown order of the plugin contract: make everything written durable, then destroy the instance.
-    try {
-        flush();
-    } catch (const std::exception& error) {
-        GENAI_WARN("KV cache store plugin flush before destroy failed: %s", error.what());
-    }
+    flush();
     if (vtable->destroy != nullptr) {
         vtable->destroy(store);
     }
 }
 
-void AbiStoreInstance::flush() {
+void AbiStoreInstance::flush() noexcept {
     // flush is a tail entry of the vtable: only call it when struct_bytes says the plugin provides it.
     constexpr size_t flush_end = offsetof(OvKVCacheStoreVTable, flush) + sizeof(OvKVCacheStoreVTable::flush);
     if (abandoned || vtable->struct_bytes < flush_end || vtable->flush == nullptr) {
         return;
     }
     const OvKVCacheStatus status = vtable->flush(store);
-    OPENVINO_ASSERT(status == OV_KVCACHE_OK, "ABI store flush failed with status ", status);
+    if (status != OV_KVCACHE_OK) {
+        GENAI_WARN("KV cache store plugin flush failed with status %d", static_cast<int>(status));
+    }
 }
 
 AbiKVCacheStore::AbiKVCacheStore(const OvKVCacheStoreVTable* vtable,
@@ -156,7 +154,7 @@ AbiKVCacheStore::AbiKVCacheStore(std::shared_ptr<AbiStoreInstance> instance,
     }
 }
 
-bool AbiKVCacheStore::report_restore_stats(const RestoreStats& stats) {
+bool AbiKVCacheStore::report_restore_stats(const RestoreStats& stats) noexcept {
     if (!m_takes_restore_stats || m_abandoned) {
         return false;
     }
@@ -172,7 +170,7 @@ bool AbiKVCacheStore::report_restore_stats(const RestoreStats& stats) {
     return true;
 }
 
-void AbiKVCacheStore::announce_prefix_tokens(const std::vector<PrefixTokens>& prefixes) {
+void AbiKVCacheStore::announce_prefix_tokens(const std::vector<PrefixTokens>& prefixes) noexcept {
     if (!m_takes_prefix_tokens || m_abandoned || prefixes.empty()) {
         return;
     }
@@ -205,7 +203,7 @@ OvKVCacheBlockKey AbiKVCacheStore::make_key(const std::string& group, const Pref
     return key;
 }
 
-std::vector<bool> AbiKVCacheStore::has_blocks(const std::vector<PrefixKey>& chain) const {
+std::vector<bool> AbiKVCacheStore::has_blocks(const std::vector<PrefixKey>& chain) const noexcept {
     std::vector<bool> present(chain.size(), false);
     // The plugin numbers the blocks by their place in the chain, so the chain it is asked about ends where a digest is
     // missing; whatever follows cannot be told to be stored.
@@ -223,7 +221,12 @@ std::vector<bool> AbiKVCacheStore::has_blocks(const std::vector<PrefixKey>& chai
     }
     std::vector<uint8_t> stored(known, 0);
     const OvKVCacheStatus status = m_vtable->has_blocks(m_store, keys.data(), stored.data(), keys.size());
-    OPENVINO_ASSERT(status == OV_KVCACHE_OK, "ABI store has_blocks failed with status ", status);
+    if (status != OV_KVCACHE_OK) {
+        GENAI_WARN("KV cache store plugin failed to probe group '%s' (status %d); treating the blocks as missing",
+                   m_group.c_str(),
+                   static_cast<int>(status));
+        return present;
+    }
     for (size_t i = 0; i < known; ++i) {
         present[i] = stored[i] != 0;
     }
@@ -231,15 +234,28 @@ std::vector<bool> AbiKVCacheStore::has_blocks(const std::vector<PrefixKey>& chai
 }
 
 std::vector<bool> AbiKVCacheStore::write_blocks(const std::vector<PrefixKey>& all_keys,
-                                                const std::vector<const std::vector<uint8_t>*>& all_data) {
-    OPENVINO_ASSERT(all_keys.size() == all_data.size(), "ABI store write_blocks needs one buffer per key");
+                                                const std::vector<const std::vector<uint8_t>*>& all_data) noexcept {
     std::vector<bool> written(all_keys.size(), false);
-    // A block without a digest cannot be addressed in the plugin.
+    if (all_keys.size() != all_data.size()) {
+        GENAI_WARN("KV cache store write_blocks got %zu keys and %zu buffers; nothing is written",
+                   all_keys.size(),
+                   all_data.size());
+        return written;
+    }
+    // A block without a digest cannot be addressed in the plugin, and a block of another size is not one of this store.
     std::vector<size_t> usable;
     for (size_t i = 0; i < all_keys.size(); ++i) {
-        if (all_keys[i].digest) {
-            usable.push_back(i);
+        if (!all_keys[i].digest) {
+            continue;
         }
+        if (all_data[i]->size() != m_block_size) {
+            GENAI_WARN("KV cache store of group '%s' got a block of %zu bytes instead of %zu; not written",
+                       m_group.c_str(),
+                       all_data[i]->size(),
+                       m_block_size);
+            continue;
+        }
+        usable.push_back(i);
     }
     const size_t count = usable.size();
     if (count == 0 || m_abandoned) {
@@ -257,7 +273,6 @@ std::vector<bool> AbiKVCacheStore::write_blocks(const std::vector<PrefixKey>& al
     for (size_t i = 0; i < count; ++i) {
         const PrefixKey& key = all_keys[usable[i]];
         const std::vector<uint8_t>& block = *all_data[usable[i]];
-        OPENVINO_ASSERT(block.size() == m_block_size, "ABI store block size mismatch");
         const std::vector<uint8_t>& source = m_use_async ? batch->owned_data[i] : block;
         // Seeding with the key binds the witness to the key it was written under, so a store that
         // returns a different (but internally valid) block for a read of this key is still caught below.
@@ -273,21 +288,28 @@ std::vector<bool> AbiKVCacheStore::write_blocks(const std::vector<PrefixKey>& al
     if (status == OV_KVCACHE_PENDING || status == OV_KVCACHE_ERR_CANCELLED) {
         return written;
     }
-    const bool batch_ok = status == OV_KVCACHE_OK || status == OV_KVCACHE_PARTIAL;
+    if (status != OV_KVCACHE_OK && status != OV_KVCACHE_PARTIAL) {
+        GENAI_WARN("KV cache store plugin failed to write a batch of group '%s' (status %d)",
+                   m_group.c_str(),
+                   static_cast<int>(status));
+        return written;
+    }
+    size_t failed = 0;
     for (size_t i = 0; i < count; ++i) {
-        if (batch->results[i].status == OV_KVCACHE_ERR_CAPACITY) {
-            continue;
+        if (batch->results[i].status == OV_KVCACHE_OK) {
+            written[usable[i]] = true;
+        } else if (batch->results[i].status != OV_KVCACHE_ERR_CAPACITY) {
+            ++failed;
         }
-        OPENVINO_ASSERT(batch_ok && batch->results[i].status == OV_KVCACHE_OK,
-                        "ABI store write_blocks failed with status ",
-                        batch->results[i].status);
-        written[usable[i]] = true;
+    }
+    if (failed > 0) {
+        GENAI_WARN("KV cache store plugin failed to write %zu of %zu blocks of group '%s'", failed, count, m_group.c_str());
     }
     return written;
 }
 
 std::vector<bool> AbiKVCacheStore::read_blocks(const std::vector<PrefixKey>& all_keys,
-                                               std::vector<std::vector<uint8_t>>& data) const {
+                                               std::vector<std::vector<uint8_t>>& data) const noexcept {
     std::vector<bool> found(all_keys.size(), false);
     data.assign(all_keys.size(), {});
     std::vector<size_t> usable;
@@ -316,17 +338,28 @@ std::vector<bool> AbiKVCacheStore::read_blocks(const std::vector<PrefixKey>& all
     if (status == OV_KVCACHE_PENDING || status == OV_KVCACHE_ERR_CANCELLED) {
         return found;
     }
-    const bool batch_ok = status == OV_KVCACHE_OK || status == OV_KVCACHE_PARTIAL;
+    if (status != OV_KVCACHE_OK && status != OV_KVCACHE_PARTIAL) {
+        GENAI_WARN("KV cache store plugin failed to read a batch of group '%s' (status %d); treating the blocks as "
+                   "missing",
+                   m_group.c_str(),
+                   static_cast<int>(status));
+        return found;
+    }
     for (size_t i = 0; i < count; ++i) {
         const PrefixKey& key = all_keys[usable[i]];
         std::vector<uint8_t>& scratch = batch->scratch[i];
         if (batch->results[i].status == OV_KVCACHE_ERR_NOT_FOUND) {
             continue;
         }
-        OPENVINO_ASSERT(batch_ok && batch->results[i].status == OV_KVCACHE_OK,
-                        "ABI store read_blocks failed with status ",
-                        batch->results[i].status);
-        OPENVINO_ASSERT(batch->results[i].bytes_read == scratch.size(), "ABI store returned a short read");
+        if (batch->results[i].status != OV_KVCACHE_OK || batch->results[i].bytes_read != scratch.size()) {
+            GENAI_WARN("KV cache store plugin failed to read a block of group '%s' (status %d, %llu of %zu bytes); "
+                       "treating it as a miss",
+                       m_group.c_str(),
+                       static_cast<int>(batch->results[i].status),
+                       static_cast<unsigned long long>(batch->results[i].bytes_read),
+                       scratch.size());
+            continue;
+        }
 
         const ContentHash expected_witness = compute_content_hash(scratch.data(), scratch.size(), witness_seed(key));
         if (batch->results[i].witness.len != sizeof(expected_witness) ||
@@ -388,16 +421,11 @@ OvKVCacheStatus AbiKVCacheStore::run_reads(const std::shared_ptr<ReadBatch>& bat
     OvKVCacheAsyncToken token = 0;
     const OvKVCacheStatus submitted =
         m_vtable->read_blocks_async(m_store, batch->requests.data(), batch->results.data(), count, &token);
-    OPENVINO_ASSERT(submitted == OV_KVCACHE_OK && token != 0, "ABI store read_blocks_async failed with status ", submitted);
-    // The buffers stay untouched until the token is terminal; a failed or cancelled batch has no usable items.
-    const OvKVCacheStatus finished = await_token(token, batch);
-    if (finished == OV_KVCACHE_PENDING || finished == OV_KVCACHE_ERR_CANCELLED) {
-        return finished;
+    if (submitted != OV_KVCACHE_OK || token == 0) {
+        return submitted != OV_KVCACHE_OK ? submitted : OV_KVCACHE_ERR_INTERNAL;
     }
-    OPENVINO_ASSERT(finished == OV_KVCACHE_OK || finished == OV_KVCACHE_PARTIAL,
-                    "ABI store async read ended with status ",
-                    finished);
-    return finished;
+    // The buffers stay untouched until the token is terminal; a failed or cancelled batch has no usable items.
+    return await_token(token, batch);
 }
 
 OvKVCacheStatus AbiKVCacheStore::run_writes(const std::shared_ptr<WriteBatch>& batch) const {
@@ -408,31 +436,30 @@ OvKVCacheStatus AbiKVCacheStore::run_writes(const std::shared_ptr<WriteBatch>& b
     OvKVCacheAsyncToken token = 0;
     const OvKVCacheStatus submitted =
         m_vtable->write_blocks_async(m_store, batch->requests.data(), batch->results.data(), count, &token);
-    OPENVINO_ASSERT(submitted == OV_KVCACHE_OK && token != 0, "ABI store write_blocks_async failed with status ", submitted);
-    const OvKVCacheStatus finished = await_token(token, batch);
-    if (finished == OV_KVCACHE_PENDING || finished == OV_KVCACHE_ERR_CANCELLED) {
-        return finished;
+    if (submitted != OV_KVCACHE_OK || token == 0) {
+        return submitted != OV_KVCACHE_OK ? submitted : OV_KVCACHE_ERR_INTERNAL;
     }
-    OPENVINO_ASSERT(finished == OV_KVCACHE_OK || finished == OV_KVCACHE_PARTIAL,
-                    "ABI store async write ended with status ",
-                    finished);
-    return finished;
+    return await_token(token, batch);
 }
 
-void AbiKVCacheStore::invalidate(const PrefixKey& prefix_key) {
+void AbiKVCacheStore::invalidate(const PrefixKey& prefix_key) noexcept {
     if (m_abandoned || !prefix_key.digest) {
         return;
     }
     const OvKVCacheBlockKey key = make_key(m_group, prefix_key);
     const OvKVCacheStatus status = m_vtable->drop_blocks(m_store, &key, 1);
-    OPENVINO_ASSERT(status == OV_KVCACHE_OK, "ABI store drop_blocks failed with status ", status);
+    if (status != OV_KVCACHE_OK) {
+        GENAI_WARN("KV cache store plugin could not drop a block of group '%s' (status %d)",
+                   m_group.c_str(),
+                   static_cast<int>(status));
+    }
 }
 
-size_t AbiKVCacheStore::block_bytes() const {
+size_t AbiKVCacheStore::block_bytes() const noexcept {
     return m_block_size;
 }
 
-size_t AbiKVCacheStore::capacity_blocks_hint() const {
+size_t AbiKVCacheStore::capacity_blocks_hint() const noexcept {
     return m_capacity_blocks;
 }
 
@@ -447,7 +474,7 @@ size_t AbiKVCacheStore::get_num_free_blocks() const {
     return stats.blocks >= m_capacity_blocks ? 0 : m_capacity_blocks - stats.blocks;
 }
 
-void AbiKVCacheStore::flush() {
+void AbiKVCacheStore::flush() noexcept {
     m_instance->flush();
 }
 

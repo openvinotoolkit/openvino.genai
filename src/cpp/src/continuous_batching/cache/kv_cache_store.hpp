@@ -47,6 +47,10 @@ struct PrefixTokens {
 /**
  * @brief Host-internal, key-addressed interface to a KV/linear-attention cache block store.
  *
+ * The calls that move blocks never throw: a failure is reported per block (false), and a store that fails is simply
+ * a store that does not have the block. The one place that turns a plugin's status codes and exceptions into that is
+ * the store itself.
+ *
  * A block is identified purely by its PrefixKey; implementations own whatever indexing, placement and eviction scheme
  * they like internally, and callers never see or manage a physical storage location. Every store evicts by its own
  * policy when it is full: a write never fails for lack of capacity, and any block written earlier may be gone by the
@@ -66,7 +70,7 @@ public:
      * this list as a placement hint, so callers pass a complete chain and never a bare block.
      * @return Whether each block of @p chain is stored.
      */
-    virtual std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const = 0;
+    virtual std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const noexcept = 0;
 
     /**
      * @brief Reads several blocks in one call.
@@ -74,7 +78,7 @@ public:
      * @return Whether each block of @p keys was found.
      */
     virtual std::vector<bool> read_blocks(const std::vector<PrefixKey>& keys,
-                                          std::vector<std::vector<uint8_t>>& data) const = 0;
+                                          std::vector<std::vector<uint8_t>>& data) const noexcept = 0;
 
     /**
      * @brief Persists several blocks in one call, replacing any existing entry for the same key.
@@ -83,11 +87,11 @@ public:
      * no block without a digest); never a full store.
      */
     virtual std::vector<bool> write_blocks(const std::vector<PrefixKey>& keys,
-                                           const std::vector<const std::vector<uint8_t>*>& data) = 0;
+                                           const std::vector<const std::vector<uint8_t>*>& data) noexcept = 0;
 
     /// Quarantines the entry for @p key, e.g. a block that failed verification. Never used to make room. Not an error
     /// when missing.
-    virtual void invalidate(const PrefixKey& key) = 0;
+    virtual void invalidate(const PrefixKey& key) noexcept = 0;
 
     /// @return Byte size of one block, as persisted by this store.
     virtual size_t block_bytes() const = 0;
@@ -103,15 +107,15 @@ public:
     virtual bool wants_chain_context() const = 0;
 
     /// Makes everything written so far durable. A synchronous write does not imply persistence for a buffering
-    /// backend, so callers that report data as saved must flush first. Throws on failure.
-    virtual void flush() {}
+    /// backend, so callers that report data as saved must flush first. A failure is logged by the store.
+    virtual void flush() noexcept {}
 
     /**
      * @brief Tells the store what a prefix restore found, once per request after the restore is decided.
      * @return Whether the store took the report and so reports the reuse metrics itself; when false the caller
      * reports them.
      */
-    virtual bool report_restore_stats(const RestoreStats& /*stats*/) {
+    virtual bool report_restore_stats(const RestoreStats& /*stats*/) noexcept {
         return false;
     }
 
@@ -123,7 +127,7 @@ public:
 
     /// Tells the store the tokens of the checkpoints of the call that follows. A checkpoint whose tokens are no longer
     /// known is left out, and the store has to cope with that.
-    virtual void announce_prefix_tokens(const std::vector<PrefixTokens>& /*prefixes*/) {}
+    virtual void announce_prefix_tokens(const std::vector<PrefixTokens>& /*prefixes*/) noexcept {}
 };
 
 /**
