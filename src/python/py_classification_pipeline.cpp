@@ -19,8 +19,7 @@ namespace pyutils = ov::genai::pybind::utils;
 namespace {
 
 const auto classification_pipeline_docstring = R"(
-Classifies a prompt with optional images using a vision-language model exported as
-`*ForSequenceClassification` (text-classification task).
+Classifies a prompt with optional images using a vision-language classification model.
 
 The scores are computed from the logits of the last prompt token. No text is generated, and no chat template or
 special tokens are added: the caller builds the complete model prompt.
@@ -31,8 +30,9 @@ Structure to keep ClassificationPipeline configuration parameters.
 
 Attributes:
     classification_activation (ClassificationActivation, optional):
-        Activation applied to the logits. If not set, it is derived from `problem_type` in config.json:
-        NONE for `regression`, SIGMOID for `multi_label_classification` or a single label, SOFTMAX otherwise.
+        Activation applied to the logits. If not set, it is selected from the model: NONE if `problem_type` in
+        config.json is `regression`; SIGMOID if it is `multi_label_classification` or if the model has a single
+        label (logits of shape [1, 1]); SOFTMAX otherwise.
 )";
 
 const auto classify_docstring = R"(

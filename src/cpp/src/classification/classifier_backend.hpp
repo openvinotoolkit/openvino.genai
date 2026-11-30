@@ -37,7 +37,7 @@ struct ClassificationInputs {
     std::vector<ov::Tensor> images;
 };
 
-/// Model-specific part of ClassificationPipeline: turns one item into the logits of the classification head.
+/// Model-specific part of ClassificationPipeline: turns one item into the logits of the classifier.
 class ClassifierBackend {
 public:
     virtual ~ClassifierBackend() = default;

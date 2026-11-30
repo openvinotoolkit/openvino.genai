@@ -12,8 +12,8 @@
 
 namespace ov::genai {
 
-/// Visual language classifier: InputsEmbedder merges the text and media embeddings, the language model ends in the
-/// classification head and outputs [batch, seq_len, num_labels], reduced to the last token in the compiled graph.
+/// Visual language classifier: InputsEmbedder merges the text and media embeddings, the language model outputs
+/// [batch, seq_len, num_labels] logits, reduced to the last token in the compiled graph.
 class VLMClassifierBackend final : public ClassifierBackend {
 public:
     VLMClassifierBackend(const std::filesystem::path& models_path,
