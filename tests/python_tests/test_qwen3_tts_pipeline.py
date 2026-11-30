@@ -713,18 +713,20 @@ def test_qwen3_tts_voicedesign_optimum_vs_genai_without_language(
 
 @pytest.mark.speech_generation
 @pytest.mark.parametrize(
-    "model_fixture,variant",
+    "model_fixture,variant,do_sample",
     [
-        pytest.param("tiny_qwen3_tts_base_ov_path", "base-xvector", id="base-xvector"),
-        pytest.param("tiny_qwen3_tts_base_ov_path", "base-icl", id="base-icl"),
-        pytest.param("tiny_qwen3_tts_customvoice_ov_path", "customvoice", id="customvoice"),
-        pytest.param("tiny_qwen3_tts_voicedesign_ov_path", "voice-design", id="voice-design"),
+        pytest.param("tiny_qwen3_tts_base_ov_path", "base-xvector", False, id="base-xvector"),
+        pytest.param("tiny_qwen3_tts_base_ov_path", "base-icl", False, id="base-icl"),
+        pytest.param("tiny_qwen3_tts_customvoice_ov_path", "customvoice", False, id="customvoice"),
+        pytest.param("tiny_qwen3_tts_customvoice_ov_path", "customvoice", True, id="customvoice-sampled"),
+        pytest.param("tiny_qwen3_tts_voicedesign_ov_path", "voice-design", False, id="voice-design"),
     ],
 )
 def test_qwen3_tts_sync_pa_batch_variants_and_metrics(
     request: pytest.FixtureRequest,
     model_fixture: str,
     variant: str,
+    do_sample: bool,
 ):
     language = "English"
     model_path = request.getfixturevalue(model_fixture)
@@ -732,8 +734,9 @@ def test_qwen3_tts_sync_pa_batch_variants_and_metrics(
     prompts = [prompt, prompt + " Again."]
     properties = {
         "language": language,
-        "do_sample": False,
-        "subtalker_dosample": False,
+        "do_sample": do_sample,
+        "subtalker_dosample": do_sample,
+        "rng_seed": 42,
         "min_new_tokens": 8,
         "max_new_tokens": 8,
         "non_streaming_mode": True,
