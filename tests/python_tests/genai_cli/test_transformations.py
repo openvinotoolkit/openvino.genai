@@ -8,6 +8,8 @@ import subprocess  # nosec B404
 import sys
 from pathlib import Path
 
+import platform
+
 import pytest
 
 from genai_cli.utils import EXPORTS, SUPPORTED_ARCHITECTURES, TASK_PIPELINES, download, export
@@ -84,6 +86,10 @@ def test_convert_transformations(profiled_export):
 
 @pytest.mark.parametrize("attention_backend", ATTENTION_BACKEND_TRANSFORMATIONS)
 def test_compile_transformations(profiled_export, monkeypatch, attention_backend):
+    if attention_backend == "PA" and sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
+        # Exclude PA transformations tests, due to bug CVS-194249
+        pytest.skip("CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon")
+
     model_type, task, output, _ = profiled_export
     # A subprocess, OpenVINO writes the pass log from C++.
     code = (
@@ -102,11 +108,6 @@ def test_compile_transformations(profiled_export, monkeypatch, attention_backend
     expected_transformations = (
         EXPECTED_TRANSFORMATIONS[model_type]["compile"] + ATTENTION_BACKEND_TRANSFORMATIONS[attention_backend]
     )
-    import platform
-
-    if attention_backend == "PA" and sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
-        # Exclude PA transformations tests, due to bug CVS-194249
-        pytest.skip("CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon")
 
     if attention_backend == "SDPA" and sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         # Exclude SDPA fusion transformations, due to bug CVS-201007
