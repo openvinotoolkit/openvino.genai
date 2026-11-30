@@ -496,7 +496,6 @@ public:
         m_audio_scheduler = std::make_shared<FlowMatchEulerDiscreteScheduler>(m_scheduler_config);
 
         const std::string text_encoder = data["text_encoder"][1].get<std::string>();
-        // LTX-2.5's Gemma 4 text encoder is exported with the same interface: packed hidden states of all layers
         if (text_encoder == "Gemma3ForConditionalGeneration" ||
             text_encoder == "Gemma4UnifiedForConditionalGeneration") {
             m_text_encoder = std::make_shared<Gemma3TextEncoder>(root_dir / "text_encoder");
