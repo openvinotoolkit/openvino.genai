@@ -131,7 +131,7 @@ public:
                             "Qwen3-TTS request ran out of KV-cache memory. "
                             "Increase SchedulerConfig.cache_size or reduce the batch size.");
             OPENVINO_ASSERT(status == GenerationStatus::FINISHED, "Qwen3-TTS request did not finish");
-            auto output = handle->read_all();
+            auto output = handle->read();
             const auto metrics = handle->get_perf_metrics();
             result.perf_metrics.num_generated_samples += output.waveform.get_size();
             result.perf_metrics.raw_metrics.tokenization_durations.insert(

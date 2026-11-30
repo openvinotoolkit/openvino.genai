@@ -3,9 +3,6 @@
 
 #include "speech_generation/speech_generation_handle.hpp"
 
-#include <algorithm>
-#include <vector>
-
 #include "speech_generation/speech_generation_stream.hpp"
 
 using namespace ov::genai;
@@ -42,38 +39,6 @@ SpeechGenerationOutput SpeechGenerationHandleImpl::read() {
     OPENVINO_ASSERT(!(is_stopped() || is_cancelled()) || m_generation_stream->can_read(),
                     "SpeechGenerationHandle cannot be used after it is stopped / cancelled.");
     return m_generation_stream->read();
-}
-
-SpeechGenerationOutput SpeechGenerationHandleImpl::read_all() {
-    OPENVINO_ASSERT(!(is_stopped() || is_cancelled()) || m_generation_stream->can_read(),
-                    "SpeechGenerationHandle cannot be used after it is stopped / cancelled.");
-    std::vector<float> samples;
-    SpeechGenerationOutput result;
-    GenerationFinishReason finish_reason = GenerationFinishReason::NONE;
-    while (get_status() == GenerationStatus::RUNNING || m_generation_stream->can_read()) {
-        SpeechGenerationOutput chunk = read();
-        if (chunk.waveform && chunk.waveform.get_size() > 0) {
-            const float* chunk_data = chunk.waveform.data<const float>();
-            samples.insert(samples.end(), chunk_data, chunk_data + chunk.waveform.get_size());
-        }
-        if (chunk.output_sample_rate != 0) {
-            result.output_sample_rate = chunk.output_sample_rate;
-        }
-        finish_reason = chunk.finish_reason;
-        if (chunk.speaker_embedding) {
-            result.speaker_embedding = chunk.speaker_embedding;
-        }
-        if (chunk.ref_codec_ids) {
-            result.ref_codec_ids = chunk.ref_codec_ids;
-        }
-    }
-
-    result.waveform = ov::Tensor(ov::element::f32, ov::Shape{samples.size()});
-    std::copy(samples.begin(), samples.end(), result.waveform.data<float>());
-    result.finish_reason = finish_reason == GenerationFinishReason::NONE
-        ? m_generation_stream->get_finish_reason()
-        : finish_reason;
-    return result;
 }
 
 SpeechGenerationPerfMetrics SpeechGenerationHandleImpl::get_perf_metrics() const {
