@@ -261,7 +261,13 @@ def analyze_args(args):
     model_args["genai"] = not optimum
     model_args["from_onnx"] = args.from_onnx
 
-    has_torch_compile_options = any([args.torch_compile_options is not None, args.torch_compile_options is not None, args.torch_compile_dynamic])
+    has_torch_compile_options = any(
+        [
+            args.torch_compile_options is not None,
+            args.torch_compile_input_module is not None,
+            args.torch_compile_dynamic,
+        ]
+    )
     if model_args["torch_compile_backend"] is None and has_torch_compile_options:
         log.warning("torch.compile configuration options provided, but backend is not selected, openvino backend will be used")
         model_args["torch_compile_backend"] = "openvino"
