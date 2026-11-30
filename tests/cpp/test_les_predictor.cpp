@@ -83,8 +83,12 @@ void write_safetensors(const std::filesystem::path& path,
 }
 
 // Router inputs norm_i = x * gamma_i named like the PyTorch frontend names post_attention_layernorm, MoE routers
-// MatMul -> Sigmoid -> Add -> TopK on layers 1 and 2. `paged`: x is [T, 1, H] and the model has subsequence_begins.
-std::shared_ptr<ov::Model> make_model(bool paged, const std::vector<std::vector<float>>& gammas, std::mt19937& rng) {
+// MatMul -> Sigmoid -> Add -> TopK on layers 1 and 2 with `experts` experts. `paged`: x is [T, 1, H] and the model has
+// subsequence_begins.
+std::shared_ptr<ov::Model> make_model(bool paged,
+                                      const std::vector<std::vector<float>>& gammas,
+                                      std::mt19937& rng,
+                                      size_t experts = EXPERTS) {
     auto x = std::make_shared<v0::Parameter>(ov::element::f32,
                                              paged ? ov::PartialShape{-1, 1, HIDDEN} : ov::PartialShape{-1, -1, HIDDEN});
     x->output(0).set_names({"x"});
@@ -110,10 +114,10 @@ std::shared_ptr<ov::Model> make_model(bool paged, const std::vector<std::vector<
         }
         auto flat = std::make_shared<v1::Reshape>(norm, v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{-1, int64_t(HIDDEN)}), false);
         flat->set_friendly_name(scope + ".mlp/aten::view/Reshape");
-        auto w = v0::Constant::create(ov::element::f32, {EXPERTS, HIDDEN}, random_vector(EXPERTS * HIDDEN, rng));
+        auto w = v0::Constant::create(ov::element::f32, {experts, HIDDEN}, random_vector(experts * HIDDEN, rng));
         auto logits = std::make_shared<v0::MatMul>(flat, w, false, true);
         auto scores = std::make_shared<v0::Sigmoid>(logits);
-        auto bias = v0::Constant::create(ov::element::f32, {EXPERTS}, random_vector(EXPERTS, rng));
+        auto bias = v0::Constant::create(ov::element::f32, {experts}, random_vector(experts, rng));
         auto topk = std::make_shared<v11::TopK>(std::make_shared<v1::Add>(scores, bias),
                                                 v0::Constant::create(ov::element::i64, {}, {int64_t(ROUTER_K)}),
                                                 -1, ov::op::TopKMode::MAX, ov::op::TopKSortType::SORT_VALUES,
@@ -194,6 +198,13 @@ TEST_F(LESPredictorTest, AnalyzeKeepsModel) {
     EXPECT_EQ(info.top_k, ROUTER_K);
     EXPECT_EQ(model->get_ops().size(), num_ops);
     EXPECT_EQ(model->get_results().size(), NUM_LAYERS);
+}
+
+TEST_F(LESPredictorTest, RejectsRouterWithOtherExpertCount) {
+    // the router selects ROUTER_K of 4 experts, the predictor predicts from EXPERTS = 6: ids 4 and 5 do not exist
+    auto model = make_model(false, gammas, model_rng, 4);
+    const ov::genai::LESPredictor predictor(path);
+    EXPECT_THROW(ov::genai::les::analyze(model, predictor), ov::Exception);
 }
 
 TEST_F(LESPredictorTest, PredictorModelMatchesReference) {

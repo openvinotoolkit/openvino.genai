@@ -109,6 +109,23 @@ std::shared_ptr<ov::op::util::TopKBase> find_router_topk(const NodeOutput& route
     return nullptr;
 }
 
+// The number of experts the router chooses from: the TopK input dimension along the TopK axis, 0 if it is not static.
+size_t router_num_experts(const ov::op::util::TopKBase& topk) {
+    const auto& shape = topk.get_input_partial_shape(0);
+    if (shape.rank().is_dynamic()) {
+        return 0;
+    }
+    const int64_t rank = shape.rank().get_length();
+    int64_t axis = topk.get_provided_axis();
+    if (axis < 0) {
+        axis += rank;
+    }
+    if (axis < 0 || axis >= rank || shape[axis].is_dynamic()) {
+        return 0;
+    }
+    return static_cast<size_t>(shape[axis].get_length());
+}
+
 // top_k(sigmoid(W cur + W' prev) + b): the indices of the predicted experts, i32. The device plugin reads the weights
 // of this exact form: MatMul(input, weight), Add, Sigmoid, Add(bias), TopK.
 NodeOutput build_head(const LESPredictorImpl::Head& head, const NodeOutput& cur, const NodeOutput& prev, size_t top_k) {
@@ -227,6 +244,11 @@ PredictorInfo analyze(const std::shared_ptr<ov::Model>& model, const LESPredicto
         OPENVINO_ASSERT(topk, "LES predictor: decoder layer ", layer, " has no MoE router (TopK) in the model");
         const size_t router_k = topk->get_k();
         OPENVINO_ASSERT(router_k > 0, "LES predictor: the router TopK of layer ", layer, " has no constant k");
+        const size_t router_experts = router_num_experts(*topk);
+        OPENVINO_ASSERT(router_experts > 0, "LES predictor: the number of experts of the router of layer ", layer,
+                        " is not static in the model");
+        OPENVINO_ASSERT(router_experts == impl.num_experts, "LES predictor: the router of layer ", layer, " has ",
+                        router_experts, " experts, the predictor has ", impl.num_experts);
         OPENVINO_ASSERT(info.top_k == 0 || info.top_k == router_k,
                         "LES predictor: the routers select different numbers of experts");
         info.top_k = router_k;
