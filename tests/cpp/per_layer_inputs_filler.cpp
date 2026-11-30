@@ -188,6 +188,23 @@ TEST_F(TestPerLayerInputsFiller, validation_window_passes_all_scheduled_ids_to_c
     EXPECT_EQ(per_layer_calls(), (std::vector<std::vector<int64_t>>{{7, 8, 9}}));
 }
 
+TEST_F(TestPerLayerInputsFiller, window_crossing_prompt_end_copies_prompt_rows_and_calls_callback_for_rest) {
+    const auto group = make_carrying_group(1, 2);
+    append_generated_token(m_runner, group, first_sequence(group), 7);
+    append_generated_token(m_runner, group, first_sequence(group), 8);
+    // A recompute after preemption: the last prompt token and both generated tokens run in one window.
+    group->update_processed_tokens_num(1);
+    group->schedule_tokens(3);
+
+    ASSERT_NO_THROW(forward({group}));
+
+    const auto prompt = prompt_slice(1, 2);
+    const auto second_prompt_row = std::vector<float>(prompt.begin() + PER_TOKEN_SIZE, prompt.end());
+    EXPECT_EQ(per_layer_shape(), (ov::Shape{3, 1, NUM_LAYERS, LAYER_DIM}));
+    EXPECT_EQ(per_layer_values(), concat(concat(second_prompt_row, token_rows(7)), token_rows(8)));
+    EXPECT_EQ(per_layer_calls(), (std::vector<std::vector<int64_t>>{{7, 8}}));
+}
+
 TEST_F(TestPerLayerInputsFiller, lacking_group_zeros_rows_left_by_previous_step) {
     const std::vector<SequenceGroup::Ptr> first_step{make_carrying_group(1, 3)};
     schedule_prompts(first_step);
