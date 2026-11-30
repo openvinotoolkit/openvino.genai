@@ -34,12 +34,7 @@ public:
             if (!carries_per_layer_inputs(sequence_group)) {
                 continue;
             }
-            const ov::Tensor& per_layer_inputs = sequence_group->get_per_layer_inputs();
-            OPENVINO_ASSERT(per_layer_inputs.get_element_type() == ov::element::f32,
-                            "per_layer_inputs must have element type f32");
-            const ov::Shape& shape = per_layer_inputs.get_shape();
-            OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1,
-                            "per_layer_inputs must have shape [1, tokens, num_hidden_layers, hidden_size]");
+            const ov::Shape& shape = sequence_group->get_lm_extra_input("per_layer_inputs").get_shape();
             if (carrying_shape.empty()) {
                 carrying_shape = shape;
                 continue;
@@ -91,9 +86,7 @@ public:
         // Initial per_layer_inputs and per_layer_inputs_callback output have shape [1, total_num_tokens, num_hidden_layers, hidden_size].
         // PA model expects [total_num_tokens, 1, num_hidden_layers, hidden_size] input shape.
         if (num_scheduled_prompt_tokens > 0) {
-            const auto& initial_per_layer_inputs = sequence_group->get_per_layer_inputs();
-            OPENVINO_ASSERT(initial_per_layer_inputs.get_element_type() == ov::element::f32,
-                "per_layer_inputs must have element type f32");
+            const auto& initial_per_layer_inputs = sequence_group->get_lm_extra_input("per_layer_inputs");
             OPENVINO_ASSERT(initial_per_layer_inputs.get_size() >=
                                 (num_processed_tokens + num_scheduled_prompt_tokens) * m_per_token_size,
                 "stored per_layer_inputs has ", initial_per_layer_inputs.get_size(), " elements, expected at least ",
@@ -107,14 +100,16 @@ public:
             const auto& generated_ids = sequence->get_generated_ids();
             const size_t generated_offset_from_prompt = num_processed_tokens + num_scheduled_prompt_tokens - prompt_len;
             ov::Tensor input_ids(ov::element::i64, {1, num_generated_tokens});
-            std::copy_n(generated_ids.begin() + generated_offset_from_prompt, num_generated_tokens, input_ids.data<int64_t>());
+            std::copy_n(generated_ids.begin() + generated_offset_from_prompt,
+                        num_generated_tokens,
+                        input_ids.data<int64_t>());
 
             const ov::Tensor per_layer_embeds = m_embeds_callback(input_ids);
             OPENVINO_ASSERT(per_layer_embeds.get_element_type() == ov::element::f32,
                 "per_layer_embeddings_callback must return a tensor with element type f32");
-            OPENVINO_ASSERT(per_layer_embeds.get_size() >= num_generated_tokens * m_per_token_size,
-                "per_layer_embeddings_callback returned ", per_layer_embeds.get_size(),
-                " elements, expected at least ", num_generated_tokens * m_per_token_size);
+            OPENVINO_ASSERT(per_layer_embeds.get_size() == num_generated_tokens * m_per_token_size,
+                "per_layer_embeddings_callback returned ", per_layer_embeds.get_size(), " elements, expected ",
+                num_generated_tokens * m_per_token_size);
             std::copy_n(per_layer_embeds.data<const float>(),
                         num_generated_tokens * m_per_token_size,
                         dst + num_scheduled_prompt_tokens * m_per_token_size);
@@ -132,7 +127,7 @@ public:
 
 private:
     static bool carries_per_layer_inputs(const SequenceGroup::CPtr& sequence_group) {
-        const ov::Tensor& per_layer_inputs = sequence_group->get_per_layer_inputs();
+        const ov::Tensor& per_layer_inputs = sequence_group->get_lm_extra_input("per_layer_inputs");
         return per_layer_inputs && per_layer_inputs.get_size() > 0;
     }
 

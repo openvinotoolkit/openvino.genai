@@ -72,12 +72,14 @@ public:
         const auto& deepstack_group_data = m_deepstack_group_data_list[m_group_index];
         const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
         const size_t group_position_id = sequence_group->get_num_processed_tokens();
-        const auto& mask = sequence_group->get_visual_pos_masks();
+        const auto& mask = sequence_group->get_lm_extra_input("visual_pos_masks");
+        // A mask without embeds would mark rows that are never written, so only carrying groups use it.
+        const bool* mask_src = deepstack_group_data.carries ? mask.data<const bool>() : nullptr;
+        const size_t mask_size = deepstack_group_data.carries ? mask.get_size() : 0;
         bool* mask_dst = m_visual_pos_masks_data + m_visual_pos_masks_offset;
         for (size_t j = 0; j < num_scheduled_tokens; ++j) {
             const size_t pos = group_position_id + j;
-            // A mask without embeds would mark rows that are never written, so only carrying groups use it.
-            mask_dst[j] = (deepstack_group_data.carries && pos < mask->size()) ? (*mask)[pos] : false;
+            mask_dst[j] = pos < mask_size ? mask_src[pos] : false;
         }
         m_visual_pos_masks_offset += num_scheduled_tokens;
 
@@ -126,8 +128,9 @@ private:
     // Records one entry per group, so fill() can look it up by batch position.
     void aggregate_deepstack_data(const SequenceGroup::CPtr& sequence_group) {
         DeepstackGroupData deepstack_group_data{};
-        deepstack_group_data.carries =
-            sequence_group->get_deepstack_visual_embeds() && sequence_group->get_visual_pos_masks();
+        const ov::Tensor& deepstack = sequence_group->get_lm_extra_input("deepstack_visual_embeds");
+        const ov::Tensor& mask = sequence_group->get_lm_extra_input("visual_pos_masks");
+        deepstack_group_data.carries = deepstack && mask;
         if (!deepstack_group_data.carries) {
             m_deepstack_group_data_list.push_back(deepstack_group_data);
             return;
@@ -135,7 +138,7 @@ private:
         m_have_deepstack_visual_inputs = true;
 
         const size_t num_sequences = sequence_group->num_running_seqs();
-        const auto& deepstack_shape = sequence_group->get_deepstack_visual_embeds().get_shape();
+        const auto& deepstack_shape = deepstack.get_shape();
         if (m_deepstack_layers_num == 0) {
             m_deepstack_layers_num = deepstack_shape[0];
         } else {
@@ -144,14 +147,15 @@ private:
         }
 
         // Count scheduled vision tokens based on visual_pos_masks to sync with deepstack_visual_embeds
-        const auto& mask = *sequence_group->get_visual_pos_masks();
+        const bool* mask_data = mask.data<const bool>();
+        const size_t mask_size = mask.get_size();
         const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
         const size_t group_position_id = sequence_group->get_num_processed_tokens();
         const size_t prompt_len = sequence_group->get_prompt_len();
 
         // Count vision tokens before the scheduled window
-        for (size_t pos = 0; pos < group_position_id && pos < mask.size(); ++pos) {
-            if (mask[pos]) {
+        for (size_t pos = 0; pos < group_position_id && pos < mask_size; ++pos) {
+            if (mask_data[pos]) {
                 deepstack_group_data.vision_tokens_offset++;
             }
         }
@@ -159,7 +163,7 @@ private:
         // Count vision tokens within the scheduled window
         for (size_t j = 0; j < num_scheduled_tokens; ++j) {
             const size_t pos = group_position_id + j;
-            if (pos < prompt_len && pos < mask.size() && mask[pos]) {
+            if (pos < prompt_len && pos < mask_size && mask_data[pos]) {
                 deepstack_group_data.scheduled_vision_tokens_num++;
             }
         }
@@ -175,7 +179,7 @@ private:
             OPENVINO_ASSERT(m_deepstack_visual_embeds.get_shape()[1] == 1,
                 "Unexpected deepstack_visual_embeds shape when no vision tokens are scheduled");
         } else if (deepstack_group_data.scheduled_vision_tokens_num > 0) {
-            const auto& deepstack = sequence_group->get_deepstack_visual_embeds();
+            const auto& deepstack = sequence_group->get_lm_extra_input("deepstack_visual_embeds");
 
             const float* src = deepstack.data<const float>();
             const size_t src_vision_tokens_num = deepstack.get_shape()[1];

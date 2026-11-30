@@ -5,7 +5,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <numeric>
+#include <tuple>
 
 #include "extra_input_test_utils.hpp"
 
@@ -277,4 +279,20 @@ TEST_F(TestDeepstackFiller, carrying_groups_with_different_layer_counts_throw) {
     };
     EXPECT_THAT(forward_both,
                 testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("Inconsistent number of deepstack layers")));
+}
+
+// A u8 mask is a likely slip for a mask built in numpy, and the deepstack filler reads the mask as bool.
+TEST_F(TestDeepstackFiller, non_boolean_mask_rejected_by_group_constructor) {
+    ov::Tensor mask(ov::element::u8, {1, VISION_MASK.size()});
+    std::copy(VISION_MASK.begin(), VISION_MASK.end(), mask.data<uint8_t>());
+    const ov::Tensor embeds = make_deepstack_rows(VISION_ID, LAYERS, VISION_TOKENS);
+
+    const auto make_group = [&] {
+        std::ignore = make_embeddings_group(VISION_ID,
+                                            VISION_MASK.size(),
+                                            {{"deepstack_visual_embeds", embeds}, {"visual_pos_masks", mask}});
+    };
+    EXPECT_THAT(make_group,
+                testing::ThrowsMessage<ov::Exception>(
+                    testing::HasSubstr("visual_pos_masks must have element type boolean")));
 }
