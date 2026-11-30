@@ -56,10 +56,6 @@ public:
     // Reads audio produced since the previous read() call for this request.
     SpeechGenerationOutput read();
 
-    // Blocks until generation finishes, returning the fully concatenated waveform and any
-    // resolved Qwen3-TTS Base voice-cloning artifacts.
-    SpeechGenerationOutput read_all();
-
     SpeechGenerationPerfMetrics get_perf_metrics() const;
 };
 
