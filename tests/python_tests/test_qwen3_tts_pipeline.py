@@ -171,7 +171,12 @@ def optimum_qwen3_tts_base_model(tiny_qwen3_tts_base_ov_path: Path):
 
 @pytest.fixture
 def genai_qwen3_tts_base_pipe(tiny_qwen3_tts_base_ov_path: Path):
-    return ov_genai.Text2SpeechPipeline(str(tiny_qwen3_tts_base_ov_path), "CPU")
+    # Match Optimum's stateful SDPA path for waveform-parity tests.
+    return ov_genai.Text2SpeechPipeline(
+        str(tiny_qwen3_tts_base_ov_path),
+        "CPU",
+        ATTENTION_BACKEND="SDPA",
+    )
 
 
 @pytest.fixture(scope="module")
@@ -192,7 +197,11 @@ def optimum_qwen3_tts_customvoice_model(tiny_qwen3_tts_customvoice_ov_path: Path
 
 @pytest.fixture
 def genai_qwen3_tts_customvoice_pipe(tiny_qwen3_tts_customvoice_ov_path: Path):
-    return ov_genai.Text2SpeechPipeline(str(tiny_qwen3_tts_customvoice_ov_path), "CPU")
+    return ov_genai.Text2SpeechPipeline(
+        str(tiny_qwen3_tts_customvoice_ov_path),
+        "CPU",
+        ATTENTION_BACKEND="SDPA",
+    )
 
 
 @pytest.fixture(scope="module")
@@ -213,7 +222,11 @@ def optimum_qwen3_tts_voicedesign_model(tiny_qwen3_tts_voicedesign_ov_path: Path
 
 @pytest.fixture
 def genai_qwen3_tts_voicedesign_pipe(tiny_qwen3_tts_voicedesign_ov_path: Path):
-    return ov_genai.Text2SpeechPipeline(str(tiny_qwen3_tts_voicedesign_ov_path), "CPU")
+    return ov_genai.Text2SpeechPipeline(
+        str(tiny_qwen3_tts_voicedesign_ov_path),
+        "CPU",
+        ATTENTION_BACKEND="SDPA",
+    )
 
 
 def _run_optimum_base_generate(
