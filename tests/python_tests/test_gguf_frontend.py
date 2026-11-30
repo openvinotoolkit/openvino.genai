@@ -570,6 +570,44 @@ def test_gguf_vlm_requires_projector(tiny_gguf_vlm_model):
         genai.VLMPipeline(language, "CPU")
 
 
+def copy_gguf_with_metadata(source, destination, overrides):
+    from gguf import GGUFReader, GGUFValueType, GGUFWriter
+
+    reader = GGUFReader(source)
+    writer = GGUFWriter(destination, reader.get_field("general.architecture").contents())
+    for field in reader.fields.values():
+        if field.name == "general.architecture" or field.name.startswith("GGUF."):
+            continue
+        sub_type = field.types[-1] if field.types[0] == GGUFValueType.ARRAY else None
+        writer.add_key_value(field.name, overrides.get(field.name, field.contents()), field.types[0], sub_type)
+    for tensor in reader.tensors:
+        writer.add_tensor_info(
+            tensor.name, tensor.data.shape, tensor.data.dtype, tensor.data.nbytes, tensor.tensor_type
+        )
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_ti_data_to_file()
+    for tensor in reader.tensors:
+        writer.write_tensor_data(tensor.data)
+    writer.close()
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"clip.vision.image_std": [0.5, 0.0, 0.5]}, "image_std must be finite and positive"),
+        ({"clip.vision.image_std": [0.5, float("nan"), 0.5]}, "image_std must be finite and positive"),
+        ({"clip.vision.image_size": 80}, "does not match the position table"),
+    ],
+)
+def test_gguf_vlm_rejects_inconsistent_projector_metadata(tiny_gguf_vlm_model, tmp_path, overrides, message):
+    language, projector = tiny_gguf_vlm_model
+    patched = tmp_path / "mmproj.gguf"
+    copy_gguf_with_metadata(projector, patched, overrides)
+    with pytest.raises(RuntimeError, match=message):
+        genai.VLMPipeline(language, "CPU", mmproj_path=str(patched))
+
+
 @pytest.mark.parametrize("option", ["prompt_lookup", "adapters_sdpa", "adapters_pa"])
 def test_gguf_vlm_language_properties(tiny_gguf_vlm_model, option):
     language, projector = tiny_gguf_vlm_model

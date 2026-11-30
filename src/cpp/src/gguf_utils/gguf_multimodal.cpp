@@ -4,6 +4,7 @@
 #include "gguf_multimodal.hpp"
 
 #include <charconv>
+#include <cmath>
 #include <nlohmann/json.hpp>
 #include <sstream>
 
@@ -13,6 +14,7 @@
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/genai/gguf.hpp"
+#include "openvino/op/gather.hpp"
 #include "utils.hpp"
 
 namespace ov::genai {
@@ -53,6 +55,17 @@ private:
     ov::AnyMap m_metadata;
 };
 
+size_t position_table_rows(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v8::Gather>(node))
+            continue;
+        const auto& rows = node->get_input_partial_shape(0)[0];
+        OPENVINO_ASSERT(rows.is_static(), "GGUF vision position table requires a static row count");
+        return rows.get_length();
+    }
+    OPENVINO_THROW("GGUF vision_embeddings_pos has no position table lookup");
+}
+
 struct Configs {
     json config, image, video;
 };
@@ -66,11 +79,24 @@ Configs gguf_configs(const std::string& architecture, const MmprojMetadata& meta
     OPENVINO_ASSERT(patch > 0 && image_size >= patch, "GGUF mmproj image size must cover at least one patch");
     c.config["vision_config"]["patch_size"] = patch;
     const auto side = image_size / patch;
-    c.config["vision_config"]["num_position_embeddings"] = side * side;
+    const auto table_rows = position_table_rows(models.vlm.at("vision_embeddings_pos"));
+    OPENVINO_ASSERT(side * side == table_rows,
+                    "GGUF mmproj image grid ",
+                    side,
+                    "x",
+                    side,
+                    " does not match the position table with ",
+                    table_rows,
+                    " rows");
+    c.config["vision_config"]["num_position_embeddings"] = table_rows;
     const auto merge = meta.integer("vision.merge");
     c.image["patch_size"] = patch;
     c.image["image_mean"] = meta.floats("clip.vision.image_mean");
-    c.image["image_std"] = meta.floats("clip.vision.image_std");
+    const auto image_std = meta.floats("clip.vision.image_std");
+    for (const auto value : image_std)
+        OPENVINO_ASSERT(std::isfinite(value) && value > 0.0f,
+                        "GGUF mmproj clip.vision.image_std must be finite and positive");
+    c.image["image_std"] = image_std;
     c.image["merge_size"] = merge;
     c.image["temporal_patch_size"] = 2;
     const auto merged_patch = patch * merge;
