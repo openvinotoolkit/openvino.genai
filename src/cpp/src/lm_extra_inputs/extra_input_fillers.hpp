@@ -13,6 +13,7 @@
 #include "lm_extra_inputs/extra_input_filler.hpp"
 #include "lm_extra_inputs/ngram_embeddings_filler.hpp"
 #include "lm_extra_inputs/per_layer_inputs_filler.hpp"
+#include "lm_extra_inputs/token_type_ids_filler.hpp"
 
 namespace ov::genai {
 
@@ -24,6 +25,7 @@ inline std::vector<std::shared_ptr<ExtraInputFiller>> create_extra_input_fillers
         std::make_shared<DeepstackFiller>(),
         std::make_shared<PerLayerInputsFiller>(std::move(per_layer_embeddings_callback)),
         std::make_shared<NgramEmbeddingsFiller>(std::move(ngram_embeddings_callback)),
+        std::make_shared<TokenTypeIdsFiller>(),
     };
 }
 

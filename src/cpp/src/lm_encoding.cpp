@@ -268,12 +268,6 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
             const ov::Tensor& embed_prompt_tensor = m_embedding->infer(req, new_input_ids, use_intermediate_remote_tensor);
             m_llm.set_tensor("inputs_embeds", embed_prompt_tensor);
 
-            const auto token_type_ids_it = lm_extra_inputs.find("token_type_ids");
-            if (token_type_ids_it != lm_extra_inputs.end()) {
-                ov::Tensor new_token_type_ids(token_type_ids_it->second.get_element_type(), {total_num_tokens, 1});
-                std::fill_n(new_token_type_ids.data<int64_t>(), new_token_type_ids.get_size(), 0);
-                m_llm.set_tensor("token_type_ids", new_token_type_ids);
-            }
             for (const auto& filler : extra_input_fillers) {
                 filler->set_generation_step_inputs(m_llm, {lm_extra_inputs, new_input_ids, rows, batch_size});
             }
