@@ -356,7 +356,7 @@ INSTANTIATE_TEST_SUITE_P(Qwen3TTS, TestQwen3TTSStepHookCap, testing::Values(1, 2
 class TestQwen3TTSStepHookRemove : public TestQwen3TTSStepHook,
                                    public testing::WithParamInterface<std::tuple<GenerationStatus, bool>> {};
 
-TEST_P(TestQwen3TTSStepHookRemove, decodes_or_skips_by_status) {
+TEST_P(TestQwen3TTSStepHookRemove, decodes_or_records_drop_by_status) {
     const auto [status, decodes] = GetParam();
     const auto request = add_request(0, 8);
     ASSERT_FALSE(step(request, 2).ending);
@@ -365,8 +365,12 @@ TEST_P(TestQwen3TTSStepHookRemove, decodes_or_skips_by_status) {
     if (!decodes) {
         EXPECT_TRUE(m_codec->decoded.empty());
         EXPECT_FALSE(request.payload->result);
+        // The pipeline reports why a request produced no speech from this field.
+        ASSERT_TRUE(request.payload->dropped_status);
+        EXPECT_EQ(*request.payload->dropped_status, status);
         return;
     }
+    EXPECT_FALSE(request.payload->dropped_status);
     ASSERT_EQ(m_codec->decoded.size(), 1);
     EXPECT_EQ(m_codec->decoded.front().size(), 6);
     ASSERT_TRUE(request.payload->result);

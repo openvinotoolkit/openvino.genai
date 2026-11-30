@@ -34,6 +34,20 @@ GenerationConfig make_talker_config(const SpeechGenerationConfig& config, int64_
     return talker_config;
 }
 
+void assert_has_speech(const Qwen3TTSPayload& payload, size_t text_index) {
+    OPENVINO_ASSERT(payload.result || payload.dropped_status != GenerationStatus::IGNORED,
+                    "Qwen3-TTS text ",
+                    text_index,
+                    " was dropped: the KV cache ran out of memory. Increase cache_size in the scheduler config or "
+                    "shorten the text.");
+    // generate() rethrows the error of a failed request first, so this only backs it up.
+    OPENVINO_ASSERT(payload.result || payload.dropped_status != GenerationStatus::FAILED,
+                    "Qwen3-TTS text ",
+                    text_index,
+                    " failed");
+    OPENVINO_ASSERT(payload.result, "Qwen3-TTS talker request for text ", text_index, " ended without speech");
+}
+
 }  // namespace
 
 Qwen3TTSContinuousBatchingImpl::Qwen3TTSContinuousBatchingImpl(const std::filesystem::path& models_path,
@@ -94,10 +108,11 @@ Text2SpeechDecodedResults Qwen3TTSContinuousBatchingImpl::generate(const std::ve
                                           std::nullopt,
                                           {payloads.begin(), payloads.end()});
 
-    for (const auto& payload : payloads) {
-        OPENVINO_ASSERT(payload->result, "Qwen3-TTS talker request ended without speech");
-        result.perf_metrics.num_generated_samples += payload->result->waveform.get_size();
-        result.speeches.push_back(payload->result->waveform);
+    for (size_t i = 0; i < payloads.size(); ++i) {
+        const auto& payload = *payloads[i];
+        assert_has_speech(payload, i);
+        result.perf_metrics.num_generated_samples += payload.result->waveform.get_size();
+        result.speeches.push_back(payload.result->waveform);
     }
 
     const auto generation_end = std::chrono::steady_clock::now();

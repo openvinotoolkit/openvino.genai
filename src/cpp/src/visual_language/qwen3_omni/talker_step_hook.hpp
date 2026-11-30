@@ -23,11 +23,8 @@ public:
     /// @brief First codes the talker never samples.
     virtual const std::vector<int64_t>& talker_suppress_tokens() const = 0;
 
-    /// @brief Runs the code predictor for one talker step.
-    /// @param talker_hidden_state [1, 1, talker_hidden_size] f32.
-    /// @param rng Draws one seed per code predictor step.
-    /// @return The other codes of the frame and the sum of all its code embeddings [1, 1, talker_hidden_size]; the
-    /// sum may be a buffer the next call overwrites.
+    /// @brief talker_hidden_state: [1, 1, talker_hidden_size] f32; rng draws one seed per code predictor step. Returns
+    /// the other codes and the sum of all code embeddings [1, 1, talker_hidden_size]; the next call may overwrite it.
     virtual std::pair<std::vector<int64_t>, ov::Tensor> predict_codes(const ov::Tensor& talker_hidden_state,
                                                                       int64_t first_code,
                                                                       float cp_temperature,
@@ -69,9 +66,8 @@ private:
     std::optional<ov::Tensor> m_next_trailing_row;
 };
 
-/// @brief Qwen3-Omni talker frames on continuous batching: the sampler draws the first code, the hook runs the code
-/// predictor and feeds back the sum of code embeddings plus the trailing text row. Requests without a
-/// Qwen3OmniTalkerPayload are untouched.
+/// @brief Qwen3-Omni talker on continuous batching: the sampler draws the first code, the hook runs the code predictor
+/// and feeds back the code embedding sum plus trailing text row. Leaves requests without Qwen3OmniTalkerPayload alone.
 class Qwen3OmniTalkerStepHook : public IStepHook {
 public:
     /// @param model Must outlive the hook.
