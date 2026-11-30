@@ -394,7 +394,7 @@ def parse_args():
         default=None,
         help="Path to the LES (lookahead expert scheduling) predictor file (.safetensors) of a Mixture-of-Experts "
         "model. GenAI text models only (--genai, model types text, text-agent, text-chat). The GPU uses it with MoE "
-        "offloading (e.g. --ov-config with OFFLOAD_RATIO and WEIGHTS_PATH) to prefetch the experts of the next MoE "
+        "offloading (e.g. --ov-config with OFFLOAD_RATIO) to prefetch the experts of the next MoE "
         "layer; it does not change the generated text, and devices without LES support ignore it.",
     )
     parser.add_argument(

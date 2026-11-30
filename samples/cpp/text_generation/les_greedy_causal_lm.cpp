@@ -1,8 +1,6 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include <filesystem>
-
 #include "openvino/genai/llm_pipeline.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 
@@ -23,12 +21,8 @@ int main(int argc, char* argv[]) try {
     // routed experts stay in host memory and are uploaded to the GPU on demand. The LES predictor tells the GPU plugin
     // which experts the next MoE layer is likely to select, so it can start uploading them in advance.
     // The predictor does not change the generated text, only the decode speed.
-    // The GPU plugin reads the offloaded experts from the weights file of the model.
     LESPredictor predictor(predictor_path);
-    LLMPipeline pipe(models_path, device,
-                     les_predictor(predictor),
-                     ov::intel_gpu::offload_ratio(offload_ratio),
-                     ov::weights_path((std::filesystem::path(models_path) / "openvino_model.bin").string()));
+    LLMPipeline pipe(models_path, device, les_predictor(predictor), ov::intel_gpu::offload_ratio(offload_ratio));
 
     GenerationConfig config;
     config.max_new_tokens = 100;

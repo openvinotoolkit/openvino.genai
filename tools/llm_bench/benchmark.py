@@ -291,7 +291,7 @@ def get_argparser():
         default=None,
         help="Path to the LES (lookahead expert scheduling) predictor file (.safetensors) of a Mixture-of-Experts model "
         "for OpenVINO GenAI text generation. The GPU uses it with MoE offloading "
-        '(e.g. --load_config with {"OFFLOAD_RATIO": 50, "WEIGHTS_PATH": "<model_dir>/openvino_model.bin"}) '
+        '(e.g. --load_config with {"OFFLOAD_RATIO": 50}) '
         "to prefetch the experts of the next MoE layer; devices without LES support ignore it.",
     )
     parser.add_argument(

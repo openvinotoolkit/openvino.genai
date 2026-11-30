@@ -276,7 +276,7 @@ GPU plugin which experts the next MoE layer is likely to select, so it can uploa
 ```sh
 python benchmark.py -m models/moe_model/INT4 -d GPU -p "What is OpenVINO?" -n 2 \
     --les_predictor predictor.safetensors \
-    --load_config '{"OFFLOAD_RATIO": 50, "WEIGHTS_PATH": "models/moe_model/INT4/openvino_model.bin"}'
+    --load_config '{"OFFLOAD_RATIO": 50}'
 ```
 - `--les_predictor`: Path to the LES predictor file (.safetensors) trained for the model. It is used only with MoE
   offloading (`OFFLOAD_RATIO` > 0) on devices that support LES; other devices ignore it (GenAI logs a warning with

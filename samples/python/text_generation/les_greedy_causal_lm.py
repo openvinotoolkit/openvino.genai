@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
-from pathlib import Path
 
 import openvino_genai
 
@@ -22,15 +21,8 @@ def main():
     # routed experts stay in host memory and are uploaded to the GPU on demand. The LES predictor tells the GPU plugin
     # which experts the next MoE layer is likely to select, so it can start uploading them in advance.
     # The predictor does not change the generated text, only the decode speed.
-    # The GPU plugin reads the offloaded experts from the weights file of the model (WEIGHTS_PATH).
     predictor = openvino_genai.LESPredictor(args.predictor_path)
-    pipe = openvino_genai.LLMPipeline(
-        args.model_dir,
-        device,
-        les_predictor=predictor,
-        OFFLOAD_RATIO=args.offload_ratio,
-        WEIGHTS_PATH=str(Path(args.model_dir).resolve() / "openvino_model.bin"),
-    )
+    pipe = openvino_genai.LLMPipeline(args.model_dir, device, les_predictor=predictor, OFFLOAD_RATIO=args.offload_ratio)
 
     config = openvino_genai.GenerationConfig()
     config.max_new_tokens = 100
