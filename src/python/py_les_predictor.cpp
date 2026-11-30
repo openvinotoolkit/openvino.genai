@@ -24,6 +24,8 @@ void init_les_predictor(py::module_& m) {
         to the predictor file (str or pathlib.Path): LLMPipeline(models_path, "GPU", les_predictor=path).
     )")
         .def(py::init([](const std::filesystem::path& path) {
+                 // reading the file does not touch Python objects: let other Python threads run meanwhile
+                 py::gil_scoped_release release;
                  return ov::genai::LESPredictor(path);
              }),
              py::arg("path"),
