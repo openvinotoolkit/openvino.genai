@@ -61,6 +61,8 @@ struct GenerationFinishInfo
 {
     EncodedResults results;
     GenerationStatus streaming_finish_status;
+    // Speech decoded in the language model stream (LFM3-Omni), [1, 1, samples]; empty otherwise.
+    ov::Tensor speech_waveform;
 };
 
 // A request finishes with GenerationStatus::IGNORED when the scheduler could not fit it within
@@ -152,6 +154,10 @@ bool is_npu_requested(const std::string& device, const ov::AnyMap& properties);
 // Sets a key/value pair in config only if the key is not already present.
 void set_config_default(ov::AnyMap& config, const std::string& key, ov::Any value);
 
+// Returns the value of a YES/NO (or bool) property, false when it is absent.
+// Any other value throws an error that names the property.
+bool is_property_enabled(const ov::AnyMap& config, const std::string& name);
+
 // Returns true when NPUW is enabled via NPU_USE_NPUW.
 bool is_npuw_enabled(const ov::AnyMap& config);
 
@@ -194,7 +200,9 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
 
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);
 
-std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,  const ov::AnyMap& config);
+std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
+                                      const ov::AnyMap& config,
+                                      const ExtensionList& frontend_extensions);
 
 void release_core_plugin(const std::string& device);
 
@@ -432,6 +440,7 @@ ExtensionList extract_extensions(ov::AnyMap& properties);
  * @param properties Properties map that may contain the "extensions" key.
  */
 void extract_extensions_to_core(ov::AnyMap& properties);
+ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_frontend_registers_extensions_separately);
 
 void clear_false_prompt_lookup_from_config(ov::AnyMap& properties);
 
