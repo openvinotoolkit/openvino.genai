@@ -62,8 +62,8 @@ public:
 
     /**
      * @brief Probes a whole prefix chain in one call.
-     * @param chain The keys of the blocks of one prompt from block 0, in order. A plugin numbers the blocks by their
-     * place in this list, so callers must always pass a complete chain and never a bare block.
+     * @param chain The keys of the blocks of one prompt from block 0, in order. A plugin may take the position in
+     * this list as a placement hint, so callers pass a complete chain and never a bare block.
      * @return Whether each block of @p chain is stored.
      */
     virtual std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const = 0;

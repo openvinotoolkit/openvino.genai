@@ -70,13 +70,43 @@
 //     `name`) are valid for the module/store lifetime, never per-call scratch.
 //   * Batch calls report per-item status. `has_blocks` is side-effect free
 //     (probe) and safe to call repeatedly, e.g. during multi-round prefix
-//     fixed-point convergence; `read_blocks` is the fetch.
+//     fixed-point convergence; `read_blocks` is the fetch. The order of the keys
+//     of a call carries no meaning a plugin may rely on: the host currently
+//     probes a prefix chain from block 0 in order, which a plugin may use as a
+//     placement hint, but it must stay correct for any order and for a chain
+//     that does not start at block 0.
+//   * A synchronous entry point must return within a bounded time on its own: a
+//     hook that never returns is a plugin bug the host cannot recover from. An
+//     async batch that is still not terminal after the host's timeout, and one
+//     more timeout after `cancel`, is abandoned: the host stops using the store
+//     and never calls `destroy` on it.
 //   * Byte exactness: on read the plugin MUST fill exactly `target.bytes`; a
 //     short fill of a host staging ring would leave stale bytes from a previous
 //     request. The host hard-rejects `bytes_read != requested` for every item
 //     whose status is not `OV_KVCACHE_ERR_CANCELLED`.
 //   * Third-party stores MUST return a `witness` that is a strong secondary
 //     digest, never raw token ids (see `OvKVCacheWitness`).
+//
+// -----------------------------------------------------------------------------
+// WHAT THE HOST DOES WITH A STATUS:
+//   * Loading the module or `open` (any failure, including `ERR_ABI_MISMATCH`,
+//     `ERR_UNSUPPORTED` from `purge`, a missing provider): the pipeline
+//     construction fails. There is no fallback to another store.
+//   * After `open`, a failure only costs recomputation; the pipeline never fails
+//     because of a store call.
+//   * `read_blocks`: item `ERR_NOT_FOUND` is a miss without a log line. Any other
+//     item status, a failed batch status, or `bytes_read != target.bytes` makes
+//     the item a miss and is logged. A witness that does not match is a miss, and
+//     the host calls `drop_blocks` for that key.
+//   * `write_blocks`: item `OK` is stored. `ERR_CAPACITY` is not stored (a plugin
+//     makes room itself instead of returning it); any other failure is not stored
+//     and is logged.
+//   * `has_blocks`: a failed call reports every key of the call as absent.
+//   * `drop_blocks`, `flush`, `stats`: a failure is logged and otherwise ignored.
+//   * `announce_prefix_tokens`, `on_restore_finish`: informational, a failure is
+//     only logged.
+//   * `PENDING` after the host's timeout: the host calls `cancel` and waits once
+//     more; a batch that is still not terminal then abandons the store (see above).
 //
 // -----------------------------------------------------------------------------
 // SCOPE:
@@ -211,15 +241,12 @@ typedef uint64_t OvKVCacheAsyncToken;
 // Target buffer
 // -----------------------------------------------------------------------------
 
-/// Buffer kind a plugin may read into. DEVICE is reserved for Phase 3 and MUST
-/// be rejected by a Phase 1 host; the `ctx` slot is likewise reserved and its
-/// concrete meaning (cl_mem vs ze handle vs handle table) is intentionally NOT
-/// frozen yet.
+/// Buffer kind a plugin reads into or writes from. Only HOST exists; the value 2 is
+/// never reused by a 1.x version, and the `ctx` slot stays reserved.
 typedef uint32_t OvKVCacheTargetKind;
 
 enum {
-    OV_KVCACHE_TARGET_HOST = 1,    ///< host memory, contiguous (Phase 1: staging lease)
-    OV_KVCACHE_TARGET_DEVICE = 2,  ///< reserved, Phase 3
+    OV_KVCACHE_TARGET_HOST = 1,  ///< host memory, contiguous
 };
 
 typedef struct OvKVCacheTarget {
@@ -243,6 +270,9 @@ typedef struct OvKVCacheContentHash {
 
 /// Fixed page-granularity block key. `group` identifies the cache group (e.g.
 /// "kv", "conv_state_table"); it is borrowed and valid only for the call.
+/// `hash` is always the digest the host computed for the block and is never
+/// derived from a shorter value, so its two halves are independent and a plugin
+/// may rely on that.
 /// Keys are always fixed page-granularity: a "segment" is expressed as an
 /// array of keys, never as {seq_id, start, end}.
 typedef struct OvKVCacheBlockKey {
