@@ -1226,6 +1226,121 @@ def test_vlm_continuous_batching_vs_stateful_chat_history(
                 assert abs(result_stateful.scores[out_idx] - results_cb[q_i][i].scores[out_idx]) < DEFAULT_SCORE_EPSILON
 
 
+PA_SDPA_PARITY_MAX_NEW_TOKENS = 20
+_CVS_186059_SKIP_REASON = "CVS-186059: export fails with an eltwise shape mismatch with Transformers 5.0"
+_CVS_186059_MARKS = [
+    pytest.mark.transformers_lower_v5(reason=_CVS_186059_SKIP_REASON),
+    pytest.mark.skipif(is_transformers_version(">=", "5.0"), reason=_CVS_186059_SKIP_REASON),
+]
+
+# Both gemma4 variants cover the filler: tiny-random-gemma4 has no token types (use_bidirectional_attention null),
+# gemma4-unified-it has "vision" token types.
+PA_SDPA_PARITY_MODEL_IDS = [
+    pytest.param(
+        MODEL_GEMMA,
+        marks=_CVS_186059_MARKS,
+        id="gemma3",
+    ),
+    pytest.param("optimum-intel-internal-testing/tiny-random-gemma4", id="gemma4"),
+    pytest.param("optimum-intel-internal-testing/tiny-random-gemma4-unified-it", id="gemma4-unified-it"),
+    pytest.param(
+        "optimum-intel-internal-testing/tiny-random-qwen3-vl",
+        marks=_CVS_186059_MARKS,
+        id="qwen3-vl",
+    ),
+    pytest.param(MODEL_QWEN38_FLASH_NEXT, id="qwen38-flash-next"),
+]
+
+
+@dataclass(frozen=True)
+class PaSdpaParityPipes:
+    model_id: str
+    pa: VLMPipeline
+    sdpa: VLMPipeline
+    cb: ContinuousBatchingPipeline
+
+
+def _pa_sdpa_parity_config() -> GenerationConfig:
+    # ignore_eos makes the generated token count exact, so both backends are compared over the same length.
+    return GenerationConfig(max_new_tokens=PA_SDPA_PARITY_MAX_NEW_TOKENS, do_sample=False, ignore_eos=True)
+
+
+@pytest.fixture(scope="module")
+def pa_sdpa_parity_pipes(request: pytest.FixtureRequest) -> PaSdpaParityPipes:
+    model_id = request.param
+    if sys.platform == "darwin" and "gemma3" in model_id:
+        pytest.xfail(GEMMA3_MACOS_XFAIL_REASON)
+    models_path = _get_ov_model(model_id)
+    return PaSdpaParityPipes(
+        model_id=model_id,
+        pa=VLMPipeline(models_path, "CPU", ATTENTION_BACKEND="PA"),
+        sdpa=VLMPipeline(models_path, "CPU", ATTENTION_BACKEND="SDPA"),
+        cb=ContinuousBatchingPipeline(models_path, SchedulerConfig(), "CPU"),
+    )
+
+
+@pytest.mark.parametrize("pa_sdpa_parity_pipes", PA_SDPA_PARITY_MODEL_IDS, indirect=True)
+def test_vlm_pa_matches_sdpa_with_image(
+    pa_sdpa_parity_pipes: PaSdpaParityPipes,
+    cat_tensor: openvino.Tensor,
+    request: pytest.FixtureRequest,
+) -> None:
+    pipes = pa_sdpa_parity_pipes
+    if "qwen3-vl" in pipes.model_id:
+        # Non-strict marker keeps the test running, so a fixed SDPA path shows up as XPASS.
+        request.applymarker(pytest.mark.xfail(reason=QWEN3_VL_SDPA_XFAIL_REASON, strict=False))
+    config = _pa_sdpa_parity_config()
+
+    pa_result = pipes.pa.generate(PROMPTS[0], images=[cat_tensor], generation_config=config)
+    sdpa_result = pipes.sdpa.generate(PROMPTS[0], images=[cat_tensor], generation_config=config)
+
+    assert pa_result.texts[0] == sdpa_result.texts[0], (
+        f"{pipes.model_id}: PA text {pa_result.texts[0]!r} != SDPA text {sdpa_result.texts[0]!r}"
+    )
+    assert pa_result.perf_metrics.get_num_generated_tokens() == PA_SDPA_PARITY_MAX_NEW_TOKENS
+    assert sdpa_result.perf_metrics.get_num_generated_tokens() == PA_SDPA_PARITY_MAX_NEW_TOKENS
+
+
+@pytest.mark.parametrize("pa_sdpa_parity_pipes", PA_SDPA_PARITY_MODEL_IDS, indirect=True)
+def test_vlm_pa_matches_sdpa_text_only(pa_sdpa_parity_pipes: PaSdpaParityPipes) -> None:
+    pipes = pa_sdpa_parity_pipes
+    config = _pa_sdpa_parity_config()
+
+    pa_result = pipes.pa.generate(PROMPTS[0], generation_config=config)
+    sdpa_result = pipes.sdpa.generate(PROMPTS[0], generation_config=config)
+
+    assert pa_result.texts[0] == sdpa_result.texts[0], (
+        f"{pipes.model_id}: PA text {pa_result.texts[0]!r} != SDPA text {sdpa_result.texts[0]!r}"
+    )
+    assert pa_result.perf_metrics.get_num_generated_tokens() == PA_SDPA_PARITY_MAX_NEW_TOKENS
+    assert sdpa_result.perf_metrics.get_num_generated_tokens() == PA_SDPA_PARITY_MAX_NEW_TOKENS
+
+
+@pytest.mark.parametrize("pa_sdpa_parity_pipes", PA_SDPA_PARITY_MODEL_IDS, indirect=True)
+def test_vlm_cb_mixed_batch_matches_sdpa(
+    pa_sdpa_parity_pipes: PaSdpaParityPipes,
+    cat_tensor: openvino.Tensor,
+) -> None:
+    pipes = pa_sdpa_parity_pipes
+    config = _pa_sdpa_parity_config()
+    # The qwen3-vl SDPA image path is known broken, so its image row is checked against the PA VLMPipeline.
+    image_reference_pipe = pipes.pa if "qwen3-vl" in pipes.model_id else pipes.sdpa
+    references = [
+        image_reference_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=config),
+        pipes.sdpa.generate(PROMPTS[1], generation_config=config),
+    ]
+
+    results = pipes.cb.generate([PROMPTS[0], PROMPTS[1]], images=[[cat_tensor], []], generation_config=[config, config])
+
+    assert len(results) == len(references)
+    for idx, (result, reference) in enumerate(zip(results, references)):
+        # CB perf metrics are shared across the batch, so the exact length is checked on the single-request reference.
+        assert reference.perf_metrics.get_num_generated_tokens() == PA_SDPA_PARITY_MAX_NEW_TOKENS
+        assert result.texts[0] == reference.texts[0], (
+            f"{pipes.model_id} row {idx}: CB text {result.texts[0]!r} != reference text {reference.texts[0]!r}"
+        )
+
+
 @pytest.fixture(scope="module", params=[
     pytest.param([[], []], id="generation with text input only"),
     pytest.param(
