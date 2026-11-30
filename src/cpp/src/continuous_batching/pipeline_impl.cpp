@@ -88,6 +88,9 @@ struct overloaded : Ts... {
 
 namespace {
 
+// Pads a window to its static width; the sampler never accepts -1.
+constexpr int64_t PADDING_TOKEN_ID = -1;
+
 GenerationFinishReason model_stop_reason(GenerationFinishReason reason) {
     return reason == GenerationFinishReason::TOOL_CALL || reason == GenerationFinishReason::LENGTH
                ? reason
@@ -422,8 +425,8 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
     sampling_params_copy.validate();
     OPENVINO_ASSERT(!sampling_params_copy.return_omni_outputs ||
                         m_model_runner->can_export(HiddenStateExport::Accumulate),
-                    "return_omni_outputs needs a language model with intermediate_hidden_states and hidden_states or "
-                    "last_hidden_state outputs");
+                    "return_omni_outputs needs a language model with an intermediate_hidden_states output and a "
+                    "hidden_states, next_hidden_states or last_hidden_state output");
     // Beam search selects tokens without the LogitProcessor, so it would sample suppressed ids
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
@@ -1067,12 +1070,16 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         candidates_timer.end();
     }
 
-    // Append embeddings for tokens produced in this step.
-    // Validation mode usually skips this because speculative validation reuses/rewinds
-    // candidate tokens instead of committing them here. prompt_lookup is the exception:
-    // it appends validation candidates after sampling and must keep embeddings in sync
-    // before the next scheduling/hash step.
-    // Without an inputs embedder the step hook has set every next input, and the requests it did not are ending.
+    if (m_speculation_hook) {
+        static ManualTimer speculation_timer("speculation hook");
+        speculation_timer.start();
+        _report_validated_windows();
+        _append_proposed_candidates();
+        speculation_timer.end();
+    }
+
+    // Validation mode commits no embeddings here unless candidates were appended above (prompt lookup, a speculation
+    // hook). Without an inputs embedder the step hook has set every next input, and the requests it did not are ending.
     if (m_model_input_type == ModelInputType::EMBEDDINGS && m_inputs_embedder && sync_embeddings_after_candidates()) {
         m_model_runner->append_embeddings(m_requests, scheduler_output);
     }
@@ -1117,6 +1124,64 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_step_hook(std::shar
     OPENVINO_ASSERT(hook, "A step hook must not be null");
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     _install_step_hook_locked(std::move(hook));
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(std::shared_ptr<ISpeculationHook> hook) {
+    OPENVINO_ASSERT(hook, "A speculation hook must not be null");
+    OPENVINO_ASSERT(m_is_validation_mode_enabled,
+                    "A speculation hook needs a pipeline in validation mode, which validates the candidates it proposes");
+    OPENVINO_ASSERT(!m_speculation_hook, "A speculation hook is already installed");
+    m_speculation_hook = std::move(hook);
+    GENAI_DEBUG("Installed a speculation hook");
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_validated_windows() {
+    for (const SequenceGroup::Ptr& request : m_requests) {
+        const auto window = m_validated_windows.find(request->get_request_id());
+        if (window != m_validated_windows.end()) {
+            m_speculation_hook->on_validated(request, window->second);
+        }
+    }
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candidates() {
+    for (const SequenceGroup::Ptr& request : m_requests) {
+        if (request->get_num_tokens_to_validate() > 0) {
+            // The window of the previous candidates has not run yet.
+            continue;
+        }
+        const size_t num_assistant_tokens = request->get_sampling_parameters().num_assistant_tokens.value_or(0);
+        const size_t max_new_tokens = request->get_max_new_tokens();
+        size_t max_validation_len = 0;
+        for (const Sequence::Ptr& sequence : request->get_running_sequences()) {
+            const size_t generated_len = sequence->get_generated_len();
+            if (generated_len == 0) {
+                continue;
+            }
+            const size_t max_candidates =
+                std::min(num_assistant_tokens, max_new_tokens > generated_len ? max_new_tokens - generated_len - 1 : 0);
+            std::vector<int64_t> candidates;
+            if (max_candidates > 0) {
+                candidates = m_speculation_hook->propose_candidates(request, sequence, max_candidates);
+                OPENVINO_ASSERT(candidates.size() <= max_candidates,
+                                "The speculation hook proposed ",
+                                candidates.size(),
+                                " candidates for sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id(),
+                                ", more than the limit of ",
+                                max_candidates);
+            }
+            // Linear attention needs a static window width, so a short proposal is padded.
+            candidates.resize(num_assistant_tokens, PADDING_TOKEN_ID);
+            for (const int64_t candidate : candidates) {
+                sequence->append_token(candidate, 0);
+            }
+            max_validation_len = std::max(max_validation_len, candidates.size());
+        }
+        request->set_num_validated_tokens(max_validation_len);
+    }
 }
 
 std::shared_ptr<IStepHook> ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_omni_streamer_hook() {

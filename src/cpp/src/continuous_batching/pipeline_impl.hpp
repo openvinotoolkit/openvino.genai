@@ -9,6 +9,7 @@
 #include "continuous_batching/cache/cache_eviction.hpp"
 #include "continuous_batching/cache/hidden_state_cache.hpp"
 #include "continuous_batching/step_hook.hpp"
+#include "continuous_batching/speculation_hook.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
 namespace ov::genai {
@@ -65,6 +66,8 @@ protected:
     // Model-specific step work (LFM3-Omni speech frames), or the omni streamer hook installed by the first
     // generate_with_omni_streamer() call; null otherwise.
     std::shared_ptr<IStepHook> m_step_hook;
+    // Proposes the candidates of each next validation window; null otherwise.
+    std::shared_ptr<ISpeculationHook> m_speculation_hook;
 
 
 #ifdef DEBUG_CACHE_STATE_DUMP
@@ -158,6 +161,10 @@ protected:
     /// What m_model_runner exports for request: Accumulate for return_omni_outputs, else the step hook's answer.
     HiddenStateExport _hidden_state_export_of(const SequenceGroup& request) const;
     void _step();
+    /// Tells m_speculation_hook which windows of m_validated_windows ran in this step.
+    void _report_validated_windows();
+    /// Appends the hook's candidates, padded to num_assistant_tokens, to requests without a pending window.
+    void _append_proposed_candidates();
 
     virtual void drop_requests();
 
@@ -230,7 +237,7 @@ public:
     virtual void generate_candidates_for_prompt_lookup();
 
     virtual bool supports_embedding_prefix_verification() const {
-        return false;
+        return m_speculation_hook != nullptr;
     }
 
     virtual void initialize_prefix_cache(const SequenceGroup::Ptr& group) {
@@ -245,7 +252,7 @@ public:
     }
 
     virtual bool sync_embeddings_after_candidates() const {
-        return !m_is_validation_mode_enabled;
+        return !m_is_validation_mode_enabled || m_speculation_hook != nullptr;
     }
 
     void step() override;
@@ -253,6 +260,10 @@ public:
     /// @brief Installs write-once step work, which supplies all embeddings and position ids without an inputs embedder.
     /// Prefers "hidden_states" to "last_hidden_state"; throws if a hook exists, requests are queued or neither exists.
     void set_step_hook(std::shared_ptr<IStepHook> hook);
+
+    /// @brief Installs write-once draft proposals; needs validation mode. Call it before the first step or on the
+    /// thread that drives step().
+    void set_speculation_hook(std::shared_ptr<ISpeculationHook> hook);
 
     /// @brief The token embedding of a model with embedding inputs, else null.
     EmbeddingsModel::Ptr get_embedding_model() const;
