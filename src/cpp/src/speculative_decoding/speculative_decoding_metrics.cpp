@@ -13,7 +13,7 @@ float SpeculativeDecodingMetrics::get_avg_acceptance_rate(int64_t request_id) {
     if (request_id == -1) {
         size_t total_iteration_cnt = 0;
         for (const auto& acceptance_rate : m_acceptance_rate) {
-            avg_acceptance_rate += std::accumulate(acceptance_rate.second.begin(), acceptance_rate.second.end(), 0);
+            avg_acceptance_rate += std::accumulate(acceptance_rate.second.begin(), acceptance_rate.second.end(), 0.f);
             total_iteration_cnt += acceptance_rate.second.size();
         }
         if (total_iteration_cnt == 0) {
@@ -26,7 +26,7 @@ float SpeculativeDecodingMetrics::get_avg_acceptance_rate(int64_t request_id) {
             return std::numeric_limits<float>::quiet_NaN();
         }
         const auto& acceptance_rate = iter->second;
-        avg_acceptance_rate = std::accumulate(acceptance_rate.begin(), acceptance_rate.end(), 0);
+        avg_acceptance_rate = std::accumulate(acceptance_rate.begin(), acceptance_rate.end(), 0.f);
         if (acceptance_rate.size() == 0) {
             return std::numeric_limits<float>::quiet_NaN();
         }

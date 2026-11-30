@@ -205,8 +205,6 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::~ContinuousBatchingImpl() {
     }
 }
 
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::generate_candidates_for_prompt_lookup() {}
-
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.end());
@@ -642,7 +640,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reserve_linear_attenti
     for (const auto& sequence_group : m_requests) {
         const auto& params = sequence_group->get_sampling_parameters();
         num_live_sequences += sequence_group->num_running_seqs();
-        if (params.is_prompt_lookup() || params.is_assisting_generation()) {
+        if (m_speculation_hook || params.is_assisting_generation()) {
             max_num_assistant_tokens = std::max(max_num_assistant_tokens, params.num_assistant_tokens.value_or(0));
             num_verifying_sequences += sequence_group->num_running_seqs();
         }
@@ -1063,13 +1061,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         free_fork_timer.end();
     }
 
-    {
-        static ManualTimer candidates_timer("generate_candidates_for_prompt_lookup()");
-        candidates_timer.start();
-        generate_candidates_for_prompt_lookup();
-        candidates_timer.end();
-    }
-
     if (m_speculation_hook) {
         static ManualTimer speculation_timer("speculation hook");
         speculation_timer.start();
@@ -1078,9 +1069,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         speculation_timer.end();
     }
 
-    // Validation mode commits no embeddings here unless candidates were appended above (prompt lookup, a speculation
-    // hook). Without an inputs embedder the step hook has set every next input, and the requests it did not are ending.
-    if (m_model_input_type == ModelInputType::EMBEDDINGS && m_inputs_embedder && sync_embeddings_after_candidates()) {
+    // Validation mode commits no embeddings here unless a speculation hook appended candidates above. Without an
+    // inputs embedder the step hook has set every next input, and the requests it did not are ending.
+    if (m_model_input_type == ModelInputType::EMBEDDINGS && m_inputs_embedder &&
+        (!m_is_validation_mode_enabled || m_speculation_hook)) {
         m_model_runner->append_embeddings(m_requests, scheduler_output);
     }
 
@@ -1129,7 +1121,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_step_hook(std::shar
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(std::shared_ptr<ISpeculationHook> hook) {
     OPENVINO_ASSERT(hook, "A speculation hook must not be null");
     OPENVINO_ASSERT(m_is_validation_mode_enabled,
-                    "A speculation hook needs a pipeline in validation mode, which validates the candidates it proposes");
+                    "A speculation hook needs a pipeline in validation mode, which validates the candidates it "
+                    "proposes");
     OPENVINO_ASSERT(!m_speculation_hook, "A speculation hook is already installed");
     m_speculation_hook = std::move(hook);
     GENAI_DEBUG("Installed a speculation hook");
@@ -1137,6 +1130,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(st
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_validated_windows() {
     for (const SequenceGroup::Ptr& request : m_requests) {
+        if (request->handle_stopped() || request->handle_cancelled()) {
+            continue;
+        }
         const auto window = m_validated_windows.find(request->get_request_id());
         if (window != m_validated_windows.end()) {
             m_speculation_hook->on_validated(request, window->second);
@@ -1146,6 +1142,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_validated_windo
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candidates() {
     for (const SequenceGroup::Ptr& request : m_requests) {
+        // _free_non_running_requests() removes a stopped or cancelled request at the end of this step.
+        if (request->handle_stopped() || request->handle_cancelled()) {
+            continue;
+        }
         if (request->get_num_tokens_to_validate() > 0) {
             // The window of the previous candidates has not run yet.
             continue;

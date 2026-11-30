@@ -234,8 +234,6 @@ public:
     // Removes a request that add_request() queued and no step has pulled yet.
     void discard_awaiting_request(uint64_t request_id);
 
-    virtual void generate_candidates_for_prompt_lookup();
-
     virtual bool supports_embedding_prefix_verification() const {
         return m_speculation_hook != nullptr;
     }
@@ -249,10 +247,6 @@ public:
         } else {
             m_scheduler->restore_cached_blocks(group);
         }
-    }
-
-    virtual bool sync_embeddings_after_candidates() const {
-        return !m_is_validation_mode_enabled || m_speculation_hook != nullptr;
     }
 
     void step() override;

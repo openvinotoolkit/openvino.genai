@@ -5,19 +5,13 @@
 
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
-#include "continuous_batching_for_prompt_lookup.hpp"
-#include "speculative_decoding/speculative_decoding_metrics.hpp"
-#include "utils.hpp"
+#include "prompt_lookup/prompt_lookup_hook.hpp"
 
 namespace ov::genai {
 
 class ContinuousBatchingPipeline::PromptLookupImpl : public ContinuousBatchingPipeline::IContinuousBatchingPipeline {
-protected:
-    std::shared_ptr<ContinuousBatchingForPromptLookupImpl> m_pipeline;
-    SpeculativeDecodingMetrics m_sd_metrics;
-    PerfMetrics m_perf_metrics;
-
-    void drop_requests();
+    std::shared_ptr<PromptLookupHook> m_hook;
+    std::shared_ptr<ContinuousBatchingImpl> m_pipeline;
 
 public:
     PromptLookupImpl(const std::shared_ptr<ov::Model>& model,
@@ -25,11 +19,7 @@ public:
                      const SchedulerConfig& scheduler_config,
                      const std::string& device,
                      const ov::AnyMap& properties,
-                     const ov::genai::GenerationConfig& generation_config) {
-        m_tokenizer = tokenizer;
-        m_perf_metrics.raw_metrics.m_inference_durations = {{ MicroSeconds(0.0f) }};
-        m_pipeline = std::make_shared<ContinuousBatchingForPromptLookupImpl>(model, tokenizer, scheduler_config, device, properties, generation_config);
-    };
+                     const ov::genai::GenerationConfig& generation_config);
 
     PromptLookupImpl(const std::shared_ptr<ov::Model>& model,
                      const std::shared_ptr<InputsEmbedder>& embedder,
@@ -37,20 +27,7 @@ public:
                      const SchedulerConfig& scheduler_config,
                      const std::string& device,
                      const ov::AnyMap& properties,
-                     const ov::genai::GenerationConfig& generation_config) {
-        m_tokenizer = tokenizer;
-        m_inputs_embedder = embedder;
-        m_model_input_type = ModelInputType::EMBEDDINGS;
-        m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
-        m_perf_metrics.raw_metrics.m_inference_durations = {{MicroSeconds(0.0f)}};
-        m_pipeline = std::make_shared<ContinuousBatchingForPromptLookupImpl>(model,
-                                                                             m_inputs_embedder,
-                                                                             m_tokenizer,
-                                                                             scheduler_config,
-                                                                             device,
-                                                                             properties,
-                                                                             generation_config);
-    };
+                     const ov::genai::GenerationConfig& generation_config);
 
     GenerationHandle add_request(uint64_t request_id,
                                  const ov::Tensor& input_ids,
@@ -77,7 +54,7 @@ public:
              const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
              const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
 
-    SpeculativeDecodingMetrics get_metrics();
+    SpeculativeDecodingMetrics get_metrics() const;
 };
 
-}
+}  // namespace ov::genai

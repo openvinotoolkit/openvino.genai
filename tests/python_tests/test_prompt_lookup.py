@@ -29,12 +29,12 @@ def model_facebook_opt_125m() -> OVConvertedModelSchema:
     return download_and_convert_model("facebook/opt-125m")
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def reference_pipe(model_facebook_opt_125m: OVConvertedModelSchema) -> ContinuousBatchingPipeline:
     return ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, SchedulerConfig(), "CPU", PROPERTIES)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def prompt_lookup_pipe(model_facebook_opt_125m: OVConvertedModelSchema) -> ContinuousBatchingPipeline:
     properties = {**PROPERTIES, "prompt_lookup": True}
     return ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, SchedulerConfig(), "CPU", properties)
