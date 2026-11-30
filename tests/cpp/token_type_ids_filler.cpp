@@ -11,6 +11,7 @@
 #include <numeric>
 #include <openvino/core/except.hpp>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -139,17 +140,34 @@ TEST_F(TestTokenTypeIdsFiller, window_crossing_prompt_end_writes_zeros_after_pro
     EXPECT_EQ(to_i64_vector(m_rows), (std::vector<int64_t>{13, 0, 0}));
 }
 
+// The group constructor rejects the request, so a bad input never reaches a forward step shared with others.
 TEST_F(TestTokenTypeIdsFiller, prompt_types_shorter_than_prompt_assert) {
-    const std::vector<SequenceGroup::Ptr> groups{
-        make_embeddings_group(1, 3, {{"token_type_ids", make_types_tensor(1, 2)}})};
-    schedule_prompts(groups);
-
     try {
-        plan_and_fill(groups);
-        FAIL() << "plan_and_fill() accepted 2 token types for a 3-token prompt";
+        std::ignore = make_embeddings_group(1, 3, {{"token_type_ids", make_types_tensor(1, 2)}});
+        FAIL() << "SequenceGroup accepted 2 token types for a 3-token prompt";
     } catch (const ov::AssertFailure& error) {
         EXPECT_THAT(error.what(), testing::HasSubstr("Token type IDs size is smaller than prompt_len"));
     }
+}
+
+TEST_F(TestTokenTypeIdsFiller, non_i64_prompt_types_rejected_by_group_constructor) {
+    ov::Tensor types(ov::element::i32, {1, 3});
+    std::fill_n(types.data<int32_t>(), types.get_size(), 1);
+
+    const auto make_group = [&] {
+        std::ignore = make_embeddings_group(1, 3, {{"token_type_ids", types}});
+    };
+    EXPECT_THAT(make_group,
+                testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("token_type_ids must have element type i64")));
+}
+
+TEST_F(TestTokenTypeIdsFiller, unknown_extra_input_rejected_by_group_constructor) {
+    const auto make_group = [&] {
+        std::ignore = make_embeddings_group(1, 2, {{"pixel_values", make_types_tensor(1, 2)}});
+    };
+    EXPECT_THAT(make_group,
+                testing::ThrowsMessage<ov::Exception>(
+                    testing::HasSubstr("Unsupported extra input for LLM: pixel_values")));
 }
 
 TEST_F(TestTokenTypeIdsFiller, generation_step_sets_zero_type_per_row) {

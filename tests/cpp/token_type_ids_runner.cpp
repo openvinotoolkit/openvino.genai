@@ -52,6 +52,15 @@ protected:
 class TestModelRunnerTokenTypeIdsOrder : public TestModelRunnerTokenTypeIds,
                                          public testing::WithParamInterface<bool> {};
 
+// A VLM DFlash draft writes its own token types into the same request tensor the filler plans.
+class TestModelRunnerTokenTypeIdsDFlash : public ExtraInputRunnerTest {
+protected:
+    TestModelRunnerTokenTypeIdsDFlash()
+        : ExtraInputRunnerTest(create_extra_inputs_model(/*with_hidden_states_input=*/true)) {
+        m_runner.enable_dflash_draft(/*candidate_position_offset=*/1);
+    }
+};
+
 }  // namespace
 
 TEST_P(TestModelRunnerTokenTypeIdsOrder, mixed_prefill_writes_each_group_at_its_offset) {
@@ -104,4 +113,40 @@ TEST_F(TestModelRunnerTokenTypeIds, beam_search_generation_writes_zeros_for_ever
     next_prompt->schedule_tokens(2);
     const std::vector<SequenceGroup::Ptr> generation{beam_group, next_prompt};
     EXPECT_EQ(forward_and_read_types(generation), concat(std::vector<int64_t>(2, 0), prompt_types(2, 2)));
+}
+
+TEST_F(TestModelRunnerTokenTypeIds, untyped_batch_leaves_request_types_untouched) {
+    const std::vector<SequenceGroup::Ptr> typed_step{make_typed_group(1, 2)};
+    schedule_prompts(typed_step);
+    ASSERT_EQ(forward_and_read_types(typed_step), prompt_types(1, 2));
+
+    // A different row count, so a resize or a bind of token_type_ids would change the request shape.
+    const std::vector<SequenceGroup::Ptr> untyped_step{make_untyped_group(2, 3)};
+    schedule_prompts(untyped_step);
+    m_runner.forward(untyped_step, make_scheduler_output(untyped_step));
+
+    const ov::Tensor token_type_ids = m_runner.get_infer_request().get_tensor("token_type_ids");
+    EXPECT_EQ(token_type_ids.get_shape(), (ov::Shape{2, 1}));
+    EXPECT_EQ(to_i64_vector(token_type_ids), prompt_types(1, 2));
+}
+
+TEST_F(TestModelRunnerTokenTypeIdsDFlash, draft_window_keeps_dflash_types_over_prompt_types) {
+    // 4 target rows over the typed prompt, then the block [seed, mask].
+    const auto group = make_typed_group(1, 4);
+    for (const int64_t token : {7, 99}) {
+        append_generated_token(m_runner, group, group->get_running_sequences()[0], token);
+    }
+    group->schedule_tokens(6);
+    ov::Tensor target_rows(ov::element::f32, {4, 1, EXTRA_INPUTS_HIDDEN_SIZE});
+    std::iota(target_rows.data<float>(), target_rows.data<float>() + target_rows.get_size(), 1.0f);
+    m_runner.set_initial_hidden_state(1, target_rows);
+    const std::vector<SequenceGroup::Ptr> groups{group};
+
+    m_runner.forward(groups, make_scheduler_output(groups));
+
+    // The filler alone would write {11, 12, 13, 14, 0, 0}; DFlash marks context rows 0 and block rows 1.
+    EXPECT_EQ(request_values<int64_t>(m_runner, "token_type_ids"), (std::vector<int64_t>{0, 0, 0, 0, 1, 1}));
+    std::vector<float> expected_hidden(6 * EXTRA_INPUTS_HIDDEN_SIZE, 0.0f);
+    std::iota(expected_hidden.begin(), expected_hidden.begin() + 4 * EXTRA_INPUTS_HIDDEN_SIZE, 1.0f);
+    EXPECT_EQ(request_values<float>(m_runner, "hidden_states"), expected_hidden);
 }

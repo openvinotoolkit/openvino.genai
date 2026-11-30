@@ -232,3 +232,29 @@ TEST_F(TestPerLayerInputsFiller, carrying_groups_with_different_layer_counts_ass
         EXPECT_THAT(error.what(), testing::HasSubstr("must have the same num_hidden_layers and hidden_size"));
     }
 }
+
+TEST_F(TestPerLayerInputsFiller, callback_returning_extra_elements_assert) {
+    // One layer too many per token: copying only the expected prefix would silently misalign the rows.
+    m_runner.set_extra_input_fillers(create_extra_input_fillers(
+        [](const ov::Tensor& input_ids) {
+            return make_token_rows(input_ids, NUM_LAYERS + 1, LAYER_DIM);
+        },
+        nullptr));
+    const auto group = make_carrying_group(1, 2);
+    const std::vector<SequenceGroup::Ptr> groups{group};
+    schedule_prompts(groups);
+    forward(groups);
+    finish_iterations(groups);
+    append_generated_token(m_runner, group, first_sequence(group), 7);
+    group->schedule_tokens(1);
+
+    try {
+        forward(groups);
+        FAIL() << "forward() accepted a per-layer callback result with extra elements";
+    } catch (const ov::AssertFailure& error) {
+        EXPECT_THAT(error.what(),
+                    testing::HasSubstr("per_layer_embeddings_callback returned " +
+                                       std::to_string((NUM_LAYERS + 1) * LAYER_DIM) + " elements, expected " +
+                                       std::to_string(PER_TOKEN_SIZE)));
+    }
+}

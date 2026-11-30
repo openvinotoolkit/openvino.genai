@@ -4,12 +4,15 @@
 #pragma once
 
 #include <vector>
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <functional>
 #include <limits>
 #include <set>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <memory>
 #include <optional>
@@ -546,15 +549,8 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     std::unique_ptr<StepRequestState> m_step_state;
     TokenIds m_prompt_ids;
     std::vector<std::vector<float>> m_input_embeds;
-    std::optional<std::vector<int64_t>> m_token_type_ids;
-
-    ov::Tensor m_deepstack_visual_embeds;
-    std::optional<std::vector<bool>> m_visual_pos_masks;
-    
-    ov::Tensor m_per_layer_inputs;
-
-    ov::Tensor m_ngram_embeddings;
-    ov::Tensor m_ngram_history;
+    // Model-specific LM inputs of the prompt, read by the extra input fillers.
+    std::unordered_map<std::string, ov::Tensor> m_lm_extra_inputs;
 
     std::vector<float> m_prompt_log_probs;
     GenerationStream::Ptr m_generation_stream;
@@ -648,37 +644,37 @@ public:
             }
 
             if (lm_extra_inputs.has_value()) {
+                static constexpr std::array<std::string_view, 6> supported_lm_extra_inputs{
+                    "deepstack_visual_embeds", "visual_pos_masks", "per_layer_inputs",
+                    "token_type_ids", "ngram_embeddings", "ngram_history"};
                 for (const auto& [input_name, tensor] : lm_extra_inputs.value()) {
-                    if (input_name == "deepstack_visual_embeds") {
-                        m_deepstack_visual_embeds = ov::Tensor(tensor.get_element_type(), tensor.get_shape());
-                        tensor.copy_to(m_deepstack_visual_embeds);
-                    } else if (input_name == "visual_pos_masks") {
-                        m_visual_pos_masks = std::vector<bool>(tensor.data<const bool>(), tensor.data<const bool>() + tensor.get_size());
+                    const bool is_supported =
+                        std::find(supported_lm_extra_inputs.begin(), supported_lm_extra_inputs.end(), input_name) !=
+                        supported_lm_extra_inputs.end();
+                    OPENVINO_ASSERT(is_supported, "Unsupported extra input for LLM: ", input_name);
+                    // Checked here so a bad input rejects one request instead of failing a forward step of the batch.
+                    if (input_name == "visual_pos_masks") {
+                        OPENVINO_ASSERT(tensor.get_element_type() == ov::element::boolean,
+                            "visual_pos_masks must have element type boolean, got ", tensor.get_element_type());
                     } else if (input_name == "per_layer_inputs") {
                         OPENVINO_ASSERT(tensor.get_element_type() == ov::element::f32, "per_layer_inputs must have element type f32");
                         const auto& shape = tensor.get_shape();
                         OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1,
                             "per_layer_inputs must have shape [1, tokens, num_hidden_layers, hidden_size]");
-                        m_per_layer_inputs = ov::Tensor(tensor.get_element_type(), shape);
-                        tensor.copy_to(m_per_layer_inputs);
                     } else if (input_name == "token_type_ids") {
-                        m_token_type_ids = std::vector<int64_t>(
-                            tensor.data<const int64_t>(),
-                            tensor.data<const int64_t>() + tensor.get_size()
-                        );
+                        OPENVINO_ASSERT(tensor.get_element_type() == ov::element::i64,
+                            "token_type_ids must have element type i64, got ", tensor.get_element_type());
+                        OPENVINO_ASSERT(tensor.get_size() >= prompt_len,
+                            "Token type IDs size is smaller than prompt_len: ", tensor.get_size(), " < ", prompt_len);
                     } else if (input_name == "ngram_embeddings") {
                         OPENVINO_ASSERT(tensor.get_element_type() == ov::element::f32, "ngram_embeddings must have element type f32");
                         const auto& shape = tensor.get_shape();
                         OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1 && shape[1] == prompt_len,
                             "ngram_embeddings must have shape [1, tokens, num_ple_layers, ple_embed_dim], got ", shape);
-                        m_ngram_embeddings = ov::Tensor(tensor.get_element_type(), shape);
-                        tensor.copy_to(m_ngram_embeddings);
-                    } else if (input_name == "ngram_history") {
-                        m_ngram_history = ov::Tensor(tensor.get_element_type(), tensor.get_shape());
-                        tensor.copy_to(m_ngram_history);
-                    } else {
-                        OPENVINO_THROW("Unsupported extra input for LLM: " + input_name);
                     }
+                    ov::Tensor copy(tensor.get_element_type(), tensor.get_shape());
+                    tensor.copy_to(copy);
+                    m_lm_extra_inputs.emplace(input_name, std::move(copy));
                 }
             }
             
@@ -1009,33 +1005,12 @@ public:
         return m_input_embeds;
     }
 
-    std::optional<std::vector<int64_t>> get_token_type_ids() const {
-        return m_token_type_ids;
-    }
-
-    const ov::Tensor& get_deepstack_visual_embeds() const {
+    // Returns an empty tensor when the request has no input with this name.
+    const ov::Tensor& get_lm_extra_input(const std::string& name) const {
         OPENVINO_ASSERT(m_sequence_group_type == ov::genai::SequenceGroupType::EMBEDDINGS);
-        return m_deepstack_visual_embeds;
-    }
-
-    const std::optional<std::vector<bool>>& get_visual_pos_masks() const {
-        OPENVINO_ASSERT(m_sequence_group_type == ov::genai::SequenceGroupType::EMBEDDINGS);
-        return m_visual_pos_masks;
-    }
-
-    const ov::Tensor& get_per_layer_inputs() const {
-        OPENVINO_ASSERT(m_sequence_group_type == ov::genai::SequenceGroupType::EMBEDDINGS);
-        return m_per_layer_inputs;
-    }
-
-    const ov::Tensor& get_ngram_embeddings() const {
-        OPENVINO_ASSERT(m_sequence_group_type == ov::genai::SequenceGroupType::EMBEDDINGS);
-        return m_ngram_embeddings;
-    }
-
-    const ov::Tensor& get_ngram_history() const {
-        OPENVINO_ASSERT(m_sequence_group_type == ov::genai::SequenceGroupType::EMBEDDINGS);
-        return m_ngram_history;
+        static const ov::Tensor empty_input;
+        const auto it = m_lm_extra_inputs.find(name);
+        return it == m_lm_extra_inputs.end() ? empty_input : it->second;
     }
 
     size_t get_hidden_size() const {

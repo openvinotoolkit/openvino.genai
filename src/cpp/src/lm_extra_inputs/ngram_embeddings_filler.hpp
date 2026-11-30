@@ -51,19 +51,14 @@ public:
         // A batch may mix groups with and without ngram_embeddings; all carrying groups must share dimensions.
         std::optional<ov::Shape> dims;
         for (const auto& group : scheduled_groups) {
-            const ov::Tensor& prompt_ngram_embeddings = group->get_ngram_embeddings();
+            const ov::Tensor& prompt_ngram_embeddings = group->get_lm_extra_input("ngram_embeddings");
             if (!prompt_ngram_embeddings) {
                 continue;
             }
             OPENVINO_ASSERT(m_ngram_embeds_callback,
                 "ngram_embeddings_callback is not set while ngram_embeddings are provided");
-            OPENVINO_ASSERT(prompt_ngram_embeddings.get_element_type() == ov::element::f32,
-                "ngram_embeddings must have element type f32, got ", prompt_ngram_embeddings.get_element_type());
 
             const auto& prompt_ngram_embeddings_shape = prompt_ngram_embeddings.get_shape();
-            OPENVINO_ASSERT(prompt_ngram_embeddings_shape.size() == 4 && prompt_ngram_embeddings_shape[0] == 1,
-                "ngram_embeddings must have shape [1, tokens, num_layers, embed_dim], got ",
-                prompt_ngram_embeddings_shape);
             const ov::Shape group_dims{prompt_ngram_embeddings_shape[2], prompt_ngram_embeddings_shape[3]};
             if (!dims) {
                 dims = group_dims;
@@ -100,7 +95,7 @@ public:
         float* dst = m_ngram_embeddings.data<float>() + m_filled_tokens_offset * m_per_token_size;
         m_filled_tokens_offset += num_scheduled_tokens;
 
-        const ov::Tensor& prompt_ngram_embeddings = sequence_group->get_ngram_embeddings();
+        const ov::Tensor& prompt_ngram_embeddings = sequence_group->get_lm_extra_input("ngram_embeddings");
         if (!prompt_ngram_embeddings) {
             // Request tensors keep rows of earlier steps, so a group without the input must clear its own rows.
             std::fill_n(dst, num_scheduled_tokens * m_per_token_size, 0.0f);
@@ -121,9 +116,11 @@ public:
             const size_t generated_offset_from_prompt = num_processed_tokens + num_scheduled_prompt_tokens - prompt_len;
 
             ov::Tensor input_ids(ov::element::i64, {1, num_generated_tokens});
-            std::copy_n(generated_ids.begin() + generated_offset_from_prompt, num_generated_tokens, input_ids.data<int64_t>());
+            std::copy_n(generated_ids.begin() + generated_offset_from_prompt,
+                        num_generated_tokens,
+                        input_ids.data<int64_t>());
 
-            const ov::Tensor& prompt_ngram_history = sequence_group->get_ngram_history();
+            const ov::Tensor& prompt_ngram_history = sequence_group->get_lm_extra_input("ngram_history");
             OPENVINO_ASSERT(prompt_ngram_history, "ngram_history not stored for sequence group");
             ov::Tensor ngram_history(ov::element::i64, {1, prompt_ngram_history.get_size()});
             fill_ngram_history(

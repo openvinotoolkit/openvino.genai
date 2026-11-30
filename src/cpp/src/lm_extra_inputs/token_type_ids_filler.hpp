@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <optional>
 #include <vector>
 
 #include <openvino/runtime/tensor.hpp>
@@ -26,15 +25,12 @@ public:
         m_last_group = nullptr;
         m_group_index = 0;
 
-        // get_token_type_ids() returns a copy, so it is taken once per group instead of once per beam.
+        // Handles share the group's data; looking them up once per group saves a map lookup per beam.
         bool any_typed = false;
         m_group_token_type_ids.reserve(scheduled_groups.size());
         for (const auto& sequence_group : scheduled_groups) {
-            m_group_token_type_ids.push_back(sequence_group->get_token_type_ids());
-            const std::optional<std::vector<int64_t>>& token_type_ids = m_group_token_type_ids.back();
-            OPENVINO_ASSERT(!token_type_ids || token_type_ids->size() >= sequence_group->get_prompt_len(),
-                            "Token type IDs size is smaller than prompt_len");
-            any_typed = any_typed || token_type_ids.has_value();
+            m_group_token_type_ids.push_back(sequence_group->get_lm_extra_input("token_type_ids"));
+            any_typed = any_typed || static_cast<bool>(m_group_token_type_ids.back());
         }
         if (!any_typed) {
             return {};
@@ -59,7 +55,8 @@ public:
                         "Token type IDs are not planned for group index ",
                         m_group_index);
 
-        const std::optional<std::vector<int64_t>>& token_type_ids = m_group_token_type_ids[m_group_index];
+        const ov::Tensor& token_type_ids = m_group_token_type_ids[m_group_index];
+        const int64_t* types = token_type_ids ? token_type_ids.data<const int64_t>() : nullptr;
         const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
         const size_t group_position_id = sequence_group->get_num_processed_tokens();
         const size_t prompt_len = sequence_group->get_prompt_len();
@@ -67,7 +64,7 @@ public:
         // Request buffers keep rows from earlier steps, so untyped rows and rows past the prompt get 0.
         for (size_t j = 0; j < num_scheduled_tokens; ++j) {
             const size_t pos = group_position_id + j;
-            dst[j] = token_type_ids && pos < prompt_len ? (*token_type_ids)[pos] : 0;
+            dst[j] = types && pos < prompt_len ? types[pos] : 0;
         }
         m_filled_tokens_offset += num_scheduled_tokens;
     }
@@ -83,7 +80,8 @@ public:
     }
 
 private:
-    std::vector<std::optional<std::vector<int64_t>>> m_group_token_type_ids;
+    // An empty tensor marks an untyped group.
+    std::vector<ov::Tensor> m_group_token_type_ids;
     ov::Tensor m_token_type_ids;
     size_t m_filled_tokens_offset = 0;
     const SequenceGroup* m_last_group = nullptr;

@@ -26,7 +26,8 @@ using namespace ov::genai;
 
 constexpr size_t EXTRA_INPUTS_HIDDEN_SIZE = 4;
 
-inline std::shared_ptr<ov::Model> create_extra_inputs_model() {
+// A DFlash draft reads its target rows from a hidden_states input, which the plain fixture model lacks.
+inline std::shared_ptr<ov::Model> create_extra_inputs_model(bool with_hidden_states_input = false) {
     ov::ParameterVector params;
     auto add_input = [&](const std::string& name, const ov::element::Type& type, const ov::PartialShape& pshape) {
         auto p = std::make_shared<ov::op::v0::Parameter>(type, pshape);
@@ -45,6 +46,11 @@ inline std::shared_ptr<ov::Model> create_extra_inputs_model() {
     add_input("deepstack_visual_embeds", ov::element::f32, ov::PartialShape::dynamic(3));
     add_input("visual_pos_masks", ov::element::boolean, ov::PartialShape{1, -1});
     add_input("token_type_ids", ov::element::i64, ov::PartialShape{-1, 1});
+    if (with_hidden_states_input) {
+        add_input("hidden_states",
+                  ov::element::f32,
+                  ov::PartialShape{-1, 1, static_cast<int64_t>(EXTRA_INPUTS_HIDDEN_SIZE)});
+    }
 
     auto logits = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 8}, {0.0f});
     logits->output(0).get_tensor().set_names({"logits"});
@@ -123,8 +129,10 @@ protected:
     static constexpr size_t NUM_LAYERS = 2;
     static constexpr size_t LAYER_DIM = 3;
 
-    ExtraInputRunnerTest()
-        : m_runner(m_core.compile_model(create_extra_inputs_model(), "CPU").create_infer_request(),
+    ExtraInputRunnerTest() : ExtraInputRunnerTest(create_extra_inputs_model()) {}
+
+    explicit ExtraInputRunnerTest(const std::shared_ptr<ov::Model>& model)
+        : m_runner(m_core.compile_model(model, "CPU").create_infer_request(),
                    /*block_size=*/4,
                    /*num_decoder_layers=*/1) {
         m_runner.set_extra_input_fillers(create_extra_input_fillers(
