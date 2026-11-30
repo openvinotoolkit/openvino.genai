@@ -437,6 +437,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
     py::class_<SchedulerConfig>(m, "SchedulerConfig", scheduler_config_docstring)
         .def(py::init<>())
         .def_readwrite("max_num_batched_tokens", &SchedulerConfig::max_num_batched_tokens)
+        .def_readwrite("max_num_prefill_tokens", &SchedulerConfig::max_num_prefill_tokens)
         .def_readwrite("num_kv_blocks", &SchedulerConfig::num_kv_blocks)
         .def_readwrite("cache_size", &SchedulerConfig::cache_size)
         .def_readwrite("num_linear_attention_blocks", &SchedulerConfig::num_linear_attention_blocks)

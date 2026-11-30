@@ -669,7 +669,14 @@ private:
                 Sequence::Ptr sequence = (*sequence_group)[0];
                 uint64_t seq_id = sequence->get_id();
 
-                size_t num_tokens_in_megabatch = m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
+                // A waiting prompt's prefill budget: with max_num_prefill_tokens = 0
+                // (default) it is whatever the decode phase left of max_num_batched_tokens;
+                // with a separate prefill budget the prompt phase keeps scheduling tokens
+                // even when many decodes share the step (deep-queue TTFT, #4972).
+                size_t num_tokens_in_megabatch =
+                    m_config.max_num_prefill_tokens > 0
+                        ? m_config.max_num_prefill_tokens
+                        : m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
                 size_t num_available_tokens = sequence_group->get_num_available_tokens_for_batching();
 
                 // apply megabatch limitations
