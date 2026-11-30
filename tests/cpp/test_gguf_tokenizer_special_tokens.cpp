@@ -1,6 +1,7 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -132,6 +133,46 @@ TEST_P(GGUFBpeTokenizer, RejectsTokenTypeSizeMismatch) {
 }
 
 INSTANTIATE_TEST_SUITE_P(GGUFTokenizer, GGUFBpeTokenizer, ::testing::Values("gpt2", "gemma4"));
+
+TEST(GGUFTokenizer, FlintPreTokenizerSplitsCaseRunsAndKeepsContractions) {
+    // Each word is built from left-to-right prefix merges, so it becomes one token only when the
+    // pre-tokenizer leaves it unsplit.
+    std::vector<std::string> vocab{"<|endoftext|>"};
+    std::vector<std::string> merges;
+    const auto add_token = [&](const std::string& token) {
+        if (std::find(vocab.begin(), vocab.end(), token) == vocab.end())
+            vocab.push_back(token);
+    };
+    const auto add_word = [&](const std::string& word) {
+        for (size_t i = 1; i <= word.size(); ++i) {
+            add_token(word.substr(i - 1, 1));
+            add_token(word.substr(0, i));
+            if (i > 1)
+                merges.push_back(word.substr(0, i - 1) + " " + word.substr(i - 1, 1));
+        }
+    };
+    for (const auto* word : {"HelloWorld", "World", "it's", "'s"})
+        add_word(word);
+    const auto id = [&](const std::string& token) {
+        return static_cast<int64_t>(std::find(vocab.begin(), vocab.end(), token) - vocab.begin());
+    };
+    const auto encode = [&](const std::string& pre, const std::string& text) {
+        auto config = byte_level_bpe_config(pre);
+        config.config["tokens"] = vocab;
+        config.config["merges"] = merges;
+        ov::Tensor types(ov::element::i32, {vocab.size()});
+        std::fill_n(types.data<int32_t>(), vocab.size(), 1);
+        types.data<int32_t>()[0] = 3;
+        config.config["token_type"] = types;
+        auto ids = ov::genai::GGUFTokenizer(config).encode(text, ov::genai::add_special_tokens(false)).input_ids;
+        return std::vector<int64_t>(ids.data<int64_t>(), ids.data<int64_t>() + ids.get_size());
+    };
+
+    EXPECT_EQ(encode("flint", "HelloWorld"), (std::vector<int64_t>{id("Hello"), id("World")}));
+    EXPECT_EQ(encode("flint", "it's"), (std::vector<int64_t>{id("it's")}));
+    EXPECT_EQ(encode("gpt2", "HelloWorld"), (std::vector<int64_t>{id("HelloWorld")}));
+    EXPECT_NE(encode("gpt2", "it's"), (std::vector<int64_t>{id("it's")}));
+}
 
 TEST(GGUFTokenizer, Gemma4PreservesMetaspaceInAtomicTokens) {
     auto config = byte_level_bpe_config("qwen35");
