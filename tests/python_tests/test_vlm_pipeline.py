@@ -1275,9 +1275,9 @@ def pa_sdpa_parity_pipes(request: pytest.FixtureRequest) -> PaSdpaParityPipes:
     pa_scheduler_config = SchedulerConfig()
     pa_scheduler_config.max_num_batched_tokens = sys.maxsize
     pa_scheduler_config.enable_prefix_caching = False
-    # A budget above both prompts lets the typed and untyped rows share one forward.
+    # A budget above both prompts puts the image and text rows in one forward.
     cb_scheduler_config = SchedulerConfig()
-    cb_scheduler_config.max_num_batched_tokens = 4096
+    cb_scheduler_config.max_num_batched_tokens = sys.maxsize
     return PaSdpaParityPipes(
         model_id=model_id,
         pa=VLMPipeline(models_path, "CPU", ATTENTION_BACKEND="PA", scheduler_config=pa_scheduler_config),
@@ -1290,15 +1290,17 @@ def pa_sdpa_parity_pipes(request: pytest.FixtureRequest) -> PaSdpaParityPipes:
 def test_vlm_pa_matches_sdpa_with_image(
     pa_sdpa_parity_pipes: PaSdpaParityPipes,
     cat_tensor: openvino.Tensor,
-    request: pytest.FixtureRequest,
 ) -> None:
     pipes = pa_sdpa_parity_pipes
-    if "qwen3-vl" in pipes.model_id:
-        # Non-strict marker keeps the test running, so a fixed SDPA path shows up as XPASS.
-        request.applymarker(pytest.mark.xfail(reason=QWEN3_VL_SDPA_XFAIL_REASON, raises=AssertionError, strict=False))
     config = _pa_sdpa_parity_config()
 
     pa_result = pipes.pa.generate(PROMPTS[0], images=[cat_tensor], generation_config=config)
+    if "qwen3-vl" in pipes.model_id:
+        # The known SDPA failure is a C++ assert surfaced as RuntimeError. Raising on it keeps a PA crash a real
+        # failure and makes a fixed SDPA path fail with DID NOT RAISE.
+        with pytest.raises(RuntimeError, match="does not match image pad tokens"):
+            pipes.sdpa.generate(PROMPTS[0], images=[cat_tensor], generation_config=config)
+        pytest.xfail(QWEN3_VL_SDPA_XFAIL_REASON)
     sdpa_result = pipes.sdpa.generate(PROMPTS[0], images=[cat_tensor], generation_config=config)
 
     assert sdpa_result.texts[0].strip(), f"{pipes.model_id}: SDPA reference decoded to empty text"
