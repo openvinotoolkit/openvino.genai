@@ -390,7 +390,7 @@ def analyze_args(args):
             model_args["chat_iter"] = 1
 
     model_args["full_chat"] = args.full_chat
-    if model_args["devices"] == "NPU" and not model_args["full_chat"]:
+    if args.device.upper() == "NPU" and not model_args["full_chat"]:
         log.warning("NPU requires full chat history; enabling --full_chat.")
         model_args["full_chat"] = True
 
