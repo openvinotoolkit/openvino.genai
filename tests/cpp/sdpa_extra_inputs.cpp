@@ -129,16 +129,6 @@ protected:
         }
     }
 
-    void expect_all_unchanged() {
-        for (const char* name : {"per_layer_inputs",
-                                 "ngram_embeddings",
-                                 "deepstack_visual_embeds",
-                                 "visual_pos_masks",
-                                 "token_type_ids"}) {
-            expect_unchanged(name);
-        }
-    }
-
     ov::Core m_core;
     ov::InferRequest m_request;
     std::function<ov::Tensor(const ov::Tensor&)> m_per_layer_callback;
@@ -246,16 +236,23 @@ TEST_F(TestSdpaExtraInputs, NgramWithoutHistoryAsserts) {
     EXPECT_TRUE(m_ngram_calls.empty());
 }
 
-TEST_F(TestSdpaExtraInputs, TokenTypeIdsOnlySetsNothing) {
+TEST_F(TestSdpaExtraInputs, TokenTypeIdsOnlySetsZeroTokenTypes) {
     const std::unordered_map<std::string, ov::Tensor> extras{
-        {"token_type_ids", make_filled_tensor(ov::element::i64, {1, 4}, 0.0f)}};
+        {"token_type_ids", make_filled_tensor(ov::element::i64, {1, 4}, 1.0f)}};
     for (const auto& filler : create_extra_input_fillers(m_per_layer_callback, m_ngram_callback)) {
         run(*filler, extras);
     }
 
     EXPECT_TRUE(m_per_layer_calls.empty());
     EXPECT_TRUE(m_ngram_calls.empty());
-    expect_all_unchanged();
+    // Generated tokens are text, so each of the 3 rows gets type 0.
+    const ov::Tensor token_type_ids = m_request.get_tensor("token_type_ids");
+    EXPECT_EQ(token_type_ids.get_element_type(), ov::element::i64);
+    EXPECT_EQ(token_type_ids.get_shape(), (ov::Shape{3, 1}));
+    EXPECT_EQ(tensor_values<int64_t>(token_type_ids), std::vector<int64_t>(3, 0));
+    for (const char* name : {"per_layer_inputs", "ngram_embeddings", "deepstack_visual_embeds", "visual_pos_masks"}) {
+        expect_unchanged(name);
+    }
 }
 
 }  // namespace

@@ -156,7 +156,7 @@ class ModelRunner {
     ov::Tensor m_cached_block_indices_begins;
     ov::Tensor m_cached_max_context_len;
     ov::Tensor m_cached_score_aggregation_window;
-    ov::Tensor m_cached_token_type_ids;
+    ov::Tensor m_cached_dflash_token_type_ids;
     std::unordered_map<std::string, ov::Tensor> m_cached_extra_inputs;
 public:
     /**
@@ -360,9 +360,7 @@ public:
         size_t total_num_tokens = 0;
         size_t max_context_len_val = 0;
         size_t hidden_size = 0;
-        bool have_token_type_ids = false;
         std::vector<SequenceGroup::CPtr> scheduled_groups;
-        std::vector<std::optional<std::vector<int64_t>>> group_token_type_ids;
 
         OPENVINO_ASSERT(sequence_groups.size() > 0);
         auto sequence_group_type = sequence_groups[0]->get_sequence_group_type();
@@ -396,8 +394,6 @@ public:
 
             if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
                 scheduled_groups.push_back(sequence_group);
-                group_token_type_ids.push_back(sequence_group->get_token_type_ids());
-                have_token_type_ids = have_token_type_ids || group_token_type_ids.back().has_value();
             }
         }
 
@@ -415,9 +411,17 @@ public:
         ov::Tensor max_context_len = _get_or_resize_tensor(m_cached_max_context_len, "max_context_len", 
             {}, ov::element::i32);
 
-        ov::Tensor token_type_ids = _get_or_resize_tensor(m_cached_token_type_ids, "token_type_ids",
-            {total_num_tokens, 1}, ov::element::i64);
-        
+        // Only the DFlash draft writes token types here; VLM token types come from TokenTypeIdsFiller.
+        ov::Tensor dflash_token_type_ids;
+        int64_t* dflash_token_type_ids_data = nullptr;
+        if (m_dflash_draft) {
+            dflash_token_type_ids = _get_or_resize_tensor(m_cached_dflash_token_type_ids,
+                                                          "token_type_ids",
+                                                          {total_num_tokens, 1},
+                                                          ov::element::i64);
+            dflash_token_type_ids_data = dflash_token_type_ids.data<int64_t>();
+        }
+
         ov::Tensor score_aggregation_window = _get_or_resize_tensor(m_cached_score_aggregation_window, "score_aggregation_window",
             {batch_size_in_sequences}, ov::element::i32);
 
@@ -440,10 +444,6 @@ public:
         // get raw pointers to copy to
         float *inputs_embeds_data = nullptr;
         int64_t *input_ids_data = nullptr;
-        int64_t *token_type_ids_data = nullptr;
-        // DFlash sets token types for token and embedding inputs alike, so it does not share the VLM cursor
-        // token_type_ids_data; each request writes at its first row, dflash_token_type_ids_data + current_token_idx.
-        int64_t *dflash_token_type_ids_data = m_dflash_draft ? token_type_ids.data<int64_t>() : nullptr;
 
         std::vector<std::shared_ptr<ExtraInputFiller>> active_extra_input_fillers;
         std::vector<std::pair<std::string, ov::Tensor>> planned_extra_inputs;
@@ -451,7 +451,6 @@ public:
         ov::Tensor position_ids;
         if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
             inputs_embeds_data = inputs_embeds.data<float>();
-            token_type_ids_data = token_type_ids.data<int64_t>();
 
             ov::Shape position_ids_shape;
             if (m_mtp_draft_positions) {
@@ -533,17 +532,6 @@ public:
                 Sequence::CPtr sequence = running_sequences[seq_idx];
 
                 if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
-                    // Groups without types write zeros too, so the cursor stays aligned and no rows keep stale values.
-                    if (have_token_type_ids) {
-                        const auto& token_type_ids = group_token_type_ids[i];
-                        OPENVINO_ASSERT(!token_type_ids || token_type_ids->size() >= prompt_len,
-                                        "Token type IDs size is smaller than prompt_len");
-                        for (size_t j = 0; j < num_scheduled_tokens; ++j) {
-                            size_t pos = group_position_id + j;
-                            token_type_ids_data[j] = (token_type_ids && pos < prompt_len ? (*token_type_ids)[pos] : 0);
-                        }
-                    }
-
                     for (const auto& filler : active_extra_input_fillers) {
                         filler->fill(sequence_group, sequence);
                     }
@@ -723,9 +711,6 @@ public:
                     input_ids_data += num_scheduled_tokens;
                 } else if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
                     inputs_embeds_data += num_scheduled_tokens * hidden_size;
-
-                    if (have_token_type_ids)
-                        token_type_ids_data += num_scheduled_tokens;
                 }
 
                 if (m_is_aggregate_attention_scores) {
@@ -760,10 +745,6 @@ public:
             if (!m_cached_inputs_embeds) {
                 m_request.set_tensor("inputs_embeds", inputs_embeds);
             }
-            if (have_token_type_ids && !m_cached_token_type_ids) {
-                m_request.set_tensor("token_type_ids", token_type_ids);
-            }
-
             for (const auto& [name, tensor] : planned_extra_inputs) {
                 if (!m_cached_extra_inputs[name]) {
                     m_request.set_tensor(name, tensor);
