@@ -19,7 +19,7 @@ description: "Run, write, and fix OpenVINO GenAI Python and WWB tests, and set u
 
 | Variable | Content | Notes |
 |---|---|---|
-| `HF_HOME` | Hugging Face Hub cache (`$HF_HOME/hub`): models, dataset files, adapters | Empty at the start of every CI job (`$RUNNER_TEMP/hf-home` on Linux and Windows). Linux and Windows CI download through the caching proxy set in `HF_ENDPOINT`. This is the only cache tests may rely on for Hub resources. |
+| `HF_HOME` | Hugging Face Hub cache (`$HF_HOME/hub`): models, dataset files, adapters | Empty at the start of every CI job (`/tmp/hf-home` on Linux, `C:/hf-home` on Windows). Linux and Windows CI download through the caching proxy set in `HF_ENDPOINT`. This is the only cache tests may rely on for Hub resources. |
 | `HF_DATASETS_CACHE` | `datasets` Arrow cache and dataset modules | In CI it points to `/tmp` and is **not** persistent. Never rely on it. |
 | `OV_CACHE` | Converted OpenVINO models (`<OV_CACHE>/<YYYYMMDD>/optimum-intel-<ver>_transformers-<ver>/{downloaded_models,converted_models}`) | Unset means a temporary directory per session. The date and version subfolders make it rebuild daily and on dependency bumps. |
 | `CLEANUP_CACHE` | Removes the `OV_CACHE` session directory after the run | Doesn't touch `HF_HOME`. |
