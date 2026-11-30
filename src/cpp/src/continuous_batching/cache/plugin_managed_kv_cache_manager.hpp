@@ -88,10 +88,12 @@ public:
         return m_group.block_size;
     }
 
+    // Never measured: get_available_memory() always answers.
     std::string get_device() const override {
         return m_device;
     }
 
+    // Always a value: the plugin's estimate over every device the cache is split across.
     std::optional<size_t> get_available_memory() const override {
         return m_cache.get_available_memory();
     }
@@ -112,6 +114,11 @@ public:
             }
         }
         OPENVINO_THROW("The plugin-managed cache has no ", name);
+    }
+
+    // A KEY_VALUE group holds key_cache.N / value_cache.N only.
+    bool has_qsa_index_caches() const override {
+        return false;
     }
 
 private:

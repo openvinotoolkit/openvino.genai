@@ -806,8 +806,8 @@ public:
         return first_cache_manager.get_device();
     }
 
-    /// Memory the caches can still take when their manager knows it (a plugin-managed cache); std::nullopt:
-    /// measure get_device().
+    /// Memory the caches can still take when their manager knows it (a plugin-managed cache, then the only
+    /// one); std::nullopt: measure get_device().
     std::optional<size_t> get_available_memory() const {
         for (const auto& [type, cache_mgr] : m_cache_managers) {
             if (auto available = cache_mgr->get_available_memory()) {
@@ -1116,18 +1116,23 @@ private:
         ov::CompiledModel compiled_model = infer_request.get_compiled_model();
 
         std::unique_ptr<IKVCacheManager> kv_manager;
+        bool plugin_managed = false;
         // Asked first: a plugin that manages the cache, e.g. because it splits it across devices, may report
         // cache inputs the application cannot allocate.
         if (auto managed_cache = PluginManagedKVCacheManager::find(compiled_model)) {
             kv_manager = std::make_unique<PluginManagedKVCacheManager>(
                 std::move(managed_cache),
                 compiled_model.get_property(ov::execution_devices).at(0));
+            plugin_managed = true;
         } else if (KVCacheManager::has_cache_inputs(compiled_model)) {
             kv_manager = std::make_unique<KVCacheManager>(infer_request);
         }
 
         std::unique_ptr<LinearAttentionCacheManager> la_manager;
         if (LinearAttentionCacheManager::has_cache_inputs(compiled_model)) {
+            // The plugin's estimate is the whole budget; it does not cover a cache allocated here.
+            OPENVINO_ASSERT(!plugin_managed,
+                            "A model whose KV cache the plugin manages cannot have a linear attention cache the pipeline allocates");
             la_manager = std::make_unique<LinearAttentionCacheManager>(infer_request);
         }
 
