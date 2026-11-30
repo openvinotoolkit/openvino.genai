@@ -33,6 +33,10 @@ class LESPredictorImpl;
  * `expert_predictors.<N>.{weight, previous_weight, selection_bias, input_mode_code}`, N is the 1-based decoder layer.
  */
 class OPENVINO_GENAI_EXPORTS LESPredictor {
+    std::shared_ptr<LESPredictorImpl> m_pimpl;
+
+    friend LESPredictorImpl;
+
 public:
     LESPredictor() = default;
 
@@ -44,13 +48,6 @@ public:
     explicit operator bool() const {
         return static_cast<bool>(m_pimpl);
     }
-
-    const std::shared_ptr<LESPredictorImpl>& get_impl() const {
-        return m_pimpl;
-    }
-
-private:
-    std::shared_ptr<LESPredictorImpl> m_pimpl;
 };
 
 /**

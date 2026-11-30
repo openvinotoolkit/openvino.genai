@@ -210,8 +210,7 @@ bool extract_from_properties(utils::SharedOptional<const ov::AnyMap>& properties
 }
 
 PredictorInfo analyze(const std::shared_ptr<ov::Model>& model, const LESPredictor& predictor) {
-    OPENVINO_ASSERT(predictor, "LES predictor: the predictor is empty");
-    const LESPredictorImpl& impl = *predictor.get_impl();
+    const LESPredictorImpl& impl = LESPredictorImpl::of(predictor);
     const auto router_inputs = find_router_inputs(model);
     const auto hidden = static_cast<int64_t>(impl.hidden_size);
 
@@ -239,7 +238,7 @@ PredictorInfo analyze(const std::shared_ptr<ov::Model>& model, const LESPredicto
 }
 
 std::shared_ptr<ov::Model> build_predictor_model(const LESPredictor& predictor, const PredictorInfo& info) {
-    const LESPredictorImpl& impl = *predictor.get_impl();
+    const LESPredictorImpl& impl = LESPredictorImpl::of(predictor);
     const auto hidden = static_cast<int64_t>(impl.hidden_size);
     auto make_input = [&](const std::string& name) {
         auto input = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, hidden});

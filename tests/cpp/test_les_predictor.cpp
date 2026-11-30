@@ -178,7 +178,7 @@ protected:
 TEST_F(LESPredictorTest, ReadsPredictorFile) {
     ov::genai::LESPredictor predictor(path);
     ASSERT_TRUE(predictor);
-    const auto& impl = *predictor.get_impl();
+    const auto& impl = ov::genai::LESPredictorImpl::of(predictor);
     EXPECT_EQ(impl.hidden_size, HIDDEN);
     EXPECT_EQ(impl.num_experts, EXPERTS);
     ASSERT_EQ(impl.heads.size(), 2u);
@@ -245,7 +245,7 @@ TEST_F(LESPredictorTest, ExtractsPropertyFromObject) {
     std::optional<ov::genai::LESPredictor> predictor;
     ASSERT_TRUE(ov::genai::les::extract_from_properties(props, predictor));
     ASSERT_TRUE(predictor && *predictor);
-    EXPECT_EQ(predictor->get_impl(), original.get_impl());
+    EXPECT_EQ(&ov::genai::LESPredictorImpl::of(*predictor), &ov::genai::LESPredictorImpl::of(original));
     EXPECT_TRUE(props->empty());
 }
 
@@ -256,7 +256,7 @@ TEST_F(LESPredictorTest, PropertyFromPathReadsFile) {
     std::optional<ov::genai::LESPredictor> predictor;
     ASSERT_TRUE(ov::genai::les::extract_from_properties(props, predictor));
     ASSERT_TRUE(predictor && *predictor);
-    EXPECT_EQ(predictor->get_impl()->heads.size(), 2u);
+    EXPECT_EQ(ov::genai::LESPredictorImpl::of(*predictor).heads.size(), 2u);
 }
 
 TEST_F(LESPredictorTest, ExtractsPropertyFromFilesystemPath) {

@@ -29,6 +29,12 @@ public:
 
     explicit LESPredictorImpl(const std::filesystem::path& path);
 
+    // The implementation of a non-empty LESPredictor (LESPredictor keeps it private).
+    static const LESPredictorImpl& of(const LESPredictor& predictor) {
+        OPENVINO_ASSERT(predictor.m_pimpl, "LES predictor: the predictor is empty");
+        return *predictor.m_pimpl;
+    }
+
     std::map<size_t, Head> heads;  // key: 0-based index of the MoE decoder layer the head predicts
     size_t hidden_size = 0;
     size_t num_experts = 0;
