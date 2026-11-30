@@ -70,6 +70,13 @@ void SpeechGenerationConfig::update_generation_config(const ov::AnyMap& config_m
 
 void SpeechGenerationConfig::validate() const {
     OPENVINO_ASSERT(!echo, "Speech generation requires echo=False");
+    OPENVINO_ASSERT(!ignore_eos, "Speech generation requires ignore_eos=False");
+    OPENVINO_ASSERT(min_new_tokens <= max_new_tokens,
+                    "min_new_tokens (",
+                    min_new_tokens,
+                    ") must be less than or equal to max_new_tokens (",
+                    max_new_tokens,
+                    ")");
     OPENVINO_ASSERT(speed > 0.0f, "speed must be positive");
     OPENVINO_ASSERT(minlenratio >= 0.0f, "minlenratio must be non-negative");
     OPENVINO_ASSERT(maxlenratio > minlenratio, "maxlenratio must be greater than minlenratio");
