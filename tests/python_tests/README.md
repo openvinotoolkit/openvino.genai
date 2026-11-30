@@ -90,7 +90,7 @@ python -m pytest tests/python_tests/test_gguf_generated.py -v
 
 These tests fetch a SHA-256-verified source archive of llama.cpp at
 `03fa73cb27f5c251b9528489b18d303b1366aca4` and build only its CPU generator and a
-reference runner (CMake >=3.24 and a C++17 compiler are required). Both use the same
+reference runner (CMake >=3.24 and a C++20 compiler are required). Both use the same
 revision. `generate.cpp` reuses the upstream `test-llama-archs` factory for architecture
 metadata, tensor shapes and seeded random weights. It removes unrelated metadata and
 optional bias/RoPE/quantization-scale tensors, retains required biases, and centers
