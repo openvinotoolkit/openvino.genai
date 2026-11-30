@@ -5,6 +5,8 @@
 
 from collections import Counter
 from pathlib import Path
+import platform
+import sys
 
 import openvino as ov
 import pytest
@@ -34,6 +36,11 @@ def test_every_native_exporter_has_cb_compatible_submodels():
 
 @pytest.mark.parametrize("model_type, task", EXPORTS, ids=[f"{model_type}-{task}" for model_type, task in EXPORTS])
 def test_cb_compatible(tmp_path: Path, model_type: str, task: str):
+    if (
+         sys.platform == "darwin"
+         and platform.machine().lower() in {"arm64", "aarch64"}
+    ):
+        pytest.skip("CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon")
     export(download(model_type), tmp_path, model_type, ["--task", task])
     core = ov.Core()
     for submodel in CB_COMPATIBLE_SUBMODELS[model_type]:

@@ -99,6 +99,18 @@ def test_compile_transformations(profiled_export, monkeypatch, attention_backend
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+    expected_transformations = EXPECTED_TRANSFORMATIONS[model_type]["compile"] + ATTENTION_BACKEND_TRANSFORMATIONS[attention_backend]
+    import platform
+    if (
+            attention_backend == "PA"
+            and sys.platform == "darwin"
+            and platform.machine().lower() in {"arm64", "aarch64"}
+    ):
+        # CPU PagedAttention requires SVE, unavailable on Apple Silicon"
+        expected_transformations[model_type].pop("RMSFusion")
+        expected_transformations[model_type].pop("StatefulSDPAFusion")
+        expected_transformations[model_type].pop("CausalMaskPreprocessFusion")
+
     _check_transformations(
         result.stdout,
         EXPECTED_TRANSFORMATIONS[model_type]["compile"] + ATTENTION_BACKEND_TRANSFORMATIONS[attention_backend],
