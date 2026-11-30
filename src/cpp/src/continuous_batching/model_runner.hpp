@@ -21,6 +21,7 @@
 
 #include "continuous_batching/attention_output.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
+#include "continuous_batching/hidden_state_export.hpp"
 #include "lm_extra_inputs/extra_input_fillers.hpp"
 
 namespace ov::genai {
