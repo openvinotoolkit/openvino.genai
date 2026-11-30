@@ -9,6 +9,7 @@ Needs a real Qwen3-Omni OV export in $QWEN3_OMNI_OV_MODEL, for example ~/models/
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -84,7 +85,11 @@ def model_path() -> Path:
 
 @pytest.fixture(scope="module")
 def pipe(model_path: Path) -> ov_genai.VLMPipeline:
-    return ov_genai.VLMPipeline(model_path, "CPU", ATTENTION_BACKEND="PA")
+    # Prefix-cache hits restore no hidden rows, so the reference would lose prompt rows depending on test order.
+    scheduler_config = ov_genai.SchedulerConfig()
+    scheduler_config.max_num_batched_tokens = sys.maxsize
+    scheduler_config.enable_prefix_caching = False
+    return ov_genai.VLMPipeline(model_path, "CPU", ATTENTION_BACKEND="PA", scheduler_config=scheduler_config)
 
 
 @pytest.fixture(scope="module")
@@ -150,6 +155,7 @@ def test_chunked_prefill_streams_same_tokens(pipe: ov_genai.VLMPipeline, chunked
     expected = stream(pipe)
     streamer = stream(chunked_pipe)
 
+    # Only a precondition: the gtest chunked_prefill_keeps_every_prompt_row proves the prefill was split.
     assert streamer.prompt_length > CHUNKED_MAX_NUM_BATCHED_TOKENS
     assert streamer.tokens == expected.tokens
     assert streamer.num_hidden_rows == len(streamer.tokens) - 1
@@ -173,5 +179,6 @@ def test_plain_generate_after_streaming_matches_reference(pipe: ov_genai.VLMPipe
 
     assert generated_text(pipe, streamer) == reference_text
     assert result.texts[0] == reference_text
-    # Rows reach the result only with return_omni_outputs, so this cannot see a leaked export guard by itself.
+    # Rows reach the result only with return_omni_outputs; the gtest plain_generate_after_streaming_exports_nothing
+    # covers export leaks.
     assert not any(result.intermediate_hidden_states), "plain generate must not return hidden states"

@@ -224,6 +224,7 @@
     - continuous_batching
     - sampling
     - text_streamer
+    - prompt_lookup
 
 - name: Rag tests
   cmd: |-

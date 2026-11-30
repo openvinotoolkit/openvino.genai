@@ -214,6 +214,7 @@
 #     - continuous_batching
 #     - sampling
 #     - text_streamer
+#     - prompt_lookup
 
 # Test timed out on Windows. Ticket: 198295
 # - name: Rag tests
