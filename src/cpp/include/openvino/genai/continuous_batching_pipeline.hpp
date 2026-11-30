@@ -136,6 +136,7 @@ class OPENVINO_GENAI_EXPORTS ContinuousBatchingPipeline {
 protected:
     class IContinuousBatchingPipeline;
     class ContinuousBatchingImpl;
+    class Qwen3TTSContinuousBatchingImpl;
 
     class ContinuousBatchingForSpeculativeDecodingImpl;
     class ContinuousBatchingForEagle3DecodingImpl;
@@ -161,6 +162,7 @@ protected:
     friend class PromptLookupImpl;
     friend class VLMPipeline;
     friend class ContinuousBatchingAdapter;
+    friend class Qwen3TTSSyncContinuousBatchingAdapter;
 
     std::shared_ptr<IContinuousBatchingPipeline> m_impl;
 
