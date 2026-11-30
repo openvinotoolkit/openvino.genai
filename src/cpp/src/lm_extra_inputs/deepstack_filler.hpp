@@ -10,6 +10,7 @@
 #include <openvino/runtime/tensor.hpp>
 
 #include "lm_extra_inputs/extra_input_filler.hpp"
+#include "lm_extra_inputs/extra_input_schema.hpp"
 #include "sequence_group.hpp"
 
 namespace ov::genai {
@@ -72,7 +73,7 @@ public:
         const auto& deepstack_group_data = m_deepstack_group_data_list[m_group_index];
         const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
         const size_t group_position_id = sequence_group->get_num_processed_tokens();
-        const auto& mask = sequence_group->get_lm_extra_input("visual_pos_masks");
+        const auto& mask = sequence_group->get_lm_extra_input(VISUAL_POS_MASKS);
         // A mask without embeds would mark rows that are never written, so only carrying groups use it.
         const bool* mask_src = deepstack_group_data.carries ? mask.data<const bool>() : nullptr;
         const size_t mask_size = deepstack_group_data.carries ? mask.get_size() : 0;
@@ -128,8 +129,8 @@ private:
     // Records one entry per group, so fill() can look it up by batch position.
     void aggregate_deepstack_data(const SequenceGroup::CPtr& sequence_group) {
         DeepstackGroupData deepstack_group_data{};
-        const ov::Tensor& deepstack = sequence_group->get_lm_extra_input("deepstack_visual_embeds");
-        const ov::Tensor& mask = sequence_group->get_lm_extra_input("visual_pos_masks");
+        const ov::Tensor& deepstack = sequence_group->get_lm_extra_input(DEEPSTACK_VISUAL_EMBEDS);
+        const ov::Tensor& mask = sequence_group->get_lm_extra_input(VISUAL_POS_MASKS);
         deepstack_group_data.carries = deepstack && mask;
         if (!deepstack_group_data.carries) {
             m_deepstack_group_data_list.push_back(deepstack_group_data);
@@ -179,7 +180,7 @@ private:
             OPENVINO_ASSERT(m_deepstack_visual_embeds.get_shape()[1] == 1,
                 "Unexpected deepstack_visual_embeds shape when no vision tokens are scheduled");
         } else if (deepstack_group_data.scheduled_vision_tokens_num > 0) {
-            const auto& deepstack = sequence_group->get_lm_extra_input("deepstack_visual_embeds");
+            const auto& deepstack = sequence_group->get_lm_extra_input(DEEPSTACK_VISUAL_EMBEDS);
 
             const float* src = deepstack.data<const float>();
             const size_t src_vision_tokens_num = deepstack.get_shape()[1];

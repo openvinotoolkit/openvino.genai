@@ -10,6 +10,7 @@
 #include <openvino/runtime/tensor.hpp>
 
 #include "lm_extra_inputs/extra_input_filler.hpp"
+#include "lm_extra_inputs/extra_input_schema.hpp"
 #include "sequence_group.hpp"
 
 namespace ov::genai {
@@ -29,7 +30,7 @@ public:
         bool any_typed = false;
         m_group_token_type_ids.reserve(scheduled_groups.size());
         for (const auto& sequence_group : scheduled_groups) {
-            m_group_token_type_ids.push_back(sequence_group->get_lm_extra_input("token_type_ids"));
+            m_group_token_type_ids.push_back(sequence_group->get_lm_extra_input(TOKEN_TYPE_IDS));
             any_typed = any_typed || static_cast<bool>(m_group_token_type_ids.back());
         }
         if (!any_typed) {

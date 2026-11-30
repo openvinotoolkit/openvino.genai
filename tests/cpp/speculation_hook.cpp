@@ -8,6 +8,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -352,3 +353,82 @@ TEST_F(TestSpeculationHook, throwing_proposal_fails_step_without_publishing) {
                           }),
                           hook->failure);
 }
+
+enum class HandleEnd { STOP, CANCEL };
+
+void PrintTo(HandleEnd end, std::ostream* os) {
+    *os << (end == HandleEnd::STOP ? "stop" : "cancel");
+}
+
+class TestSpeculationHookStoppedRequest : public TestSpeculationHook, public testing::WithParamInterface<HandleEnd> {
+protected:
+    // Ends a request through its handle after sampling and before both speculation callbacks of the same step.
+    class StoppingInstance : public PipelineTestInstance {
+    public:
+        using PipelineTestInstance::PipelineTestInstance;
+
+        void end_at_checkpoint_commit(uint64_t request_id, HandleEnd end) {
+            m_request_to_end = request_id;
+            m_end = end;
+        }
+
+    protected:
+        void _commit_linear_attention_checkpoint_transactions(ContinuousBatchingScheduler::Output& scheduler_output,
+                                                              const SamplerOutput& sampler_output) override {
+            if (m_request_to_end) {
+                if (m_end == HandleEnd::STOP) {
+                    handle(*m_request_to_end)->stop();
+                } else {
+                    handle(*m_request_to_end)->cancel();
+                }
+                m_request_to_end.reset();
+            }
+            ContinuousBatchingImpl::_commit_linear_attention_checkpoint_transactions(scheduler_output, sampler_output);
+        }
+
+    private:
+        std::optional<uint64_t> m_request_to_end;
+        HandleEnd m_end = HandleEnd::STOP;
+    };
+
+    GenerationStatus expected_status() const {
+        return GetParam() == HandleEnd::STOP ? GenerationStatus::STOP : GenerationStatus::CANCEL;
+    }
+};
+
+TEST_P(TestSpeculationHookStoppedRequest, stopped_in_proposal_step_gets_no_proposal) {
+    StoppingInstance pipeline(hook);
+    hook->proposal = {6};
+    const SequenceGroup::Ptr request = pipeline.add_test_request(0, {1}, make_config(8));
+    pipeline.end_at_checkpoint_commit(0, GetParam());
+
+    pipeline.step();
+
+    EXPECT_TRUE(hook->events.empty());
+    EXPECT_EQ(generated_ids(request), TokenIds({PREDICTED_TOKEN}));
+    EXPECT_EQ(pipeline.handle(0)->get_status(), expected_status());
+}
+
+TEST_P(TestSpeculationHookStoppedRequest, stopped_in_window_step_gets_no_report_or_proposal) {
+    StoppingInstance pipeline(hook);
+    hook->proposal = {6};
+    const SequenceGroup::Ptr request = pipeline.add_test_request(0, {1}, make_config(8));
+    pipeline.step();
+    ASSERT_EQ(hook->events, Events({"propose 0 2"}));
+    ASSERT_EQ(generated_ids(request), TokenIds({PREDICTED_TOKEN, 6, PADDING}));
+    pipeline.end_at_checkpoint_commit(0, GetParam());
+
+    pipeline.step();
+
+    // The sampler already rejected candidate 6 and kept its own token; nothing follows it.
+    EXPECT_EQ(hook->events, Events({"propose 0 2"}));
+    EXPECT_EQ(generated_ids(request), TokenIds({PREDICTED_TOKEN, PREDICTED_TOKEN}));
+    EXPECT_EQ(pipeline.handle(0)->get_status(), expected_status());
+}
+
+INSTANTIATE_TEST_SUITE_P(StopOrCancel,
+                         TestSpeculationHookStoppedRequest,
+                         testing::Values(HandleEnd::STOP, HandleEnd::CANCEL),
+                         [](const testing::TestParamInfo<HandleEnd>& info) {
+                             return info.param == HandleEnd::STOP ? "stop" : "cancel";
+                         });
