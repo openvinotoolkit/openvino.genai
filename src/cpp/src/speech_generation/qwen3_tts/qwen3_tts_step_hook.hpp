@@ -34,8 +34,6 @@ struct Qwen3TTSPayload final : StepRequestPayload {
     const ov::Tensor ref_codec_ids;
     /// @brief Set once the request finished, stopped or was cancelled.
     std::optional<Qwen3TTSSpeechResult> result;
-    /// @brief FAILED or IGNORED once the pipeline dropped the request without speech.
-    std::optional<GenerationStatus> dropped_status;
 };
 
 /// @brief Qwen3-TTS on a continuous batching talker: the sampler draws code 0 of a frame, the hook predicts the other
