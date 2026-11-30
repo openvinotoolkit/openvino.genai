@@ -344,7 +344,7 @@ The sample is verified with `meta-llama/Llama-3.2-3B-Instruct` model. Other mode
 
 ### 14. LES Greedy Causal LM (`les_greedy_causal_lm`)
 - **Description:**
-This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Experts models with MoE offloading on GPU. With `OFFLOAD_RATIO` > 0, that share (%) of the routed experts stays in host memory and is uploaded to the GPU on demand. A LES predictor (`LESPredictor`, a safetensors file with one small head per MoE layer) predicts, one layer ahead, which experts the router of the next MoE layer selects, so the GPU plugin can upload them in advance. The generated text does not change; only the decode speed does.
+This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Experts models with MoE offloading. LES with MoE offloading is supported only on GPU. With `OFFLOAD_RATIO` > 0, that share (%) of the routed experts stays on disk (in the model weights file) and is loaded to the GPU on demand. A LES predictor (`LESPredictor`, a safetensors file with one small head per MoE layer) predicts, one layer ahead, which experts the router of the next MoE layer selects, so the GPU plugin can load them in advance. The generated text does not change; only the decode speed does.
 - **Main Feature:** Faster decoding of MoE models with offloaded experts
 - **Run Command:**
   ```bash
