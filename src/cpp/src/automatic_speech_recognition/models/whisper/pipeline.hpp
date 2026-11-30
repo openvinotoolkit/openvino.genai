@@ -61,6 +61,7 @@ private:
         config.task = asr_config.task;
         config.return_timestamps = asr_config.return_timestamps;
         config.word_timestamps = asr_config.word_timestamps;
+        config.return_avg_logprob = asr_config.return_avg_logprob;
         config.alignment_heads = asr_config.alignment_heads;
         config.initial_prompt = asr_config.initial_prompt;
         config.hotwords = asr_config.hotwords;
@@ -107,6 +108,13 @@ private:
                 words.push_back({word.start_ts, word.end_ts, std::move(word.word), std::move(word.token_ids)});
             }
             result.words = {std::move(words)};
+        }
+
+        if (whisper_result.avg_logprobs.has_value()) {
+            if (!result.metadata.has_value()) {
+                result.metadata = std::vector<ov::AnyMap>(1);
+            }
+            result.metadata->front()["avg_logprobs"] = std::move(*whisper_result.avg_logprobs);
         }
 
         return result;
