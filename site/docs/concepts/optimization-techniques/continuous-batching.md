@@ -110,6 +110,17 @@ auto results = pipe.generate(
     {generation_config, generation_config});
 ```
 
+### Concurrent requests with a shared prefix
+
+With prefix caching, a request reuses prompt blocks that earlier requests have already computed. Requests that arrive together, such as agents started at the same time with the same instructions, find nothing computed yet, so by default each of them computes the shared prefix. Set `share_in_flight_prefix` to compute it once:
+
+```python
+scheduler_config.enable_prefix_caching = True
+scheduler_config.share_in_flight_prefix = True
+```
+
+The first request computes the prefix. A later request whose next prompt blocks are being computed waits without taking token budget or KV blocks, and reuses the blocks from the prefix cache as they are computed. It stops waiting when the shared blocks are computed, or when the computing request finishes or is preempted. The generated text doesn't change; `perf_metrics.get_num_prefix_cache_hit_tokens()` shows the reused tokens of each request.
+
 ## Request Handle Failures
 
 `ContinuousBatchingPipeline.add_request()` returns a generation handle. Its status can

@@ -878,6 +878,103 @@ def test_hybrid_cached_prefix_with_new_input(llm_model: OVConvertedModelSchema):
         assert len(result.tokens[0]) == 16
 
 
+def _generate_with_shared_prefix(
+    models_path: Path, share_in_flight_prefix: bool, dynamic_split_fuse: bool, prompts: list[ov.Tensor]
+):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.share_in_flight_prefix = share_in_flight_prefix
+    scheduler_config.dynamic_split_fuse = dynamic_split_fuse
+    scheduler_config.max_num_batched_tokens = 64 if dynamic_split_fuse else 256
+    scheduler_config.num_kv_blocks = 64
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    generation_config = GenerationConfig(max_new_tokens=8, ignore_eos=True, do_sample=False)
+    return pipe.generate(prompts, [generation_config] * len(prompts))
+
+
+@pytest.mark.parametrize("dynamic_split_fuse", [True, False])
+def test_share_in_flight_prefix(model_facebook_opt_125m: OVConvertedModelSchema, dynamic_split_fuse: bool):
+    tokenizer = model_facebook_opt_125m.hf_tokenizer
+    prefix = tokenizer("You are a support assistant. Answer briefly and list the next steps. " * 20).input_ids[:200]
+    prompts = [
+        ov.Tensor(np.array([prefix + tokenizer(question, add_special_tokens=False).input_ids], dtype=np.int64))
+        for question in (" How do I reset my password?", " Why is my invoice late?", " Can I change my plan?")
+    ]
+
+    reference = _generate_with_shared_prefix(model_facebook_opt_125m.models_path, False, dynamic_split_fuse, prompts)
+    shared = _generate_with_shared_prefix(model_facebook_opt_125m.models_path, True, dynamic_split_fuse, prompts)
+
+    for ref, res in zip(reference, shared):
+        assert res.m_generation_ids == ref.m_generation_ids
+    # All requests are added before the first step, so without sharing every request prefills the prefix.
+    assert [res.perf_metrics.get_num_prefix_cache_hit_tokens() for res in reference] == [0, 0, 0]
+    # With sharing, the first request computes the prefix and the others reuse its full blocks.
+    shared_prefix_tokens = len(prefix) // 32 * 32
+    hits = [res.perf_metrics.get_num_prefix_cache_hit_tokens() for res in shared]
+    assert hits[0] == 0
+    assert all(hit >= shared_prefix_tokens for hit in hits[1:]), hits
+
+
+def test_share_in_flight_prefix_requires_prefix_caching(model_facebook_opt_125m: OVConvertedModelSchema):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.share_in_flight_prefix = True
+    with pytest.raises(RuntimeError, match="share_in_flight_prefix requires enable_prefix_caching"):
+        ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, scheduler_config, "CPU")
+
+
+def _generate_with_late_prefix_reuse(models_path: Path, with_concurrent_requests: bool) -> list[int]:
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.max_num_batched_tokens = 256
+    scheduler_config.num_kv_blocks = 52
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    config = GenerationConfig(max_new_tokens=16, ignore_eos=True, do_sample=False, apply_chat_template=False)
+
+    prefix = "You are the operations assistant of a hosting provider. Follow these rules in every answer. " + "".join(
+        f"Rule {rule}: be concise and factual, never invent account data, prices or dates, "
+        "and list concrete next steps the customer can take. "
+        for rule in range(1, 13)
+    )
+
+    def document(name: str) -> str:
+        return f"\nSummarize the following incident report {name}.\n" + "".join(
+            f"- 2026-11-{10 + line % 18} {name} event {line}: error rate {3 * line % 40} percent "
+            f"on node {7 * line % 64}.\n"
+            for line in range(8)
+        )
+
+    # Handles must stay alive: dropping one stops its request.
+    handles = []
+    if with_concurrent_requests:
+        handles = [
+            pipe.add_request(0, prefix + document("A"), config),
+            pipe.add_request(1, prefix + document("B"), config),
+        ]
+    # Three steps of 256 tokens prefill A and part of B, so B's last block of the shared prefix is allocated
+    # but only partly computed when the late request arrives.
+    late_request_step = 3 if with_concurrent_requests else 0
+    late = None
+    tokens = []
+    step = 0
+    while late is None or pipe.has_non_finished_requests():
+        if step == late_request_step:
+            late = pipe.add_request(2, prefix + "\nWhat should I check first when requests time out?", config)
+        pipe.step()
+        step += 1
+        while late is not None and late.can_read():
+            for output in late.read().values():
+                tokens.extend(output.generated_ids)
+    assert all(handle.get_status() == GenerationStatus.FINISHED for handle in handles)
+    return tokens
+
+
+def test_prefix_caching_restores_only_computed_blocks(model_tinyllama_1_1b_chat: OVConvertedModelSchema):
+    alone = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, False)
+    shared = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, True)
+    # Chunking can flip a near-tie token late in the answer; restoring an uncomputed block breaks the first ones.
+    assert shared[:4] == alone[:4]
+
+
 def test_dynamic_split_fuse_doesnt_affect_generated_text():
     model_id : str = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
     pipeline_type = PipelineType.PROMPT_LOOKUP_DECODING

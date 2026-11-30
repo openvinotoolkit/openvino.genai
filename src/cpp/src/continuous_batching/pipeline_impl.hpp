@@ -77,7 +77,6 @@ protected:
      * Should be called within each call of step()
      */
     virtual void _pull_awaiting_requests();
-    void _cap_prefix_restore_at_computed_tokens(const SequenceGroup::Ptr& sequence_group);
 
     /**
      * Releases non-running (finished, dropped or OOM) requests from running queue

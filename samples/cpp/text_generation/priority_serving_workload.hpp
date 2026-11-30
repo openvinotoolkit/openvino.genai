@@ -6,7 +6,9 @@
 // Interactive users hold multi-turn conversations: the first message pastes a customer email with log lines,
 // follow-ups react to the answer after a think time, and every turn resends the whole conversation, so
 // prefix caching can reuse the system prompt and the earlier turns. Text is generated from a fixed seed, so
-// both scheduler runs receive identical sessions.
+// both scheduler runs receive identical sessions. Agent groups model a fan-out: an orchestrator starts several
+// sub-agents at the same time, each with the same reference document and its own task, so their prompts share
+// a long prefix that SchedulerConfig::share_in_flight_prefix can compute once.
 
 #pragma once
 
@@ -68,6 +70,13 @@ struct WorkloadProfile {
     int max_chat_log_lines;
     // 0 submits all batch jobs at start-up; otherwise one job arrives every this many ms.
     double batch_inter_arrival_ms;
+    // Agent groups: every group's sub-agents arrive together and share the group's reference document.
+    size_t num_agent_groups = 0;
+    size_t agents_per_group = 0;
+    size_t agent_document_entries = 0;
+    size_t agent_max_new_tokens = 0;
+    double first_agent_group_arrival_ms = 0.0;
+    double agent_group_inter_arrival_ms = 0.0;
 
     static WorkloadProfile full() {
         return {6, 24, 192, 6, 3, 128, 96, 3000.0, 5000.0, 2000.0, 6000.0, 10, 0.0};
@@ -87,6 +96,18 @@ struct WorkloadProfile {
     // The showcase pattern at a size where every request stays readable on one timeline chart.
     static WorkloadProfile demo() {
         return {8, 8, 32, 5, 2, 24, 16, 1500.0, 600.0, 500.0, 1000.0, 2, 300.0};
+    }
+
+    // Background batch jobs plus agent fan-outs: groups of sub-agents arrive together with a shared document.
+    static WorkloadProfile fanout() {
+        WorkloadProfile profile{6, 8, 32, 0, 2, 24, 16, 1000.0, 600.0, 500.0, 1000.0, 2, 400.0};
+        profile.num_agent_groups = 3;
+        profile.agents_per_group = 4;
+        profile.agent_document_entries = 16;
+        profile.agent_max_new_tokens = 24;
+        profile.first_agent_group_arrival_ms = 800.0;
+        profile.agent_group_inter_arrival_ms = 1500.0;
+        return profile;
     }
 };
 
@@ -115,6 +136,16 @@ public:
             }
             sessions.push_back(std::move(session));
             arrival_ms += inter_arrival_ms(m_rng);
+        }
+        for (size_t group = 0; group < m_profile.num_agent_groups; ++group) {
+            const std::string document = agent_document();
+            const double group_arrival_ms =
+                m_profile.first_agent_group_arrival_ms + group * m_profile.agent_group_inter_arrival_ms;
+            for (size_t agent = 0; agent < m_profile.agents_per_group; ++agent) {
+                sessions.push_back({"agent-" + std::to_string(group) + "." + std::to_string(agent), true,
+                                    group_arrival_ms, {},
+                                    {{document + agent_task(agent), m_profile.agent_max_new_tokens}}});
+            }
         }
         return sessions;
     }
@@ -179,6 +210,25 @@ private:
                   std::to_string(number(50, 95)) + " percent. " + std::to_string(number(2, 9)) +
                   " follow-up tickets were opened.\n";
         return report;
+    }
+
+    // The document every sub-agent of a group receives first, so the group's prompts share it as a prefix.
+    std::string agent_document() {
+        std::string document = "You are a sub-agent of an incident investigation. Read the service log below; the "
+                               "orchestrator gives each sub-agent its own task after it.\n\nService log:\n";
+        for (size_t entry = 0; entry < m_profile.agent_document_entries; ++entry) {
+            document += log_line();
+        }
+        return document;
+    }
+
+    static std::string agent_task(size_t agent) {
+        static const std::vector<std::string> tasks{
+            "List the clients with repeated 5xx responses.",
+            "Estimate when the latency started to grow.",
+            "Say whether the 403 responses are related to the timeouts.",
+            "Propose one next step for the on-call engineer."};
+        return "\nYour task: " + tasks[agent % tasks.size()];
     }
 
     std::string first_chat_message() {

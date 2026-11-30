@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -12,13 +14,33 @@
 
 namespace ov::genai {
 
+/// A request that waits in this step for another running request to compute their shared prompt prefix
+/// (SchedulerConfig::share_in_flight_prefix).
+struct InFlightPrefixWait {
+    uint64_t waiter_request_id;
+    uint64_t writer_request_id;
+};
+
 /// Requests that ContinuousBatchingScheduler schedules together in one part of a schedule() call.
 struct RequestClass {
     /// Unset: the class contains every request.
     std::optional<int64_t> priority;
+    /// Request id -> priority a request runs at in this step when it is higher than its own (priority inheritance).
+    std::shared_ptr<const std::map<uint64_t, int64_t>> inherited_priorities;
+
+    /// @return The priority @p sequence_group runs at in this step.
+    int64_t get_priority(const SequenceGroup::CPtr& sequence_group) const {
+        if (inherited_priorities) {
+            const auto it = inherited_priorities->find(sequence_group->get_request_id());
+            if (it != inherited_priorities->end()) {
+                return it->second;
+            }
+        }
+        return sequence_group->get_sampling_parameters().priority;
+    }
 
     bool contains(const SequenceGroup::CPtr& sequence_group) const {
-        return !priority || sequence_group->get_sampling_parameters().priority == *priority;
+        return !priority || get_priority(sequence_group) == *priority;
     }
 };
 
@@ -38,6 +60,11 @@ enum class VictimSearch {
 class SchedulingPolicy {
 public:
     virtual ~SchedulingPolicy() = default;
+
+    /// Sets the requests that wait for another request's in-flight prefix in the coming schedule() call.
+    /// A policy may let the writer run ahead for its waiters.
+    virtual void set_in_flight_prefix_waits(const std::vector<SequenceGroup::Ptr>& /* sequence_groups */,
+                                            const std::vector<InFlightPrefixWait>& /* prefix_waits */) {}
 
     /// Classes of one schedule() call in scheduling order. The scheduler runs its decode and prompt phases once
     /// per class, so earlier classes take the token budget first.

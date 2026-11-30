@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <limits>
 #include <map>
 
 #include "continuous_batching/cache/cache_orchestrator.hpp"
@@ -14,16 +13,14 @@ namespace ov::genai {
 /**
  * Restores fully preempted requests from the prefix cache when they resume, so they recompute only the blocks
  * that were overwritten while they waited. Without it, a resumed request recomputes its whole context.
- * Requires prefix caching; requests with a prefix publication limit (speculative pipelines) and multi-sequence
- * groups are recomputed as before.
+ * Requires prefix caching; requests that don't support a repeated restore
+ * (CacheOrchestrator::supports_repeated_restore) are recomputed as before.
  */
 class PreemptedRequestRestorer {
 public:
     /// Records a full preemption of a group that had processed @p processed_tokens tokens.
     void on_full_preemption(const SequenceGroup::Ptr& sequence_group, size_t processed_tokens) {
-        if (processed_tokens > 0 && sequence_group->num_total_seqs() == 1 &&
-            sequence_group->get_sequences().front()->get_prefix_publication_limit() ==
-                std::numeric_limits<size_t>::max()) {
+        if (processed_tokens > 0 && CacheOrchestrator::supports_repeated_restore(sequence_group)) {
             m_processed_tokens[sequence_group->get_request_id()] = processed_tokens;
         }
     }

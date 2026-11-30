@@ -4,12 +4,23 @@
 """Render the continuous-batching scheduler trace written when OV_GENAI_SCHEDULER_TRACE is set.
 
 Each trace line describes one pipeline step: per request, its priority, state, processed/scheduled/generated
-tokens and KV blocks. Pass several traces to compare them side by side on one time axis, for example the
-default (<prefix>.0.jsonl) and the priority (<prefix>.1.jsonl) runs of priority_serving_scenario. When
-<prefix>.results.json exists, requests are labelled by session (for example "chat-3 turn 1").
+tokens, prompt tokens reused from the prefix cache and KV blocks. Pass several traces to compare them side by
+side on one time axis, for example the default (<prefix>.0.jsonl) and the priority (<prefix>.1.jsonl) runs of
+priority_serving_scenario, and the prefix-sharing runs of its fanout workload (<prefix>.2.jsonl with priority
+scheduling, <prefix>.3.jsonl without). When
+<prefix>.results.json exists, requests are labelled by session (for example "chat-3 turn 1" or
+"agent-1.2 turn 1").
 
     OV_GENAI_SCHEDULER_TRACE=/tmp/run ./priority_serving_scenario <MODEL_DIR> KEEP_IF_POSSIBLE demo
     python visualize_scheduler_trace.py /tmp/run.0.jsonl /tmp/run.1.jsonl --titles default priority -o run.png
+
+    OV_GENAI_SCHEDULER_TRACE=/tmp/fan ./priority_serving_scenario <MODEL_DIR> KEEP_IF_POSSIBLE fanout
+    python visualize_scheduler_trace.py /tmp/fan.0.jsonl /tmp/fan.1.jsonl /tmp/fan.2.jsonl \
+        --titles default priority "priority + prefix sharing" -o fanout.png
+
+Requests that wait while another request computes their shared prompt prefix (share_in_flight_prefix) are
+drawn as "waiting for in-flight prefix"; titles also show how many prompt tokens were computed and how many were
+reused from the prefix cache.
 
 Panels: requests over time, tokens computed per step by priority, step duration, and with --kv the KV cache
 blocks in use by priority.
@@ -36,6 +47,7 @@ STATES = {
     "prefill": ("processing prompt", "#1f77b4"),
     "decode": ("generating answer", "#2ca02c"),
     "throttled": ("held back for higher priority", "#f2c14e"),
+    "in_flight_prefix_wait": ("waiting for in-flight prefix", "#9467bd"),
     "preempted": ("evicted: KV cache released", "#d62728"),
     "recompute": ("rebuilding evicted KV cache", "#ff7f0e"),
 }
@@ -98,7 +110,8 @@ def summarize(steps, requests, names, axis):
     unit = "s" if axis == "time" else "steps"
     print(
         f"{'request':>16} {'priority':>8} {'arrival':>8} {'first token after':>18} {'answer after':>13} "
-        f"{'held-back steps':>16} {'evicted steps':>14} {'rebuild steps':>14}  [{unit}]"
+        f"{'held-back steps':>16} {'evicted steps':>14} {'rebuild steps':>14} {'in-flight prefix wait steps':>28} "
+        f"{'reused tokens':>14}  [{unit}]"
     )
     for request_id, entry in requests.items():
         rows = entry["rows"]
@@ -113,7 +126,8 @@ def summarize(steps, requests, names, axis):
         name = f"{names[request_id][0]}, turn {names[request_id][1] + 1}" if request_id in names else f"#{request_id}"
         print(
             f"{name:>16} {entry['priority']:>8} {arrive:>8.2f} {ttft} {finish - arrive:13.2f} "
-            f"{counts['throttled']:>16} {counts['preempted']:>14} {counts['recompute']:>14}"
+            f"{counts['throttled']:>16} {counts['preempted']:>14} {counts['recompute']:>14} "
+            f"{counts['in_flight_prefix_wait']:>28} {rows[-1][1].get('cached', 0):>14}"
         )
 
 
@@ -125,6 +139,17 @@ def mean_first_token_delay(steps, requests, priority, axis):
         if e["priority"] == priority and (first := first_token_index(e)) is not None
     ]
     return statistics.mean(delays) if delays else None
+
+
+def prompt_token_totals(steps, requests):
+    """Returns (prompt tokens computed, prompt tokens reused from the prefix cache), or None for old traces."""
+    if "cached" not in steps[0]["requests"][0]:
+        return None
+    computed = sum(
+        min(r["scheduled"], max(r["prompt_len"] - r["processed"], 0)) for step in steps for r in step["requests"]
+    )
+    reused = sum(entry["rows"][-1][1]["cached"] for entry in requests.values())
+    return computed, reused
 
 
 def ordered_requests(requests):
@@ -247,6 +272,9 @@ def main():
             if delay is not None and len({e["priority"] for e in requests.values()}) > 1
             else ""
         )
+        totals = prompt_token_totals(steps, requests)
+        if totals is not None:
+            subtitle += f"\nprompt tokens computed {totals[0]}, reused from prefix cache {totals[1]}"
         axes[0][column].set_title(title + subtitle)
         plot_timeline(axes[0][column], steps, requests, names, args.x_axis)
         plot_scheduled_tokens(axes[1][column], steps, requests, names, args.x_axis, column == 0)

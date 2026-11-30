@@ -4627,6 +4627,10 @@ class SchedulerConfig:
             This results in more RAM usage, maximum RAM usage is determined by cache_size or num_kv_blocks parameters.
             When turned off only KV-cache required for batch calculation is kept in memory and
             when a sequence has finished generation its cache is released.
+        share_in_flight_prefix:     Compute a shared prompt prefix once for requests that run at the same time.
+            A new request whose next prompt blocks are being computed by another running request waits, without
+            taking token budget or KV blocks, and reuses those blocks from the prefix cache as they are computed.
+            Requires enable_prefix_caching.
         use_cache_eviction:         Whether to use cache eviction during generation.
         cache_eviction_config       Cache eviction configuration struct.
         use_sparse_attention        Whether to use sparse attention during prefill.
@@ -4635,6 +4639,7 @@ class SchedulerConfig:
     cache_eviction_config: CacheEvictionConfig
     dynamic_split_fuse: bool
     enable_prefix_caching: bool
+    share_in_flight_prefix: bool
     sparse_attention_config: SparseAttentionConfig
     use_cache_eviction: bool
     use_sparse_attention: bool

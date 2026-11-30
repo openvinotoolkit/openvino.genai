@@ -4,17 +4,20 @@
 // Serving scenario: one pipeline runs background batch jobs (long incident reports to summarize) while
 // interactive users hold multi-turn support conversations. Every request shares the deployment's system
 // prompt, prefix caching and chunked prefill are on, users arrive at random (seeded) times and answers stop
-// at the end-of-sequence token. The workload is generated in priority_serving_workload.hpp. It runs twice:
-// with the default scheduler and with priority scheduling, where interactive requests have priority 1 and
-// batch jobs have priority 0. The sample prints the latency that users and batch jobs observe in both runs.
+// at the end-of-sequence token. The workload is generated in priority_serving_workload.hpp. It runs with the
+// default scheduler and with priority scheduling, where interactive requests have priority 1 and batch jobs
+// have priority 0. The sample prints the latency that users and batch jobs observe in each run.
 //
-// Pass "quick" as the last argument to run a small workload for fast implementation iterations,
+// Pass "quick" as the third argument to run a small workload for fast implementation iterations,
 // "pressure" to run it with a KV cache too small for its peak demand, so KV reclaim paths run, or
 // "showcase" to compare latencies under sustained prefill contention, or "demo" for the showcase pattern
-// with few enough requests to read every request on a timeline chart.
+// with few enough requests to read every request on a timeline chart. "fanout" replaces the chat users with
+// groups of sub-agents that arrive together and share a long document, and adds runs with
+// SchedulerConfig::share_in_flight_prefix, which computes each group's shared prefix once: with priority
+// scheduling and without it.
 //
-// Set OV_GENAI_SCHEDULER_TRACE=<prefix> to dump per-step scheduler state to <prefix>.0.jsonl (default run)
-// and <prefix>.1.jsonl (priority run) and the generated tokens to <prefix>.results.json. Check the runs with
+// Set OV_GENAI_SCHEDULER_TRACE=<prefix> to dump per-step scheduler state to <prefix>.<run>.jsonl (0: default,
+// 1: priority, 2: priority with prefix sharing, 3: prefix sharing only) and the generated tokens to <prefix>.results.json. Check the runs with
 // tools/continuous_batching/priority_trace/check_priority_run.py and render them with
 // tools/continuous_batching/priority_trace/visualize_scheduler_trace.py.
 
@@ -27,6 +30,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -90,6 +94,7 @@ Stats run(const std::string& models_path,
           const std::string& device,
           const std::vector<priority_serving::Session>& sessions,
           const std::optional<ov::genai::PrioritySchedulingConfig>& priority_config,
+          bool share_in_flight_prefix,
           bool memory_pressure) {
     ov::genai::SchedulerConfig scheduler_config;
     scheduler_config.cache_size = 8;
@@ -102,6 +107,7 @@ Stats run(const std::string& models_path,
     scheduler_config.dynamic_split_fuse = true;     // chunked prefill
     scheduler_config.max_num_batched_tokens = 256;  // prefill chunk / step token budget
     scheduler_config.priority_scheduling_config = priority_config;
+    scheduler_config.share_in_flight_prefix = share_in_flight_prefix;
     ov::genai::ContinuousBatchingPipeline pipe(models_path, scheduler_config, device);
     ov::genai::Tokenizer tokenizer = pipe.get_tokenizer();
     // Answer directly instead of emitting a reasoning block; ignored by templates without this switch.
@@ -245,11 +251,17 @@ ov::genai::PriorityPreemptionMode parse_mode(const std::string& mode) {
 
 constexpr int kPauseBetweenRunsS = 60;
 
+struct RunSpec {
+    std::string name;
+    std::optional<ov::genai::PrioritySchedulingConfig> priority_config;
+    bool share_in_flight_prefix;
+};
+
 int main(int argc, char* argv[]) try {
-    if (argc < 2 || argc > 6 || (argc >= 4 && std::string{argv[3]} != "quick" && std::string{argv[3]} != "pressure" &&
-                                       std::string{argv[3]} != "showcase" && std::string{argv[3]} != "demo"))
+    const std::vector<std::string> sizes{"quick", "pressure", "showcase", "demo", "fanout"};
+    if (argc < 2 || argc > 6 || (argc >= 4 && std::find(sizes.begin(), sizes.end(), argv[3]) == sizes.end()))
         throw std::runtime_error(std::string{"Usage: "} + argv[0] +
-                                 " <MODEL_DIR> [KEEP|KEEP_IF_POSSIBLE] [quick|pressure|showcase|demo]"
+                                 " <MODEL_DIR> [KEEP|KEEP_IF_POSSIBLE] [quick|pressure|showcase|demo|fanout]"
                                  " [PREEMPTION_THRESHOLD] [MAX_LOWER_PRIORITY_TOKENS_PER_STEP|unlimited]");
     const std::string models_path = argv[1];
     const std::string device = "CPU";  // GPU can be used as well
@@ -267,6 +279,7 @@ int main(int argc, char* argv[]) try {
     const priority_serving::WorkloadProfile profile = size == "full"       ? priority_serving::WorkloadProfile::full()
                                                       : size == "showcase" ? priority_serving::WorkloadProfile::showcase()
                                                       : size == "demo"     ? priority_serving::WorkloadProfile::demo()
+                                                      : size == "fanout"   ? priority_serving::WorkloadProfile::fanout()
                                                                            : priority_serving::WorkloadProfile::quick();
     const std::vector<priority_serving::Session> sessions = priority_serving::WorkloadGenerator{42, profile}.generate();
 
@@ -281,55 +294,85 @@ int main(int argc, char* argv[]) try {
               << " turns, up to " << profile.first_turn_max_new_tokens
               << " tokens) start conversations as a Poisson process from " << profile.first_chat_arrival_ms
               << " ms (mean gap " << profile.mean_chat_inter_arrival_ms << " ms) and think "
-              << profile.min_think_time_ms << "-" << profile.max_think_time_ms << " ms between turns.\n";
-    std::cout << std::fixed << std::setprecision(1);
-    std::cout << "\nRunning with the default scheduler..." << std::endl;
-    const Stats baseline = run(models_path, device, sessions, std::nullopt, memory_pressure);
-    // CPUs boost above their sustained clock for a limited time after idling, so a run that starts right
-    // after another one is slower. For latency comparisons, start both runs from the same idle state.
-    if (size == "showcase" || size == "demo") {
-        std::cout << "Pausing " << kPauseBetweenRunsS << " s so both runs start from an idle CPU..." << std::endl;
-        std::this_thread::sleep_for(std::chrono::seconds(kPauseBetweenRunsS));
+              << profile.min_think_time_ms << "-" << profile.max_think_time_ms << " ms between turns";
+    if (profile.num_agent_groups > 0) {
+        std::cout << ";\n  " << profile.num_agent_groups << " agent groups of " << profile.agents_per_group
+                  << " sub-agents (priority 1, up to " << profile.agent_max_new_tokens
+                  << " tokens) with a shared document arrive every " << profile.agent_group_inter_arrival_ms
+                  << " ms from " << profile.first_agent_group_arrival_ms << " ms";
     }
-    std::cout << "Running with priority scheduling (" << priority_config.to_string() << ")..." << std::endl;
-    const Stats prioritized = run(models_path, device, sessions, priority_config, memory_pressure);
+    std::cout << ".\n";
 
-    print_turns("Default scheduler, per request:", baseline);
-    print_turns("Priority scheduling, per request:", prioritized);
+    std::vector<RunSpec> runs{{"default", std::nullopt, false}, {"priority", priority_config, false}};
+    if (size == "fanout") {
+        runs.push_back({"priority+share", priority_config, true});
+        runs.push_back({"share", std::nullopt, true});
+    }
+    std::cout << std::fixed << std::setprecision(1);
+    std::vector<Stats> stats;
+    for (const RunSpec& spec : runs) {
+        // CPUs boost above their sustained clock for a limited time after idling, so a run that starts right
+        // after another one is slower. For latency comparisons, start every run from the same idle state.
+        if (!stats.empty() && (size == "showcase" || size == "demo" || size == "fanout")) {
+            std::cout << "Pausing " << kPauseBetweenRunsS << " s so every run starts from an idle CPU..." << std::endl;
+            std::this_thread::sleep_for(std::chrono::seconds(kPauseBetweenRunsS));
+        }
+        std::cout << "\nRunning " << spec.name;
+        if (spec.priority_config) {
+            std::cout << " (" << spec.priority_config->to_string() << ")";
+        }
+        std::cout << "..." << std::endl;
+        stats.push_back(run(models_path, device, sessions, spec.priority_config, spec.share_in_flight_prefix,
+                            memory_pressure));
+    }
 
-    const Summary before = summarize(baseline);
-    const Summary after = summarize(prioritized);
-    auto row = [](const std::string& name, double before, double after, const std::string& unit) {
-        std::cout << std::setw(40) << std::left << name << std::right << std::setw(12) << before << std::setw(12)
-                  << after << std::setw(10);
-        if (before != 0.0)
-            std::cout << (after - before) / before * 100.0 << "%  ";
-        else
-            std::cout << "-" << "   ";
-        std::cout << unit << '\n';
+    for (size_t i = 0; i < runs.size(); ++i) {
+        print_turns(runs[i].name + ", per request:", stats[i]);
+    }
+
+    std::vector<Summary> summaries;
+    for (const Stats& run_stats : stats) {
+        summaries.push_back(summarize(run_stats));
+    }
+    std::cout << "\n" << std::setw(40) << std::left << "metric" << std::right;
+    for (const RunSpec& spec : runs) {
+        std::cout << std::setw(16) << spec.name;
+    }
+    std::cout << "  (change from " << runs.front().name << ")\n";
+    auto row = [&](const std::string& name, double Summary::*field, const std::string& unit) {
+        std::cout << std::setw(40) << std::left << name << std::right;
+        const double reference = summaries.front().*field;
+        for (const Summary& summary : summaries) {
+            std::ostringstream cell;
+            cell << std::fixed << std::setprecision(1) << summary.*field;
+            if (&summary != &summaries.front() && reference != 0.0) {
+                cell << " (" << std::showpos << std::setprecision(0) << (summary.*field - reference) / reference * 100.0
+                     << "%)";
+            }
+            std::cout << std::setw(16) << cell.str();
+        }
+        std::cout << "  " << unit << '\n';
     };
-    std::cout << "\n" << std::setw(40) << std::left << "metric" << std::right << std::setw(12) << "default"
-              << std::setw(12) << "priority" << std::setw(11) << "change" << '\n';
-    row("chat: time to first token, mean", before.chat_ttft_avg, after.chat_ttft_avg, "ms");
-    row("chat: time to first token, median", before.chat_ttft_p50, after.chat_ttft_p50, "ms");
-    row("chat: time to first token, 90th pct", before.chat_ttft_p90, after.chat_ttft_p90, "ms");
-    row("chat: time to first token, worst", before.chat_ttft_max, after.chat_ttft_max, "ms");
-    row("chat: time between tokens, mean", before.chat_itl, after.chat_itl, "ms");
-    row("chat: time to full answer, mean", before.chat_e2e, after.chat_e2e, "ms");
-    row("batch: time to first token, mean", before.batch_ttft, after.batch_ttft, "ms");
-    row("batch: time to full answer, mean", before.batch_e2e, after.batch_e2e, "ms");
-    row("all: workload duration", before.makespan, after.makespan, "ms");
-    row("all: generated tokens per second", before.throughput, after.throughput, "tokens/s");
+    row("interactive: time to first token, mean", &Summary::chat_ttft_avg, "ms");
+    row("interactive: time to first token, median", &Summary::chat_ttft_p50, "ms");
+    row("interactive: time to first token, 90th pct", &Summary::chat_ttft_p90, "ms");
+    row("interactive: time to first token, worst", &Summary::chat_ttft_max, "ms");
+    row("interactive: time between tokens, mean", &Summary::chat_itl, "ms");
+    row("interactive: time to full answer, mean", &Summary::chat_e2e, "ms");
+    row("batch: time to first token, mean", &Summary::batch_ttft, "ms");
+    row("batch: time to full answer, mean", &Summary::batch_e2e, "ms");
+    row("all: workload duration", &Summary::makespan, "ms");
+    row("all: generated tokens per second", &Summary::throughput, "tokens/s");
 
     // The check script compares the runs using these results and the scheduler traces.
     if (const char* trace_prefix = std::getenv("OV_GENAI_SCHEDULER_TRACE")) {
         const std::string results_path = std::string(trace_prefix) + ".results.json";
         std::ofstream results{results_path};
         results << "[";
-        for (const Stats* stats : {&baseline, &prioritized}) {
-            results << (stats == &baseline ? "[" : ",[");
-            for (size_t i = 0; i < stats->turns.size(); ++i) {
-                const TurnResult& turn = stats->turns[i];
+        for (size_t run_index = 0; run_index < stats.size(); ++run_index) {
+            results << (run_index ? ",[" : "[");
+            for (size_t i = 0; i < stats[run_index].turns.size(); ++i) {
+                const TurnResult& turn = stats[run_index].turns[i];
                 results << (i ? "," : "") << "{\"request_id\":" << turn.request_id << ",\"session\":\""
                         << turn.session << "\",\"turn\":" << turn.turn << ",\"finished\":"
                         << (turn.status == ov::genai::GenerationStatus::FINISHED ? "true" : "false")

@@ -23,6 +23,7 @@
 #include "continuous_batching/sparse_attention.hpp"
 #include "utils.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
+#include "continuous_batching/in_flight_prefix_sharing.hpp"
 #include "continuous_batching/preempted_request_restorer.hpp"
 #include "continuous_batching/priority_scheduling_policy.hpp"
 
@@ -100,6 +101,8 @@ private:
     std::unique_ptr<SchedulingPolicy> m_policy;
     // Set when priority scheduling and prefix caching are enabled.
     std::optional<PreemptedRequestRestorer> m_preempted_request_restorer;
+    // Set when SchedulerConfig::share_in_flight_prefix is enabled.
+    std::optional<InFlightPrefixSharing> m_in_flight_prefix_sharing;
     std::map<uint64_t, size_t> m_expected_num_scheduled_tokens;
 
     // One part of a schedule() call: the phase functions schedule only the requests of the class.
@@ -349,6 +352,9 @@ public:
         if (config.priority_scheduling_config && config.enable_prefix_caching) {
             m_preempted_request_restorer.emplace();
         }
+        if (config.share_in_flight_prefix) {
+            m_in_flight_prefix_sharing.emplace();
+        }
     }
 
     void release() {
@@ -367,10 +373,6 @@ public:
         // free some blocks taken by non-confirmed candidates in SD / prompt look-up
         clean_empty_blocks(sequence_groups);
 
-        // One class snapshot for the whole call: the step budget is filled class by class.
-        const std::vector<RequestClass> request_classes = m_policy->get_classes(sequence_groups);
-        scheduler_output.m_first_class = request_classes.front();
-
         if (!m_cache_orchestrator->has_token_capacity()) {
             _initialize_cache(sequence_groups);
         } else if (m_dynamic_memory_allocation) {
@@ -379,6 +381,16 @@ public:
             // than growing in small chunks across the prefill.
             _reserve_dynamic_capacity_for_active_sequences(sequence_groups);
         }
+
+        if (m_in_flight_prefix_sharing) {
+            m_in_flight_prefix_sharing->update(sequence_groups, *m_cache_orchestrator);
+            m_policy->set_in_flight_prefix_waits(sequence_groups,
+                                                 m_in_flight_prefix_sharing->get_in_flight_prefix_waits());
+        }
+
+        // One class snapshot for the whole call: the step budget is filled class by class.
+        const std::vector<RequestClass> request_classes = m_policy->get_classes(sequence_groups);
+        scheduler_output.m_first_class = request_classes.front();
 
         if (m_config.dynamic_split_fuse) {
             // deepspeed-mii case
@@ -439,6 +451,12 @@ public:
         m_cache_orchestrator->copy_blocks(typed_block_copy_map);
         scheduler_output.m_linear_attention_scratch_leases = linear_attention_reservations.take();
         return scheduler_output;
+    }
+
+    /// @return Whether @p sequence_group waits for another request's in-flight prefix in the last schedule() call
+    /// (SchedulerConfig::share_in_flight_prefix).
+    bool waits_for_in_flight_prefix(const SequenceGroup::CPtr& sequence_group) const {
+        return m_in_flight_prefix_sharing && m_in_flight_prefix_sharing->is_waiting(sequence_group);
     }
 
     /**
@@ -562,6 +580,10 @@ public:
 
     const SchedulerConfig& get_config() const {
         return m_config;
+    }
+
+    void mark_computed_tokens(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
+        m_cache_orchestrator->mark_computed_tokens(sequence, processed_before, processed_after);
     }
 
     void publish_completed_blocks(const Sequence::Ptr& sequence,
@@ -762,7 +784,8 @@ private:
 
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
-            if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && pass.request_class.contains(sequence_group)) {
+            if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && pass.request_class.contains(sequence_group) &&
+                !waits_for_in_flight_prefix(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);
@@ -986,7 +1009,8 @@ private:
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             const bool recompute_evicted_sequences = sequence_group->get_num_processed_tokens() == 0 && !m_can_use_partial_preemption;
-            if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && request_class.contains(sequence_group)) {
+            if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && request_class.contains(sequence_group) &&
+                !waits_for_in_flight_prefix(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);

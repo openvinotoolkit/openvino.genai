@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <future>
+#include <list>
 #include <numeric>
 #include <set>
 #include "openvino/runtime/core.hpp"
@@ -3673,5 +3674,247 @@ TEST(TestScheduler, dflash_draft_windows_are_scheduled_whole) {
                 scheduler.free_sequence(sequence->get_id());
             }
         }
+    }
+}
+
+namespace {
+
+SchedulerConfig in_flight_prefix_sharing_config(size_t max_num_batched_tokens) {
+    SchedulerConfig config;
+    config.max_num_batched_tokens = max_num_batched_tokens;
+    config.num_kv_blocks = 100;
+    config.dynamic_split_fuse = true;
+    config.max_num_seqs = 5;
+    config.enable_prefix_caching = true;
+    config.share_in_flight_prefix = true;
+    return config;
+}
+
+struct PrefixSharingRun {
+    explicit PrefixSharingRun(const SchedulerConfig& config)
+        : orchestrator(init_cache_orchestrator(config)),
+          scheduler(orchestrator, config) {
+        orchestrator->enable_computed_token_tracking();
+    }
+
+    SequenceGroup::Ptr add_request(uint64_t request_id, std::vector<int64_t> prompt, int64_t priority = 0) {
+        prompts.push_back(std::move(prompt));
+        std::vector<int64_t>& tokens = prompts.back();
+        GenerationConfig generation_config = utils::get_greedy_config();
+        generation_config.priority = priority;
+        auto group = std::make_shared<SequenceGroup>(request_id,
+                                                     ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                                     generation_config);
+        scheduler.restore_cached_blocks(group);
+        group->set_num_prefix_cache_hit_tokens(group->get_num_processed_tokens());
+        requests.push_back(group);
+        return group;
+    }
+
+    ~PrefixSharingRun() {
+        for (const SequenceGroup::Ptr& group : requests) {
+            for (const Sequence::Ptr& sequence : group->get_sequences()) {
+                scheduler.free_sequence(sequence->get_id());
+            }
+        }
+    }
+
+    // Schedules one step and simulates its forward pass the way ContinuousBatchingImpl::step() reports it.
+    ContinuousBatchingScheduler::Output step() {
+        ContinuousBatchingScheduler::Output output = scheduler.schedule(requests);
+        for (const uint64_t index : output.m_scheduled_sequence_groups_ids) {
+            const SequenceGroup::Ptr& group = requests.at(index);
+            const Sequence::Ptr sequence = group->get_running_sequences().front();
+            const size_t processed_before =
+                output.m_kv_paged_attention_data.at(sequence->get_id()).num_processed_tokens_before;
+            if (processed_before < group->get_prompt_len()) {
+                computed_prompt_tokens +=
+                    std::min(processed_before + group->get_num_scheduled_tokens(), group->get_prompt_len()) -
+                    processed_before;
+            }
+            if (group->requires_sampling()) {
+                sequence->append_token(7, 0.5);
+            }
+            group->finish_iteration();
+            scheduler.mark_computed_tokens(sequence, processed_before, group->get_num_processed_tokens());
+            scheduler.publish_completed_blocks(sequence, processed_before, group->get_num_processed_tokens());
+        }
+        return output;
+    }
+
+    std::vector<size_t> kv_block_indices(const SequenceGroup::Ptr& group) {
+        std::vector<size_t> indices;
+        const uint64_t seq_id = group->get_sequences().front()->get_id();
+        for (const auto& block : orchestrator->get_block_manager(CacheType::KV_CACHE).get_block_tables(seq_id)[0]) {
+            indices.push_back(block->get_index());
+        }
+        return indices;
+    }
+
+    void finish(const SequenceGroup::Ptr& group) {
+        for (const Sequence::Ptr& sequence : group->get_sequences()) {
+            sequence->set_status(SequenceStatus::FINISHED);
+            scheduler.free_sequence(sequence->get_id());
+        }
+        clear_finished_sequences(requests);
+    }
+
+    std::shared_ptr<CacheOrchestrator> orchestrator;
+    ContinuousBatchingScheduler scheduler;
+    std::list<std::vector<int64_t>> prompts;
+    std::vector<SequenceGroup::Ptr> requests;
+    size_t computed_prompt_tokens = 0;
+};
+
+// 16 tokens: the first 12 (3 blocks of TEST_BLOCK_SIZE) are the shared prefix.
+std::vector<int64_t> prompt_with_suffix(int64_t suffix_start) {
+    std::vector<int64_t> tokens(12);
+    std::iota(tokens.begin(), tokens.end(), 0);
+    for (int64_t token = suffix_start; token < suffix_start + 4; ++token) {
+        tokens.push_back(token);
+    }
+    return tokens;
+}
+
+std::vector<size_t> first_blocks(const std::vector<size_t>& indices, size_t count) {
+    return {indices.begin(), indices.begin() + count};
+}
+
+}  // namespace
+
+TEST(TestScheduler, share_in_flight_prefix_computes_shared_prefix_once_for_same_step_arrivals) {
+    PrefixSharingRun run(in_flight_prefix_sharing_config(8));
+    const SequenceGroup::Ptr writer = run.add_request(0, prompt_with_suffix(100));
+    const SequenceGroup::Ptr waiter = run.add_request(1, prompt_with_suffix(200));
+
+    for (size_t step = 0; step < 2; ++step) {
+        const auto output = run.step();
+        EXPECT_EQ(output.m_scheduled_sequence_groups_ids, std::vector<uint64_t>{0});
+        EXPECT_EQ(output.m_total_num_scheduled_tokens, 8);
+        EXPECT_TRUE(run.scheduler.waits_for_in_flight_prefix(waiter));
+        EXPECT_EQ(waiter->get_num_processed_tokens(), 8 * step);
+    }
+
+    const auto output = run.step();
+    EXPECT_FALSE(run.scheduler.waits_for_in_flight_prefix(waiter));
+    EXPECT_EQ(output.m_scheduled_sequence_groups_ids, (std::vector<uint64_t>{0, 1}));
+    const uint64_t waiter_seq_id = waiter->get_sequences().front()->get_id();
+    EXPECT_EQ(output.m_kv_paged_attention_data.at(waiter_seq_id).num_processed_tokens_before, 12);
+    EXPECT_EQ(first_blocks(run.kv_block_indices(waiter), 3), first_blocks(run.kv_block_indices(writer), 3));
+}
+
+TEST(TestScheduler, share_in_flight_prefix_extends_restored_prefix_for_mid_prefill_arrival) {
+    PrefixSharingRun run(in_flight_prefix_sharing_config(8));
+    const SequenceGroup::Ptr writer = run.add_request(0, prompt_with_suffix(100));
+    run.step();
+
+    const SequenceGroup::Ptr waiter = run.add_request(1, prompt_with_suffix(200));
+    EXPECT_EQ(waiter->get_num_processed_tokens(), 8);
+    auto output = run.step();
+    EXPECT_EQ(output.m_scheduled_sequence_groups_ids, std::vector<uint64_t>{0});
+    EXPECT_TRUE(run.scheduler.waits_for_in_flight_prefix(waiter));
+
+    output = run.step();
+    EXPECT_EQ(output.m_scheduled_sequence_groups_ids, (std::vector<uint64_t>{0, 1}));
+    const uint64_t waiter_seq_id = waiter->get_sequences().front()->get_id();
+    EXPECT_EQ(output.m_kv_paged_attention_data.at(waiter_seq_id).num_processed_tokens_before, 12);
+    EXPECT_EQ(first_blocks(run.kv_block_indices(waiter), 3), first_blocks(run.kv_block_indices(writer), 3));
+}
+
+TEST(TestScheduler, share_in_flight_prefix_releases_waiter_when_writer_finishes_early) {
+    PrefixSharingRun run(in_flight_prefix_sharing_config(8));
+    const SequenceGroup::Ptr writer = run.add_request(0, prompt_with_suffix(100));
+    const SequenceGroup::Ptr waiter = run.add_request(1, prompt_with_suffix(200));
+    run.step();
+    EXPECT_TRUE(run.scheduler.waits_for_in_flight_prefix(waiter));
+
+    run.finish(writer);
+    const auto output = run.step();
+    EXPECT_FALSE(run.scheduler.waits_for_in_flight_prefix(waiter));
+    EXPECT_EQ(output.m_scheduled_sequence_groups_ids, std::vector<uint64_t>{0});
+    const uint64_t waiter_seq_id = waiter->get_sequences().front()->get_id();
+    EXPECT_EQ(output.m_kv_paged_attention_data.at(waiter_seq_id).num_processed_tokens_before, 8);
+}
+
+TEST(TestScheduler, share_in_flight_prefix_off_schedules_shared_prefix_twice) {
+    SchedulerConfig config = in_flight_prefix_sharing_config(32);
+    config.share_in_flight_prefix = false;
+    PrefixSharingRun run(config);
+    const SequenceGroup::Ptr writer = run.add_request(0, prompt_with_suffix(100));
+    const SequenceGroup::Ptr waiter = run.add_request(1, prompt_with_suffix(200));
+
+    const auto output = run.step();
+    EXPECT_FALSE(run.scheduler.waits_for_in_flight_prefix(waiter));
+    EXPECT_EQ(output.m_scheduled_sequence_groups_ids, (std::vector<uint64_t>{0, 1}));
+    EXPECT_EQ(output.m_total_num_scheduled_tokens, 32);
+}
+
+TEST(TestScheduler, share_in_flight_prefix_writer_inherits_waiter_priority) {
+    SchedulerConfig config = in_flight_prefix_sharing_config(8);
+    config.priority_scheduling_config = PrioritySchedulingConfig{};
+    config.priority_scheduling_config->max_lower_priority_tokens_per_step = 0;
+    PrefixSharingRun run(config);
+    const SequenceGroup::Ptr writer = run.add_request(0, prompt_with_suffix(100), /* priority */ 0);
+    const SequenceGroup::Ptr waiter = run.add_request(1, prompt_with_suffix(200), /* priority */ 10);
+
+    for (size_t step = 0; step < 2; ++step) {
+        const auto output = run.step();
+        EXPECT_TRUE(run.scheduler.waits_for_in_flight_prefix(waiter));
+        EXPECT_EQ(output.m_first_class.priority, std::optional<int64_t>{10});
+        EXPECT_TRUE(output.m_first_class.contains(writer));
+        EXPECT_EQ(output.m_scheduled_sequence_groups_ids, std::vector<uint64_t>{0});
+        EXPECT_EQ(output.m_total_num_scheduled_tokens, 8);
+    }
+
+    // The writer computed the shared prefix, so it no longer inherits the waiter's priority.
+    const auto output = run.step();
+    EXPECT_FALSE(run.scheduler.waits_for_in_flight_prefix(waiter));
+    EXPECT_FALSE(output.m_first_class.contains(writer));
+    EXPECT_EQ(output.m_scheduled_sequence_groups_ids, std::vector<uint64_t>{1});
+}
+
+TEST(TestScheduler, share_in_flight_prefix_never_schedules_an_empty_step) {
+    PrefixSharingRun run(in_flight_prefix_sharing_config(4));
+    for (uint64_t request_id = 0; request_id < 4; ++request_id) {
+        run.add_request(request_id, prompt_with_suffix(100 + 10 * request_id));
+    }
+    for (size_t step = 0; step < 20; ++step) {
+        ASSERT_GT(run.step().m_total_num_scheduled_tokens, 0);
+    }
+    for (const SequenceGroup::Ptr& group : run.requests) {
+        EXPECT_TRUE(group->can_generate_tokens());
+    }
+    // 12 shared tokens once plus a 4-token suffix per request; restored tokens are not computed.
+    EXPECT_EQ(run.computed_prompt_tokens, 12 + 4 * 4);
+}
+
+TEST(TestScheduler, prefix_caching_restores_only_computed_blocks) {
+    SchedulerConfig config = in_flight_prefix_sharing_config(8);
+    config.share_in_flight_prefix = false;
+    PrefixSharingRun run(config);
+    const SequenceGroup::Ptr writer = run.add_request(0, prompt_with_suffix(100));
+    run.scheduler.schedule(run.requests);
+
+    // The writer's first 2 blocks are allocated and hashed, but the forward pass hasn't computed them yet.
+    std::vector<int64_t> tokens = prompt_with_suffix(200);
+    auto reader = std::make_shared<SequenceGroup>(1,
+                                                  ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                                  utils::get_greedy_config());
+    run.scheduler.restore_cached_blocks(reader);
+    EXPECT_EQ(reader->get_num_processed_tokens(), 0);
+    for (const Sequence::Ptr& sequence : reader->get_sequences()) {
+        run.scheduler.free_sequence(sequence->get_id());
+    }
+
+    const Sequence::Ptr sequence = writer->get_running_sequences().front();
+    writer->finish_iteration();
+    run.scheduler.mark_computed_tokens(sequence, 0, writer->get_num_processed_tokens());
+    auto second_reader = std::make_shared<SequenceGroup>(2,
+                                                         ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                                         utils::get_greedy_config());
+    run.scheduler.restore_cached_blocks(second_reader);
+    EXPECT_EQ(second_reader->get_num_processed_tokens(), 8);
+    for (const Sequence::Ptr& second_sequence : second_reader->get_sequences()) {
+        run.scheduler.free_sequence(second_sequence->get_id());
     }
 }

@@ -414,6 +414,37 @@ public:
         }
     }
 
+    /**
+     * @return Whether @p sequence_group can be restored from the prefix cache again after its first restore: it
+     * has one sequence, its blocks use the regular prefix identities (not a speculative publication policy) and it
+     * does not replay intermediate hidden states, which a repeated restore would drop.
+     */
+    static bool supports_repeated_restore(const SequenceGroup::Ptr& sequence_group) {
+        return sequence_group->num_total_seqs() == 1 &&
+               !sequence_group->get_sampling_parameters().return_omni_outputs &&
+               sequence_group->get_sequences().front()->get_prefix_publication_limit() ==
+                   std::numeric_limits<size_t>::max();
+    }
+
+    /**
+     * Restores the prefix blocks @p sequence_group gained in the prefix cache since its last restore. The group
+     * must not have computed tokens itself (see supports_repeated_restore()). KV-only caches append the new
+     * blocks; otherwise the group's blocks are freed and its prefix is restored again.
+     */
+    void restore_more_cached_blocks(const SequenceGroup::Ptr& sequence_group) {
+        if (m_block_managers.size() == 1 && m_block_managers.count(CacheType::KV_CACHE) &&
+            m_block_managers.at(CacheType::KV_CACHE)->extend_restored_prefix(sequence_group)) {
+            return;
+        }
+        for (const Sequence::Ptr& sequence : sequence_group->get_sequences()) {
+            if (has_block_table(sequence->get_id())) {
+                free_sequence(sequence->get_id());
+            }
+        }
+        sequence_group->preempt_tokens(sequence_group->get_num_processed_tokens());
+        restore_cached_blocks(sequence_group);
+    }
+
     void restore_cached_blocks(const SequenceGroup::Ptr& sequence_group,
                                size_t max_processed_tokens = std::numeric_limits<size_t>::max()) {
         if (m_block_managers.empty()) {
@@ -871,6 +902,38 @@ public:
         auto prepared = block_manager.prepare_temporary_blocks(seq_id, num_blocks);
         return LinearAttentionScratchLease{
             *this, seq_id, prepared.endpoint, prepared.generation, std::move(prepared.block_indices)};
+    }
+
+    /// Makes the KV prefix cache restore only computed blocks; every forward pass must then call mark_computed_tokens().
+    void enable_computed_token_tracking() {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end() && kv_it->second->is_prefix_caching_enabled()) {
+            kv_it->second->enable_computed_token_tracking();
+        }
+    }
+
+    /// @return The running sequence that writes the KV block that ends at @p content_length tokens of @p sequence.
+    std::optional<uint64_t> get_kv_block_writer(const Sequence::Ptr& sequence, size_t content_length) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it == m_block_managers.end() || !kv_it->second->is_prefix_caching_enabled()) {
+            return std::nullopt;
+        }
+        return kv_it->second->get_block_writer(sequence, content_length);
+    }
+
+    /// @return Whether the KV prefix cache holds the computed block that ends at @p content_length tokens of @p sequence.
+    bool has_computed_kv_block(const Sequence::Ptr& sequence, size_t content_length) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        return kv_it != m_block_managers.end() && kv_it->second->is_prefix_caching_enabled() &&
+               kv_it->second->has_computed_cached_block(sequence, content_length);
+    }
+
+    /// Records the KV tokens a forward pass computed, so the prefix cache restores only computed blocks.
+    void mark_computed_tokens(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end()) {
+            kv_it->second->mark_computed_tokens(sequence, processed_before, processed_after);
+        }
     }
 
     void publish_completed_blocks(const Sequence::Ptr& sequence,

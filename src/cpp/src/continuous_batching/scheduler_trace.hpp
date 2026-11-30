@@ -23,9 +23,10 @@ namespace ov::genai {
 
 /**
  * Writes one JSON line per pipeline step with the scheduling state of every request: priority, phase,
- * processed/scheduled/generated tokens and KV blocks, split into blocks private to the request and blocks
- * shared with other requests (prefix caching). Enabled by the OV_GENAI_SCHEDULER_TRACE
- * environment variable, whose value is a file prefix; each pipeline writes <prefix>.<index>.jsonl.
+ * processed/scheduled/generated tokens, prompt tokens reused from the prefix cache ("cached") and KV blocks,
+ * split into blocks private to the request and blocks shared with other requests (prefix caching). Enabled by
+ * the OV_GENAI_SCHEDULER_TRACE environment variable, whose value is a file prefix; each pipeline writes
+ * <prefix>.<index>.jsonl.
  * tools/continuous_batching/priority_trace/visualize_scheduler_trace.py renders the file.
  */
 class SchedulerTrace {
@@ -86,11 +87,12 @@ public:
             request_records.push_back({
                 {"id", request->get_request_id()},
                 {"priority", priority},
-                {"state", _get_state(request, priority, processed, max_processed, scheduler_output)},
+                {"state", _get_state(request, priority, processed, max_processed, scheduler_output, scheduler)},
                 {"prompt_len", request->get_prompt_len()},
                 {"processed", processed},
                 {"scheduled", request->is_scheduled() ? request->get_num_scheduled_tokens() : 0},
                 {"generated", generated},
+                {"cached", request->get_num_prefix_cache_hit_tokens()},
                 {"kv_blocks", block_indices[request_idx].size()},
                 {"kv_private_blocks", private_blocks},
             });
@@ -132,12 +134,15 @@ private:
 
     // A request whose processed tokens dropped below the most it ever had lost KV to preemption: it is
     // "preempted" until scheduled again and "recompute" while it rebuilds the lost context. An unscheduled
-    // request below the highest active priority class is "throttled": its state is kept.
+    // request below the highest active priority class is "throttled": its state is kept. A request that waits
+    // for another request to compute their shared prompt prefix (SchedulerConfig::share_in_flight_prefix) is
+    // "in_flight_prefix_wait".
     static const char* _get_state(const SequenceGroup::Ptr& request,
                                   int64_t priority,
                                   size_t processed,
                                   size_t max_processed,
-                                  const ContinuousBatchingScheduler::Output& scheduler_output) {
+                                  const ContinuousBatchingScheduler::Output& scheduler_output,
+                                  const ContinuousBatchingScheduler& scheduler) {
         if (request->has_finished() || request->handle_stopped() || request->handle_cancelled()) {
             return "finished";
         }
@@ -150,6 +155,9 @@ private:
         }
         if (lost_state) {
             return "preempted";
+        }
+        if (scheduler.waits_for_in_flight_prefix(request)) {
+            return "in_flight_prefix_wait";
         }
         if (scheduler_output.m_first_class.priority && priority < *scheduler_output.m_first_class.priority) {
             return "throttled";
