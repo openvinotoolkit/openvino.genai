@@ -155,6 +155,8 @@ protected:
     void _install_step_hook_locked(std::shared_ptr<IStepHook> hook);
     /// Installs the omni streamer hook unless a hook is installed, and returns the installed hook.
     std::shared_ptr<IStepHook> _install_omni_streamer_hook();
+    /// Lets m_model_runner ask per request what to export; the rule reads m_step_hook on every call.
+    void _install_hidden_state_export_policy();
     void _step();
 
     virtual void drop_requests();

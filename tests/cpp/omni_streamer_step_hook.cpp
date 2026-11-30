@@ -148,7 +148,6 @@ protected:
                                                         std::nullopt,
                                                         prompt_ids);
         request.group->set_step_state(std::move(state));
-        request.sequence()->set_accumulate_hidden_states(true);
         return request;
     }
 
@@ -225,6 +224,18 @@ TEST_F(TestOmniStreamerStepHook, takes_only_omni_streamer_payloads) {
     StepRequestInputs inputs{tokens, std::nullopt, {}, std::nullopt};
     EXPECT_EQ(hook.before_add_request(inputs, nullptr), nullptr);
     EXPECT_THROW(hook.before_add_request(inputs, std::make_shared<StepRequestPayload>()), ov::Exception);
+}
+
+// after_sampling() never sees a prefill-only chunk, so the talker's prompt rows must be kept there too.
+TEST_F(TestOmniStreamerStepHook, accumulates_in_prefill_and_sampling_steps) {
+    auto request = add_request();
+    request.group->schedule_tokens(1);
+    ASSERT_FALSE(request.group->requires_sampling());
+    EXPECT_EQ(hook.hidden_state_export(*request.group), HiddenStateExport::Accumulate);
+
+    request.group->schedule_tokens(PROMPT.size());
+    ASSERT_TRUE(request.group->requires_sampling());
+    EXPECT_EQ(hook.hidden_state_export(*request.group), HiddenStateExport::Accumulate);
 }
 
 class TestOmniStreamerStepHookHoldback : public TestOmniStreamerStepHook {
@@ -466,6 +477,8 @@ protected:
             m_sampler = std::make_shared<Sampler>();
             const auto request = ov::Core().compile_model(make_model(), "CPU").create_infer_request();
             m_model_runner = std::make_shared<ModelRunner>(request, 4, 1);
+            // Mirrors initialize_pipeline.
+            _install_hidden_state_export_policy();
             if (step_hook) {
                 set_step_hook(step_hook);
             }
@@ -475,8 +488,13 @@ protected:
             drop_requests();
         }
 
-        GenerationHandle add(std::shared_ptr<StepRequestPayload> step_payload) {
-            return _add_request(0, prompt_tensor(), make_config(), std::nullopt, std::nullopt, std::move(step_payload));
+        GenerationHandle add(std::shared_ptr<StepRequestPayload> step_payload, uint64_t request_id = 0) {
+            return _add_request(request_id, prompt_tensor(), make_config(), std::nullopt, std::nullopt,
+                                std::move(step_payload));
+        }
+
+        const std::vector<SequenceGroup::Ptr>& awaiting() const {
+            return m_awaiting_requests;
         }
 
         bool has_step_hook() const {
@@ -531,6 +549,14 @@ protected:
         std::vector<float> rows(PIPELINE_PROMPT.begin(), PIPELINE_PROMPT.end());
         rows.insert(rows.end(), num_generated - 1, static_cast<float>(SAMPLED_TOKEN));
         return rows;
+    }
+
+    static std::vector<float> row_values(const std::vector<ov::Tensor>& rows) {
+        std::vector<float> values;
+        for (const auto& row : rows) {
+            values.push_back(row.data<const float>()[0]);
+        }
+        return values;
     }
 
     std::vector<EncodedGenerationResult> generate(PipelineTestInstance& pipeline) {
@@ -655,6 +681,32 @@ TEST_F(TestOmniStreamerStepHookPipeline, installed_hook_serves_later_calls) {
     EXPECT_EQ(plain[0].m_generation_ids[0].size(), MAX_NEW_TOKENS);
 }
 
+TEST_F(TestOmniStreamerStepHookPipeline, plain_generate_after_streaming_exports_nothing) {
+    PipelineTestInstance pipeline;
+    generate(pipeline);
+    const auto plain = pipeline.generate({prompt_tensor()}, {make_config()}, std::monostate{});
+
+    EXPECT_EQ(streamer->all_hidden_rows(), expected_rows(MAX_NEW_TOKENS));
+    ASSERT_EQ(plain.size(), 1u);
+    ASSERT_EQ(plain[0].m_intermediate_hidden_states.size(), 1u);
+    EXPECT_TRUE(plain[0].m_intermediate_hidden_states[0].empty());
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, omni_outputs_request_keeps_every_row_without_a_hook) {
+    PipelineTestInstance pipeline;
+    auto omni_config = make_config();
+    omni_config.return_omni_outputs = true;
+    const auto results =
+        pipeline.generate({prompt_tensor(), prompt_tensor()}, {omni_config, make_config()}, std::monostate{});
+
+    EXPECT_FALSE(pipeline.has_step_hook());
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_EQ(results[0].m_intermediate_hidden_states.size(), 1u);
+    ASSERT_EQ(results[1].m_intermediate_hidden_states.size(), 1u);
+    EXPECT_EQ(row_values(results[0].m_intermediate_hidden_states[0]), expected_rows(MAX_NEW_TOKENS));
+    EXPECT_TRUE(results[1].m_intermediate_hidden_states[0].empty());
+}
+
 TEST_F(TestOmniStreamerStepHookPipeline, throwing_write_fails_the_call_and_abandons) {
     streamer->throw_on_write = true;
     PipelineTestInstance pipeline;
@@ -677,6 +729,22 @@ TEST_F(TestOmniStreamerStepHookPipeline, added_request_streams_through_installed
     EXPECT_EQ(streamer->all_hidden_rows(), expected_rows(MAX_NEW_TOKENS));
     EXPECT_EQ(streamer->num_ends, 1u);
     EXPECT_EQ(streamer->num_abandons, 0u);
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, plain_request_beside_a_streaming_one_exports_nothing) {
+    PipelineTestInstance pipeline(std::make_shared<OmniStreamerStepHook>());
+    const auto streaming = pipeline.add(std::make_shared<OmniStreamerPayload>(streamer));
+    const auto plain_handle = pipeline.add(nullptr, /*request_id=*/1);
+    const auto plain = pipeline.awaiting().back()->get_sequences().front();
+    while (pipeline.has_non_finished_requests()) {
+        pipeline.step();
+    }
+
+    EXPECT_EQ(streaming->get_status(), GenerationStatus::FINISHED);
+    EXPECT_EQ(plain_handle->get_status(), GenerationStatus::FINISHED);
+    EXPECT_EQ(streamer->all_hidden_rows(), expected_rows(MAX_NEW_TOKENS));
+    EXPECT_FALSE(static_cast<bool>(plain->get_hidden_state()));
+    EXPECT_TRUE(plain->get_all_intermediate_hidden_states().empty());
 }
 
 struct PipelineStatusCase {
