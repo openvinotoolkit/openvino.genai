@@ -41,6 +41,7 @@
 #include "openvino/genai/lora_adapter.hpp"
 
 #include "utils.hpp"
+#include "safetensors/safetensors_utils.hpp"
 #include "lora/common.hpp"
 #include "lora/names_mapping.hpp"
 
@@ -80,7 +81,7 @@ constexpr size_t CONCAT_ALPHA_AXIS = 1;
 using LoRANode = LoRAParts<std::shared_ptr<ov::Node>>;
 using LoRAPartsParser = LoRAParts<std::function<std::optional<std::string>(const std::string& name)>>;
 
-using ov::genai::utils::ConstantMap;
+using ov::genai::safetensors_utils::ConstantMap;
 
 // Default LoRA tensor name patterns observed in the existing LoRA adapters, captures the prefix that should correspond
 // to a layer name in the base model
@@ -1037,7 +1038,7 @@ public:
         OPENVINO_ASSERT(std::filesystem::exists(path), "LoRA adapter path does not exist: ", path.string());
         OPENVINO_ASSERT(path.extension().string() == ".safetensors", "Expected .safetensors file, got: ", path.string());
 
-        auto safetensor_content = read_safetensors(path);
+        auto safetensor_content = safetensors_utils::read_safetensors(path);
         constant_tensors = group_lora_constant_tensors(safetensor_content, default_lora_constant_patterns());
         for (const auto& constant_tensor : constant_tensors) {
             safetensor_content.erase(constant_tensor.first);
@@ -1046,7 +1047,7 @@ public:
     }
 
     SafetensorsAdapterImpl(const ov::Tensor& safetensor)
-        : tensors(group_lora_tensors(safetensor_to_constant_map(safetensor), default_lora_patterns())) {}
+        : tensors(group_lora_tensors(safetensors_utils::safetensor_to_constant_map(safetensor), default_lora_patterns())) {}
 
     const LoRATensors& get_tensors() const override {
         return tensors;

@@ -9,6 +9,7 @@
 #include <unordered_set>
 
 #include "logger.hpp"
+#include "safetensors/safetensors_utils.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
@@ -137,9 +138,9 @@ LESPredictorImpl::LESPredictorImpl(const std::filesystem::path& path) {
     OPENVINO_ASSERT(path.extension() == ".safetensors", "LES predictor: expected a .safetensors file, got ", path);
     static const std::regex tensor_name(R"(expert_predictors\.(\d+)\.(weight|previous_weight|selection_bias|input_mode_code))");
     std::map<size_t, std::map<std::string, std::shared_ptr<v0::Constant>>> parts;
-    utils::ConstantMap tensors;
+    safetensors_utils::ConstantMap tensors;
     try {
-        tensors = utils::read_safetensors(path);  // the constants share the memory-mapped file
+        tensors = safetensors_utils::read_safetensors(path);  // the constants share the memory-mapped file
     } catch (const ov::Exception& error) {
         OPENVINO_THROW("LES predictor: cannot read ", path, ": ", error.what());
     }
