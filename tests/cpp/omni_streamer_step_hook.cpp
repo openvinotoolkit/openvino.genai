@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -426,6 +428,27 @@ public:
     }
 };
 
+std::exception_ptr capture_failure(const std::function<void()>& operation) {
+    try {
+        operation();
+    } catch (...) {
+        return std::current_exception();
+    }
+    return nullptr;
+}
+
+// A loose substring of the assert message, so a test fails if some other check fired first.
+void expect_ov_failure_mentioning(const std::exception_ptr& failure, const std::string& message_part) {
+    ASSERT_NE(failure, nullptr);
+    try {
+        std::rethrow_exception(failure);
+    } catch (const ov::Exception& error) {
+        EXPECT_NE(std::string{error.what()}.find(message_part), std::string::npos) << error.what();
+    } catch (...) {
+        FAIL() << "Expected an ov::Exception";
+    }
+}
+
 }  // namespace
 
 class TestOmniStreamerStepHookPipeline : public ::testing::Test, public ContinuousBatchingPipeline {
@@ -458,6 +481,10 @@ protected:
 
         bool has_step_hook() const {
             return m_step_hook != nullptr;
+        }
+
+        std::shared_ptr<IStepHook> step_hook() const {
+            return m_step_hook;
         }
 
     private:
@@ -550,12 +577,28 @@ TEST_F(TestOmniStreamerStepHookPipeline, generate_without_omni_streamer_installs
 }
 
 TEST_F(TestOmniStreamerStepHookPipeline, rejects_other_step_work_and_abandons_the_streamer) {
-    PipelineTestInstance pipeline(std::make_shared<PassiveStepHook>());
+    const auto installed = std::make_shared<PassiveStepHook>();
+    PipelineTestInstance pipeline(installed);
 
-    EXPECT_THROW(generate(pipeline), ov::Exception);
+    expect_ov_failure_mentioning(capture_failure([this, &pipeline] {
+                                     generate(pipeline);
+                                 }),
+                                 "cannot be combined with this model's step work");
     EXPECT_EQ(streamer->num_abandons, 1u);
     EXPECT_EQ(streamer->num_ends, 0u);
     EXPECT_TRUE(streamer->writes.empty());
+    EXPECT_EQ(pipeline.step_hook(), installed);
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, second_set_step_hook_throws_and_keeps_the_first) {
+    const auto first = std::make_shared<OmniStreamerStepHook>();
+    PipelineTestInstance pipeline(first);
+
+    expect_ov_failure_mentioning(capture_failure([&pipeline] {
+                                     pipeline.set_step_hook(std::make_shared<PassiveStepHook>());
+                                 }),
+                                 "already installed");
+    EXPECT_EQ(pipeline.step_hook(), first);
 }
 
 TEST_F(TestOmniStreamerStepHookPipeline, rejects_step_payloads_and_abandons_the_streamer) {
@@ -598,10 +641,13 @@ TEST_F(TestOmniStreamerStepHookPipeline, chunked_prefill_keeps_every_prompt_row)
 TEST_F(TestOmniStreamerStepHookPipeline, installed_hook_serves_later_calls) {
     PipelineTestInstance pipeline;
     generate(pipeline);
+    const auto installed = pipeline.step_hook();
+    ASSERT_NE(installed, nullptr);
     const auto second = std::make_shared<RecordingStreamer>();
     pipeline.generate_with_omni_streamer({prompt_tensor()}, {make_config()}, std::monostate{}, second);
     const auto plain = pipeline.generate({prompt_tensor()}, {make_config()}, std::monostate{});
 
+    EXPECT_EQ(pipeline.step_hook(), installed);
     EXPECT_EQ(second->all_tokens(), expected_tokens(MAX_NEW_TOKENS));
     EXPECT_EQ(second->all_hidden_rows(), expected_rows(MAX_NEW_TOKENS));
     EXPECT_EQ(second->num_ends, 1u);

@@ -151,6 +151,10 @@ protected:
     void _install_hidden_state_export_policy();
     /// What m_model_runner exports for request: Accumulate for return_omni_outputs, else the step hook's answer.
     HiddenStateExport _hidden_state_export_of(const SequenceGroup& request) const;
+    /// The caller holds m_awaiting_requests_mutex.
+    void _install_step_hook_locked(std::shared_ptr<IStepHook> hook);
+    /// Installs the omni streamer hook unless a hook is installed, and returns the installed hook.
+    std::shared_ptr<IStepHook> _install_omni_streamer_hook();
     void _step();
 
     virtual void drop_requests();
@@ -244,9 +248,8 @@ public:
 
     void step() override;
 
-    /// @brief Installs model-specific step work. The "hidden_states" output, else "last_hidden_state", is exported for
-    /// the steps the hook needs. Without an inputs embedder the hook supplies every input embedding and position id.
-    /// @throws ov::Exception if the language model has neither a "hidden_states" nor a "last_hidden_state" output.
+    /// @brief Installs write-once step work, which supplies all embeddings and position ids without an inputs embedder.
+    /// Exports "hidden_states", else "last_hidden_state"; throws if installed twice or neither output exists.
     void set_step_hook(std::shared_ptr<IStepHook> hook);
 
     /// @brief The token embedding of a model with embedding inputs, else null.

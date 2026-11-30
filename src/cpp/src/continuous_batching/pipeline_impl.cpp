@@ -404,9 +404,11 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
     std::optional<ov::Tensor> prompt_ids,
     std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs,
     std::shared_ptr<StepRequestPayload> step_payload) {
+    std::shared_ptr<IStepHook> step_hook;
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
+        step_hook = m_step_hook;
     }
 
     auto sampling_params_copy = sampling_params;
@@ -434,8 +436,8 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
 
     StepRequestInputs request_inputs{input_ids, std::move(prompt_ids), {}, std::nullopt};
     std::unique_ptr<StepRequestState> step_state;
-    if (m_step_hook) {
-        step_state = m_step_hook->before_add_request(request_inputs, step_payload);
+    if (step_hook) {
+        step_state = step_hook->before_add_request(request_inputs, step_payload);
     }
     const ov::Tensor& inputs = request_inputs.inputs;
     // Step work assumes one running sequence per request.
@@ -1108,9 +1110,27 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_step_hook(std::shared_ptr<IStepHook> hook) {
     OPENVINO_ASSERT(hook, "A step hook must not be null");
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    _install_step_hook_locked(std::move(hook));
+}
+
+std::shared_ptr<IStepHook> ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_omni_streamer_hook() {
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    if (!m_step_hook) {
+        _install_step_hook_locked(std::make_shared<OmniStreamerStepHook>());
+    }
+    return m_step_hook;
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_step_hook_locked(std::shared_ptr<IStepHook> hook) {
+    // In-flight step states belong to the hook that created them, so a hook is never replaced.
+    OPENVINO_ASSERT(!m_step_hook, "A step hook is already installed");
+    OPENVINO_ASSERT(m_awaiting_requests.empty() && m_requests.empty(),
+                    "A step hook can be installed only while the pipeline has no requests");
     m_model_runner->use_hidden_states_output();
     _install_hidden_state_export_policy();
     m_step_hook = std::move(hook);
+    GENAI_DEBUG("Installed a step hook");
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_hidden_state_export_policy() {
@@ -1219,10 +1239,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
     if (omni_streamer) {
         OPENVINO_ASSERT(step_payloads.empty(),
                         "Streaming the thinker's output to a talker cannot be combined with step payloads");
-        if (!m_step_hook) {
-            set_step_hook(std::make_shared<OmniStreamerStepHook>());
-        }
-        OPENVINO_ASSERT(std::dynamic_pointer_cast<OmniStreamerStepHook>(m_step_hook),
+        OPENVINO_ASSERT(std::dynamic_pointer_cast<OmniStreamerStepHook>(_install_omni_streamer_hook()),
                         "Streaming the thinker's output to a talker cannot be combined with this model's step work");
         request_payloads = {std::make_shared<OmniStreamerPayload>(omni_streamer)};
     }
