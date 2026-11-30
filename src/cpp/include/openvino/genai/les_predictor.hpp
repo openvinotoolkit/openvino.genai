@@ -17,26 +17,20 @@ namespace genai {
 class LESPredictorImpl;
 
 /**
- * @brief Expert predictor for lookahead expert scheduling (LES) of Mixture-of-Experts models.
+ * @brief Expert predictor for lookahead expert scheduling (LES) of Mixture-of-Experts models with MoE offloading.
  *
- * The predictor holds one small head per MoE layer. The head of MoE layer L predicts, one layer ahead, which routed
- * experts the router of layer L selects for the current token:
+ * For each MoE layer, a small head predicts which routed experts the layer will use for the current token before the
+ * layer runs, so the GPU plugin can start uploading offloaded experts (OFFLOAD_RATIO > 0) early. A head scores every
+ * expert as
  *
- *     cur  = router input of layer L-1 for the current token   (post_attention_layernorm output)
- *     prev = router input of layer L for the previous token of the same sequence
- *     experts(L) = top_k(sigmoid(W_L * cur + W'_L * prev) + b_L)
+ *     sigmoid(weight * cur + previous_weight * prev) + selection_bias
  *
- * where top_k is the number of experts the router of the model selects per token.
+ * where cur is the router input of the previous MoE layer for the current token and prev is the router input of this
+ * layer for the previous token, and picks as many top-scoring experts as the model router selects. The predictions
+ * only guide the prefetch: the model still selects experts with its own router, so the results do not change.
  *
- * It is read from a safetensors file with the tensors `expert_predictors.<i>.{weight, previous_weight,
- * selection_bias, input_mode_code}`, where `<i>` is the 1-based number of the decoder layer, so MoE layer L
- * (0-based) uses `expert_predictors.<L+1>`.
- *
- * GenAI builds the heads of all MoE layers in one separate ov::Model, as independent subgraphs, and passes it in
- * memory to the device plugin that supports it (GPU properties GPU_LES_PREDICTOR and GPU_MOE_LOOKAHEAD_PREFETCH);
- * the language model itself is not changed. With MoE offloading (OFFLOAD_RATIO > 0), the plugin runs the head of the
- * next MoE layer in decode steps and keeps the previous token input of every head: the predictions tell it which
- * offloaded experts it can start loading early, the model still computes with its own router.
+ * The predictor is read from a safetensors file with the tensors
+ * `expert_predictors.<N>.{weight, previous_weight, selection_bias, input_mode_code}`, N is the 1-based decoder layer.
  */
 class OPENVINO_GENAI_EXPORTS LESPredictor {
 public:
