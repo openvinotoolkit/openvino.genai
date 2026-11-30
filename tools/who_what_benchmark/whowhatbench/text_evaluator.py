@@ -257,14 +257,14 @@ class TextEvaluator(BaseEvaluator):
                 for k, v in self.generation_config_extra.items():
                     if hasattr(generation_config, k):
                         setattr(generation_config, k, v)
-            with tqdm(total=len(prompt_data.values), desc="Evaluate pipeline") as progress_bar:
+            with tqdm(total=len(prompts), desc="Evaluate pipeline") as progress_bar:
                 batch = []
-                for p_idx, p in enumerate(prompt_data.values):
+                for p_idx, p in enumerate(prompts):
                     progress_bar.update(1)
                     batch.append(p)
                     if (
                         len(batch) == self.seqs_per_request
-                        or p_idx == len(prompt_data.values) - 1
+                        or p_idx == len(prompts) - 1
                     ):
                         batch_start_idx = p_idx - len(batch) + 1
                         ans_batch = model.generate(
