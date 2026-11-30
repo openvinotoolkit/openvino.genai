@@ -5,7 +5,6 @@
 
 #include <vector>
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <chrono>
 #include <functional>
@@ -22,6 +21,7 @@
 #include "openvino/genai/generation_handle.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "generation_stream.hpp"
+#include "lm_extra_inputs/extra_input_schema.hpp"
 #include "logger.hpp"
 #include "sampling/draft_proposal.hpp"
 #include "sampling/sampling_overrides.hpp"
@@ -644,34 +644,8 @@ public:
             }
 
             if (lm_extra_inputs.has_value()) {
-                static constexpr std::array<std::string_view, 6> supported_lm_extra_inputs{
-                    "deepstack_visual_embeds", "visual_pos_masks", "per_layer_inputs",
-                    "token_type_ids", "ngram_embeddings", "ngram_history"};
                 for (const auto& [input_name, tensor] : lm_extra_inputs.value()) {
-                    const bool is_supported =
-                        std::find(supported_lm_extra_inputs.begin(), supported_lm_extra_inputs.end(), input_name) !=
-                        supported_lm_extra_inputs.end();
-                    OPENVINO_ASSERT(is_supported, "Unsupported extra input for LLM: ", input_name);
-                    // Checked here so a bad input rejects one request instead of failing a forward step of the batch.
-                    if (input_name == "visual_pos_masks") {
-                        OPENVINO_ASSERT(tensor.get_element_type() == ov::element::boolean,
-                            "visual_pos_masks must have element type boolean, got ", tensor.get_element_type());
-                    } else if (input_name == "per_layer_inputs") {
-                        OPENVINO_ASSERT(tensor.get_element_type() == ov::element::f32, "per_layer_inputs must have element type f32");
-                        const auto& shape = tensor.get_shape();
-                        OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1,
-                            "per_layer_inputs must have shape [1, tokens, num_hidden_layers, hidden_size]");
-                    } else if (input_name == "token_type_ids") {
-                        OPENVINO_ASSERT(tensor.get_element_type() == ov::element::i64,
-                            "token_type_ids must have element type i64, got ", tensor.get_element_type());
-                        OPENVINO_ASSERT(tensor.get_size() >= prompt_len,
-                            "Token type IDs size is smaller than prompt_len: ", tensor.get_size(), " < ", prompt_len);
-                    } else if (input_name == "ngram_embeddings") {
-                        OPENVINO_ASSERT(tensor.get_element_type() == ov::element::f32, "ngram_embeddings must have element type f32");
-                        const auto& shape = tensor.get_shape();
-                        OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1 && shape[1] == prompt_len,
-                            "ngram_embeddings must have shape [1, tokens, num_ple_layers, ple_embed_dim], got ", shape);
-                    }
+                    validate_lm_extra_input(input_name, tensor, prompt_len, hidden_size);
                     ov::Tensor copy(tensor.get_element_type(), tensor.get_shape());
                     tensor.copy_to(copy);
                     m_lm_extra_inputs.emplace(input_name, std::move(copy));

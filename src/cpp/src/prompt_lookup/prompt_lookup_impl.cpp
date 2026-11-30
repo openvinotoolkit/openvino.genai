@@ -103,8 +103,4 @@ ContinuousBatchingPipeline::PromptLookupImpl::generate(const std::vector<ov::Ten
     return results;
 }
 
-SpeculativeDecodingMetrics ContinuousBatchingPipeline::PromptLookupImpl::get_metrics() const {
-    return m_hook->get_metrics();
-}
-
 }  // namespace ov::genai

@@ -1071,8 +1071,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
 
     // Validation mode commits no embeddings here unless a speculation hook appended candidates above. Without an
     // inputs embedder the step hook has set every next input, and the requests it did not are ending.
-    if (m_model_input_type == ModelInputType::EMBEDDINGS && m_inputs_embedder &&
-        (!m_is_validation_mode_enabled || m_speculation_hook)) {
+    const bool commits_embeddings = !m_is_validation_mode_enabled || m_speculation_hook != nullptr;
+    if (m_model_input_type == ModelInputType::EMBEDDINGS && m_inputs_embedder && commits_embeddings) {
         m_model_runner->append_embeddings(m_requests, scheduler_output);
     }
 

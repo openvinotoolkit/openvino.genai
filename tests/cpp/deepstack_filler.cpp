@@ -6,7 +6,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
+#include <ostream>
+#include <string>
 #include <tuple>
 
 #include "extra_input_test_utils.hpp"
@@ -296,3 +299,68 @@ TEST_F(TestDeepstackFiller, non_boolean_mask_rejected_by_group_constructor) {
                 testing::ThrowsMessage<ov::Exception>(
                     testing::HasSubstr("visual_pos_masks must have element type boolean")));
 }
+
+namespace {
+
+struct DeepstackTensorCase {
+    std::string label;
+    ov::element::Type element_type;
+    ov::Shape shape;
+};
+
+void PrintTo(const DeepstackTensorCase& test_case, std::ostream* os) {
+    *os << test_case.label;
+}
+
+ov::Tensor make_zero_tensor(const DeepstackTensorCase& test_case) {
+    ov::Tensor tensor(test_case.element_type, test_case.shape);
+    std::memset(tensor.data(), 0, tensor.get_byte_size());
+    return tensor;
+}
+
+std::string deepstack_case_name(const testing::TestParamInfo<DeepstackTensorCase>& info) {
+    return info.param.label;
+}
+
+}  // namespace
+
+class TestDeepstackFillerAcceptedShape : public testing::TestWithParam<DeepstackTensorCase> {};
+
+TEST_P(TestDeepstackFillerAcceptedShape, group_keeps_deepstack_tensor) {
+    const auto group = make_embeddings_group(VISION_ID,
+                                             VISION_MASK.size(),
+                                             {{"deepstack_visual_embeds", make_zero_tensor(GetParam())},
+                                              {"visual_pos_masks", make_mask_tensor(VISION_MASK)}});
+
+    EXPECT_EQ(group->get_lm_extra_input("deepstack_visual_embeds").get_shape(), GetParam().shape);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TestDeepstackFiller,
+    TestDeepstackFillerAcceptedShape,
+    testing::Values(DeepstackTensorCase{"vision_rows", ov::element::f32, {LAYERS, VISION_TOKENS, HIDDEN}},
+                    DeepstackTensorCase{"zero_placeholder", ov::element::f32, {LAYERS, 1, HIDDEN}}),
+    deepstack_case_name);
+
+// The filler copies get_hidden_size() floats per row, so any other layout would read past the tensor.
+class TestDeepstackFillerRejectedTensor : public testing::TestWithParam<DeepstackTensorCase> {};
+
+TEST_P(TestDeepstackFillerRejectedTensor, group_constructor_rejects_tensor) {
+    const ov::Tensor embeds = make_zero_tensor(GetParam());
+    const auto make_group = [&embeds] {
+        std::ignore = make_embeddings_group(
+            VISION_ID,
+            VISION_MASK.size(),
+            {{"deepstack_visual_embeds", embeds}, {"visual_pos_masks", make_mask_tensor(VISION_MASK)}});
+    };
+    EXPECT_THAT(make_group, testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("deepstack_visual_embeds")));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TestDeepstackFiller,
+    TestDeepstackFillerRejectedTensor,
+    testing::Values(DeepstackTensorCase{"rank_2", ov::element::f32, {LAYERS * VISION_TOKENS, HIDDEN}},
+                    DeepstackTensorCase{"rank_4", ov::element::f32, {1, LAYERS, VISION_TOKENS, HIDDEN}},
+                    DeepstackTensorCase{"wider_rows", ov::element::f32, {LAYERS, VISION_TOKENS, HIDDEN + 1}},
+                    DeepstackTensorCase{"f16", ov::element::f16, {LAYERS, VISION_TOKENS, HIDDEN}}),
+    deepstack_case_name);

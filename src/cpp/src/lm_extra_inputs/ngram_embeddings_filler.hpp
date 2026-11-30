@@ -13,6 +13,7 @@
 #include <openvino/runtime/tensor.hpp>
 
 #include "lm_extra_inputs/extra_input_filler.hpp"
+#include "lm_extra_inputs/extra_input_schema.hpp"
 #include "sequence_group.hpp"
 
 namespace ov::genai {
@@ -51,7 +52,7 @@ public:
         // A batch may mix groups with and without ngram_embeddings; all carrying groups must share dimensions.
         std::optional<ov::Shape> dims;
         for (const auto& group : scheduled_groups) {
-            const ov::Tensor& prompt_ngram_embeddings = group->get_lm_extra_input("ngram_embeddings");
+            const ov::Tensor& prompt_ngram_embeddings = group->get_lm_extra_input(NGRAM_EMBEDDINGS);
             if (!prompt_ngram_embeddings) {
                 continue;
             }
@@ -95,7 +96,7 @@ public:
         float* dst = m_ngram_embeddings.data<float>() + m_filled_tokens_offset * m_per_token_size;
         m_filled_tokens_offset += num_scheduled_tokens;
 
-        const ov::Tensor& prompt_ngram_embeddings = sequence_group->get_lm_extra_input("ngram_embeddings");
+        const ov::Tensor& prompt_ngram_embeddings = sequence_group->get_lm_extra_input(NGRAM_EMBEDDINGS);
         if (!prompt_ngram_embeddings) {
             // Request tensors keep rows of earlier steps, so a group without the input must clear its own rows.
             std::fill_n(dst, num_scheduled_tokens * m_per_token_size, 0.0f);
@@ -120,7 +121,7 @@ public:
                         num_generated_tokens,
                         input_ids.data<int64_t>());
 
-            const ov::Tensor& prompt_ngram_history = sequence_group->get_lm_extra_input("ngram_history");
+            const ov::Tensor& prompt_ngram_history = sequence_group->get_lm_extra_input(NGRAM_HISTORY);
             OPENVINO_ASSERT(prompt_ngram_history, "ngram_history not stored for sequence group");
             ov::Tensor ngram_history(ov::element::i64, {1, prompt_ngram_history.get_size()});
             fill_ngram_history(

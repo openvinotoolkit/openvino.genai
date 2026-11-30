@@ -12,6 +12,7 @@
 #include <openvino/runtime/tensor.hpp>
 
 #include "lm_extra_inputs/extra_input_filler.hpp"
+#include "lm_extra_inputs/extra_input_schema.hpp"
 #include "sequence_group.hpp"
 
 namespace ov::genai {
@@ -34,7 +35,7 @@ public:
             if (!carries_per_layer_inputs(sequence_group)) {
                 continue;
             }
-            const ov::Shape& shape = sequence_group->get_lm_extra_input("per_layer_inputs").get_shape();
+            const ov::Shape& shape = sequence_group->get_lm_extra_input(PER_LAYER_INPUTS).get_shape();
             if (carrying_shape.empty()) {
                 carrying_shape = shape;
                 continue;
@@ -86,7 +87,7 @@ public:
         // Initial per_layer_inputs and per_layer_inputs_callback output have shape [1, total_num_tokens, num_hidden_layers, hidden_size].
         // PA model expects [total_num_tokens, 1, num_hidden_layers, hidden_size] input shape.
         if (num_scheduled_prompt_tokens > 0) {
-            const auto& initial_per_layer_inputs = sequence_group->get_lm_extra_input("per_layer_inputs");
+            const auto& initial_per_layer_inputs = sequence_group->get_lm_extra_input(PER_LAYER_INPUTS);
             OPENVINO_ASSERT(initial_per_layer_inputs.get_size() >=
                                 (num_processed_tokens + num_scheduled_prompt_tokens) * m_per_token_size,
                 "stored per_layer_inputs has ", initial_per_layer_inputs.get_size(), " elements, expected at least ",
@@ -127,7 +128,7 @@ public:
 
 private:
     static bool carries_per_layer_inputs(const SequenceGroup::CPtr& sequence_group) {
-        const ov::Tensor& per_layer_inputs = sequence_group->get_lm_extra_input("per_layer_inputs");
+        const ov::Tensor& per_layer_inputs = sequence_group->get_lm_extra_input(PER_LAYER_INPUTS);
         return per_layer_inputs && per_layer_inputs.get_size() > 0;
     }
 

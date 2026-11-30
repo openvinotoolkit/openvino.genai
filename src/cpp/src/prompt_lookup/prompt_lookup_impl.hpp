@@ -53,8 +53,6 @@ public:
              const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids = std::nullopt,
              const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
              const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
-
-    SpeculativeDecodingMetrics get_metrics() const;
 };
 
 }  // namespace ov::genai
