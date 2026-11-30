@@ -26,6 +26,7 @@ public:
                                                          const std::shared_ptr<StepRequestPayload>& payload) override;
     void after_remove_request(StepRequestState& state, GenerationStatus status) override;
     std::vector<RequestOutcome> after_sampling(const std::vector<SequenceGroup::Ptr>& requests) override;
+    HiddenStateExport hidden_state_export(const SequenceGroup& request) const override;
 
 private:
     struct RequestState;

@@ -163,6 +163,11 @@ std::vector<IStepHook::RequestOutcome> OmniStreamerStepHook::after_sampling(
     return outcomes;
 }
 
+// The talker needs every prompt row, and after_sampling() never sees a prefill-only chunk.
+HiddenStateExport OmniStreamerStepHook::hidden_state_export(const SequenceGroup&) const {
+    return HiddenStateExport::Accumulate;
+}
+
 void OmniStreamerStepHook::after_remove_request(StepRequestState& step_state, GenerationStatus status) {
     auto& state = static_cast<RequestState&>(step_state);
     if (!state.cancelled && (status == GenerationStatus::FINISHED || status == GenerationStatus::STOP)) {
