@@ -73,6 +73,7 @@ updates:
       - "./tests/python_tests/"
       - "./tools/llm_bench/"
       - "./tools/who_what_benchmark/"
+      - "/.github/scripts/workflow_rerun/"
     schedule:
       interval: "daily"
       time: "06:00"
