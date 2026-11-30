@@ -15,18 +15,18 @@
 #include <vector>
 
 #include "continuous_batching/pipeline_impl.hpp"
-#include "continuous_batching/scheduler.hpp"
 #include "continuous_batching/step_hook.hpp"
+#include "helper.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "openvino/genai/omni/streamer_base.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
-#include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
 #include "utils.hpp"
 
@@ -439,27 +439,6 @@ public:
     }
 };
 
-std::exception_ptr capture_failure(const std::function<void()>& operation) {
-    try {
-        operation();
-    } catch (...) {
-        return std::current_exception();
-    }
-    return nullptr;
-}
-
-// A loose substring of the assert message, so a test fails if some other check fired first.
-void expect_ov_failure_mentioning(const std::exception_ptr& failure, const std::string& message_part) {
-    ASSERT_NE(failure, nullptr);
-    try {
-        std::rethrow_exception(failure);
-    } catch (const ov::Exception& error) {
-        EXPECT_NE(std::string{error.what()}.find(message_part), std::string::npos) << error.what();
-    } catch (...) {
-        FAIL() << "Expected an ov::Exception";
-    }
-}
-
 }  // namespace
 
 class TestOmniStreamerStepHookPipeline : public ::testing::Test, public ContinuousBatchingPipeline {
@@ -467,18 +446,16 @@ protected:
     class PipelineTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
     public:
         explicit PipelineTestInstance(const std::shared_ptr<IStepHook>& step_hook = nullptr,
-                                      size_t max_num_batched_tokens = 16) {
+                                      size_t max_num_batched_tokens = 16,
+                                      bool enable_prefix_caching = false) {
             SchedulerConfig scheduler_config;
             scheduler_config.num_kv_blocks = 16;
             scheduler_config.max_num_batched_tokens = max_num_batched_tokens;
             scheduler_config.max_num_seqs = 4;
-            m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, 4, 1),
-                                                                        scheduler_config);
-            m_sampler = std::make_shared<Sampler>();
-            const auto request = ov::Core().compile_model(make_model(), "CPU").create_infer_request();
-            m_model_runner = std::make_shared<ModelRunner>(request, 4, 1);
-            // Mirrors initialize_pipeline.
-            _install_hidden_state_export_policy();
+            scheduler_config.enable_prefix_caching = enable_prefix_caching;
+            // The default tokenizer is empty, so initialize_pipeline must not ask it for the eos token.
+            m_generation_config.eos_token_id = 0;
+            initialize_pipeline(make_model(), scheduler_config, "CPU", {});
             if (step_hook) {
                 set_step_hook(step_hook);
             }
@@ -522,6 +499,11 @@ protected:
             add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
             add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
             add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+            // One KV cache layer, so initialize_pipeline finds a KV cache to size blocks from.
+            const ov::element::Type kv_cache_type = ov::Core().get_property("CPU", ov::hint::kv_cache_precision);
+            const ov::PartialShape kv_cache_shape{ov::Dimension::dynamic(), 1, 32, 2};
+            add_input("key_cache.0", kv_cache_type, kv_cache_shape);
+            add_input("value_cache.0", kv_cache_type, kv_cache_shape);
 
             const auto ids = std::make_shared<ov::op::v0::Convert>(parameters[0], ov::element::f32);
             const auto column_shape = ov::op::v0::Constant::create(ov::element::i64, {3}, {-1, 1, 1});
@@ -534,7 +516,10 @@ protected:
             const auto logits =
                 std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(hidden, zeros), bias);
             logits->output(0).get_tensor().set_names({"logits"});
-            return std::make_shared<ov::Model>(ov::OutputVector{logits, hidden, intermediate}, parameters);
+            // Consumes the cache inputs, as get_dummy_model in helper.cpp does.
+            const auto kv_cache =
+                std::make_shared<ov::op::v0::Concat>(ov::OutputVector{parameters[7], parameters[8]}, 1);
+            return std::make_shared<ov::Model>(ov::OutputVector{logits, hidden, intermediate, kv_cache}, parameters);
         }
     };
 
@@ -655,6 +640,34 @@ TEST_F(TestOmniStreamerStepHookPipeline, rejects_a_batch_and_abandons_the_stream
     EXPECT_FALSE(pipeline.has_step_hook());
 }
 
+// The position ids check does not depend on the hook, so a rejected call must not leave one installed.
+TEST_F(TestOmniStreamerStepHookPipeline, rejects_position_ids_without_installing_the_hook) {
+    PipelineTestInstance pipeline;
+    const std::vector<std::pair<ov::Tensor, std::optional<int64_t>>> position_ids{{prompt_tensor(), std::nullopt}};
+
+    expect_ov_failure_mentioning(capture_failure([this, &pipeline, &position_ids] {
+                                     pipeline.generate_with_omni_streamer({prompt_tensor()},
+                                                                          {make_config()},
+                                                                          std::monostate{},
+                                                                          streamer,
+                                                                          position_ids);
+                                 }),
+                                 "without an inputs embedder");
+    EXPECT_EQ(streamer->num_abandons, 1u);
+    EXPECT_FALSE(pipeline.has_step_hook());
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, set_step_hook_with_a_queued_request_throws) {
+    PipelineTestInstance pipeline;
+    const auto handle = pipeline.add(nullptr);
+
+    expect_ov_failure_mentioning(capture_failure([&pipeline] {
+                                     pipeline.set_step_hook(std::make_shared<PassiveStepHook>());
+                                 }),
+                                 "no requests");
+    EXPECT_FALSE(pipeline.has_step_hook());
+}
+
 TEST_F(TestOmniStreamerStepHookPipeline, chunked_prefill_keeps_every_prompt_row) {
     PipelineTestInstance pipeline(nullptr, /*max_num_batched_tokens=*/2);
     generate(pipeline);
@@ -662,6 +675,30 @@ TEST_F(TestOmniStreamerStepHookPipeline, chunked_prefill_keeps_every_prompt_row)
     EXPECT_EQ(streamer->all_tokens(), expected_tokens(MAX_NEW_TOKENS));
     EXPECT_EQ(streamer->all_hidden_rows(), expected_rows(MAX_NEW_TOKENS));
     EXPECT_EQ(streamer->num_ends, 1u);
+}
+
+TEST_F(TestOmniStreamerStepHookPipeline, prefix_cache_hit_keeps_every_prompt_row) {
+    PipelineTestInstance pipeline(nullptr, /*max_num_batched_tokens=*/64, /*enable_prefix_caching=*/true);
+    // Longer than one 32-token CPU KV block, so the second call restores a cached block; ids stay below SAMPLED_TOKEN.
+    std::vector<int64_t> prompt(40);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int64_t>(1 + i % 6);
+    }
+    ov::Tensor prompt_ids(ov::element::i64, {1, prompt.size()});
+    std::copy(prompt.begin(), prompt.end(), prompt_ids.data<int64_t>());
+    pipeline.generate_with_omni_streamer({prompt_ids}, {make_config()}, std::monostate{}, streamer);
+    const auto second = std::make_shared<RecordingStreamer>();
+    const auto results = pipeline.generate_with_omni_streamer({prompt_ids}, {make_config()}, std::monostate{}, second);
+
+    // Without a hit the rows come from prefill and the test would pass whatever the restore path does.
+    const size_t cpu_kv_block_size = 32;
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].perf_metrics.num_prefix_cache_hit_tokens, cpu_kv_block_size);
+    std::vector<float> rows(prompt.begin(), prompt.end());
+    rows.insert(rows.end(), MAX_NEW_TOKENS - 1, static_cast<float>(SAMPLED_TOKEN));
+    EXPECT_EQ(streamer->all_hidden_rows(), rows);
+    EXPECT_EQ(second->all_hidden_rows(), rows);
+    EXPECT_EQ(second->num_ends, 1u);
 }
 
 TEST_F(TestOmniStreamerStepHookPipeline, installed_hook_serves_later_calls) {

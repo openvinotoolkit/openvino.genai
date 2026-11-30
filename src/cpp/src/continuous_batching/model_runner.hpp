@@ -412,7 +412,8 @@ public:
         ov::Tensor max_context_len = _get_or_resize_tensor(m_cached_max_context_len, "max_context_len", 
             {}, ov::element::i32);
 
-        // Only the DFlash draft writes token types here; VLM token types come from TokenTypeIdsFiller.
+        // Only the DFlash draft writes token types here; VLM token types come from TokenTypeIdsFiller. DFlash adds
+        // draft requests without lm_extra_inputs, so the two token_type_ids caches never serve the same forward.
         ov::Tensor dflash_token_type_ids;
         int64_t* dflash_token_type_ids_data = nullptr;
         if (m_dflash_draft) {
@@ -530,7 +531,7 @@ public:
 
             for (size_t seq_idx = 0; seq_idx < num_running_sequences; ++seq_idx) {
                 output_seq_len = 0;
-                Sequence::CPtr sequence = running_sequences[seq_idx];
+                const Sequence::Ptr& sequence = running_sequences[seq_idx];
 
                 if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
                     for (const auto& filler : active_extra_input_fillers) {
@@ -544,9 +545,9 @@ public:
 
                     SequenceKey key{sequence_group->get_request_id(), sequence->get_grouped_id()};
                     m_sequence_hidden_state_mapping[key] = HiddenStateRange{start_token_idx, sequence_length};
-                } else if (running_sequences[seq_idx]->get_hidden_state()) {
+                } else if (sequence->get_hidden_state()) {
                     // A view of an earlier forward's output would show rows the next inference overwrites.
-                    running_sequences[seq_idx]->update_hidden_state(ov::Tensor());
+                    sequence->update_hidden_state(ov::Tensor());
                 }
                 if (_is_hs_import()) {
                     auto it = m_initial_hidden_states.find(sequence_group->get_request_id());
@@ -582,7 +583,7 @@ public:
                         std::memset(hidden_state_data + current_token_idx * hidden_state_size,
                                     0,
                                     num_scheduled_tokens * hidden_state_size * sizeof(float));
-                        auto hidden_state = running_sequences[seq_idx]->get_hidden_state();
+                        auto hidden_state = sequence->get_hidden_state();
                         if (hidden_state && hidden_state.get_size() > 0) {
                             auto shape = hidden_state.get_shape();
                             if (shape.size() >= 2 && shape[shape.size() - 1] == hidden_state_size) {

@@ -363,7 +363,7 @@ TEST_P(TestQwen3TTSStepHookRemove, decodes_unless_dropped) {
     ASSERT_FALSE(step(request, 3).ending);
     remove(request, status);
     if (!decodes) {
-        // A FAILED or IGNORED request may never have run the model, so the codec must stay idle.
+        // A dropped request decodes nothing, even after frames ran.
         EXPECT_TRUE(m_codec->decoded.empty());
         EXPECT_FALSE(request.payload->result);
         return;

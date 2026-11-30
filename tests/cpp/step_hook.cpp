@@ -23,6 +23,7 @@
 #include "helper.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/generation_config.hpp"
+#include "openvino/genai/omni/streamer_base.hpp"
 #include "openvino/genai/streamer_base.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -64,27 +65,6 @@ ov::Tensor token_tensor(const std::vector<int64_t>& tokens, const ov::Shape& sha
 float last_hidden_value(const Sequence::Ptr& sequence) {
     const auto hidden = sequence->get_hidden_state();
     return hidden.data<const float>()[hidden.get_size() - 1];
-}
-
-std::exception_ptr capture_failure(const std::function<void()>& operation) {
-    try {
-        operation();
-    } catch (...) {
-        return std::current_exception();
-    }
-    return nullptr;
-}
-
-// A loose substring of the plan's assert message, so a test fails if some other check fired first.
-void expect_ov_failure_mentioning(const std::exception_ptr& failure, const std::string& message_part) {
-    ASSERT_NE(failure, nullptr);
-    try {
-        std::rethrow_exception(failure);
-    } catch (const ov::Exception& error) {
-        EXPECT_NE(std::string{error.what()}.find(message_part), std::string::npos) << error.what();
-    } catch (...) {
-        FAIL() << "Expected an ov::Exception";
-    }
 }
 
 class CountedState : public StepRequestState {
@@ -226,6 +206,21 @@ public:
     std::atomic<size_t> ends{0};
 };
 
+class AbandonCountingOmniStreamer : public OmniStreamerBase {
+public:
+    StreamingStatus write(const ov::AnyMap&) override {
+        return StreamingStatus::RUNNING;
+    }
+
+    void end() override {}
+
+    void abandon() override {
+        ++abandons;
+    }
+
+    size_t abandons = 0;
+};
+
 }  // namespace
 
 class CBStepHookTest : public testing::Test, public ContinuousBatchingPipeline {
@@ -281,6 +276,10 @@ protected:
 
         const std::vector<SequenceGroup::Ptr>& awaiting() const {
             return m_awaiting_requests;
+        }
+
+        bool has_step_hook() const {
+            return m_step_hook != nullptr;
         }
 
         void free_non_running() {
@@ -635,6 +634,21 @@ TEST_F(CBStepHookTest, set_step_hook_needs_a_hidden_output) {
     EXPECT_NO_THROW(pipeline.step());
     EXPECT_TRUE(hook->after_sampling_calls.empty());
     EXPECT_FALSE(static_cast<bool>(sequence->get_hidden_state()));
+}
+
+TEST_F(CBStepHookOmniTest, omni_streamer_needs_intermediate_output) {
+    PipelineTestInstance pipeline(nullptr);
+    const auto streamer = std::make_shared<AbandonCountingOmniStreamer>();
+
+    expect_ov_failure_mentioning(capture_failure([&pipeline, &streamer] {
+                                     std::ignore = pipeline.generate_with_omni_streamer({token_tensor({1}, {1, 1})},
+                                                                                        {make_config(3)},
+                                                                                        std::monostate{},
+                                                                                        streamer);
+                                 }),
+                                 "intermediate_hidden_states");
+    EXPECT_EQ(streamer->abandons, 1u);
+    EXPECT_FALSE(pipeline.has_step_hook());
 }
 
 class CBStepHookRemoveRequestTest : public CBStepHookTest, public testing::WithParamInterface<GenerationStatus> {};

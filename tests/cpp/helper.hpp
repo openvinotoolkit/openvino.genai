@@ -6,7 +6,9 @@
 #include <gtest/gtest.h>
 
 #include <exception>
+#include <functional>
 #include <memory>
+#include <string>
 #include <typeinfo>
 #include <vector>
 
@@ -33,5 +35,26 @@ inline void expect_same_exception(const std::exception_ptr& actual, const std::e
         }
     } catch (...) {
         FAIL() << "Expected failure is not a std::exception";
+    }
+}
+
+inline std::exception_ptr capture_failure(const std::function<void()>& operation) {
+    try {
+        operation();
+    } catch (...) {
+        return std::current_exception();
+    }
+    return nullptr;
+}
+
+// A loose substring of the assert message, so a test fails if some other check fired first.
+inline void expect_ov_failure_mentioning(const std::exception_ptr& failure, const std::string& message_part) {
+    ASSERT_NE(failure, nullptr);
+    try {
+        std::rethrow_exception(failure);
+    } catch (const ov::Exception& error) {
+        EXPECT_NE(std::string{error.what()}.find(message_part), std::string::npos) << error.what();
+    } catch (...) {
+        FAIL() << "Expected an ov::Exception";
     }
 }

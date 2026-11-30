@@ -408,6 +408,7 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
+        // A null copy is harmless: a hook installs only on an empty pipeline, and this request is pushed later.
         step_hook = m_step_hook;
     }
 
@@ -419,6 +420,10 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
     if (sampling_params_copy.eos_token_id == -1)
         sampling_params_copy.set_eos_token_id(m_generation_config.eos_token_id);
     sampling_params_copy.validate();
+    OPENVINO_ASSERT(!sampling_params_copy.return_omni_outputs ||
+                        m_model_runner->can_export(HiddenStateExport::Accumulate),
+                    "return_omni_outputs needs a language model with intermediate_hidden_states and hidden_states or "
+                    "last_hidden_state outputs");
     // Beam search selects tokens without the LogitProcessor, so it would sample suppressed ids
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
@@ -1117,14 +1122,19 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_step_hook(std::shar
 std::shared_ptr<IStepHook> ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_omni_streamer_hook() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     if (!m_step_hook) {
+        OPENVINO_ASSERT(m_model_runner->can_export(HiddenStateExport::Accumulate),
+                        "Streaming the thinker's output to a talker needs a language model with an "
+                        "intermediate_hidden_states output");
         _install_step_hook_locked(std::make_shared<OmniStreamerStepHook>());
     }
     return m_step_hook;
 }
 
+// Installs happen in constructors or on the thread that drives step(), which reads m_step_hook without the lock.
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_step_hook_locked(std::shared_ptr<IStepHook> hook) {
     // In-flight step states belong to the hook that created them, so a hook is never replaced.
     OPENVINO_ASSERT(!m_step_hook, "A step hook is already installed");
+    // The output switch below would mix in-flight rows, so the first omni streaming call on a busy pipeline fails.
     OPENVINO_ASSERT(m_awaiting_requests.empty() && m_requests.empty(),
                     "A step hook can be installed only while the pipeline has no requests");
     m_model_runner->use_hidden_states_output();
@@ -1234,6 +1244,8 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                         sampling_params[0].num_return_sequences == 1 && !sampling_params[0].is_beam_search(),
                     "Streaming the thinker's output to a talker requires a single sequence per request "
                     "(num_return_sequences == 1, no beam search)");
+    OPENVINO_ASSERT(!position_ids_list || m_inputs_embedder,
+                    "A pipeline without an inputs embedder takes prefill position ids from its step hook");
 
     std::vector<std::shared_ptr<StepRequestPayload>> request_payloads = step_payloads;
     if (omni_streamer) {
@@ -1243,9 +1255,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                         "Streaming the thinker's output to a talker cannot be combined with this model's step work");
         request_payloads = {std::make_shared<OmniStreamerPayload>(omni_streamer)};
     }
-
-    OPENVINO_ASSERT(!position_ids_list || m_inputs_embedder,
-                    "A pipeline without an inputs embedder takes prefill position ids from its step hook");
 
     std::vector<GenerationHandle> generations;
     try {
@@ -1366,7 +1375,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         result.m_token_id_logprobs.resize(num_outputs);
         result.m_status = request->get_generation_stream()->get_status();
 
-        // Rows exist only for requests that exported Accumulate (return_omni_outputs).
+        // Rows exist only for requests that exported Accumulate (return_omni_outputs or the omni streamer hook).
         result.m_intermediate_hidden_states.resize(num_outputs);
         result.m_full_token_ids.resize(num_outputs);
         const auto& prompt_ids = request->get_prompt_ids();
