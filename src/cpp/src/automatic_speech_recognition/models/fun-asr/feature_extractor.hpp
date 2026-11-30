@@ -5,7 +5,7 @@
 
 #include <vector>
 
-#include "automatic_speech_recognition/funasr_frontend/kaldi_fbank.hpp"
+#include "audio_processing/kaldi_fbank.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace ov::genai {
@@ -25,10 +25,10 @@ namespace ov::genai {
 class FunASRFeatureExtractor {
 public:
     // The original FunASR implementation hardcodes these preprocessing parameters.
-    static constexpr size_t sampling_rate = funasr_frontend::SAMPLING_RATE;
-    static constexpr size_t frame_length = funasr_frontend::FRAME_LENGTH;
-    static constexpr size_t frame_shift = funasr_frontend::FRAME_SHIFT;
-    static constexpr size_t mel_bins = funasr_frontend::MEL_BINS;
+    static constexpr size_t sampling_rate = audio_processing::kaldi_fbank::SAMPLING_RATE;
+    static constexpr size_t frame_length = audio_processing::kaldi_fbank::FRAME_LENGTH;
+    static constexpr size_t frame_shift = audio_processing::kaldi_fbank::FRAME_SHIFT;
+    static constexpr size_t mel_bins = audio_processing::kaldi_fbank::MEL_BINS;
     static constexpr size_t lfr_window = 7;
     static constexpr size_t lfr_stride = 6;
 

@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "automatic_speech_recognition/funasr_frontend/kaldi_fbank.hpp"
+#include "audio_processing/kaldi_fbank.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,7 +12,7 @@
 
 #include "openvino/core/except.hpp"
 
-namespace ov::genai::funasr_frontend {
+namespace ov::genai::audio_processing::kaldi_fbank {
 
 namespace {
 
@@ -136,4 +136,4 @@ void compute_fbank(const float* samples,
     }
 }
 
-}  // namespace ov::genai::funasr_frontend
+}  // namespace ov::genai::audio_processing::kaldi_fbank

@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "automatic_speech_recognition/funasr_frontend/cmvn.hpp"
+#include "audio_processing/cmvn.hpp"
 
 #include <fstream>
 #include <sstream>
@@ -62,7 +62,7 @@ std::pair<std::vector<float>, std::vector<float>> load_cmvn(const std::filesyste
 
 }  // namespace
 
-namespace ov::genai::funasr_frontend {
+namespace ov::genai::audio_processing {
 
 CMVN::CMVN(const std::filesystem::path& cmvn_file, const size_t feature_size) {
     auto [shifts, scales] = load_cmvn(cmvn_file);
@@ -84,4 +84,4 @@ void CMVN::apply(float* rows, const size_t row_count) const {
     }
 }
 
-}  // namespace ov::genai::funasr_frontend
+}  // namespace ov::genai::audio_processing

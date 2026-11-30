@@ -19,7 +19,11 @@ ov::Tensor FunASRFeatureExtractor::extract(const std::vector<float>& audio) cons
     OPENVINO_ASSERT(frame_count > 0, "Fun-ASR input audio is too short to extract a frame");
 
     std::vector<float> fbank(frame_count * mel_bins);
-    funasr_frontend::compute_fbank(audio.data(), frame_count, effective_frame_length, m_dither, fbank.data());
+    audio_processing::kaldi_fbank::compute_fbank(audio.data(),
+                                                 frame_count,
+                                                 effective_frame_length,
+                                                 m_dither,
+                                                 fbank.data());
 
     const size_t lfr_frames = (frame_count + lfr_stride - 1) / lfr_stride;
     ov::Tensor result(ov::element::f32, {1, lfr_frames, mel_bins * lfr_window});

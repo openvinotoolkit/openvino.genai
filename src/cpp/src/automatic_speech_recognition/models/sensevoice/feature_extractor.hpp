@@ -6,7 +6,7 @@
 #include <filesystem>
 #include <vector>
 
-#include "automatic_speech_recognition/funasr_frontend/cmvn.hpp"
+#include "audio_processing/cmvn.hpp"
 #include "automatic_speech_recognition/models/fun-asr/feature_extractor.hpp"
 #include "openvino/runtime/tensor.hpp"
 
@@ -33,7 +33,7 @@ public:
 
 private:
     FunASRFeatureExtractor m_fbank_lfr;
-    funasr_frontend::CMVN m_cmvn;
+    audio_processing::CMVN m_cmvn;
 };
 
 }  // namespace ov::genai
