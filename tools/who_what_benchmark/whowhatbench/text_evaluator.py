@@ -70,7 +70,7 @@ class TextEvaluator(BaseEvaluator):
         self.generation_config_extra = generation_config_extra or {}
         self.kld_ctx = kld_ctx
         self.kld_chunk = kld_chunk
-        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        if batch_size < 1:
             raise ValueError("batch_size must be a positive integer.")
         self.batch_size = batch_size
         if self.batch_size > 1 and self.generation_config is not None:
