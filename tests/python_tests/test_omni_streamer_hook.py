@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 import openvino_genai as ov_genai
@@ -30,12 +31,14 @@ class RecordingOmniStreamer(ov_genai.OmniStreamerBase):
     def __init__(self, status: ov_genai.StreamingStatus = ov_genai.StreamingStatus.RUNNING) -> None:
         super().__init__()
         self.steps: list[dict[str, Any]] = []
+        self.hidden_rows: list[np.ndarray] = []
         self.ended = 0
         self.abandoned = 0
         self._status = status
 
     def write(self, step: dict[str, Any]) -> ov_genai.StreamingStatus:
         self.steps.append(step)
+        self.hidden_rows.extend(np.array(state.data) for state in step.get("hidden_states", []))
         return self._status
 
     def end(self) -> None:
@@ -50,7 +53,7 @@ class RecordingOmniStreamer(ov_genai.OmniStreamerBase):
 
     @property
     def num_hidden_rows(self) -> int:
-        return sum(len(step["hidden_states"]) for step in self.steps)
+        return len(self.hidden_rows)
 
     @property
     def prompt_length(self) -> int:
@@ -150,6 +153,8 @@ def test_chunked_prefill_streams_same_tokens(pipe: ov_genai.VLMPipeline, chunked
     assert streamer.prompt_length > CHUNKED_MAX_NUM_BATCHED_TOKENS
     assert streamer.tokens == expected.tokens
     assert streamer.num_hidden_rows == len(streamer.tokens) - 1
+    for got, want in zip(streamer.hidden_rows, expected.hidden_rows, strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
     assert (streamer.ended, streamer.abandoned) == (1, 0)
 
 
@@ -168,3 +173,5 @@ def test_plain_generate_after_streaming_matches_reference(pipe: ov_genai.VLMPipe
 
     assert generated_text(pipe, streamer) == reference_text
     assert result.texts[0] == reference_text
+    # Rows reach the result only with return_omni_outputs, so this cannot see a leaked export guard by itself.
+    assert not any(result.intermediate_hidden_states), "plain generate must not return hidden states"
