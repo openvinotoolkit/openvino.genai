@@ -126,9 +126,8 @@ std::unique_ptr<StepRequestState> Qwen3TTSStepHook::before_add_request(
 
 void Qwen3TTSStepHook::after_remove_request(StepRequestState& step_state, GenerationStatus status) {
     if (status == GenerationStatus::FAILED || status == GenerationStatus::IGNORED) {
-        // No model may run for a dropped request; the caller reports its status.
+        // No model may run for a dropped request; the driver reads the status from the generate results.
         GENAI_DEBUG("Qwen3-TTS request ends without speech, status %d", static_cast<int>(status));
-        as_request_state(step_state).payload->dropped_status = status;
         return;
     }
     auto& state = as_request_state(step_state);
