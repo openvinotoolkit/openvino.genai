@@ -111,7 +111,8 @@ def test_compile_transformations(profiled_export, monkeypatch, attention_backend
     if attention_backend == "SDPA" and sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         # Exclude SDPA fusion transformations, due to bug CVS-201007
         expected_transformations = [
-            name for name in expected_transformations
+            name
+            for name in expected_transformations
             if name not in {"RMSFusion", "StatefulSDPAFusion", "CausalMaskPreprocessFusion"}
         ]
 
