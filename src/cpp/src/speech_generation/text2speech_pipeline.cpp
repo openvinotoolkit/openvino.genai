@@ -189,11 +189,15 @@ Text2SpeechPipeline::Text2SpeechPipeline(const std::filesystem::path& root_dir,
                 m_impl = std::make_shared<Qwen3TTSSyncContinuousBatchingAdapter>(
                     root_dir, device, device_properties, scheduler_config, tokenizer);
             } else {
+#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
                 try {
                     m_impl = std::make_shared<Qwen3TTSSyncContinuousBatchingAdapter>(
                         root_dir, device, device_properties, scheduler_config, tokenizer);
                 } catch (const ov::Exception& exception) {
                     utils::log_paged_attention_fallback(exception);
+                }
+#endif
+                if (!m_impl) {
                     m_impl = std::make_shared<Qwen3TTSImpl>(root_dir, device, pipeline_properties, tokenizer);
                 }
             }
