@@ -1376,6 +1376,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
                     request->notify_handle_stopped_or_cancelled();
                 }
             }
+            on_request_terminal(request, request->get_generation_stream()->get_status());
 
             for (const auto& sequence : request->get_sequences()) {
                 if (m_scheduler->has_block_table(sequence->get_id())) {
@@ -1442,9 +1443,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
 
     for (const SequenceGroup::Ptr& request : m_requests) {
         request->fail_generation(m_failure);
+        on_request_failed(request, m_failure);
     }
     for (const SequenceGroup::Ptr& request : m_awaiting_requests) {
         request->fail_generation(m_failure);
+        on_request_failed(request, m_failure);
     }
 
     const auto release_request = [this](const SequenceGroup::Ptr& request) noexcept {

@@ -82,6 +82,9 @@ protected:
      */
     void _free_non_running_requests();
 
+    virtual void on_request_terminal(const SequenceGroup::Ptr&, GenerationStatus) {}
+    virtual void on_request_failed(const SequenceGroup::Ptr&, std::exception_ptr) noexcept {}
+
     /**
      * Sets load_time and commits perf metrics onto the request's GenerationStream.
      * Must run before any terminal/echo notification so readers never observe stale metrics.
