@@ -19,6 +19,7 @@ import openvino_genai as ov_genai
 QWEN3_OMNI_OV_MODEL_ENV = "QWEN3_OMNI_OV_MODEL"
 PROMPT = "Name three colors of the rainbow."
 MAX_NEW_TOKENS = 16
+CHUNKED_MAX_NUM_BATCHED_TOKENS = 4
 
 pytestmark = pytest.mark.real_models
 
@@ -68,14 +69,29 @@ def make_config(stop_strings: set[str] | None = None) -> ov_genai.GenerationConf
 
 
 @pytest.fixture(scope="module")
-def pipe() -> ov_genai.VLMPipeline:
+def model_path() -> Path:
     raw_path = os.environ.get(QWEN3_OMNI_OV_MODEL_ENV)
     if not raw_path:
         pytest.skip(f"Set ${QWEN3_OMNI_OV_MODEL_ENV} to a Qwen3-Omni OV export")
     path = Path(raw_path).expanduser()
     if not (path / "openvino_language_model.xml").exists():
         pytest.skip(f"No Qwen3-Omni language model at {path}")
-    return ov_genai.VLMPipeline(path, "CPU", ATTENTION_BACKEND="PA")
+    return path
+
+
+@pytest.fixture(scope="module")
+def pipe(model_path: Path) -> ov_genai.VLMPipeline:
+    return ov_genai.VLMPipeline(model_path, "CPU", ATTENTION_BACKEND="PA")
+
+
+@pytest.fixture(scope="module")
+def chunked_pipe(model_path: Path) -> ov_genai.VLMPipeline:
+    # A batch smaller than the prompt splits the prefill into several steps.
+    scheduler_config = ov_genai.SchedulerConfig()
+    scheduler_config.max_num_batched_tokens = CHUNKED_MAX_NUM_BATCHED_TOKENS
+    scheduler_config.dynamic_split_fuse = True
+    scheduler_config.enable_prefix_caching = False
+    return ov_genai.VLMPipeline(model_path, "CPU", ATTENTION_BACKEND="PA", scheduler_config=scheduler_config)
 
 
 @pytest.fixture(scope="module")
@@ -85,6 +101,12 @@ def reference_text(pipe: ov_genai.VLMPipeline) -> str:
 
 def generated_text(pipe: ov_genai.VLMPipeline, streamer: RecordingOmniStreamer) -> str:
     return pipe.get_tokenizer().decode(streamer.tokens[streamer.prompt_length :], skip_special_tokens=True)
+
+
+def stream(pipe: ov_genai.VLMPipeline) -> RecordingOmniStreamer:
+    streamer = RecordingOmniStreamer()
+    pipe.generate(PROMPT, generation_config=make_config(), omni_streamer=streamer)
+    return streamer
 
 
 def test_streams_prompt_and_generated_tokens(pipe: ov_genai.VLMPipeline, reference_text: str) -> None:
@@ -119,3 +141,30 @@ def test_cancel_abandons_and_cancels(pipe: ov_genai.VLMPipeline) -> None:
     # The first write returns CANCEL, so no later step writes again.
     assert len(streamer.steps) == 1
     assert (streamer.ended, streamer.abandoned) == (0, 1)
+
+
+def test_chunked_prefill_streams_same_tokens(pipe: ov_genai.VLMPipeline, chunked_pipe: ov_genai.VLMPipeline) -> None:
+    expected = stream(pipe)
+    streamer = stream(chunked_pipe)
+
+    assert streamer.prompt_length > CHUNKED_MAX_NUM_BATCHED_TOKENS
+    assert streamer.tokens == expected.tokens
+    assert streamer.num_hidden_rows == len(streamer.tokens) - 1
+    assert (streamer.ended, streamer.abandoned) == (1, 0)
+
+
+def test_repeated_streaming_calls_reuse_hook(pipe: ov_genai.VLMPipeline) -> None:
+    first, second = stream(pipe), stream(pipe)
+
+    assert second.tokens == first.tokens
+    for streamer in (first, second):
+        assert streamer.num_hidden_rows == len(streamer.tokens) - 1
+        assert (streamer.ended, streamer.abandoned) == (1, 0)
+
+
+def test_plain_generate_after_streaming_matches_reference(pipe: ov_genai.VLMPipeline, reference_text: str) -> None:
+    streamer = stream(pipe)
+    result = pipe.generate(PROMPT, generation_config=make_config())
+
+    assert generated_text(pipe, streamer) == reference_text
+    assert result.texts[0] == reference_text
