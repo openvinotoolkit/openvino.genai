@@ -2858,9 +2858,9 @@ class KVCrushConfig:
         ...
 class LESPredictor:
     """
-
+    
             Expert predictor for lookahead expert scheduling (LES) of Mixture-of-Experts models.
-
+    
             One small head per MoE layer predicts, one layer ahead, which routed experts the router of that layer
             selects, from the current and the previous token; it predicts as many experts as the router selects.
             GenAI builds the heads in a separate model and passes it to the device plugin (GPU), which runs them with
@@ -2868,7 +2868,7 @@ class LESPredictor:
             The model results do not change. Pass it to the pipeline as the `les_predictor` property, e.g.
             LLMPipeline(models_path, "GPU", les_predictor=LESPredictor(path)); the property also accepts the path
             to the predictor file (str or pathlib.Path): LLMPipeline(models_path, "GPU", les_predictor=path).
-
+        
     """
     def __bool__(self) -> bool:
         ...
