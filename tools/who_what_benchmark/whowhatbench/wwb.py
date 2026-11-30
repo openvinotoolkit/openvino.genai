@@ -697,40 +697,44 @@ def load_prompts(args):
         data = load_dataset(path=path, name=name, split=dataset_split)
 
     if is_image_to_image:
-        column_names = set(data.column_names)
-        prompt_field = next((field for field in (args.dataset_field, "prompts") if field in column_names), None)
-        image_field = next(
-            (field for field in ("input_images", "images", "image") if field in column_names),
-            None,
-        )
-        if prompt_field is None or image_field is None:
-            raise ValueError(
-                "Image-to-image datasets must contain a prompt column and one of 'input_images', 'images', or 'image'"
-            )
-        if args.num_samples is not None:
-            data = data.select(range(min(args.num_samples, len(data))))
-        prompts = {
-            "prompts": list(data[prompt_field]),
-            "images": list(data[image_field]),
-            **{
-                key: list(data[key])
-                for key in ("negative_prompt", "guidance_scale", "width", "height")
-                if key in column_names
-            },
-        }
-        logger.info(
-            "Prompts source path %s split %s: prompt field %s, image field %s, count=%d",
-            path,
-            dataset_split,
-            prompt_field,
-            image_field,
-            len(prompts["prompts"]),
-        )
-        return prompts
+        return prepare_image_to_image_prompts(data, args)
 
     res = data[args.dataset_field]
     prompts = {"prompts": list(res)}
     logger.info("Prompts source path %s name %s split %s: count=%d", path, name, dataset_split, len(res))
+    return prompts
+
+
+def prepare_image_to_image_prompts(data, args):
+    column_names = set(data.column_names)
+    prompt_field = next((field for field in (args.dataset_field, "prompts") if field in column_names), None)
+    image_field = next(
+        (field for field in ("input_images", "images", "image") if field in column_names),
+        None,
+    )
+    if prompt_field is None or image_field is None:
+        raise ValueError(
+            "Image-to-image datasets must contain a prompt column and one of 'input_images', 'images', or 'image'"
+        )
+    if args.num_samples is not None:
+        data = data.select(range(min(args.num_samples, len(data))))
+    prompts = {
+        "prompts": list(data[prompt_field]),
+        "images": list(data[image_field]),
+        **{
+            key: list(data[key])
+            for key in ("negative_prompt", "guidance_scale", "width", "height")
+            if key in column_names
+        },
+    }
+    logger.info(
+        "Prompts source path %s split %s: prompt field %s, image field %s, count=%d",
+        args.dataset,
+        data.split,
+        prompt_field,
+        image_field,
+        len(prompts["prompts"]),
+    )
     return prompts
 
 
