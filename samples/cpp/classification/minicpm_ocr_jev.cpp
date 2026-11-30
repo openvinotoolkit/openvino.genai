@@ -130,22 +130,36 @@ bool diag_env(const char* name) {
 #define DIAG_MODULES() static_cast<void>(0)
 #endif
 
+namespace {
+// The prompt is part of MiniCPM-OCR-Jev: the model is trained with exactly this text and this order of the original
+// image, the OCR text, the rendered image and the instruction, so don't change it.
+std::string build_prompt(const std::string& ocr_text) {
+    const std::string instruction =
+        "第一张图是原图，第二张图是上述 OCR 文本渲染得到的图片。\n"
+        "请判断该 OCR 文本及其对应渲染图是否与原图内容一致。\n"
+        "这是一个二分类任务：一致标为 1，不一致标为 0。";
+    return "<|im_start|>user\n<ov_genai_image_0>\nOCR文本：\n" + ocr_text + "\n<ov_genai_image_1>\n" + instruction +
+           "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+}
+}  // namespace
+
 int main(int argc, char* argv[]) try {
     DIAG_SETUP();
     std::atexit([] {
         DIAG("atexit handlers running");
     });
-    if (argc < 3) {
-        throw std::runtime_error(std::string{"Usage: "} + argv[0] + " <MODEL_DIR> '<TEXT>' [<IMAGE_FILE> ...]");
+    if (argc != 5) {
+        throw std::runtime_error(std::string{"Usage: "} + argv[0] +
+                                 " <MODEL_DIR> '<OCR_TEXT>' <ORIGINAL_IMAGE_FILE> <RENDERED_IMAGE_FILE>");
     }
 
     const std::string models_path = argv[1];
-    const std::string text = argv[2];
+    const std::string ocr_text = argv[2];
     // CLS_DIAG_IMAGE_3D: pass [H, W, 3] views of the loaded images like the Python sample does.
     const bool image_3d = diag_env("CLS_DIAG_IMAGE_3D");
     DIAG("start, image_3d=" << image_3d);
     std::vector<ov::Tensor> source_images;  // own the stb buffers behind the 3D views
-    std::vector<ov::Tensor> images;
+    std::vector<ov::Tensor> images;  // the original image, then the image rendered from the OCR text
     for (int arg_idx = 3; arg_idx < argc; ++arg_idx) {
         ov::Tensor image = utils::load_image(argv[arg_idx]);
         DIAG("loaded " << argv[arg_idx] << " shape " << image.get_shape());
@@ -166,16 +180,12 @@ int main(int argc, char* argv[]) try {
     DIAG("pipeline created");
     DIAG_MODULES();
 
-    // Images are referenced in the text by <ov_genai_image_N> tags; untagged images are prepended to the prompt.
-    const ov::genai::ClassificationResult result = pipeline.classify(text, images);
+    const ov::genai::ClassificationResult result = pipeline.classify(build_prompt(ocr_text), images);
     DIAG("classified");
 
-    std::cout << std::fixed << std::setprecision(4);
-    const std::vector<float>& scores = result.scores.at(0);
-    for (size_t label_id = 0; label_id < scores.size(); ++label_id) {
-        std::cout << label_id << ": " << scores[label_id] << '\n';
-    }
-    std::cout << std::defaultfloat << std::flush;
+    // Label 1 means that the OCR text is consistent with the original image.
+    std::cout << "OCR consistency probability: " << std::fixed << std::setprecision(4) << result.scores.at(0).at(1)
+              << std::endl;
     DIAG("printed, leaving main");
 
 } catch (const std::exception& error) {

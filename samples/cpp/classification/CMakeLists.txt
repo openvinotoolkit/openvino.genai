@@ -10,15 +10,19 @@ find_package(OpenVINOGenAI REQUIRED
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../fetch_stb.cmake)
 
-add_executable(classification classification.cpp ../visual_language_chat/load_image.cpp)
-target_include_directories(classification PRIVATE "${CMAKE_BINARY_DIR}")
-target_link_libraries(classification PRIVATE openvino::genai)
+add_executable(minicpm_ocr_jev minicpm_ocr_jev.cpp ../visual_language_chat/load_image.cpp)
+target_include_directories(minicpm_ocr_jev PRIVATE "${CMAKE_BINARY_DIR}")
+target_link_libraries(minicpm_ocr_jev PRIVATE openvino::genai)
+if(MSVC)
+    # The sample source has a Chinese prompt in UTF-8
+    target_compile_options(minicpm_ocr_jev PRIVATE /utf-8)
+endif()
 
-set_target_properties(classification PROPERTIES
-    COMPILE_PDB_NAME classification
+set_target_properties(minicpm_ocr_jev PROPERTIES
+    COMPILE_PDB_NAME minicpm_ocr_jev
     # Ensure out-of-box LC_RPATH on macOS with SIP
     INSTALL_RPATH_USE_LINK_PATH ON)
-install(TARGETS classification
+install(TARGETS minicpm_ocr_jev
         RUNTIME DESTINATION samples_bin/
         COMPONENT samples_bin
         EXCLUDE_FROM_ALL)
