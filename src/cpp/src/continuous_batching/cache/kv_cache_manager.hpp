@@ -189,7 +189,7 @@ public:
         }
     }
 
-    bool has_qsa_index_caches() const {
+    bool has_qsa_index_caches() const override {
         return !m_qsa_index_caches.empty();
     }
 

@@ -60,9 +60,9 @@ public:
     /// @return The device on which the cache resides (e.g. "CPU", "GPU").
     virtual std::string get_device() const = 0;
 
-    /// @return Memory, in bytes, the cache can still take, when the manager knows it -- a cache the plugin
-    ///         manages may be spread over several devices only the plugin knows. std::nullopt: measure
-    ///         get_device().
+    /// @return Memory, in bytes, the cache can still take, or std::nullopt to have get_device() measured.
+    ///         Measuring is valid only for a cache that is one allocation on that device: the manager of any
+    ///         other cache (a plugin-managed one, possibly split across devices) has to return a value.
     virtual std::optional<size_t> get_available_memory() const {
         return std::nullopt;
     }
@@ -81,6 +81,9 @@ class IKVCacheManager : public ICacheManager {
 public:
     /// @return Head size of the value cache of a layer.
     virtual size_t get_v_head_size(size_t layer_id) const = 0;
+
+    /// @return Whether the cache includes the per-layer index caches of sparse attention.
+    virtual bool has_qsa_index_caches() const = 0;
 };
 
 }  // namespace ov::genai
