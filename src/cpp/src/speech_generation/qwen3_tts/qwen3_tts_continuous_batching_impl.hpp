@@ -49,6 +49,7 @@ public:
 
     ov::Shape get_speaker_embedding_shape() const;
     uint32_t get_output_sample_rate() const;
+    void clear_dynamic_cache_after_batch();
     void report_perf_if_drained();
 
 protected:

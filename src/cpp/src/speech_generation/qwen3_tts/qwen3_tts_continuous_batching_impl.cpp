@@ -13,6 +13,7 @@
 #include <openvino/openvino.hpp>
 #include <openvino/opsets/opset15.hpp>
 
+#include "continuous_batching/scheduler.hpp"
 #include "speech_generation/qwen3_tts/qwen3_tts_utils.hpp"
 #include "utils.hpp"
 
@@ -578,6 +579,13 @@ void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::finalize_reques
     perf_metrics.evaluate_statistics();
     state.stream->set_perf_metrics(std::move(perf_metrics));
     state.stream->push_and_close(std::move(output), GenerationStatus::FINISHED);
+}
+
+void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::clear_dynamic_cache_after_batch() {
+    const auto& scheduler_config = m_scheduler->get_config();
+    if (!scheduler_config.enable_prefix_caching && scheduler_config.cache_size == 0 && scheduler_config.num_kv_blocks == 0) {
+        m_scheduler->clear_cache();
+    }
 }
 
 void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::report_perf_if_drained() {

@@ -123,6 +123,7 @@ public:
         while (m_cb_impl.has_non_finished_requests()) {
             m_cb_impl.step();
         }
+        m_cb_impl.clear_dynamic_cache_after_batch();
         m_cb_impl.report_perf_if_drained();
 
         for (const auto& handle : handles) {
