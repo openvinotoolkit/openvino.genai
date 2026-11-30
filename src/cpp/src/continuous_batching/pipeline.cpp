@@ -22,6 +22,8 @@
 #include "speculative_decoding/mtp_model_transforms.hpp"
 #include "utils.hpp"
 #include "gguf_utils/gguf_utils.hpp"
+#include "gguf_utils/gguf_tokenizer.hpp"
+#include "openvino/genai/gguf.hpp"
 #include "model_desc.hpp"
 #include "visual_language/inputs_embedder.hpp"
 #include "visual_language/multimodal_inputs.hpp"
@@ -82,12 +84,23 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
 
     utils::validate_vlm_model_properties(properties_without_draft_model);
 
-    utils::extract_extensions_to_core(properties_without_draft_model);
+    const bool gguf_frontend_registers_extensions_separately =
+        is_gguf_model(models_path) &&
+        !gguf_utils::extract_gguf_properties(properties_without_draft_model).use_legacy_reader();
+    const auto frontend_extensions =
+        utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
     auto model = utils::read_model(models_path,
-        utils::get_model_properties(properties_without_draft_model, "language_model"));
-    auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
+        utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
+    const auto gguf_properties = gguf_utils::extract_gguf_properties(properties_without_draft_model);
+    auto properties_without_draft_model_without_gguf = gguf_properties.rest;
     properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
-    auto tokenizer = ov::genai::Tokenizer(models_path, tokenizer_properties);
+    // Reuse the frontend's tokenizer metadata instead of reopening the .gguf, as LLMPipeline does.
+    const bool tokenizer_from_model = is_gguf_model(models_path) && !gguf_properties.use_legacy_reader();
+    Tokenizer tokenizer =
+        tokenizer_from_model
+            ? GGUFTokenizer(GGUFTokenizerParameters(take_gguf_tokenizer_metadata(model)), tokenizer_properties)
+            : Tokenizer(models_path, tokenizer_properties);
+    erase_gguf_tokenizer_metadata(model);
     auto generation_config = utils::from_config_json_if_exists(models_path);
 
     std::shared_ptr<InputsEmbedder> embedder;
@@ -218,9 +231,13 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
 
     utils::validate_vlm_model_properties(properties_without_draft_model);
 
-    utils::extract_extensions_to_core(properties_without_draft_model);
+    const bool gguf_frontend_registers_extensions_separately =
+        is_gguf_model(models_path) &&
+        !gguf_utils::extract_gguf_properties(properties_without_draft_model).use_legacy_reader();
+    const auto frontend_extensions =
+        utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
     auto model = utils::read_model(models_path,
-        utils::get_model_properties(properties_without_draft_model, "language_model"));
+        utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
     auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
     properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
 
