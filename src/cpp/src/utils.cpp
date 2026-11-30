@@ -21,7 +21,11 @@
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/genai/text_streamer.hpp"
+#include "openvino/genai/lora_adapter.hpp"
 #include "gguf_utils/gguf_utils.hpp"
+#ifdef ENABLE_GGUF
+#    include "gguf_utils/gguf_frontend_extensions.hpp"
+#endif
 
 
 #include "sampling/sampler.hpp"
@@ -109,6 +113,7 @@ void update_npu_config_whisper(ov::AnyMap& config,
     update_config(config, {"NPUW_LLM", "YES"});
     update_config(config, {"NPUW_WHISPER", "YES"});
     rename_key(config, "WHISPER_EOS_TOKEN", "NPUW_WHISPER_EOS_TOKEN");
+    rename_key(config, "WHISPER_DECOMPOSE_SDPA", "NPUW_WHISPER_DECOMPOSE_SDPA");
 
     update_config(config, {"NPUW_LLM_BATCH_DIM", kv_pos.batch});
     update_config(config, {"NPUW_LLM_SEQ_LEN_DIM", kv_pos.seq_len});
@@ -260,12 +265,11 @@ void set_config_default(ov::AnyMap& config, const std::string& key, ov::Any valu
     }
 }
 
-bool is_npuw_enabled(const ov::AnyMap& config) {
-    constexpr const char* npu_use_npuw = "NPU_USE_NPUW";
+bool is_property_enabled(const ov::AnyMap& config, const std::string& name) {
     constexpr const char* yes = "YES";
     constexpr const char* no = "NO";
 
-    auto it = config.find(npu_use_npuw);
+    auto it = config.find(name);
     if (it == config.end()) {
         return false;
     }
@@ -284,10 +288,14 @@ bool is_npuw_enabled(const ov::AnyMap& config) {
             return false;
         }
 
-        OPENVINO_THROW("'", npu_use_npuw, "' must be '", yes, "' or '", no, "', got '", str_value, "'");
+        OPENVINO_THROW("'", name, "' must be '", yes, "' or '", no, "', got '", str_value, "'");
     }
 
-    OPENVINO_THROW("'", npu_use_npuw, "' must be bool or string, got type: ", value.type_info().name());
+    OPENVINO_THROW("'", name, "' must be bool or string, got type: ", value.type_info().name());
+}
+
+bool is_npuw_enabled(const ov::AnyMap& config) {
+    return is_property_enabled(config, "NPU_USE_NPUW");
 }
 
 ov::genai::TokenizedInputs subtract_chat_tokenized_inputs(const ov::genai::TokenizedInputs& minuend, const ov::genai::TokenizedInputs& subtrahend) {
@@ -334,7 +342,9 @@ std::tuple<std::shared_ptr<ov::Node>, int64_t> find_llm_matmul(const std::shared
     std::shared_ptr<ov::Node> matmul = ov::as_type_ptr<ov::op::v0::MatMul>(last_node);
 
     // in case of PA all tokens are moved to batch dimension and we have to slice / gather accordingly
-    const bool pa_based_model = has_op_with_type(model, "PagedAttentionExtension");
+    const bool pa_based_model = has_op_with_type(model, "PagedAttentionExtension")
+        || has_op_with_type(model, "PagedSparseAttention");
+
     int64_t slice_gather_dim = pa_based_model ? 0 : 1;
 
     // There are several patterns for matmul we are looking for:
@@ -417,13 +427,15 @@ bool is_gguf_model(const std::filesystem::path& file_path) {
 } // namespace
 
 const std::string PER_MODEL_PROPERTIES = "MODEL_PROPERTIES";
+const std::string FORWARDED_ADAPTERS_PROPERTY = "FORWARDED_ADAPTERS";
 
 ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string& model_role, const std::string& device) {
     ov::AnyMap result;
     for (const auto& property : properties) {
         // Ignore MODEL_PROPERTIES as they are used only within this function
         // to construct final properties map for a given model.
-        if (property.first == PER_MODEL_PROPERTIES) {
+        // FORWARDED_ADAPTERS_PROPERTY is read by sub-model constructors and is meaningless for a plugin.
+        if (property.first == PER_MODEL_PROPERTIES || property.first == FORWARDED_ADAPTERS_PROPERTY) {
             continue;
         }
         // When a concrete device is known, DEVICE_PROPERTIES[device] is
@@ -493,11 +505,13 @@ void save_openvino_model(const std::shared_ptr<ov::Model>& model, const std::str
     }
 }
 
-std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,  const ov::AnyMap& properties) {
+std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
+                                      const ov::AnyMap& properties,
+                                      const ExtensionList& frontend_extensions) {
     const auto gguf_props = gguf_utils::extract_gguf_properties(properties);
     const ov::AnyMap& filtered_properties = gguf_props.rest;
     if (is_gguf_model(model_dir)) {
-        return gguf_utils::read_gguf_model(model_dir, gguf_props);
+        return gguf_utils::read_gguf_model(model_dir, gguf_props, frontend_extensions);
     } else {
         std::filesystem::path model_path = model_dir;
 
@@ -983,6 +997,10 @@ void validate_vlm_model_properties(const ov::AnyMap& properties) {
         "multi_modal_projector",
         "audio_encoder",
         "language_model",
+        "ngram_embeddings",
+        "depth_decoder",
+        "audio_out_embeddings",
+        "audio_decoder",
     };
     const auto it = properties.find(PER_MODEL_PROPERTIES);
     if (it == properties.end()) {
@@ -1096,14 +1114,33 @@ ExtensionList extract_extensions(ov::AnyMap& properties) {
 }
 
 void extract_extensions_to_core(ov::AnyMap& properties) {
+    extract_extensions_to_core(properties, false);
+}
+
+ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_frontend_registers_extensions_separately) {
     ExtensionList extensions = extract_extensions(properties);
+#ifdef ENABLE_GGUF
+    if (gguf_frontend_registers_extensions_separately) {
+        extensions = resolve_gguf_extensions(extensions);
+    }
+#else
+    (void)gguf_frontend_registers_extensions_separately;
+#endif
+
     for (const auto& extension : extensions) {
         if (std::holds_alternative<std::filesystem::path>(extension)) {
             singleton_core().add_extension(std::get<std::filesystem::path>(extension));
         } else {
-            singleton_core().add_extension(std::get<std::shared_ptr<ov::Extension>>(extension));
+            const auto& object = std::get<std::shared_ptr<ov::Extension>>(extension);
+#ifdef ENABLE_GGUF
+            if (gguf_frontend_registers_extensions_separately && is_gguf_frontend_extension(object)) {
+                continue;
+            }
+#endif
+            singleton_core().add_extension(object);
         }
     }
+    return extensions;
 }
 
 void log_attention_backend(const std::string& attention_backend) {
@@ -1309,6 +1346,11 @@ ov::genai::GenerationConfig get_multinomial_config() {
 std::string patch_chat_template_multiline_strings(const std::string& chat_template) {
     const std::regex multiline_string_concatenation{R"("[ \t]*\r?\n[ \t]*")"};
     return std::regex_replace(chat_template, multiline_string_concatenation, "");
+}
+
+std::string patch_chat_template_undefined_tests(const std::string& chat_template) {
+    const std::regex var_is_undefined{R"((\b[\w\.]+)\s+is\s+undefined)"};
+    return std::regex_replace(chat_template, var_is_undefined, "not $1 is defined");
 }
 
 }  // namespace utils
