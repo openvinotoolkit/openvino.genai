@@ -305,7 +305,7 @@ This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Expert
   les_greedy_causal_lm <MODEL_DIR> <PREDICTOR_SAFETENSORS_FILE> "<PROMPT>" [OFFLOAD_RATIO]
   ```
   The predictor must be trained for the model. It predicts as many experts per token as the model router selects, from the current and the previous token.
-  The predictor can also be given by its path, without creating `LESPredictor`: `ov::genai::les_predictor(predictor_path)`.
+  The sample passes the predictor file path as `ov::genai::les_predictor(predictor_path)`; a `LESPredictor(predictor_path)` object works as well.
 
 ## Troubleshooting
 

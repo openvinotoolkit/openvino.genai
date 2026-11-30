@@ -351,7 +351,7 @@ This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Expert
   python les_greedy_causal_lm.py model_dir predictor_safetensors_file prompt [--offload_ratio 50]
   ```
   The predictor must be trained for the model. It predicts as many experts per token as the model router selects, from the current and the previous token.
-  The predictor can also be given by its path, without creating `LESPredictor`: `les_predictor=predictor_path` (str or `pathlib.Path`).
+  The sample passes the predictor file path (str or `pathlib.Path`) as `les_predictor`; a `LESPredictor(predictor_path)` object works as well.
 
 ## Troubleshooting
 

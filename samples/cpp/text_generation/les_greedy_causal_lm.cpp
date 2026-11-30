@@ -21,8 +21,7 @@ int main(int argc, char* argv[]) try {
     // routed experts stay in host memory and are uploaded to the GPU on demand. The LES predictor tells the GPU plugin
     // which experts the next MoE layer is likely to select, so it can start uploading them in advance.
     // The predictor does not change the generated text, only the decode speed.
-    LESPredictor predictor(predictor_path);
-    LLMPipeline pipe(models_path, device, les_predictor(predictor), ov::intel_gpu::offload_ratio(offload_ratio));
+    LLMPipeline pipe(models_path, device, les_predictor(predictor_path), ov::intel_gpu::offload_ratio(offload_ratio));
 
     GenerationConfig config;
     config.max_new_tokens = 100;
