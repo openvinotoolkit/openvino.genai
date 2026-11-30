@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <random>
 
 #include <nlohmann/json.hpp>
 
@@ -277,6 +278,9 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
     sampling_params.max_new_tokens = max_new_tokens;
     sampling_params.min_new_tokens = std::min(sampling_params.min_new_tokens, max_new_tokens);
     sampling_params.max_length = SIZE_MAX;
+    if (sampling_params.rng_seed == 0) {
+        sampling_params.rng_seed = std::random_device{}();
+    }
     sampling_params.validate();
 
     const ov::Tensor position_ids = make_position_ids_prefill(prompt_len);
@@ -296,8 +300,6 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
     state.generation_config.ref_codec_ids = ov::Tensor();
     state.generation_config.ref_text.clear();
     state.speaker_embedding = effective_speaker_embedding;
-    state.rng.seed(generation_config.rng_seed != 0 ? static_cast<uint32_t>(generation_config.rng_seed)
-                                                   : std::random_device{}());
     state.tts_pad = prefill.tts_pad;
     state.trailing_text_hidden = prefill.trailing_text_hidden;
     state.ref_codec_ids = effective_ref_codec_ids;
@@ -394,7 +396,7 @@ void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::generate_candid
         batch_items.push_back({frame.last_hidden,
                                frame.first_codec_token,
                                &frame.state->generation_config,
-                               &frame.state->rng});
+                               &m_sampler->get_request_rng(frame.sequence_group->get_request_id())});
     }
     if (!batch_items.empty()) {
         const auto generated_groups = m_engine.generate_codec_groups_batch(batch_items);
@@ -523,7 +525,8 @@ void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::process_new_fra
     if (!generated_groups) {
         // Match SDPA semantics: the predictor uses only the newest talker hidden row.
         const ov::Tensor last_hidden = get_last_hidden_state(sequence);
-        serial_groups = m_engine.generate_codec_groups(last_hidden, token, state.generation_config, state.rng);
+        auto& rng = m_sampler->get_request_rng(sequence_group->get_request_id());
+        serial_groups = m_engine.generate_codec_groups(last_hidden, token, state.generation_config, rng);
         generated_groups = &serial_groups;
     }
 
