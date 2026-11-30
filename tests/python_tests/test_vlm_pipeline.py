@@ -1271,11 +1271,18 @@ def pa_sdpa_parity_pipes(request: pytest.FixtureRequest) -> PaSdpaParityPipes:
     if sys.platform == "darwin" and "gemma3" in model_id:
         pytest.xfail(GEMMA3_MACOS_XFAIL_REASON)
     models_path = _get_ov_model(model_id)
+    # Without prefix caching the PA reference cannot depend on which test warmed the cache first.
+    pa_scheduler_config = SchedulerConfig()
+    pa_scheduler_config.max_num_batched_tokens = sys.maxsize
+    pa_scheduler_config.enable_prefix_caching = False
+    # A budget above both prompts lets the typed and untyped rows share one forward.
+    cb_scheduler_config = SchedulerConfig()
+    cb_scheduler_config.max_num_batched_tokens = 4096
     return PaSdpaParityPipes(
         model_id=model_id,
-        pa=VLMPipeline(models_path, "CPU", ATTENTION_BACKEND="PA"),
+        pa=VLMPipeline(models_path, "CPU", ATTENTION_BACKEND="PA", scheduler_config=pa_scheduler_config),
         sdpa=VLMPipeline(models_path, "CPU", ATTENTION_BACKEND="SDPA"),
-        cb=ContinuousBatchingPipeline(models_path, SchedulerConfig(), "CPU"),
+        cb=ContinuousBatchingPipeline(models_path, cb_scheduler_config, "CPU"),
     )
 
 
@@ -1288,12 +1295,13 @@ def test_vlm_pa_matches_sdpa_with_image(
     pipes = pa_sdpa_parity_pipes
     if "qwen3-vl" in pipes.model_id:
         # Non-strict marker keeps the test running, so a fixed SDPA path shows up as XPASS.
-        request.applymarker(pytest.mark.xfail(reason=QWEN3_VL_SDPA_XFAIL_REASON, strict=False))
+        request.applymarker(pytest.mark.xfail(reason=QWEN3_VL_SDPA_XFAIL_REASON, raises=AssertionError, strict=False))
     config = _pa_sdpa_parity_config()
 
     pa_result = pipes.pa.generate(PROMPTS[0], images=[cat_tensor], generation_config=config)
     sdpa_result = pipes.sdpa.generate(PROMPTS[0], images=[cat_tensor], generation_config=config)
 
+    assert sdpa_result.texts[0].strip(), f"{pipes.model_id}: SDPA reference decoded to empty text"
     assert pa_result.texts[0] == sdpa_result.texts[0], (
         f"{pipes.model_id}: PA text {pa_result.texts[0]!r} != SDPA text {sdpa_result.texts[0]!r}"
     )
@@ -1309,6 +1317,7 @@ def test_vlm_pa_matches_sdpa_text_only(pa_sdpa_parity_pipes: PaSdpaParityPipes) 
     pa_result = pipes.pa.generate(PROMPTS[0], generation_config=config)
     sdpa_result = pipes.sdpa.generate(PROMPTS[0], generation_config=config)
 
+    assert sdpa_result.texts[0].strip(), f"{pipes.model_id}: SDPA reference decoded to empty text"
     assert pa_result.texts[0] == sdpa_result.texts[0], (
         f"{pipes.model_id}: PA text {pa_result.texts[0]!r} != SDPA text {sdpa_result.texts[0]!r}"
     )
@@ -1323,7 +1332,8 @@ def test_vlm_cb_mixed_batch_matches_sdpa(
 ) -> None:
     pipes = pa_sdpa_parity_pipes
     config = _pa_sdpa_parity_config()
-    # The qwen3-vl SDPA image path is known broken, so its image row is checked against the PA VLMPipeline.
+    # The qwen3-vl SDPA image path is broken, so its image row only checks PA-on-CB batching against the PA
+    # VLMPipeline; the optimum comparison covers deepstack correctness.
     image_reference_pipe = pipes.pa if "qwen3-vl" in pipes.model_id else pipes.sdpa
     references = [
         image_reference_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=config),
@@ -1336,6 +1346,7 @@ def test_vlm_cb_mixed_batch_matches_sdpa(
     for idx, (result, reference) in enumerate(zip(results, references)):
         # CB perf metrics are shared across the batch, so the exact length is checked on the single-request reference.
         assert reference.perf_metrics.get_num_generated_tokens() == PA_SDPA_PARITY_MAX_NEW_TOKENS
+        assert reference.texts[0].strip(), f"{pipes.model_id} row {idx}: reference decoded to empty text"
         assert result.texts[0] == reference.texts[0], (
             f"{pipes.model_id} row {idx}: CB text {result.texts[0]!r} != reference text {reference.texts[0]!r}"
         )
