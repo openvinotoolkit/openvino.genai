@@ -15,7 +15,7 @@
 #include "continuous_batching/pipeline_impl.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 #include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
-#include "prompt_lookup/continuous_batching_for_prompt_lookup.hpp"
+#include "prompt_lookup/prompt_lookup_hook.hpp"
 
 namespace {
 
@@ -218,6 +218,14 @@ protected:
         }
     };
 
+    // The protected default constructor leaves validation mode off, and a speculation hook needs it on.
+    class ValidationModePipeline : public ContinuousBatchingImpl {
+    public:
+        ValidationModePipeline() {
+            m_is_validation_mode_enabled = true;
+        }
+    };
+
     class DraftPipeline : public ContinuousBatchingForSpeculativeDecodingImpl {
     public:
         DraftPipeline(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler, const SequenceGroup::Ptr& group) {
@@ -361,8 +369,10 @@ protected:
 };
 
 TEST_P(PreparedCacheAllocationFailure, EmbeddingPrefixVerificationRequiresStrategySupport) {
-    std::unique_ptr<ContinuousBatchingImpl> lookup = std::make_unique<ContinuousBatchingForPromptLookupImpl>();
-    EXPECT_TRUE(lookup->supports_embedding_prefix_verification());
+    ValidationModePipeline lookup;
+    EXPECT_FALSE(lookup.supports_embedding_prefix_verification());
+    lookup.set_speculation_hook(std::make_shared<ov::genai::PromptLookupHook>());
+    EXPECT_TRUE(lookup.supports_embedding_prefix_verification());
     ContinuousBatchingForMtpDecodingImpl mtp;
     EXPECT_TRUE(mtp.supports_embedding_prefix_verification());
     ContinuousBatchingForSpeculativeDecodingImpl independent_draft;

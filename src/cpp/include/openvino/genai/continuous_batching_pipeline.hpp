@@ -141,7 +141,6 @@ protected:
     class ContinuousBatchingForEagle3DecodingImpl;
     class ContinuousBatchingForMtpDecodingImpl;
     class ContinuousBatchingForDFlashDecodingImpl;
-    class ContinuousBatchingForPromptLookupImpl;
     class SpeculativeDecodingImpl;
     class Eagle3DecodingImpl;
     class DFlashDecodingImpl;
@@ -150,7 +149,6 @@ protected:
 
     friend class ContinuousBatchingForSpeculativeDecodingImpl;
 
-    friend class ContinuousBatchingForPromptLookupImpl;
     friend class ContinuousBatchingForEagle3DecodingImpl;
     friend class ContinuousBatchingForMtpDecodingImpl;
     friend class ContinuousBatchingForDFlashDecodingImpl;

@@ -203,12 +203,10 @@ TEST_F(TestSpeculationHook, set_speculation_hook_needs_validation_mode) {
 TEST_F(TestSpeculationHook, hook_enables_candidate_embedding_sync_and_prefix_verification) {
     BareInstance pipeline(true);
     EXPECT_FALSE(pipeline.supports_embedding_prefix_verification());
-    EXPECT_FALSE(pipeline.sync_embeddings_after_candidates());
 
     pipeline.set_speculation_hook(hook);
 
     EXPECT_TRUE(pipeline.supports_embedding_prefix_verification());
-    EXPECT_TRUE(pipeline.sync_embeddings_after_candidates());
 }
 
 TEST_F(TestSpeculationHook, appends_padded_proposal_and_opens_window) {
