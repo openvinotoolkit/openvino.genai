@@ -133,6 +133,7 @@ void GenerationConfig::update_generation_config(const ov::AnyMap& properties) {
     read_anymap_param(properties, "max_new_tokens", max_new_tokens);
     read_anymap_param(properties, "max_length", max_length);
     read_anymap_param(properties, "ignore_eos", ignore_eos);
+    read_anymap_param(properties, "priority", priority);
     read_anymap_param(properties, "min_new_tokens", min_new_tokens);
     read_anymap_param(properties, "stop_strings", stop_strings);
     read_anymap_param(properties, "include_stop_str_in_output", include_stop_str_in_output);

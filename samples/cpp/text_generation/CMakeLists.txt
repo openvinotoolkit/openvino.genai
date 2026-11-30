@@ -29,6 +29,8 @@ set (SAMPLE_LIST
     lora_greedy_causal_lm
     multinomial_causal_lm
     prompt_lookup_decoding_lm
+    priority_scheduling_lm
+    priority_serving_scenario
     speculative_decoding_lm)
 
 foreach(sample IN LISTS SAMPLE_LIST)

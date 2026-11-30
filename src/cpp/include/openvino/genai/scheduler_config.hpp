@@ -15,6 +15,59 @@ namespace ov::genai {
 
 inline constexpr std::size_t DEFAULT_LINEAR_ATTENTION_CACHE_INTERVAL_MULTIPLIER = 8;
 
+/**
+ * @brief Defines whether higher-priority work may reclaim the KV cache of lower-priority requests.
+ */
+enum class PriorityPreemptionMode {
+    /// Never reclaim a lower-priority request's KV cache for higher-priority work.
+    KEEP,
+    /// Reclaim lower-priority KV cache when higher-priority work cannot otherwise get capacity;
+    /// the affected request restores what remains in the prefix cache and recomputes the rest on continuation.
+    KEEP_IF_POSSIBLE
+};
+
+inline const char* to_string(PriorityPreemptionMode mode) {
+    switch (mode) {
+    case PriorityPreemptionMode::KEEP:
+        return "KEEP";
+    case PriorityPreemptionMode::KEEP_IF_POSSIBLE:
+        return "KEEP_IF_POSSIBLE";
+    }
+    return "UNKNOWN";
+}
+
+/**
+ * @brief Enables request priority scheduling. Each step fills the token budget class by class, from the
+ * highest priority down; within a class, decode is scheduled before prefill. Lower-priority requests use
+ * the budget that higher-priority requests leave, up to max_lower_priority_tokens_per_step; their KV cache is
+ * reclaimed only when higher-priority work needs the capacity, as allowed by preemption_mode. Request
+ * priority is set by GenerationConfig::priority; larger values mean higher priority.
+ */
+struct PrioritySchedulingConfig {
+    PriorityPreemptionMode preemption_mode = PriorityPreemptionMode::KEEP;
+    /// Minimum priority difference at which a request may reclaim a lower-priority request's KV cache.
+    /// Must be at least 1.
+    int64_t preemption_threshold = 1;
+    /// Tokens that all lower-priority classes together may use in a step that also schedules the highest
+    /// active class. Unset: unlimited, lower classes use whatever the highest class leaves. 0: lower classes
+    /// wait until the highest class drains; their KV cache is kept unless preemption_mode reclaims it.
+    std::optional<size_t> max_lower_priority_tokens_per_step = std::nullopt;
+
+    bool operator==(const PrioritySchedulingConfig& other) const {
+        return preemption_mode == other.preemption_mode && preemption_threshold == other.preemption_threshold &&
+               max_lower_priority_tokens_per_step == other.max_lower_priority_tokens_per_step;
+    }
+
+    std::string to_string() const {
+        return std::string("PrioritySchedulingConfig { preemption_mode: ") + ov::genai::to_string(preemption_mode) +
+               ", preemption_threshold: " + std::to_string(preemption_threshold) +
+               ", max_lower_priority_tokens_per_step: " +
+               (max_lower_priority_tokens_per_step ? std::to_string(*max_lower_priority_tokens_per_step)
+                                                   : std::string("unlimited")) +
+               " }";
+    }
+};
+
 struct SchedulerConfig {
     // a maximum number of tokens to batch
     // (in contrast to max_batch_size which combines independent sequences, we consider total amount of tokens in a batch)
@@ -88,6 +141,11 @@ struct SchedulerConfig {
      */
     SparseAttentionConfig sparse_attention_config;
 
+    /** Strict request priority scheduling. When unset, request priorities are ignored and
+     * the existing scheduling behavior is preserved.
+     */
+    std::optional<PrioritySchedulingConfig> priority_scheduling_config = std::nullopt;
+
     std::size_t get_cache_interval(std::size_t kv_block_size) const {
         const std::size_t effective_cache_interval_multiplier =
             cache_interval_multiplier.value_or(DEFAULT_LINEAR_ATTENTION_CACHE_INTERVAL_MULTIPLIER);
@@ -110,7 +168,8 @@ struct SchedulerConfig {
                cache_size == other.cache_size && num_linear_attention_blocks == other.num_linear_attention_blocks &&
                dynamic_split_fuse == other.dynamic_split_fuse && use_cache_eviction == other.use_cache_eviction &&
                max_num_seqs == other.max_num_seqs && enable_prefix_caching == other.enable_prefix_caching &&
-               cache_interval_multiplier == other.cache_interval_multiplier;
+               cache_interval_multiplier == other.cache_interval_multiplier &&
+               priority_scheduling_config == other.priority_scheduling_config;
     }
 
     /**
@@ -142,6 +201,9 @@ struct SchedulerConfig {
         oss << "  use_sparse_attention: " << std::boolalpha << use_sparse_attention << "\n";
         if (use_sparse_attention) {
             oss << sparse_attention_config.to_string() << "\n";
+        }
+        if (priority_scheduling_config.has_value()) {
+            oss << "  " << priority_scheduling_config->to_string() << "\n";
         }
         oss << " }";
         return oss.str();

@@ -19,6 +19,11 @@ protected:
 
     void drop_requests();
 
+    static void assert_priority_scheduling_is_not_set(const SchedulerConfig& scheduler_config) {
+        OPENVINO_ASSERT(!scheduler_config.priority_scheduling_config.has_value(),
+                        "SchedulerConfig::priority_scheduling_config is not supported with prompt lookup decoding");
+    }
+
 public:
     PromptLookupImpl(const std::shared_ptr<ov::Model>& model,
                      const Tokenizer& tokenizer,
@@ -26,6 +31,7 @@ public:
                      const std::string& device,
                      const ov::AnyMap& properties,
                      const ov::genai::GenerationConfig& generation_config) {
+        assert_priority_scheduling_is_not_set(scheduler_config);
         m_tokenizer = tokenizer;
         m_perf_metrics.raw_metrics.m_inference_durations = {{ MicroSeconds(0.0f) }};
         m_pipeline = std::make_shared<ContinuousBatchingForPromptLookupImpl>(model, tokenizer, scheduler_config, device, properties, generation_config);
@@ -38,6 +44,7 @@ public:
                      const std::string& device,
                      const ov::AnyMap& properties,
                      const ov::genai::GenerationConfig& generation_config) {
+        assert_priority_scheduling_is_not_set(scheduler_config);
         m_tokenizer = tokenizer;
         m_inputs_embedder = embedder;
         m_model_input_type = ModelInputType::EMBEDDINGS;

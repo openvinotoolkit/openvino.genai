@@ -23,6 +23,8 @@
 #include "continuous_batching/sparse_attention.hpp"
 #include "utils.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
+#include "continuous_batching/preempted_request_restorer.hpp"
+#include "continuous_batching/priority_scheduling_policy.hpp"
 
 namespace ov::genai {
 namespace detail {
@@ -94,7 +96,17 @@ private:
 
     size_t m_snapkv_window_size = 1;
     bool m_is_validation_mode_enabled = true;
+    // Decides the class order, token budget and victims; see SchedulingPolicy.
+    std::unique_ptr<SchedulingPolicy> m_policy;
+    // Set when priority scheduling and prefix caching are enabled.
+    std::optional<PreemptedRequestRestorer> m_preempted_request_restorer;
     std::map<uint64_t, size_t> m_expected_num_scheduled_tokens;
+
+    // One part of a schedule() call: the phase functions schedule only the requests of the class.
+    struct SchedulingPass {
+        RequestClass request_class;
+        size_t token_budget;
+    };
 
     class LinearAttentionReservationTransaction {
     public:
@@ -216,6 +228,8 @@ public:
         size_t m_total_num_scheduled_tokens = 0;
         // dedicated prompt phase
         bool is_prompt = false;
+        // requests of the class scheduled first; the pipeline fails them when a step schedules no token
+        RequestClass m_first_class;
         // maximum cache usage across registered cache types
         float m_cache_usage = 0.0;
         // total allocated cache size in bytes across registered cache types
@@ -330,7 +344,11 @@ public:
         m_kv_paged_attention_global_data(std::make_shared<const KVPagedAttentionGlobalData>(config)),
         m_cache_orchestrator(std::move(cache_orchestrator)),
         m_snapkv_window_size(snapkv_window_size),
-        m_is_validation_mode_enabled(is_validation_mode_enabled) {
+        m_is_validation_mode_enabled(is_validation_mode_enabled),
+        m_policy(create_scheduling_policy(config)) {
+        if (config.priority_scheduling_config && config.enable_prefix_caching) {
+            m_preempted_request_restorer.emplace();
+        }
     }
 
     void release() {
@@ -349,6 +367,10 @@ public:
         // free some blocks taken by non-confirmed candidates in SD / prompt look-up
         clean_empty_blocks(sequence_groups);
 
+        // One class snapshot for the whole call: the step budget is filled class by class.
+        const std::vector<RequestClass> request_classes = m_policy->get_classes(sequence_groups);
+        scheduler_output.m_first_class = request_classes.front();
+
         if (!m_cache_orchestrator->has_token_capacity()) {
             _initialize_cache(sequence_groups);
         } else if (m_dynamic_memory_allocation) {
@@ -360,24 +382,51 @@ public:
 
         if (m_config.dynamic_split_fuse) {
             // deepspeed-mii case
-            // generation phase is always scheduled first
-            _schedule_generate_phase_dynamic_split_fuse(
-                sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
-            // some tokens from generation prompt are also scheduled
-            _schedule_prompt_phase_dynamic_split_fuse(
-                sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
+            // generation phase is always scheduled first within a class
+            SchedulingPass pass{RequestClass{}, m_config.max_num_batched_tokens};
+            for (const RequestClass& request_class : request_classes) {
+                pass.request_class = request_class;
+                if (m_preempted_request_restorer) {
+                    for (const SequenceGroup::Ptr& sequence_group : sequence_groups) {
+                        if (request_class.contains(sequence_group) && !sequence_group->has_finished()) {
+                            m_preempted_request_restorer->restore(sequence_group, *m_cache_orchestrator);
+                        }
+                    }
+                }
+                _schedule_generate_phase_dynamic_split_fuse(
+                    sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations, pass);
+                // some tokens from generation prompt are also scheduled
+                _schedule_prompt_phase_dynamic_split_fuse(
+                    sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations, pass);
+                if (&request_class == &request_classes.front()) {
+                    pass.token_budget = m_policy->get_step_token_budget(scheduler_output.m_total_num_scheduled_tokens,
+                                                                        m_config.max_num_batched_tokens);
+                }
+                if (scheduler_output.m_total_num_scheduled_tokens >= pass.token_budget)
+                    break;
+            }
         } else {
             // vLLM case
             // schedule prompt phase using whole prompt's input_ids
-
-            _schedule_prompt_phase_vllm(
-                sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
+            for (const RequestClass& request_class : request_classes) {
+                _schedule_prompt_phase_vllm(
+                    sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations, request_class);
+            }
 
             if (!scheduler_output.is_prompt) {
                 // prompt sequences are not scheduler => scheduler generation phase by dynamic_split_fuse implementation
-                _schedule_generate_phase_dynamic_split_fuse(
-                    sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
+                for (const RequestClass& request_class : request_classes) {
+                    _schedule_generate_phase_dynamic_split_fuse(
+                        sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations,
+                        SchedulingPass{request_class, m_config.max_num_batched_tokens});
+                }
             }
+        }
+        // The sampler reads logits in sequence group order, so the model inputs must follow that order
+        // even when classes were scheduled out of it.
+        if (request_classes.size() > 1) {
+            std::sort(scheduler_output.m_scheduled_sequence_groups_ids.begin(),
+                      scheduler_output.m_scheduled_sequence_groups_ids.end());
         }
 
         m_cache_orchestrator->allocate_cache_if_needed();
@@ -464,6 +513,28 @@ public:
                         ceiling_rows > num_live_sequences + 1 ? ceiling_rows - num_live_sequences - 1 : 0, ".");
     }
 
+    // Physical KV block indices (first layer) held by the unfinished sequences of a group.
+    std::set<size_t> get_kv_block_indices(const SequenceGroup::Ptr& seq_group) {
+        std::set<size_t> indices;
+        BlockManager& kv_block_manager = m_cache_orchestrator->get_block_manager(CacheType::KV_CACHE);
+        for (const auto& sequence : seq_group->get_not_finished_sequences()) {
+            if (kv_block_manager.has_block_table(sequence->get_id())) {
+                for (const auto& block : kv_block_manager.get_block_tables(sequence->get_id()).front()) {
+                    indices.insert(block->get_index());
+                }
+            }
+        }
+        return indices;
+    }
+
+    size_t get_num_used_kv_blocks() const {
+        return m_cache_orchestrator->get_block_manager(CacheType::KV_CACHE).get_num_blocks_in_use();
+    }
+
+    size_t get_total_kv_blocks() const {
+        return m_cache_orchestrator->get_block_manager(CacheType::KV_CACHE).get_total_block_count();
+    }
+
     size_t get_num_kv_logical_blocks(SequenceGroup::CPtr seq_group) const {
         return m_cache_orchestrator->get_num_kv_logical_blocks(seq_group);
     }
@@ -545,6 +616,20 @@ private:
     }
 
 
+    void _preempt_fully(const SequenceGroup::Ptr& victim) {
+        const size_t processed_tokens = victim->get_num_processed_tokens();
+        const bool was_evicted_from = (victim->get_num_evicted_tokens() != 0);
+        for (const auto& sequence : victim->get_not_finished_sequences()) {
+            free_sequence(sequence->get_id());
+        }
+        victim->preempt_tokens(processed_tokens);
+        if (was_evicted_from) {
+            victim->reset_eviction_token_count();
+        } else if (m_preempted_request_restorer) {
+            m_preempted_request_restorer->on_full_preemption(victim, processed_tokens);
+        }
+    }
+
     bool _preempt_by_recompute(SequenceGroup::Ptr victim, SequenceGroup::CPtr target) {
         size_t processed_tokens = victim->get_num_processed_tokens();
         size_t prev_blocks_count = m_cache_orchestrator->num_free_blocks();
@@ -552,15 +637,7 @@ private:
         bool was_evicted_from = (victim->get_num_evicted_tokens() != 0);
 
         if (!m_cache_orchestrator->can_partially_preempt(victim, target) || !m_can_use_partial_preemption || was_evicted_from) {
-            auto sequences = victim->get_not_finished_sequences();
-            for (size_t s = 0; s < sequences.size(); ++s) {
-                auto seq_id = sequences[s]->get_id();
-                free_sequence(seq_id);
-            }
-            victim->preempt_tokens(processed_tokens);
-            if (was_evicted_from) {
-                victim->reset_eviction_token_count();
-            }
+            _preempt_fully(victim);
             victim->set_waiting();
             return m_cache_orchestrator->num_free_blocks() > prev_blocks_count;
         }
@@ -590,20 +667,66 @@ private:
         return m_cache_orchestrator->num_free_blocks() > prev_blocks_count;
     }
 
-    std::optional<size_t> _get_low_priority_sequence_group_id(
-        const std::vector<SequenceGroup::Ptr>& sequence_groups, size_t sequence_group_id) {
-        for (size_t group_idx = sequence_groups.size(); group_idx > sequence_group_id + 1;) {
-            --group_idx;
-            const SequenceGroup::Ptr& sequence_group = sequence_groups[group_idx];
-            if (sequence_group->get_num_processed_tokens() > 0 &&
-                !m_cache_orchestrator->has_active_scratch_leases(sequence_group)) {
-                // we are here, because current sequence group has some reserved KV blocks in block manager
-                // which can be freed
-                return group_idx;
+    // Whether releasing the group's KV cache in the current schedule() call can free a block.
+    bool _is_releasable(const SequenceGroup::Ptr& sequence_group) const {
+        return sequence_group->get_num_processed_tokens() > 0 && !sequence_group->is_scheduled() &&
+               !m_cache_orchestrator->has_active_scratch_leases(sequence_group) &&
+               _count_private_kv_blocks(sequence_group) > 0;
+    }
+
+    std::optional<size_t> _select_victim(const std::vector<SequenceGroup::Ptr>& sequence_groups,
+                                         size_t sequence_group_id,
+                                         VictimSearch search,
+                                         const std::set<size_t>& excluded = {}) const {
+        return m_policy->select_victim(sequence_groups, sequence_group_id, search, [&](size_t group_idx) {
+            return !excluded.count(group_idx) && _is_releasable(sequence_groups[group_idx]);
+        });
+    }
+
+    // KV blocks referenced only by the request, i.e. the blocks a full preemption returns to the pool.
+    size_t _count_private_kv_blocks(const SequenceGroup::Ptr& sequence_group) const {
+        BlockManager& kv_block_manager = m_cache_orchestrator->get_block_manager(CacheType::KV_CACHE);
+        size_t num_private_blocks = 0;
+        for (const auto& sequence : sequence_group->get_not_finished_sequences()) {
+            if (kv_block_manager.has_block_table(sequence->get_id())) {
+                for (const auto& block : kv_block_manager.get_block_tables(sequence->get_id()).front()) {
+                    num_private_blocks += block->get_references_count() == 1;
+                }
             }
         }
+        return num_private_blocks;
+    }
 
-        return std::nullopt;
+    // Releases lower-class KV cache so that a prompt chunk of @p sequence_group_id gets @p required_tokens slots.
+    // All or nothing: victims are preempted only when their private blocks cover the whole deficit.
+    void _reclaim_for_prompt(const std::vector<SequenceGroup::Ptr>& sequence_groups,
+                             size_t sequence_group_id,
+                             size_t required_tokens) {
+        const SequenceGroup::Ptr& target = sequence_groups[sequence_group_id];
+        const size_t available_tokens = m_cache_orchestrator->available_token_slots(target);
+        if (available_tokens >= required_tokens) {
+            return;
+        }
+        const size_t block_size = m_cache_orchestrator->get_block_size(CacheType::KV_CACHE);
+        std::set<size_t> planned_victims;
+        std::vector<size_t> victims;
+        size_t releasable_tokens = 0;
+        while (available_tokens + releasable_tokens < required_tokens) {
+            const auto victim_id =
+                _select_victim(sequence_groups, sequence_group_id, VictimSearch::LOWER_CLASS_ONLY, planned_victims);
+            if (!victim_id) {
+                return;
+            }
+            planned_victims.insert(*victim_id);
+            victims.push_back(*victim_id);
+            releasable_tokens += _count_private_kv_blocks(sequence_groups[*victim_id]) * block_size;
+        }
+        for (size_t victim_id : victims) {
+            if (m_cache_orchestrator->available_token_slots(target) >= required_tokens) {
+                break;
+            }
+            _preempt_fully(sequence_groups[victim_id]);
+        }
     }
 
     void _apply_preemption(size_t sequence_group_id, const std::vector<SequenceGroup::Ptr>& sequence_groups) {
@@ -612,7 +735,7 @@ private:
         // check whether current sequence requires a new slot / block
         while (!m_cache_orchestrator->can_append_slots(sequence_group)) {
             // let's run a sequence for eviction
-            const auto evicted_sequence_group_id = _get_low_priority_sequence_group_id(sequence_groups, sequence_group_id);
+            const auto evicted_sequence_group_id = _select_victim(sequence_groups, sequence_group_id, VictimSearch::SAME_OR_LOWER_CLASS);
 
             if (!evicted_sequence_group_id) {
                 break;
@@ -627,7 +750,8 @@ private:
         std::vector<SequenceGroup::Ptr>& sequence_groups,
         Output& scheduler_output,
         std::map<CacheType, std::map<size_t, std::list<size_t>>>& typed_block_copy_map,
-        LinearAttentionReservationTransaction& linear_attention_reservations) {
+        LinearAttentionReservationTransaction& linear_attention_reservations,
+        const SchedulingPass& pass) {
         // in the current method we need to balance multiple prompts (or parts of prompts) between
         // available amount of tokens in megabatch
         // Considerations:
@@ -638,14 +762,14 @@ private:
 
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
-            if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
+            if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && pass.request_class.contains(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);
                 Sequence::Ptr sequence = (*sequence_group)[0];
                 uint64_t seq_id = sequence->get_id();
 
-                size_t num_tokens_in_megabatch = m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
+                size_t num_tokens_in_megabatch = pass.token_budget - scheduler_output.m_total_num_scheduled_tokens;
                 size_t num_available_tokens = sequence_group->get_num_available_tokens_for_batching();
 
                 // apply megabatch limitations
@@ -667,6 +791,7 @@ private:
                         break;
                     }
                 }
+                _reclaim_for_prompt(sequence_groups, sequence_group_id, num_scheduled_tokens);
                 num_scheduled_tokens = std::min(num_scheduled_tokens, m_cache_orchestrator->available_token_slots(sequence_group));
 
                 if (num_scheduled_tokens > 0) {
@@ -702,7 +827,7 @@ private:
                 }
 
                 // if we added maximum amount of tokens to compute
-                if (scheduler_output.m_total_num_scheduled_tokens == m_config.max_num_batched_tokens)
+                if (scheduler_output.m_total_num_scheduled_tokens == pass.token_budget)
                     break;
             }
         }
@@ -711,7 +836,8 @@ private:
     void _schedule_generate_phase_dynamic_split_fuse(const std::vector<SequenceGroup::Ptr>& sequence_groups,
                                                      Output& scheduler_output,
                                                      std::map<CacheType, std::map<size_t, std::list<size_t>>>& typed_block_copy_map,
-                                                     LinearAttentionReservationTransaction& linear_attention_reservations) {
+                                                     LinearAttentionReservationTransaction& linear_attention_reservations,
+        const SchedulingPass& pass) {
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             // Note, that can_generate_tokens will mix preempted sequence groups
@@ -719,11 +845,11 @@ private:
             // Question: do we need to schedule preempted first as it's done in vLLM?
             // Answer: preempted sequences have low priority, so they should be after "running" ones. So, here we
             //         keep latencies for sequence groups of high priority
-            if (sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
+            if (sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && pass.request_class.contains(sequence_group)) {
                 OPENVINO_ASSERT(!sequence_group->has_finished());
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 OPENVINO_ASSERT(num_running_seqs);
-                size_t num_tokens_in_megabatch = m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
+                size_t num_tokens_in_megabatch = pass.token_budget - scheduler_output.m_total_num_scheduled_tokens;
                 size_t available_tokens_per_seq_in_megabatch = num_tokens_in_megabatch / num_running_seqs;
 
                 // we cannot schedule even a single token per each sequence in a group
@@ -828,7 +954,7 @@ private:
                 }
 
                 // if we added maximum amount of tokens to compute
-                if (scheduler_output.m_total_num_scheduled_tokens == m_config.max_num_batched_tokens)
+                if (scheduler_output.m_total_num_scheduled_tokens == pass.token_budget)
                     break;
             }
         }
@@ -838,7 +964,8 @@ private:
         std::vector<SequenceGroup::Ptr>& sequence_groups,
         Output& scheduler_output,
         std::map<CacheType, std::map<size_t, std::list<size_t>>>& typed_block_copy_map,
-        LinearAttentionReservationTransaction& linear_attention_reservations) {
+        LinearAttentionReservationTransaction& linear_attention_reservations,
+        const RequestClass& request_class) {
         // Current scheduling method schedules prompts only in a manner similar to vLLM:
         // - Limits max batch size by:
         //   - max_num_seqs (256 in vLLM's defaults)
@@ -847,15 +974,19 @@ private:
         OPENVINO_ASSERT(!m_config.dynamic_split_fuse, "Internal error: we are in vLLM scheduling");
         OPENVINO_ASSERT(m_config.max_num_seqs <= m_config.max_num_batched_tokens, "Max num batched tokens (", m_config.max_num_batched_tokens,
             ") must be greater or equal to max num sequences (", m_config.max_num_seqs, ")");
-        OPENVINO_ASSERT(scheduler_output.m_scheduled_sequence_groups_ids.empty(), "Internal error: in vLLM scheduling, prompt phase is always first one");
+        // Earlier priority classes of the same pass may already have scheduled prompts, but never decode.
+        OPENVINO_ASSERT(scheduler_output.m_scheduled_sequence_groups_ids.empty() || scheduler_output.is_prompt,
+                        "Internal error: in vLLM scheduling, prompt phase is always first one");
 
         // TODO: it currently does not handle beam search, where beam width should contribute to total number of "num running sequences"
-        size_t num_running_sequence_groups = _num_running_sequence_groups(sequence_groups);
+        // Prompts scheduled by earlier priority classes of this pass count as running sequence groups.
+        size_t num_running_sequence_groups =
+            _num_running_sequence_groups(sequence_groups) + scheduler_output.m_scheduled_sequence_groups_ids.size();
 
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             const bool recompute_evicted_sequences = sequence_group->get_num_processed_tokens() == 0 && !m_can_use_partial_preemption;
-            if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
+            if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && request_class.contains(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);
@@ -883,6 +1014,7 @@ private:
                         break;
                     }
                 }
+                _reclaim_for_prompt(sequence_groups, sequence_group_id, sequence_len);
                 if (!m_cache_orchestrator->can_allocate_tokens(sequence_group, sequence_len))
                     break;
 

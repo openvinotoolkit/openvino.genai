@@ -8,6 +8,7 @@
 #include "openvino/genai/lora_adapter.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
 #include "continuous_batching/cache/hidden_state_cache.hpp"
+#include "continuous_batching/scheduler_trace.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
 namespace ov::genai {
@@ -23,6 +24,8 @@ protected:
     std::unique_ptr<HiddenStateCache> m_hidden_state_cache;
     std::optional<AdapterController> m_adapter_controller;
     std::shared_ptr<Sampler> m_sampler;
+    // Set when the OV_GENAI_SCHEDULER_TRACE environment variable is defined.
+    std::unique_ptr<SchedulerTrace> m_scheduler_trace;
 
     // current requests to process
     std::vector<SequenceGroup::Ptr> m_requests;
@@ -74,6 +77,7 @@ protected:
      * Should be called within each call of step()
      */
     virtual void _pull_awaiting_requests();
+    void _cap_prefix_restore_at_computed_tokens(const SequenceGroup::Ptr& sequence_group);
 
     /**
      * Releases non-running (finished, dropped or OOM) requests from running queue

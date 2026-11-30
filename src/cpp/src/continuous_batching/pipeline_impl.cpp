@@ -168,9 +168,64 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::generate_candidates_for
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-    m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.end());
+    for (const SequenceGroup::Ptr& sequence_group : m_awaiting_requests) {
+        _cap_prefix_restore_at_computed_tokens(sequence_group);
+        m_requests.push_back(sequence_group);
+    }
     m_awaiting_requests.clear();
     m_pipeline_metrics.requests = m_requests.size();
+}
+
+// Workaround for .vscode/tasks/cb_requests_priority/prefix_cache_incomplete_block: blocks are registered in
+// the prefix cache when they are allocated, so a request added while another request with the same prefix is
+// mid-prefill can restore blocks whose KV is not computed yet. Runs on the step thread, when the processed
+// token counts of the active requests are final, and redoes the restore below the first such block.
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_cap_prefix_restore_at_computed_tokens(
+    const SequenceGroup::Ptr& sequence_group) {
+    const size_t restored = sequence_group->get_num_processed_tokens();
+    const Sequence::Ptr& sequence = sequence_group->get_sequences().front();
+    if (restored == 0 || sequence->get_prefix_publication_limit() != std::numeric_limits<size_t>::max()) {
+        return;
+    }
+    const size_t block_size = m_scheduler->get_block_size(CacheType::KV_CACHE);
+    const TokenIds& prompt_ids = sequence_group->get_prompt_ids();
+    size_t cap = restored;
+    for (const SequenceGroup::Ptr& active : m_requests) {
+        if (active->has_finished()) {
+            continue;
+        }
+        const TokenIds& active_prompt = active->get_prompt_ids();
+        const TokenIds& active_generated = active->get_sequences().front()->get_generated_ids();
+        size_t shared = 0;
+        while (shared < cap && shared < prompt_ids.size()) {
+            const int64_t active_token = shared < active_prompt.size()
+                                             ? active_prompt[shared]
+                                             : shared - active_prompt.size() < active_generated.size()
+                                                   ? active_generated[shared - active_prompt.size()]
+                                                   : -1;
+            if (active_token != prompt_ids[shared]) {
+                break;
+            }
+            ++shared;
+        }
+        const size_t computed_blocks_end = active->get_num_processed_tokens() / block_size * block_size;
+        if (shared > computed_blocks_end) {
+            cap = std::min(cap, computed_blocks_end);
+        }
+    }
+    if (cap == restored) {
+        return;
+    }
+    for (const Sequence::Ptr& restored_sequence : sequence_group->get_sequences()) {
+        if (m_scheduler->has_block_table(restored_sequence->get_id())) {
+            m_scheduler->free_sequence(restored_sequence->get_id());
+        }
+    }
+    sequence_group->preempt_tokens(restored);
+    if (cap > 0) {
+        m_scheduler->restore_cached_blocks(sequence_group, cap);
+    }
+    sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std::shared_ptr<ov::Model> model,
@@ -180,6 +235,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     m_device = device;
     SchedulerConfig normalized_config = scheduler_config;
     normalized_config.validate();
+    m_scheduler_trace = SchedulerTrace::create_from_env();
 
     // Resolve per-role MODEL_PROPERTIES overlay for the language model and
     // strip the GenAI-only MODEL_PROPERTIES meta key before reaching the OV plugin.
@@ -718,6 +774,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         m_pipeline_metrics.avg_cache_usage = _get_current_running_average_cache_usage();
         _publish_linear_attention_pool_metric();
 
+        if (m_scheduler_trace) {
+            m_scheduler_trace->record(m_requests, scheduler_output, *m_scheduler);
+        }
+
         const auto& sched_config = m_scheduler->get_config();
         if (sched_config.use_cache_eviction) {
             if (sched_config.cache_eviction_config.apply_rotation) {
@@ -729,10 +789,12 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     }
 
     // if no tokens were scheduled, we are out of memory => free all requests and return
+    // Only requests of the first scheduled class are failed; requests of later classes keep their state
+    // and run once that class becomes terminal.
     if (scheduler_output.m_total_num_scheduled_tokens == 0) {
         for (size_t i = 0; i < m_requests.size(); ++i) {
             SequenceGroup::Ptr sequence_group = m_requests[i];
-            if (!sequence_group->is_waiting()) {
+            if (!sequence_group->is_waiting() && scheduler_output.m_first_class.contains(sequence_group)) {
                 _commit_perf_metrics(sequence_group);
                 sequence_group->set_out_of_memory();
                 sequence_group->notify_handle_oom();
@@ -910,6 +972,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         clean_up_requests_timer.end();
     }
 
+    if (m_scheduler_trace) {
+        m_scheduler_trace->complete_step(m_pipeline_metrics.inference_duration, m_pipeline_metrics.sampling_duration);
+    }
     step_timer.end();
 }
 

@@ -404,6 +404,16 @@ public:
         }
     }
 
+    // Restores a fully preempted group up to the tokens it had processed. Hybrid models restore the prompt only.
+    void restore_preempted_group(const SequenceGroup::Ptr& sequence_group, size_t max_processed_tokens) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end() && m_block_managers.size() == 1) {
+            kv_it->second->restore_cached_blocks_with_generated(sequence_group, max_processed_tokens);
+        } else {
+            restore_cached_blocks(sequence_group, max_processed_tokens);
+        }
+    }
+
     void restore_cached_blocks(const SequenceGroup::Ptr& sequence_group,
                                size_t max_processed_tokens = std::numeric_limits<size_t>::max()) {
         if (m_block_managers.empty()) {

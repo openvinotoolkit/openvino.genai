@@ -725,6 +725,10 @@ public:
     // Preview API: subject to change.
     bool stream_text2speech = false;
 
+    // Request priority used when SchedulerConfig::priority_scheduling_config is set; larger values mean higher
+    // priority. Ignored otherwise. Only supported by the continuous-batching backend.
+    int64_t priority = 0;
+
     /** @brief sets eos_token_id to tokenizer_eos_token_id if eos_token_id is less than 0.
      * Otherwise verifies eos_token_id == tokenizer_eos_token_id.
      */
@@ -761,6 +765,7 @@ public:
 static constexpr ov::Property<size_t> max_new_tokens{"max_new_tokens"};
 static constexpr ov::Property<size_t> max_length{"max_length"};
 static constexpr ov::Property<bool> ignore_eos{"ignore_eos"};
+static constexpr ov::Property<int64_t> priority{"priority"};
 static constexpr ov::Property<size_t> min_new_tokens{"min_new_tokens"};
 static constexpr ov::Property<std::set<std::string>> stop_strings{"stop_strings"};
 static constexpr ov::Property<bool> include_stop_str_in_output{"include_stop_str_in_output"};

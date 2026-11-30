@@ -2738,6 +2738,21 @@ public:
         return get_prefix_restore_plan_unlocked(group, max_cache_token_position);
     }
 
+    // Restores a fully preempted group from the prefix cache, including blocks that hold generated tokens.
+    bool restore_cached_blocks_with_generated(SequenceGroup::Ptr group, size_t max_cache_token_position) {
+        if (!m_enable_prefix_caching || m_restore_latest_prefix_block_only || max_cache_token_position == 0) {
+            return false;
+        }
+
+        const std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        const auto sequences = group->get_not_finished_sequences();
+        OPENVINO_ASSERT(sequences.size() == 1);
+        const size_t context_len = group->get_prompt_len() + sequences[0]->get_generated_len();
+        const PrefixRestorePlan plan =
+            get_full_prefix_restore_plan(sequences[0], std::min(max_cache_token_position, context_len), context_len);
+        return restore_cached_blocks_unlocked(group, plan);
+    }
+
     bool restore_cached_blocks(SequenceGroup::Ptr group, const PrefixRestorePlan& plan) {
         if (!m_enable_prefix_caching || plan.empty()) {
             return false;
