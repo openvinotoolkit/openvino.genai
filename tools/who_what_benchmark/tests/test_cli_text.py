@@ -1,6 +1,7 @@
 # Copyright (C) 2023-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
@@ -230,22 +231,24 @@ def test_text_genai_model():
     ],
     ids=["hf", "optimum", "genai_token_similarity", "genai_similarity"],
 )
-def test_text_batch_size(backend_args, metrics, tmp_path):
+def test_text_batch_size(backend_args, metrics, tmp_path, monkeypatch):
     prompts = ["Hi", "What is OpenVINO?", "Tell me a long story about a dragon who lived in the mountains and"]
     dataset_path = tmp_path / "prompts.csv"
     pd.DataFrame({"prompts": prompts}).to_csv(dataset_path, index=False)
+    model_path = model_id if "--hf" in backend_args else Path(base_model_path).resolve()
 
     results = {}
     for batch_size in ("1", "2"):
-        gt_path = tmp_path / f"gt_{batch_size}.csv"
+        run_dir = tmp_path / f"bs_{batch_size}"
+        run_dir.mkdir()
+        monkeypatch.chdir(run_dir)
+        gt_path = run_dir / "gt.csv"
         run_wwb(
             [
                 "--base-model",
-                model_id if "--hf" in backend_args else base_model_path,
+                model_path,
                 "--gt-data",
                 gt_path,
-                "--output",
-                tmp_path / f"out_{batch_size}",
                 "--dataset",
                 dataset_path,
                 "--max_new_tokens",
@@ -257,15 +260,23 @@ def test_text_batch_size(backend_args, metrics, tmp_path):
                 *backend_args,
             ]
         )
-        results[batch_size] = pd.read_csv(gt_path, keep_default_na=False)
+        df = pd.read_csv(gt_path, keep_default_na=False)
+        tokens = (
+            {
+                column: [np.load(run_dir / path) for path in df[column]]
+                for column in ("prompt_input_ids_path", "generated_token_ids_path")
+            }
+            if "token_similarity" in metrics
+            else {}
+        )
+        results[batch_size] = (df["answers"].tolist(), tokens)
 
-    single, batched = results["1"], results["2"]
-    assert batched["answers"].tolist() == single["answers"].tolist()
-    assert all(batched["answers"].values)
-    if "token_similarity" in metrics:
-        for column in ("prompt_input_ids_path", "generated_token_ids_path"):
-            for single_path, batched_path in zip(single[column], batched[column]):
-                np.testing.assert_array_equal(np.load(batched_path), np.load(single_path))
+    (single_answers, single_tokens), (batched_answers, batched_tokens) = results["1"], results["2"]
+    assert batched_answers == single_answers
+    assert all(batched_answers)
+    for column in single_tokens:
+        for single_arr, batched_arr in zip(single_tokens[column], batched_tokens[column], strict=True):
+            np.testing.assert_array_equal(batched_arr, single_arr)
 
 
 def test_text_genai_cb_model(tmp_path):
