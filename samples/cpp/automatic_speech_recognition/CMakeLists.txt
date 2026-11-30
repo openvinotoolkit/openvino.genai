@@ -36,7 +36,7 @@ foreach(sample IN ITEMS
 
         # Ensure out of box LC_RPATH on macOS with SIP
         INSTALL_RPATH_USE_LINK_PATH ON)
-    target_compile_features(${sample} PRIVATE cxx_std_17)
+    target_compile_features(${sample} PRIVATE cxx_std_20)
 
     install(TARGETS ${sample}
         RUNTIME DESTINATION samples_bin/

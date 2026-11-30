@@ -145,7 +145,7 @@ class OptimumTextGenerationChatAdapter(ChatGenerationAdapter):
         self.generation_args = None
         self.chat_history = []
         # transformers manage kv_cache via past_key_values
-        # for optimum-intel statefull model ((),)
+        # for optimum-intel stateful model ((),)
         self.past_key_values = None
         self.tokenized_history: list = []
 
@@ -346,6 +346,7 @@ class GenAITextGenerationChatAdapter(ChatGenerationAdapter):
         self.args = args
         self.streaming = streaming
         self.tokenizer = model.get_tokenizer()
+        self.full_chat = args.get("full_chat", False)
         self.max_gen_tokens = DEFAULT_OUTPUT_TOKEN_SIZE if args["infer_count"] is None else args["infer_count"]
         self.tokens_len = tokens_len
 
