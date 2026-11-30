@@ -345,6 +345,7 @@ struct AudioState {
     std::vector<int64_t> output_tokens;
     std::vector<ov::genai::Segment> segments;
     std::optional<std::vector<ov::genai::WhisperWordTiming>> words;
+    std::vector<float> avg_logprobs;
 
     bool finished() const noexcept {
         return chunk_offset >= features.n_frames;
@@ -458,6 +459,10 @@ void process_audio_window(const GenerationContext& ctx, AudioState& state) {
                                        perf_metrics.raw_metrics,
                                        perf_metrics.whisper_raw_metrics);
     ctx.decoder->reset_state();
+    if (ctx.config.return_avg_logprob) {
+        state.avg_logprobs.push_back(
+            ov::genai::utils::get_avg_logprob(decoded.scores[0], decoded.tokens[0], ctx.config));
+    }
     finalize_audio_window(ctx, state, decoded.tokens[0], cancelled, encoder_hidden_state);
 
     round_guard.dismiss();
@@ -530,6 +535,9 @@ WhisperGenerateResult whisper_generate(const ov::genai::WhisperGenerationConfig&
         result.language = state.sot->language;
     }
     result.words = std::move(state.words);
+    if (config.return_avg_logprob) {
+        result.avg_logprobs = std::move(state.avg_logprobs);
+    }
 
     // if return_timestamps wasn't enabled by user
     if (!config.return_timestamps) {

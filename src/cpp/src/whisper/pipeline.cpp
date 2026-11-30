@@ -126,6 +126,10 @@ public:
                                    const std::shared_ptr<StreamerBase> streamer) override {
         auto start_time = std::chrono::steady_clock::now();
         WhisperGenerationConfig config = utils::prepare_per_generate_config(m_generation_config, generation_config);
+        if (config.return_avg_logprob) {
+            // The sampler accumulates generated-token log-probabilities only when logprobs > 0.
+            config.logprobs = std::max<size_t>(config.logprobs, 1);
+        }
 
         auto [context_tokens, tokenization_duration_microseconds] = prepare_context_tokens(config, m_tokenizer);
 
@@ -146,6 +150,7 @@ public:
 
         result.language = generate_result.language;
         result.words = generate_result.words;
+        result.avg_logprobs = std::move(generate_result.avg_logprobs);
 
         result.perf_metrics = generate_result.perf_metrics;
         result.perf_metrics.raw_metrics.tokenization_durations.emplace_back(tokenization_duration_microseconds);
