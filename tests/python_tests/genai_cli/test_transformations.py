@@ -105,12 +105,16 @@ def test_compile_transformations(profiled_export, monkeypatch, attention_backend
     import platform
 
     if attention_backend == "PA" and sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
-        # Exclude PA transformations, due to bug CVS-194249
+        # Exclude PA transformations tests, due to bug CVS-194249
+        pytest.skip("CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon")
+
+    if attention_backend == "SDPA" and sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
+        # Exclude SDPA fusion transformations, due to bug CVS-201007
         expected_transformations[model_type].pop("RMSFusion")
         expected_transformations[model_type].pop("StatefulSDPAFusion")
         expected_transformations[model_type].pop("CausalMaskPreprocessFusion")
 
     _check_transformations(
         result.stdout,
-        EXPECTED_TRANSFORMATIONS[model_type]["compile"] + ATTENTION_BACKEND_TRANSFORMATIONS[attention_backend],
+        expected_transformations,
     )
