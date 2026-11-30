@@ -133,6 +133,7 @@ void VisionEncoderInternVLChat::update_vision_config(const VLMConfig& vlm_config
     m_processor_config.size_shortest_edge = vlm_config.vision_config_image_size;
     m_processor_config.crop_size_height = vlm_config.vision_config_image_size;
     m_processor_config.crop_size_width = vlm_config.vision_config_image_size;
+    m_processor_config.patch_size = vlm_config.vision_config_patch_size;
 }
 
 EncodedImage VisionEncoderInternVLChat::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
