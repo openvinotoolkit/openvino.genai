@@ -213,6 +213,14 @@ TEST_F(CBForSDTest, OnlyGreedyDraftConfigsKeepLogProbs) {
     EXPECT_EQ(MtpPipelineTestInstance::make_draft_generation_config(config).logprobs, 0u);
 }
 
+// A draft model has no intermediate_hidden_states output, so a copied flag would fail the draft's add_request.
+TEST_F(CBForSDTest, DraftSamplingParamsDropOmniOutputs) {
+    ov::genai::GenerationConfig config;
+    config.return_omni_outputs = true;
+
+    EXPECT_FALSE(MtpPipelineTestInstance::make_draft_sampling_params(config).return_omni_outputs);
+}
+
 TEST(MtpDraftUpdatePlan, PreservesAcceptedPrefixAfterPartialRejection) {
     struct TestCase {
         size_t removed_draft_tokens;

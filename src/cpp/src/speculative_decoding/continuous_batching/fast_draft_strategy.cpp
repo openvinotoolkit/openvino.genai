@@ -54,6 +54,8 @@ GenerationConfig ContinuousBatchingPipeline::SpeculativeDecodingImpl::make_draft
     draft_sampling_params.ignore_eos = true;
     draft_sampling_params.stop_strings = {};
     draft_sampling_params.rng_seed = detail::proposal_rng_seed(sampling_params.rng_seed);
+    // Only the main model returns omni outputs; a draft model has no output to accumulate them from.
+    draft_sampling_params.return_omni_outputs = false;
     // Log-probs move the row to a candidate list, so without top-k or top-p truncation a recorded proposal would pair
     // every token id with its probability instead of holding a dense row, and the draft would compute a full-vocabulary
     // log-sum-exp per token. The main model reports the log-probs of accepted tokens. A greedy draft keeps them:

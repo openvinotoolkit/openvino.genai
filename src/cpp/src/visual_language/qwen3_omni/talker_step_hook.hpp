@@ -23,8 +23,8 @@ public:
     /// @brief First codes the talker never samples.
     virtual const std::vector<int64_t>& talker_suppress_tokens() const = 0;
 
-    /// @brief talker_hidden_state: [1, 1, talker_hidden_size] f32; rng draws one seed per code predictor step. Returns
-    /// the other codes and the sum of code embeddings [1, 1, talker_hidden_size]; the next call may overwrite the sum.
+    /// @brief Runs the code predictor on talker_hidden_state [1,1,H] f32, one rng seed per step.
+    /// Returns the other codes and the code embedding sum [1,1,H]; the next call may overwrite the sum.
     virtual std::pair<std::vector<int64_t>, ov::Tensor> predict_codes(const ov::Tensor& talker_hidden_state,
                                                                       int64_t first_code,
                                                                       float cp_temperature,

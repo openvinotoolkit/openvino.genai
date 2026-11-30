@@ -98,7 +98,12 @@ Text2SpeechDecodedResults Qwen3TTSContinuousBatchingImpl::generate(const std::ve
     for (size_t i = 0; i < payloads.size(); ++i) {
         const auto& payload = *payloads[i];
         utils::assert_request_was_scheduled(results[i].m_status, results[i].m_request_id);
-        OPENVINO_ASSERT(payload.result, "Qwen3-TTS talker request for text ", i, " ended without speech");
+        OPENVINO_ASSERT(payload.result,
+                        "Internal error: Qwen3-TTS talker request for text ",
+                        i,
+                        " ended with status ",
+                        static_cast<int>(results[i].m_status),
+                        " but no speech");
         result.perf_metrics.num_generated_samples += payload.result->waveform.get_size();
         result.speeches.push_back(payload.result->waveform);
     }
