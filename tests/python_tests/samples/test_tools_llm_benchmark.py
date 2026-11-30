@@ -6,6 +6,7 @@ import csv
 import json
 import pytest
 import shutil
+import subprocess  # nosec B404
 import sys
 import wave
 import numpy as np
@@ -1607,6 +1608,41 @@ class TestBenchmarkLLM:
         assert f"prompt nums: {num_samples}," in result.stdout
         # The logged input has the question and the image from the dataset
         assert f"Input text: {{'prompt': '{VLM_DATASET_QUESTION}', 'media': <PIL." in result.stdout
+
+    @pytest.mark.samples
+    @pytest.mark.parametrize(
+        "dataset_columns, repeated_role",
+        [
+            (["text=question", "text=answer"], "text"),
+            (["question", "text=answer"], "text"),
+            (["image=img", "question"], "image"),
+        ],
+    )
+    def test_python_tool_llm_benchmark_dataset_column_repeated_role(
+        self, text_dataset_dir, dataset_columns, repeated_role
+    ):
+        # --dataset_column is parsed before the model is loaded, so the run fails without a model
+        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
+        benchmark_py_command = [
+            sys.executable,
+            benchmark_script,
+            "-m",
+            "not_a_model",
+            "--dataset",
+            text_dataset_dir,
+            "--dataset_column",
+            *dataset_columns,
+        ]
+        result = subprocess.run(  # nosec B603
+            benchmark_py_command,
+            text=True,
+            encoding="utf-8",
+            stderr=subprocess.STDOUT,
+            stdout=subprocess.PIPE,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert f"--dataset_column sets the {repeated_role} column more than once" in result.stdout
 
     @pytest.mark.samples
     @pytest.mark.parametrize("download_test_content", ["cat.png"], indirect=True)
