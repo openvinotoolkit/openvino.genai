@@ -29,6 +29,50 @@ The user must provide:
   - `text-to-video`
   - `automatic-speech-recognition`
 
+Use `image-text-to-text` for every VLM, including VLMs with video input. The
+checker detects video input support from the model config files before export
+(see **Model kind**).
+
+## Model kind
+
+`scripts/detect_model_kind.py` classifies a model from its config files. It
+needs no exported IR, so run it on the HuggingFace model ID before export to
+learn the kind and the export task:
+
+```
+python3 .github/skills/model-checker/scripts/detect_model_kind.py <model_id_or_path>
+```
+
+For a HuggingFace model ID it downloads `config.json`,
+`preprocessor_config.json`, `processor_config.json` and
+`video_preprocessor_config.json` only, not the weights. A path to a local
+HuggingFace checkpoint or exported IR directory works too, since the export
+copies these files.
+
+| Kind        | Export task                 | Meaning                        | Detected from                                                                                                                                                                                                   |
+| ----------- | --------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `llm`       | `text-generation-with-past` | No vision input                | None of the evidence below                                                                                                                                                                                      |
+| `vlm-image` | `image-text-to-text`        | VLM with image input only      | `vision_config`, `mm_vision_tower`, `image_token_id` or `image_token_index` in `config.json`, `image_processor_type` in `preprocessor_config.json`, or an `image_processor` section in `processor_config.json` |
+| `vlm-video` | `image-text-to-text`        | VLM with image and video input | `video_token_id` or `video_token_index` in `config.json`, `video_preprocessor_config.json`, or a `video_processor` section in `processor_config.json`                                                          |
+
+The script prints the kind, the export task and the evidence it is based on. It
+reads config files only and does not load the model.
+
+Limits of the detection:
+
+- A model without vision input is reported as `llm`. The config files checked
+  do not tell text generation from embedding, reranking or speech models; use
+  the task the user gave for those.
+- A VLM with remote code may name its vision settings with keys the detector
+  does not know and be reported as `llm`. Check `config.json` before trusting
+  an `llm` result for a model the user calls a VLM.
+- A VLM whose processor feeds video frames through the image processor has no
+  video config files and is reported as `vlm-image`. If the upstream processor
+  accepts video, pass `--video-input on` to `check_model.py`.
+- `vlm-video` means the upstream model accepts video. GenAI may not implement
+  video input for it yet; then the WWB video pass fails at GenAI target
+  evaluation.
+
 ## Prerequisites
 
 Ensure the Python virtual environment is activated before running any commands.
@@ -69,9 +113,29 @@ When a previous run already passed some steps (e.g. export succeeded but inferen
 - `--skip-export` — reuse existing IR in `<work-dir>/model_ir` instead of re-exporting (avoids re-downloading weights). When `--model-id` is a local path, export is bypassed automatically and that directory is used directly instead of `<work-dir>/model_ir`.
 - `--skip-llm-bench` — skip the llm_bench inference test
 - `--skip-wwb` — skip the who-what-benchmark accuracy check
-- `--skip-wwb-ground-truth` — skip WWB ground-truth collection and reuse `<work-dir>/wwb/gt.csv`; useful when iterating on GenAI target evaluation after ground truth was already collected
+- `--skip-wwb-ground-truth` — skip WWB ground-truth collection and reuse `<work-dir>/wwb/gt.csv` (and `<work-dir>/wwb_video/gt.csv` for the video pass); useful when iterating on GenAI target evaluation after ground truth was already collected
 
 Do **not** use skip flags on the first run. Only use them when retrying after a targeted fix.
+
+#### Video input (`image-text-to-text` only)
+
+For `image-text-to-text` the script detects the model kind before export, from
+the config files of the HuggingFace model ID (or of the local directory), and
+logs `Detected model kind: ...`. For `vlm-video` it runs the WWB accuracy check
+twice:
+
+| Pass  | `wwb --model-type`  | Work directory         | Tool names (log file names)                                                          |
+| ----- | ------------------- | ---------------------- | ------------------------------------------------------------------------------------ |
+| image | `visual-text`       | `<work-dir>/wwb`       | `wwb_hf_ground_truth`, `wwb_optimum_target_eval`, `wwb_genai_target_eval`            |
+| video | `visual-video-text` | `<work-dir>/wwb_video` | `wwb_hf_ground_truth_video`, `wwb_optimum_target_eval_video`, `wwb_genai_target_eval_video` |
+
+`--video-input` overrides the detection: `on` always runs the video pass, `off`
+never runs it, `auto` (default) follows the detected kind. Use `on` / `off` only
+when the analysis of the upstream processor contradicts the detected kind, and
+report that you did.
+
+The WWB video pass extracts dataset videos into `./videos` in the current
+directory. Do not commit that directory.
 
 ### Step 2: Interpret Results
 
@@ -92,6 +156,10 @@ The script logs progress for each step and exits with code 0 (pass) or non-zero 
 
   Note: the WWB step is skipped automatically for `automatic-speech-recognition` (no WWB support).
 
+  For a `vlm-video` model both the image pass and the video pass must meet the
+  criteria above. A model is not validated for video when only the image pass
+  passed.
+
 **Log files:** each tool writes its own dedicated log; paths are printed during execution. When a step fails, read the corresponding log for the full traceback and context before drawing any conclusions.
 
 **work-dir:** work-dir is in current workspace, prefer to use tool calls to access logs and outputs instead of custom bash commands.
@@ -101,14 +169,16 @@ The script logs progress for each step and exits with code 0 (pass) or non-zero 
 Results format:
 
 - **Model**: `<model_id>` (`<task>`)
+- **Model kind** (`image-text-to-text` only): `vlm-image` / `vlm-video`, and whether it was detected or set by `--video-input`
 - **Validation**: PASSED / FAILED
 - **Performance** (if passed):
   - 1st token latency, 2nd token latency, throughput
-  - Optimum similarity / GenAI similarity (if applicable)
+  - Optimum similarity / GenAI similarity (if applicable); for `vlm-video` report image and video similarities separately
 - **Logs**: paths to export log, llm_bench log, WWB logs
 - **Failed step analysis** (if failed): summary of the failure and relevant log path for details
 
 ### Security
 
 - **NEVER** invoke `optimum-cli`, `wwb`, or `llm_bench` directly. Always go through `check_model.py`.
+- **NEVER** pass `--trust-remote-code` on your own. It makes `optimum-cli export` execute Python code from the model repository. Use it only when the export fails because the model needs custom code and the user has approved it for that model.
 - **NEVER** modify `model_id` — pass it exactly as provided by the user.

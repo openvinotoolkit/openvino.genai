@@ -15,6 +15,8 @@ import sys
 import time
 from pathlib import Path
 
+from detect_model_kind import VLM_VIDEO, detect_model_kind, fetch_config_files
+
 logger = logging.getLogger(__name__)
 
 FAIL_TAIL_LINES = 10  # Lines of output to show on failure (full output goes to per-step log file)
@@ -32,6 +34,8 @@ TASK_MAPPING = {
     "automatic-speech-recognition": ("speech_to_text", None),
 }
 
+VLM_TASK = "image-text-to-text"
+WWB_VIDEO_MODEL_TYPE = "visual-video-text"
 
 WWB_SIMILARITY_THRESHOLD = 0.95
 OV_RUNTIME_CONFIG_JSON = (
@@ -162,7 +166,7 @@ class ToolWrapper:
 
 
 class OptimumExportTool(ToolWrapper):
-    def __init__(self, model_id: str, task: str, model_dir: Path, work_dir: Path):
+    def __init__(self, model_id: str, task: str, model_dir: Path, work_dir: Path, trust_remote_code: bool = False):
         cmd = [
             "optimum-cli",
             "export",
@@ -175,6 +179,8 @@ class OptimumExportTool(ToolWrapper):
             "--weight-format",
             "fp32",
         ]
+        if trust_remote_code:
+            cmd.append("--trust-remote-code")
         super().__init__(name="optimum_export", commands_list=cmd, work_dir=work_dir)
 
 
@@ -262,7 +268,9 @@ def _validate_wwb_ground_truth_file(gt_data_path: Path) -> None:
 
 
 class HFWWBGroundTruthTool(ToolWrapper):
-    def __init__(self, model_id: str, task: str, work_dir: Path, num_samples: int, device: str):
+    def __init__(
+        self, model_id: str, task: str, work_dir: Path, num_samples: int, device: str, name_suffix: str = ""
+    ):
         cmd = [
             "wwb",
             "--base-model",
@@ -279,7 +287,7 @@ class HFWWBGroundTruthTool(ToolWrapper):
             "--torch-dtype",
             "fp32",  # Force f32 HF reference, to avoid precision related discrepancies
         ]
-        super().__init__(name="wwb_hf_ground_truth", commands_list=cmd, work_dir=work_dir)
+        super().__init__(name=f"wwb_hf_ground_truth{name_suffix}", commands_list=cmd, work_dir=work_dir)
 
     def _post_run_hook(self, result: subprocess.CompletedProcess) -> ToolResult:
         tool_result = super()._post_run_hook(result)
@@ -299,7 +307,9 @@ def parse_wwb_metrics_value(stdout: list[str]) -> float | None:
 
 
 class OptimumWWBTargetEvaluationTool(ToolWrapper):
-    def __init__(self, model_dir: Path, task: str, work_dir: Path, num_samples: int, device: str):
+    def __init__(
+        self, model_dir: Path, task: str, work_dir: Path, num_samples: int, device: str, name_suffix: str = ""
+    ):
         cmd = [
             "wwb",
             "--target-model",
@@ -317,7 +327,7 @@ class OptimumWWBTargetEvaluationTool(ToolWrapper):
             "--output",
             str(work_dir / "optimum"),
         ]
-        super().__init__(name="wwb_optimum_target_eval", commands_list=cmd, work_dir=work_dir)
+        super().__init__(name=f"wwb_optimum_target_eval{name_suffix}", commands_list=cmd, work_dir=work_dir)
 
     def _post_run_hook(self, result: subprocess.CompletedProcess) -> ToolResult:
         _log_csv_listing(self.logger_prefix, self.work_dir / "optimum")
@@ -348,7 +358,9 @@ class OptimumWWBTargetEvaluationTool(ToolWrapper):
 
 
 class GenAIWWBTargetEvaluationTool(ToolWrapper):
-    def __init__(self, model_dir: Path, task: str, work_dir: Path, num_samples: int, device: str):
+    def __init__(
+        self, model_dir: Path, task: str, work_dir: Path, num_samples: int, device: str, name_suffix: str = ""
+    ):
         cmd = [
             "wwb",
             "--target-model",
@@ -367,7 +379,7 @@ class GenAIWWBTargetEvaluationTool(ToolWrapper):
             "--output",
             str(work_dir / "genai"),
         ]
-        super().__init__(name="wwb_genai_target_eval", commands_list=cmd, work_dir=work_dir)
+        super().__init__(name=f"wwb_genai_target_eval{name_suffix}", commands_list=cmd, work_dir=work_dir)
 
     def _post_run_hook(self, result: subprocess.CompletedProcess) -> ToolResult:
         _log_csv_listing(self.logger_prefix, self.work_dir / "genai")
@@ -440,7 +452,9 @@ def _get_arguments() -> argparse.Namespace:
             f"  3. Accuracy check via who-what-benchmark (similarity threshold: {WWB_SIMILARITY_THRESHOLD}):\n"
             "       a. Generate ground truth with HuggingFace backend.\n"
             "       b. Evaluate with Optimum backend.\n"
-            "       c. Evaluate with GenAI backend."
+            "       c. Evaluate with GenAI backend.\n"
+            f"     For {VLM_TASK} models with video input, a-c are repeated with video inputs\n"
+            f"     (wwb --model-type {WWB_VIDEO_MODEL_TYPE})."
         ),
         epilog=(
             "Examples:\n"
@@ -489,10 +503,39 @@ def _get_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--skip-wwb-ground-truth",
         action="store_true",
-        help="Skip WWB ground-truth generation and reuse <work-dir>/wwb/gt.csv",
+        help="Skip WWB ground-truth generation and reuse <work-dir>/wwb/gt.csv "
+        "(and <work-dir>/wwb_video/gt.csv for the video pass)",
     )
     parser.add_argument("--num-samples", type=int, default=4, help="Number of WWB samples")
-    return parser.parse_args()
+    parser.add_argument(
+        "--video-input",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help=f"Run the additional WWB pass with video inputs for {VLM_TASK} models. "
+        "auto: detect video input support from the model config files before export",
+    )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Pass --trust-remote-code to optimum-cli export. It executes Python code from the model repository; "
+        "set it only for repositories the user trusts",
+    )
+    args = parser.parse_args()
+    if args.video_input != "auto" and args.task != VLM_TASK:
+        parser.error(f"--video-input {args.video_input} is supported for --task {VLM_TASK} only")
+    return args
+
+
+def _has_video_input(args: argparse.Namespace, config_dir: Path | None) -> bool:
+    """config_dir is None when the config files have to be fetched for the Hugging Face model ID."""
+    if args.task != VLM_TASK:
+        return False
+    if args.video_input != "auto":
+        logger.info("Video input: %s (set by --video-input)", args.video_input)
+        return args.video_input == "on"
+    model_kind = detect_model_kind(config_dir or fetch_config_files(args.model_id))
+    logger.info("Detected model kind: %s (%s)", model_kind.kind, "; ".join(model_kind.evidence))
+    return model_kind.kind == VLM_VIDEO
 
 
 def main():
@@ -508,7 +551,8 @@ def main():
 
     # Detect local model path: auto-skip export and use it as model_dir
     model_path = Path(args.model_id)
-    if model_path.is_dir() and not _is_huggingface_model_id(args.model_id):
+    is_local_model = model_path.is_dir() and not _is_huggingface_model_id(args.model_id)
+    if is_local_model:
         model_dir = model_path.resolve()
         args.skip_export = True
         logger.info("Local model path detected: %s. Skipping export.", model_dir)
@@ -517,12 +561,16 @@ def main():
 
     log_header(args, bench_task, wwb_task, work_dir, log_file)
 
+    has_video_input = _has_video_input(args, model_dir if is_local_model else None)
+
     # Step 1: Export
     if args.skip_export:
         logger.info("Skipping model export. Reusing existing IR: %s", model_dir)
     else:
         optimum_export_work_dir = work_dir / "optimum_export"
-        result = OptimumExportTool(args.model_id, args.task, model_dir, optimum_export_work_dir).run()
+        result = OptimumExportTool(
+            args.model_id, args.task, model_dir, optimum_export_work_dir, args.trust_remote_code
+        ).run()
         result.raise_if_failed()
 
     tools_results = ToolResultCollector()
@@ -539,28 +587,34 @@ def main():
         tools_results.add_result(optimum_llm_bench_result)
 
     # Step 3: WWB accuracy
+    wwb_passes = []  # (wwb --model-type, work sub-directory, tool name suffix)
     if args.skip_wwb or wwb_task is None:
         logger.info("Skipping wwb accuracy check")
     else:
-        wwb_work_dir = work_dir / "wwb"
+        wwb_passes.append((wwb_task, "wwb", ""))
+        if has_video_input:
+            wwb_passes.append((WWB_VIDEO_MODEL_TYPE, "wwb_video", "_video"))
+
+    for wwb_model_type, wwb_subdir, name_suffix in wwb_passes:
+        wwb_work_dir = work_dir / wwb_subdir
         wwb_gt_data_path = wwb_work_dir / "gt.csv"
         if args.skip_wwb_ground_truth:
             _validate_wwb_ground_truth_file(wwb_gt_data_path)
             logger.info("Skipping WWB ground-truth generation. Reusing existing GT data: %s", wwb_gt_data_path)
-            _log_csv_listing("[wwb_hf_ground_truth]", wwb_work_dir)
+            _log_csv_listing(f"[wwb_hf_ground_truth{name_suffix}]", wwb_work_dir)
         else:
             hf_gt_result = HFWWBGroundTruthTool(
-                args.model_id, wwb_task, wwb_work_dir, args.num_samples, args.device
+                args.model_id, wwb_model_type, wwb_work_dir, args.num_samples, args.device, name_suffix
             ).run()
             tools_results.add_result(hf_gt_result)
 
         optimum_result = OptimumWWBTargetEvaluationTool(
-            model_dir, wwb_task, wwb_work_dir, args.num_samples, args.device
+            model_dir, wwb_model_type, wwb_work_dir, args.num_samples, args.device, name_suffix
         ).run()
         tools_results.add_result(optimum_result)
 
         genai_result = GenAIWWBTargetEvaluationTool(
-            model_dir, wwb_task, wwb_work_dir, args.num_samples, args.device
+            model_dir, wwb_model_type, wwb_work_dir, args.num_samples, args.device, name_suffix
         ).run()
         tools_results.add_result(genai_result)
 
