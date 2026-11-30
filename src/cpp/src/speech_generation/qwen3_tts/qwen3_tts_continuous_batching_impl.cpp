@@ -248,6 +248,12 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
     size_t max_new_tokens = generation_config.get_max_new_tokens();
     if (max_new_tokens == SIZE_MAX) {
         max_new_tokens = 2048;
+        OPENVINO_ASSERT(generation_config.min_new_tokens <= max_new_tokens,
+                        "min_new_tokens (",
+                        generation_config.min_new_tokens,
+                        ") must be less than or equal to the default max_new_tokens (",
+                        max_new_tokens,
+                        ")");
     }
     if (max_new_tokens > 0) {
         --max_new_tokens;
