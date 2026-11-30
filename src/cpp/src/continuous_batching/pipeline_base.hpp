@@ -109,7 +109,7 @@ protected:
                                      const std::vector<std::vector<ov::Tensor>>& audios,
                                      const std::vector<GenerationConfig>& sampling_params,
                                      const StreamerVariant& streamer,
-                                     std::shared_ptr<OmniStreamerBase> omni_streamer);
+                                     std::shared_ptr<OmniStreamerBase> omni_streamer = nullptr);
 
     VLMGenerationOutput generate_vlm(const std::vector<ChatHistory>& histories,
                                      const std::vector<std::vector<ov::Tensor>>& images,
@@ -118,7 +118,7 @@ protected:
                                      const std::vector<std::vector<ov::Tensor>>& audios,
                                      const std::vector<GenerationConfig>& sampling_params,
                                      const StreamerVariant& streamer,
-                                     std::shared_ptr<OmniStreamerBase> omni_streamer);
+                                     std::shared_ptr<OmniStreamerBase> omni_streamer = nullptr);
 public:
     GenerationConfig get_config() const;
     void set_config(const GenerationConfig& config);
