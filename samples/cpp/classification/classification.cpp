@@ -12,7 +12,13 @@
 #include "openvino/genai/classification/classification_pipeline.hpp"
 
 // DIAG (temporary, do not merge): locate the Windows-only crash of this sample.
-#define DIAG(message) (std::cerr << "DIAG " << message << std::endl)
+// The diagnostics are printed to stderr only when CLS_DIAG is set: tests compare the sample output.
+#define DIAG(message)                                          \
+    do {                                                       \
+        if (diag_env("CLS_DIAG")) {                            \
+            std::cerr << "DIAG " << message << std::endl;      \
+        }                                                      \
+    } while (false)
 
 #ifdef _WIN32
 #include <windows.h>
@@ -101,8 +107,18 @@ void print_modules() {
 }
 }  // namespace
 
-#define DIAG_SETUP() SetUnhandledExceptionFilter(crash_filter)
-#define DIAG_MODULES() print_modules()
+#define DIAG_SETUP()                                  \
+    do {                                              \
+        if (diag_env("CLS_DIAG")) {                   \
+            SetUnhandledExceptionFilter(crash_filter); \
+        }                                             \
+    } while (false)
+#define DIAG_MODULES()                \
+    do {                              \
+        if (diag_env("CLS_DIAG")) {   \
+            print_modules();          \
+        }                             \
+    } while (false)
 #else
 namespace {
 bool diag_env(const char* name) {
@@ -110,8 +126,8 @@ bool diag_env(const char* name) {
 }
 }  // namespace
 
-#define DIAG_SETUP()
-#define DIAG_MODULES()
+#define DIAG_SETUP() static_cast<void>(0)
+#define DIAG_MODULES() static_cast<void>(0)
 #endif
 
 int main(int argc, char* argv[]) try {

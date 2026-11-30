@@ -24,11 +24,15 @@ def test_sample_classification(convert_model, generate_test_content, with_image)
 
     cpp_sample = SAMPLES_CPP_DIR / "classification"
     if with_image:
-        # DIAG (temporary, do not merge): the [H, W, 3] variant is logged by run_sample and not asserted.
-        try:
-            run_sample([cpp_sample, convert_model, prompt, *images], env={**os.environ, "CLS_DIAG_IMAGE_3D": "1"})
-        except subprocess.CalledProcessError:
-            pass
+        # DIAG (temporary, do not merge): the runs with diagnostics are logged by run_sample and not asserted.
+        # The asserted run below reports a crash of the sample.
+        for extra_env in ({}, {"CLS_DIAG_IMAGE_3D": "1"}):
+            try:
+                run_sample(
+                    [cpp_sample, convert_model, prompt, *images], env={**os.environ, "CLS_DIAG": "1", **extra_env}
+                )
+            except subprocess.CalledProcessError:
+                pass
     cpp_result = run_sample([cpp_sample, convert_model, prompt, *images])
 
     assert py_result.stdout, "The sample must print label scores"
