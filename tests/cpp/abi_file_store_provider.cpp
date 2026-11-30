@@ -1,7 +1,7 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "continuous_batching/cache/abi_file_store_provider.hpp"
+#include "abi_file_store_provider.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -422,7 +422,3 @@ const OvKVCacheStoreModuleInfo* get_file_store_provider_module_info() {
 }
 
 }  // namespace ov::genai
-
-extern "C" OV_KVCACHE_STORE_PLUGIN_EXPORT const OvKVCacheStoreModuleInfo* ov_pipeline_query_kvcache_store_providers(void) {
-    return ov::genai::get_file_store_provider_module_info();
-}

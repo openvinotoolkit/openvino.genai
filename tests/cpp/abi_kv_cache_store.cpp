@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-#include "continuous_batching/cache/abi_file_store_provider.hpp"
+#include "abi_file_store_provider.hpp"
 #include "continuous_batching/cache/abi_kv_cache_store.hpp"
 #include "openvino/core/except.hpp"
 

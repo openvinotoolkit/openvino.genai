@@ -27,31 +27,6 @@ inline std::optional<std::string> find_plugin_library(const char* env_name,
     return std::nullopt;
 }
 
-/// openvino_genai's own shared library, which exports the store ABI entry symbol as well (abi_file_store_provider.cpp).
-inline std::optional<std::string> find_self_as_plugin_library() {
-    return find_plugin_library("KV_CACHE_STORE_SELF_PLUGIN",
-#ifdef _WIN32
-                               {
-                                   "../../openvino_genai/openvino_genai.dll",
-                                   "../openvino_genai/openvino_genai.dll",
-                                   "openvino_genai/openvino_genai.dll",
-                               }
-#elif defined(__APPLE__)
-                               {
-                                   "../../openvino_genai/libopenvino_genai.dylib",
-                                   "../openvino_genai/libopenvino_genai.dylib",
-                                   "openvino_genai/libopenvino_genai.dylib",
-                               }
-#else
-                               {
-                                   "../../openvino_genai/libopenvino_genai.so",
-                                   "../openvino_genai/libopenvino_genai.so",
-                                   "openvino_genai/libopenvino_genai.so",
-                               }
-#endif
-    );
-}
-
 /// The standalone plugin of samples/c/kv_cache_store_plugin, which is built only with ENABLE_SAMPLES.
 inline std::optional<std::string> find_sample_plugin_library() {
     return find_plugin_library("KV_CACHE_STORE_SAMPLE_PLUGIN",

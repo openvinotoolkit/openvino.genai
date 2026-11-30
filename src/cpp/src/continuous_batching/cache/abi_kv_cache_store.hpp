@@ -39,8 +39,7 @@ struct AbiStoreInstance {
  * @brief IKVCacheStore adapter around an ABI store instance.
  *
  * Wraps an (OvKVCacheStoreVTable*, void* store) pair obtained from a provider's `open()` - a dynamically loaded
- * third-party plugin, or the in-tree reference provider (AbiFileStoreProvider) that the tests drive - so it can be
- * used anywhere an IKVCacheStore is expected. Computes and verifies its own
+ * third-party plugin - so it can be used anywhere an IKVCacheStore is expected. Computes and verifies its own
  * witness (a content hash of the payload bytes seeded with the requested key) on every write/read,
  * so a store that returns a different but internally-consistent block for the requested key is
  * caught, not just bit-level corruption: the ABI's witness is host-defined and host-verified,

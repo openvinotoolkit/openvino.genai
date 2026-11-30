@@ -95,7 +95,6 @@ void expect_store_is_usable(IKVCacheStore& store) {
 }
 
 using ov::genai::test::find_sample_plugin_library;
-using ov::genai::test::find_self_as_plugin_library;
 
 }  // namespace
 
@@ -122,22 +121,6 @@ TEST(TestStoreRegistry, LibraryMissingTheEntrySymbolThrows) {
 }
 #endif
 
-TEST(TestStoreRegistry, LoadsAndUsesAGenuinelySeparateDynamicallyLoadedPlugin) {
-    const std::optional<std::string> library_path = find_self_as_plugin_library();
-    if (!library_path.has_value()) {
-        GTEST_SKIP() << "Could not locate openvino_genai's own shared library next to the test binary";
-    }
-
-    OffloadSettings config = make_config();
-    config.store_library_path = *library_path;
-    config.store_provider_name = "file";
-
-    auto store = open_kv_cache_store(make_layout(), config, "CPU", "kv");
-    ASSERT_NE(store, nullptr);
-    ASSERT_TRUE(is_plugin(*store));
-    expect_store_is_usable(*store);
-}
-
 TEST(TestStoreRegistry, LoadsAndUsesTheStandaloneSampleThirdPartyPlugin) {
     const std::optional<std::string> library_path = find_sample_plugin_library();
     if (!library_path.has_value()) {
@@ -154,8 +137,8 @@ TEST(TestStoreRegistry, LoadsAndUsesTheStandaloneSampleThirdPartyPlugin) {
     expect_store_is_usable(*store);
 }
 
-// The sample plugin implements `on_restore_finish` and prints what the host tells it; a provider without it takes none.
-TEST(TestStoreRegistry, SampleThirdPartyPluginTakesRestoreReportsAndTheFileProviderDoesNot) {
+// The sample plugin implements `on_restore_finish` and prints what the host tells it.
+TEST(TestStoreRegistry, SampleThirdPartyPluginTakesRestoreReports) {
     const std::optional<std::string> library_path = find_sample_plugin_library();
     if (!library_path.has_value()) {
         GTEST_SKIP() << "samples/c/kv_cache_store_plugin was not built (requires -DENABLE_SAMPLES=ON)";
@@ -175,18 +158,6 @@ TEST(TestStoreRegistry, SampleThirdPartyPluginTakesRestoreReportsAndTheFileProvi
     EXPECT_TRUE(taken);
     EXPECT_NE(output.find("sample: restore prompt=16384 device_hit=1024 store_hit=4096 reused=5000"), std::string::npos)
         << output;
-
-    const std::optional<std::string> self_path = find_self_as_plugin_library();
-    if (!self_path.has_value()) {
-        return;
-    }
-    OffloadSettings file_config = make_config();
-    file_config.store_library_path = *self_path;
-    file_config.store_provider_name = "file";
-    auto file_store = open_kv_cache_store(make_layout(), file_config, "CPU", "kv");
-    ASSERT_NE(file_store, nullptr);
-    ASSERT_TRUE(is_plugin(*file_store));
-    EXPECT_FALSE(file_store->report_restore_stats(RestoreStats{1, 0, 0, 0}));
 }
 
 // The ABI opens one store per namespace, so blocks of different groups must not be counted together.
