@@ -9,6 +9,32 @@
 
 namespace ov::genai {
 
+namespace {
+
+std::string patch_qwen4_chat_template(const std::string& chat_template) {
+    const std::string pending_sort = "{%- set order.pending = order.pending | sort(attribute='position') -%}";
+    const std::string replacement =
+        "{%- set order.sorted_pending = [] -%}"
+        "{%- for call_id in order.call_ids -%}"
+        "{%-     set position = loop.index0 -%}"
+        "{%-     for item in order.pending -%}"
+        "{%-         if item.position == position -%}"
+        "{%-             set order.sorted_pending = order.sorted_pending + [item] -%}"
+        "{%-         endif -%}"
+        "{%-     endfor -%}"
+        "{%- endfor -%}"
+        "{%- set order.pending = order.sorted_pending -%}";
+    std::string patched = utils::patch_chat_template_undefined_tests(chat_template);
+    size_t position = 0;
+    while ((position = patched.find(pending_sort, position)) != std::string::npos) {
+        patched.replace(position, pending_sort.size(), replacement);
+        position += replacement.size();
+    }
+    return patched;
+}
+
+}  // namespace
+
 InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(
     const VLMConfig& vlm_config,
     const std::filesystem::path& model_dir,
@@ -16,6 +42,7 @@ InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(
     const std::string& device,
     const ov::AnyMap device_config
 ) : InputsEmbedderQwen3_5(vlm_config, model_dir, tokenizer, device, device_config) {
+    set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
     const std::filesystem::path ngram_embeddings_model_path = model_dir / "openvino_ngram_embeddings_model.xml";
 
     m_has_ngram_embeddings = std::filesystem::exists(ngram_embeddings_model_path);
@@ -39,6 +66,7 @@ InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(
     const std::string& device,
     const ov::AnyMap device_config
 ) : InputsEmbedderQwen3_5(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
+    set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
     auto ngram_embeddings_it = models_map.find("ngram_embeddings");
 
     m_has_ngram_embeddings =  ngram_embeddings_it != models_map.end();
