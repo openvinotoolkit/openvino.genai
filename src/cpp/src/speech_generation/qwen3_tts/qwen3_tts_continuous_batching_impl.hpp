@@ -4,7 +4,6 @@
 #pragma once
 
 #include <mutex>
-#include <random>
 #include <chrono>
 #include <map>
 #include <unordered_map>
@@ -64,7 +63,6 @@ private:
         SpeechGenerationConfig generation_config;
         std::chrono::steady_clock::time_point start_time;
         MicroSeconds tokenization_duration{0};
-        std::mt19937 rng;
         ov::Tensor speaker_embedding;
         ov::Tensor tts_pad;
         ov::Tensor trailing_text_hidden;

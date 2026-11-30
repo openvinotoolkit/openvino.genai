@@ -272,6 +272,7 @@ public:
 
     void clear_request_info(uint64_t request_id);
 
+    std::mt19937& get_request_rng(uint64_t request_id);
     LogitProcessor& get_logit_processor(uint64_t request_id);
     void create_logit_processor(uint64_t request_id, const GenerationConfig& sampling_parameters, const TokenIds& prompt);
 

@@ -1998,6 +1998,10 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
     return sampler_output;
 }
 
+std::mt19937& Sampler::get_request_rng(uint64_t request_id) {
+    return m_request_contexts.at(request_id).rng_engine;
+}
+
 LogitProcessor& Sampler::get_logit_processor(uint64_t request_id) {
     OPENVINO_ASSERT(m_request_contexts.count(request_id));
     return m_request_contexts.at(request_id).logit_processor;
