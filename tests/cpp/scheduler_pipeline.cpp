@@ -17,6 +17,7 @@
 #include "sequence_group.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
+#include "continuous_batching/speculation_hook.hpp"
 #include "continuous_batching/cache/cache_orchestrator.hpp"
 #include "helper.hpp"
 #include "scheduler_test_utils.hpp"
@@ -113,6 +114,16 @@ protected:
 
 class CBNotificationOrderingTest : public testing::Test, public ContinuousBatchingPipeline {
 protected:
+    class ProposingSpeculationHook : public ISpeculationHook {
+    public:
+        void on_validated(const SequenceGroup::Ptr&, const SamplerOutput::ValidatedWindow&) override {}
+
+        std::vector<int64_t> propose_candidates(const SequenceGroup::Ptr&, const Sequence::Ptr&, size_t) override {
+            // The model always samples 7, so candidate 6 is rejected and the published delta stays {7}.
+            return {6};
+        }
+    };
+
     class PipelineTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
     public:
         explicit PipelineTestInstance(size_t max_num_batched_tokens = 8) {
@@ -138,9 +149,11 @@ protected:
             add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
             add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
             add_input("max_context_len", ov::element::i32, ov::PartialShape{});
-            const auto logits = ov::op::v0::Constant::create(ov::element::f32,
-                                                             ov::Shape{1, 1, 8},
-                                                             std::vector<float>{0, 0, 0, 0, 0, 0, 0, 1});
+            // A validation window forwards 1 + num_assistant_tokens (2) tokens, each reading its own row.
+            const auto logits = ov::op::v0::Constant::create(
+                ov::element::f32,
+                ov::Shape{3, 1, 8},
+                std::vector<float>{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1});
             logits->output(0).get_tensor().set_names({"logits"});
             const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
             ov::InferRequest request = ov::Core().compile_model(model, "CPU").create_infer_request();
@@ -162,44 +175,45 @@ protected:
             return std::make_shared<GenerationHandleImpl>(request->get_generation_stream(), config);
         }
 
-        void fail_at_candidate_commit() {
-            m_candidate_failure = std::make_exception_ptr(std::runtime_error("injected candidate commit failure"));
+        // Validation mode is enabled only here, so the tests without candidates keep the plain decode path.
+        void install_speculation_hook(std::shared_ptr<ISpeculationHook> hook) {
+            m_is_validation_mode_enabled = true;
+            set_speculation_hook(std::move(hook));
         }
 
-        bool output_was_visible_at_candidate_commit() const {
-            return m_output_was_visible_at_candidate_commit;
+        void fail_at_checkpoint_commit() {
+            m_checkpoint_commit_failure =
+                std::make_exception_ptr(std::runtime_error("injected checkpoint commit failure"));
         }
 
-        size_t processed_tokens_at_candidate_commit() const {
-            return m_processed_tokens_at_candidate_commit;
+        bool output_was_visible_at_checkpoint_commit() const {
+            return m_output_was_visible_at_checkpoint_commit;
         }
 
-        void discard_appended_candidates() {
-            m_observed_request->get_sequences().front()->remove_last_tokens(2);
+        size_t processed_tokens_at_checkpoint_commit() const {
+            return m_processed_tokens_at_checkpoint_commit;
         }
 
-        const std::exception_ptr& get_candidate_failure() const {
-            return m_candidate_failure;
+        const std::exception_ptr& get_checkpoint_commit_failure() const {
+            return m_checkpoint_commit_failure;
         }
 
     protected:
-        void generate_candidates_for_prompt_lookup() override {
-            m_output_was_visible_at_candidate_commit = m_observed_request->get_generation_stream()->can_read();
-            m_processed_tokens_at_candidate_commit = m_observed_request->get_num_processed_tokens();
-            if (m_candidate_failure) {
-                std::rethrow_exception(m_candidate_failure);
+        void _commit_linear_attention_checkpoint_transactions(ContinuousBatchingScheduler::Output& scheduler_output,
+                                                              const SamplerOutput& sampler_output) override {
+            m_output_was_visible_at_checkpoint_commit = m_observed_request->get_generation_stream()->can_read();
+            m_processed_tokens_at_checkpoint_commit = m_observed_request->get_num_processed_tokens();
+            if (m_checkpoint_commit_failure) {
+                std::rethrow_exception(m_checkpoint_commit_failure);
             }
-            for (const Sequence::Ptr& sequence : m_observed_request->get_running_sequences()) {
-                sequence->append_token(6, 0.0f);
-                sequence->append_token(-1, 0.0f);
-            }
+            ContinuousBatchingImpl::_commit_linear_attention_checkpoint_transactions(scheduler_output, sampler_output);
         }
 
     private:
         SequenceGroup::Ptr m_observed_request;
-        std::exception_ptr m_candidate_failure;
-        bool m_output_was_visible_at_candidate_commit = false;
-        size_t m_processed_tokens_at_candidate_commit = 0;
+        std::exception_ptr m_checkpoint_commit_failure;
+        bool m_output_was_visible_at_checkpoint_commit = false;
+        size_t m_processed_tokens_at_checkpoint_commit = 0;
     };
 };
 
@@ -348,7 +362,7 @@ protected:
     };
 };
 
-TEST_F(CBNotificationOrderingTest, CandidateFailurePublishesNoGeneratedOutputAndPreservesException) {
+TEST_F(CBNotificationOrderingTest, CheckpointCommitFailurePublishesNoGeneratedOutputAndPreservesException) {
     for (const size_t max_new_tokens : {0, 1, 2, 3}) {
         SCOPED_TRACE(max_new_tokens);
         PipelineTestInstance pipeline;
@@ -359,7 +373,7 @@ TEST_F(CBNotificationOrderingTest, CandidateFailurePublishesNoGeneratedOutputAnd
             config.stop_token_ids = {7};
         }
         GenerationHandle handle = pipeline.add_test_request(0, {1}, config);
-        pipeline.fail_at_candidate_commit();
+        pipeline.fail_at_checkpoint_commit();
 
         std::exception_ptr step_failure;
         try {
@@ -368,8 +382,8 @@ TEST_F(CBNotificationOrderingTest, CandidateFailurePublishesNoGeneratedOutputAnd
             step_failure = std::current_exception();
         }
 
-        expect_same_exception(step_failure, pipeline.get_candidate_failure());
-        EXPECT_FALSE(pipeline.output_was_visible_at_candidate_commit());
+        expect_same_exception(step_failure, pipeline.get_checkpoint_commit_failure());
+        EXPECT_FALSE(pipeline.output_was_visible_at_checkpoint_commit());
         EXPECT_EQ(handle->get_status(), GenerationStatus::FAILED);
         std::exception_ptr reader_failure;
         try {
@@ -377,7 +391,7 @@ TEST_F(CBNotificationOrderingTest, CandidateFailurePublishesNoGeneratedOutputAnd
         } catch (...) {
             reader_failure = std::current_exception();
         }
-        expect_same_exception(reader_failure, pipeline.get_candidate_failure());
+        expect_same_exception(reader_failure, pipeline.get_checkpoint_commit_failure());
     }
 }
 
@@ -433,20 +447,21 @@ TEST_F(CBLinearAttentionFailureGateTest,
     expect_same_exception(reuse_failure, pipeline.transaction_failure());
 }
 
-TEST_F(CBNotificationOrderingTest, SuccessfulStepPublishesGeneratedAndTerminalOutputAfterCandidateCommit) {
+TEST_F(CBNotificationOrderingTest, SuccessfulStepPublishesGeneratedAndTerminalOutputAfterCheckpointCommit) {
     PipelineTestInstance streaming_pipeline;
+    streaming_pipeline.install_speculation_hook(std::make_shared<ProposingSpeculationHook>());
     GenerationConfig streaming_config = utils::get_greedy_config();
     streaming_config.max_new_tokens = 3;
+    streaming_config.num_assistant_tokens = 2;
     GenerationHandle streaming_handle = streaming_pipeline.add_test_request(0, {1}, streaming_config);
 
     streaming_pipeline.step();
 
-    EXPECT_FALSE(streaming_pipeline.output_was_visible_at_candidate_commit());
+    EXPECT_FALSE(streaming_pipeline.output_was_visible_at_checkpoint_commit());
     ASSERT_TRUE(streaming_handle->can_read());
     EXPECT_EQ(streaming_handle->read().at(0).generated_ids, TokenIds({7}));
     EXPECT_EQ(streaming_handle->get_status(), GenerationStatus::RUNNING);
 
-    streaming_pipeline.discard_appended_candidates();
     streaming_pipeline.step();
 
     ASSERT_TRUE(streaming_handle->can_read());
@@ -454,13 +469,15 @@ TEST_F(CBNotificationOrderingTest, SuccessfulStepPublishesGeneratedAndTerminalOu
     EXPECT_EQ(streaming_handle->get_status(), GenerationStatus::RUNNING);
 
     PipelineTestInstance terminal_pipeline;
+    terminal_pipeline.install_speculation_hook(std::make_shared<ProposingSpeculationHook>());
     GenerationConfig terminal_config = utils::get_greedy_config();
     terminal_config.max_new_tokens = 1;
+    terminal_config.num_assistant_tokens = 2;
     GenerationHandle terminal_handle = terminal_pipeline.add_test_request(1, {1}, terminal_config);
 
     terminal_pipeline.step();
 
-    EXPECT_FALSE(terminal_pipeline.output_was_visible_at_candidate_commit());
+    EXPECT_FALSE(terminal_pipeline.output_was_visible_at_checkpoint_commit());
     ASSERT_TRUE(terminal_handle->can_read());
     EXPECT_EQ(terminal_handle->read().at(0).generated_ids, TokenIds({7}));
     EXPECT_EQ(terminal_handle->get_status(), GenerationStatus::FINISHED);
@@ -475,16 +492,16 @@ TEST_F(CBNotificationOrderingTest, ChunkedEchoUsesRangeCapturedBeforeProcessedCo
 
     pipeline.step();
 
-    EXPECT_FALSE(pipeline.output_was_visible_at_candidate_commit());
-    EXPECT_EQ(pipeline.processed_tokens_at_candidate_commit(), 1);
+    EXPECT_FALSE(pipeline.output_was_visible_at_checkpoint_commit());
+    EXPECT_EQ(pipeline.processed_tokens_at_checkpoint_commit(), 1);
     ASSERT_TRUE(handle->can_read());
     EXPECT_EQ(handle->read().at(0).generated_ids, TokenIds({4}));
     EXPECT_EQ(handle->get_status(), GenerationStatus::RUNNING);
 
     pipeline.step();
 
-    EXPECT_FALSE(pipeline.output_was_visible_at_candidate_commit());
-    EXPECT_EQ(pipeline.processed_tokens_at_candidate_commit(), 2);
+    EXPECT_FALSE(pipeline.output_was_visible_at_checkpoint_commit());
+    EXPECT_EQ(pipeline.processed_tokens_at_checkpoint_commit(), 2);
     ASSERT_TRUE(handle->can_read());
     EXPECT_EQ(handle->read().at(0).generated_ids, TokenIds({5}));
     EXPECT_EQ(handle->get_status(), GenerationStatus::FINISHED);
