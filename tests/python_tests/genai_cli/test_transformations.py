@@ -105,7 +105,7 @@ def test_compile_transformations(profiled_export, monkeypatch, attention_backend
     import platform
 
     if attention_backend == "PA" and sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
-        # CPU PagedAttention requires SVE, unavailable on Apple Silicon"
+        # Exclude PA transformations, due to bug CVS-194249
         expected_transformations[model_type].pop("RMSFusion")
         expected_transformations[model_type].pop("StatefulSDPAFusion")
         expected_transformations[model_type].pop("CausalMaskPreprocessFusion")
