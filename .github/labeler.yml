@@ -218,6 +218,7 @@
 
 'category: prompt lookup':
 - 'src/cpp/src/prompt_lookup/**/*'
+- 'tests/python_tests/test_prompt_lookup.py'
 
 'category: continuous batching':
 - 'src/cpp/include/openvino/genai/cache_eviction.hpp'
@@ -229,6 +230,7 @@
 - 'tools/continuous_batching/**/*'
 - 'tools/cacheviz/**/*'
 - 'tests/python_tests/test_continuous_batching.py'
+- 'tests/python_tests/test_prompt_lookup.py'
 - 'tests/python_tests/test_sparse_prefill.py'
 - 'tests/python_tests/test_kv_cache_eviction/**/*'
 - 'tests/cpp/data/**/*'
