@@ -341,7 +341,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
              const StreamerVariant& streamer,
              std::shared_ptr<OmniStreamerBase> omni_streamer) {
     return generate_vlm(prompts, images_vector, videos_vector, videos_metadata_vector, audios_vector,
-                        sampling_params, streamer, omni_streamer).results;
+                        sampling_params, streamer, std::move(omni_streamer)).results;
 }
 
 ContinuousBatchingPipeline::IContinuousBatchingPipeline::VLMGenerationOutput
@@ -353,7 +353,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_vlm(
              const std::vector<std::vector<ov::Tensor>>& audios_vector,
              const std::vector<GenerationConfig>& sampling_params,
              const StreamerVariant& streamer,
-            std::shared_ptr<OmniStreamerBase> omni_streamer) {
+             std::shared_ptr<OmniStreamerBase> omni_streamer) {
     PendingOmniStreamerGuard bridge_guard{omni_streamer};
     auto generate_start_time = std::chrono::steady_clock::now();
     OPENVINO_ASSERT(m_model_input_type == ModelInputType::EMBEDDINGS);
@@ -705,7 +705,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     std::shared_ptr<OmniStreamerBase> omni_streamer
 ) {
     return generate_vlm(histories, images_vector, videos_vector, videos_metadata_vector, audios_vector,
-                        sampling_params, streamer, omni_streamer).results;
+                        sampling_params, streamer, std::move(omni_streamer)).results;
 }
 
 ContinuousBatchingPipeline::IContinuousBatchingPipeline::VLMGenerationOutput

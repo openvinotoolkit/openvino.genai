@@ -101,7 +101,7 @@ void patch_gemma4_chat_template(const std::filesystem::path& models_path, ov::ge
         return;
     }
     ov::genai::Tokenizer tokenizer = pipeline.get_tokenizer();
-    ov::genai::utils::patch_chat_template_multiline_strings(tokenizer);
+    ov::genai::set_chat_template_patcher(tokenizer, ov::genai::utils::patch_chat_template_multiline_strings);
 }
 
 // This is a decorator function that wraps a generation callable to apply parsers and reset them before generation if needed.
