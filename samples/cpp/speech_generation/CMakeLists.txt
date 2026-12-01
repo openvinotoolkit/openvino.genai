@@ -40,7 +40,7 @@ foreach(sample_target IN LISTS speech_generation_samples)
     set_target_properties(${sample_target} PROPERTIES
         # Ensure out of box LC_RPATH on macOS with SIP
         INSTALL_RPATH_USE_LINK_PATH ON)
-    target_compile_features(${sample_target} PRIVATE cxx_std_17)
+    target_compile_features(${sample_target} PRIVATE cxx_std_20)
 endforeach()
 
 if(WIN32)
