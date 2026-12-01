@@ -921,6 +921,7 @@ def test_sensevoice_npu_splits_audio_longer_than_30_seconds():
     stopped = npu_pipe.generate(long_audio, streamer=lambda _: True)
     assert len(stopped.perf_metrics.asr_raw_metrics.encode_inference_durations) == 1
 
+
 @pytest.mark.parametrize(
     "pipelines_fixture",
     get_model_pipeline_pair_params([("openai/whisper-tiny", PipelineType.ASR)]),
