@@ -9,7 +9,8 @@ from typing import Optional, Tuple
 import llm_bench_utils.model_utils as model_utils
 from llm_bench_utils.config_class import (
     USE_CASES,
-    UseCaseImageGen
+    UseCaseImageGen,
+    UseCaseVideoGen,
 )
 
 KNOWN_FRAMEWORKS = ['pytorch', 'ov', 'dldt']
@@ -35,6 +36,9 @@ DIFFUSERS_PIPELINE_TYPES = {
     "QwenImage21Pipeline",
     "ZImagePipeline",
 }
+
+IMAGE_GEN_TASKS = set(UseCaseImageGen.TASK.keys()) | {v["name"] for v in UseCaseImageGen.TASK.values()}
+VIDEO_GEN_TASKS = set(UseCaseVideoGen.TASK.keys()) | {v["name"] for v in UseCaseVideoGen.TASK.values()}
 
 
 # --- 2. Helper function to reduce repetition (DRY Principle) ---
@@ -65,8 +69,10 @@ def get_model_name(model_path: Path, task: Optional[str] = None) -> Tuple[Option
     # Determine possible use cases based on task
     possible_use_cases = sum(USE_CASES.values(), [])
     if task:
-        if task in UseCaseImageGen.TASK:
+        if task in IMAGE_GEN_TASKS:
             possible_use_cases = USE_CASES.get("image_gen", [])
+        elif task in VIDEO_GEN_TASKS:
+            possible_use_cases = USE_CASES.get("video_gen", [])
         else:
             possible_use_cases = USE_CASES.get(task, [])
 
@@ -105,8 +111,10 @@ def normalize_model_ids(model_ids_list):
 def get_use_case_by_model_id(model_id, task=None):
     possible_use_cases = sum(list(USE_CASES.values()), [])
     if task:
-        if task in list(UseCaseImageGen.TASK.keys()):
+        if task in IMAGE_GEN_TASKS:
             possible_use_cases = USE_CASES["image_gen"]
+        elif task in VIDEO_GEN_TASKS:
+            possible_use_cases = USE_CASES["video_gen"]
         else:
             possible_use_cases = USE_CASES[task]
     model_use_case, model_type = None, None
