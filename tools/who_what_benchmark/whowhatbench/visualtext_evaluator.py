@@ -16,6 +16,8 @@ from .text_evaluator import TextEvaluator, PROMPTS_FILE, LONG_PROMPTS_FILE
 from .utils import (
     OMNI_MODEL_TYPES,
     get_ignore_parameters_flag,
+    parquet_generate_tables,
+    patched_parquet,
     prepare_default_data_image,
     prepare_default_data_video,
     fix_phi3_v_eos_token_id,
@@ -214,7 +216,8 @@ class VisualTextEvaluator(TextEvaluator):
                     "videos": [None] * len(prompts_list),
                 }
             elif self.is_image_input:
-                input_data = prepare_default_data_image(self.num_samples)
+                with patched_parquet(parquet_generate_tables):
+                    input_data = list(prepare_default_data_image(self.num_samples))
             else:
                 input_data = prepare_default_data_video(self.num_samples, self.frames_num)
             data = pd.DataFrame.from_dict(input_data)

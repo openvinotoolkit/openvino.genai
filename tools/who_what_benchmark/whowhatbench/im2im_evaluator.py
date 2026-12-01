@@ -11,9 +11,8 @@ from transformers import set_seed
 import torch
 import openvino_genai
 
-from .utils import parquet_generate_tables
+from .utils import parquet_generate_tables, patched_parquet
 from .registry import register_evaluator
-from .inpaint_evaluator import patched_parquet
 from .text2image_evaluator import Text2ImageEvaluator
 
 from .whowhat_metrics import ImageSimilarity

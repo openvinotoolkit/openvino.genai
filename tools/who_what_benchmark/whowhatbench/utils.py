@@ -25,6 +25,7 @@ import pyarrow.parquet as pq
 from pathlib import Path
 from transformers import set_seed, PreTrainedTokenizer
 from contextlib import contextmanager
+from datasets.packaged_modules.parquet.parquet import Parquet
 from datasets.utils.file_utils import xopen
 from transformers.image_utils import load_image
 
@@ -390,6 +391,17 @@ def parquet_generate_tables(self, files, *args, **kwargs):
                 logger.warning(f"Skipping bad file '{file}'. {type(e).__name__}: {e}`")
             else:
                 logger.warning(f"Skipping bad file '{file}'. {type(e).__name__}: {e}`")
+
+
+# monkey patch of Parquet._generate_tables to avoid issue https://github.com/huggingface/datasets/issues/7357
+@contextmanager
+def patched_parquet(_custom_generate_tables):
+    orig = Parquet._generate_tables
+    Parquet._generate_tables = _custom_generate_tables
+    try:
+        yield
+    finally:
+        Parquet._generate_tables = orig
 
 
 def disable_diffusers_model_progress_bar(model):
