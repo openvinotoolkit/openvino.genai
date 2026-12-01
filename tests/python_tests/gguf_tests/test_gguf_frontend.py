@@ -783,6 +783,19 @@ def test_gguf_vlm_language_frontend_extensions(tiny_gguf_vlm_model):
         )
 
 
+def test_gguf_vlm_frontend_extension_filename_in_working_directory(tiny_gguf_vlm_model, monkeypatch):
+    language, projector = tiny_gguf_vlm_model
+    library = get_extension_lib_path().resolve()
+    monkeypatch.chdir(library.parent)
+    with pytest.raises(RuntimeError, match="GGUF frontend extension was invoked"):
+        genai.VLMPipeline(
+            language,
+            "CPU",
+            mmproj_path=str(projector),
+            extensions=[Path(library.name)],
+        )
+
+
 def test_gguf_projector_frontend_extensions(tiny_gguf_vlm_model):
     language, projector = tiny_gguf_vlm_model
     with pytest.raises(RuntimeError, match="GGUF projector frontend extension was invoked"):
