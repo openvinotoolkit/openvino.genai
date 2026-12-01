@@ -222,8 +222,10 @@ Similar to [text generation](/docs/use-cases/text-generation/#use-different-gene
 
 ### Continuous Batching and Prefix Caching
 
-On CPU and GPU, `VLMPipeline` uses the PagedAttention backend with prefix caching enabled by default, and accepts a `scheduler_config` argument to configure it.
-Refer to [Continuous Batching](/docs/concepts/optimization-techniques/continuous-batching#supported-pipelines-and-configuration) for backend selection and `SchedulerConfig`, and to [Prefix Caching](/docs/concepts/optimization-techniques/prefix-caching) for how cached prefixes are reused with images and videos.
+On CPU and GPU, `VLMPipeline` uses the PagedAttention backend for Continuous Batching where supported, with prefix caching enabled by default.
+With default backend selection, it falls back to SDPA if PagedAttention cannot be initialized.
+PagedAttention and prefix caching can be configured with `SchedulerConfig`.
+Refer to [Continuous Batching](/docs/concepts/optimization-techniques/continuous-batching) and [Prefix Caching](/docs/concepts/optimization-techniques/prefix-caching) for more details.
 
 ### Video Metadata and Sampling
 
