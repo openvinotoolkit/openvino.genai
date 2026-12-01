@@ -103,8 +103,10 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
             b_answer = b_answer[-1]
         elif not isinstance(b_answer, str):
             raise ValueError("GT and prediction data are inconsistent. Prediction data is a list, but GT is a string.")
-        a_indexes = tokenizer.encode(a_answer, return_tensors="pt").squeeze().tolist()
-        b_indexes = tokenizer.encode(b_answer, return_tensors="pt").squeeze().tolist()
+        # Without add_special_tokens=False, tokenizers that prepend BOS make every answer start
+        # with the same matching token: an empty prediction then scores SDT = 0 and FDT is off by one.
+        a_indexes = tokenizer.encode(a_answer, add_special_tokens=False, return_tensors="pt").squeeze().tolist()
+        b_indexes = tokenizer.encode(b_answer, add_special_tokens=False, return_tensors="pt").squeeze().tolist()
         # squeeze() turns a single token into a plain int; make it a list before the
         # empty checks below, which call len() and would treat token id 0 as empty.
         if isinstance(a_indexes, int):
