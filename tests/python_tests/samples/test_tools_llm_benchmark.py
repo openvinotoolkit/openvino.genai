@@ -1613,6 +1613,22 @@ class TestBenchmarkLLM:
         assert f"Input text: {{'prompt': '{VLM_DATASET_QUESTION}', 'media': <PIL." in result.stdout
 
     @pytest.mark.samples
+    @pytest.mark.parametrize(
+        "dataset_columns, repeated_role",
+        [
+            (["text=question", "text=answer"], "text"),
+            (["question", "text=answer"], "text"),
+            (["image=img", "question"], "image"),
+        ],
+    )
+    def test_python_tool_llm_benchmark_dataset_column_repeated_role(self, monkeypatch, dataset_columns, repeated_role):
+        monkeypatch.syspath_prepend(str(SAMPLES_PY_DIR / "llm_bench"))
+        from llm_bench_utils.model_utils import parse_dataset_columns
+
+        with pytest.raises(RuntimeError, match=f"--dataset_column sets the {repeated_role} column more than once"):
+            parse_dataset_columns(dataset_columns)
+
+    @pytest.mark.samples
     @pytest.mark.parametrize("download_test_content", ["cat.png"], indirect=True)
     @pytest.mark.parametrize(
         "convert_model, sample_args",
