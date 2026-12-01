@@ -408,6 +408,14 @@ def get_argparser():
         help="Reshape image generation pipeline to specific width & height at pipeline creation time. Applicable for Image and Video Generation.",
     )
     parser.add_argument(
+        "--max_sequence_length",
+        type=greater_than_zero,
+        required=False,
+        help="Prompt length in tokens. With --static_reshape it is the fixed prompt length the pipeline is reshaped to "
+        "(shorter prompts are padded). Applicable for Image Generation pipelines that reshape their text encoder and "
+        "transformer, such as Qwen-Image 2.1 text-to-image.",
+    )
+    parser.add_argument(
         "--frame_rate",
         type=float,
         required=False,

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <type_traits>
 
@@ -405,6 +406,17 @@ bool Qwen3VLForConditionalGeneration::has_vision_tower() const {
            (m_i2i_model != nullptr || static_cast<bool>(m_i2i_request));
 }
 
+Qwen3VLForConditionalGeneration& Qwen3VLForConditionalGeneration::reshape(const size_t max_prompt_tokens) {
+    OPENVINO_ASSERT(m_model, "Text encoder has been already compiled or has no text-only model. Cannot reshape it");
+    OPENVINO_ASSERT(max_prompt_tokens > 0, "'max_prompt_tokens' must be positive");
+
+    m_static_token_count = m_system_prefix_length + max_prompt_tokens;
+    const ov::PartialShape shape{ov::Dimension(1), ov::Dimension(static_cast<int64_t>(m_static_token_count))};
+    m_model->reshape(std::map<std::string, ov::PartialShape>{{"input_ids", shape}, {"attention_mask", shape}});
+
+    return *this;
+}
+
 std::shared_ptr<Qwen3VLForConditionalGeneration> Qwen3VLForConditionalGeneration::clone() {
     OPENVINO_ASSERT(!(m_model && m_request),
                     "Qwen3VLForConditionalGeneration must not have both m_model and m_request initialized");
@@ -502,15 +514,25 @@ ov::Tensor Qwen3VLForConditionalGeneration::infer(const std::string& prompt, con
     OPENVINO_ASSERT(prompt_length <= static_cast<size_t>(max_sequence_length),
                     "Tokenized prompt length (", prompt_length, ") exceeds 'max_sequence_length' (",
                     max_sequence_length, ")");
+    // A reshaped model takes a fixed token count; the tail past the real tokens is padding.
+    const size_t input_length = m_static_token_count != 0 ? m_static_token_count : token_count;
+    OPENVINO_ASSERT(token_count <= input_length,
+                    "Tokenized prompt length (", prompt_length, ") exceeds the static prompt length (",
+                    input_length - m_system_prefix_length, ") the text encoder was reshaped to");
 
     const ov::element::Type input_type = m_request.get_compiled_model().input("input_ids").get_element_type();
-    ov::Tensor input_ids(input_type, {1, token_count});
-    ov::Tensor attention_mask(input_type, {1, token_count});
+    ov::Tensor input_ids(input_type, {1, input_length});
+    ov::Tensor attention_mask(input_type, {1, input_length});
+    const int64_t pad_token_id = std::max<int64_t>(m_tokenizer.get_pad_token_id(), 0);
 
     if (input_type == ov::element::i32) {
+        std::fill_n(input_ids.data<int32_t>(), input_length, static_cast<int32_t>(pad_token_id));
+        std::fill_n(attention_mask.data<int32_t>(), input_length, int32_t{0});
         std::copy_n(token_ids.data<const int64_t>(), token_count, input_ids.data<int32_t>());
         std::fill_n(attention_mask.data<int32_t>(), token_count, int32_t{1});
     } else {
+        std::fill_n(input_ids.data<int64_t>(), input_length, pad_token_id);
+        std::fill_n(attention_mask.data<int64_t>(), input_length, int64_t{0});
         std::copy_n(token_ids.data<const int64_t>(), token_count, input_ids.data<int64_t>());
         std::fill_n(attention_mask.data<int64_t>(), token_count, int64_t{1});
     }

@@ -191,13 +191,24 @@ public:
         initialize_generation_config("QwenImage21Pipeline");
     }
 
-    // The text encoder and the transformer consume sequences whose length depends on the prompt, so only the VAE
-    // is reshaped to static shapes.
+    // Image-to-image keeps the text encoder and the transformer dynamic, because their sequences also carry the
+    // condition images. Text-to-image fixes them to 'max_sequence_length' prompt tokens, so set a small
+    // 'max_sequence_length' in the generation config before calling this: the dense attention mask grows with its
+    // square.
     void reshape(const int num_images_per_prompt,
                  const int height,
                  const int width,
                  const float guidance_scale) override {
         check_image_size(height, width);
+        if (m_pipeline_type == PipelineType::TEXT_2_IMAGE) {
+            const size_t vae_scale_factor = m_vae->get_vae_scale_factor();
+            const size_t static_text_length = static_cast<size_t>(m_generation_config.max_sequence_length);
+            const size_t image_sequence_length =
+                (static_cast<size_t>(height) / vae_scale_factor) * (static_cast<size_t>(width) / vae_scale_factor);
+            m_text_encoder->reshape(static_text_length);
+            m_transformer->reshape(static_cast<size_t>(num_images_per_prompt), static_text_length, image_sequence_length);
+            m_static_text_length = static_text_length;
+        }
         if (m_pipeline_type == PipelineType::IMAGE_2_IMAGE) {
             // The condition image is encoded once, at the resolution derived from the requested aspect ratio rather
             // than from the requested output size.
@@ -233,6 +244,7 @@ public:
             std::make_shared<QwenImage21Pipeline>(m_pipeline_type, *text_encoder, transformer, vae);
 
         pipeline->m_root_dir = m_root_dir;
+        pipeline->m_static_text_length = m_static_text_length;
         pipeline->set_scheduler(Scheduler::from_config(m_root_dir / "scheduler/scheduler_config.json"));
         pipeline->set_generation_config(m_generation_config);
         return pipeline;
@@ -414,11 +426,12 @@ public:
         std::vector<LatentBlock> blocks = m_condition_blocks;
         blocks.push_back({latent_height, latent_width});
 
-        const JointSequenceInputs positive_inputs =
-            build_joint_sequence_inputs(m_positive_prompt_embeds, m_positive_image_pad_mask, blocks);
+        const JointSequenceInputs positive_inputs = build_joint_sequence_inputs(
+            m_positive_prompt_embeds, m_positive_image_pad_mask, blocks, m_static_text_length);
         const bool true_cfg = do_true_cfg(m_custom_generation_config);
         const JointSequenceInputs negative_inputs =
-            true_cfg ? build_joint_sequence_inputs(m_negative_prompt_embeds, m_negative_image_pad_mask, blocks)
+            true_cfg ? build_joint_sequence_inputs(
+                           m_negative_prompt_embeds, m_negative_image_pad_mask, blocks, m_static_text_length)
                      : JointSequenceInputs();
 
         ov::Tensor timestep_tensor(ov::element::f32, {m_custom_generation_config.num_images_per_prompt});
@@ -452,11 +465,13 @@ public:
             }
             const ov::Tensor model_input = joint_input ? joint_input : latents;
 
-            ov::Tensor noise_pred = infer_transformer(model_input, timestep_tensor, image_seq_len);
+            ov::Tensor noise_pred =
+                infer_transformer(model_input, timestep_tensor, image_seq_len, positive_inputs.real_seq_len);
 
             if (true_cfg) {
                 set_transformer_inputs(m_negative_prompt_embeds, negative_inputs);
-                const ov::Tensor negative_noise_pred = infer_transformer(model_input, timestep_tensor, image_seq_len);
+                const ov::Tensor negative_noise_pred =
+                    infer_transformer(model_input, timestep_tensor, image_seq_len, negative_inputs.real_seq_len);
                 set_transformer_inputs(m_positive_prompt_embeds, positive_inputs);
 
                 float* positive_data = noise_pred.data<float>();
@@ -582,6 +597,8 @@ private:
     // only, so they are built once per prompt and reused across denoising steps.
     struct JointSequenceInputs {
         ov::Tensor cos, sin, gather_idx, attn_mask, modulation_mask;
+        // Length of the joint sequence without the padding a static graph needs behind the image tokens.
+        size_t real_seq_len = 0;
     };
 
     // Latent extent of one image block of the joint sequence.
@@ -658,12 +675,22 @@ private:
     // Builds the rotary table, the joint-sequence gather index, the dense block-causal attention mask and the
     // modulation mask. The prompt reserves one slot per contiguous run of vision placeholders, and the target
     // image appends its own run; every slot expands into the latent tokens of the matching image block.
+    // A non-zero 'static_text_length' pads the joint sequence to what a reshaped graph expects. The padding goes
+    // behind the image tokens, where the causal mask hides it from every real token and the rotary positions of
+    // the real tokens stay unchanged.
     JointSequenceInputs build_joint_sequence_inputs(const ov::Tensor prompt_embeds,
                                                     const ov::Tensor prompt_image_pad_mask,
-                                                    const std::vector<LatentBlock>& blocks) const {
+                                                    const std::vector<LatentBlock>& blocks,
+                                                    const size_t static_text_length = 0) const {
         OPENVINO_ASSERT(!blocks.empty(), "Joint sequence must contain at least the target image block");
         const size_t batch_size = prompt_embeds.get_shape()[0];
         const size_t text_length = prompt_embeds.get_shape()[1];
+        OPENVINO_ASSERT(static_text_length == 0 || text_length <= static_text_length,
+                        "Prompt of ", text_length, " tokens does not fit the static text length of ",
+                        static_text_length, " the pipeline was reshaped to");
+        // The graph reads image tokens behind all of its text rows, padding included.
+        const size_t text_offset = static_text_length != 0 ? static_text_length : text_length;
+        const size_t pad_count = text_offset - text_length;
 
         std::vector<char> slots(text_length + blocks.back().area() / LATENTS_PER_IMAGE_SLOT, 1);
         std::copy_n(prompt_image_pad_mask.data<const bool>(), text_length, slots.begin());
@@ -695,19 +722,26 @@ private:
 
         // Each joint position reads either a text token or an image token of cat([text, image_blocks]).
         const size_t seq_len = std::accumulate(repeats.begin(), repeats.end(), size_t{0});
+        const size_t padded_len = seq_len + pad_count;
         std::vector<int32_t> token_block;
-        token_block.reserve(seq_len);
+        token_block.reserve(padded_len);
         JointSequenceInputs inputs;
-        inputs.gather_idx = ov::Tensor(ov::element::i64, {seq_len});
+        inputs.real_seq_len = seq_len;
+        inputs.gather_idx = ov::Tensor(ov::element::i64, {padded_len});
         int64_t* gather_data = inputs.gather_idx.data<int64_t>();
 
         size_t image_token_count = 0;
         for (size_t slot = 0; slot < slots.size(); ++slot) {
             for (size_t repeat = 0; repeat < repeats[slot]; ++repeat) {
-                *gather_data++ = slots[slot] != 0 ? static_cast<int64_t>(text_length + image_token_count++)
+                *gather_data++ = slots[slot] != 0 ? static_cast<int64_t>(text_offset + image_token_count++)
                                                   : static_cast<int64_t>(slot);
                 token_block.push_back(slot_block[slot]);
             }
+        }
+        for (size_t pad = 0; pad < pad_count; ++pad) {
+            // Any valid row will do: nothing real attends to a padding position.
+            *gather_data++ = static_cast<int64_t>(text_length);
+            token_block.push_back(-1);
         }
 
         std::tie(inputs.cos, inputs.sin) = build_rotary_embeddings(token_block, blocks);
@@ -715,30 +749,30 @@ private:
         // Attention follows '(q_idx >= kv_idx) or same_image_block': text rows stay causal, while an image row
         // additionally attends to the rest of its own block.
         std::vector<size_t> block_start(blocks.size(), 0);
-        for (size_t token = seq_len; token-- > 0;) {
+        for (size_t token = padded_len; token-- > 0;) {
             if (token_block[token] >= 0) {
                 block_start[token_block[token]] = token;
             }
         }
 
-        inputs.attn_mask = ov::Tensor(ov::element::f32, {batch_size, 1, seq_len, seq_len});
+        inputs.attn_mask = ov::Tensor(ov::element::f32, {batch_size, 1, padded_len, padded_len});
         float* attn_data = inputs.attn_mask.data<float>();
-        for (size_t row = 0; row < seq_len; ++row) {
-            float* row_data = attn_data + row * seq_len;
+        for (size_t row = 0; row < padded_len; ++row) {
+            float* row_data = attn_data + row * padded_len;
             std::fill_n(row_data, row + 1, 0.0f);
-            std::fill_n(row_data + row + 1, seq_len - row - 1, -std::numeric_limits<float>::infinity());
+            std::fill_n(row_data + row + 1, padded_len - row - 1, -std::numeric_limits<float>::infinity());
             if (token_block[row] >= 0) {
                 std::fill_n(row_data + block_start[token_block[row]], blocks[token_block[row]].area(), 0.0f);
             }
         }
         for (size_t batch = 1; batch < batch_size; ++batch) {
-            std::copy_n(attn_data, seq_len * seq_len, attn_data + batch * seq_len * seq_len);
+            std::copy_n(attn_data, padded_len * padded_len, attn_data + batch * padded_len * padded_len);
         }
 
-        inputs.modulation_mask = ov::Tensor(ov::element::boolean, {seq_len});
+        inputs.modulation_mask = ov::Tensor(ov::element::boolean, {padded_len});
         bool* modulation_data = inputs.modulation_mask.data<bool>();
         const int32_t target_block = static_cast<int32_t>(blocks.size() - 1);
-        for (size_t token = 0; token < seq_len; ++token) {
+        for (size_t token = 0; token < padded_len; ++token) {
             modulation_data[token] = token_block[token] == target_block;
         }
 
@@ -800,8 +834,30 @@ private:
         return {cos, sin};
     }
 
+    // A reshaped graph takes the prompt embeddings zero-padded up to the length it was reshaped to.
+    ov::Tensor pad_prompt_embeds(const ov::Tensor prompt_embeds) const {
+        if (m_static_text_length == 0) {
+            return prompt_embeds;
+        }
+        const ov::Shape& shape = prompt_embeds.get_shape();
+        OPENVINO_ASSERT(shape[1] <= m_static_text_length, "Prompt embeddings of ", shape[1],
+                        " tokens do not fit the static text length of ", m_static_text_length);
+
+        const size_t row_size = shape[2];
+        ov::Tensor padded(prompt_embeds.get_element_type(), {shape[0], m_static_text_length, row_size});
+        std::memset(padded.data(), 0, padded.get_byte_size());
+        const float* src_data = prompt_embeds.data<const float>();
+        float* dst_data = padded.data<float>();
+        for (size_t batch = 0; batch < shape[0]; ++batch) {
+            std::copy_n(src_data + batch * shape[1] * row_size,
+                        shape[1] * row_size,
+                        dst_data + batch * m_static_text_length * row_size);
+        }
+        return padded;
+    }
+
     void set_transformer_inputs(const ov::Tensor prompt_embeds, const JointSequenceInputs& inputs) {
-        m_transformer->set_hidden_states("encoder_hidden_states", prompt_embeds);
+        m_transformer->set_hidden_states("encoder_hidden_states", pad_prompt_embeds(prompt_embeds));
         m_transformer->set_hidden_states("cos", inputs.cos);
         m_transformer->set_hidden_states("sin", inputs.sin);
         m_transformer->set_hidden_states("gather_idx", inputs.gather_idx);
@@ -809,15 +865,21 @@ private:
         m_transformer->set_hidden_states("modulation_mask", inputs.modulation_mask);
     }
 
-    // The transformer returns the whole joint sequence; only the trailing image tokens are the noise prediction.
-    ov::Tensor infer_transformer(const ov::Tensor& latents, const ov::Tensor& timestep, const size_t image_seq_len) {
+    // The transformer returns the whole joint sequence; only the image tokens ending at 'real_seq_len' are the
+    // noise prediction, because a static graph pads the sequence behind them.
+    ov::Tensor infer_transformer(const ov::Tensor& latents,
+                                 const ov::Tensor& timestep,
+                                 const size_t image_seq_len,
+                                 const size_t real_seq_len) {
         const auto infer_start = std::chrono::steady_clock::now();
         const ov::Tensor joint_output = m_transformer->infer(latents, timestep);
         m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(
             MicroSeconds(ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start)));
 
         const ov::Shape& shape = joint_output.get_shape();
-        const ov::Coordinate start{0, shape[1] - image_seq_len, 0}, end{shape[0], shape[1], shape[2]};
+        OPENVINO_ASSERT(real_seq_len >= image_seq_len && real_seq_len <= shape[1],
+                        "Real joint sequence length ", real_seq_len, " does not match the transformer output ", shape);
+        const ov::Coordinate start{0, real_seq_len - image_seq_len, 0}, end{shape[0], real_seq_len, shape[2]};
 
         ov::Tensor noise_pred(joint_output.get_element_type(), {shape[0], image_seq_len, shape[2]});
         ov::Tensor(joint_output, start, end).copy_to(noise_pred);
@@ -834,6 +896,8 @@ private:
     std::vector<ov::Tensor> m_condition_images;
     std::vector<LatentBlock> m_condition_blocks;
     Qwen3VLForConditionalGeneration::ImageSize m_reshaped_condition_size;
+    // Prompt length the text encoder and the transformer were reshaped to; zero while they stay dynamic.
+    size_t m_static_text_length = 0;
 
     ImageGenerationConfig m_custom_generation_config;
     ImageGenerationPerfMetrics m_perf_metrics;
