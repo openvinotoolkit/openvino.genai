@@ -179,7 +179,7 @@
 
 - name: GGUF Reader tests
   cmd: |-
-    python -m pytest -v ./tests/python_tests/test_gguf_reader.py
+    python -m pytest -v ./tests/python_tests/gguf_tests/test_gguf_reader.py
   timeout: 60
   components:
     - GGUF
@@ -190,7 +190,7 @@
     # Match the regular LLM job: Optimum's Gemma-3 exporter requires Transformers <=5.0.
     # The generated GGUF reference build requires CMake >=3.24.
     python -m pip install transformers==5.0.0 cmake==3.26.4
-    python -m pytest -v ./tests/python_tests/test_gguf_frontend.py ./tests/python_tests/test_gguf_generated.py
+    python -m pytest -v ./tests/python_tests/gguf_tests/test_gguf_frontend.py ./tests/python_tests/gguf_tests/test_gguf_generated.py
   timeout: 30
   components:
     - GGUF
