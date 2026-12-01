@@ -745,3 +745,37 @@ TEST(LogitProcessorGeneratedHistory, PenalizesOnlyTokensThatRemainAfterRemoval) 
         EXPECT_NEAR(input[4], 1.0f, 1e-6f);
     }
 }
+
+// Qwen3-TTS input streaming: codec EOS is masked while the text is open, and allowed once the text has ended.
+TEST(LogitProcessorMinNewTokens, CanBeChangedWhileTheRequestRuns) {
+    constexpr int64_t eos = 2;
+    GenerationConfig config;
+    config.max_new_tokens = 64;
+    config.min_new_tokens = 64;  // EOS masked for the whole run until the text ends
+    config.stop_token_ids = {eos};
+    LogitProcessor processor(config, TokenIds{0});
+
+    auto argmax_after_apply = [&](size_t generated_tokens) {
+        float data[4] = {0.f, 1.f, 5.f, 2.f};  // EOS has the largest logit
+        Logits logits(data, 4);
+        processor.update_generated_len(generated_tokens);
+        processor.apply(logits);
+        return std::distance(data, std::max_element(data, data + 4));
+    };
+
+    EXPECT_NE(argmax_after_apply(0), eos);
+    EXPECT_NE(argmax_after_apply(40), eos);
+
+    processor.set_min_new_tokens(10);  // the text ended and has 10 rows
+    EXPECT_NE(argmax_after_apply(9), eos);   // rows not consumed yet
+    EXPECT_EQ(argmax_after_apply(10), eos);  // all consumed: the model may end the utterance
+    EXPECT_EQ(argmax_after_apply(30), eos);
+}
+
+TEST(LogitProcessorMinNewTokens, NeedsTheTransformThatMinNewTokensCreates) {
+    GenerationConfig config;
+    config.max_new_tokens = 8;
+    config.stop_token_ids = {2};
+    LogitProcessor processor(config, TokenIds{0});  // min_new_tokens == 0: no transform
+    EXPECT_THROW(processor.set_min_new_tokens(3), ov::Exception);
+}

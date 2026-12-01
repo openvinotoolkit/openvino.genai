@@ -1669,9 +1669,9 @@ def test_qwen3_tts_streaming_session_streaming_config(genai_qwen3_tts_customvoic
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Input streaming on the PA (continuous batching) backend. The sampler picks the tokens inside the scheduler, so the
-# talker cannot be kept from ending the utterance early; the audio is the audio of generate() on the PA backend with
-# the same streaming layout (greedy decoding).
+# Input streaming on the PA (continuous batching) backend. The sampler picks the tokens inside the scheduler; codec EOS
+# is held back with its per-request min_new_tokens until the text has ended. The audio is the audio of generate() on
+# the PA backend with the same streaming layout (greedy decoding).
 # ---------------------------------------------------------------------------------------------------------------------
 
 

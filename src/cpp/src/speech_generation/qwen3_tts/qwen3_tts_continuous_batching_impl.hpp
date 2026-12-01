@@ -52,8 +52,8 @@ public:
     // ---- Input streaming (Text2SpeechStreamingSession). The caller builds the prefill (it holds the first text
     // token, or for voice cloning enough text to cover the reference) and feeds the rest of the text as it arrives.
     // The request streams its audio, and the talker pauses whenever the text term of its next frame has not arrived.
-    // There is no EOS gate here: the sampler picks the token inside the scheduler, so the model can end the
-    // utterance before the text has ended (the request then finishes with GenerationFinishReason::STOP).
+    // Codec EOS is held back while the text is open with the sampler's min_new_tokens (EOS is masked below that many
+    // generated tokens), which finish_session_text() lowers to the number of text rows once the text has ended.
     SpeechGenerationHandle add_session_request(uint64_t request_id,
                                                const ov::Tensor& talker_prefill,
                                                const ov::Tensor& tts_pad,

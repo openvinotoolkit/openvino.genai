@@ -11,7 +11,7 @@ Text2SpeechPipeline.generate() and the two are compared.
 
 Notes:
   * The pipeline is created with ATTENTION_BACKEND="SDPA" unless --attention_backend PA is given. Both backends
-    support input streaming; only SDPA guarantees that the model cannot end the utterance before the text has ended.
+    support input streaming.
   * One session at a time per pipeline, and generate() cannot run while a session is alive.
   * A session produces audio of the same length and content as generate() for the whole text with
     non_streaming_mode=False (the layout a session always uses); the default non_streaming_mode=True of generate()
@@ -137,7 +137,7 @@ def build_parser():
         "--attention_backend",
         choices=["SDPA", "PA"],
         default="SDPA",
-        help="Talker backend: SDPA (the end of speech is held back until the text has ended) or PA (PagedAttention)",
+        help="Talker backend: SDPA or PA (PagedAttention)",
     )
     parser.add_argument("--tokens_per_second", type=float, default=15.0, help="How fast the text is pushed, in words per second; 0 pushes it all at once")
     parser.add_argument("--max_new_tokens", type=int, default=None, help="Optional cap on the generated codec frames (12.5 per second of audio)")

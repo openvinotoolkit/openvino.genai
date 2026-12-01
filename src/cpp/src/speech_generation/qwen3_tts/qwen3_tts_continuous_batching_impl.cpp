@@ -309,7 +309,10 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
     GenerationConfig sampling_params = generation_config;
     sampling_params.set_eos_token_id(static_cast<size_t>(m_engine.ids().codec_eos_token_id));
     sampling_params.max_new_tokens = max_new_tokens;
-    sampling_params.min_new_tokens = std::min(sampling_params.min_new_tokens, max_new_tokens);
+    // Input streaming: codec EOS is masked for the whole run (min_new_tokens == max_new_tokens) until the text has
+    // ended; finish_session_text() then lowers the threshold to the number of text rows.
+    sampling_params.min_new_tokens = incremental_text ? max_new_tokens
+                                                      : std::min(sampling_params.min_new_tokens, max_new_tokens);
     sampling_params.max_length = SIZE_MAX;
     sampling_params.validate();
 
@@ -342,6 +345,10 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
     SpeechGenerationStream::Ptr stream = state.stream;
 
     m_request_state.emplace(request_id, std::move(state));
+    if (incremental_text) {
+        // Make the request's logit processor now, so finish_session_text() can reach it at any time.
+        m_sampler->create_logit_processor(request_id, sampling_params, sequence_group->get_prompt_ids());
+    }
     const auto group_stream = sequence_group->get_generation_stream();
     stream->set_terminal_callback([group_stream](GenerationStatus status, GenerationFinishReason finish_reason) {
         if (status == GenerationStatus::STOP) {
@@ -738,6 +745,9 @@ void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::finish_session_
         return;
     }
     it->second.trailing_text.finish();
+    // The text is complete: the model may end the utterance once it has generated a frame for every text row
+    // (the last row is tts_eos), the rule the SDPA driver applies.
+    m_sampler->get_logit_processor(request_id).set_min_new_tokens(it->second.trailing_text.rows());
     resume_if_text_ready(it->second);
 }
 

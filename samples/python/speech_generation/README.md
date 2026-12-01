@@ -305,17 +305,15 @@ while (result := session.read()) is not None:
 
 Things to know:
 
-- Both Qwen3-TTS backends (SDPA and the default PagedAttention) support input streaming. With `ATTENTION_BACKEND="SDPA"`
-  the model can never end the utterance before the text has ended. On the default PagedAttention backend it can: if the
-  model ends the utterance early, the session finishes with `finish_reason == STOP` and the rest of the text is not
-  spoken. The sample uses SDPA unless you pass `--attention_backend PA`.
+- Both Qwen3-TTS backends (SDPA and the default PagedAttention) support input streaming. The sample uses SDPA unless you
+  pass `--attention_backend PA`.
 - One session at a time per pipeline, and `generate()` cannot be called while a session is alive.
 - A session always uses the streaming prompt layout (`non_streaming_mode=False`). With the same seed it produces the
   same audio as `generate(..., non_streaming_mode=False)` on the whole text, however the text is split into `push()` calls,
   as long as the pieces end at word boundaries and the stateful codec decoder is used (the default when the model has it).
   The default `non_streaming_mode=True` of `generate()` gives the model the whole text up front, which a session cannot do,
   so its audio differs.
-- On the SDPA backend the model is only allowed to end the utterance once the text has ended, so an early end-of-speech
+- On both backends the model is only allowed to end the utterance once the text has ended, so an early end-of-speech
   cannot cut the text short. On the PA backend the audio equals `generate()` on the PA backend for greedy decoding; the
   sampled audio of the two backends is not expected to match each other.
 - Words are held back until a following space shows where they end (`Text2SpeechStreamingConfig.max_holdback_chars`

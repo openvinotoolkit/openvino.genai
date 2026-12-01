@@ -123,6 +123,19 @@ public:
         }
     }
 
+    // Changes min_new_tokens of the running request, for a caller that learns it only while the request runs (the
+    // Qwen3-TTS input-streaming session: codec EOS is allowed once the text has ended and its rows are consumed). The
+    // request must have been made with min_new_tokens > 0, which is what creates the transform.
+    void set_min_new_tokens(size_t min_new_tokens) {
+        for (const auto& transformer : m_logit_transformers) {
+            if (auto eos_penalty = std::dynamic_pointer_cast<LogitTransformers::EOSPenaltyTransform>(transformer)) {
+                eos_penalty->set_min_generated_tokens(min_new_tokens);
+                return;
+            }
+        }
+        OPENVINO_THROW("LogitProcessor::set_min_new_tokens() needs a request made with min_new_tokens > 0");
+    }
+
     void update_generated_len(size_t updated_len) {
         m_generated_tokens = updated_len;
     }

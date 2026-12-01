@@ -522,6 +522,11 @@ public:
         return generated_tokens_cnt < m_applicable_tensor_len;
     }
 
+    // Changes how many tokens are generated before the stop tokens are allowed (min_new_tokens of a running request).
+    void set_min_generated_tokens(size_t min_generated_tokens) {
+        m_applicable_tensor_len = min_generated_tokens;
+    }
+
 protected:
     size_t m_applicable_tensor_len = std::numeric_limits<size_t>::max();
     std::set<int64_t> m_stop_token_ids;
