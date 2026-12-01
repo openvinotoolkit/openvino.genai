@@ -660,6 +660,14 @@ private:
         //    greedy scheduling of prompt with higher priority
         // 2. The mechanism below performs greedy scheduling of high priority prompts
 
+        size_t m_waiting_prompt_groups = 0;
+        for (const auto& sequence_group : sequence_groups) {
+            if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() &&
+                !sequence_group->handle_cancelled()) {
+                m_waiting_prompt_groups++;
+            }
+        }
+
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
@@ -670,11 +678,13 @@ private:
                 uint64_t seq_id = sequence->get_id();
 
                 // A waiting prompt's prefill budget: with max_num_prefill_tokens = 0
-                // (default) it is whatever the decode phase left of max_num_batched_tokens;
-                // with a separate prefill budget the prompt phase keeps scheduling tokens
-                // even when many decodes share the step (deep-queue TTFT, #4972).
+                // (default) it is whatever the decode phase left of max_num_batched_tokens.
+                // With a separate prefill budget AND a deep queue (2+ prompt-phase groups
+                // waiting), the prompt phase keeps scheduling tokens even when many decodes
+                // share the step (deep-queue TTFT, #4972). A single waiting prompt keeps the
+                // default leftover behavior so shallow queues don't pay for the knob.
                 size_t num_tokens_in_megabatch =
-                    m_config.max_num_prefill_tokens > 0
+                    (m_config.max_num_prefill_tokens > 0 && m_waiting_prompt_groups >= 2)
                         ? m_config.max_num_prefill_tokens
                         : m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
                 size_t num_available_tokens = sequence_group->get_num_available_tokens_for_batching();
