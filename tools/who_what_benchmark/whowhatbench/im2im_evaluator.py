@@ -44,7 +44,7 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
         self,
         base_model: Any = None,
         gt_data: str = None,
-        test_data: Union[str, list] = None,
+        test_data: Union[str, dict] = None,
         metrics="similarity",
         similarity_model_id: str = "openai/clip-vit-large-patch14",
         num_inference_steps=None,
@@ -106,6 +106,8 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
                     assert "prompts" in self.test_data
                     assert "images" in self.test_data
                     data = dict(self.test_data)
+                else:
+                    raise ValueError("test_data must be a CSV path or a dict with 'prompts' and 'images'")
                 data = pd.DataFrame.from_dict(data)
         else:
             with patched_parquet(parquet_generate_tables):

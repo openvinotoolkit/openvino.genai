@@ -199,6 +199,18 @@ class VisualTextEvaluator(TextEvaluator):
                     assert "images" in self.test_data
                     assert "videos" in self.test_data
                     data = dict(self.test_data)
+                elif self.is_text_only:
+                    prompts_list = list(self.test_data)
+                    data = {
+                        "prompts": prompts_list,
+                        "images": [None] * len(prompts_list),
+                        "videos": [None] * len(prompts_list),
+                    }
+                else:
+                    raise ValueError(
+                        "test_data must be a CSV path or a dict with 'prompts', 'images' and 'videos'; "
+                        "a list of prompts is only supported for the visual-text-only task"
+                    )
                 data = pd.DataFrame.from_dict(data)
         else:
             if self.is_text_only:
