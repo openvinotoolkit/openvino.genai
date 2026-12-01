@@ -96,8 +96,14 @@ std::pair<ov::genai::EncodedResults, bool> decode(const std::shared_ptr<ov::gena
                                                   const ov::genai::WhisperGenerationConfig& config,
                                                   ov::genai::RawPerfMetrics& raw_metrics,
                                                   ov::genai::WhisperRawPerfMetrics& whisper_raw_metrics) {
+    ov::genai::GenerationConfig sampling_config = config;
+    if (config.return_avg_logprob) {
+        // avg_logprob requires the full-vocabulary log-sum-exp,
+        // which the sampler computes when logprobs > 0.
+        sampling_config.logprobs = std::max<size_t>(sampling_config.logprobs, 1);
+    }
     ov::genai::SequenceGroup::Ptr sequence_group =
-        std::make_shared<ov::genai::SequenceGroup>(decode_request_id, input_ids, config);
+        std::make_shared<ov::genai::SequenceGroup>(decode_request_id, input_ids, sampling_config);
 
     // Keep the sampler's score representation consistent with process_whisper_logits().
     if (config.is_beam_search()) {
@@ -424,6 +430,15 @@ void finalize_audio_window(const GenerationContext& ctx,
     }
 }
 
+// OpenAI Whisper avg_logprob. sum_logprob already includes EOT's log-probability when EOT is generated;
+// the denominator is the number of tokens before EOT plus one.
+float get_avg_logprob(float sum_logprob, const std::vector<int64_t>& generated_tokens, int64_t eos_token_id) {
+    OPENVINO_ASSERT(!generated_tokens.empty(), "Whisper processing window has no generated tokens");
+    const bool ends_with_eot = generated_tokens.back() == eos_token_id;
+    const size_t num_tokens_before_eot = generated_tokens.size() - (ends_with_eot ? 1 : 0);
+    return sum_logprob / static_cast<float>(num_tokens_before_eot + 1);
+}
+
 void process_audio_window(const GenerationContext& ctx, AudioState& state) {
     const auto& feature_extractor = ctx.feature_extractor;
     auto& perf_metrics = ctx.perf_metrics;
@@ -460,8 +475,7 @@ void process_audio_window(const GenerationContext& ctx, AudioState& state) {
                                        perf_metrics.whisper_raw_metrics);
     ctx.decoder->reset_state();
     if (ctx.config.return_avg_logprob) {
-        state.avg_logprobs.push_back(
-            ov::genai::utils::get_avg_logprob(decoded.scores[0], decoded.tokens[0], ctx.config));
+        state.avg_logprobs.push_back(get_avg_logprob(decoded.scores[0], decoded.tokens[0], ctx.config.eos_token_id));
     }
     finalize_audio_window(ctx, state, decoded.tokens[0], cancelled, encoder_hidden_state);
 

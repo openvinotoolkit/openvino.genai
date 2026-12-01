@@ -56,7 +56,7 @@ public:
 
     // If true, ASRDecodedResults::metadata[i]["avg_logprobs"] contains a std::vector<float> with one OpenAI Whisper
     // avg_logprob per processing window of transcription i.
-    // Whisper only; beam search and stop_strings are not supported.
+    // Whisper only; beam search, stop_strings and ignore_eos are not supported.
     bool return_avg_logprob = false;
 
     /*

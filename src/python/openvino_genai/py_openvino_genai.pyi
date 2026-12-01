@@ -152,8 +152,8 @@ class ASRGenerationConfig(GenerationConfig):
         :type word_timestamps: bool
     
         :param return_avg_logprob: If true, metadata[i]["avg_logprobs"] contains a list[float] with one OpenAI Whisper
-                                   avg_logprob per processing window of transcription i. Whisper only; beam search
-                                   and stop_strings are not supported.
+                                   avg_logprob per processing window of transcription i. Whisper only; beam search,
+                                   stop_strings and ignore_eos are not supported.
         :type return_avg_logprob: bool
     
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
@@ -420,8 +420,8 @@ class ASRPipeline:
             :type word_timestamps: bool
         
             :param return_avg_logprob: If true, metadata[i]["avg_logprobs"] contains a list[float] with one OpenAI Whisper
-                                       avg_logprob per processing window of transcription i. Whisper only; beam search
-                                       and stop_strings are not supported.
+                                       avg_logprob per processing window of transcription i. Whisper only; beam search,
+                                       stop_strings and ignore_eos are not supported.
             :type return_avg_logprob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
@@ -7594,7 +7594,8 @@ class WhisperGenerationConfig(GenerationConfig):
         :type word_timestamps: bool
     
         :param return_avg_logprob: If true, fills WhisperDecodedResults.avg_logprobs with OpenAI Whisper's avg_logprob
-                                   for each processing window. Beam search and stop_strings are not supported.
+                                   for each processing window. Beam search, stop_strings and ignore_eos are not
+                                   supported.
         :type return_avg_logprob: bool
     
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
@@ -7866,7 +7867,8 @@ class WhisperPipeline:
             :type word_timestamps: bool
         
             :param return_avg_logprob: If true, fills WhisperDecodedResults.avg_logprobs with OpenAI Whisper's avg_logprob
-                                       for each processing window. Beam search and stop_strings are not supported.
+                                       for each processing window. Beam search, stop_strings and ignore_eos are not
+                                       supported.
             :type return_avg_logprob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).

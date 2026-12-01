@@ -73,7 +73,7 @@ public:
     bool word_timestamps = false;
 
     // If true, fills WhisperDecodedResults::avg_logprobs with OpenAI Whisper's avg_logprob for each processing window.
-    // Beam search and stop_strings are not supported.
+    // Beam search, stop_strings and ignore_eos are not supported.
     bool return_avg_logprob = false;
 
     /**

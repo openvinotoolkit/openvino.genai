@@ -655,9 +655,8 @@ The end-of-transcript (EOT) token's log-probability is included when EOT is gene
 
 - The values are average model log-probabilities, not calibrated confidence scores. Thresholds such as OpenAI Whisper's `-1.0` are heuristics and need calibration on your own data.
 - Audio up to 30 seconds with `return_timestamps` disabled is decoded in a single processing window. Long-form audio and timestamp prediction can use several windows. The values follow decoding order but can't currently be mapped to individual timestamped `chunks`.
-- Greedy decoding and random sampling are supported. For sampling, the value is computed from the model distribution before temperature scaling. Beam search and `stop_strings` are rejected.
-- Supported by the default (non-static) Whisper pipeline. The deprecated static pipeline (`STATIC_PIPELINE=True`) is not supported and rejects the option, as do non-Whisper `ASRPipeline` models.
-- Known limitation: with NPUW-backed generation, enabling `return_avg_logprob` can cause an internal sampler error when generation exceeds the decoder context limit. This was reproduced with NPUW running on its CPU backend.
+- Greedy decoding and random sampling are supported. Log-probabilities are computed after Whisper's token-suppression and timestamp rules, but before temperature scaling, top-k, top-p, min-p and sampler penalties. Beam search, `stop_strings` and `ignore_eos` are rejected.
+- Validated on CPU. NPU is not supported: both the default NPU pipeline and the deprecated static pipeline (`STATIC_PIPELINE=True`) reject the option, as do non-Whisper `ASRPipeline` models.
 
 <LanguageTabs>
     <TabItemPython>
