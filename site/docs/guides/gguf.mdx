@@ -159,5 +159,4 @@ the existing backend rules; request `ATTENTION_BACKEND="SDPA"` explicitly when n
 
 Pass `extensions` to `VLMPipeline` to register them with OpenVINO Core and with both the language
 and projector GGUF frontends before loading. See [Extensions](./extensions.mdx) for examples.
-`GenAIExtension` is rejected by `LLMPipeline` and `VLMPipeline` because GenAI adapts the converted models itself.
 Extensions do not add support for otherwise unsupported language/projector pairs.

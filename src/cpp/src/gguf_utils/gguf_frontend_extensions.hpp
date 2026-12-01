@@ -9,7 +9,6 @@
 #include "openvino/frontend/extension/decoder_transformation.hpp"
 #include "openvino/frontend/extension/telemetry.hpp"
 #include "openvino/frontend/gguf/extension/architecture.hpp"
-#include "openvino/frontend/gguf/extension/genai.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/genai/extensions.hpp"
 
@@ -32,11 +31,6 @@ inline ExtensionList resolve_gguf_extensions(const ExtensionList& extensions) {
         } else {
             resolved.push_back(extension);
         }
-    }
-    for (const auto& extension : resolved) {
-        OPENVINO_ASSERT(!std::dynamic_pointer_cast<ov::frontend::gguf::GenAIExtension>(
-                            std::get<std::shared_ptr<ov::Extension>>(extension)),
-                        "GenAIExtension is not supported in extensions: GenAI adapts GGUF models itself");
     }
     return resolved;
 }

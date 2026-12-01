@@ -3,10 +3,7 @@
 
 #include "gtest/gtest.h"
 #include "model_desc.hpp"
-#include "openvino/frontend/gguf/extension/genai.hpp"
-#include "openvino/genai/extensions.hpp"
 #include "openvino/genai/gguf.hpp"
-#include "openvino/genai/llm_pipeline.hpp"
 #include "openvino/genai/visual_language/pipeline.hpp"
 #include "openvino/openvino.hpp"
 #include "utils.hpp"
@@ -34,28 +31,6 @@ TEST(GGUFClipAdapter, RejectsNpuBeforeLoading) {
     } catch (const ov::Exception& error) {
         EXPECT_NE(std::string(error.what()).find("supported on CPU and GPU devices only"), std::string::npos);
     }
-}
-
-TEST(GGUFClipAdapter, LanguageAndVisionPipelinesRejectGenAIExtension) {
-    const ov::genai::ExtensionList extensions{std::make_shared<ov::frontend::gguf::GenAIExtension>()};
-    const auto expect_rejected = [](const auto& create) {
-        try {
-            create();
-            FAIL() << "Expected GenAIExtension rejection";
-        } catch (const ov::Exception& error) {
-            EXPECT_NE(std::string(error.what()).find("GenAIExtension is not supported"), std::string::npos);
-        }
-    };
-    expect_rejected([&] {
-        ov::genai::LLMPipeline("unused.gguf",
-                               "CPU",
-                               ov::AnyMap{{"GGUF_READER", "FRONTEND"}, ov::genai::extensions(extensions)});
-    });
-    expect_rejected([&] {
-        ov::genai::VLMPipeline("unused.gguf",
-                               "CPU",
-                               ov::AnyMap{ov::genai::mmproj_path("unused.gguf"), ov::genai::extensions(extensions)});
-    });
 }
 
 TEST(GGUFClipAdapter, ImageSlotsPreserveTextAndTruncatedImageRows) {

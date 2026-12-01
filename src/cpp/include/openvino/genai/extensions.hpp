@@ -24,8 +24,7 @@ using ExtensionList = std::vector<std::variant<std::filesystem::path, std::share
  * When a pipeline uses the GGUF frontend, extensions are also registered on each frontend used for conversion.
  * C++ and Python callers may pass library paths or created `ov::Extension` objects.
  * GGUF extensions are forwarded by LLMPipeline, ContinuousBatchingPipeline and VLMPipeline when the GGUF frontend
- * is used; the `LEGACY` reader ignores them. `ov::frontend::gguf::GenAIExtension` is rejected because GenAI adapts
- * converted GGUF models itself.
+ * is used; the `LEGACY` reader ignores them.
  */
 template <typename T,
           typename = std::enable_if_t<
