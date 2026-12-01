@@ -387,6 +387,12 @@ class TestBenchmarkLLM:
         assert "Speculative decoding: draft tokens processed:" in result.stdout, (
             "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
         )
+        assert "Draft Model Performance:" in result.stdout, (
+            "Expected log message `Draft Model Performance:` not found in output"
+        )
+        assert "Miss rate:" in result.stdout, (
+            "Expected log message `Miss rate:` not found in output"
+        )
 
     @pytest.mark.samples
     @pytest.mark.parametrize(
@@ -427,6 +433,12 @@ class TestBenchmarkLLM:
         )
         assert "Speculative decoding: draft tokens processed:" in result.stdout, (
             "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
+        )
+        assert "Draft Model Performance:" in result.stdout, (
+            "Expected log message `Draft Model Performance:` not found in output"
+        )
+        assert "Miss rate:" in result.stdout, (
+            "Expected log message `Miss rate:` not found in output"
         )
 
     @pytest.mark.samples
