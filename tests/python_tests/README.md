@@ -48,7 +48,7 @@ the regular Optimum export path:
 
 ```sh
 python -m pip install transformers==5.0.0
-python -m pytest tests/python_tests/test_gguf_frontend.py -v
+python -m pytest tests/python_tests/gguf_tests/test_gguf_frontend.py -v
 ```
 
 It downloads pinned Llama, Qwen3, Phi-3 and Gemma-3 GGUFs (about 79 MB total), plus
@@ -91,7 +91,7 @@ The same precommit jobs also run generated-model architecture tests:
 
 ```sh
 python -m pip install cmake==3.26.4
-python -m pytest tests/python_tests/test_gguf_generated.py -v
+python -m pytest tests/python_tests/gguf_tests/test_gguf_generated.py -v
 ```
 
 These tests fetch a SHA-256-verified source archive of llama.cpp at
