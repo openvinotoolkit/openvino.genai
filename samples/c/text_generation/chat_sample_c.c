@@ -86,6 +86,11 @@ int main(int argc, char* argv[]) {
     CHECK_STATUS(ov_genai_generation_config_set_max_new_tokens(config, 100));
 
     CHECK_CHAT_HISTORY_STATUS(ov_genai_chat_history_create(&chat_history));
+    // Customize the system prompt to set the assistant's role and behavior.
+    const char* system_message_json = "{\"role\": \"system\", \"content\": \"You are a helpful assistant.\"}";
+    CHECK_JSON_CONTAINER_STATUS(ov_genai_json_container_create_from_json_string(
+        &message_container, system_message_json));
+    CHECK_CHAT_HISTORY_STATUS(ov_genai_chat_history_push_back(chat_history, message_container));
 
     printf("question:\n");
     while (fgets(prompt, MAX_PROMPT_LENGTH, stdin)) {
