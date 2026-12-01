@@ -14,7 +14,6 @@
 #include "gguf_tokenizer.hpp"
 #include "gguf_utils.hpp"
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
-#include "openvino/frontend/gguf/extension/genai.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/genai/extensions.hpp"
 #include "openvino/genai/gguf.hpp"
@@ -111,15 +110,6 @@ void extend_gguf_language_logits_for_token(const std::shared_ptr<ov::Model>& mod
 
 namespace {
 using nlohmann::json;
-
-void register_vlm_gguf_extensions(ov::frontend::gguf::FrontEnd& frontend, const ExtensionList& resolved_extensions) {
-    for (const auto& extension : resolved_extensions) {
-        const auto& object = std::get<std::shared_ptr<ov::Extension>>(extension);
-        // Adaptation is applied after conversion, not through GenAIExtension.
-        if (!std::dynamic_pointer_cast<ov::frontend::gguf::GenAIExtension>(object))
-            frontend.add_extension(object);
-    }
-}
 
 class MmprojMetadata {
 public:
@@ -354,17 +344,9 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
 
     namespace gguf = ov::frontend::gguf;
     GGUFMultimodalModels result;
-    const auto extensions = utils::extract_extensions(properties);
-    for (const auto& extension : extensions) {
-        std::visit(
-            [](const auto& value) {
-                utils::singleton_core().add_extension(value);
-            },
-            extension);
-    }
-    const auto frontend_extensions = resolve_gguf_extensions(extensions);
+    const auto frontend_extensions = utils::extract_extensions_to_core(properties, true);
     gguf::FrontEnd language_frontend;
-    register_vlm_gguf_extensions(language_frontend, frontend_extensions);
+    register_gguf_extensions(language_frontend, frontend_extensions);
     const auto language_path = language.string();
     auto language_models = convert_gguf_with_frontend(language_frontend,
                                                       language_path,
@@ -374,7 +356,7 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     auto tokenizer_metadata = take_gguf_tokenizer_metadata(result.language);
     result.stop_token_ids = gguf_stop_token_ids(tokenizer_metadata);
     gguf::FrontEnd projector_frontend;
-    register_vlm_gguf_extensions(projector_frontend, frontend_extensions);
+    register_gguf_extensions(projector_frontend, frontend_extensions);
     auto combined = projector_frontend.convert(projector_frontend.load(mmproj));
     const MmprojMetadata meta(combined);
     auto encoders = gguf::adapt_to_genai(combined);
