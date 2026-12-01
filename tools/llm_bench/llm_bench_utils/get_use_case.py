@@ -48,6 +48,19 @@ def log_and_return(case, model_type: str, model_name: str):
     return case, model_type, model_name
 
 
+def get_possible_use_cases(task: Optional[str], strict: bool = False):
+    """Return candidate use cases for a task, mapping image/video sub-tasks to USE_CASES keys."""
+    if not task:
+        return sum(USE_CASES.values(), [])
+    if task in IMAGE_GEN_TASKS:
+        task_key = "image_gen"
+    elif task in VIDEO_GEN_TASKS:
+        task_key = "video_gen"
+    else:
+        task_key = task
+    return USE_CASES[task_key] if strict else USE_CASES.get(task_key, [])
+
+
 def safe_json_load(file_path: Path) -> Optional[dict]:
     """Safely loads a JSON file, returning None on failure."""
     try:
@@ -67,14 +80,7 @@ def get_model_name(model_path: Path, task: Optional[str] = None) -> Tuple[Option
     model_parts = path.split(os.sep)
 
     # Determine possible use cases based on task
-    possible_use_cases = sum(USE_CASES.values(), [])
-    if task:
-        if task in IMAGE_GEN_TASKS:
-            possible_use_cases = USE_CASES.get("image_gen", [])
-        elif task in VIDEO_GEN_TASKS:
-            possible_use_cases = USE_CASES.get("video_gen", [])
-        else:
-            possible_use_cases = USE_CASES.get(task, [])
+    possible_use_cases = get_possible_use_cases(task)
 
     # Search for matching model type in path parts; prefer the longest matching prefix
     # so that e.g. "qwen3-vl" wins over "qwen3" and "llava-next" wins over "llava".
@@ -109,14 +115,7 @@ def normalize_model_ids(model_ids_list):
 
 
 def get_use_case_by_model_id(model_id, task=None):
-    possible_use_cases = sum(list(USE_CASES.values()), [])
-    if task:
-        if task in IMAGE_GEN_TASKS:
-            possible_use_cases = USE_CASES["image_gen"]
-        elif task in VIDEO_GEN_TASKS:
-            possible_use_cases = USE_CASES["video_gen"]
-        else:
-            possible_use_cases = USE_CASES[task]
+    possible_use_cases = get_possible_use_cases(task, strict=True)
     model_use_case, model_type = None, None
     for use_case in possible_use_cases:
         for m_type in normalize_model_ids(use_case.supported_model_types):
