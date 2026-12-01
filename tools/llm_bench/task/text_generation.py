@@ -442,6 +442,30 @@ def genai_generation_config_setup(model: object, max_gen_tokens: int, args: dict
     return gen_config
 
 
+def log_speculative_decoding_miss_rate(prefix, num_tokens, batch_size, inference_durations, args, gen_config=None):
+    """Log speculative decoding draft model miss rate when draft_model and num_assistant_tokens are active."""
+    if not args.get("draft_model", ""):
+        return
+    assistant_tokens = getattr(gen_config, "num_assistant_tokens", 0) if gen_config is not None else 0
+    if not assistant_tokens:
+        assistant_tokens = args.get("num_assistant_tokens") or 0
+    assistant_tokens = int(assistant_tokens)
+    if assistant_tokens <= 0:
+        return
+
+    total_output_tokens = num_tokens // batch_size if batch_size > 0 else 0
+    total_inferences = len(inference_durations)
+    draft_tokens_generated = max(0, total_inferences - 1) * assistant_tokens  # -1 for first token
+    accepted_draft_tokens = max(0, total_output_tokens - total_inferences)
+    rejected_draft_tokens = max(0, draft_tokens_generated - accepted_draft_tokens)
+    miss_rate = (rejected_draft_tokens / draft_tokens_generated * 100) if draft_tokens_generated > 0 else 0.0
+
+    log.info(f"{prefix} Draft Model Performance:")
+    log.info(f"{prefix}   Draft tokens generated: {draft_tokens_generated}")
+    log.info(f"{prefix}   Draft tokens rejected (misses): {rejected_draft_tokens}")
+    log.info(f"{prefix}   Miss rate: {miss_rate:.1f}%")
+
+
 def run_text_generation_genai(
     input_text,
     num,
@@ -605,6 +629,8 @@ def run_text_generation_genai(
         cb_metric=cache_usage,
         prefill_time=inference_durations[0] * 1000 if args.get("num_prefill_tokens", None) else "",
     )
+
+    log_speculative_decoding_miss_rate(prefix, num_tokens, args['batch_size'], inference_durations, args, gen_config)
 
     print_generated_output(prompt_index, num, result_md5_list, md5_list, generated_text, enable_prompt_permutations)
 
