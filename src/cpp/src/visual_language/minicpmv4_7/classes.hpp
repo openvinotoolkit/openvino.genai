@@ -18,18 +18,7 @@ namespace ov::genai {
 
 class VisionEncoderMiniCPMv4_7 : public VisionEncoder {
 public:
-    VisionEncoderMiniCPMv4_7(
-        const std::filesystem::path& model_dir,
-        const std::string& device,
-        const ov::AnyMap properties
-    );
-
-    VisionEncoderMiniCPMv4_7(
-        const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config
-    );
+    VisionEncoderMiniCPMv4_7(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
 
@@ -51,22 +40,11 @@ private:
 
 class InputsEmbedderMiniCPMv4_7 : public InputsEmbedder::IInputsEmbedder {
 public:
-    InputsEmbedderMiniCPMv4_7(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config
-    );
-
-    InputsEmbedderMiniCPMv4_7(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config
-    );
+    InputsEmbedderMiniCPMv4_7(const VLMConfig& vlm_config,
+                              const VLMModelSource& source,
+                              const Tokenizer& tokenizer,
+                              const std::string& device,
+                              const ov::AnyMap device_config);
 
     ov::Tensor get_inputs_embeds(
         const std::string& prompt,

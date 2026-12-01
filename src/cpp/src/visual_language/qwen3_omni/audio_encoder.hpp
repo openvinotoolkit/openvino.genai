@@ -6,11 +6,12 @@
 #include <filesystem>
 #include <vector>
 
-#include "whisper/feature_extractor.hpp"
 #include "circular_buffer_queue.hpp"
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "visual_language/vlm_config.hpp"
+#include "visual_language/vlm_model_source.hpp"
+#include "whisper/feature_extractor.hpp"
 
 namespace ov::genai {
 
@@ -24,7 +25,7 @@ public:
     /// overflow on attacker-controlled tensor shapes.
     static constexpr size_t MAX_AUDIO_SAMPLES = 480'000'000;
 
-    AudioEncoderQwen3Omni(const std::filesystem::path& model_dir,
+    AudioEncoderQwen3Omni(const VLMModelSource& source,
                           const VLMConfig& config,
                           const std::string& device,
                           const ov::AnyMap& properties);

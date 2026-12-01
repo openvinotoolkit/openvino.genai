@@ -11,14 +11,8 @@ namespace ov::genai {
 class InputsEmbedderQwen3ASR : public InputsEmbedder::IInputsEmbedder {
 public:
     InputsEmbedderQwen3ASR(const VLMConfig& config,
-                           const std::filesystem::path& model_dir,
+                           const VLMModelSource& source,
                            const Tokenizer& tokenizer,
-                           const std::string& device,
-                           const ov::AnyMap& properties);
-    InputsEmbedderQwen3ASR(const VLMConfig& config,
-                           const ModelsMap& models_map,
-                           const Tokenizer& tokenizer,
-                           const std::filesystem::path& config_dir,
                            const std::string& device,
                            const ov::AnyMap& properties);
 

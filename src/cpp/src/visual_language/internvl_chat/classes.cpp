@@ -218,27 +218,14 @@ ov::Tensor merge_text_and_image_embeddings_internvl(
 
 } // namespace
 
-InputsEmbedderInternVLChat::InputsEmbedderInternVLChat(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
+InputsEmbedderInternVLChat::InputsEmbedderInternVLChat(const VLMConfig& vlm_config,
+                                                       const VLMModelSource& source,
+                                                       const Tokenizer& tokenizer,
+                                                       const std::string& device,
+                                                       const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
     static_cast<VisionEncoderInternVLChat&>(*m_vision_encoder).update_vision_config(m_vlm_config);
 }
-
-InputsEmbedderInternVLChat::InputsEmbedderInternVLChat(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-    static_cast<VisionEncoderInternVLChat&>(*m_vision_encoder).update_vision_config(m_vlm_config);
-}
-
 
 NormalizedPrompt InputsEmbedderInternVLChat::normalize_prompt(const std::string& prompt, size_t base_id, const std::vector<EncodedImage>& images) const {
     auto [unified_prompt, images_sequence] = normalize(prompt, NATIVE_TAG, NATIVE_TAG + '\n', base_id, images.size());

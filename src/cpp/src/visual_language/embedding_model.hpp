@@ -4,21 +4,20 @@
 #pragma once
 
 #include <filesystem>
-#include <vector>
-#include <string>
 #include <memory>
+#include <openvino/openvino.hpp>
+#include <string>
+#include <vector>
 
+#include "circular_buffer_queue.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/runtime/core.hpp"
-#include "openvino/runtime/tensor.hpp"
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
-
-#include "visual_language/vlm_config.hpp"
-
-#include <openvino/openvino.hpp>
+#include "openvino/runtime/tensor.hpp"
 #include "visual_language/processor_config.hpp"
-#include "circular_buffer_queue.hpp"
+#include "visual_language/vlm_config.hpp"
+#include "visual_language/vlm_model_source.hpp"
 
 namespace ov {
 namespace genai {
@@ -33,32 +32,18 @@ class EmbeddingsModel {
 public:
     using Ptr = std::shared_ptr<EmbeddingsModel>;
 
-    EmbeddingsModel(const std::filesystem::path& model_dir,
-                    const float scale_emb,
-                    const std::string& device,
-                    const ov::AnyMap& properties);
-
-    EmbeddingsModel(const std::string& model,
-                    const ov::Tensor& weights,
+    EmbeddingsModel(const VLMModelSource& source,
                     const float scale_emb,
                     const std::string& device,
                     const ov::AnyMap& properties);
 
     EmbeddingsModel() = default;
 
-    static Ptr create(const std::filesystem::path& model_dir,
+    static Ptr create(const VLMModelSource& source,
                       const float scale_emb,
                       const std::string& device,
                       const ov::AnyMap& properties) {
-        return std::make_shared<EmbeddingsModel>(model_dir, scale_emb, device, properties);
-    }
-
-    static Ptr create(const std::string& model,
-                      const ov::Tensor& weights,
-                      const float scale_emb,
-                      const std::string& device,
-                      const ov::AnyMap& properties) {
-        return std::make_shared<EmbeddingsModel>(model, weights, scale_emb, device, properties);
+        return std::make_shared<EmbeddingsModel>(source, scale_emb, device, properties);
     }
 
     // We have getter for the request queue, so we can reserve request outside of infer scope

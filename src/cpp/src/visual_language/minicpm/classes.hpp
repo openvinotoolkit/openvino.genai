@@ -33,17 +33,8 @@ class VisionEncoderMiniCPM : public VisionEncoder {
 
     ResampledImage resample_encoded_image(const EncodedImage& image, const ov::Tensor& slices, const ImageSize& target_sizes);
 public:
-    VisionEncoderMiniCPM(
-        const std::filesystem::path& model_dir,
-        const std::string& device,
-        const ov::AnyMap properties);
+    VisionEncoderMiniCPM(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 
-
-    VisionEncoderMiniCPM(
-        const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
 
     EncodedVideo encode_frames(const std::vector<ov::Tensor>& frames) override;
@@ -62,20 +53,11 @@ class InputsEmbedderMiniCPM : public InputsEmbedder::IInputsEmbedder {
     ov::Tensor resample_video_group(const EncodedVideo& video, size_t group_index, size_t pad_to_max);
 
 public:
-    InputsEmbedderMiniCPM(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config);
-    
-    InputsEmbedderMiniCPM(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    InputsEmbedderMiniCPM(const VLMConfig& vlm_config,
+                          const VLMModelSource& source,
+                          const Tokenizer& tokenizer,
+                          const std::string& device,
+                          const ov::AnyMap device_config);
 
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) override;
 

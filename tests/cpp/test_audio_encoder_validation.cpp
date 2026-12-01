@@ -209,7 +209,10 @@ namespace {
 // still initialises the config and the mel extractor, so preprocess_audio() runs without a
 // compiled model. Point it at a directory that holds no audio encoder.
 Encoder make_encoder_without_model() {
-    return Encoder(std::filesystem::temp_directory_path(), ov::genai::VLMConfig{}, "CPU", {});
+    return Encoder(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                   ov::genai::VLMConfig{},
+                   "CPU",
+                   {});
 }
 
 ov::Tensor make_pcm(size_t n_samples) {

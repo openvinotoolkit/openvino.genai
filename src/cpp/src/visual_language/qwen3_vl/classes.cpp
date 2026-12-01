@@ -351,40 +351,14 @@ EncodedVideo VisionEncoderQwen3VL::encode_frames(const std::vector<ov::Tensor>& 
     return encoded_video;
 }
 
-InputsEmbedderQwen3VL::InputsEmbedderQwen3VL(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen2VL(vlm_config, model_dir, tokenizer, device, device_config),
-    m_use_patched_pos_model(!is_cpp_pos_embeds_fallback_requested()) {
-    auto pos_model = utils::singleton_core().read_model(
-        model_dir / "openvino_vision_embeddings_pos_model.xml");
-    if (m_use_patched_pos_model) {
-        pos_model = patch_weighted_sum_into_pos_model(pos_model);
-    }
-    auto pos_compiled = utils::singleton_core().compile_model(
-        pos_model, device, utils::get_model_properties(device_config, "vision_embeddings_pos", device));
-    m_ireq_queue_vision_embeddings_pos = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        pos_compiled.get_property(ov::optimal_number_of_infer_requests),
-        [&pos_compiled]() -> ov::InferRequest {
-            return pos_compiled.create_infer_request();
-        });
-}
-
-InputsEmbedderQwen3VL::InputsEmbedderQwen3VL(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen2VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config),
-    m_use_patched_pos_model(!is_cpp_pos_embeds_fallback_requested()) {
-    const auto& [pos_model_str, pos_weights] =
-        utils::get_model_weights_pair(models_map, "vision_embeddings_pos");
-    auto pos_model = utils::singleton_core().read_model(pos_model_str, pos_weights);
+InputsEmbedderQwen3VL::InputsEmbedderQwen3VL(const VLMConfig& vlm_config,
+                                             const VLMModelSource& source,
+                                             const Tokenizer& tokenizer,
+                                             const std::string& device,
+                                             const ov::AnyMap device_config)
+    : InputsEmbedderQwen2VL(vlm_config, source, tokenizer, device, device_config),
+      m_use_patched_pos_model(!is_cpp_pos_embeds_fallback_requested()) {
+    auto pos_model = source.read_model("vision_embeddings_pos");
     if (m_use_patched_pos_model) {
         pos_model = patch_weighted_sum_into_pos_model(pos_model);
     }
