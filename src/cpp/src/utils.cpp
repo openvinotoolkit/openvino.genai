@@ -23,6 +23,9 @@
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/lora_adapter.hpp"
 #include "gguf_utils/gguf_utils.hpp"
+#ifdef ENABLE_GGUF
+#    include "gguf_utils/gguf_frontend_extensions.hpp"
+#endif
 
 
 #include "sampling/sampler.hpp"
@@ -502,11 +505,13 @@ void save_openvino_model(const std::shared_ptr<ov::Model>& model, const std::str
     }
 }
 
-std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,  const ov::AnyMap& properties) {
+std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
+                                      const ov::AnyMap& properties,
+                                      const ExtensionList& frontend_extensions) {
     const auto gguf_props = gguf_utils::extract_gguf_properties(properties);
     const ov::AnyMap& filtered_properties = gguf_props.rest;
     if (is_gguf_model(model_dir)) {
-        return gguf_utils::read_gguf_model(model_dir, gguf_props);
+        return gguf_utils::read_gguf_model(model_dir, gguf_props, frontend_extensions);
     } else {
         std::filesystem::path model_path = model_dir;
 
@@ -518,7 +523,17 @@ std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,  c
             OPENVINO_THROW("Could not find a model in the directory '", model_dir, "'");
         }
 
-        return singleton_core().read_model(model_path, {}, filtered_properties);
+        auto model = singleton_core().read_model(model_path, {}, filtered_properties);
+        // The IR frontend records the weights file in rt_info only if its weights provider knows the file path. Device
+        // plugins use it when they read weights from the file at compile time (e.g. GPU MoE offloading with
+        // OFFLOAD_RATIO, weightless cache), so users don't have to pass the WEIGHTS_PATH property.
+        if (!model->has_rt_info("__weights_path")) {
+            const auto weights_path = std::filesystem::path(model_path).replace_extension(".bin");
+            if (std::filesystem::exists(weights_path)) {
+                model->get_rt_info()["__weights_path"] = weights_path.string();
+            }
+        }
+        return model;
     }
 }
 
@@ -1109,14 +1124,33 @@ ExtensionList extract_extensions(ov::AnyMap& properties) {
 }
 
 void extract_extensions_to_core(ov::AnyMap& properties) {
+    extract_extensions_to_core(properties, false);
+}
+
+ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_frontend_registers_extensions_separately) {
     ExtensionList extensions = extract_extensions(properties);
+#ifdef ENABLE_GGUF
+    if (gguf_frontend_registers_extensions_separately) {
+        extensions = resolve_gguf_extensions(extensions);
+    }
+#else
+    (void)gguf_frontend_registers_extensions_separately;
+#endif
+
     for (const auto& extension : extensions) {
         if (std::holds_alternative<std::filesystem::path>(extension)) {
             singleton_core().add_extension(std::get<std::filesystem::path>(extension));
         } else {
-            singleton_core().add_extension(std::get<std::shared_ptr<ov::Extension>>(extension));
+            const auto& object = std::get<std::shared_ptr<ov::Extension>>(extension);
+#ifdef ENABLE_GGUF
+            if (gguf_frontend_registers_extensions_separately && is_gguf_frontend_extension(object)) {
+                continue;
+            }
+#endif
+            singleton_core().add_extension(object);
         }
     }
+    return extensions;
 }
 
 void log_attention_backend(const std::string& attention_backend) {
