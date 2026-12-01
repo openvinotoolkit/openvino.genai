@@ -140,18 +140,22 @@ Speculative decoding with `draft_model` is not supported for GGUF `VLMPipeline`.
 | LLaVA 1.5 | `mlp` | Images |
 | InternVL | `internvl` | Images |
 
-LLaVA 1.5 and InternVL use the existing native frontend vision graphs. These routes do not include
-LLaVA Next or MiniCPM-V. The LLaVA 1.5 route rejects projectors declaring image grids, image splitting,
-spatial patch merging, padded or any-resolution processing. All supported pairs require the standard
-language embedding interface; LLaVA 1.5 and InternVL additionally require rank-2 int64 `position_ids`.
-For a LLaVA checkpoint without
-a chat template, provide its formatted prompt and set `apply_chat_template=False` when generating.
+:::note LLaVA 1.5 and InternVL
+These models use the existing native frontend vision graphs. LLaVA Next and MiniCPM-V are not
+supported. LLaVA 1.5 rejects projectors declaring image grids, image splitting, spatial patch merging,
+padded or any-resolution processing. All supported pairs require the standard language embedding
+interface; LLaVA 1.5 and InternVL additionally require rank-2 int64 `position_ids`. For a LLaVA
+checkpoint without a chat template, provide its formatted prompt and set `apply_chat_template=False`
+when generating.
+:::
 
-These pairs depend on the OpenVINO frontend version. Compatibility checks cannot confirm that two
+:::info
+Supported pairs depend on the OpenVINO frontend version. Compatibility checks cannot confirm that two
 files come from the same checkpoint, so use its matching projector. Paged attention is selected using
 the existing backend rules; request `ATTENTION_BACKEND="SDPA"` explicitly when needed.
+:::
 
-## Load models with extensions
+### Load models with extensions
 
 Pass `extensions` to `VLMPipeline` to register them with OpenVINO Core and with both the language
 and projector GGUF frontends before loading. See [Extensions](./extensions.mdx) for examples.
