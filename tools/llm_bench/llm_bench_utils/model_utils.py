@@ -173,6 +173,8 @@ def parse_dataset_columns(columns):
             )
         if not name:
             raise RuntimeError(f"Empty column name in --dataset_column '{item}'")
+        if DATASET_COLUMN_ROLES[role] in parsed:
+            raise RuntimeError(f"--dataset_column sets the {role} column more than once, got {columns}")
         parsed[DATASET_COLUMN_ROLES[role]] = name
     if "prompt" not in parsed:
         raise RuntimeError(f"--dataset_column must contain a text column, got {columns}")
@@ -272,6 +274,7 @@ def analyze_args(args):
     model_args['lora_alphas'] = args.lora_alphas
     model_args['lora_mode'] = args.lora_mode
     model_args["empty_lora"] = args.empty_lora
+    model_args["les_predictor"] = args.les_predictor
     model_args["taylorseer_config"] = get_config(args.taylorseer_config) if args.taylorseer_config else None
     model_args["devices"] = args.device
     model_args["prompt_index"] = [] if args.prompt_index is not None else None
@@ -390,7 +393,7 @@ def analyze_args(args):
             model_args["chat_iter"] = 1
 
     model_args["full_chat"] = args.full_chat
-    if model_args["devices"] == "NPU" and not model_args["full_chat"]:
+    if args.device.upper() == "NPU" and not model_args["full_chat"]:
         log.warning("NPU requires full chat history; enabling --full_chat.")
         model_args["full_chat"] = True
 
