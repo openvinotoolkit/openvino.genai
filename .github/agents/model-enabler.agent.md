@@ -13,6 +13,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 | model-checker           | skill | `.github/skills/model-checker/SKILL.md`           |
 | model-analysis          | agent | `.github/agents/model-analysis.agent.md`          |
 | vlm-model-enabler       | skill | `.github/skills/vlm-model-enabler/SKILL.md`       |
+| update-genai-cli        | skill | `.github/skills/update-genai-cli/SKILL.md`        |
 | update-docs             | skill | `.github/skills/update-docs/SKILL.md`             |
 | wwb-fail-analyzer       | skill | `.github/skills/wwb-fail-analyzer/SKILL.md`       |
 | llm-bench-fail-analyzer | skill | `.github/skills/llm-bench-fail-analyzer/SKILL.md` |
@@ -47,7 +48,7 @@ Read and follow the **model-checker** skill.
 Read **model-checker** step results. Depending on the results:
 
 - If all steps passed, proceed to Step 4.
-- If optimum-intel export failed or wwb results for optimum-intel below threshold, proceed to Step 5 with a summary of the failure, the analysis report path, and relevant log paths.
+- If optimum-intel export failed or wwb results for optimum-intel below threshold, proceed to Step 5 with a summary of the failure, the analysis report path, and relevant log paths. If the user wants the model exported by genai-cli instead, proceed to Step 2 and use the **update-genai-cli** skill in Step 3.
 - If GenAI inference test failed or wwb results for GenAI below threshold, proceed to Step 2.
 - If wwb or llm_bench execution failed proceed to **llm-bench-fail-analyzer** or **wwb-fail-analyzer** skill.
 
@@ -61,6 +62,7 @@ If the analysis agent reports the model is missing from the installed `transform
 
 Select the enablement skill based on the task:
 
+- **Export by genai-cli** (optimum-intel cannot export the model, the model type already has a native genai-cli exporter, or the user asked for a native export) → Read and follow the **update-genai-cli** skill first. It produces the OpenVINO IRs the pipeline consumes. Then continue with the pipeline enablement below if the pipeline also needs changes.
 - **`image-text-to-text`** → Read and follow the **vlm-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2.
 - Other tasks → Proceed with implementation based on the failure analysis and the analysis report from Step 2.
 
@@ -96,6 +98,7 @@ Report a structured summary:
 - **Model Enablement Status**:
   - **Enabled/Not Enabled** if passed all model-checker steps
   - **Details**: Provide a summary of changes. Highlight design and architectural decisions made during enablement.
+  - **Export tool**: optimum-intel or genai-cli (native exporter path, if **update-genai-cli** was used)
 - **Tests Status**:
   - **Added/Not Added** for `tests/python_tests` coverage with the tiny-random VLM model
   - **Tiny-random model**: `<tiny_random_model_id>` and how it was identified (optimum-intel description or HuggingFace Hub)
