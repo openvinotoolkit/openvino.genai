@@ -140,6 +140,51 @@ TEST_F(Qwen3ASRDecoderFormatTest, NPUDecoderRequiresPositiveEncoderCapacity) {
     }
 }
 
+TEST_F(Qwen3ASRDecoderFormatTest, AutomaticBucketsValidateResponseCapacityAtConstruction) {
+    save_decoder(true, true);
+    using ov::genai::Qwen3ASRDecoderNPU;
+    EXPECT_NO_THROW(Qwen3ASRDecoderNPU(m_model_dir, {{"MIN_RESPONSE_LEN", 256}}, 845));
+    EXPECT_NO_THROW(Qwen3ASRDecoderNPU(m_model_dir, {{"MIN_RESPONSE_LEN", int64_t{256}}}, 845));
+    EXPECT_THROW(Qwen3ASRDecoderNPU(m_model_dir, {{"MIN_RESPONSE_LEN", -1}}, 845), ov::Exception);
+    EXPECT_THROW(Qwen3ASRDecoderNPU(m_model_dir, {{"MIN_RESPONSE_LEN", std::string{"256"}}}, 845), ov::Exception);
+}
+
+TEST(Qwen3ASRPromptBucketTest, SelectsSmallestPromptCapacity) {
+    for (const auto& lengths : std::vector<std::pair<size_t, size_t>>{{1, 64},
+                                                                      {31, 64},
+                                                                      {64, 64},
+                                                                      {65, 128},
+                                                                      {83, 128},
+                                                                      {128, 128},
+                                                                      {129, 256},
+                                                                      {213, 256},
+                                                                      {256, 256},
+                                                                      {257, 512},
+                                                                      {512, 512},
+                                                                      {513, 1024},
+                                                                      {1024, 1024}}) {
+        EXPECT_EQ(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(lengths.first, 128, 1024, 128), lengths.second);
+    }
+}
+
+TEST(Qwen3ASRPromptBucketTest, PreservesGenerationBudget) {
+    EXPECT_EQ(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(31, 256, 1024, 128), 256u);
+    EXPECT_EQ(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(83, 448, 1024, 128), 512u);
+    EXPECT_EQ(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(31, SIZE_MAX, 1024, 128), 1024u);
+    EXPECT_EQ(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(1024, SIZE_MAX, 1024, 128), 1024u);
+    EXPECT_EQ(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(31, 256, 1024, 512), 64u);
+}
+
+TEST(Qwen3ASRPromptBucketTest, HandlesNonPowerOfTwoMaximum) {
+    EXPECT_EQ(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(513, 128, 960, 128), 960u);
+    EXPECT_EQ(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(1, 128, 32, 128), 32u);
+}
+
+TEST(Qwen3ASRPromptBucketTest, RejectsInvalidPromptLength) {
+    EXPECT_THROW(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(0, 128, 1024, 128), ov::Exception);
+    EXPECT_THROW(ov::genai::Qwen3ASRDecoderNPU::select_prompt_bucket(1025, 128, 1024, 128), ov::Exception);
+}
+
 INSTANTIATE_TEST_SUITE_P(Devices, Qwen3ASRDecoderFormatTest, ::testing::Values("CPU", "NPU"));
 
 }  // namespace

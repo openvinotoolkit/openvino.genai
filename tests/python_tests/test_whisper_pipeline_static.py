@@ -358,3 +358,21 @@ def test_qwen3_asr_npu_capacity_includes_chunk_boundary_search(qwen3_asr_npu_pip
 
     assert first.texts == repeated.texts
     assert len(first.perf_metrics.asr_raw_metrics.encode_inference_durations) == 2
+
+
+def test_qwen3_asr_npu_prompt_bucket_switching(qwen3_asr_npu_pipelines):
+    from utils.asr_utils.qwen3_asr import qwen3_asr_model_path
+
+    _, bucketed, chunk_frames, hop_length, _ = qwen3_asr_npu_pipelines
+    fixed = ov_genai.ASRPipeline(qwen3_asr_model_path(), "NPU", MAX_PROMPT_LEN=1024, **NPUW_CPU_PROPERTIES)
+    generation = {"language": "English", "max_new_tokens": 8}
+    audio_by_chunks = {
+        chunks: np.full(chunks * chunk_frames * hop_length, 0.01, dtype=np.float32).tolist()
+        for chunks in (1, 5, 15)
+    }
+    reference = {chunks: fixed.generate(audio, **generation) for chunks, audio in audio_by_chunks.items()}
+    for chunks in (1, 5, 15, 1):
+        expected = reference[chunks]
+        actual = bucketed.generate(audio_by_chunks[chunks], **generation)
+        assert actual.texts == expected.texts
+        assert actual.languages == expected.languages

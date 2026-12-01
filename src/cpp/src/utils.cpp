@@ -52,25 +52,23 @@ std::optional<T> get_option(const ov::AnyMap& config, const std::string& option_
     return std::nullopt;
 }
 
-std::optional<uint32_t> pop_int_and_cast(ov::AnyMap& config, const std::string& key) {
-    auto anyopt = ov::genai::utils::pop_option(config, key);
-    if (anyopt.has_value()) {
-        const auto any = anyopt.value();
-        int64_t value;
-        // NB: Integer value coming from python has int64_t datatype
-        if (any.is<int64_t>()) {
-            value = any.as<int64_t>();
-        } else if (any.is<int>()) {
-            value = any.as<int>();
-        } else {
-            OPENVINO_THROW("Failed to extract " + key + ". Type mismatch: expected types: int or int64_t");
-        }
-        if (value < 0) {
-            OPENVINO_THROW(key + " cannot be negative!");
-        }
-        return std::make_optional(static_cast<uint32_t>(value));
+std::optional<uint32_t> get_int_and_cast(const ov::AnyMap& config, const std::string& key) {
+    const auto option = config.find(key);
+    if (option == config.end()) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto& any = option->second;
+    OPENVINO_ASSERT(any.is<int64_t>() || any.is<int>(),
+                    "Failed to extract ", key, ". Type mismatch: expected types: int or int64_t");
+    const int64_t value = any.is<int64_t>() ? any.as<int64_t>() : any.as<int>();
+    OPENVINO_ASSERT(value >= 0, key, " cannot be negative!");
+    return static_cast<uint32_t>(value);
+}
+
+std::optional<uint32_t> pop_int_and_cast(ov::AnyMap& config, const std::string& key) {
+    const auto value = get_int_and_cast(config, key);
+    config.erase(key);
+    return value;
 }
 
 void update_npu_config(ov::AnyMap& config,
@@ -744,7 +742,8 @@ void get_npu_model_config(ov::AnyMap& properties,
         update_npu_config_whisper(properties, kv_pos, kv_desc);
     } else {
         kv_desc.max_prompt_len = pop_int_and_cast(properties, "MAX_PROMPT_LEN").value_or(1024u);
-        kv_desc.min_response_len = pop_int_and_cast(properties, "MIN_RESPONSE_LEN").value_or(128u);
+        kv_desc.min_response_len = ov::genai::utils::get_npu_min_response_len(properties);
+        properties.erase("MIN_RESPONSE_LEN");
         update_npu_config(properties, kv_pos, kv_desc);
     }
 }
@@ -818,6 +817,10 @@ std::pair<ov::CompiledModel, KVDesc> compile_decoder_for_npu_impl(const std::sha
     }
 
     return {compiled, kv_desc};
+}
+
+uint32_t get_npu_min_response_len(const ov::AnyMap& properties) {
+    return get_int_and_cast(properties, "MIN_RESPONSE_LEN").value_or(128u);
 }
 
 std::pair<ov::CompiledModel, KVDesc> compile_decoder_for_npu(const std::shared_ptr<ov::Model>& model,

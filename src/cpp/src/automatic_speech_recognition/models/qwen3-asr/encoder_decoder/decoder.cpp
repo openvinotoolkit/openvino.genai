@@ -51,6 +51,8 @@ EncodedResults Qwen3ASRDecoder::generate(const ov::Tensor& input_ids,
     const size_t batch_size = prompts_shape[0];
     OPENVINO_ASSERT(batch_size == 1 || !streamer_ptr, "Streaming is only supported with batch_size == 1");
 
+    prepare_for_prompt(prompts_shape[1], config);
+
     // Reset decoder state for fresh generation
     m_request.reset_state();
 

@@ -588,6 +588,26 @@ The forced aligner is also available as a standalone `ASRForcedAligner` class, u
     </TabItemCpp>
 </LanguageTabs>
 
+#### Qwen3-ASR NPU Prompt Capacity
+
+For Qwen3-ASR exports containing `openvino_encoder_model.xml` and a stateful
+`openvino_decoder_model.xml`, the NPU pipeline selects the smallest suitable
+decoder prompt capacity from 64, 128, 256, 512, and the model-specific maximum
+(typically 1024 tokens). Selection accounts for the complete prompt, including
+audio tokens. If `max_new_tokens` exceeds the capacity reserved by
+`MIN_RESPONSE_LEN` (128 tokens by default), the excess also counts toward the
+required prompt capacity. A large or unspecified generation limit can select
+the maximum capacity even for short audio.
+
+The pipeline compiles each capacity on first use in `generate()` and caches it
+for subsequent requests. Warm up the required capacities before measuring
+latency. Caching multiple capacities increases memory use.
+
+Setting `MAX_PROMPT_LEN`, `NPUW_LLM_MAX_PROMPT_LEN`, or
+`NPUW_LLM_MIN_RESPONSE_LEN` keeps the fixed-capacity path, as does configuring
+blob import or export. Automatic capacity selection does not apply to the
+split export that uses the PagedAttention backend.
+
 #### Long-Form Audio Processing
 
 Whisper models are designed for audio segments up to 30 seconds in length.

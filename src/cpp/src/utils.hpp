@@ -256,6 +256,8 @@ struct KVDesc {
     uint32_t min_response_len;
 };
 
+uint32_t get_npu_min_response_len(const ov::AnyMap& properties);
+
 std::pair<ov::CompiledModel, KVDesc> compile_decoder_for_npu(const std::shared_ptr<ov::Model>& model,
                                                              const ov::AnyMap& config,
                                                              const KVAxesPosition& kv_pos,

@@ -31,6 +31,8 @@ public:
 protected:
     Qwen3ASRDecoder() = default;
 
+    virtual void prepare_for_prompt(size_t, const ASRGenerationConfig&) {}
+
     static std::shared_ptr<ov::Model> read_model(const std::filesystem::path& models_path,
                                                  const ov::AnyMap& properties);
 
