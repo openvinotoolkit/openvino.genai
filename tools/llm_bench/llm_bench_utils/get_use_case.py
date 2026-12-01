@@ -9,8 +9,21 @@ from typing import Optional, Tuple
 import llm_bench_utils.model_utils as model_utils
 from llm_bench_utils.config_class import (
     USE_CASES,
-    UseCaseImageGen
+    UseCaseImageGen,
+    UseCaseVideoGen,
 )
+
+IMAGE_GEN_TASKS = set(UseCaseImageGen.TASK.keys()) | {v["name"] for v in UseCaseImageGen.TASK.values()}
+VIDEO_GEN_TASKS = set(UseCaseVideoGen.TASK.keys()) | {v["name"] for v in UseCaseVideoGen.TASK.values()}
+
+
+def _resolve_task_key(task: str) -> str:
+    """Map image/video generation sub-task names to their USE_CASES key."""
+    if task in IMAGE_GEN_TASKS:
+        return "image_gen"
+    if task in VIDEO_GEN_TASKS:
+        return "video_gen"
+    return task
 
 KNOWN_FRAMEWORKS = ['pytorch', 'ov', 'dldt']
 
@@ -65,10 +78,7 @@ def get_model_name(model_path: Path, task: Optional[str] = None) -> Tuple[Option
     # Determine possible use cases based on task
     possible_use_cases = sum(USE_CASES.values(), [])
     if task:
-        if task in UseCaseImageGen.TASK:
-            possible_use_cases = USE_CASES.get("image_gen", [])
-        else:
-            possible_use_cases = USE_CASES.get(task, [])
+        possible_use_cases = USE_CASES.get(_resolve_task_key(task), [])
 
     # Search for matching model type in path parts; prefer the longest matching prefix
     # so that e.g. "qwen3-vl" wins over "qwen3" and "llava-next" wins over "llava".
@@ -105,10 +115,7 @@ def normalize_model_ids(model_ids_list):
 def get_use_case_by_model_id(model_id, task=None):
     possible_use_cases = sum(list(USE_CASES.values()), [])
     if task:
-        if task in list(UseCaseImageGen.TASK.keys()):
-            possible_use_cases = USE_CASES["image_gen"]
-        else:
-            possible_use_cases = USE_CASES[task]
+        possible_use_cases = USE_CASES[_resolve_task_key(task)]
     model_use_case, model_type = None, None
     for use_case in possible_use_cases:
         for m_type in normalize_model_ids(use_case.supported_model_types):
