@@ -22,11 +22,7 @@ namespace genai {
 // PagedAttention via the base ContinuousBatchingImpl scheduler/cache/model-runner, batching the
 // talker's forward pass across multiple concurrent sessions. The code-predictor/sampling/decode
 // subsystem (Qwen3TTSCodecEngine, shared with the SDPA driver Qwen3TTSImpl) runs once per frame,
-// per sequence, synchronously inside generate_candidates_for_prompt_lookup() -- the hook point
-// ContinuousBatchingImpl::step() calls right after sampling and before the automatic
-// embedding-table-lookup fallback (append_embeddings()), which this class's per-frame embedding
-// injection always preempts (append_embeddings() becomes a no-op once every generated id already
-// has a matching entry in get_generated_ids_embeds()).
+// per sequence, through the step hook after sampling and before the automatic embedding lookup.
 //
 // Supports CustomVoice, VoiceDesign, Base x-vector, and Base ICL voice-cloning prefills. Reference
 // codec IDs are retained per request so final waveform decoding can remove the reference-audio
@@ -51,13 +47,11 @@ public:
     uint32_t get_output_sample_rate() const;
     void clear_dynamic_cache_after_batch();
     void report_perf_if_drained();
-
-protected:
-    void generate_candidates_for_prompt_lookup() override;
-    void on_request_terminal(const SequenceGroup::Ptr& sequence_group, GenerationStatus status) override;
-    void on_request_failed(const SequenceGroup::Ptr& sequence_group, std::exception_ptr error) noexcept override;
+    void step() override;
 
 private:
+    class StepHook;
+
     // Per-request state that persists across step() calls. Qwen3-TTS has no equivalent of the
     // token-oriented GenerationStream SequenceGroup already owns, hence the separate map here.
     struct RequestState {
@@ -73,10 +67,13 @@ private:
     };
 
     ov::Tensor get_last_hidden_state(const Sequence::Ptr& sequence) const;
-    void process_new_frame(const SequenceGroup::Ptr& sequence_group,
-                           const Sequence::Ptr& sequence,
-                           RequestState& state,
-                           const std::vector<int64_t>* generated_groups = nullptr);
+    std::vector<IStepHook::RequestOutcome> after_sampling(const std::vector<SequenceGroup::Ptr>& requests);
+    void finish_request(const SequenceGroup::Ptr& sequence_group, GenerationStatus status);
+    void fail_request(const SequenceGroup::Ptr& sequence_group, std::exception_ptr error) noexcept;
+    IStepHook::RequestOutcome process_new_frame(const SequenceGroup::Ptr& sequence_group,
+                                                const Sequence::Ptr& sequence,
+                                                RequestState& state,
+                                                const std::vector<int64_t>* generated_groups = nullptr);
     void finalize_request(const SequenceGroup::Ptr& sequence_group, RequestState& state);
 
     Qwen3TTSCodecEngine m_engine;

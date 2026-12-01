@@ -126,6 +126,11 @@ public:
         return m_status;
     }
 
+    std::exception_ptr get_error() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_error;
+    }
+
     void set_perf_metrics(PerfMetrics perf_metrics) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_perf_metrics = std::move(perf_metrics);
