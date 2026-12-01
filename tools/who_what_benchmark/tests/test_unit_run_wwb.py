@@ -30,17 +30,30 @@ def reset_session_retries(monkeypatch):
 
 @pytest.mark.parametrize(
     ("output", "expected_delay"),
-    [(RATE_LIMIT_OUTPUT, 50), (DNS_OUTPUT, conftest.WWB_DEFAULT_RETRY_DELAY_SECONDS)],
+    [(RATE_LIMIT_OUTPUT, 50 + 7), (DNS_OUTPUT, conftest.WWB_DEFAULT_RETRY_DELAY_SECONDS + 7)],
     ids=["rate_limit_waits_retry_after", "network_error_waits_default"],
 )
 def test_run_wwb_retries_transient_error(output, expected_delay):
     with (
         patch("conftest.subprocess.check_output", side_effect=[_failure(output), "ok"]) as check_output,
         patch("conftest.time.sleep") as sleep,
+        patch("conftest.random.uniform", return_value=7) as jitter,
     ):
         assert run_wwb(["--help"]) == "ok"
     assert check_output.call_count == 2
+    jitter.assert_called_once_with(0, conftest.WWB_MAX_RETRY_JITTER_SECONDS)
     sleep.assert_called_once_with(expected_delay)
+
+
+def test_run_wwb_retry_delay_is_capped():
+    output = "429 Too Many Requests\nRetry after 118 seconds (0/3000 requests remaining in current 300s window).\n"
+    with (
+        patch("conftest.subprocess.check_output", side_effect=[_failure(output), "ok"]),
+        patch("conftest.time.sleep") as sleep,
+        patch("conftest.random.uniform", return_value=conftest.WWB_MAX_RETRY_JITTER_SECONDS),
+    ):
+        run_wwb(["--help"])
+    sleep.assert_called_once_with(conftest.WWB_MAX_RETRY_DELAY_SECONDS)
 
 
 def test_run_wwb_does_not_retry_real_failure():

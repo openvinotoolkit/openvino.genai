@@ -1,4 +1,5 @@
 import os
+import random
 import re
 import pytest
 import logging
@@ -242,20 +243,24 @@ WWB_TRANSIENT_ERROR = re.compile(
 WWB_RETRY_AFTER = re.compile(r"Retry after (\d+) seconds")
 WWB_DEFAULT_RETRY_DELAY_SECONDS = 30
 WWB_MAX_RETRY_DELAY_SECONDS = 120
+# CI jobs share one Hugging Face token, so jobs rate-limited together get the same Retry-After.
+# A random extra delay spreads their reruns instead of starting them all at the same moment.
+WWB_MAX_RETRY_JITTER_SECONDS = 30
 WWB_MAX_ATTEMPTS = 3
 # Caps the total wait of a session, so that a long outage fails the job instead of running into its timeout.
 WWB_MAX_SESSION_RETRIES = 2
 _wwb_session_retries = 0
 
 
-def _wwb_retry_delay(output: str) -> int | None:
+def _wwb_retry_delay(output: str) -> float | None:
     """Returns the seconds to wait before rerunning a failed wwb command, or None if the failure is not transient."""
     if not output or not WWB_TRANSIENT_ERROR.search(output):
         return None
     retry_after = [int(seconds) for seconds in WWB_RETRY_AFTER.findall(output)]
     # A few extra seconds so the rerun does not start right at the window boundary
     delay = max(retry_after) + 5 if retry_after else WWB_DEFAULT_RETRY_DELAY_SECONDS
-    return min(delay, WWB_MAX_RETRY_DELAY_SECONDS)
+    delay += random.uniform(0, WWB_MAX_RETRY_JITTER_SECONDS)  # nosec B311
+    return round(min(delay, WWB_MAX_RETRY_DELAY_SECONDS), 1)
 
 
 def write_les_predictor(path: Path, hidden_size: int = 8, num_experts: int = 4, decoder_layers=(2,)) -> Path:
