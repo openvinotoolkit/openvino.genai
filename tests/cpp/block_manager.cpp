@@ -4,8 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <limits>
 #include <numeric>
+#include <thread>
 
 #include "continuous_batching/scheduler.hpp"
 #include "openvino/genai/generation_config.hpp"
@@ -1903,4 +1905,160 @@ TEST(TestBlockManager, PrefixRestoreStalePlanReturnsFalseWithoutRestoring) {
 
     EXPECT_FALSE(block_manager.restore_cached_blocks(consumer_group, stale_plan));
     EXPECT_FALSE(block_manager.has_block_table(consumer_group->get_running_sequences().at(0)->get_id()));
+}
+
+namespace {
+
+class PrefixCacheEvictionOrder {
+public:
+    explicit PrefixCacheEvictionOrder(size_t num_blocks) : m_manager(num_blocks, true, 4, 1) {}
+
+    /// Runs a request whose prompt is @p tokens through prefill and returns its sequence id.
+    uint64_t run(const std::vector<int64_t>& tokens) {
+        auto group = create_sequence_group(tokens, m_next_request_id++);
+        m_manager.restore_cached_blocks(group);
+        group->schedule_tokens(tokens.size() - group->get_num_processed_tokens());
+        m_manager.append_slots(group);
+        group->finish_iteration();
+        m_groups.push_back(group);
+        return group->get_running_sequences().front()->get_id();
+    }
+
+    void finish(uint64_t seq_id, const std::optional<ov::genai::CacheRetentionConfig>& retention) {
+        m_manager.free_sequence(seq_id, retention);
+    }
+
+    /// @return Number of prompt tokens a new request with @p tokens plus one more token restores from the cache.
+    size_t restorable_tokens(std::vector<int64_t> tokens) {
+        tokens.push_back(999);
+        auto group = create_sequence_group(tokens, m_next_request_id++);
+        m_manager.restore_cached_blocks(group);
+        m_groups.push_back(group);
+        return group->get_num_processed_tokens();
+    }
+
+    ~PrefixCacheEvictionOrder() {
+        for (const auto& group : m_groups) {
+            const uint64_t seq_id = group->get_running_sequences().front()->get_id();
+            if (m_manager.has_block_table(seq_id)) {
+                m_manager.free_sequence(seq_id);
+            }
+        }
+    }
+
+private:
+    ov::genai::BlockManager m_manager;
+    std::vector<ov::genai::SequenceGroup::Ptr> m_groups;
+    uint64_t m_next_request_id = 100;
+};
+
+std::vector<int64_t> token_range(int64_t start, size_t count) {
+    std::vector<int64_t> tokens(count);
+    std::iota(tokens.begin(), tokens.end(), start);
+    return tokens;
+}
+
+}  // namespace
+
+TEST(TestBlockManager, PrefixCacheEvictsLeastRecentlyReleasedChainFromItsEnd) {
+    PrefixCacheEvictionOrder cache(4);
+    const uint64_t a = cache.run(token_range(0, 8));
+    const uint64_t b = cache.run(token_range(100, 8));
+    cache.finish(b, std::nullopt);
+    cache.finish(a, std::nullopt);
+
+    cache.run(token_range(200, 4));
+
+    // b was released first, so its last block is overwritten; a keeps its whole chain.
+    EXPECT_EQ(cache.restorable_tokens(token_range(0, 8)), 8);
+    EXPECT_EQ(cache.restorable_tokens(token_range(100, 8)), 4);
+}
+
+TEST(TestBlockManager, PrefixCacheRetentionPriorityOrdersEvictionBeforeReleaseOrder) {
+    PrefixCacheEvictionOrder cache(4);
+    const uint64_t a = cache.run(token_range(0, 8));
+    const uint64_t b = cache.run(token_range(100, 8));
+    cache.finish(a, ov::genai::CacheRetentionConfig{5});
+    cache.finish(b, ov::genai::CacheRetentionConfig{});
+
+    cache.run(token_range(200, 8));
+
+    EXPECT_EQ(cache.restorable_tokens(token_range(0, 8)), 8);
+    EXPECT_EQ(cache.restorable_tokens(token_range(100, 8)), 0);
+}
+
+TEST(TestBlockManager, PrefixCacheNegativeRetentionIsEvictedBeforeUnhintedBlocks) {
+    PrefixCacheEvictionOrder cache(4);
+    const uint64_t a = cache.run(token_range(0, 8));
+    const uint64_t b = cache.run(token_range(100, 8));
+    cache.finish(a, ov::genai::CacheRetentionConfig{});
+    cache.finish(b, ov::genai::CacheRetentionConfig{-1});
+
+    cache.run(token_range(200, 4));
+
+    EXPECT_EQ(cache.restorable_tokens(token_range(0, 8)), 8);
+    EXPECT_EQ(cache.restorable_tokens(token_range(100, 8)), 4);
+}
+
+TEST(TestBlockManager, PrefixCacheExpiredRetentionFallsBackToReleaseOrder) {
+    PrefixCacheEvictionOrder cache(4);
+    const uint64_t a = cache.run(token_range(0, 8));
+    const uint64_t b = cache.run(token_range(100, 8));
+    cache.finish(a, ov::genai::CacheRetentionConfig{5, std::chrono::milliseconds(1)});
+    cache.finish(b, ov::genai::CacheRetentionConfig{});
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    cache.run(token_range(200, 4));
+
+    EXPECT_EQ(cache.restorable_tokens(token_range(0, 8)), 4);
+    EXPECT_EQ(cache.restorable_tokens(token_range(100, 8)), 8);
+}
+
+TEST(TestBlockManager, PrefixCacheSharedBlockKeepsHighestRetention) {
+    std::vector<int64_t> a_tokens = token_range(0, 8);
+    std::vector<int64_t> b_tokens = token_range(0, 4);
+    const std::vector<int64_t> b_suffix = token_range(100, 4);
+    b_tokens.insert(b_tokens.end(), b_suffix.begin(), b_suffix.end());
+
+    // a and b share their first block. b finishes without a hint, then a finishes with an "evict first" hint.
+    const auto restorable_after_pressure = [&](size_t pressure_tokens) {
+        PrefixCacheEvictionOrder cache(3);
+        const uint64_t a = cache.run(a_tokens);
+        const uint64_t b = cache.run(b_tokens);
+        cache.finish(b, ov::genai::CacheRetentionConfig{});
+        cache.finish(a, ov::genai::CacheRetentionConfig{-1});
+        cache.run(token_range(200, pressure_tokens));
+        return std::make_pair(cache.restorable_tokens(a_tokens), cache.restorable_tokens(b_tokens));
+    };
+
+    // a's private block goes first although a was released last.
+    EXPECT_EQ(restorable_after_pressure(4), std::make_pair(size_t{4}, size_t{8}));
+    // Then b's private block: the shared block keeps b's priority 0, not a's -1.
+    EXPECT_EQ(restorable_after_pressure(8), std::make_pair(size_t{4}, size_t{4}));
+}
+
+TEST(TestBlockManager, BlockRetentionKeepsHighestUnexpiredHold) {
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::steady_clock::now();
+    ov::genai::BlockRetention retention;
+    EXPECT_EQ(retention.get_priority(now), 0);
+
+    retention.add(-1, std::nullopt, now);
+    EXPECT_EQ(retention.get_priority(now), -1);
+    retention.add(5, now + 10s, now);
+    retention.add(3, std::nullopt, now);
+    EXPECT_EQ(retention.get_priority(now), 5);
+    EXPECT_EQ(retention.get_priority(now + 11s), 3);
+
+    // A lower hold that expires earlier than a higher one changes nothing.
+    retention.add(4, now + 5s, now);
+    EXPECT_EQ(retention.get_priority(now + 11s), 3);
+
+    ov::genai::CacheBlock block(0);
+    block.set_hash(1);
+    block.get_retention().add(7, std::nullopt, now);
+    block.set_hash(1);
+    EXPECT_EQ(block.get_retention().get_priority(now), 7);
+    block.set_hash(2);
+    EXPECT_EQ(block.get_retention().get_priority(now), 0);
 }

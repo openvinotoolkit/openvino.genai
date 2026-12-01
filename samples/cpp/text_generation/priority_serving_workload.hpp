@@ -8,7 +8,9 @@
 // prefix caching can reuse the system prompt and the earlier turns. Text is generated from a fixed seed, so
 // both scheduler runs receive identical sessions. Agent groups model a fan-out: an orchestrator starts several
 // sub-agents at the same time, each with the same reference document and its own task, so their prompts share
-// a long prefix that SchedulerConfig::share_in_flight_prefix can compute once.
+// a long prefix that SchedulerConfig::share_in_flight_prefix can compute once. Tool agents call a tool at the end of
+// every turn but the last and continue after the tool's latency, so their context has to survive in the prefix
+// cache while other requests run (GenerationConfig::cache_retention).
 
 #pragma once
 
@@ -19,10 +21,14 @@
 
 namespace priority_serving {
 
+// What follows a turn: the session ends, or it continues after a tool call returns.
+enum class AfterTurn { DONE, TOOL_WAIT };
+
 struct Turn {
     std::string user_message;
     // Upper bound; generation normally stops earlier at the end-of-sequence token.
     size_t max_new_tokens;
+    AfterTurn after = AfterTurn::DONE;
 };
 
 struct Session {
@@ -77,6 +83,13 @@ struct WorkloadProfile {
     size_t agent_max_new_tokens = 0;
     double first_agent_group_arrival_ms = 0.0;
     double agent_group_inter_arrival_ms = 0.0;
+    // Tool agents: every turn but the last ends with a tool call, and the next turn sends the tool result.
+    size_t num_tool_agents = 0;
+    size_t tool_agent_turns = 0;
+    size_t tool_agent_log_entries = 0;
+    size_t tool_agent_max_new_tokens = 0;
+    double tool_latency_ms = 0.0;
+    double tool_agent_inter_arrival_ms = 0.0;
 
     static WorkloadProfile full() {
         return {6, 24, 192, 6, 3, 128, 96, 3000.0, 5000.0, 2000.0, 6000.0, 10, 0.0};
@@ -107,6 +120,19 @@ struct WorkloadProfile {
         profile.agent_max_new_tokens = 24;
         profile.first_agent_group_arrival_ms = 800.0;
         profile.agent_group_inter_arrival_ms = 1500.0;
+        return profile;
+    }
+
+    // Tool agents with long contexts plus a stream of batch jobs that fills the KV cache while the agents wait
+    // for their tools, so the agents' contexts have to compete with batch jobs for the prefix cache.
+    static WorkloadProfile retention() {
+        WorkloadProfile profile{12, 8, 8, 0, 2, 24, 16, 1000.0, 600.0, 500.0, 1000.0, 2, 2500.0};
+        profile.num_tool_agents = 3;
+        profile.tool_agent_turns = 3;
+        profile.tool_agent_log_entries = 10;
+        profile.tool_agent_max_new_tokens = 16;
+        profile.tool_latency_ms = 8000.0;
+        profile.tool_agent_inter_arrival_ms = 300.0;
         return profile;
     }
 };
@@ -146,6 +172,21 @@ public:
                                     group_arrival_ms, {},
                                     {{document + agent_task(agent), m_profile.agent_max_new_tokens}}});
             }
+        }
+        for (size_t agent = 0; agent < m_profile.num_tool_agents; ++agent) {
+            Session session{"agent-" + std::to_string(agent), true, agent * m_profile.tool_agent_inter_arrival_ms,
+                            {}, {}};
+            for (size_t turn = 0; turn < m_profile.tool_agent_turns; ++turn) {
+                const bool last = turn + 1 == m_profile.tool_agent_turns;
+                std::string message = turn == 0 ? tool_agent_task() : tool_result();
+                message += last ? "\nGive the final answer now." : "\nName the next tool to call and its arguments.";
+                session.turns.push_back({message, m_profile.tool_agent_max_new_tokens,
+                                         last ? AfterTurn::DONE : AfterTurn::TOOL_WAIT});
+                if (!last) {
+                    session.think_times_ms.push_back(m_profile.tool_latency_ms);
+                }
+            }
+            sessions.push_back(std::move(session));
         }
         return sessions;
     }
@@ -220,6 +261,23 @@ private:
             document += log_line();
         }
         return document;
+    }
+
+    std::string tool_agent_task() {
+        std::string task = "You are an investigation agent with the tools query_metrics, read_logs and open_ticket. "
+                           "Find the cause of the latency regression in the service log below.\n\nService log:\n";
+        for (size_t entry = 0; entry < m_profile.tool_agent_log_entries; ++entry) {
+            task += log_line();
+        }
+        return task;
+    }
+
+    std::string tool_result() {
+        std::string result = "Tool result:\n";
+        for (int line = 0; line < 2; ++line) {
+            result += log_line();
+        }
+        return result;
     }
 
     static std::string agent_task(size_t agent) {

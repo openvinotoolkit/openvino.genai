@@ -17,6 +17,7 @@ from optimum.intel.utils.import_utils import is_transformers_version
 import openvino as ov
 import openvino.properties.hint as hints
 from openvino_genai import (
+    CacheRetentionConfig,
     ContinuousBatchingPipeline,
     LLMPipeline,
     GenerationConfig,
@@ -973,6 +974,37 @@ def test_prefix_caching_restores_only_computed_blocks(model_tinyllama_1_1b_chat:
     shared = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, True)
     # Chunking can flip a near-tie token late in the answer; restoring an uncomputed block breaks the first ones.
     assert shared[:4] == alone[:4]
+
+
+def _resume_hit_tokens_after_cache_pressure(models_path: Path, retention: CacheRetentionConfig | None) -> int:
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.max_num_batched_tokens = 256
+    # 20 blocks of 32 tokens: two finished 256-token contexts (8 blocks each) plus a 320-token request don't fit.
+    scheduler_config.num_kv_blocks = 20
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    config = GenerationConfig(max_new_tokens=1, ignore_eos=True, do_sample=False)
+    hinted_config = GenerationConfig(max_new_tokens=1, ignore_eos=True, do_sample=False)
+    hinted_config.cache_retention = retention
+
+    def prompt(first_token: int, length: int) -> ov.Tensor:
+        return ov.Tensor(np.array([list(range(first_token, first_token + length))], dtype=np.int64))
+
+    # The agent's context finishes first, so plain LRU would overwrite it before the later context.
+    pipe.generate([prompt(1000, 256)], [hinted_config])
+    pipe.generate([prompt(2000, 256)], [config])
+    pipe.generate([prompt(3000, 320)], [config])
+    resumed = pipe.generate([prompt(1000, 257)], [config])
+    return resumed[0].perf_metrics.get_num_prefix_cache_hit_tokens()
+
+
+def test_cache_retention_keeps_context_under_memory_pressure(model_facebook_opt_125m: OVConvertedModelSchema):
+    models_path = model_facebook_opt_125m.models_path
+    unhinted = _resume_hit_tokens_after_cache_pressure(models_path, None)
+    retained = _resume_hit_tokens_after_cache_pressure(models_path, CacheRetentionConfig(priority=10))
+    # Without a hint, eviction removes the end of the older context and keeps its start.
+    assert 0 < unhinted < 256
+    assert retained == 256
 
 
 def test_dynamic_split_fuse_doesnt_affect_generated_text():

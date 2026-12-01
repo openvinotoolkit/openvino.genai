@@ -76,6 +76,15 @@ size_t get_hidden_state_bytes_per_token(const ov::CompiledModel& compiled_model)
     return 0;
 }
 
+/// @return The retention hold that @p request adds to its cached blocks when it finishes
+/// (GenerationConfig::cache_retention): its hint, or priority 0 without one. A cancelled request adds none.
+std::optional<ov::genai::CacheRetentionConfig> get_retention_on_finish(const ov::genai::SequenceGroup::Ptr& request) {
+    if (request->handle_cancelled()) {
+        return std::nullopt;
+    }
+    return request->get_sampling_parameters().cache_retention.value_or(ov::genai::CacheRetentionConfig{});
+}
+
 }  // namespace
 
 namespace ov::genai {
@@ -872,8 +881,24 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
                 m_scheduler->fork_sequence(parent_id, child_id);
         }
 
-        for (auto seq_id : sampler_output.m_dropped_sequences)
-            m_scheduler->free_sequence(seq_id);
+        // A sequence that finished keeps its request's retention hint; a pruned beam is no longer in its group.
+        std::map<uint64_t, SequenceGroup::Ptr> finished_sequence_requests;
+        if (!sampler_output.m_dropped_sequences.empty()) {
+            for (const SequenceGroup::Ptr& request : m_requests) {
+                for (const Sequence::Ptr& sequence : request->get_sequences()) {
+                    if (sequence->has_finished()) {
+                        finished_sequence_requests.emplace(sequence->get_id(), request);
+                    }
+                }
+            }
+        }
+        for (auto seq_id : sampler_output.m_dropped_sequences) {
+            const auto finished = finished_sequence_requests.find(seq_id);
+            m_scheduler->free_sequence(seq_id,
+                                       finished != finished_sequence_requests.end()
+                                           ? get_retention_on_finish(finished->second)
+                                           : std::nullopt);
+        }
 
         free_fork_timer.end();
     }
@@ -1356,9 +1381,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
                 }
             }
 
+            const std::optional<CacheRetentionConfig> retention = get_retention_on_finish(request);
             for (const auto& sequence : request->get_sequences()) {
                 if (m_scheduler->has_block_table(sequence->get_id())) {
-                    m_scheduler->free_sequence(sequence->get_id());
+                    m_scheduler->free_sequence(sequence->get_id(), retention);
                 }
             }
             m_sampler->clear_request_info(request->get_request_id());

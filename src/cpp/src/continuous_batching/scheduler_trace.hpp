@@ -23,8 +23,10 @@ namespace ov::genai {
 
 /**
  * Writes one JSON line per pipeline step with the scheduling state of every request: priority, phase,
- * processed/scheduled/generated tokens, prompt tokens reused from the prefix cache ("cached") and KV blocks,
- * split into blocks private to the request and blocks shared with other requests (prefix caching). Enabled by
+ * processed/scheduled/generated tokens, prompt tokens reused from the prefix cache ("cached"), the retention hint
+ * (GenerationConfig::cache_retention) and KV blocks, split into blocks private to the request and blocks shared
+ * with other requests (prefix caching). Each step also counts the cached KV blocks that no request uses by
+ * retention priority ("cached_kv_blocks"), which is the order eviction takes them in. Enabled by
  * the OV_GENAI_SCHEDULER_TRACE environment variable, whose value is a file prefix; each pipeline writes
  * <prefix>.<index>.jsonl.
  * tools/continuous_batching/priority_trace/visualize_scheduler_trace.py renders the file.
@@ -58,6 +60,11 @@ public:
         step["cache_usage"] = scheduler_output.m_cache_usage;
         step["total_kv_blocks"] = scheduler.get_total_kv_blocks();
         step["used_kv_blocks"] = scheduler.get_num_used_kv_blocks();
+        nlohmann::json cached_kv_blocks = nlohmann::json::object();
+        for (const auto& [retention_priority, count] : scheduler.get_cached_kv_blocks_by_retention_priority()) {
+            cached_kv_blocks[std::to_string(retention_priority)] = count;
+        }
+        step["cached_kv_blocks"] = std::move(cached_kv_blocks);
 
         // Count how many requests reference each physical block to separate shared prefix blocks.
         std::vector<std::set<size_t>> block_indices;
@@ -84,6 +91,11 @@ public:
                                                         });
             const size_t processed = request->get_num_processed_tokens();
             size_t& max_processed = m_max_processed[request->get_request_id()];
+            nlohmann::json retention = nullptr;
+            if (const auto& hint = request->get_sampling_parameters().cache_retention) {
+                retention = {{"priority", hint->priority},
+                             {"ttl_ms", hint->ttl ? nlohmann::json(hint->ttl->count()) : nlohmann::json(nullptr)}};
+            }
             request_records.push_back({
                 {"id", request->get_request_id()},
                 {"priority", priority},
@@ -93,6 +105,7 @@ public:
                 {"scheduled", request->is_scheduled() ? request->get_num_scheduled_tokens() : 0},
                 {"generated", generated},
                 {"cached", request->get_num_prefix_cache_hit_tokens()},
+                {"retention", std::move(retention)},
                 {"kv_blocks", block_indices[request_idx].size()},
                 {"kv_private_blocks", private_blocks},
             });

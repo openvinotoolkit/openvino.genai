@@ -121,6 +121,24 @@ scheduler_config.share_in_flight_prefix = True
 
 The first request computes the prefix. A later request whose next prompt blocks are being computed waits without taking token budget or KV blocks, and reuses the blocks from the prefix cache as they are computed. It stops waiting when the shared blocks are computed, or when the computing request finishes or is preempted. The generated text doesn't change; `perf_metrics.get_num_prefix_cache_hit_tokens()` shows the reused tokens of each request.
 
+### Keeping cached prefixes for later requests
+
+When a request finishes, its blocks stay in the prefix cache until the cache needs space. The cache then overwrites the least recently released blocks first, starting from the end of a request's tokens, so a later request with the same beginning still finds the longest possible prefix.
+
+A request can ask to keep its cached blocks longer, or to drop them first, with `cache_retention`. This helps when the caller knows which context will be reused, for example an agent that waits for a tool result and then continues the same conversation:
+
+```python
+import datetime
+import openvino_genai as ov_genai
+
+# Keep this context for up to 5 minutes after the request finishes.
+generation_config.cache_retention = ov_genai.CacheRetentionConfig(priority=10, ttl=datetime.timedelta(minutes=5))
+# The last call of a task that won't be continued: its blocks are overwritten first.
+last_call_config.cache_retention = ov_genai.CacheRetentionConfig(priority=-1)
+```
+
+Blocks with a lower retention priority are overwritten first; blocks without a hint have priority 0. A block shared by several requests keeps the highest unexpired priority among them, so a shared prefix isn't dropped by one request's negative hint. After `ttl` the hint expires; without `ttl` it lasts until the block is overwritten, so set a `ttl` for per-session hints. The hint only changes which cached block is overwritten first: it never delays or preempts a running request, and it is independent of the request scheduling priority. A cancelled request adds no hint.
+
 ## Request Handle Failures
 
 `ContinuousBatchingPipeline.add_request()` returns a generation handle. Its status can

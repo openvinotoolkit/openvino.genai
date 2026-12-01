@@ -14,10 +14,13 @@
 // with few enough requests to read every request on a timeline chart. "fanout" replaces the chat users with
 // groups of sub-agents that arrive together and share a long document, and adds runs with
 // SchedulerConfig::share_in_flight_prefix, which computes each group's shared prefix once: with priority
-// scheduling and without it.
+// scheduling and without it. "retention" runs tool agents that pause for tool calls while batch jobs fill a small
+// KV cache, without and with GenerationConfig::cache_retention: a call that ends with a tool call keeps its
+// context, and an agent's last call and batch jobs are evicted first.
 //
 // Set OV_GENAI_SCHEDULER_TRACE=<prefix> to dump per-step scheduler state to <prefix>.<run>.jsonl (0: default,
-// 1: priority, 2: priority with prefix sharing, 3: prefix sharing only) and the generated tokens to <prefix>.results.json. Check the runs with
+// 1: priority, 2: priority with prefix sharing, 3: prefix sharing only; for "retention" 0: default, 1: retention
+// hints) and the generated tokens to <prefix>.results.json. Check the runs with
 // tools/continuous_batching/priority_trace/check_priority_run.py and render them with
 // tools/continuous_batching/priority_trace/visualize_scheduler_trace.py.
 
@@ -95,13 +98,12 @@ Stats run(const std::string& models_path,
           const std::vector<priority_serving::Session>& sessions,
           const std::optional<ov::genai::PrioritySchedulingConfig>& priority_config,
           bool share_in_flight_prefix,
-          bool memory_pressure) {
+          bool cache_retention,
+          std::optional<size_t> num_kv_blocks) {
     ov::genai::SchedulerConfig scheduler_config;
     scheduler_config.cache_size = 8;
-    if (memory_pressure) {
-        // Below the quick workload's peak usage with TinyLlama (about 60 blocks), so KV reclaim paths run in the priority run
-        // while the default run, which cannot preempt during prefill, still fits.
-        scheduler_config.num_kv_blocks = 56;
+    if (num_kv_blocks) {
+        scheduler_config.num_kv_blocks = *num_kv_blocks;
     }
     scheduler_config.enable_prefix_caching = true;  // reuse the system prompt and earlier turns across requests
     scheduler_config.dynamic_split_fuse = true;     // chunked prefill
@@ -150,6 +152,17 @@ Stats run(const std::string& models_path,
             config.stop_token_ids.insert(tokenizer.get_eos_token_id());
             config.priority = state.session->interactive ? 1 : 0;
             config.apply_chat_template = false;
+            if (cache_retention) {
+                // What an agent framework knows when it sends the call: a call that ends with a tool call is
+                // resumed after the tool's latency; a last call or a batch job won't be resumed.
+                if (turn.after == priority_serving::AfterTurn::TOOL_WAIT) {
+                    const double tool_latency_ms = state.session->think_times_ms[state.next_turn];
+                    config.cache_retention = ov::genai::CacheRetentionConfig{
+                        10, std::chrono::milliseconds(static_cast<int64_t>(2 * tool_latency_ms))};
+                } else {
+                    config.cache_retention = ov::genai::CacheRetentionConfig{-1};
+                }
+            }
 
             state.result_index = stats.turns.size();
             stats.turns.push_back({state.session->name, state.next_turn, state.session->interactive, next_request_id,
@@ -208,16 +221,18 @@ void print_turns(const std::string& title, const Stats& stats) {
 }
 
 struct Summary {
-    double chat_ttft_avg, chat_ttft_p50, chat_ttft_p90, chat_ttft_max, chat_itl, chat_e2e, batch_ttft, batch_e2e, makespan,
-        throughput;
+    double chat_ttft_avg, chat_ttft_p50, chat_ttft_p90, chat_ttft_max, chat_itl, chat_e2e, resumed_ttft, batch_ttft,
+        batch_e2e, makespan, throughput;
 };
 
 Summary summarize(const Stats& stats) {
-    std::vector<double> chat_ttft, chat_itl, chat_e2e, batch_ttft, batch_e2e;
+    std::vector<double> chat_ttft, chat_itl, chat_e2e, resumed_ttft, batch_ttft, batch_e2e;
     size_t total_tokens = 0;
     for (const TurnResult& turn : stats.turns) {
         total_tokens += turn.num_tokens;
         if (turn.interactive) {
+            if (turn.turn > 0)
+                resumed_ttft.push_back(turn.ttft());
             chat_ttft.push_back(turn.ttft());
             chat_e2e.push_back(turn.e2e());
             if (turn.num_tokens > 1)
@@ -233,6 +248,7 @@ Summary summarize(const Stats& stats) {
             chat_ttft.empty() ? 0.0 : *std::max_element(chat_ttft.begin(), chat_ttft.end()),
             mean(chat_itl),
             mean(chat_e2e),
+            mean(resumed_ttft),
             mean(batch_ttft),
             mean(batch_e2e),
             stats.makespan,
@@ -255,13 +271,14 @@ struct RunSpec {
     std::string name;
     std::optional<ov::genai::PrioritySchedulingConfig> priority_config;
     bool share_in_flight_prefix;
+    bool cache_retention = false;
 };
 
 int main(int argc, char* argv[]) try {
-    const std::vector<std::string> sizes{"quick", "pressure", "showcase", "demo", "fanout"};
+    const std::vector<std::string> sizes{"quick", "pressure", "showcase", "demo", "fanout", "retention"};
     if (argc < 2 || argc > 6 || (argc >= 4 && std::find(sizes.begin(), sizes.end(), argv[3]) == sizes.end()))
         throw std::runtime_error(std::string{"Usage: "} + argv[0] +
-                                 " <MODEL_DIR> [KEEP|KEEP_IF_POSSIBLE] [quick|pressure|showcase|demo|fanout]"
+                                 " <MODEL_DIR> [KEEP|KEEP_IF_POSSIBLE] [quick|pressure|showcase|demo|fanout|retention]"
                                  " [PREEMPTION_THRESHOLD] [MAX_LOWER_PRIORITY_TOKENS_PER_STEP|unlimited]");
     const std::string models_path = argv[1];
     const std::string device = "CPU";  // GPU can be used as well
@@ -275,12 +292,20 @@ int main(int argc, char* argv[]) try {
     // "quick" runs a small workload with the same structure for fast implementation iterations;
     // "pressure" runs it with a KV cache too small for the peak demand.
     const std::string size = argc >= 4 ? argv[3] : "full";
-    const bool memory_pressure = size == "pressure";
-    const priority_serving::WorkloadProfile profile = size == "full"       ? priority_serving::WorkloadProfile::full()
-                                                      : size == "showcase" ? priority_serving::WorkloadProfile::showcase()
-                                                      : size == "demo"     ? priority_serving::WorkloadProfile::demo()
-                                                      : size == "fanout"   ? priority_serving::WorkloadProfile::fanout()
-                                                                           : priority_serving::WorkloadProfile::quick();
+    // "pressure": below the quick workload's peak usage with TinyLlama (about 60 blocks), so KV reclaim paths run in
+    // the priority run while the default run, which cannot preempt during prefill, still fits. "retention": room for
+    // the tool agents' contexts or for a few batch jobs, not for both.
+    std::optional<size_t> num_kv_blocks;
+    if (size == "pressure")
+        num_kv_blocks = 56;
+    if (size == "retention")
+        num_kv_blocks = 112;
+    const priority_serving::WorkloadProfile profile = size == "full"        ? priority_serving::WorkloadProfile::full()
+                                                      : size == "showcase"  ? priority_serving::WorkloadProfile::showcase()
+                                                      : size == "demo"      ? priority_serving::WorkloadProfile::demo()
+                                                      : size == "fanout"    ? priority_serving::WorkloadProfile::fanout()
+                                                      : size == "retention" ? priority_serving::WorkloadProfile::retention()
+                                                                            : priority_serving::WorkloadProfile::quick();
     const std::vector<priority_serving::Session> sessions = priority_serving::WorkloadGenerator{42, profile}.generate();
 
     std::cout << "Workload (" << size
@@ -301,9 +326,17 @@ int main(int argc, char* argv[]) try {
                   << " tokens) with a shared document arrive every " << profile.agent_group_inter_arrival_ms
                   << " ms from " << profile.first_agent_group_arrival_ms << " ms";
     }
+    if (profile.num_tool_agents > 0) {
+        std::cout << ";\n  " << profile.num_tool_agents << " tool agents (" << profile.tool_agent_turns
+                  << " turns, the first ones end with a tool call that takes " << profile.tool_latency_ms
+                  << " ms) start every " << profile.tool_agent_inter_arrival_ms << " ms";
+    }
     std::cout << ".\n";
 
     std::vector<RunSpec> runs{{"default", std::nullopt, false}, {"priority", priority_config, false}};
+    if (size == "retention") {
+        runs = {{"default", std::nullopt, false}, {"retention", std::nullopt, false, true}};
+    }
     if (size == "fanout") {
         runs.push_back({"priority+share", priority_config, true});
         runs.push_back({"share", std::nullopt, true});
@@ -313,7 +346,7 @@ int main(int argc, char* argv[]) try {
     for (const RunSpec& spec : runs) {
         // CPUs boost above their sustained clock for a limited time after idling, so a run that starts right
         // after another one is slower. For latency comparisons, start every run from the same idle state.
-        if (!stats.empty() && (size == "showcase" || size == "demo" || size == "fanout")) {
+        if (!stats.empty() && (size == "showcase" || size == "demo" || size == "fanout" || size == "retention")) {
             std::cout << "Pausing " << kPauseBetweenRunsS << " s so every run starts from an idle CPU..." << std::endl;
             std::this_thread::sleep_for(std::chrono::seconds(kPauseBetweenRunsS));
         }
@@ -323,7 +356,7 @@ int main(int argc, char* argv[]) try {
         }
         std::cout << "..." << std::endl;
         stats.push_back(run(models_path, device, sessions, spec.priority_config, spec.share_in_flight_prefix,
-                            memory_pressure));
+                            spec.cache_retention, num_kv_blocks));
     }
 
     for (size_t i = 0; i < runs.size(); ++i) {
@@ -359,6 +392,7 @@ int main(int argc, char* argv[]) try {
     row("interactive: time to first token, worst", &Summary::chat_ttft_max, "ms");
     row("interactive: time between tokens, mean", &Summary::chat_itl, "ms");
     row("interactive: time to full answer, mean", &Summary::chat_e2e, "ms");
+    row("interactive: resumed turn first token, mean", &Summary::resumed_ttft, "ms");
     row("batch: time to first token, mean", &Summary::batch_ttft, "ms");
     row("batch: time to full answer, mean", &Summary::batch_e2e, "ms");
     row("all: workload duration", &Summary::makespan, "ms");

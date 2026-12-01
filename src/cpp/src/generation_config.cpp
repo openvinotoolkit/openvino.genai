@@ -134,6 +134,7 @@ void GenerationConfig::update_generation_config(const ov::AnyMap& properties) {
     read_anymap_param(properties, "max_length", max_length);
     read_anymap_param(properties, "ignore_eos", ignore_eos);
     read_anymap_param(properties, "priority", priority);
+    read_anymap_param(properties, "cache_retention", cache_retention);
     read_anymap_param(properties, "min_new_tokens", min_new_tokens);
     read_anymap_param(properties, "stop_strings", stop_strings);
     read_anymap_param(properties, "include_stop_str_in_output", include_stop_str_in_output);
@@ -433,6 +434,11 @@ void GenerationConfig::validate() const {
 
     if(is_structured_output_generation()) {
         (*structured_output_config).validate();
+    }
+
+    if (cache_retention.has_value() && cache_retention->ttl.has_value()) {
+        OPENVINO_ASSERT(cache_retention->ttl->count() > 0,
+                        "cache_retention.ttl must be positive when set, got ", cache_retention->ttl->count(), " ms");
     }
 }
 

@@ -19,6 +19,61 @@
 
 namespace ov::genai {
 
+/**
+ * Retention holds on a prefix-cache block (GenerationConfig::cache_retention). Each request that finishes while
+ * holding the block adds a hold; the block's retention priority is the highest unexpired hold, 0 without any.
+ */
+class BlockRetention {
+public:
+    using TimePoint = std::chrono::time_point<std::chrono::steady_clock>;
+
+    void add(int64_t priority, std::optional<TimePoint> expiry, TimePoint now) {
+        remove_holds([&](const Hold& hold) {
+            return hold.expiry && *hold.expiry <= now;
+        });
+        const auto covers = [](const std::optional<TimePoint>& longer, const std::optional<TimePoint>& shorter) {
+            return !longer || (shorter && *longer >= *shorter);
+        };
+        if (std::any_of(m_holds.begin(), m_holds.end(), [&](const Hold& hold) {
+                return hold.priority >= priority && covers(hold.expiry, expiry);
+            })) {
+            return;
+        }
+        remove_holds([&](const Hold& hold) {
+            return priority >= hold.priority && covers(expiry, hold.expiry);
+        });
+        m_holds.push_back({priority, expiry});
+    }
+
+    int64_t get_priority(TimePoint now) const {
+        std::optional<int64_t> priority;
+        for (const Hold& hold : m_holds) {
+            if (!hold.expiry || *hold.expiry > now) {
+                priority = std::max(priority.value_or(hold.priority), hold.priority);
+            }
+        }
+        return priority.value_or(0);
+    }
+
+    void clear() {
+        m_holds.clear();
+    }
+
+private:
+    struct Hold {
+        int64_t priority;
+        // Unset: the hold doesn't expire.
+        std::optional<TimePoint> expiry;
+    };
+    template <typename Predicate>
+    void remove_holds(Predicate predicate) {
+        m_holds.erase(std::remove_if(m_holds.begin(), m_holds.end(), predicate), m_holds.end());
+    }
+
+    // Holds that no other hold dominates (higher or equal priority and no earlier expiry); usually 0 or 1 entries.
+    std::vector<Hold> m_holds;
+};
+
 class CacheBlock {
     int m_ref_count;
     int m_live_ref_count;
@@ -27,6 +82,7 @@ class CacheBlock {
     bool m_has_published_hash;
     size_t m_num_computed_tokens;
     std::chrono::time_point<std::chrono::steady_clock> m_timestamp;
+    BlockRetention m_retention;
 public:
     using Ptr = std::shared_ptr<CacheBlock>;
     // Value of get_num_computed_tokens() for blocks whose content is complete.
@@ -86,6 +142,9 @@ public:
     }
 
     void set_hash(size_t hash) {
+        if (!m_has_published_hash || m_hash != hash) {
+            m_retention.clear();
+        }
         m_hash = hash;
         m_has_published_hash = true;
     }
@@ -96,6 +155,16 @@ public:
 
     void clear_published_hash() {
         m_has_published_hash = false;
+        m_retention.clear();
+    }
+
+    /// Retention holds of the block's current content; cleared when the block gets new content.
+    BlockRetention& get_retention() {
+        return m_retention;
+    }
+
+    const BlockRetention& get_retention() const {
+        return m_retention;
     }
 
     /// @return Number of the block's leading tokens whose KV is computed. A block registered in the prefix cache
@@ -112,12 +181,27 @@ public:
         m_timestamp = timestamp;
     }
 
-    std::chrono::time_point<std::chrono::steady_clock> get_timestamp() {
+    /// @return When the block was last released to the prefix cache (BlockAllocator::free), or when it was last used.
+    std::chrono::time_point<std::chrono::steady_clock> get_timestamp() const {
         return m_timestamp;
     }
 };
 
+
 using BlocksPerLayer = std::vector<CacheBlock::Ptr>;
+
+/// @return Whether the prefix cache overwrites @p lhs before @p rhs: lower retention priority first, then the block
+/// released earlier. A request's blocks are released last block first, so a chain is evicted from its end.
+inline bool is_evicted_before(const CacheBlock& lhs,
+                              const CacheBlock& rhs,
+                              std::chrono::time_point<std::chrono::steady_clock> now) {
+    const int64_t lhs_priority = lhs.get_retention().get_priority(now);
+    const int64_t rhs_priority = rhs.get_retention().get_priority(now);
+    if (lhs_priority != rhs_priority) {
+        return lhs_priority < rhs_priority;
+    }
+    return lhs.get_timestamp() < rhs.get_timestamp();
+}
 
 /**
  * @brief Allows to store and retrieve KV-cache blocks based on their content- and position-based hash.
@@ -188,7 +272,11 @@ class OverwritableBlocksHashStore {
         if (m_blocks.empty()) {
             return {};
         }
-        auto hash_and_blocks_for_all_layers = std::min_element(std::begin(m_blocks), std::end(m_blocks), [](const auto& lhs, const auto& rhs) -> bool { return lhs.second[0]->get_timestamp() < rhs.second[0]->get_timestamp(); });
+        const auto now = std::chrono::steady_clock::now();
+        auto hash_and_blocks_for_all_layers =
+            std::min_element(std::begin(m_blocks), std::end(m_blocks), [now](const auto& lhs, const auto& rhs) {
+                return is_evicted_before(*lhs.second[0], *rhs.second[0], now);
+            });
         auto blocks_for_all_layers = hash_and_blocks_for_all_layers->second;
         for (auto& block_ptr : blocks_for_all_layers) {
             block_ptr->increment();
@@ -248,6 +336,7 @@ class BlockAllocator {
     size_t m_num_layers;
     bool m_enable_prefix_caching;
     ov::genai::OverwritableBlocksHashStore m_overwriteable_blocks;
+    std::chrono::time_point<std::chrono::steady_clock> m_last_release_time;
 public:
     struct UncachedBlockAllocation {
         BlocksPerLayer blocks;
@@ -258,6 +347,19 @@ public:
         UncachedBlockAllocation allocation;
         std::map<size_t, BlocksPerLayer> cached_node;
     };
+
+    /// Records that @p blocks enter the prefix cache now. Release times strictly increase, so blocks released
+    /// together keep their release order.
+    void stamp_release(const BlocksPerLayer& blocks) noexcept {
+        auto now = std::chrono::steady_clock::now();
+        if (now <= m_last_release_time) {
+            now = m_last_release_time + std::chrono::steady_clock::duration(1);
+        }
+        m_last_release_time = now;
+        for (const auto& block : blocks) {
+            block->set_timestamp(now);
+        }
+    }
 
     PreparedBlockRelease prepare_block_release(const BlocksPerLayer& blocks,
                                                const std::map<uint64_t, BlocksPerLayer>& registry) const {
@@ -285,6 +387,7 @@ public:
             return;
         }
         if (!prepared.cached_node.empty()) {
+            stamp_release(allocation.blocks);
             m_overwriteable_blocks.m_blocks.merge(prepared.cached_node);
             return;
         }
@@ -300,6 +403,7 @@ public:
         BlocksPerLayer blocks;
         std::optional<uint64_t> evicted_hash;
         std::optional<std::chrono::time_point<std::chrono::steady_clock>> evicted_timestamp;
+        BlockRetention evicted_retention;
         std::optional<uint64_t> erased_hash;
 
         operator BlocksPerLayer&() {
@@ -413,6 +517,16 @@ public:
         return m_overwriteable_blocks.num_blocks();
     }
 
+    /// @return Number of blocks in the prefix cache that no sequence uses, by current retention priority.
+    std::map<int64_t, size_t> get_cached_block_counts_by_retention_priority() const {
+        const auto now = std::chrono::steady_clock::now();
+        std::map<int64_t, size_t> counts;
+        for (const auto& [hash, blocks] : m_overwriteable_blocks.m_blocks) {
+            ++counts[blocks.front()->get_retention().get_priority(now)];
+        }
+        return counts;
+    }
+
     /**
      * Returns a boolean describing whether a given number of blocks can be allocated, based on the number of currently
      * available free blocks.
@@ -473,9 +587,10 @@ public:
                  iterator != m_overwriteable_blocks.m_blocks.end(); ++iterator) {
                 candidates.push_back(iterator);
             }
+            const auto now = std::chrono::steady_clock::now();
             std::partial_sort(candidates.begin(), candidates.begin() + eviction_count, candidates.end(),
-                              [](const StoreIterator& left, const StoreIterator& right) {
-                                  return left->second.front()->get_timestamp() < right->second.front()->get_timestamp();
+                              [now](const StoreIterator& left, const StoreIterator& right) {
+                                  return is_evicted_before(*left->second.front(), *right->second.front(), now);
                               });
         }
         std::vector<UncachedBlockAllocation> allocations(num_blocks);
@@ -571,6 +686,7 @@ public:
         result.blocks = m_overwriteable_blocks.get_lru_block_to_overwrite();
         result.evicted_hash = result.blocks.front()->get_hash();
         result.evicted_timestamp = result.blocks.front()->get_timestamp();
+        result.evicted_retention = result.blocks.front()->get_retention();
         if (erase_registration_if_owned(*result.evicted_hash, result.blocks, cached_blocks)) {
             result.erased_hash = result.evicted_hash;
         }
@@ -591,6 +707,7 @@ public:
         for (auto& block : allocation.blocks) {
             block->set_hash(*allocation.evicted_hash);
             block->set_timestamp(*allocation.evicted_timestamp);
+            block->get_retention() = allocation.evicted_retention;
             block->release();
         }
         if (allocation.erased_hash.has_value()) {
@@ -691,6 +808,7 @@ public:
                             }
                         }
                     }
+                    stamp_release(blocks_for_all_layers);
                     m_overwriteable_blocks.add(blocks_for_all_layers);
                 } else {
                     // This set of blocks to be freed corresponds to blocks from different time steps, and thus not eligible for caching
@@ -1848,6 +1966,10 @@ public:
         return get_total_block_count() - num_free_blocks();
     }
 
+    std::map<int64_t, size_t> get_cached_block_counts_by_retention_priority() const {
+        return m_allocator.get_cached_block_counts_by_retention_priority();
+    }
+
     size_t get_num_linear_attention_headroom_blocks() const {
         size_t num_blocks = 0;
         for (const auto& [seq_id, headroom] : m_linear_attention_headroom) {
@@ -2325,7 +2447,7 @@ public:
      * @brief Frees all blocks for a given sequence.
      * @param seq_id Identifier of the sequence to free.
      */
-    void free_sequence(size_t seq_id) {
+    void free_sequence(size_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         for (auto it = m_in_flight_writers.begin(); it != m_in_flight_writers.end();) {
             it = it->second == seq_id ? m_in_flight_writers.erase(it) : std::next(it);
@@ -2345,6 +2467,9 @@ public:
         auto& block_table = m_block_table[seq_id];
         size_t effective_num_layers = block_table.size();
         size_t num_allocated_blocks = block_table[0].size();
+        if (retention) {
+            add_retention_hold(block_table, *retention);
+        }
         const auto restored = m_prefix_restore_releases.find(seq_id);
         if (restored != m_prefix_restore_releases.end()) {
             bool unchanged = restored->second.size() == num_allocated_blocks;
@@ -2364,8 +2489,9 @@ public:
                             restored->second[position].cached_node.begin()->first == registered->first;
             }
             if (unchanged) {
-                for (auto& release : restored->second) {
-                    m_allocator.release_prepared_block(release);
+                for (size_t i = 0; i < restored->second.size(); ++i) {
+                    const size_t position = releases_last_block_first() ? restored->second.size() - 1 - i : i;
+                    m_allocator.release_prepared_block(restored->second[position]);
                 }
                 m_prefix_restore_releases.erase(restored);
                 m_block_table.erase(seq_id);
@@ -2376,10 +2502,11 @@ public:
             m_prefix_restore_releases.erase(restored);
         }
         for (size_t i = 0; i < num_allocated_blocks; i++) {
+            const size_t position = releases_last_block_first() ? num_allocated_blocks - 1 - i : i;
             BlocksPerLayer blocks_to_free;
             blocks_to_free.reserve(effective_num_layers);
             for (size_t layer_idx = 0; layer_idx < effective_num_layers; layer_idx++) {
-               blocks_to_free.push_back(block_table[layer_idx][i]);
+               blocks_to_free.push_back(block_table[layer_idx][position]);
             }
             free_cached_blocks(blocks_to_free);
         }
@@ -3467,6 +3594,30 @@ private:
             if (!m_allocator.can_allocate_blocks(num_blocks, layer_idx)) return false;
         }
         return true;
+    }
+
+    /// @return Whether free_sequence() releases a sequence's blocks last block first, so the prefix cache overwrites
+    /// the end of a chain before its start: a KV block is reusable only while all blocks before it are cached. A
+    /// linear-attention checkpoint (m_restore_latest_prefix_block_only) restores on its own and the latest one holds the
+    /// most state, so those blocks are released first block first, and earlier checkpoints are overwritten first.
+    bool releases_last_block_first() const {
+        return m_enable_prefix_caching && !m_restore_latest_prefix_block_only;
+    }
+
+    /// Adds the retention hold of a finished request to its blocks that are in the prefix cache.
+    static void add_retention_hold(const std::vector<BlocksPerLayer>& block_table, const CacheRetentionConfig& retention) {
+        const auto now = std::chrono::steady_clock::now();
+        std::optional<BlockRetention::TimePoint> expiry;
+        if (retention.ttl) {
+            expiry = now + *retention.ttl;
+        }
+        for (const BlocksPerLayer& layer_blocks : block_table) {
+            for (const CacheBlock::Ptr& block : layer_blocks) {
+                if (block->has_published_hash()) {
+                    block->get_retention().add(retention.priority, expiry, now);
+                }
+            }
+        }
     }
 
     void free_cached_blocks(const BlocksPerLayer& blocks_for_all_layers) {

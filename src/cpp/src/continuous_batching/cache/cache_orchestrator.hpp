@@ -380,14 +380,16 @@ public:
         return false;
     }
 
-    void free_sequence(uint64_t seq_id) {
+    /// Frees the sequence's blocks in every cache type. @p retention is the hold a finished request adds to its blocks
+    /// in the prefix cache (GenerationConfig::cache_retention); nothing for preempted or dropped sequences.
+    void free_sequence(uint64_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
         for (const auto& [type, block_mgr] : m_block_managers) {
             OPENVINO_ASSERT(!block_mgr->has_temporary_blocks(seq_id),
                             "Cannot free sequence ", seq_id, " while a cache scratch lease is active");
         }
         for (auto& [type, block_mgr] : m_block_managers) {
             if (block_mgr->has_block_table(seq_id)) {
-                block_mgr->free_sequence(seq_id);
+                block_mgr->free_sequence(seq_id, retention);
             }
         }
     }

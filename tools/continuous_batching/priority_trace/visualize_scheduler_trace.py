@@ -24,6 +24,15 @@ reused from the prefix cache.
 
 Panels: requests over time, tokens computed per step by priority, step duration, and with --kv the KV cache
 blocks in use by priority.
+
+With --retention (GenerationConfig::cache_retention, the "retention" workload of priority_serving_scenario), rows
+show each request's retention hint and the prompt tokens it reused from the prefix cache, titles show how much of
+the resumed turns' prompts was reused, and the KV panel adds the cached blocks that no request uses, by retention
+priority: the order in which the cache overwrites them.
+
+    OV_GENAI_SCHEDULER_TRACE=/tmp/ret ./priority_serving_scenario <MODEL_DIR> KEEP_IF_POSSIBLE retention
+    python visualize_scheduler_trace.py /tmp/ret.0.jsonl /tmp/ret.1.jsonl \
+        --titles "LRU" "LRU + retention hints" --kv --retention -o retention.png
 """
 
 import argparse
@@ -52,6 +61,12 @@ STATES = {
     "recompute": ("rebuilding evicted KV cache", "#ff7f0e"),
 }
 PRIORITY_COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd", "#8c564b"]
+# Cached blocks by retention priority -> (legend label, color), in the order eviction takes them.
+RETENTION_CLASSES = [
+    ("cached, evicted first (retention < 0)", "#f4a3a3", lambda priority: priority < 0),
+    ("cached, no hint (retention 0)", "#d9d9d9", lambda priority: priority == 0),
+    ("cached, kept (retention > 0)", "#8fd18f", lambda priority: priority > 0),
+]
 
 
 def load_trace(path):
@@ -152,12 +167,41 @@ def prompt_token_totals(steps, requests):
     return computed, reused
 
 
+def retention_tag(retention):
+    """Short label of a request's retention hint, for example "keep 10 for 16 s" or "evict first"."""
+    if not retention:
+        return ""
+    if retention["priority"] < 0:
+        return "evict first"
+    ttl = f" for {retention['ttl_ms'] / 1000:g} s" if retention.get("ttl_ms") is not None else ""
+    return f"keep {retention['priority']}{ttl}"
+
+
+def resumed_turn_reuse(steps, requests, names, axis):
+    """Returns (reused prompt tokens, prompt tokens, mean time to first token) of turns after the first."""
+    xs = x_values(steps, axis)
+    reused = total = 0
+    delays = []
+    for request_id, entry in requests.items():
+        if request_id not in names or names[request_id][1] == 0:
+            continue
+        last = entry["rows"][-1][1]
+        reused += last["cached"]
+        total += last["prompt_len"]
+        first = first_token_index(entry)
+        if first is not None:
+            delays.append(xs[first] - xs[entry["rows"][0][0]])
+    if total == 0:
+        return None
+    return reused, total, statistics.mean(delays) if delays else None
+
+
 def ordered_requests(requests):
     """Highest priority first, submission order within a priority."""
     return sorted(requests.items(), key=lambda item: -item[1]["priority"])
 
 
-def plot_timeline(ax, steps, requests, names, axis):
+def plot_timeline(ax, steps, requests, names, axis, retention=False):
     xs = x_values(steps, axis)
     widths = [xs[i + 1] - xs[i] if i + 1 < len(xs) else (xs[i] - xs[i - 1] if i else 1) for i in range(len(xs))]
     labels, previous_priority = [], None
@@ -174,7 +218,33 @@ def plot_timeline(ax, steps, requests, names, axis):
         if first is not None:
             ax.plot(xs[first], row, marker="o", color="black", markersize=3)
         name = names.get(request_id)
-        labels.append(f"{name[0]}, turn {name[1] + 1}" if name else f"#{request_id} p{entry['priority']}")
+        label = f"{name[0]}, turn {name[1] + 1}" if name else f"#{request_id} p{entry['priority']}"
+        if retention:
+            last = entry["rows"][-1][1]
+            tag = retention_tag(last.get("retention"))
+            if tag:
+                end = xs[entry["rows"][-1][0]] + widths[entry["rows"][-1][0]]
+                ax.annotate(
+                    tag,
+                    (end, row),
+                    xytext=(4, 0),
+                    textcoords="offset points",
+                    va="center",
+                    fontsize="x-small",
+                    color="#2c7a2c" if not tag.startswith("evict") else "#b22222",
+                )
+            if name and name[1] > 0:
+                start = xs[entry["rows"][0][0]]
+                ax.annotate(
+                    f"reused {last['cached']}/{last['prompt_len']}",
+                    (start, row),
+                    xytext=(-4, 0),
+                    textcoords="offset points",
+                    ha="right",
+                    va="center",
+                    fontsize="x-small",
+                )
+        labels.append(label)
     ax.set_yticks(range(len(labels)), labels, fontsize="small")
     ax.set_ylim(len(labels) - 0.5, -0.5)
 
@@ -207,8 +277,9 @@ def plot_step_duration(ax, steps, axis):
     ax.set_ylim(bottom=0)
 
 
-def plot_kv_blocks(ax, steps, requests, names, axis, show_legend):
-    """KV blocks held only by requests of each priority, plus blocks shared by several requests (prefix caching)."""
+def plot_kv_blocks(ax, steps, requests, names, axis, show_legend, retention=False):
+    """KV blocks held only by requests of each priority, plus blocks shared by several requests (prefix caching).
+    With retention, also the cached blocks that no request uses, by retention priority."""
     xs = x_values(steps, axis)
     labels = priority_names(requests, names)
     priorities = sorted(labels, reverse=True)
@@ -222,6 +293,16 @@ def plot_kv_blocks(ax, steps, requests, names, axis, show_legend):
         series.append([step["shared_kv_blocks"] for step in steps])
         series_labels.append("shared prefix")
         colors.append("dimgray")
+    if retention and "cached_kv_blocks" in steps[0]:
+        for label, color, matches in RETENTION_CLASSES:
+            series.append(
+                [
+                    sum(count for priority, count in step["cached_kv_blocks"].items() if matches(int(priority)))
+                    for step in steps
+                ]
+            )
+            series_labels.append(label)
+            colors.append(color)
     ax.stackplot(xs, series, labels=series_labels, colors=colors, step="post", alpha=0.85)
     y_max = max(max((sum(values) for values in zip(*series)), default=0), 1) * 1.3
     capacity = max(step["total_kv_blocks"] for step in steps)
@@ -229,8 +310,9 @@ def plot_kv_blocks(ax, steps, requests, names, axis, show_legend):
         ax.axhline(capacity, color="black", linestyle="--", label="capacity")
         y_max = max(y_max, capacity * 1.1)
     ax.set_ylim(0, y_max)
-    ax.set_ylabel("KV cache\nblocks in use")
-    if show_legend:
+    ax.set_ylabel("KV cache\nblocks" if retention else "KV cache\nblocks in use")
+    # With retention the legend is long; main() draws it below the figure.
+    if show_legend and not retention:
         ax.legend(loc="upper right", fontsize="small")
 
 
@@ -240,6 +322,11 @@ def main():
     parser.add_argument("--titles", nargs="+", help="Title per trace")
     parser.add_argument("--x-axis", choices=["step", "time"], default="time")
     parser.add_argument("--kv", action="store_true", help="Add the KV cache panel")
+    parser.add_argument(
+        "--retention",
+        action="store_true",
+        help="Show retention hints, reused prompt tokens of resumed turns and cached blocks by retention priority",
+    )
     parser.add_argument("-o", "--output", type=Path, default=Path("scheduler_trace.png"))
     args = parser.parse_args()
 
@@ -248,11 +335,11 @@ def main():
         parser.error(f"--titles expects {len(args.traces)} values, got {len(titles)}")
     traces = [(load_trace(path), load_request_names(path)) for path in args.traces]
     num_requests = max(len(collect_requests(steps)) for steps, _ in traces)
-    panel_heights = [max(3.0, 0.22 * num_requests), 1.6, 1.2] + ([1.6] if args.kv else [])
+    panel_heights = [max(3.0, 0.22 * num_requests), 1.6, 1.2] + ([2.2 if args.retention else 1.6] if args.kv else [])
     figure, axes = plt.subplots(
         len(panel_heights),
         len(traces),
-        figsize=(7.5 * len(traces), sum(panel_heights) + 1.5),
+        figsize=(7.5 * len(traces), sum(panel_heights) + 1.5 + (0.7 if args.kv and args.retention else 0)),
         squeeze=False,
         sharex=True,
         sharey="row",
@@ -275,17 +362,28 @@ def main():
         totals = prompt_token_totals(steps, requests)
         if totals is not None:
             subtitle += f"\nprompt tokens computed {totals[0]}, reused from prefix cache {totals[1]}"
+        resumed = resumed_turn_reuse(steps, requests, names, args.x_axis) if args.retention else None
+        if resumed is not None:
+            reused, total, delay = resumed
+            subtitle += f"\nresumed turns: {100 * reused / total:.0f}% of prompt reused"
+            if delay is not None:
+                subtitle += f", first token after {delay:.2f} {unit}"
         axes[0][column].set_title(title + subtitle)
-        plot_timeline(axes[0][column], steps, requests, names, args.x_axis)
+        plot_timeline(axes[0][column], steps, requests, names, args.x_axis, args.retention)
         plot_scheduled_tokens(axes[1][column], steps, requests, names, args.x_axis, column == 0)
         plot_step_duration(axes[2][column], steps, args.x_axis)
         if args.kv:
-            plot_kv_blocks(axes[3][column], steps, requests, names, args.x_axis, column == 0)
+            plot_kv_blocks(axes[3][column], steps, requests, names, args.x_axis, column == 0, args.retention)
         axes[-1][column].set_xlabel("time since start, s" if args.x_axis == "time" else "scheduler step")
     handles = [Patch(color=color, label=label) for state, (label, color) in STATES.items() if state in present_states]
     handles.append(Line2D([], [], marker="o", color="black", linestyle="", markersize=4, label="first token"))
     figure.legend(handles=handles, loc="upper center", ncols=len(handles), fontsize="small", frameon=False)
-    figure.tight_layout(rect=(0, 0, 1, 1 - 0.45 / figure.get_figheight()))
+    bottom = 0.0
+    if args.kv and args.retention:
+        kv_handles, kv_labels = axes[3][0].get_legend_handles_labels()
+        figure.legend(kv_handles, kv_labels, loc="lower center", ncols=4, fontsize="small", frameon=False)
+        bottom = 0.7 / figure.get_figheight()
+    figure.tight_layout(rect=(0, bottom, 1, 1 - 0.45 / figure.get_figheight()))
     figure.savefig(args.output, dpi=120)
     print(f"Saved {args.output}")
 

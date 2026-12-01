@@ -553,6 +553,13 @@ public:
         return m_cache_orchestrator->get_block_manager(CacheType::KV_CACHE).get_total_block_count();
     }
 
+    /// @return KV blocks in the prefix cache that no request uses, by retention priority
+    /// (GenerationConfig::cache_retention).
+    std::map<int64_t, size_t> get_cached_kv_blocks_by_retention_priority() const {
+        const BlockManager& kv_block_manager = m_cache_orchestrator->get_block_manager(CacheType::KV_CACHE);
+        return kv_block_manager.get_cached_block_counts_by_retention_priority();
+    }
+
     size_t get_num_kv_logical_blocks(SequenceGroup::CPtr seq_group) const {
         return m_cache_orchestrator->get_num_kv_logical_blocks(seq_group);
     }
@@ -565,8 +572,8 @@ public:
         return m_cache_orchestrator->has_block_table(seq_id);
     }
 
-    void free_sequence(uint64_t seq_id) {
-        m_cache_orchestrator->free_sequence(seq_id);
+    void free_sequence(uint64_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
+        m_cache_orchestrator->free_sequence(seq_id, retention);
     }
 
     void fork_sequence(uint64_t parent_id, uint64_t child_id) {

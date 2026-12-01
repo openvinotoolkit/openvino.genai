@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <variant>
 #include <string>
 #include <sstream>
@@ -18,6 +20,31 @@
 
 namespace ov {
 namespace genai {
+
+/**
+ * @brief Retention hint for the prefix-cache blocks of a request (GenerationConfig::cache_retention).
+ *
+ * When the request finishes, its blocks that stay in the prefix cache (SchedulerConfig::enable_prefix_caching) get a
+ * hold with this priority. When the cache needs a block, it overwrites the block with the lowest retention priority
+ * first, and the least recently released one among blocks of the same priority. A block held by several requests
+ * uses the highest of their unexpired holds; a block without holds has priority 0.
+ *
+ * The hint changes only which cached block is overwritten first. It never keeps a request from being scheduled and
+ * never preempts a running request. It is independent of GenerationConfig::priority, which orders running requests.
+ * A cancelled request adds no hold. Only the continuous-batching backend supports it.
+ */
+struct OPENVINO_GENAI_EXPORTS CacheRetentionConfig {
+    /// Larger values are kept longer. Negative values are overwritten before blocks without a hint, for example the
+    /// last call of an agent that won't be resumed.
+    int64_t priority = 0;
+    /// How long the hold lasts after the request finishes. Unset: until the block is overwritten. Serving layers
+    /// should set it for per-session hints, so contexts that are never resumed don't outrank newer ones indefinitely.
+    std::optional<std::chrono::milliseconds> ttl = std::nullopt;
+
+    bool operator==(const CacheRetentionConfig& other) const {
+        return priority == other.priority && ttl == other.ttl;
+    }
+};
 
 /**
  * @brief controls the stopping condition for grouped beam search. The following values are possible:
@@ -634,6 +661,9 @@ operator|(const StructuredOutputConfig::StructuralTag& lhs,
  *
  * @param structured_output_config if set, the output will be a string constrained by the specified json_schema, regex, or EBNF grammar.
  *
+ * @param cache_retention if set, retention hint for the request's blocks in the prefix cache after it finishes;
+ *        see CacheRetentionConfig. Only supported by the continuous-batching backend.
+ *
  * @param apply_chat_template whether or not to apply chat_template for non-chat scenarios
  *
  * @param return_omni_outputs if set to true, the pipeline accumulates per-token intermediate hidden
@@ -729,6 +759,8 @@ public:
     // priority. Ignored otherwise. Only supported by the continuous-batching backend.
     int64_t priority = 0;
 
+    std::optional<CacheRetentionConfig> cache_retention = std::nullopt;
+
     /** @brief sets eos_token_id to tokenizer_eos_token_id if eos_token_id is less than 0.
      * Otherwise verifies eos_token_id == tokenizer_eos_token_id.
      */
@@ -766,6 +798,7 @@ static constexpr ov::Property<size_t> max_new_tokens{"max_new_tokens"};
 static constexpr ov::Property<size_t> max_length{"max_length"};
 static constexpr ov::Property<bool> ignore_eos{"ignore_eos"};
 static constexpr ov::Property<int64_t> priority{"priority"};
+static constexpr ov::Property<CacheRetentionConfig> cache_retention{"cache_retention"};
 static constexpr ov::Property<size_t> min_new_tokens{"min_new_tokens"};
 static constexpr ov::Property<std::set<std::string>> stop_strings{"stop_strings"};
 static constexpr ov::Property<bool> include_stop_str_in_output{"include_stop_str_in_output"};
