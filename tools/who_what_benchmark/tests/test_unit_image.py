@@ -87,3 +87,39 @@ def test_genai_gen_image_uses_model_adapter_config():
     genai_gen_image(FakeModel(), "prompt", 4)
 
     assert calls[0][1]["adapters"] is FakeModel.adapter_config
+
+
+@pytest.mark.parametrize(
+    "module_name, cls_name, extra_columns",
+    [
+        ("im2im_evaluator", "Image2ImageEvaluator", ["images"]),
+        ("inpaint_evaluator", "InpaintingEvaluator", ["images", "masks"]),
+    ],
+)
+def test_image_evaluators_respect_num_samples_with_test_data(
+    monkeypatch, tmp_path, module_name, cls_name, extra_columns
+):
+    import importlib
+
+    module = importlib.import_module(f"whowhatbench.{module_name}")
+    monkeypatch.setattr(module, "ImageSimilarity", lambda _: None)
+    gt_path = tmp_path / "gt.csv"
+    gt_path.write_text("prompts,images\n1,a.png\n2,b.png\n")
+
+    asked = []
+
+    class FakeImage:
+        def save(self, path):
+            pass
+
+    def gen_image_fn(model, prompt, *args, **kwargs):
+        asked.append(prompt)
+        return FakeImage()
+
+    prompts = ["1", "2", "3", "4"]
+    test_data = {"prompts": prompts, **{col: [None] * 4 for col in extra_columns}}
+    evaluator = getattr(module, cls_name)(gt_data=str(gt_path), test_data=test_data, num_samples=2)
+    predictions = evaluator._generate_data(None, gen_image_fn, image_dir=str(tmp_path / "out"))
+
+    assert asked == ["1", "2"]
+    assert predictions["prompts"].tolist() == ["1", "2"]

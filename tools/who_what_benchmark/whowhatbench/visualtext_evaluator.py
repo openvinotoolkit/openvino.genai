@@ -219,6 +219,9 @@ class VisualTextEvaluator(TextEvaluator):
                 input_data = prepare_default_data_video(self.num_samples, self.frames_num)
             data = pd.DataFrame.from_dict(input_data)
 
+        if self.num_samples is not None:
+            data = data.iloc[: self.num_samples]
+
         # Skip prompts that cause issues for specific models
         self._skip_prompts_for_model(data, model)
 
