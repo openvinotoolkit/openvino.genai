@@ -7,9 +7,11 @@ Usage (the export options are the ones of ``optimum-cli export openvino``)::
 
     genai-cli export -m <model id or path> [options] <output dir>
 
-Models listed in ``openvino_genai._cli.exporters`` are converted natively with torch.export; every other model is
-exported through optimum-intel. In both cases the model is exported with the transformers version it is supported
-with, provided by an ephemeral uv overlay when the installed version differs.
+genai-cli uses a built-in GenAI exporter when one supports the requested model. Otherwise, it passes the export
+command to Optimum Intel, which handles its own supported models.
+Exporters that require a specific Transformers version use that version for export. When the active environment
+has a different version, genai-cli restarts the export in a temporary environment managed by uv with the required
+version installed.
 """
 
 import importlib.util
@@ -30,6 +32,7 @@ _EXPORT_REQUIREMENTS = {
     "torchvision": "torchvision",
     "transformers": "transformers",
     "huggingface_hub": "huggingface_hub",
+    "pyyaml": "yaml",
     "nncf": "nncf",
     "packaging": "packaging",
     "uv": "uv",
@@ -59,45 +62,53 @@ def _build_parser() -> ArgumentParser:
     return parser
 
 
-def _read_model_config(model: str, cache_dir: str | None) -> dict | None:
-    """Reads config.json of a local or Hub model as plain JSON (no remote code is run)."""
+def _model_file(model: str, filename: str, cache_dir: str | None) -> Path | None:
+    """Returns a local or downloaded checkpoint file, or None if the file cannot be obtained."""
     path = Path(model)
     if path.is_dir():
-        config_path = path / "config.json"
-        if not config_path.is_file():
-            return None
-    else:
-        from huggingface_hub import hf_hub_download
-        from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
+        file_path = path / filename
+        return file_path if file_path.is_file() else None
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
 
-        try:
-            config_path = Path(hf_hub_download(model, "config.json", cache_dir=cache_dir))
-        except (EntryNotFoundError, HfHubHTTPError, OSError, ValueError) as error:
-            # No config.json (e.g. a diffusers repository), offline or not a valid repository id: let
-            # optimum_fallback.export_with_optimum_intel handle the model and report the problem.
-            logger.debug(f"Cannot download config.json of {model}: {error}")
-            return None
-    return json.loads(config_path.read_text(encoding="utf-8"))
+    try:
+        return Path(hf_hub_download(model, filename, cache_dir=cache_dir))
+    except (EntryNotFoundError, HfHubHTTPError, OSError, ValueError) as error:
+        # No such file (e.g. config.json of a diffusers repository), offline or not a valid repository id: let
+        # optimum_fallback.export_with_optimum_intel handle the model and report the problem.
+        logger.debug(f"Cannot download {filename} of {model}: {error}")
+        return None
+
+
+def _discover_native_exporter(
+    model: str, library: str | None, cache_dir: str | None
+) -> tuple[dict | None, str | None, type | None]:
+    """``(config.json content, model_type, exporter class)`` of ``model`` (Hub id or local path), read as plain data
+    (no remote code is run). An existing config.json alone selects the exporter; without one, the native exporters
+    recognize the checkpoint from its other files. The exporter class is None when genai-cli exports the model through
+    optimum-intel."""
+    from openvino_genai._cli.exporters import get_native_exporter, recognize_native_exporter
+
+    config_path = _model_file(model, "config.json", cache_dir)
+    if config_path is not None:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        model_type = config.get("model_type") if config else None
+        return config, model_type, get_native_exporter(model_type, library)
+    exporter = recognize_native_exporter(lambda filename: _model_file(model, filename, cache_dir), library)
+    return None, (exporter.MODEL_TYPE if exporter is not None else None), exporter
 
 
 def native_exporter_for_model(model: str, library: str | None = None, cache_dir: str | None = None):
     """``(model_type, exporter class)`` for ``model`` (Hub id or local path); the exporter class is None when genai-cli
     exports the model through optimum-intel."""
-    return _native_exporter_for_config(_read_model_config(model, cache_dir), library)
-
-
-def _native_exporter_for_config(config: dict | None, library: str | None):
-    from openvino_genai._cli.exporters import get_native_exporter
-
-    model_type = config.get("model_type") if config else None
-    return model_type, get_native_exporter(model_type, library)
+    _, model_type, exporter = _discover_native_exporter(model, library, cache_dir)
+    return model_type, exporter
 
 
 def _export_openvino(parser: ArgumentParser, args, argv: list[str], export_argv: list[str]) -> int:
     from openvino_genai._cli.uv_env import installed_version, is_satisfied, reexec_with
 
-    config = _read_model_config(args.model, args.cache_dir)
-    model_type, exporter_cls = _native_exporter_for_config(config, args.library)
+    config, model_type, exporter_cls = _discover_native_exporter(args.model, args.library, args.cache_dir)
     if exporter_cls is None:
         from openvino_genai._cli.optimum_fallback import export_with_optimum_intel
 
@@ -107,17 +118,19 @@ def _export_openvino(parser: ArgumentParser, args, argv: list[str], export_argv:
         exporter_cls.validate_args(args)
     except ValueError as error:
         parser.error(str(error))
-    transformers_requirement = f"transformers=={exporter_cls.TRANSFORMERS_VERSION}"
-    if not is_satisfied(transformers_requirement):
-        logger.info(
-            f"`{model_type}` is exported with {transformers_requirement}, "
-            f"transformers {installed_version('transformers')} is installed."
-        )
-        return reexec_with([transformers_requirement], argv)
+    if exporter_cls.TRANSFORMERS_VERSION is not None:
+        transformers_requirement = f"transformers=={exporter_cls.TRANSFORMERS_VERSION}"
+        if not is_satisfied(transformers_requirement):
+            logger.info(
+                f"`{model_type}` is exported with {transformers_requirement}, "
+                f"transformers {installed_version('transformers')} is installed."
+            )
+            return reexec_with([transformers_requirement], argv)
 
-    logger.info(
-        f"Exporting `{model_type}` with the native genai-cli exporter (transformers {installed_version('transformers')})"
+    transformers_note = (
+        f" (transformers {installed_version('transformers')})" if exporter_cls.TRANSFORMERS_VERSION is not None else ""
     )
+    logger.info(f"Exporting `{model_type}` with the native genai-cli exporter{transformers_note}")
     exporter_cls(args).export()
     return 0
 
