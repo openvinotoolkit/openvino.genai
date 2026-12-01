@@ -23,10 +23,16 @@ import numpy as np
 import pathlib
 import importlib.metadata as metadata
 from packaging.version import parse
-from utils.constants import get_ov_cache_converted_models_dir, extra_generate_kwargs, get_default_llm_properties
+from utils.constants import (
+    NPUW_CPU_PROPERTIES,
+    get_ov_cache_converted_models_dir,
+    extra_generate_kwargs,
+    get_default_llm_properties,
+)
 
 from utils.network import retry_request
 from utils.atomic_download import AtomicDownloadManager
+from utils.ov_genai_pipelines import should_skip_npuw_tests
 from typing import Any, Literal
 from difflib import SequenceMatcher
 
@@ -37,6 +43,7 @@ from utils.asr_utils.qwen3_asr import (
     QWEN3_ASR_SPLIT_EXPORT_SUFFIX,
     SKIP_IF_PAGED_ATTENTION_UNAVAILABLE,
     Qwen3ASROptimumPipeline,
+    qwen3_asr_split_model_path,
     save_model,
     skip_if_qwen3_asr_package_is_unavailable,
 )
@@ -422,6 +429,17 @@ QWEN3_ASR_SPLIT_EXPORT_ASR_PARAMS = [
 def pipelines_fixture(request):
     model_id, pipeline_type = request.param[:2]
     options = request.param[2] if len(request.param) > 2 else {}
+    if options.get("device") == "NPU":
+        model_path = pathlib.Path(qwen3_asr_split_model_path())
+        assert (model_path / "openvino_audio_encoder_model.xml").is_file()
+        genai_pipe = ov_genai.ASRPipeline(
+            model_path,
+            "NPU",
+            DEVICE_PROPERTIES={"NPU": NPUW_CPU_PROPERTIES},
+            MAX_PROMPT_LEN=1024,
+            MIN_RESPONSE_LEN=16,
+        )
+        return None, genai_pipe, model_id, pipeline_type
     model_name = model_id.split("/")[-1]
     if request.node.get_closest_marker("qwen3_asr_split_export"):
         model_name += QWEN3_ASR_SPLIT_EXPORT_SUFFIX
@@ -1290,6 +1308,36 @@ def test_streamers(sample_from_dataset, pipelines_fixture, streamer_for_test):
     result_handler.reset()
 
 
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_interrupted_streaming_leaves_pipeline_reusable(model_descr, sample_from_dataset):
+    class RaiseOnThirdWrite(ov_genai.StreamerBase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.writes = 0
+
+        def write(self, token: int | list[int]) -> ov_genai.StreamingStatus:
+            self.writes += 1
+            if self.writes == 3:
+                raise ValueError("streamer failure")
+            return ov_genai.StreamingStatus.RUNNING
+
+        def end(self) -> None:
+            pass
+
+    _, path, _, _ = read_asr_model(model_descr)
+    genai_pipe = ov_genai.WhisperPipeline(path, "CPU", ENABLE_MMAP=False)
+    expected = genai_pipe.generate(sample_from_dataset, language="en").texts
+
+    genai_pipe.generate(sample_from_dataset, language="en", min_new_tokens=200)
+    assert genai_pipe.generate(sample_from_dataset, language="en").texts == expected
+
+    with pytest.raises(ValueError, match="streamer failure"):
+        genai_pipe.generate(sample_from_dataset, language="en", min_new_tokens=200, streamer=RaiseOnThirdWrite())
+
+    assert genai_pipe.generate(sample_from_dataset, language="en").texts == expected
+
+
 @pytest.mark.parametrize(
     "pipelines_fixture",
     get_model_pipeline_pair_params([(QWEN3_ASR_MODEL_ID, PipelineType.ASR)]) + QWEN3_ASR_SPLIT_EXPORT_ASR_PARAMS,
@@ -1303,12 +1351,29 @@ def test_qwen3_asr_streamer_rejects_multi_chunk_audio(pipelines_fixture):
         genai_pipe.generate(audio, language="English", max_new_tokens=1, streamer=lambda subword: False)
 
 
-@pytest.mark.parametrize("pipelines_fixture", QWEN3_ASR_SPLIT_EXPORT_ASR_PARAMS, indirect=True)
-def test_qwen3_asr_split_multi_chunk_audio(pipelines_fixture):
+@pytest.mark.parametrize(
+    "pipelines_fixture,device",
+    [pytest.param(*case.values, "CPU", id=case.id, marks=case.marks) for case in QWEN3_ASR_SPLIT_EXPORT_ASR_PARAMS]
+    + [
+        pytest.param(
+            (QWEN3_ASR_MODEL_ID, PipelineType.ASR, {"device": "NPU"}),
+            "NPU",
+            id="qwen3-asr-split-NPU",
+            marks=[pytest.mark.qwen3_asr_split_export, pytest.mark.skipif(**should_skip_npuw_tests())],
+        ),
+    ],
+    indirect=["pipelines_fixture"],
+)
+def test_qwen3_asr_split_multi_chunk_audio(pipelines_fixture, device):
     _, genai_pipe, _, _ = pipelines_fixture
-    audio = make_deterministic_audio(1210 * 16000)
+    generation_options = {}
+    if device == "NPU":
+        with pytest.raises(RuntimeError, match="supports only the SDPA attention backend"):
+            ov_genai.ASRPipeline(qwen3_asr_split_model_path(), device, ATTENTION_BACKEND="PA")
+        generation_options["ignore_eos"] = True
+    audio = make_deterministic_audio((66 if device == "NPU" else 1210) * 16000)
 
-    results = [genai_pipe.generate(audio, language="English", max_new_tokens=4) for _ in range(2)]
+    results = [genai_pipe.generate(audio, language="English", max_new_tokens=4, **generation_options) for _ in range(2)]
 
     # Repeated calls must not leak state or metrics between generate() calls.
     assert results[0].texts == results[1].texts
@@ -1318,6 +1383,8 @@ def test_qwen3_asr_split_multi_chunk_audio(pipelines_fixture):
         assert len(asr_raw_metrics.encode_inference_durations) == 2
         assert len(asr_raw_metrics.decode_inference_durations) > 0
         assert result.perf_metrics.get_inference_duration().mean > 0
+        if device == "NPU":
+            assert result.perf_metrics.get_num_generated_tokens() == 8
 
 
 @pytest.mark.parametrize("model_id", ["openai/whisper-tiny", QWEN3_ASR_MODEL_ID])
