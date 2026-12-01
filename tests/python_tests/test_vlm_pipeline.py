@@ -1280,20 +1280,19 @@ def test_vlm_pipeline_chat(
     ov_pipe.finish_chat()
 
 
-def run_vlm_start_chat_vs_chat_history(
+@parametrize_all_models
+@pytest.mark.transformers_dependent(
+    reason="minicpmv, internvl_chat, minicpmo is not supported by transformers>=v5; gemma3, llava-next, llava - CVS-186059"
+)
+def test_vlm_pipeline_start_chat_vs_chat_history(
     ov_pipe_model: VlmModelInfo,
     iteration_images: list[list[PIL.Image]],
-    *,
-    generation_config=None,
 ):
     if ov_pipe_model.model_id in MODELS_WITHOUT_CHAT_TEMPLATE:
         pytest.skip("Model has no chat template")
     ov_pipe = ov_pipe_model.pipeline
 
-    if generation_config is None:
-        generation_config = _setup_generation_config(
-            ov_pipe, do_sample=False, prompt_lookup=ov_pipe_model.prompt_lookup
-        )
+    generation_config = _setup_generation_config(ov_pipe, do_sample=False, prompt_lookup=ov_pipe_model.prompt_lookup)
 
     prompts_with_images = [
         (PROMPTS[0], iteration_images[0]),
@@ -1335,19 +1334,6 @@ def run_vlm_start_chat_vs_chat_history(
             f"answer_start_chat: {answer_start_chat}\n"
             f"answer_chat_history: {answer_chat_history}"
         )
-
-    return answers_chat_history
-
-
-@parametrize_all_models
-@pytest.mark.transformers_dependent(
-    reason="minicpmv, internvl_chat, minicpmo is not supported by transformers>=v5; gemma3, llava-next, llava - CVS-186059"
-)
-def test_vlm_pipeline_start_chat_vs_chat_history(
-    ov_pipe_model: VlmModelInfo,
-    iteration_images: list[list[PIL.Image]],
-):
-    run_vlm_start_chat_vs_chat_history(ov_pipe_model, iteration_images)
 
 
 @pytest.mark.skipif(

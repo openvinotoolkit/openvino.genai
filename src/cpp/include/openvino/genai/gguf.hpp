@@ -64,5 +64,15 @@ public:
 */
 static constexpr ov::Property<std::string> gguf_reader{"GGUF_READER"};
 
+/**
+* @brief Path to the projector (`mmproj`) GGUF file paired with a language GGUF in `VLMPipeline`.
+*
+* Required when `VLMPipeline` is created from a language `.gguf` file. The pair is converted by the
+* OpenVINO GGUF frontend; `GGUF_READER` is not required.
+*
+* Example: `VLMPipeline("model.gguf", "CPU", ov::genai::mmproj_path("mmproj.gguf"))`.
+*/
+static constexpr ov::Property<std::string> mmproj_path{"mmproj_path"};
+
 
 }  // namespace ov::genai

@@ -1329,7 +1329,9 @@ VLMPipeline::VLMPipeline(
     auto [properties, attention_backend] = utils::extract_attention_backend(user_properties);
     if (is_gguf_model(models_dir)) {
 #ifdef ENABLE_GGUF
-        const auto models = read_gguf_multimodal(models_dir, device, properties);
+        OPENVINO_ASSERT(device.find("NPU") == std::string::npos,
+                        "GGUF VLMPipeline is currently supported on CPU and GPU devices only");
+        const auto models = read_gguf_multimodal(models_dir, properties);
         m_pimpl = VLMPipelineImpl::create_from_models(models.language,
                                                       models.vlm,
                                                       models.tokenizer,

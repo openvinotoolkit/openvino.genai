@@ -7,13 +7,11 @@
 
 #include "openvino/core/model.hpp"
 #include "openvino/genai/generation_config.hpp"
+#include "openvino/genai/gguf.hpp"
 #include "openvino/genai/tokenizer.hpp"
-#include "openvino/runtime/properties.hpp"
 #include "visual_language/vlm_models.hpp"
 
 namespace ov::genai {
-inline constexpr ov::Property<std::string> mmproj_path{"mmproj_path"};
-
 struct GGUFMultimodalModels {
     std::shared_ptr<ov::Model> language;
     VLMModels vlm;
@@ -37,7 +35,5 @@ void extend_gguf_language_logits_for_token(const std::shared_ptr<ov::Model>& mod
 
 void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& language, const VLMModels& models);
 
-GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
-                                          const std::string& device,
-                                          ov::AnyMap& properties);
+GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language, ov::AnyMap& properties);
 }  // namespace ov::genai

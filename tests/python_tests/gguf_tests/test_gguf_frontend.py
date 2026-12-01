@@ -10,6 +10,7 @@ import ctypes
 import gc
 import json
 import os
+import re
 import shutil
 import subprocess  # nosec B404
 import sys
@@ -30,11 +31,11 @@ from test_gguf_generated import llama_reference_tools
 from test_vlm_pipeline import (
     VlmModelInfo,
     run_vlm_pipeline as run_vlm_image_test,
-    run_vlm_start_chat_vs_chat_history as run_vlm_chat_test,
 )
 
 from utils.comparation import compare_generation_results
-from utils.constants import extra_generate_kwargs, get_default_llm_properties
+from utils.atomic_download import AtomicDownloadManager
+from utils.constants import extra_generate_kwargs, get_default_llm_properties, get_ov_cache_converted_models_dir
 from utils.custom_op import get_extension_lib_path
 from utils.hugging_face import (
     OVConvertedModelSchema,
@@ -488,8 +489,14 @@ def tiny_gguf_vlm_model(request, llama_reference_tools, tmp_path_factory):
     build = llama_reference_tools[0].parent.parent
     converter_source = "llama_converter-src" if family == "lfm3" else "llama_cpp-src"
     converter = build / "_deps" / converter_source / "convert_hf_to_gguf.py"
-    directory = Path.home() / "gguf_models" / "genai_vlm_tests" / family
-    directory.mkdir(parents=True, exist_ok=True)
+    converter_revision = re.search(
+        rf"FetchContent_Declare\({converter_source.removesuffix('-src')}\s+URL \S+/([0-9a-f]{{40}})",
+        (Path(__file__).parent / "gguf_reference" / "CMakeLists.txt").read_text(encoding="utf-8"),
+    ).group(1)
+    cache = get_ov_cache_converted_models_dir() / "gguf_vlm" / f"{revision}_{converter_revision}" / family
+    manager = AtomicDownloadManager(cache)
+    if manager.is_complete():
+        return cache / "model.gguf", cache / "mmproj.gguf"
     if family.startswith("qwen35") or family in ("gemma4-unified", "lfm3", "qwen3vl", "qwen3vlmoe"):
         fixture_source = tmp_path_factory.mktemp(family)
         config = json.loads((source / "config.json").read_text(encoding="utf-8"))
@@ -570,85 +577,98 @@ def tiny_gguf_vlm_model(request, llama_reference_tools, tmp_path_factory):
             save_file(weights, fixture_source / "model.safetensors")
         (fixture_source / "config.json").write_text(json.dumps(config), encoding="utf-8")
         source = fixture_source
-    language, projector = directory / "model.gguf", directory / "mmproj.gguf"
-    language_options = ["--no-mtp"] if family.startswith("qwen35") else []
-    converter_env = os.environ.copy()
-    converter_env["PYTHONPATH"] = os.pathsep.join([str(converter.parent / "gguf-py"), str(converter.parent)])
-    for output, options in [(language, language_options), (projector, ["--mmproj"])]:
-        if family == "llava" and output == projector:
-            from safetensors.torch import load_file, save_file
-            from transformers import CLIPVisionConfig
 
-            fixture_source = tmp_path_factory.mktemp("llava_vision")
-            config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-            vision_config = CLIPVisionConfig(**config["vision_config"]).to_dict()
-            vision_config["vision_feature_layer"] = config["vision_feature_layer"]
-            (fixture_source / "config.json").write_text(json.dumps(vision_config), encoding="utf-8")
-            weights = load_file(source / "model.safetensors")
-            vision_prefix = "vision_tower."
-            save_file(
-                {
-                    name.removeprefix(vision_prefix): weight
-                    for name, weight in weights.items()
-                    if name.startswith(vision_prefix)
-                },
-                fixture_source / "model.safetensors",
-            )
-            projector_weights = fixture_source / "projector.bin"
-            torch.save(
-                {name: weight for name, weight in weights.items() if name.startswith("multi_modal_projector.")},
-                projector_weights,
-            )
-            del weights
-            legacy_converter = converter.parent / "tools/mtmd/legacy-models/convert_image_encoder_to_gguf.py"
-            run_reference_command(
-                [
-                    sys.executable,
-                    str(legacy_converter),
-                    "--model-dir",
-                    str(fixture_source),
-                    "--clip-model-is-vision",
-                    "--llava-projector",
-                    str(projector_weights),
-                    "--output-dir",
-                    str(directory),
-                    "--use-f32",
-                ],
-                timeout=300,
-                env=converter_env,
-            )
-            (directory / "mmproj-model-f32.gguf").replace(projector)
-            continue
-        command = [sys.executable, str(converter), str(source), "--outfile", str(output), "--outtype", "f32", *options]
-        if family == "internvl2" and output == projector:
-            # Tiny InternVL has two vision blocks, but its MLP uses stage 3.
-            wrapper = tmp_path_factory.mktemp("internvl_converter") / "convert.py"
-            wrapper.write_text(
-                "import gguf\n"
-                "import runpy\n"
-                "import sys\n\n"
-                "original = gguf.get_tensor_name_map\n"
-                "def tensor_name_map(arch, n_blocks):\n"
-                "    if arch == gguf.MODEL_ARCH.MMPROJ:\n"
-                "        n_blocks = max(n_blocks, 4)\n"
-                "    return original(arch, n_blocks)\n"
-                "gguf.get_tensor_name_map = tensor_name_map\n"
-                "converter = sys.argv.pop(1)\n"
-                "sys.argv[0] = converter\n"
-                "runpy.run_path(converter, run_name='__main__')\n",
-                encoding="utf-8",
-            )
-            command.insert(1, str(wrapper))
-        run_reference_command(command, timeout=300, env=converter_env)
-        if family == "llava" and output == language:
-            from gguf import GGUFReader
+    def convert(directory):
+        language, projector = directory / "model.gguf", directory / "mmproj.gguf"
+        language_options = ["--no-mtp"] if family.startswith("qwen35") else []
+        converter_env = os.environ.copy()
+        converter_env["PYTHONPATH"] = os.pathsep.join([str(converter.parent / "gguf-py"), str(converter.parent)])
+        for output, options in [(language, language_options), (projector, ["--mmproj"])]:
+            if family == "llava" and output == projector:
+                from safetensors.torch import load_file, save_file
+                from transformers import CLIPVisionConfig
 
-            tokenizer = AutoTokenizer.from_pretrained(source)
-            assert tokenizer.unk_token_id is not None
-            reader = GGUFReader(language)
-            assert reader.fields["tokenizer.ggml.unknown_token_id"].contents() == tokenizer.unk_token_id
-            assert reader.fields["tokenizer.ggml.tokens"].contents(tokenizer.unk_token_id) == tokenizer.unk_token
-    return language, projector
+                fixture_source = tmp_path_factory.mktemp("llava_vision")
+                config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+                vision_config = CLIPVisionConfig(**config["vision_config"]).to_dict()
+                vision_config["vision_feature_layer"] = config["vision_feature_layer"]
+                (fixture_source / "config.json").write_text(json.dumps(vision_config), encoding="utf-8")
+                weights = load_file(source / "model.safetensors")
+                vision_prefix = "vision_tower."
+                save_file(
+                    {
+                        name.removeprefix(vision_prefix): weight
+                        for name, weight in weights.items()
+                        if name.startswith(vision_prefix)
+                    },
+                    fixture_source / "model.safetensors",
+                )
+                projector_weights = fixture_source / "projector.bin"
+                torch.save(
+                    {name: weight for name, weight in weights.items() if name.startswith("multi_modal_projector.")},
+                    projector_weights,
+                )
+                del weights
+                legacy_converter = converter.parent / "tools/mtmd/legacy-models/convert_image_encoder_to_gguf.py"
+                run_reference_command(
+                    [
+                        sys.executable,
+                        str(legacy_converter),
+                        "--model-dir",
+                        str(fixture_source),
+                        "--clip-model-is-vision",
+                        "--llava-projector",
+                        str(projector_weights),
+                        "--output-dir",
+                        str(directory),
+                        "--use-f32",
+                    ],
+                    timeout=300,
+                    env=converter_env,
+                )
+                (directory / "mmproj-model-f32.gguf").replace(projector)
+                continue
+            command = [
+                sys.executable,
+                str(converter),
+                str(source),
+                "--outfile",
+                str(output),
+                "--outtype",
+                "f32",
+                *options,
+            ]
+            if family == "internvl2" and output == projector:
+                # Tiny InternVL has two vision blocks, but its MLP uses stage 3.
+                wrapper = tmp_path_factory.mktemp("internvl_converter") / "convert.py"
+                wrapper.write_text(
+                    "import gguf\n"
+                    "import runpy\n"
+                    "import sys\n\n"
+                    "original = gguf.get_tensor_name_map\n"
+                    "def tensor_name_map(arch, n_blocks):\n"
+                    "    if arch == gguf.MODEL_ARCH.MMPROJ:\n"
+                    "        n_blocks = max(n_blocks, 4)\n"
+                    "    return original(arch, n_blocks)\n"
+                    "gguf.get_tensor_name_map = tensor_name_map\n"
+                    "converter = sys.argv.pop(1)\n"
+                    "sys.argv[0] = converter\n"
+                    "runpy.run_path(converter, run_name='__main__')\n",
+                    encoding="utf-8",
+                )
+                command.insert(1, str(wrapper))
+            run_reference_command(command, timeout=300, env=converter_env)
+            if family == "llava" and output == language:
+                from gguf import GGUFReader
+
+                tokenizer = AutoTokenizer.from_pretrained(source)
+                assert tokenizer.unk_token_id is not None
+                reader = GGUFReader(language)
+                assert reader.fields["tokenizer.ggml.unknown_token_id"].contents() == tokenizer.unk_token_id
+                assert reader.fields["tokenizer.ggml.tokens"].contents(tokenizer.unk_token_id) == tokenizer.unk_token
+
+    manager.execute(convert)
+    return cache / "model.gguf", cache / "mmproj.gguf"
 
 
 @pytest.fixture
@@ -708,8 +728,9 @@ def test_gguf_vlm_projector_layouts(tiny_gguf_vlm_model, backend, media):
 @pytest.mark.parametrize(
     "min_pixels,max_pixels,image_tokens",
     [
-        (None, None, 64),
-        (16384, None, 16),
+        (None, 4096, None),
+        (16384, None, None),
+        (16384, 16777216, 16),
         (1024, 4096, 4),
         (1024, 1024, 1),
         (0, 4096, None),
@@ -717,12 +738,12 @@ def test_gguf_vlm_projector_layouts(tiny_gguf_vlm_model, backend, media):
         (-1, -1, None),
     ],
 )
-def test_gguf_lfm3_image_pixel_limits(tiny_gguf_vlm_model, min_pixels, max_pixels, image_tokens):
+def test_gguf_lfm3_image_pixel_limits(tiny_gguf_vlm_model, tmp_path, min_pixels, max_pixels, image_tokens):
     from gguf import GGUFReader, GGUFWriter
 
     language, projector = tiny_gguf_vlm_model
     reader = GGUFReader(projector)
-    modified = projector.with_name(f"mmproj-pixels-{min_pixels}-{max_pixels}.gguf")
+    modified = tmp_path / f"mmproj-pixels-{min_pixels}-{max_pixels}.gguf"
     limits = {"clip.vision.image_min_pixels": min_pixels, "clip.vision.image_max_pixels": max_pixels}
     writer = GGUFWriter(modified, reader.fields["general.architecture"].contents(), endianess=reader.endianess)
     for name, field in reader.fields.items():
@@ -742,11 +763,13 @@ def test_gguf_lfm3_image_pixel_limits(tiny_gguf_vlm_model, min_pixels, max_pixel
     writer.close()
     properties = dict(mmproj_path=str(modified), ATTENTION_BACKEND="SDPA", **reference_properties())
     if image_tokens is None:
-        error = (
-            "must be a non-negative integer"
-            if min_pixels < 0
-            else "GGUF LFM3 image pixel limits must be positive and ordered"
-        )
+        if min_pixels is None or max_pixels is None:
+            missing = "image_min_pixels" if min_pixels is None else "image_max_pixels"
+            error = f"GGUF mmproj metadata has no clip.vision.{missing}"
+        elif min_pixels < 0:
+            error = "must be a non-negative integer"
+        else:
+            error = "GGUF LFM3 image pixel limits must be positive and ordered"
         with pytest.raises(RuntimeError, match=error):
             genai.VLMPipeline(language, "CPU", **properties)
         return
@@ -834,13 +857,13 @@ def test_gguf_vlm_clip_attention_backends_and_images(gguf_vlm_pipelines):
 
 @pytest.mark.parametrize("tiny_gguf_vlm_model", ["llava"], indirect=True)
 @pytest.mark.parametrize("add_eos", [False, True])
-def test_gguf_llava_preformatted_prompt(tiny_gguf_vlm_model, add_eos):
+def test_gguf_llava_preformatted_prompt(tiny_gguf_vlm_model, tmp_path, add_eos):
     language, projector = tiny_gguf_vlm_model
     if add_eos:
         from gguf import GGUFReader, GGUFWriter
 
         reader = GGUFReader(language)
-        modified = language.with_name("model-add-eos.gguf")
+        modified = tmp_path / "model-add-eos.gguf"
         writer = GGUFWriter(modified, reader.fields["general.architecture"].contents(), endianess=reader.endianess)
         for name, field in reader.fields.items():
             if name.startswith("GGUF.") or name in {"general.architecture", "tokenizer.ggml.add_eos_token"}:
@@ -916,14 +939,12 @@ def test_gguf_llava_preformatted_prompt(tiny_gguf_vlm_model, add_eos):
         ("image_aspect_ratio", "pad", False),
     ],
 )
-def test_gguf_llava_projector_variant(tiny_gguf_vlm_model, backend, metadata_key, value, supported):
+def test_gguf_llava_projector_variant(tiny_gguf_vlm_model, tmp_path, backend, metadata_key, value, supported):
     from gguf import GGUFReader, GGUFWriter
 
     language, projector = tiny_gguf_vlm_model
     reader = GGUFReader(projector)
-    modified = projector.with_name(
-        f"mmproj-{backend}-{metadata_key}-{value if isinstance(value, str) else 'numeric'}.gguf"
-    )
+    modified = tmp_path / f"mmproj-{backend}-{metadata_key}-{value if isinstance(value, str) else 'numeric'}.gguf"
     writer = GGUFWriter(modified, reader.fields["general.architecture"].contents(), endianess=reader.endianess)
     key = "clip.vision." + metadata_key
     for name, field in reader.fields.items():
@@ -962,12 +983,12 @@ def test_gguf_llava_projector_variant(tiny_gguf_vlm_model, backend, metadata_key
 
 @pytest.mark.parametrize("tiny_gguf_vlm_model", ["llava"], indirect=True)
 @pytest.mark.parametrize("metadata_case", ["fallback", "out-of-range", "missing"])
-def test_gguf_llava_unknown_token_metadata(tiny_gguf_vlm_model, metadata_case):
+def test_gguf_llava_unknown_token_metadata(tiny_gguf_vlm_model, tmp_path, metadata_case):
     from gguf import GGUFReader, GGUFWriter, TokenType
 
     language, projector = tiny_gguf_vlm_model
     reader = GGUFReader(language)
-    modified = language.with_name(f"model-unknown-{metadata_case}.gguf")
+    modified = tmp_path / f"model-unknown-{metadata_case}.gguf"
     writer = GGUFWriter(modified, reader.fields["general.architecture"].contents(), endianess=reader.endianess)
     for name, field in reader.fields.items():
         if name.startswith("GGUF.") or name in {"general.architecture", "tokenizer.ggml.unknown_token_id"}:
@@ -1011,12 +1032,12 @@ def test_gguf_llava_unknown_token_metadata(tiny_gguf_vlm_model, metadata_case):
 
 
 @pytest.mark.parametrize("tiny_gguf_vlm_model", ["internvl2"], indirect=True)
-def test_gguf_internvl_missing_eos_metadata(tiny_gguf_vlm_model):
+def test_gguf_internvl_missing_eos_metadata(tiny_gguf_vlm_model, tmp_path):
     from gguf import GGUFReader, GGUFWriter
 
     language, projector = tiny_gguf_vlm_model
     reader = GGUFReader(language)
-    without_eos = language.with_name("model-without-eos.gguf")
+    without_eos = tmp_path / "model-without-eos.gguf"
     writer = GGUFWriter(without_eos, reader.fields["general.architecture"].contents(), endianess=reader.endianess)
     for name, field in reader.fields.items():
         if name.startswith("GGUF.") or name in {"general.architecture", "tokenizer.ggml.eos_token_id"}:
@@ -1058,7 +1079,16 @@ def test_gguf_vlm_rejects_incompatible_reader(tiny_gguf_vlm_model, reader):
 def test_gguf_vlm_attention_backends_and_chat(gguf_vlm_pipelines):
     image = ov.Tensor(np.random.default_rng(0).integers(0, 256, (1, 48, 64, 3), dtype=np.uint8))
     config = genai.GenerationConfig(max_new_tokens=8, do_sample=False, ignore_eos=True)
-    answers = [run_vlm_chat_test(info, [[image], [image]], generation_config=config) for info in gguf_vlm_pipelines]
+    answers = []
+    for info in gguf_vlm_pipelines:
+        history = genai.ChatHistory()
+        for prompt in ("Describe the image.", "Compare it with the previous image."):
+            history.append({"role": "user", "content": prompt})
+            messages = history.get_messages()
+            answer = info.pipeline.generate(history, images=[image], generation_config=config).texts[0]
+            assert history.get_messages() == messages
+            history.append({"role": "assistant", "content": answer})
+        answers.append(history.get_messages())
     assert answers[0] == answers[1]
 
 

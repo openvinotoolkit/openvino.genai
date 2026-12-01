@@ -171,6 +171,9 @@ struct Configs {
     }
 };
 
+// GGUF mmproj files do not carry the Hugging Face processor configs. Limits absent from the
+// metadata mirror llama.cpp mtmd (tools/mtmd/mtmd-model.cpp and mtmd-image.cpp) so GGUF pairs
+// preprocess media as llama.cpp does; they can differ from the Hugging Face processor defaults.
 Configs gguf_configs(const std::string& architecture,
                      const std::string& projector,
                      const MmprojMetadata& meta,
@@ -211,6 +214,7 @@ Configs gguf_configs(const std::string& architecture,
             }))
             c.config["text_config"]["use_bidirectional_attention"] = "vision";
         c.image["pooling_kernel_size"] = meta.integer("clip.vision.projector.scale_factor", 3);
+        // mtmd PROJECTOR_TYPE_GEMMA4V: set_limit_image_tokens(70, 1120); Hugging Face defaults to 280.
         c.image["max_soft_tokens"] = 1120;
         c.unsampled_video_from_image();
         return c;
@@ -220,13 +224,15 @@ Configs gguf_configs(const std::string& architecture,
     if (architecture == "lfm3") {
         c.config["model_type"] = "lfm3_vl";
         c.image["temporal_patch_size"] = meta.integer("vision.temporal_patch_size");
-        const auto min_pixels = meta.integer("clip.vision.image_min_pixels", 65536);
-        const auto max_pixels = meta.integer("clip.vision.image_max_pixels", 16777216);
+        // Required by mtmd PROJECTOR_TYPE_LFM3VL; the converter writes the processor values.
+        const auto min_pixels = meta.integer("clip.vision.image_min_pixels");
+        const auto max_pixels = meta.integer("clip.vision.image_max_pixels");
         OPENVINO_ASSERT(min_pixels > 0 && max_pixels >= min_pixels,
                         "GGUF LFM3 image pixel limits must be positive and ordered");
         c.image["min_pixels"] = min_pixels;
         c.image["max_pixels"] = max_pixels;
         c.unsampled_video_from_image();
+        // Lfm3VlVideoProcessor size, as in mtmd get_video_frame_size.
         c.video["min_pixels"] = 4096;
         c.video["max_pixels"] = 25165824;
         return c;
@@ -235,6 +241,7 @@ Configs gguf_configs(const std::string& architecture,
         c.config["model_type"] = "muse_glimmer";
         // GGUF collapses HF's two-frame patch kernel.
         c.image["temporal_patch_size"] = 1;
+        // mtmd PROJECTOR_TYPE_MUSE_GLIMMER: set_limit_image_tokens(1, 4096); frames use the image limit.
         c.image["max_image_tokens"] = 4096;
         c.unsampled_video_from_image();
         c.video["max_video_frame_tokens"] = 4096;
@@ -256,8 +263,9 @@ Configs gguf_configs(const std::string& architecture,
     const auto side = meta.integer("clip.vision.image_size") / patch;
     c.config["vision_config"]["num_position_embeddings"] = side * side;
     c.image["temporal_patch_size"] = 2;
+    // mtmd PROJECTOR_TYPE_QWEN3VL: set_limit_image_tokens(8, 4096); metadata may override the minimum.
     const auto merged_patch = patch * merge;
-    c.image["min_pixels"] = 8 * merged_patch * merged_patch;
+    c.image["min_pixels"] = meta.integer("clip.vision.image_min_pixels", 8 * merged_patch * merged_patch);
     c.image["max_pixels"] = 4096 * merged_patch * merged_patch;
     c.unsampled_video_from_image();
     return c;
@@ -329,9 +337,7 @@ void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& langu
     }
 }
 
-GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
-                                          const std::string& device,
-                                          ov::AnyMap& properties) {
+GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language, ov::AnyMap& properties) {
     OPENVINO_ASSERT(properties.count(utils::DRAFT_MODEL_ARG_NAME) == 0,
                     "draft_model is not supported for GGUF VLMPipeline");
     const auto it = properties.find(mmproj_path.name());

@@ -1186,7 +1186,7 @@ ov::Tensor merge_text_and_image_embeddings_llava(const ov::Tensor& input_ids, ov
     auto text_embeds_data = text_embeds.data<float>();
     const float* text_embeds_end = text_embeds_data + text_embeds_seq_length * hidden_size;
 
-    // Copy in reversed order because a tokenizer may truncate the input removing the prefix.
+    // Match retained image slots from the end so left-truncated images use their corresponding final embedding rows.
     for (auto image_embed_it = image_embeds.rbegin(); image_embed_it != image_embeds.rend(); ++image_embed_it) {
         for (; token_offset != -1; --token_offset) {
             if (input_ids_data[token_offset] == image_token_id) {
