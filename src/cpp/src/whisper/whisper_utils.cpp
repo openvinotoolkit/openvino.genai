@@ -106,15 +106,6 @@ std::string to_unescaped_language(const std::string& language) {
     return result;
 }
 
-float get_avg_logprob(float sum_logprob,
-                      const std::vector<int64_t>& generated_tokens,
-                      const ov::genai::WhisperGenerationConfig& config) {
-    OPENVINO_ASSERT(!generated_tokens.empty(), "Whisper processing window has no generated tokens");
-    const bool ends_with_eot = !config.ignore_eos && generated_tokens.back() == config.eos_token_id;
-    const size_t num_tokens_before_eot = generated_tokens.size() - (ends_with_eot ? 1 : 0);
-    return sum_logprob / static_cast<float>(num_tokens_before_eot + 1);
-}
-
 }  // namespace utils
 }  // namespace genai
 }  // namespace ov

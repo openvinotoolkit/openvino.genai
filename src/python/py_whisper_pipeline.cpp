@@ -135,7 +135,8 @@ auto whisper_generation_config_docstring = R"(
     :type word_timestamps: bool
 
     :param return_avg_logprob: If true, fills WhisperDecodedResults.avg_logprobs with OpenAI Whisper's avg_logprob
-                               for each processing window. Beam search and stop_strings are not supported.
+                               for each processing window. Beam search, stop_strings and ignore_eos are not
+                               supported.
     :type return_avg_logprob: bool
 
     :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).

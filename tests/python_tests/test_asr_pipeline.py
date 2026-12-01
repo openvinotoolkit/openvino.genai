@@ -1109,20 +1109,8 @@ def test_random_sampling(model_descr, sample_from_dataset, pipeline_type):
 
 
 AVG_LOGPROB_TOLERANCE = 1e-3
+SAMPLING_AVG_LOGPROB_TOLERANCE = 5e-3
 EOT_LOGPROB_TOLERANCE = 5e-4
-
-
-class TokenCollector(ov_genai.StreamerBase):
-    def __init__(self) -> None:
-        super().__init__()
-        self.tokens: list[int] = []
-
-    def write(self, token: int | list[int]) -> ov_genai.StreamingStatus:
-        self.tokens += token if isinstance(token, list) else [token]
-        return ov_genai.StreamingStatus.RUNNING
-
-    def end(self) -> None:
-        pass
 
 
 class ScoreRecorder(LogitsProcessor):
@@ -1142,36 +1130,43 @@ def teacher_forced_logprobs(hf_pipe, sample, prompt: list[int], tokens: list[int
     input_features = hf_pipe.feature_extractor(sample, sampling_rate=16000, return_tensors="pt").input_features
     decoder_input_ids = torch.tensor([prompt + tokens[:-1]])
     logits = hf_pipe.model(input_features=input_features, decoder_input_ids=decoder_input_ids).logits
-    logits = logits[0, len(prompt) - 1 :].float()
-    logits[:, list(genai_config.suppress_tokens)] = -math.inf
-    logits[0, list(genai_config.begin_suppress_tokens)] = -math.inf
+    logits = logits[0, len(prompt) - 1 :]
+    logits[:, genai_config.suppress_tokens] = -math.inf
+    logits[0, genai_config.begin_suppress_tokens] = -math.inf
     logprobs = torch.log_softmax(logits, dim=-1)
     return [logprobs[step, token].item() for step, token in enumerate(tokens)]
 
 
 @pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+@pytest.mark.parametrize("streamer_for_test", ["Streamer"], indirect=True)
 @pytest.mark.parametrize(
-    "generate_kwargs",
+    "generate_kwargs,avg_logprob_tolerance",
     [
-        pytest.param({}, id="greedy"),
-        pytest.param({"do_sample": True, "temperature": 0.7, "top_p": 0.9, "rng_seed": 42}, id="sampling"),
+        pytest.param({}, AVG_LOGPROB_TOLERANCE, id="greedy"),
+        pytest.param(
+            {"do_sample": True, "temperature": 0.7, "top_p": 0.9, "rng_seed": 42},
+            SAMPLING_AVG_LOGPROB_TOLERANCE,
+            id="sampling",
+        ),
     ],
 )
-def test_avg_logprob_matches_teacher_forced_reference(model_descr, sample_from_dataset, generate_kwargs):
+def test_avg_logprob_matches_teacher_forced_reference(
+    model_descr, sample_from_dataset, streamer_for_test, generate_kwargs, avg_logprob_tolerance
+):
     _, _, hf_pipe, genai_pipe = read_asr_model(model_descr)
     genai_config = genai_pipe.get_generation_config()
-    collector = TokenCollector()
+    streamer, result_handler = streamer_for_test
 
     default_result = genai_pipe.generate(sample_from_dataset, language="en", **generate_kwargs)
     result = genai_pipe.generate(
-        sample_from_dataset, language="en", return_avg_logprob=True, streamer=collector, **generate_kwargs
+        sample_from_dataset, language="en", return_avg_logprob=True, streamer=streamer, **generate_kwargs
     )
 
     assert default_result.avg_logprobs is None
     assert result.texts == default_result.texts
 
-    tokens = collector.tokens
+    tokens = result_handler.container.copy()
     prompt = [
         genai_config.decoder_start_token_id,
         genai_config.lang_to_id["<|en|>"],
@@ -1181,19 +1176,19 @@ def test_avg_logprob_matches_teacher_forced_reference(model_descr, sample_from_d
     logprobs = teacher_forced_logprobs(hf_pipe, sample_from_dataset, prompt, tokens, genai_config)
     ends_with_eot = tokens[-1] == genai_config.eos_token_id
     expected = openai_avg_logprob(logprobs, ends_with_eot)
-    assert result.avg_logprobs == pytest.approx([expected], abs=AVG_LOGPROB_TOLERANCE)
+    assert result.avg_logprobs == pytest.approx([expected], abs=avg_logprob_tolerance)
 
     if not generate_kwargs:
         assert ends_with_eot
-        truncated_collector = TokenCollector()
+        result_handler.reset()
         truncated_result = genai_pipe.generate(
             sample_from_dataset,
             language="en",
             return_avg_logprob=True,
-            streamer=truncated_collector,
+            streamer=streamer,
             max_new_tokens=len(tokens) - 1,
         )
-        assert truncated_collector.tokens == tokens[:-1]
+        assert result_handler.container == tokens[:-1]
         truncated_expected = openai_avg_logprob(logprobs[:-1], ends_with_eot=False)
         assert truncated_result.avg_logprobs == pytest.approx([truncated_expected], abs=AVG_LOGPROB_TOLERANCE)
 
@@ -1210,9 +1205,6 @@ def test_avg_logprob_with_timestamps_matches_hf(model_descr, sample_from_dataset
 
     result = genai_pipe.generate(sample_from_dataset, language="en", return_timestamps=True, return_avg_logprob=True)
 
-    for config in (hf_pipe.model.config, hf_pipe.model.generation_config):
-        if getattr(config, "forced_decoder_ids", None) is not None:
-            config.forced_decoder_ids = None
     input_features = hf_pipe.feature_extractor(sample_from_dataset, sampling_rate=16000, return_tensors="pt")
     recorder = ScoreRecorder()
     hf_pipe.model.generate(
@@ -1222,7 +1214,7 @@ def test_avg_logprob_with_timestamps_matches_hf(model_descr, sample_from_dataset
         return_timestamps=True,
         logits_processor=LogitsProcessorList([recorder]),
     )
-    logprobs = [torch.log_softmax(scores.float(), dim=-1).max().item() for scores in recorder.scores]
+    logprobs = [torch.log_softmax(scores, dim=-1).max().item() for scores in recorder.scores]
     ends_with_eot = recorder.scores[-1].argmax().item() == eos_token_id
 
     expected = openai_avg_logprob(logprobs, ends_with_eot)

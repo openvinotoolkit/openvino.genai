@@ -36,12 +36,6 @@ int64_t get_or_throw_token_id_by_language(const std::map<std::string, int64_t>& 
 // "<|en|>" -> "en"
 std::string to_unescaped_language(const std::string& language);
 
-// OpenAI Whisper avg_logprob. sum_logprob already includes EOT's log-probability when EOT is generated;
-// this helper only applies the denominator: tokens before EOT plus one.
-float get_avg_logprob(float sum_logprob,
-                      const std::vector<int64_t>& generated_tokens,
-                      const ov::genai::WhisperGenerationConfig& config);
-
 }  // namespace utils
 }  // namespace genai
 }  // namespace ov

@@ -115,6 +115,8 @@ void WhisperGenerationConfig::validate() const {
 
     OPENVINO_ASSERT(!return_avg_logprob || stop_strings.empty(),
                     "'return_avg_logprob' is not supported with 'stop_strings'.");
+
+    OPENVINO_ASSERT(!return_avg_logprob || !ignore_eos, "'return_avg_logprob' is not supported with 'ignore_eos'.");
 }
 }  // namespace genai
 }  // namespace ov
