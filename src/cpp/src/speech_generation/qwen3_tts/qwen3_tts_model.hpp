@@ -61,18 +61,10 @@ public:
         const Text2SpeechStreamingConfig& streaming_config) override;
 
     // What generate() and a session need to know about the voice, checked and resolved from the request.
-    struct VoiceSetup {
-        std::string language;  // normalized
-        std::string speaker;   // normalized
-        bool base_model = false;
-        ov::Tensor speaker_embedding;  // the effective one: the x-vector is extracted from ref_audio when needed
-        bool icl = false;              // Base voice cloning with a reference transcript and reference codes
-        std::string ref_text;          // ICL only
-        ov::Tensor ref_codec_ids;      // ICL only, [T, G]
-    };
-
-    // Validates the voice-related part of a request and resolves what is derived from it. Throws on a bad request.
-    VoiceSetup resolve_voice(const ov::Tensor& speaker_embedding, const SpeechGenerationConfig& generation_config);
+    using VoiceSetup = Qwen3TTSCodecEngine::VoiceSetup;
+    VoiceSetup resolve_voice(const ov::Tensor& speaker_embedding, const SpeechGenerationConfig& generation_config) {
+        return m_engine.resolve_voice(speaker_embedding, generation_config);
+    }
 
     // The generation of ONE utterance on the talker, advanced one codec frame per step(). All the state that lives
     // between two frames (the talker's last logits and hidden states, the sampling RNGs and history, the text term

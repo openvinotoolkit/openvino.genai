@@ -924,7 +924,8 @@ class TestTextToSpeechSample:
         ids=["qwen3_tts_customvoice"],
         indirect=True,
     )
-    def test_sample_qwen3_tts_input_streaming(self, convert_model, tmp_path: Path):
+    @pytest.mark.parametrize("attention_backend", ["SDPA", "PA"])
+    def test_sample_qwen3_tts_input_streaming(self, convert_model, tmp_path: Path, attention_backend: str):
         output_wav = tmp_path / "input_streaming.wav"
         py_script = SAMPLES_PY_DIR / "speech_generation/qwen3_tts_input_streaming.py"
         py_command = [
@@ -938,6 +939,8 @@ class TestTextToSpeechSample:
             "32",
             "--tokens_per_second",
             "0",
+            "--attention_backend",
+            attention_backend,
             "--compare",
             "--output_wav_path",
             str(output_wav),

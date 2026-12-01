@@ -10,7 +10,8 @@ available results are read and printed as a timeline. With --compare the same te
 Text2SpeechPipeline.generate() and the two are compared.
 
 Notes:
-  * Input streaming needs the SDPA backend, so the pipeline is created with ATTENTION_BACKEND="SDPA".
+  * The pipeline is created with ATTENTION_BACKEND="SDPA" unless --attention_backend PA is given. Both backends
+    support input streaming; only SDPA guarantees that the model cannot end the utterance before the text has ended.
   * One session at a time per pipeline, and generate() cannot run while a session is alive.
   * A session produces audio of the same length and content as generate() for the whole text with
     non_streaming_mode=False (the layout a session always uses); the default non_streaming_mode=True of generate()
@@ -132,6 +133,12 @@ def build_parser():
     parser.add_argument("--ref_audio_wav_path", default=None, help="Base: reference audio WAV (24000 Hz)")
     parser.add_argument("--ref_text", default="", help="Base: reference transcript; enables ICL voice cloning")
     parser.add_argument("--device", default="CPU", help="Device to run the model on")
+    parser.add_argument(
+        "--attention_backend",
+        choices=["SDPA", "PA"],
+        default="SDPA",
+        help="Talker backend: SDPA (the end of speech is held back until the text has ended) or PA (PagedAttention)",
+    )
     parser.add_argument("--tokens_per_second", type=float, default=15.0, help="How fast the text is pushed, in words per second; 0 pushes it all at once")
     parser.add_argument("--max_new_tokens", type=int, default=None, help="Optional cap on the generated codec frames (12.5 per second of audio)")
     parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed (42 with --compare when not given)")
@@ -143,7 +150,7 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
 
-    pipeline_kwargs = {"ATTENTION_BACKEND": "SDPA"}
+    pipeline_kwargs = {"ATTENTION_BACKEND": args.attention_backend}
     if "NPU" in args.device.upper() or "GPU" in args.device.upper():
         pipeline_kwargs["CACHE_DIR"] = "qwen3_tts_cache_dir"
     pipe = openvino_genai.Text2SpeechPipeline(args.model_dir, args.device, **pipeline_kwargs)

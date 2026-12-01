@@ -304,8 +304,11 @@ auto text2speech_streaming_session_docstring = R"(
     default when the model has it). With sampling, generate() lets the model end the utterance at any step while a
     session does so only after the text has ended, so they can differ when the model ends early.
 
-    Qwen3-TTS supports one live session per pipeline, only on the SDPA backend (pass ATTENTION_BACKEND="SDPA" to
-    Text2SpeechPipeline), and generate() cannot be called while a session is alive. The constructor raises otherwise.
+    Qwen3-TTS supports one live session per pipeline, on the SDPA and on the PA (default) backend, and generate()
+    cannot be called while a session is alive. The constructor raises otherwise. The SDPA backend (pass
+    ATTENTION_BACKEND="SDPA" to Text2SpeechPipeline) never lets the model end the utterance before the text has ended.
+    The PA backend cannot hold the end of speech back, because its sampler runs inside the scheduler: if the model ends
+    the utterance early, the session finishes (finish_reason STOP) and the rest of the text is not spoken.
 )";
 
 auto text2speech_streaming_session_init_docstring = R"(

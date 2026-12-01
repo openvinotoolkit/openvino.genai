@@ -18,6 +18,7 @@
 #include "speech_generation/qwen3_tts/qwen3_tts_audio_streaming.hpp"
 #include "speech_generation/qwen3_tts/qwen3_tts_continuous_batching_pipeline_impl.hpp"
 #include "speech_generation/qwen3_tts/qwen3_tts_model.hpp"
+#include "speech_generation/qwen3_tts/qwen3_tts_streaming_session.hpp"
 #include "speecht5_tts_model.hpp"
 #include "utils.hpp"
 
@@ -111,6 +112,9 @@ public:
         using namespace ov::genai::qwen3_tts;
         // end() must run exactly once on every exit path, including validation errors below.
         SpeechStreamerEndGuard streamer_guard(streamer);
+        OPENVINO_ASSERT(m_live_streaming_sessions.load() == 0,
+                        "generate() cannot run while a Text2SpeechStreamingSession is alive: they share the "
+                        "scheduler. Destroy the session first.");
         const bool streaming = is_speech_streamer_active(streamer);
         OPENVINO_ASSERT(!streaming || texts.size() == 1,
                         "Audio output streaming supports exactly one input text per generate() call.");
@@ -222,6 +226,26 @@ public:
 
     ov::Shape get_speaker_embedding_shape() const override {
         return m_cb_impl->get_speaker_embedding_shape();
+    }
+
+    // Input streaming: the session is one request of the continuous-batching engine. One at a time, like the SDPA
+    // backend: the engine is stepped by the session's read() and by nothing else while the session is alive.
+    size_t max_streaming_sessions() const override {
+        return 1;
+    }
+
+    std::unique_ptr<ov::genai::Text2SpeechStreamingSessionImpl> create_streaming_session_impl(
+        std::shared_ptr<ov::genai::Text2SpeechPipelineImpl> owner,
+        const ov::Tensor& speaker_embedding,
+        const ov::genai::SpeechGenerationConfig& generation_config,
+        const ov::genai::Text2SpeechStreamingConfig& streaming_config) override {
+        OPENVINO_ASSERT(owner.get() == this, "The streaming session owner must be this pipeline implementation");
+        OPENVINO_ASSERT(!m_cb_impl->has_non_finished_requests(),
+                        "A streaming session cannot start while requests of this pipeline are running.");
+        auto slot = acquire_streaming_session_slot();
+        return ov::genai::create_qwen3_tts_cb_streaming_session(
+            std::move(owner), m_cb_impl, m_next_request_id.fetch_add(1, std::memory_order_relaxed), std::move(slot),
+            speaker_embedding, generation_config, streaming_config);
     }
 
 private:

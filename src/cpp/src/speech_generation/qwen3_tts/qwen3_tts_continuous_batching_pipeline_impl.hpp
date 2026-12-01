@@ -40,6 +40,11 @@ public:
     ov::Shape get_speaker_embedding_shape() const override;
     uint32_t get_output_sample_rate() const override;
 
+    // The engine, for the input-streaming session (Qwen3TTSCBStreamingSessionImpl), which drives it with step().
+    ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl& engine() {
+        return *m_impl;
+    }
+
 private:
     std::shared_ptr<ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl> m_impl;
 };

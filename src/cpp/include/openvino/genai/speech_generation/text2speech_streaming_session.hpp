@@ -56,8 +56,11 @@ struct OPENVINO_GENAI_EXPORTS Text2SpeechStreamingResult {
  *
  * Threading: push() and end() may be called from one producer thread while read() is called from one consumer thread.
  * The session co-owns the pipeline implementation and may outlive the Text2SpeechPipeline. The constructor throws if
- * the backend cannot serve another session: Qwen3-TTS supports one live session per pipeline, only on the SDPA
- * backend (ATTENTION_BACKEND = SDPA), and generate() cannot be called while a session is alive.
+ * the backend cannot serve another session: Qwen3-TTS supports one live session per pipeline, on the SDPA and on the
+ * PA (default) backend, and generate() cannot be called while a session is alive. The SDPA backend
+ * (ATTENTION_BACKEND = SDPA) never lets the model end the utterance before the text has ended. The PA backend cannot
+ * hold the end of speech back, because its sampler runs inside the scheduler: if the model ends the utterance early,
+ * the session finishes (finish_reason STOP) and the rest of the text is not spoken.
  */
 class OPENVINO_GENAI_EXPORTS Text2SpeechStreamingSession {
 public:

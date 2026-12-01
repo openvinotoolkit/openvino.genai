@@ -158,6 +158,8 @@ public:
     ov::Tensor build_talker_step_input(const std::vector<int64_t>& groups,
                                        const qwen3_tts::TrailingText& text,
                                        size_t step);
+    // The codec part of build_talker_step_input() alone, for a driver that has to wait for the text term of the step.
+    ov::Tensor build_codec_embed(const std::vector<int64_t>& groups);
 
     std::vector<float> decode_speech_tokenizer(const std::vector<int64_t>& codes);
 
@@ -194,6 +196,21 @@ public:
     std::vector<float> normalize_ref_audio_waveform(const ov::Tensor& ref_audio) const;
     ov::Tensor extract_qwen3_speaker_embedding_from_audio(const ov::Tensor& ref_audio) const;
     ov::Tensor extract_qwen3_ref_code_from_audio(const ov::Tensor& ref_audio) const;
+
+    // What a request needs to know about the voice, checked and resolved. Shared by the SDPA and the
+    // continuous-batching drivers.
+    struct VoiceSetup {
+        std::string language;  // normalized
+        std::string speaker;   // normalized
+        bool base_model = false;
+        ov::Tensor speaker_embedding;  // the effective one: the x-vector is extracted from ref_audio when needed
+        bool icl = false;              // Base voice cloning with a reference transcript and reference codes
+        std::string ref_text;          // ICL only
+        ov::Tensor ref_codec_ids;      // ICL only, [T, G]
+    };
+
+    // Validates the voice-related part of a request and resolves what is derived from it. Throws on a bad request.
+    VoiceSetup resolve_voice(const ov::Tensor& speaker_embedding, const SpeechGenerationConfig& generation_config);
 
     SpecialEmbeds infer_special_embeds();
     ov::Tensor prepend_instruct_embed(ov::Tensor talker_prefill, const std::string& instruct);

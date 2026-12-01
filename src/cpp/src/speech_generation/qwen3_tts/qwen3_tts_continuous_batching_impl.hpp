@@ -49,6 +49,35 @@ public:
     void prepare_shared_voice_inputs(ov::Tensor& speaker_embedding,
                                     SpeechGenerationConfig& generation_config);
 
+    // ---- Input streaming (Text2SpeechStreamingSession). The caller builds the prefill (it holds the first text
+    // token, or for voice cloning enough text to cover the reference) and feeds the rest of the text as it arrives.
+    // The request streams its audio, and the talker pauses whenever the text term of its next frame has not arrived.
+    // There is no EOS gate here: the sampler picks the token inside the scheduler, so the model can end the
+    // utterance before the text has ended (the request then finishes with GenerationFinishReason::STOP).
+    SpeechGenerationHandle add_session_request(uint64_t request_id,
+                                               const ov::Tensor& talker_prefill,
+                                               const ov::Tensor& tts_pad,
+                                               const SpeechGenerationConfig& generation_config,
+                                               const ov::Tensor& speaker_embedding,
+                                               const ov::Tensor& ref_codec_ids);
+    // Appends text rows ([count, H] floats) to the request's text and wakes the talker if it waits for them.
+    void append_session_text(uint64_t request_id, const float* rows, size_t count);
+    // No more text rows will come.
+    void finish_session_text(uint64_t request_id);
+    // Whether the request is paused for the text term of its next frame. Do not step() then: with nothing to
+    // schedule the scheduler reports out of memory.
+    bool session_awaits_text(uint64_t request_id);
+    // The audio that is decoded but not handed to the stream yet (see UtteranceFrames::take_decoded()).
+    std::vector<float> take_session_decoded(uint64_t request_id);
+    // Removes an unfinished request (a session that is destroyed early).
+    void abort_session_request(uint64_t request_id);
+    // Validates and resolves the voice of a request; serialized with the engine's other users.
+    Qwen3TTSCodecEngine::VoiceSetup resolve_voice(const ov::Tensor& speaker_embedding,
+                                                  const SpeechGenerationConfig& generation_config);
+    Qwen3TTSCodecEngine& engine() {
+        return m_engine;
+    }
+
     ov::Shape get_speaker_embedding_shape() const;
     uint32_t get_output_sample_rate() const;
     void report_perf_if_drained();
@@ -74,7 +103,26 @@ private:
         std::optional<qwen3_tts::UtteranceFrames> frames;
         size_t streamed_samples = 0;
         SpeechGenerationStream::Ptr stream;
+        // Input streaming: the request waits (its group is paused) for the text term of this generation step. The
+        // frame's codec embedding is already in the sequence as a placeholder; the text term is added when it arrives.
+        SequenceGroup::Ptr group;
+        std::optional<size_t> awaiting_step;
+        std::vector<float> pending_codec_embed;
     };
+
+    SpeechGenerationHandle register_request(uint64_t request_id,
+                                            const ov::Tensor& talker_prefill,
+                                            const ov::Tensor& tts_pad,
+                                            const ov::Tensor& trailing_text_hidden,
+                                            bool incremental_text,
+                                            const SpeechGenerationConfig& generation_config,
+                                            const ov::Tensor& speaker_embedding,
+                                            const ov::Tensor& ref_codec_ids,
+                                            MicroSeconds tokenization_duration,
+                                            std::chrono::steady_clock::time_point request_start_time,
+                                            bool stream_audio,
+                                            std::unique_lock<std::mutex>& state_lock);
+    void resume_if_text_ready(RequestState& state);
 
     ov::Tensor get_last_hidden_state(const Sequence::Ptr& sequence) const;
     void process_new_frame(const SequenceGroup::Ptr& sequence_group,

@@ -1017,6 +1017,12 @@ std::vector<int64_t> Qwen3TTSCodecEngine::generate_codec_groups(const ov::Tensor
 ov::Tensor Qwen3TTSCodecEngine::build_talker_step_input(const std::vector<int64_t>& groups,
                                                         const qwen3_tts::TrailingText& text,
                                                         size_t step) {
+    ov::Tensor token_embed = build_codec_embed(groups);
+    text.add_to(token_embed.data<float>(), m_talker_hidden_size, step);
+    return token_embed;
+}
+
+ov::Tensor Qwen3TTSCodecEngine::build_codec_embed(const std::vector<int64_t>& groups) {
     const size_t hidden = m_talker_hidden_size;
     auto token_embed = infer_embedding(m_talker_embedding, groups[0]);
     OPENVINO_ASSERT(token_embed.get_shape().size() == 3 && token_embed.get_shape()[2] == hidden,
@@ -1033,8 +1039,79 @@ ov::Tensor Qwen3TTSCodecEngine::build_talker_step_input(const std::vector<int64_
             token_embed_ptr[h] += pred_ptr[h];
         }
     }
-    text.add_to(token_embed_ptr, hidden, step);
     return token_embed;
+}
+
+Qwen3TTSCodecEngine::VoiceSetup Qwen3TTSCodecEngine::resolve_voice(const ov::Tensor& speaker_embedding,
+                                                                   const SpeechGenerationConfig& generation_config) {
+    VoiceSetup voice;
+    voice.language = normalize_text_language(generation_config.language);
+    voice.speaker = normalize_speaker(generation_config.speaker);
+    voice.base_model = is_base_model();
+    const std::string& speaker = voice.speaker;
+    const bool base_model = voice.base_model;
+
+    if (tts_model_type() == "voice_design") {
+        OPENVINO_ASSERT(generation_config.speaker.empty(),
+                        "Qwen3 VoiceDesign does not support 'speaker'. Remove speaker and use 'instruct'.");
+        OPENVINO_ASSERT(!speaker_embedding,
+                        "Qwen3 VoiceDesign does not accept external speaker_embedding. Use language/instruct only.");
+        OPENVINO_ASSERT(!generation_config.instruct.empty(), "Qwen3 VoiceDesign requires a non-empty 'instruct' property.");
+    } else if (tts_model_type() == "custom_voice") {
+        OPENVINO_ASSERT( !speaker_embedding,
+            "Qwen3 CustomVoice does not accept external speaker_embedding. Use 'speaker' property instead.");
+        OPENVINO_ASSERT(!speaker.empty(), "Qwen3 CustomVoice requires a non-empty 'speaker' property.");
+    } else if (base_model) {
+        OPENVINO_ASSERT(speaker_embedding || generation_config.ref_audio,
+                        "Qwen3 Base requires a voice source: provide either 'speaker_embedding' or 'ref_audio'.");
+    }
+
+    if (!base_model &&
+        (!generation_config.ref_text.empty() || static_cast<bool>(generation_config.ref_audio) ||
+         static_cast<bool>(generation_config.ref_codec_ids))) {
+        OPENVINO_THROW("ref_text/ref_audio/ref_codec_ids are supported only for Qwen3 Base models");
+    }
+
+    // Derive x-vector-only vs ICL mode from the inputs provided.
+    // ICL mode requires ref_text (transcript) or pre-computed ref_codec_ids.
+    // ref_audio alone implies x-vector-only mode (embedding extraction only, no ICL prompt).
+    const bool x_vector_only_mode = base_model &&
+        generation_config.ref_text.empty() &&
+        !static_cast<bool>(generation_config.ref_codec_ids);
+
+    voice.speaker_embedding = speaker_embedding;
+    if (base_model && !voice.speaker_embedding && generation_config.ref_audio) {
+        voice.speaker_embedding = extract_qwen3_speaker_embedding_from_audio(generation_config.ref_audio);
+    }
+
+    voice.icl =
+        base_model &&
+        !x_vector_only_mode &&
+        (!generation_config.ref_text.empty() ||
+         static_cast<bool>(generation_config.ref_audio) ||
+         static_cast<bool>(generation_config.ref_codec_ids));
+
+    if (voice.icl) {
+        OPENVINO_ASSERT(!generation_config.ref_text.empty(),
+                        "Qwen3 Base ICL voice cloning requires non-empty 'ref_text'.");
+
+        OPENVINO_ASSERT(voice.speaker_embedding,
+                        "Qwen3 Base ICL voice cloning requires a speaker source: pass 'speaker_embedding' "
+                        "or provide 'ref_audio'.");
+
+        ov::Tensor resolved_ref_code = generation_config.ref_codec_ids;
+        if (!resolved_ref_code && generation_config.ref_audio) {
+            resolved_ref_code = extract_qwen3_ref_code_from_audio(generation_config.ref_audio);
+        }
+
+        OPENVINO_ASSERT(resolved_ref_code,
+                        "Qwen3 Base ICL voice cloning requires reference codec ids: pass 'ref_codec_ids' "
+                        "or provide 'ref_audio' so ref codes can be extracted.");
+
+        voice.ref_text = generation_config.ref_text;
+        voice.ref_codec_ids = resolved_ref_code;
+    }
+    return voice;
 }
 
 std::vector<std::vector<int64_t>> Qwen3TTSCodecEngine::generate_codec_groups_batch(

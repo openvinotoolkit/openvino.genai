@@ -55,8 +55,7 @@ public:
         const ov::Tensor& speaker_embedding,
         const SpeechGenerationConfig& generation_config,
         const Text2SpeechStreamingConfig& streaming_config) {
-        OPENVINO_THROW("Input streaming (Text2SpeechStreamingSession) is not supported by this text-to-speech backend. "
-                       "For Qwen3-TTS use the SDPA backend (ATTENTION_BACKEND = SDPA).");
+        OPENVINO_THROW("Input streaming (Text2SpeechStreamingSession) is not supported by this text-to-speech backend.");
     }
 
     Text2SpeechStreamingSessionSlot acquire_streaming_session_slot() {

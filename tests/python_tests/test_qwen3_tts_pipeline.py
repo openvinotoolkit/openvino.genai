@@ -1668,7 +1668,151 @@ def test_qwen3_tts_streaming_session_streaming_config(genai_qwen3_tts_customvoic
     _assert_results_are_consistent(results)
 
 
-def test_qwen3_tts_streaming_session_needs_the_sdpa_backend(tiny_qwen3_tts_customvoice_ov_path):
-    pipe = ov_genai.Text2SpeechPipeline(str(tiny_qwen3_tts_customvoice_ov_path), "CPU", ATTENTION_BACKEND="PA")
-    with pytest.raises(RuntimeError, match="SDPA"):
-        ov_genai.Text2SpeechStreamingSession(pipe, speaker="serena")
+# ---------------------------------------------------------------------------------------------------------------------
+# Input streaming on the PA (continuous batching) backend. The sampler picks the tokens inside the scheduler, so the
+# talker cannot be kept from ending the utterance early; the audio is the audio of generate() on the PA backend with
+# the same streaming layout (greedy decoding).
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def _pa_pipe(model_path):
+    return ov_genai.Text2SpeechPipeline(str(model_path), "CPU", ATTENTION_BACKEND="PA")
+
+
+def test_qwen3_tts_streaming_session_pa_customvoice_equals_generate(tiny_qwen3_tts_customvoice_ov_path):
+    pipe = _pa_pipe(tiny_qwen3_tts_customvoice_ov_path)
+    for text in (SESSION_TEXT, SESSION_SHORT_TEXT):
+        _assert_session_equals_generate(pipe, text, speaker="serena", **SESSION_GENERATION_KWARGS)
+
+
+def test_qwen3_tts_streaming_session_pa_voicedesign_equals_generate(tiny_qwen3_tts_voicedesign_ov_path):
+    _assert_session_equals_generate(
+        _pa_pipe(tiny_qwen3_tts_voicedesign_ov_path),
+        SESSION_TEXT,
+        instruct="Speak with a calm, friendly, and reassuring tone.",
+        **SESSION_GENERATION_KWARGS,
+    )
+
+
+def test_qwen3_tts_streaming_session_pa_base_xvector_equals_generate(tiny_qwen3_tts_base_ov_path):
+    pipe = _pa_pipe(tiny_qwen3_tts_base_ov_path)
+    _assert_session_equals_generate(
+        pipe, SESSION_TEXT, _random_speaker_embedding(pipe), **SESSION_GENERATION_KWARGS
+    )
+
+
+def test_qwen3_tts_streaming_session_pa_base_voice_clone_equals_generate(tiny_qwen3_tts_base_ov_path):
+    pipe = _pa_pipe(tiny_qwen3_tts_base_ov_path)
+    rng = np.random.default_rng(5)
+    ref_codec_ids = ov.Tensor(rng.integers(0, 100, (20, 4)).astype(np.int64))
+    for text in (SESSION_TEXT, SESSION_SHORT_TEXT):
+        _assert_session_equals_generate(
+            pipe,
+            text,
+            _random_speaker_embedding(pipe),
+            ref_text="This is a dummy-generated waveform for parity testing",
+            ref_codec_ids=ref_codec_ids,
+            **SESSION_GENERATION_KWARGS,
+        )
+
+
+def test_qwen3_tts_streaming_session_pa_returns_audio_before_the_text_ends(tiny_qwen3_tts_customvoice_ov_path):
+    session = ov_genai.Text2SpeechStreamingSession(
+        _pa_pipe(tiny_qwen3_tts_customvoice_ov_path),
+        speaker="serena",
+        **{**SESSION_GENERATION_KWARGS, "max_new_tokens": 64},
+    )
+    audio_before_end = 0
+    for word in _split_words(SESSION_TEXT):
+        session.push(word)
+        while (result := session.read()) is not None:
+            audio_before_end += result.speech.get_size()
+            assert not result.is_final
+    session.end()
+    while (result := session.read()) is not None:
+        if result.is_final:
+            break
+    assert audio_before_end > 0
+
+
+def test_qwen3_tts_streaming_session_pa_pushes_from_another_thread(tiny_qwen3_tts_customvoice_ov_path):
+    _skip_without_stateful_decoder()
+    pipe = _pa_pipe(tiny_qwen3_tts_customvoice_ov_path)
+    config = {"speaker": "serena", **SESSION_GENERATION_KWARGS}
+    expected = _offline_streaming_layout(pipe, SESSION_TEXT, **config)
+    session = ov_genai.Text2SpeechStreamingSession(pipe, **config)
+
+    def produce():
+        for word in _split_words(SESSION_TEXT):
+            session.push(word)
+            time.sleep(0.01)
+        session.end()
+
+    producer = threading.Thread(target=produce)
+    producer.start()
+    chunks = []
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        result = session.read()
+        if result is None:
+            time.sleep(0.002)
+            continue
+        chunks.append(np.array(result.speech.data, dtype=np.float32).reshape(-1))
+        if result.is_final:
+            break
+    producer.join()
+    assert chunks and np.array_equal(np.concatenate(chunks), expected)
+
+
+def test_qwen3_tts_streaming_session_pa_lifecycle(tiny_qwen3_tts_customvoice_ov_path):
+    pipe = _pa_pipe(tiny_qwen3_tts_customvoice_ov_path)
+    config = {"speaker": "serena", **SESSION_GENERATION_KWARGS}
+
+    session = ov_genai.Text2SpeechStreamingSession(pipe, **config)
+    assert session.read() is None  # nothing pushed yet
+    session.push("Hello")
+    assert session.read() is None  # "Hello" may still grow into a longer word
+    with pytest.raises(RuntimeError):  # one session per pipeline
+        ov_genai.Text2SpeechStreamingSession(pipe, **config)
+    with pytest.raises(RuntimeError):  # generate() shares the scheduler with the session
+        pipe.generate("Hello", None, **config)
+    session.end()
+    finals = 0
+    while (result := session.read()) is not None:
+        finals += int(result.is_final)
+    assert finals == 1
+    del session
+    pipe.generate("Hello", None, **config)  # the slot is free again
+
+
+def test_qwen3_tts_streaming_session_pa_destroyed_before_the_end(tiny_qwen3_tts_customvoice_ov_path):
+    pipe = _pa_pipe(tiny_qwen3_tts_customvoice_ov_path)
+    config = {"speaker": "serena", **SESSION_GENERATION_KWARGS}
+    expected = _offline_streaming_layout(pipe, SESSION_TEXT, **config)
+
+    # A session that is dropped while its request waits for text, and one that is dropped before it ever started.
+    waiting = ov_genai.Text2SpeechStreamingSession(pipe, **config)
+    waiting.push("Okay, let's run")
+    while waiting.read() is not None:
+        pass
+    del waiting
+    unstarted = ov_genai.Text2SpeechStreamingSession(pipe, **config)
+    unstarted.push("Okay")
+    del unstarted
+
+    # The scheduler is clean: the next session and generate() give the expected audio.
+    audio, results = _run_session(pipe, _split_words(SESSION_TEXT), **config)
+    _assert_results_are_consistent(results)
+    if os.environ.get("OV_GENAI_QWEN_TTS_STREAM_DECODER", "auto").lower() != "stateless":
+        assert np.array_equal(audio, expected)
+
+
+def test_qwen3_tts_streaming_session_pa_finish_reason(tiny_qwen3_tts_customvoice_ov_path):
+    _, results = _run_session(
+        _pa_pipe(tiny_qwen3_tts_customvoice_ov_path),
+        [SESSION_TEXT],
+        speaker="serena",
+        **{**SESSION_GENERATION_KWARGS, "max_new_tokens": 6},
+    )
+    assert results[-1].finish_reason == ov_genai.GenerationFinishReason.LENGTH
+    assert all(r.finish_reason == ov_genai.GenerationFinishReason.NONE for r in results[:-1])
