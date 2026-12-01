@@ -68,3 +68,6 @@
 /src/python/openvino_genai/_cli/ @rkazants
 /tests/python_tests/test_genai_cli.py @rkazants
 /tests/python_tests/utils/export.py @rkazants
+
+# Tests
+/tests/python_tests/test_classification_pipeline.py @as-suvorov

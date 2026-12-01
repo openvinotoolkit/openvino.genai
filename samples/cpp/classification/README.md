@@ -2,10 +2,23 @@
 
 This example showcases `ov::genai::ClassificationPipeline` with [MiniCPM-OCR-Jev](https://huggingface.co/openbmb/MiniCPM-OCR-Jev), a model that verifies an OCR result. The model takes the original image, the OCR text and an image rendered from the OCR text, and returns the probability that the OCR text is consistent with the original image. The sample builds the model prompt from these inputs. The application has limited configuration options to encourage the reader to explore and modify the source code. For example, change the device for inference to GPU.
 
-## Download and Convert the Model
+## Download and convert the model and tokenizers
+
+Install [../../export-requirements.txt](../../export-requirements.txt) to convert a model.
 
 ```sh
-pip install --upgrade-strategy eager -r ../../export-requirements.txt
+pip install -r ../../export-requirements.txt
+```
+
+Some newer models may require the latest Optimum Intel. If needed, run:
+
+```sh
+pip install "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@main"
+```
+
+MiniCPM-OCR-Jev export with Optimum CLI:
+
+```sh
 optimum-cli export openvino --task text-classification --model openbmb/MiniCPM-OCR-Jev --weight-format int4 MiniCPM-OCR-Jev
 ```
 
