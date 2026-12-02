@@ -15,6 +15,7 @@
 #include "openvino/core/any.hpp"
 #include "openvino/genai/automatic_speech_recognition/generation_config.hpp"
 #include "openvino/genai/automatic_speech_recognition/perf_metrics.hpp"
+#include "openvino/genai/automatic_speech_recognition/streaming_session.hpp"
 #include "openvino/genai/llm_pipeline.hpp"
 
 namespace ov::genai {
@@ -86,7 +87,8 @@ class ASRPipelineImplBase;
 class ASRForcedAligner;
 
 class OPENVINO_GENAI_EXPORTS ASRPipeline {
-    std::unique_ptr<ASRPipelineImplBase> m_impl;
+    std::shared_ptr<ASRPipelineImplBase> m_impl;
+    friend class ASRStreamingSession;
 
 public:
     ASRPipeline(const std::filesystem::path& models_path, const std::string& device, const ov::AnyMap& properties = {});

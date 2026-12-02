@@ -26,4 +26,17 @@ void erase_allowed_asr_ctor_properties(ov::AnyMap& properties) {
     }
 }
 
+ASRStreamingSessionSlot ASRPipelineImplBase::acquire_streaming_session_slot() {
+    const size_t limit = max_streaming_sessions();
+    size_t live = m_live_streaming_sessions.load();
+    do {
+        OPENVINO_ASSERT(live < limit,
+                        "The selected ASR model and backend support ",
+                        limit,
+                        " concurrent streaming session(s). Destroy an existing session first",
+                        limit == 1 ? " or use a backend with batching support (ATTENTION_BACKEND=PA for Qwen3-ASR)." : ".");
+    } while (!m_live_streaming_sessions.compare_exchange_weak(live, live + 1));
+    return ASRStreamingSessionSlot{&m_live_streaming_sessions};
+}
+
 }  // namespace ov::genai
