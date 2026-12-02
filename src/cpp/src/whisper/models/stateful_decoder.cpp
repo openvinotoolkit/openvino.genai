@@ -48,7 +48,13 @@ WhisperStatefulDecoder::WhisperStatefulDecoder(const std::filesystem::path& mode
             ov::genai::add_cross_attention_qk_scaled_scores_outputs_for_whisper(model);
         }
 
-        utils::apply_slice_before_matmul_transformation(model);
+        if (device == "CPU") {
+            utils::apply_gather_before_matmul_transformation(model);
+            m_has_sampled_tokens_indices = utils::has_input(model, "sampled_tokens_indices");
+        }
+        if (!m_has_sampled_tokens_indices) {
+            utils::apply_slice_before_matmul_transformation(model);
+        }
 
         compiled_model = core.compile_model(model, device, properties);
     }
@@ -59,13 +65,23 @@ WhisperStatefulDecoder::WhisperStatefulDecoder(const std::filesystem::path& mode
 
 void WhisperStatefulDecoder::start_async(const Tensor& encoder_hidden_state,
                                          const Tensor& input_ids,
-                                         const Tensor& beam_idx) {
+                                         const Tensor& beam_idx,
+                                         std::optional<size_t> extra_logits_position) {
     const size_t seq_len = input_ids.get_shape().at(1);
 
     // Cross-attention K/V are initialized from the batch-1 encoder output
     // and broadcast across beams. Rebind the encoder output to use the current audio chunk.
     OPENVINO_ASSERT(encoder_hidden_state.get_shape().at(0) == 1,
                     "Whisper encoder hidden state is expected to have batch 1.");
+
+    if (m_has_sampled_tokens_indices) {
+        set_sampled_tokens_indices(seq_len, extra_logits_position);
+    } else {
+        OPENVINO_ASSERT(!extra_logits_position.has_value(),
+                        "'return_no_speech_prob' is unavailable for this Whisper decoder: "
+                        "it requires device \"CPU\" and a decoder model whose logits can be gathered.");
+    }
+
     m_request.set_tensor("encoder_hidden_states", encoder_hidden_state);
 
     if (m_has_cache_position) {
@@ -91,6 +107,30 @@ void WhisperStatefulDecoder::_set_cache_position_tensor(const size_t seq_len) {
     auto cache_data = cache_position_tensor.data<int64_t>();
     std::iota(cache_data, cache_data + seq_len, start_cache_position);
 };
+
+void WhisperStatefulDecoder::set_sampled_tokens_indices(const size_t seq_len,
+                                                        std::optional<size_t> extra_logits_position) {
+    OPENVINO_ASSERT(seq_len > 0, "Whisper decoder input_ids must not be empty.");
+    const size_t last_position = seq_len - 1;
+    OPENVINO_ASSERT(!extra_logits_position.has_value() || *extra_logits_position < seq_len,
+                    "Extra logits position ",
+                    extra_logits_position.value_or(0),
+                    " is out of range for ",
+                    seq_len,
+                    " input tokens.");
+    const bool has_extra_row = extra_logits_position.has_value() && *extra_logits_position != last_position;
+
+    ov::Tensor indices = m_request.get_tensor("sampled_tokens_indices");
+    const size_t num_indices = has_extra_row ? 2 : 1;
+    if (indices.get_shape()[0] != num_indices) {
+        indices.set_shape({num_indices});
+    }
+    int64_t* data = indices.data<int64_t>();
+    if (has_extra_row) {
+        data[0] = static_cast<int64_t>(*extra_logits_position);
+    }
+    data[num_indices - 1] = static_cast<int64_t>(last_position);
+}
 
 Tensor WhisperStatefulDecoder::wait() {
     m_request.wait();

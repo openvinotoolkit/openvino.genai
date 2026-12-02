@@ -57,6 +57,10 @@ public:
     // If `true`, reports Whisper's average token log-probability for each processing window.
     bool return_avg_logprob = false;
 
+    // If `true`, `metadata[0]["no_speech_probs"]` holds one OpenAI Whisper `no_speech_prob` per processing window.
+    // Whisper models on CPU only.
+    bool return_no_speech_prob = false;
+
     /*
      * Initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing
      * window. Can be used to steer the model to use particular spellings or styles.
@@ -123,6 +127,7 @@ static constexpr ov::Property<bool> is_multilingual{"is_multilingual"};
 static constexpr ov::Property<size_t> max_initial_timestamp_index{"max_initial_timestamp_index"};
 static constexpr ov::Property<bool> word_timestamps{"word_timestamps"};
 static constexpr ov::Property<bool> return_avg_logprob{"return_avg_logprob"};
+static constexpr ov::Property<bool> return_no_speech_prob{"return_no_speech_prob"};
 static constexpr ov::Property<std::vector<std::pair<size_t, size_t>>> alignment_heads{"alignment_heads"};
 static constexpr ov::Property<std::string> initial_prompt{"initial_prompt"};
 static constexpr ov::Property<std::string> hotwords{"hotwords"};
