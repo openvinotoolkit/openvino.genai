@@ -547,15 +547,20 @@ Construct the `ASRForcedAligner` and pass the instance into `ASRPipeline`. The A
     </TabItemCpp>
 </LanguageTabs>
 
-When word timestamps are enabled for Qwen3-ASR, audio is processed in chunks of approximately 180 seconds. This can change chunk boundaries and therefore the transcription compared with plain transcription.
+Outside NPU, Qwen3-ASR uses chunks of approximately 1200 seconds for plain transcription and 180 seconds when word timestamps are enabled. Changing chunk boundaries can change the transcription.
 
-Qwen3-ASR streaming supports only audio that fits a single chunk: up to approximately 1200 seconds, or 180 seconds with word timestamps enabled.
-For longer audio, `generate()` throws an exception when a streamer is passed. Call `generate()` without a streamer instead.
-
-Qwen3-ASR models exported with a separate audio encoder (`openvino_audio_encoder_model.xml`) run with the `PA` attention backend by default.
-For such models, audio longer than a single chunk is split into chunks, and all chunks are transcribed together as a single batch.
-Batching reduces the total transcription time, but peak memory consumption grows with the audio duration.
+Qwen3-ASR models exported with a separate audio encoder (`openvino_audio_encoder_model.xml`) default to the `PA` attention backend outside NPU when it is available.
+With `PA`, all chunks of a long recording are transcribed together as a single batch. This reduces transcription time, but peak memory consumption grows with audio duration.
 On memory-constrained devices, split long audio into shorter parts and call `generate()` for each part.
+
+On NPU, split-export Qwen3-ASR models use `SDPA` and process nominal 60-second chunks sequentially, including when word timestamps are enabled. The splitter may adjust cut points to find quieter audio.
+
+Qwen3-ASR streaming supports only audio that fits a single chunk. On NPU, this means at most 60 seconds, subject to the input budget below.
+If the recording requires multiple chunks, `generate()` throws an exception when a streamer is passed. Call `generate()` without a streamer instead.
+
+On NPU, `MAX_PROMPT_LEN` limits the input for each chunk, including audio embeddings and text tokens. The input is rejected if it exceeds this limit.
+`MIN_RESPONSE_LEN` adds room for generated tokens in the compiled KV cache; it is not a minimum output length. The input and generated tokens share the cache, so the available output budget depends on the input length.
+If the cache fills before decoding finishes, the transcription can be truncated. Increase `MIN_RESPONSE_LEN` if more output capacity is needed.
 
 The forced aligner is also available as a standalone `ASRForcedAligner` class, usable independently of `ASRPipeline`.
 
