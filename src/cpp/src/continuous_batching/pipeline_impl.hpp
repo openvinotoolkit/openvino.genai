@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include "continuous_batching/pipeline_base.hpp"
 
 #include "openvino/genai/lora_adapter.hpp"
@@ -68,6 +70,10 @@ protected:
     std::shared_ptr<IStepHook> m_step_hook;
     // Proposes the candidates of each next validation window; null otherwise.
     std::shared_ptr<ISpeculationHook> m_speculation_hook;
+    // Ids of the requests m_speculation_hook got through on_request_added() and has not seen removed yet.
+    std::unordered_set<uint64_t> m_speculation_requests;
+    // m_speculation_hook->needs_hidden_states() as asked at install.
+    bool m_speculation_needs_hidden_states = false;
 
 
 #ifdef DEBUG_CACHE_STATE_DUMP
@@ -161,15 +167,19 @@ protected:
     /// What m_model_runner exports for request: Accumulate for return_omni_outputs, else the step hook's answer.
     HiddenStateExport _hidden_state_export_of(const SequenceGroup& request) const;
     void _step();
-    /// Tells m_speculation_hook which windows of m_validated_windows ran in this step.
-    void _report_validated_windows();
-    /// Appends the hook's candidates, padded to num_assistant_tokens, to requests without a pending window.
+    /// Tells m_speculation_hook what the main model ran for each request scheduled in this step.
+    void _report_step_results(const ContinuousBatchingScheduler::Output& scheduler_output);
+    /// Appends the hook's candidates to requests without a pending window; pads them if the hook asks for it.
     void _append_proposed_candidates();
+    /// Moves the processed prefix of a request that no step has scheduled yet back to processed_tokens.
+    void _rewind_awaiting_request_prefix(const SequenceGroup::Ptr& request, size_t processed_tokens);
 
     virtual void drop_requests();
 
     /// Ends the step state of request once, if it has one.
     void _end_step_state(const SequenceGroup::Ptr& request, GenerationStatus status);
+    /// Tells m_speculation_hook once that a pulled request is removed; awaiting requests were never added.
+    void _end_speculation_request(const SequenceGroup::Ptr& request, GenerationStatus status);
 
     /// Requests with step state that sample in this step, without a stopped or cancelled handle.
     std::vector<SequenceGroup::Ptr> _collect_step_requests() const;

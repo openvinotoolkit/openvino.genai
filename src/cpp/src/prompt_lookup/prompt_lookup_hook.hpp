@@ -18,10 +18,14 @@ TokenIds find_prompt_lookup_candidates(const TokenIds& input_ids, size_t max_can
 /// @brief Proposes candidates by n-gram lookup in the prompt and generated tokens, and records window acceptance.
 class PromptLookupHook final : public ISpeculationHook {
 public:
-    void on_validated(const SequenceGroup::Ptr& request, const SamplerOutput::ValidatedWindow& window) override;
-    std::vector<int64_t> propose_candidates(const SequenceGroup::Ptr& request,
-                                            const Sequence::Ptr& sequence,
-                                            size_t max_candidates) override;
+    // Linear attention needs a static window width.
+    bool pads_short_proposals() const override {
+        return true;
+    }
+    void on_step_result(const SequenceGroup::Ptr& request, const SpeculationStepResult& result) override;
+    SpeculationProposal propose_candidates(const SequenceGroup::Ptr& request,
+                                           const Sequence::Ptr& sequence,
+                                           size_t max_candidates) override;
     SpeculativeDecodingMetrics get_metrics() const;
 
 private:

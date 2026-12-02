@@ -207,9 +207,39 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::~ContinuousBatchingImpl() {
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    // Every pulled request is in m_requests before the hook runs, so a throwing hook leaves it to _fail_pipeline.
     m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.end());
+    const std::vector<SequenceGroup::Ptr> pulled = std::move(m_awaiting_requests);
     m_awaiting_requests.clear();
     m_pipeline_metrics.requests = m_requests.size();
+    if (!m_speculation_hook) {
+        return;
+    }
+    // The lock stays held because add_request() restores prefixes in the scheduler under it.
+    for (const SequenceGroup::Ptr& request : pulled) {
+        const size_t matched_prefix = m_speculation_hook->on_request_added(request);
+        // Inserted before the rewind, whose assert fails the pipeline, so the hook still hears of the removal.
+        m_speculation_requests.insert(request->get_request_id());
+        _rewind_awaiting_request_prefix(request, matched_prefix);
+    }
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_rewind_awaiting_request_prefix(
+    const SequenceGroup::Ptr& request,
+    size_t processed_tokens) {
+    const size_t current_processed_tokens = request->get_num_processed_tokens();
+    OPENVINO_ASSERT(processed_tokens <= current_processed_tokens,
+                    "Cannot rewind awaiting request forward, request_id=",
+                    request->get_request_id(),
+                    ", current_processed_tokens=",
+                    current_processed_tokens,
+                    ", target_processed_tokens=",
+                    processed_tokens);
+    if (processed_tokens < current_processed_tokens) {
+        request->update_processed_tokens_num(processed_tokens);
+        std::vector<SequenceGroup::Ptr> requests_to_cleanup{request};
+        m_scheduler->clean_empty_blocks(requests_to_cleanup);
+    }
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std::shared_ptr<ov::Model> model,
@@ -946,6 +976,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     };
     BorrowedLinearAttentionRowsGuard borrowed_rows_guard{*this, scheduler_output};
 
+    if (m_speculation_hook) {
+        m_speculation_hook->before_forward();
+    }
+
     ov::Tensor logits;
 
     {
@@ -1060,7 +1094,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     if (m_speculation_hook) {
         static ManualTimer speculation_timer("speculation hook");
         speculation_timer.start();
-        _report_validated_windows();
+        _report_step_results(scheduler_output);
         _append_proposed_candidates();
         speculation_timer.end();
     }
@@ -1120,23 +1154,41 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(st
                     "A speculation hook needs a pipeline in validation mode, which validates the candidates it "
                     "proposes");
     OPENVINO_ASSERT(!m_speculation_hook, "A speculation hook is already installed");
+    OPENVINO_ASSERT(!m_step_hook, "A speculation hook cannot be installed on a pipeline with a step hook");
+    const bool needs_hidden_states = hook->needs_hidden_states();
+    if (needs_hidden_states) {
+        m_model_runner->use_hidden_states_output();
+        _install_hidden_state_export_policy();
+    }
     m_speculation_hook = std::move(hook);
-    GENAI_DEBUG("Installed a speculation hook");
+    m_speculation_needs_hidden_states = needs_hidden_states;
+    GENAI_DEBUG("Installed a speculation hook, needs_hidden_states=%d", static_cast<int>(needs_hidden_states));
 }
 
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_validated_windows() {
-    for (const SequenceGroup::Ptr& request : m_requests) {
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_step_results(
+    const ContinuousBatchingScheduler::Output& scheduler_output) {
+    for (const auto request_index : scheduler_output.m_scheduled_sequence_groups_ids) {
+        const SequenceGroup::Ptr& request = m_requests.at(request_index);
         if (request->handle_stopped() || request->handle_cancelled()) {
             continue;
         }
+        SpeculationStepResult result;
         const auto window = m_validated_windows.find(request->get_request_id());
         if (window != m_validated_windows.end()) {
-            m_speculation_hook->on_validated(request, window->second);
+            result.window = window->second;
         }
+        result.num_processed_tokens = request->get_num_processed_tokens();
+        for (const Sequence::Ptr& sequence : request->get_running_sequences()) {
+            SpeculationSequenceResult sequence_result;
+            sequence_result.sequence_id = sequence->get_grouped_id();
+            result.sequences.push_back(std::move(sequence_result));
+        }
+        m_speculation_hook->on_step_result(request, result);
     }
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candidates() {
+    std::vector<SequenceGroup::Ptr> requests;
     for (const SequenceGroup::Ptr& request : m_requests) {
         // _free_non_running_requests() removes a stopped or cancelled request at the end of this step.
         if (request->handle_stopped() || request->handle_cancelled()) {
@@ -1146,6 +1198,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candid
             // The window of the previous candidates has not run yet.
             continue;
         }
+        requests.push_back(request);
+    }
+    m_speculation_hook->prepare_proposals(requests);
+    const bool pads_short_proposals = m_speculation_hook->pads_short_proposals();
+    for (const SequenceGroup::Ptr& request : requests) {
         const size_t num_assistant_tokens = request->get_sampling_parameters().num_assistant_tokens.value_or(0);
         const size_t max_new_tokens = request->get_max_new_tokens();
         size_t max_validation_len = 0;
@@ -1158,7 +1215,15 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candid
                 std::min(num_assistant_tokens, max_new_tokens > generated_len ? max_new_tokens - generated_len - 1 : 0);
             std::vector<int64_t> candidates;
             if (max_candidates > 0) {
-                candidates = m_speculation_hook->propose_candidates(request, sequence, max_candidates);
+                SpeculationProposal proposal = m_speculation_hook->propose_candidates(request, sequence, max_candidates);
+                // The pipeline has no consumer for log-probs, draft proposals or trees yet.
+                OPENVINO_ASSERT(proposal.log_probs.empty() && proposal.draft_proposals.empty() && !proposal.tree,
+                                "The speculation hook proposed log-probs, draft proposals or a tree for sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id(),
+                                ", which the pipeline does not support yet");
+                candidates = std::move(proposal.tokens);
                 OPENVINO_ASSERT(candidates.size() <= max_candidates,
                                 "The speculation hook proposed ",
                                 candidates.size(),
@@ -1169,8 +1234,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candid
                                 ", more than the limit of ",
                                 max_candidates);
             }
-            // Linear attention needs a static window width, so a short proposal is padded.
-            candidates.resize(num_assistant_tokens, PADDING_TOKEN_ID);
+            if (pads_short_proposals) {
+                candidates.resize(num_assistant_tokens, PADDING_TOKEN_ID);
+            }
             for (const int64_t candidate : candidates) {
                 sequence->append_token(candidate, 0);
             }
@@ -1195,6 +1261,7 @@ std::shared_ptr<IStepHook> ContinuousBatchingPipeline::ContinuousBatchingImpl::_
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_step_hook_locked(std::shared_ptr<IStepHook> hook) {
     // In-flight step states belong to the hook that created them, so a hook is never replaced.
     OPENVINO_ASSERT(!m_step_hook, "A step hook is already installed");
+    OPENVINO_ASSERT(!m_speculation_hook, "A step hook cannot be installed on a pipeline with a speculation hook");
     // The output switch below would mix in-flight rows, so the first omni streaming call on a busy pipeline fails.
     OPENVINO_ASSERT(m_awaiting_requests.empty() && m_requests.empty(),
                     "A step hook can be installed only while the pipeline has no requests");
@@ -1218,8 +1285,14 @@ HiddenStateExport ContinuousBatchingPipeline::ContinuousBatchingImpl::_hidden_st
         m_model_runner->can_export(HiddenStateExport::Accumulate)) {
         return HiddenStateExport::Accumulate;
     }
-    return m_step_hook && request.get_step_state() ? m_step_hook->hidden_state_export(request)
+    const HiddenStateExport step_hook_export = m_step_hook && request.get_step_state()
+                                                   ? m_step_hook->hidden_state_export(request)
                                                    : HiddenStateExport::None;
+    const HiddenStateExport speculation_export =
+        m_speculation_needs_hidden_states && request.get_sampling_parameters().is_assisting_generation()
+            ? HiddenStateExport::Window
+            : HiddenStateExport::None;
+    return std::max(step_hook_export, speculation_export);
 }
 
 EmbeddingsModel::Ptr ContinuousBatchingPipeline::ContinuousBatchingImpl::get_embedding_model() const {
@@ -1512,6 +1585,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
                                 : is_stopped       ? GenerationStatus::STOP
                                 : is_out_of_memory ? GenerationStatus::IGNORED
                                                    : GenerationStatus::FINISHED;
+            _end_speculation_request(request, status);
             _end_step_state(request, status);
             if (!request->notified_terminal()) {
                 _commit_perf_metrics(request);
@@ -1624,6 +1698,13 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_step_state(const S
     }
 }
 
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_speculation_request(const SequenceGroup::Ptr& request,
+                                                                                  GenerationStatus status) {
+    if (m_speculation_requests.erase(request->get_request_id()) > 0) {
+        m_speculation_hook->on_request_removed(request->get_request_id(), status);
+    }
+}
+
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_failed_request(const SequenceGroup::Ptr& request,
                                                                              const char* action,
                                                                              std::exception_ptr& first_error) {
@@ -1648,7 +1729,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_failed_request(con
                        message.c_str());
         }
     };
-    // Separate stages, so a failed free_sequence still frees later sequences and ends the request's step state.
+    // Separate stages, so a failed free_sequence still frees later sequences and ends the request in both hooks.
     for (const auto& sequence : request->get_sequences()) {
         guarded([this, &sequence] {
             if (m_scheduler->has_block_table(sequence->get_id())) {
@@ -1656,6 +1737,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_failed_request(con
             }
         });
     }
+    guarded([this, &request] {
+        _end_speculation_request(request, GenerationStatus::FAILED);
+    });
     guarded([this, &request] {
         _end_step_state(request, GenerationStatus::FAILED);
     });
@@ -1790,6 +1874,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
         return;
     }
     m_failure = std::move(error);
+    if (m_speculation_hook) {
+        m_speculation_hook->on_pipeline_failed(m_failure);
+    }
 
     for (const SequenceGroup::Ptr& request : m_requests) {
         request->fail_generation(m_failure);
@@ -1816,6 +1903,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
         }
         // Separate stages, so a failed hook teardown still drops the sampler callbacks bound to the ended state.
         try {
+            _end_speculation_request(request, GenerationStatus::FAILED);
             _end_step_state(request, GenerationStatus::FAILED);
         } catch (...) {
             released = false;
