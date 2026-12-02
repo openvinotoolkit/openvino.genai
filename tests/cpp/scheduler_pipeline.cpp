@@ -116,11 +116,15 @@ class CBNotificationOrderingTest : public testing::Test, public ContinuousBatchi
 protected:
     class ProposingSpeculationHook : public ISpeculationHook {
     public:
-        void on_validated(const SequenceGroup::Ptr&, const SamplerOutput::ValidatedWindow&) override {}
+        bool pads_short_proposals() const override {
+            return true;
+        }
 
-        std::vector<int64_t> propose_candidates(const SequenceGroup::Ptr&, const Sequence::Ptr&, size_t) override {
+        void on_step_result(const SequenceGroup::Ptr&, const SpeculationStepResult&) override {}
+
+        SpeculationProposal propose_candidates(const SequenceGroup::Ptr&, const Sequence::Ptr&, size_t) override {
             // The model always samples 7, so candidate 6 is rejected and the published delta stays {7}.
-            return {6};
+            return {{6}};
         }
     };
 
