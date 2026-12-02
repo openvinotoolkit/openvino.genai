@@ -403,6 +403,7 @@ TEST(TestStoreRegistry, PurgingOnOpenLeavesTheSameNamespaceOfAnotherDirectoryAlo
     auto in_b = open_kv_cache_store(make_layout(), config, "CPU", "purge_dir_test");
     ASSERT_TRUE(write_hash(*in_b, 1, make_block(/*seed=*/1)));
 
+    config.kv_cache_dir = "directory_a";
     config.reuse_ssd_cache = false;
     auto purged_a = open_kv_cache_store(make_layout(), config, "CPU", "purge_dir_test");
     EXPECT_FALSE(has_hash(*purged_a, 1));
