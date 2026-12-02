@@ -4,7 +4,6 @@
 #pragma once
 
 #include <algorithm>
-#include <functional>
 #include "continuous_batching/pipeline_impl.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "speculative_decoding/continuous_batching/dflash_candidate_selector.hpp"
@@ -15,17 +14,6 @@ namespace ov::genai {
 
 namespace detail {
 
-struct MtpDraftUpdatePlan {
-    size_t hidden_state_start = 0;
-    size_t hidden_state_count = 0;
-    size_t processed_tokens_to_rewind = 0;
-    size_t num_tokens_to_validate = 0;
-};
-
-// Plans the first draft forward after target validation. The target hidden-state window contains
-// one base token followed by all draft candidates; removed_draft_tokens is the rejected suffix.
-MtpDraftUpdatePlan make_mtp_draft_update_plan(size_t main_hidden_state_len, size_t removed_draft_tokens);
-
 // One DFlash draft window, [target hidden-state rows ; seed + mask block], planned by the draft update and read
 // back by the draft multistep after the forward.
 struct DFlashDraftWindow {
@@ -35,17 +23,27 @@ struct DFlashDraftWindow {
     size_t candidate_rows = 0;  // block rows sampled as candidates
 };
 
-// Plans the DFlash draft window of a request whose tokens match the target's. The draft request's processed
-// length is its committed rows, and the target has hidden states up to target_processed_tokens. With
-// block_may_follow_prompt_rows (dynamic split fuse), the window of the last prompt rows also carries the first block.
-DFlashDraftWindow make_dflash_draft_window(const SequenceGroup& request,
-                                           size_t target_processed_tokens,
-                                           size_t candidate_position_offset,
-                                           bool block_may_follow_prompt_rows = false);
-
-// The target's hidden-state rows up to its processed length. The target publishes the rows of all the tokens its
-// forward ran, so after a rejection the rows of the removed candidates follow them.
-size_t count_target_rows_up_to_processed_length(const GeneratedSequence& target);
+// Sequence synchronization helpers shared by the per-strategy update_request bodies.
+ov::Tensor select_rows_by_indices(const ov::Tensor& tensor, const std::vector<size_t>& indices);
+const GeneratedSequence* find_candidate_for(const Sequence::Ptr& running_sequence,
+                                            const GeneratedSequences& candidates);
+std::pair<size_t, size_t> get_prefix_len(const std::vector<Sequence::Ptr>& running_sequences,
+                                         const GeneratedSequences& candidates,
+                                         bool need_adjust = false);
+size_t remove_tokens_from_sequence(Sequence::Ptr& sequence,
+                                   size_t min_generated_tokens,
+                                   LogitProcessor& logit_processor);
+size_t insert_tokens_to_sequence(Sequence::Ptr& sequence,
+                                 const std::vector<int64_t>& token_ids,
+                                 const std::vector<float>& token_log_probs,
+                                 LogitProcessor& logit_processor,
+                                 bool is_update_sampler,
+                                 const std::vector<DraftProposalPtr>& draft_proposals);
+size_t init_request(SequenceGroup::Ptr request,
+                    const GeneratedSequences& candidates,
+                    LogitProcessor& logit_processor,
+                    bool is_update_logit_processor,
+                    bool is_init_all_sequences_in_request = false);
 
 }  // namespace detail
 
@@ -234,274 +232,36 @@ protected:
                                                     bool is_update_logit_processor);
     // The DFlash draft forwards each planned window once; the sampler takes the candidates in that step.
     void dflash_draft_multistep();
+
+private:
+    // Per-strategy update_request bodies; each serves both the validating main and the draft pipeline.
+    UpdateRequestResult update_fast_draft_request(const SequenceGroup::Ptr& request,
+                                                  const GeneratedSequences& candidates,
+                                                  bool is_update_logit_processor);
+    UpdateRequestResult update_mtp_request(const SequenceGroup::Ptr& request,
+                                           const GeneratedSequences& candidates,
+                                           bool is_update_logit_processor);
+    UpdateRequestResult update_eagle3_request(const SequenceGroup::Ptr& request,
+                                              const GeneratedSequences& candidates,
+                                              bool is_update_logit_processor);
+    // Steps shared by the per-strategy updates after the sequences are synchronized.
+    void update_num_validated_tokens(const SequenceGroup::Ptr& request,
+                                     const UpdateRequestResult& result,
+                                     int num_tokens_needs_kv_update);
+    void restore_hybrid_draft_prefix(const SequenceGroup::Ptr& request,
+                                     const std::vector<Sequence::Ptr>& running_sequences,
+                                     size_t num_processed_tokens);
+
+    // Per-strategy pause rules of one multistep() iteration.
+    bool should_pause_draft_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const;
+    bool should_pause_fast_draft_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const;
+    bool should_pause_mtp_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const;
+    bool should_pause_eagle3_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const;
 };
 
-class ContinuousBatchingPipeline::ContinuousBatchingForEagle3DecodingImpl
-    : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
-public:
-    ContinuousBatchingForEagle3DecodingImpl() = default;
+}  // namespace ov::genai
 
-    ContinuousBatchingForEagle3DecodingImpl(const std::shared_ptr<ov::Model>& model,
-                                            const Tokenizer& tokenizer,
-                                            const GenerationConfig& generation_config,
-                                            const SchedulerConfig& scheduler_config,
-                                            const std::string& device,
-                                            const ov::AnyMap& plugin_config,
-                                            bool is_validation_mode_enabled)
-        : ContinuousBatchingForSpeculativeDecodingImpl(model,
-                                                       tokenizer,
-                                                       generation_config,
-                                                       scheduler_config,
-                                                       device,
-                                                       plugin_config,
-                                                       is_validation_mode_enabled) {
-        eagle_mode_enabled = true;
-    };
-
-    ContinuousBatchingForEagle3DecodingImpl(const std::shared_ptr<ov::Model>& model,
-                                            std::shared_ptr<InputsEmbedder> inputs_embedder,
-                                            const Tokenizer& tokenizer,
-                                            const GenerationConfig& generation_config,
-                                            const SchedulerConfig& scheduler_config,
-                                            const std::string& device,
-                                            const ov::AnyMap& plugin_config,
-                                            bool is_validation_mode_enabled)
-        : ContinuousBatchingForSpeculativeDecodingImpl(model,
-                                                       std::move(inputs_embedder),
-                                                       tokenizer,
-                                                       generation_config,
-                                                       scheduler_config,
-                                                       device,
-                                                       plugin_config,
-                                                       is_validation_mode_enabled) {
-        eagle_mode_enabled = true;
-    };
-
-    void step() override {
-        // draft model may be disabled by num_assistant_tokens = 0
-        if (!m_is_validation_mode_enabled) {
-            m_batch_size = 0;
-        }
-        ContinuousBatchingForSpeculativeDecodingImpl::step();
-    }
-
-    bool is_requests_empty();
-
-    /**
-     * @brief Sets the draft-to-token (d2t) mapping for draft decoding.
-     *
-     * This function assigns the provided d2t constant to the sampler, if it exists,
-     * by calling the sampler's set_d2t_for_decoding method. The d2t mapping is used
-     * during the draft decoding process to tune the draft vocabs to match target vocabs.
-     *
-     * @param d2t A shared pointer to an ov::op::v0::Constant representing the draft-to-token mapping.
-     */
-    void set_d2t_for_draft_decoding(const std::shared_ptr<ov::op::v0::Constant>& d2t) {
-        if (m_sampler) {
-            m_sampler->set_d2t_for_decoding(d2t);
-        }
-    }
-
-    void collect_block_update_info(const GeneratedRequests& main_generated_requests,
-                                   std::vector<int32_t>& block_update_indices,
-                                   std::vector<int32_t>& block_update_begins) const;
-
-    ov::Tensor get_tensor_by_name(const std::string& name) {
-        if (m_model_runner) {
-            return m_model_runner->get_infer_request().get_tensor(name);
-        }
-        return {};
-    }
-
-    // Restores the deferred draft prefix under a main-aware hash identity, capped at `ceiling` draft
-    // tokens. Binding the draft cache identity to the main model's image-aware prefix hash ensures a draft
-    // block is reused only when the main model restored the same image-dependent context, preventing reuse
-    // of draft blocks cached for a prompt with identical text but a different image.
-    size_t restore_draft_prefix_with_identity(uint64_t request_id,
-                                              size_t ceiling,
-                                              const std::function<size_t(size_t, size_t)>& hash_provider) {
-        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-        for (const auto& group : m_awaiting_requests) {
-            if (group->get_request_id() != request_id) {
-                continue;
-            }
-            for (const auto& sequence : group->get_sequences()) {
-                sequence->set_prefix_cache_policy(group->get_prompt_len(), hash_provider);
-            }
-            if (m_scheduler->get_config().enable_prefix_caching) {
-                m_scheduler->restore_cached_blocks(group, ceiling);
-            }
-            group->set_num_prefix_cache_hit_tokens(group->get_num_processed_tokens());
-            return group->get_num_processed_tokens();
-        }
-        OPENVINO_THROW("Eagle3 draft prefix restore requires an awaiting request: ", request_id);
-    }
-
-protected:
-    // Defer the draft (embeddings) prefix restore to align_request_pair_processed_prefix(), which binds the
-    // draft cache identity to the main model's image-aware hash before restoring. Restoring here with the
-    // draft's own image-blind text embeddings could reuse blocks produced for a different image.
-    void initialize_prefix_cache(const SequenceGroup::Ptr& group) override {
-        if (!m_is_validation_mode_enabled && m_model_input_type == ModelInputType::EMBEDDINGS) {
-            return;
-        }
-        ContinuousBatchingImpl::initialize_prefix_cache(group);
-    }
-
-    // The embeddings draft gets a finite publication limit in restore_draft_prefix_with_identity(), so its
-    // prompt blocks are allocated unpublished and must be published here to be reusable; the limit keeps
-    // speculative tails unpublished. The main model keeps the speculative default and publishes inline.
-    bool _can_publish_kv_only_completed_blocks() const override {
-        return !m_is_validation_mode_enabled && m_model_input_type == ModelInputType::EMBEDDINGS;
-    }
-};
-
-// EMBEDDINGS pipeline used by MTP main and draft models.
-class ContinuousBatchingPipeline::ContinuousBatchingForMtpDecodingImpl
-    : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
-public:
-    ContinuousBatchingForMtpDecodingImpl() = default;
-
-    bool supports_embedding_prefix_verification() const override {
-        return true;
-    }
-
-    void initialize_prefix_cache(const SequenceGroup::Ptr& group) override {
-        for (const auto& sequence : group->get_sequences()) {
-            sequence->set_prefix_cache_policy(group->get_prompt_len());
-        }
-    }
-
-    bool _can_publish_kv_only_completed_blocks() const override {
-        return true;
-    }
-
-    ContinuousBatchingForMtpDecodingImpl(const std::shared_ptr<ov::Model>& model,
-                                         const std::shared_ptr<InputsEmbedder>& inputs_embedder,
-                                         const Tokenizer& tokenizer,
-                                         const GenerationConfig& generation_config,
-                                         const SchedulerConfig& scheduler_config,
-                                         const std::string& device,
-                                         const ov::AnyMap& plugin_config,
-                                         bool is_validation_mode_enabled)
-        : ContinuousBatchingForSpeculativeDecodingImpl(model,
-                                                       tokenizer,
-                                                       generation_config,
-                                                       scheduler_config,
-                                                       device,
-                                                       plugin_config,
-                                                       is_validation_mode_enabled) {
-        mtp_mode_enabled = true;
-        validate_prefix_cache_support(scheduler_config, is_validation_mode_enabled);
-        m_inputs_embedder = inputs_embedder;
-        m_model_runner->set_inputs_embedder(inputs_embedder);
-        m_model_input_type = ModelInputType::EMBEDDINGS;
-    }
-
-    void set_mtp_draft_positions_needed(bool is_needed) {
-        if (m_model_runner) {
-            m_model_runner->enable_mtp_draft_positions(is_needed);
-        }
-    }
-
-protected:
-    void validate_prefix_cache_support(const SchedulerConfig& scheduler_config,
-                                       bool is_validation_mode_enabled) const {
-        OPENVINO_ASSERT(!scheduler_config.enable_prefix_caching || is_validation_mode_enabled ||
-                    !m_scheduler->has_linear_attention_cache(),
-                "Prefix-enabled MTP draft pipelines with linear-attention state are not supported");
-    }
-};
-
-// Continuous-batching pipeline for both DFlash models. The validating main pipeline publishes its
-// processed length with the exported hidden states. The draft pipeline forwards each request's window
-// once per step; its logic is in ContinuousBatchingForSpeculativeDecodingImpl::update_request and multistep
-// behind dflash_mode_enabled.
-class ContinuousBatchingPipeline::ContinuousBatchingForDFlashDecodingImpl
-    : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
-public:
-    ContinuousBatchingForDFlashDecodingImpl() = default;
-
-    ContinuousBatchingForDFlashDecodingImpl(const std::shared_ptr<ov::Model>& model,
-                                            const Tokenizer& tokenizer,
-                                            const GenerationConfig& generation_config,
-                                            const SchedulerConfig& scheduler_config,
-                                            const std::string& device,
-                                            const ov::AnyMap& plugin_config,
-                                            bool is_validation_mode_enabled,
-                                            int64_t mask_token_id = -1,
-                                            size_t candidate_position_offset = 1,
-                                            std::shared_ptr<dflash_cb::CandidateSelector> candidate_selector = nullptr)
-        : ContinuousBatchingForSpeculativeDecodingImpl(model,
-                                                       tokenizer,
-                                                       generation_config,
-                                                       scheduler_config,
-                                                       device,
-                                                       plugin_config,
-                                                       is_validation_mode_enabled) {
-        dflash_mode_enabled = true;
-        if (!is_validation_mode_enabled) {
-            enable_dflash_draft(mask_token_id, candidate_position_offset, std::move(candidate_selector));
-        }
-    }
-
-    ContinuousBatchingForDFlashDecodingImpl(const std::shared_ptr<ov::Model>& model,
-                                            std::shared_ptr<InputsEmbedder> inputs_embedder,
-                                            const Tokenizer& tokenizer,
-                                            const GenerationConfig& generation_config,
-                                            const SchedulerConfig& scheduler_config,
-                                            const std::string& device,
-                                            const ov::AnyMap& plugin_config,
-                                            bool is_validation_mode_enabled,
-                                            int64_t mask_token_id = -1,
-                                            size_t candidate_position_offset = 1,
-                                            std::shared_ptr<dflash_cb::CandidateSelector> candidate_selector = nullptr)
-        : ContinuousBatchingForSpeculativeDecodingImpl(model,
-                                                       std::move(inputs_embedder),
-                                                       tokenizer,
-                                                       generation_config,
-                                                       scheduler_config,
-                                                       device,
-                                                       plugin_config,
-                                                       is_validation_mode_enabled) {
-        dflash_mode_enabled = true;
-        if (!is_validation_mode_enabled) {
-            // The draft is a text model: sequential positions instead of the target's M-RoPE positions.
-            m_model_runner->enable_mtp_draft_positions(true);
-            enable_dflash_draft(mask_token_id, candidate_position_offset, std::move(candidate_selector));
-        }
-    }
-
-    bool supports_embedding_prefix_verification() const override {
-        return true;
-    }
-
-    // Only prompt blocks are published: the draft KV past the prompt holds mask and rewound block rows.
-    // DFlashDecodingImpl restores main and draft to a common prefix after both requests are added.
-    void initialize_prefix_cache(const SequenceGroup::Ptr& group) override {
-        for (const auto& sequence : group->get_sequences()) {
-            sequence->set_prefix_cache_policy(group->get_prompt_len());
-        }
-    }
-
-protected:
-    bool _can_publish_kv_only_completed_blocks() const override {
-        return true;
-    }
-
-    // A candidate selector gives the rows the sampler drafts from.
-    void enable_dflash_draft(int64_t mask_token_id,
-                             size_t candidate_position_offset,
-                             std::shared_ptr<dflash_cb::CandidateSelector> candidate_selector) {
-        m_dflash_mask_token_id = mask_token_id;
-        m_dflash_candidate_position_offset = candidate_position_offset;
-        m_dflash_candidate_selector = candidate_selector;
-        m_dflash_block_may_follow_prompt_rows = m_scheduler->get_config().dynamic_split_fuse;
-        m_model_runner->enable_dflash_draft(candidate_position_offset);
-        if (candidate_selector) {
-            candidate_selector->set_draft_request(m_model_runner->get_infer_request());
-        }
-        m_sampler->set_block_sampling(candidate_position_offset, std::move(candidate_selector));
-    }
-};
-}
+// The strategy subclasses live in their own headers; including them here keeps every includer of this header working.
+#include "speculative_decoding/continuous_batching/dflash_draft_pipeline.hpp"
+#include "speculative_decoding/continuous_batching/eagle3_draft_pipeline.hpp"
+#include "speculative_decoding/continuous_batching/mtp_draft_pipeline.hpp"
