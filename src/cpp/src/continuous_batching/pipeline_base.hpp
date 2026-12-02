@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -37,6 +38,46 @@ struct PendingOmniStreamerGuard {
     }
 };
 
+
+namespace detail {
+
+/**
+ * Validates that a request with @p prompt_len prompt tokens and @p sampling_params can fit
+ * within the static cache token capacity @p max_request_tokens without decode starvation.
+ *
+ * A prompt of length L consumes L cache slots during prefill. When effective max_new_tokens <= 1
+ * (0 for echo-only, or 1 sampled directly from the final prefill logits), generation finishes
+ * at the end of prefill without allocating another cache slot, so L <= capacity suffices.
+ * Otherwise, at least one decode step runs and requires L + 1 <= capacity.
+ */
+inline void validate_request_cache_capacity(size_t prompt_len,
+                                            const GenerationConfig& sampling_params,
+                                            std::optional<size_t> max_request_tokens) {
+    if (!max_request_tokens.has_value()) {
+        return;
+    }
+    constexpr size_t unlimited = std::numeric_limits<size_t>::max();
+    const size_t effective_max_new_tokens =
+        sampling_params.max_new_tokens != unlimited
+            ? sampling_params.max_new_tokens
+            : (sampling_params.max_length > prompt_len ? sampling_params.max_length - prompt_len : 0);
+    const size_t reserved_decode_slots = effective_max_new_tokens > 1 ? 1 : 0;
+    const bool fits_cache = prompt_len <= *max_request_tokens &&
+                            (*max_request_tokens - prompt_len) >= reserved_decode_slots;
+    OPENVINO_ASSERT(
+        fits_cache,
+        "The requested prompt length (",
+        prompt_len,
+        " tokens)",
+        reserved_decode_slots > 0 && prompt_len == *max_request_tokens ? " plus at least 1 decode token" : "",
+        " exceeds the maximum token capacity supported by the current cache configuration (",
+        *max_request_tokens,
+        " tokens). Increase cache_size / num_kv_blocks, reduce prompt length",
+        reserved_decode_slots > 0 && prompt_len == *max_request_tokens ? ", set max_new_tokens=1" : "",
+        ", or raise cache_interval_multiplier for hybrid models.");
+}
+
+}  // namespace detail
 
 /**
  * Base interface for all continuous batching based pipelines

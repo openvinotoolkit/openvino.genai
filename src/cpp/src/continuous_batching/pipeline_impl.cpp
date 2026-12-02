@@ -378,13 +378,9 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     }
 
     if (m_scheduler) {
-        const auto max_request_tokens = m_scheduler->get_max_request_tokens();
-        OPENVINO_ASSERT(!max_request_tokens.has_value() || prompt_len < *max_request_tokens,
-                        "The requested prompt length (",
-                        prompt_len,
-                        " tokens) exceeds the maximum token capacity supported by the current cache configuration (",
-                        *max_request_tokens,
-                        " tokens). Increase cache_size / num_kv_blocks, reduce prompt length, or raise cache_interval_multiplier for hybrid models.");
+        detail::validate_request_cache_capacity(prompt_len,
+                                                sampling_params_copy,
+                                                m_scheduler->get_max_request_tokens());
     }
 
     std::shared_ptr<SequenceGroup> sequence_group;
@@ -1196,12 +1192,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         sampling_params_copy.validate();
         OPENVINO_ASSERT(sampling_params_copy.max_length > prompt_len,
                         "'max_length' must be greater than the number of prompt tokens");
-        OPENVINO_ASSERT(!max_request_tokens.has_value() || prompt_len < *max_request_tokens,
-                        "The requested prompt length (",
-                        prompt_len,
-                        " tokens) exceeds the maximum token capacity supported by the current cache configuration (",
-                        *max_request_tokens,
-                        " tokens). Increase cache_size / num_kv_blocks, reduce prompt length, or raise cache_interval_multiplier for hybrid models.");
+        detail::validate_request_cache_capacity(prompt_len, sampling_params_copy, max_request_tokens);
     }
 
     std::vector<GenerationHandle> generations;

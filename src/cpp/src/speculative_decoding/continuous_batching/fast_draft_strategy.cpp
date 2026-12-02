@@ -172,13 +172,9 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
                                                                  std::optional<ov::Tensor> prompt_ids,
                                                                  std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
     const size_t prompt_len = input_ids.get_shape().size() > 1 ? input_ids.get_shape()[1] : input_ids.get_size();
-    const auto max_tokens = get_max_request_tokens();
-    OPENVINO_ASSERT(!max_tokens.has_value() || prompt_len < *max_tokens,
-                    "The requested prompt length (",
-                    prompt_len,
-                    " tokens) exceeds the maximum token capacity supported by the current cache configuration (",
-                    *max_tokens,
-                    " tokens). Increase cache_size / num_kv_blocks, reduce prompt length, or raise cache_interval_multiplier for hybrid models.");
+    OPENVINO_ASSERT(sampling_params.max_length > prompt_len,
+                    "'max_length' must be greater than the number of prompt tokens");
+    detail::validate_request_cache_capacity(prompt_len, sampling_params, get_max_request_tokens());
 
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
@@ -204,12 +200,7 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
     const auto max_tokens = get_max_request_tokens();
     if (max_tokens.has_value()) {
         const size_t prompt_len = m_tokenizer.encode(prompt).input_ids.get_size();
-        OPENVINO_ASSERT(prompt_len < *max_tokens,
-                        "The requested prompt length (",
-                        prompt_len,
-                        " tokens) exceeds the maximum token capacity supported by the current cache configuration (",
-                        *max_tokens,
-                        " tokens). Increase cache_size / num_kv_blocks, reduce prompt length, or raise cache_interval_multiplier for hybrid models.");
+        detail::validate_request_cache_capacity(prompt_len, sampling_params, max_tokens);
     }
 
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);

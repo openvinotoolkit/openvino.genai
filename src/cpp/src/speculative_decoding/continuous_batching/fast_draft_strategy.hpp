@@ -64,24 +64,27 @@ std::vector<EncodedGenerationResult> generate_common(
                         "lm_extra_inputs_list size must match input_ids size.");
     }
 
-    const auto max_tokens = self->get_max_request_tokens();
+    std::vector<GenerationConfig> prepared_configs;
+    std::vector<ov::Tensor> prepared_inputs;
+    prepared_configs.reserve(input_ids.size());
+    prepared_inputs.reserve(input_ids.size());
     for (size_t rid = 0; rid < input_ids.size(); ++rid) {
-        const size_t prompt_len = input_ids[rid].get_shape().size() > 1 ? input_ids[rid].get_shape()[1] : input_ids[rid].get_size();
-        OPENVINO_ASSERT(!max_tokens.has_value() || prompt_len < *max_tokens,
-                        "The requested prompt length (",
-                        prompt_len,
-                        " tokens) exceeds the maximum token capacity supported by the current cache configuration (",
-                        *max_tokens,
-                        " tokens). Increase cache_size / num_kv_blocks, reduce prompt length, or raise cache_interval_multiplier for hybrid models.");
+        OPENVINO_ASSERT(1 == input_ids[rid].get_shape().at(0), "Use multiple tensors to pass a batch.");
+        GenerationConfig main_cfg = sampling_params[rid];
+        ov::Tensor main_in;
+        strategy.prepare_request(rid, input_ids[rid], main_cfg, main_in);
+        const size_t prompt_len = main_in.get_shape().size() > 1 ? main_in.get_shape()[1] : main_in.get_size();
+        OPENVINO_ASSERT(main_cfg.max_length > prompt_len,
+                        "'max_length' must be greater than the number of prompt tokens");
+        detail::validate_request_cache_capacity(
+            prompt_len, main_cfg, self->get_max_request_tokens_for_config(main_cfg));
+        prepared_configs.push_back(std::move(main_cfg));
+        prepared_inputs.push_back(std::move(main_in));
     }
 
     std::vector<GenerationHandle> main_generations;
     try {
         for (size_t rid = 0; rid < input_ids.size(); ++rid) {
-            GenerationConfig main_cfg = sampling_params[rid];
-            ov::Tensor main_in;
-            strategy.prepare_request(rid, input_ids[rid], main_cfg, main_in);
-
             const bool has_valid_prompt_ids = prompt_ids.has_value() && rid < prompt_ids->size();
 
             if (position_ids.has_value() && self->m_inputs_embedder) {
@@ -95,8 +98,8 @@ std::vector<EncodedGenerationResult> generate_common(
 
             main_generations.push_back(self->add_request(
                 rid,
-                main_in,
-                main_cfg,
+                prepared_inputs[rid],
+                prepared_configs[rid],
                 has_valid_prompt_ids ? std::make_optional((*prompt_ids)[rid]) : std::nullopt,
                 lm_extra_inputs_list.has_value() ? std::make_optional((*lm_extra_inputs_list)[rid]) : std::nullopt));
         }
@@ -264,6 +267,10 @@ public:
             return std::min(*main_cap, *draft_cap);
         }
         return main_cap.has_value() ? main_cap : draft_cap;
+    }
+
+    virtual std::optional<size_t> get_max_request_tokens_for_config(const GenerationConfig&) const {
+        return get_max_request_tokens();
     }
 
     bool has_non_finished_requests() override;
