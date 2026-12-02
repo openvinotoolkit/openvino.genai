@@ -75,3 +75,88 @@ print(pipe.generate(history, max_new_tokens=64))
 ```
 
 Chat requires a suitable template in the GGUF metadata. See [Tokenization](./tokenization.mdx) for configuring the tokenizer and [Streaming](./streaming.mdx) for streamer behavior.
+
+## Use the VLM pipeline with images, video, or audio
+
+Pass a matching language GGUF and projector GGUF to `VLMPipeline` on CPU or GPU. This route uses the
+OpenVINO GGUF frontend and reuses the image processing, embedding assembly, and generation code
+used for Optimum Intel exports.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python showLineNumbers
+        import numpy as np
+        from PIL import Image
+        import openvino as ov
+        import openvino_genai as genai
+
+        # highlight-next-line
+        pipe = genai.VLMPipeline("model.gguf", "CPU", mmproj_path="mmproj.gguf")
+        image = ov.Tensor(np.asarray(Image.open("image.jpg").convert("RGB"))[None])
+        print(pipe.generate("Describe the image.", images=[image], max_new_tokens=64))
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp showLineNumbers
+        #include <cstdint>
+        #include <iostream>
+        #include <string>
+        #include <vector>
+        #include <openvino/genai/gguf.hpp>
+        #include <openvino/genai/visual_language/pipeline.hpp>
+        #include <openvino/runtime/tensor.hpp>
+
+        int main() {
+            // highlight-next-line
+            ov::genai::VLMPipeline pipe("model.gguf", "CPU", ov::genai::mmproj_path("mmproj.gguf"));
+
+            std::vector<uint8_t> pixels(224 * 224 * 3, 0);
+            ov::Tensor image(ov::element::u8, ov::Shape{1, 224, 224, 3}, pixels.data());
+            ov::genai::GenerationConfig config;
+            config.max_new_tokens = 64;
+            auto result = pipe.generate("Describe the image.", image, config, {});
+            std::cout << result.texts.at(0) << '\n';
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+:::tip
+Use the existing image, video, audio, and chat-history APIs supported by the selected model pair.
+:::
+
+:::warning
+Speculative decoding with `draft_model` is not supported for GGUF `VLMPipeline`.
+:::
+
+| Language architecture | Matching projector | Media |
+| --- | --- | --- |
+| Gemma3 | `gemma3` | Images |
+| Gemma4 | `gemma4v` or `gemma4uv` | Images, video; audio when present in the projector |
+| Qwen3-VL / Qwen3-VL MoE | `qwen3vl_merger` | Images, video |
+| Qwen3.5 / Qwen3.5 MoE | `qwen3vl_merger` | Images, video |
+| Muse Glimmer | `muse-glimmer` | Images, video |
+| LFM3-VL | `lfm3vl` | Images, video |
+| LLaVA 1.5 | `mlp` | Images |
+| InternVL | `internvl` | Images |
+
+:::note LLaVA 1.5 and InternVL
+These models use the existing native frontend vision graphs. LLaVA Next and MiniCPM-V are not
+supported. LLaVA 1.5 rejects projectors declaring image grids, image splitting, spatial patch merging,
+padded or any-resolution processing. All supported pairs require the standard language embedding
+interface; LLaVA 1.5 and InternVL additionally require rank-2 int64 `position_ids`. For a LLaVA
+checkpoint without a chat template, provide its formatted prompt and set `apply_chat_template=False`
+when generating.
+:::
+
+:::info
+Supported pairs depend on the OpenVINO frontend version. Compatibility checks cannot confirm that two
+files come from the same checkpoint, so use its matching projector. Paged attention is selected using
+the existing backend rules; request `ATTENTION_BACKEND="SDPA"` explicitly when needed.
+:::
+
+### Load models with extensions
+
+Pass `extensions` to `VLMPipeline` to register them with OpenVINO Core and with both the language
+and projector GGUF frontends before loading. See [Extensions](./extensions.mdx) for examples.
+Extensions do not add support for otherwise unsupported language/projector pairs.

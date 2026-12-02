@@ -48,7 +48,7 @@ the regular Optimum export path:
 
 ```sh
 python -m pip install transformers==5.0.0
-python -m pytest tests/python_tests/test_gguf_frontend.py -v
+python -m pytest tests/python_tests/gguf_tests/test_gguf_frontend.py -v
 ```
 
 It downloads pinned Llama, Qwen3, Phi-3 and Gemma-3 GGUFs (about 79 MB total), plus
@@ -60,6 +60,15 @@ batched prompts, beam search, encoded inputs, tokenizer whitespace, streaming an
 use PA/default; native SDPA attention masks currently support batch one. The Optimum
 Gemma-3 reference requires Transformers 5.0, matching the regular LLM job. The existing reader
 suite separately retains its model/quantization and native-tokenizer coverage.
+
+The VLM cases convert pinned tiny Gemma-3, Gemma-4, unified Gemma-4, Qwen3.5,
+Qwen3.5 MoE and Muse Glimmer checkpoints into language/projector GGUF pairs under
+`OV_CACHE` (`converted_models/gguf_vlm/`, keyed by checkpoint and converter revisions).
+They cover CPU image, video and Gemma-4 audio generation with SDPA and PA. Image/streaming
+checks reuse `test_vlm_pipeline.py` helpers; these VLM checks cover integration and backend agreement, not Optimum output parity.
+A Gemma-3 regression covers truncated image slots, chat-cache resets and cancellation;
+adapter tests cover language-model overrides in SDPA and prompt-lookup pipelines.
+A strict xfail tracks pending Muse Glimmer video handling.
 
 This suite validates GenAI integration rather than standalone frontend translation.
 OpenVINO frontend tests should check graph conversion, operators and metadata handling
@@ -85,7 +94,7 @@ The same precommit jobs also run generated-model architecture tests:
 
 ```sh
 python -m pip install cmake==3.26.4
-python -m pytest tests/python_tests/test_gguf_generated.py -v
+python -m pytest tests/python_tests/gguf_tests/test_gguf_generated.py -v
 ```
 
 These tests fetch a SHA-256-verified source archive of llama.cpp at
@@ -98,6 +107,10 @@ normalization weights around one (Gemma applies its own offset). MoE fixtures se
 two of four experts. The runner reloads the finalized GGUFs and independently produces
 greedy token IDs and log probabilities using llama.cpp CPU, with OpenVINO disabled in
 that build. Both sides use F32 inference/KV caches and no dynamic quantization.
+
+LFM3 conversion uses the Python converter from revision
+`604cc430239c76ff636c443e3400bf552b750421` without building another native backend.
+
 GenAI checks prefill/decode with SDPA, PA and automatic selection, plus concurrent
 PA requests with chunked prefill. Inputs include a sliding-window-boundary case.
 The fixtures have no text vocabulary, so an auxiliary tokenizer only satisfies the
