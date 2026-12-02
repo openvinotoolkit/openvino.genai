@@ -14,6 +14,44 @@ from .registry import register_evaluator, BaseEvaluator
 from .whowhat_metrics import VideoSimilarity
 
 
+def ltx2_distilled_kwargs():
+    """Pipeline arguments of the distilled LTX-2.x transformer (e.g. Lightricks/LTX-2.5-Diffusers), as on the model
+    card: the fixed sigma schedule it was distilled for and no CFG, STG or modality guidance. A guidance scale left
+    out would fall back to LTX2Pipeline's defaults, which are tuned for the full (non-distilled) transformer."""
+    try:
+        from diffusers.pipelines.ltx2.utils import DISTILLED_SIGMA_VALUES
+    except ImportError as exc:
+        raise ImportError(f"The distilled LTX-2 recipe needs diffusers with LTX-2 support: {exc}") from exc
+    return {
+        "sigmas": list(DISTILLED_SIGMA_VALUES),
+        "guidance_scale": 1.0,
+        "audio_guidance_scale": 1.0,
+        "stg_scale": 0.0,
+        "audio_stg_scale": 0.0,
+        "modality_scale": 1.0,
+        "audio_modality_scale": 1.0,
+    }
+
+
+def ltx2_distilled_gen_video_fn(model, prompt, width, height, num_frames, frame_rate, generator=None, **_ignored):
+    """Generation function for a distilled LTX-2.x transformer with Diffusers or Optimum Intel.
+
+    The recipe fixes the schedule and the guidance, so the evaluator's negative_prompt, num_inference_steps,
+    guidance_scale and guidance_rescale are ignored. max_sequence_length is left at the pipeline default too.
+    """
+    with torch.no_grad():
+        output = model(
+            prompt=prompt,
+            width=int(width),
+            height=int(height),
+            num_frames=int(num_frames),
+            frame_rate=float(frame_rate),
+            generator=generator,
+            **ltx2_distilled_kwargs(),
+        )
+    return output.frames[0]
+
+
 @register_evaluator("text-to-video")
 class Text2VideoEvaluator(BaseEvaluator):
     DEF_NUM_FRAMES = 33
@@ -38,7 +76,12 @@ class Text2VideoEvaluator(BaseEvaluator):
         seed=42,
         is_genai=False,
         empty_adapters=False,
+        resolution=None,
     ) -> None:
+        """
+        :param resolution: (width, height) of every generated video. By default each prompt's "width" and "height"
+            columns are used, falling back to DEF_WIDTH x DEF_HEIGHT.
+        """
         assert base_model is not None or gt_data is not None, (
             "Video generation pipeline for evaluation or ground truth data must be defined"
         )
@@ -57,6 +100,7 @@ class Text2VideoEvaluator(BaseEvaluator):
         self.empty_adapters = empty_adapters
         self.num_frames = num_frames or self.DEF_NUM_FRAMES
         self.frame_rate = self.DEF_FRAME_RATE
+        self.resolution = resolution
 
         if base_model:
             self.gt_data = self._generate_data(base_model, gen_video_fn, os.path.join(self.gt_dir, "reference"))
@@ -164,6 +208,11 @@ class Text2VideoEvaluator(BaseEvaluator):
 
         inputs = data.values if self.num_samples is None else data.values[: self.num_samples]
         res_data = dict(zip(data_keys, map(list, zip(*inputs))))
+        if self.resolution is not None:
+            # one size for every video in place of the per-prompt one, also recorded in the output .csv
+            width, height = self.resolution
+            res_data["width"] = [int(width)] * len(inputs)
+            res_data["height"] = [int(height)] * len(inputs)
         videos = []
 
         rng = torch.Generator(device="cpu")
@@ -180,8 +229,8 @@ class Text2VideoEvaluator(BaseEvaluator):
                 prompt=input[0],
                 negative_prompt=input[1],
                 num_inference_steps=self.num_inference_steps,
-                width=input[2],
-                height=input[3],
+                width=res_data["width"][i],
+                height=res_data["height"][i],
                 num_frames=self.num_frames,
                 frame_rate=self.frame_rate,
                 guidance_scale=input[4],
