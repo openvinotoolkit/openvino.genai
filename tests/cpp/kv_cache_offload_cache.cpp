@@ -792,7 +792,7 @@ TEST(TestKVCacheOffloadCache, PluginStoreWriteIsPrecededByAProbeOfItsChainFromBl
     offload_cache->on_blocks_overwritten(/*hash=*/33, make_block_set(0));
     offload_cache->flush();
 
-    const std::vector<std::string> expected{"has_blocks 11 22 33", "write_block 33"};
+    const std::vector<std::string> expected{"has_blocks 11 22 33", "write_block 33", "flush"};
     EXPECT_EQ(events, expected);
 }
 
@@ -811,10 +811,12 @@ TEST(TestKVCacheOffloadCache, AChainLinkThatIsUsedAgainOutlivesTheRingOfLinks) {
             offload_cache->on_prefix_link(/*hash=*/1, /*parent_hash=*/0, /*has_parent=*/false);
         }
     }
+    // The links are recorded again as a later prompt walks over them, which makes the link of hash 2 newest too.
+    offload_cache->on_prefix_link(/*hash=*/2, /*parent_hash=*/1, /*has_parent=*/true);
     offload_cache->on_blocks_overwritten(/*hash=*/2, make_block_set(0));
     offload_cache->flush();
 
-    const std::vector<std::string> expected{"has_blocks 1 2", "write_block 2"};
+    const std::vector<std::string> expected{"has_blocks 1 2", "write_block 2", "flush"};
     EXPECT_EQ(events, expected);
 }
 
@@ -837,7 +839,7 @@ TEST(TestKVCacheOffloadCache, TheChainsOfOneBatchAreProbedOnce) {
     }
     offload_cache->flush();
 
-    const std::vector<std::string> expected{"has_blocks 11 22 33 44", "write_block 22", "write_block 33", "write_block 44"};
+    const std::vector<std::string> expected{"has_blocks 11 22 33 44", "write_block 22", "write_block 33", "write_block 44", "flush"};
     EXPECT_EQ(events, expected);
 }
 
@@ -861,7 +863,7 @@ TEST(TestKVCacheOffloadCache, AStoreThatWantsPrefixTokensGetsThoseKnownForItsCha
 
     // 9022 has no tokens recorded and is left out; the write is announced with its own key only.
     const std::vector<std::string> expected{"announce 9011:4 9033:12", "has_blocks 9011 9022 9033", "announce 9033:12",
-                                            "write_block 9033"};
+                                            "write_block 9033", "flush"};
     EXPECT_EQ(events, expected);
 }
 
@@ -878,7 +880,7 @@ TEST(TestKVCacheOffloadCache, AStoreThatDoesNotWantPrefixTokensIsNeverToldAny) {
     offload_cache->on_blocks_overwritten(/*hash=*/9111, make_block_set(0));
     offload_cache->flush();
 
-    const std::vector<std::string> expected{"has_blocks 9111", "write_block 9111"};
+    const std::vector<std::string> expected{"has_blocks 9111", "write_block 9111", "flush"};
     EXPECT_EQ(events, expected);
 }
 
@@ -1179,7 +1181,7 @@ TEST(TestKVCacheOffloadCache, FileStoreIsNotProbedBeforeWrites) {
     offload_cache->on_blocks_overwritten(/*hash=*/11, make_block_set(0));
     offload_cache->flush();
 
-    const std::vector<std::string> expected{"write_block 11"};
+    const std::vector<std::string> expected{"write_block 11", "flush"};
     EXPECT_EQ(events, expected);
 }
 
