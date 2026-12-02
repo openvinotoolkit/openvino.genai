@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -165,14 +166,21 @@ AutoencoderKLLTXVideo::Config::Config(const std::filesystem::path& config_path) 
         latents_std_data.assign(latent_channels, 1.0f);
     }
 
-    const size_t scaling_steps =
-        std::count(spatio_temporal_scaling.begin(), spatio_temporal_scaling.end(), true);
-    const size_t compression_factor = size_t{1} << scaling_steps;
-    if (spatial_compression_ratio == 0) {
-        spatial_compression_ratio = patch_size * compression_factor;
-    }
-    if (temporal_compression_ratio == 0) {
-        temporal_compression_ratio = patch_size_t * compression_factor;
+    if (spatial_compression_ratio == 0 || temporal_compression_ratio == 0) {
+        const size_t scaling_steps =
+            std::count(spatio_temporal_scaling.begin(), spatio_temporal_scaling.end(), true);
+        OPENVINO_ASSERT(scaling_steps < std::numeric_limits<size_t>::digits,
+                        "Too many true entries in 'spatio_temporal_scaling': got ",
+                        scaling_steps,
+                        ", expected less than ",
+                        std::numeric_limits<size_t>::digits);
+        const size_t compression_factor = size_t{1} << scaling_steps;
+        if (spatial_compression_ratio == 0) {
+            spatial_compression_ratio = patch_size * compression_factor;
+        }
+        if (temporal_compression_ratio == 0) {
+            temporal_compression_ratio = patch_size_t * compression_factor;
+        }
     }
 }
 
