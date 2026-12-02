@@ -196,8 +196,8 @@
 
 - name: genai-cli tests
   cmd: |-
-    python -m pytest -v ./tests/python_tests/test_genai_cli.py
-  timeout: 15
+    python -m pytest -v ./tests/python_tests/genai_cli
+  timeout: 30
   components:
     - genai_cli
 
