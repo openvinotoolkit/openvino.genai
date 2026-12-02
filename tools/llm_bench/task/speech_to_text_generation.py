@@ -13,7 +13,7 @@ import llm_bench_utils.model_utils as model_utils
 import llm_bench_utils.metrics_print as metrics_print
 import llm_bench_utils.gen_output_data as gen_output_data
 import llm_bench_utils.parse_json_data as parse_json_data
-from llm_bench_utils.config_class import is_vlm_speech_model
+from llm_bench_utils.config_class import UseCaseVLM
 from llm_bench_utils.hook_forward_whisper import ASRHook
 
 FW_UTILS = {"pt": llm_bench_utils.pt_utils, "ov": llm_bench_utils.ov_utils}
@@ -226,7 +226,7 @@ def run_vlm_speech_2_txt_benchmark(model_path, framework, device, args, num_iter
 
 def run_speech_2_txt_benchmark(model_path, framework, device, args, num_iters, mem_consumption):
     speech_file_list = get_speech_files(args)
-    if is_vlm_speech_model(args["use_case"].model_type):
+    if isinstance(args["use_case"], UseCaseVLM):
         return run_vlm_speech_2_txt_benchmark(
             model_path, framework, device, args, num_iters, mem_consumption, speech_file_list
         )

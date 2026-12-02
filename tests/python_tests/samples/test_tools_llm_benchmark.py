@@ -1434,7 +1434,6 @@ class TestBenchmarkLLM:
         run_sample(benchmark_py_command)
 
     @pytest.mark.samples
-    @pytest.mark.llm_bench_vlm_audio
     @pytest.mark.parametrize("download_test_content", ["how_are_you_doing_today.wav"], indirect=True)
     @pytest.mark.parametrize(
         "convert_model",
