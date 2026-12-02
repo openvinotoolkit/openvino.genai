@@ -21,7 +21,13 @@ from whowhatbench.model_loaders import TORCH_DTYPES, load_model
 from whowhatbench import EVALUATOR_REGISTRY
 from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_support
 from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
-from whowhatbench.utils import get_json_config, load_audio_dataset, resolve_json_dataset_path, read_json_dataset
+from whowhatbench.utils import (
+    get_json_config,
+    load_audio_dataset,
+    load_video_prompts,
+    read_json_dataset,
+    resolve_json_dataset_path,
+)
 from whowhatbench.artifacts_manager import Metrics
 
 # Configure logging
@@ -635,12 +641,13 @@ def check_args(args):
 def load_prompts(args):
     if args.dataset is None:
         return None
+    if getattr(args, "model_type", None) in ("text-to-video", "image-to-video"):
+        return load_video_prompts(args, load_dataset_fn=load_dataset)
     # Allow passing a local CSV file through the same --dataset interface.
     # This keeps VLM evaluation deterministic and independent of remote dataset
     # availability. The CSV must contain a "prompts" column and may optionally
     # contain "images" and "videos" columns (paths or None). Image paths are
-    # resolved relative to the CSV file location when not absolute, except for
-    # video model types, which resolve them against --image-dir.
+    # resolved relative to the CSV file location when not absolute.
     dataset_path = Path(args.dataset)
     if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
         from transformers.image_utils import load_image
@@ -672,15 +679,6 @@ def load_prompts(args):
         else:
             videos = [None] * len(prompts)
 
-        if args.model_type in ("text-to-video", "image-to-video"):
-            if "negative_prompt" in df.columns:
-                df["negative_prompt"] = df["negative_prompt"].fillna("")
-            # Image paths stay unresolved: Image2VideoEvaluator resolves them against --image-dir
-            data = df.to_dict(orient="list")
-            data["prompt"] = data.pop("prompts")
-            data["videos"] = videos
-            return data
-
         if "images" in df.columns:
             images = [
                 load_image(resolved) if (resolved := _resolve_media(v)) is not None else None for v in df["images"]
@@ -709,11 +707,6 @@ def load_prompts(args):
     if not separator:
         name = None
     data = load_dataset(path=path, name=name, split=dataset_split)
-
-    if args.model_type in ("text-to-video", "image-to-video"):
-        res = data.to_dict()
-        res["prompt"] = res.pop(args.dataset_field)
-        return res
 
     res = data[args.dataset_field]
     prompts = {"prompts": list(res)}
