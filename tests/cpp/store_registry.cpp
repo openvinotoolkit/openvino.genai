@@ -4,10 +4,13 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "continuous_batching/cache/abi_kv_cache_store.hpp"
@@ -576,4 +579,45 @@ TEST(TestStoreRegistry, DefaultStoreRequiresAnExistingKvCacheDirectory) {
     EXPECT_THROW(open_kv_cache_store(make_layout(), config, "CPU", "kv:model_a"), ov::Exception);
     config.kv_cache_dir = (std::filesystem::temp_directory_path() / "openvino_genai_default_store_missing").string();
     EXPECT_THROW(open_kv_cache_store(make_layout(), config, "CPU", "kv:model_a"), ov::Exception);
+}
+
+TEST(TestStoreRegistry, DefaultStoreRejectsACapacityWhoseFileSizeOverflows) {
+    const auto directory = std::filesystem::temp_directory_path() / "openvino_genai_overflow_test";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    EXPECT_THROW(DefaultFileStore(directory, "kv", {{"kv", BLOCK_SIZE, std::numeric_limits<size_t>::max() / 2}}, false),
+                 ov::Exception);
+    std::filesystem::remove_all(directory);
+}
+
+// A restore reads while the writer thread stores and evicts; what it finds must be the block it asked for.
+TEST(TestStoreRegistry, DefaultStoreServesReadsWhileAnotherThreadWritesAndEvicts) {
+    auto store = open_kv_cache_store(make_layout(), make_config(), "CPU", "kv");
+    ASSERT_NE(store, nullptr);
+    constexpr size_t num_hashes = 400;
+    std::atomic<bool> done{false};
+    std::atomic<size_t> wrong{0};
+
+    std::thread writer([&] {
+        for (size_t hash = 1; hash <= num_hashes; ++hash) {
+            write_hash(*store, hash, make_block(static_cast<uint8_t>(hash)));
+        }
+        done = true;
+    });
+    std::thread reader([&] {
+        for (size_t round = 0; !done; ++round) {
+            const size_t hash = 1 + round % num_hashes;
+            std::vector<uint8_t> data;
+            if (read_hash(*store, hash, data) && data != make_block(static_cast<uint8_t>(hash))) {
+                ++wrong;
+            }
+        }
+    });
+    writer.join();
+    reader.join();
+
+    EXPECT_EQ(wrong.load(), 0u);
+    std::vector<uint8_t> newest;
+    ASSERT_TRUE(read_hash(*store, num_hashes, newest));
+    EXPECT_EQ(newest, make_block(static_cast<uint8_t>(num_hashes)));
 }

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -128,6 +129,104 @@ inline std::string to_hex(const ContentHash& hash) {
                   static_cast<unsigned long long>(hash.lo));
     return text;
 }
+
+/// A file read and written at explicit offsets, so that several threads can use it at once without a shared file position.
+class PositionalFile {
+public:
+    PositionalFile() = default;
+    ~PositionalFile() {
+        close();
+    }
+    PositionalFile(const PositionalFile&) = delete;
+    PositionalFile& operator=(const PositionalFile&) = delete;
+
+    bool open(const std::filesystem::path& path) {
+#ifdef _WIN32
+        m_handle = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return m_handle != INVALID_HANDLE_VALUE;
+#else
+        m_fd = ::open(path.c_str(), O_RDWR);
+        return m_fd >= 0;
+#endif
+    }
+
+    bool read_at(uint64_t offset, void* data, size_t size) const {
+        auto* bytes = static_cast<uint8_t*>(data);
+        while (size > 0) {
+#ifdef _WIN32
+            OVERLAPPED position{};
+            position.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+            position.OffsetHigh = static_cast<DWORD>(offset >> 32);
+            DWORD done = 0;
+            if (!::ReadFile(m_handle, bytes, static_cast<DWORD>(std::min<size_t>(size, 1u << 30)), &done, &position) || done == 0) {
+                return false;
+            }
+#else
+            const ssize_t done = ::pread(m_fd, bytes, size, static_cast<off_t>(offset));
+            if (done <= 0) {
+                return false;
+            }
+#endif
+            bytes += done;
+            offset += static_cast<uint64_t>(done);
+            size -= static_cast<size_t>(done);
+        }
+        return true;
+    }
+
+    bool write_at(uint64_t offset, const void* data, size_t size) const {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        while (size > 0) {
+#ifdef _WIN32
+            OVERLAPPED position{};
+            position.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+            position.OffsetHigh = static_cast<DWORD>(offset >> 32);
+            DWORD done = 0;
+            if (!::WriteFile(m_handle, bytes, static_cast<DWORD>(std::min<size_t>(size, 1u << 30)), &done, &position) || done == 0) {
+                return false;
+            }
+#else
+            const ssize_t done = ::pwrite(m_fd, bytes, size, static_cast<off_t>(offset));
+            if (done <= 0) {
+                return false;
+            }
+#endif
+            bytes += done;
+            offset += static_cast<uint64_t>(done);
+            size -= static_cast<size_t>(done);
+        }
+        return true;
+    }
+
+    /// Makes what was written reach the disk.
+    bool sync() const {
+#ifdef _WIN32
+        return ::FlushFileBuffers(m_handle) != 0;
+#else
+        return ::fsync(m_fd) == 0;
+#endif
+    }
+
+private:
+    void close() {
+#ifdef _WIN32
+        if (m_handle != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(m_handle);
+        }
+#else
+        if (m_fd >= 0) {
+            ::close(m_fd);
+        }
+#endif
+    }
+
+#ifdef _WIN32
+    HANDLE m_handle = INVALID_HANDLE_VALUE;
+#else
+    int m_fd = -1;
+#endif
+};
 
 /// Holds an exclusive lock on a file until destroyed; the lock is dropped by the OS when the process dies.
 class ExclusiveFileLock {
@@ -257,9 +356,10 @@ public:
         if (!keep_content) {
             std::ofstream(path, std::ios::binary | std::ios::trunc);
         }
+        OPENVINO_ASSERT(m_capacity_blocks <= std::numeric_limits<size_t>::max() / m_stride,
+                        "KV cache offload capacity of ", m_capacity_blocks, " blocks of ", m_stride, " bytes does not fit a file");
         reserve_file_space(path, m_capacity_blocks * m_stride);
-        m_file.open(path, std::ios::in | std::ios::out | std::ios::binary);
-        OPENVINO_ASSERT(m_file.is_open(), "Failed to open '", path.string(), "'");
+        OPENVINO_ASSERT(m_file.open(path), "Failed to open '", path.string(), "'");
 
         std::vector<std::pair<uint64_t, size_t>> found;  // sequence number, slot
         std::unordered_map<ContentHash, std::pair<uint64_t, size_t>, ContentHashHasher> newest;
@@ -316,28 +416,59 @@ public:
         return present;
     }
 
+    /// The disk is read and written with no lock held: the mutex covers the index only, so a batch of writes does not
+    /// make a restore wait.
     std::vector<bool> write_blocks(const std::vector<PrefixKey>& keys,
                                    const std::vector<const std::vector<uint8_t>*>& data) noexcept override {
-        std::lock_guard<std::mutex> lock(m_mutex);
         std::vector<bool> written;
         written.reserve(keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
             const auto id = key_of(keys[i]);
-            written.push_back(id.has_value() && data[i]->size() == m_block_bytes && write_locked(*id, *data[i]));
+            written.push_back(id.has_value() && i < data.size() && data[i]->size() == m_block_bytes && write_block(*id, *data[i]));
         }
-        m_file.flush();
         return written;
     }
 
     std::vector<bool> read_blocks(const std::vector<PrefixKey>& keys,
                                   std::vector<std::vector<uint8_t>>& data) const noexcept override {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        std::vector<bool> found;
-        found.reserve(keys.size());
+        struct Claim {
+            size_t position;
+            ContentHash id;
+            size_t slot;
+        };
+        std::vector<bool> found(keys.size(), false);
         data.assign(keys.size(), {});
-        for (size_t i = 0; i < keys.size(); ++i) {
-            const auto id = key_of(keys[i]);
-            found.push_back(id.has_value() && read_locked(*id, data[i]));
+        std::vector<Claim> claims;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const auto id = key_of(keys[i]);
+                const auto it = id.has_value() ? m_index.find(*id) : m_index.end();
+                if (it != m_index.end()) {
+                    m_recency.splice(m_recency.end(), m_recency, it->second.position);
+                    claims.push_back({i, *id, it->second.slot});
+                }
+            }
+        }
+        std::vector<Claim> damaged;
+        for (const Claim& claim : claims) {
+            if (read_slot(claim.slot, claim.id, data[claim.position])) {
+                found[claim.position] = true;
+            } else {
+                data[claim.position].clear();
+                damaged.push_back(claim);
+            }
+        }
+        if (!damaged.empty()) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const Claim& claim : damaged) {
+                // A slot that was reused for another block since the lookup is not damaged, only no longer this block's.
+                const auto it = m_index.find(claim.id);
+                if (it != m_index.end() && it->second.slot == claim.slot) {
+                    GENAI_WARN("DefaultFileStore found slot %zu damaged, treating the block as missing", claim.slot);
+                    discard_locked(claim.id);
+                }
+            }
         }
         return found;
     }
@@ -364,8 +495,7 @@ public:
     }
 
     void flush() noexcept override {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_file.flush();
+        m_file.sync();
     }
 
     bool is_persistent() const override {
@@ -405,17 +535,13 @@ private:
 
     bool read_header(size_t slot, default_file_store_detail::SlotHeader& header) const {
         uint8_t bytes[default_file_store_detail::HEADER_BYTES];
-        m_file.clear();
-        m_file.seekg(static_cast<std::streamoff>(slot_offset(slot)));
-        m_file.read(reinterpret_cast<char*>(bytes), sizeof(bytes));
-        return m_file.good() && default_file_store_detail::decode_header(bytes, header);
+        return m_file.read_at(slot_offset(slot), bytes, sizeof(bytes)) && default_file_store_detail::decode_header(bytes, header);
     }
 
+    /// Zeroes the header of the slot, which takes effect at once: there is no buffer between this store and the file.
     void invalidate_slot(size_t slot) const {
         const uint8_t zeros[default_file_store_detail::HEADER_BYTES] = {};
-        m_file.clear();
-        m_file.seekp(static_cast<std::streamoff>(slot_offset(slot)));
-        m_file.write(reinterpret_cast<const char*>(zeros), sizeof(zeros));
+        m_file.write_at(slot_offset(slot), zeros, sizeof(zeros));
     }
 
     /// Frees the slot of @p id, if it has one.
@@ -430,81 +556,82 @@ private:
         m_index.erase(it);
     }
 
-    bool write_locked(const ContentHash& id, const std::vector<uint8_t>& data) {
-        using namespace default_file_store_detail;
+    /// Stores a block that is not stored yet. Its slot belongs to this call until it is entered into the index, so no
+    /// reader is sent to a slot that is being written.
+    bool write_block(const ContentHash& id, const std::vector<uint8_t>& data) {
         size_t slot = 0;
-        const auto existing = m_index.find(id);
-        if (existing != m_index.end()) {
-            slot = existing->second.slot;
-        } else if (!m_free_slots.empty()) {
-            slot = m_free_slots.back();
-            m_free_slots.pop_back();
-        } else {
-            const ContentHash victim = m_recency.front();
-            slot = m_index.at(victim).slot;
-            invalidate_slot(slot);
-            m_recency.pop_front();
-            m_index.erase(victim);
+        bool victim = false;
+        uint64_t seq = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const auto existing = m_index.find(id);
+            if (existing != m_index.end()) {
+                // Blocks are content-addressed, so the stored copy is the same bytes; it only becomes the newest.
+                m_recency.splice(m_recency.end(), m_recency, existing->second.position);
+                return true;
+            }
+            if (!m_free_slots.empty()) {
+                slot = m_free_slots.back();
+                m_free_slots.pop_back();
+            } else {
+                if (m_recency.empty()) {
+                    return false;  // every slot is being written by another call
+                }
+                const ContentHash oldest = m_recency.front();
+                slot = m_index.at(oldest).slot;
+                m_recency.pop_front();
+                m_index.erase(oldest);
+                victim = true;
+            }
+            seq = m_next_seq++;
         }
 
+        const bool stored = write_slot(slot, id, seq, data, victim);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!stored) {
+            GENAI_WARN("DefaultFileStore failed to write slot %zu", slot);
+            m_free_slots.push_back(slot);
+            return false;
+        }
+        const auto raced = m_index.find(id);
+        if (raced != m_index.end()) {
+            // Another write entered the same block meanwhile; keep that slot and give this one back.
+            invalidate_slot(slot);
+            m_free_slots.push_back(slot);
+            return true;
+        }
+        m_recency.push_back(id);
+        m_index.emplace(id, Entry{slot, std::prev(m_recency.end())});
+        return true;
+    }
+
+    /// The payload is written before the header, so a crash between the two leaves a slot that fails the check on read.
+    bool write_slot(size_t slot, const ContentHash& id, uint64_t seq, const std::vector<uint8_t>& data, bool victim) const {
+        using namespace default_file_store_detail;
+        if (victim) {
+            invalidate_slot(slot);
+        }
         SlotHeader header;
-        header.seq = m_next_seq++;
+        header.seq = seq;
         header.key = id;
         header.payload_hash = compute_content_hash(data.data(), data.size());
         header.payload_bytes = data.size();
         uint8_t bytes[HEADER_BYTES];
         encode_header(header, bytes);
-
-        m_file.clear();
-        m_file.seekp(static_cast<std::streamoff>(slot_offset(slot) + HEADER_BYTES));
-        m_file.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        m_file.seekp(static_cast<std::streamoff>(slot_offset(slot)));
-        m_file.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
-        if (!m_file.good()) {
-            GENAI_WARN("DefaultFileStore failed to write slot %zu", slot);
-            m_file.clear();
-            if (existing != m_index.end()) {
-                m_recency.erase(existing->second.position);
-                m_index.erase(existing);
-            }
-            m_free_slots.push_back(slot);
-            return false;
-        }
-
-        if (existing != m_index.end()) {
-            m_recency.splice(m_recency.end(), m_recency, existing->second.position);
-        } else {
-            m_recency.push_back(id);
-            m_index.emplace(id, Entry{slot, std::prev(m_recency.end())});
-        }
-        return true;
+        return m_file.write_at(slot_offset(slot) + HEADER_BYTES, data.data(), data.size()) &&
+               m_file.write_at(slot_offset(slot), bytes, sizeof(bytes));
     }
 
-    bool read_locked(const ContentHash& id, std::vector<uint8_t>& data) const {
+    /// @return Whether the slot holds the intact block @p id.
+    bool read_slot(size_t slot, const ContentHash& id, std::vector<uint8_t>& data) const {
         using namespace default_file_store_detail;
-        const auto it = m_index.find(id);
-        if (it == m_index.end()) {
-            return false;
-        }
-        const size_t slot = it->second.slot;
         SlotHeader header;
-        bool valid = read_header(slot, header) && header.key == id && header.payload_bytes == m_block_bytes;
-        if (valid) {
-            data.resize(m_block_bytes);
-            m_file.clear();
-            m_file.seekg(static_cast<std::streamoff>(slot_offset(slot) + HEADER_BYTES));
-            m_file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
-            valid = m_file.good() && compute_content_hash(data.data(), data.size()) == header.payload_hash;
-        }
-        if (!valid) {
-            GENAI_WARN("DefaultFileStore found slot %zu damaged, treating the block as missing", slot);
-            m_file.clear();
-            data.clear();
-            discard_locked(id);
+        if (!read_header(slot, header) || !(header.key == id) || header.payload_bytes != m_block_bytes) {
             return false;
         }
-        m_recency.splice(m_recency.end(), m_recency, it->second.position);
-        return true;
+        data.resize(m_block_bytes);
+        return m_file.read_at(slot_offset(slot) + HEADER_BYTES, data.data(), data.size()) &&
+               compute_content_hash(data.data(), data.size()) == header.payload_hash;
     }
 
     std::shared_ptr<default_file_store_detail::StoreDirectory> m_directory;
@@ -512,7 +639,7 @@ private:
     size_t m_capacity_blocks;
     size_t m_stride;
     mutable std::mutex m_mutex;
-    mutable std::fstream m_file;
+    default_file_store_detail::PositionalFile m_file;
     mutable std::unordered_map<ContentHash, Entry, default_file_store_detail::ContentHashHasher> m_index;
     mutable Recency m_recency;
     mutable std::vector<size_t> m_free_slots;
