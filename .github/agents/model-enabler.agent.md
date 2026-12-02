@@ -23,7 +23,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 Expect the user to provide:
 
 - **model_id**: HuggingFace model identifier (e.g. `google/gemma-3-4b-it`), or path to local directory with exported OpenVINO IR model (tiny-random or real weights).
-- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`, `text-to-image`, `image-to-image`)
+- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`). For diffusion models: `image-generation` to enable every supported mode, or `text-to-image` / `image-to-image` to enable only that mode
 
 If either is missing, ask for them before proceeding.
 
@@ -45,6 +45,8 @@ Ensure the Python virtual environment is activated before running any commands.
 
 Read and follow the **model-checker** skill.
 
+For `image-generation`, first select the modes with Step 1.1 of the **image-generation-model-enabler** skill, then run model-checker once per mode with `--task text-to-image` and/or `--task image-to-image`; every selected mode must pass. For `text-to-image` or `image-to-image`, run model-checker only for that task.
+
 Read **model-checker** step results. Depending on the results:
 
 - If all steps passed, proceed to Step 4.
@@ -63,7 +65,7 @@ If the analysis agent reports the model is missing from the installed `transform
 Select the enablement skill based on the task:
 
 - **`image-text-to-text`** → Read and follow the **vlm-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2.
-- **`text-to-image`**, **`image-to-image`** → Read and follow the **image-generation-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2.
+- **`image-generation`**, **`text-to-image`**, **`image-to-image`** → Read and follow the **image-generation-model-enabler** skill. Pass the `model_id` and `task` as input. For `image-generation` the skill enables every mode the model supports; for `text-to-image` or `image-to-image` it enables only that mode. The skill will read the analysis report from Step 2.
 - Other tasks → Proceed with implementation based on the failure analysis and the analysis report from Step 2.
 
 Before modifying shared model code, check backward compatibility:
@@ -90,7 +92,7 @@ Report a structured summary:
 - **Analysis Report**: `.model_analysis/<model_type>_analysis.md` (path, key findings)
 - **Performance** (if passed):
   - 1st token latency, 2nd token latency, throughput
-  - For `text-to-image` / `image-to-image`: image generation time and per-step denoising time instead of token latencies
+  - For diffusion tasks: image generation time and per-step denoising time for every enabled mode instead of token latencies
   - Optimum similarity / GenAI similarity
 - **Tools Failure Analysis** (if wwb-fail-analyzer or llm-bench-fail-analyzer was run):
   - **Root Cause**: Brief description of what failed and why

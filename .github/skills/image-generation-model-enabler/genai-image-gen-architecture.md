@@ -119,6 +119,7 @@ Every pipeline class implements:
 - `compute_hidden_states(prompt, config)` — run text encoders, fill encoder hidden states / pooled embeddings for the denoiser.
 - `prepare_latents(initial_image, config)` — return initial latents; for `IMAGE_2_IMAGE` it must VAE-encode `initial_image` and add noise by `strength`.
 - `generate(prompt, initial_image, mask_image, properties)` — denoising loop with the scheduler, callback support, decode.
+- `generate(prompt, initial_images, properties)` — image-to-image with a list of input images. The default accepts exactly one image; only pipelines that support multiple input images override it (currently `QwenImage21Pipeline` in `qwen_image21_pipeline.hpp`).
 - `decode(latent)` — VAE decode to a `u8` NHWC image tensor.
 - `set_lora_adapters(adapters)`, `get_performance_metrics()`.
 - `initialize_generation_config(class_name)` — model default width, height, steps, guidance_scale, max_sequence_length.
@@ -138,6 +139,7 @@ Every pipeline class implements:
    - both constructors in `text2image_pipeline.cpp`;
    - the copy constructors from `Image2ImagePipeline` / `InpaintingPipeline` in `text2image_pipeline.cpp`;
    - both constructors in `image2image_pipeline.cpp` if image-to-image is supported.
+   - the `generate(prompt, initial_images, properties)` override if the model supports multiple input images.
 5. **Scheduler** — if the scheduler `_class_name` is not handled in `schedulers/types.cpp`, implement it under `schedulers/` and register it in `types.cpp` and `scheduler.cpp`.
 6. **Generation defaults** — set model defaults in `initialize_generation_config()` from the diffusers pipeline defaults.
 7. **Numerics** — match diffusers exactly: timesteps, sigma schedule, guidance formula, latent scaling/shift factors, latent packing/unpacking, positional ids.
