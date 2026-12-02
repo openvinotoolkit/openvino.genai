@@ -518,7 +518,11 @@ inline std::string compute_numerics_fingerprint(const ov::CompiledModel& compile
         }
     }
     try {
-        fingerprint << "|architecture=" << core.get_property(compiled_model.get_property(ov::execution_devices).at(0), ov::device::architecture);
+        // Every execution device counts: a multi-GPU run computes on each of them.
+        const std::vector<std::string> devices = compiled_model.get_property(ov::execution_devices);
+        for (const std::string& device : devices) {
+            fingerprint << "|architecture=" << core.get_property(device, ov::device::architecture);
+        }
     } catch (const ov::Exception&) {
         // The device does not report its architecture.
     }
