@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <iterator>
 #include <openvino/openvino.hpp>
 #include <optional>
 #include <thread>
@@ -57,6 +58,29 @@ void logits_row_to_logprobs(ov::Tensor& logits, size_t batch_idx) {
     }
 }
 
+float get_no_speech_prob(const ov::Tensor& logits, const ov::genai::WhisperGenerationConfig& config) {
+    const ov::Shape& shape = logits.get_shape();
+    OPENVINO_ASSERT(shape.size() == 3 && shape[0] > 0 && shape[1] > 0 && shape[2] > 0);
+
+    const size_t vocab_size = shape[2];
+    OPENVINO_ASSERT(
+        config.no_timestamps_token_id > 0 && static_cast<uint64_t>(config.no_timestamps_token_id) <= vocab_size,
+        "Whisper no-speech token id, no_timestamps_token_id - 1, is out of the logits vocabulary range: "
+        "no_timestamps_token_id is ",
+        config.no_timestamps_token_id,
+        ".");
+    // Same derivation as Hugging Face WhisperNoSpeechDetection.
+    const size_t no_speech_token_id = static_cast<size_t>(config.no_timestamps_token_id) - 1;
+
+    const float* row = logits.data<const float>();
+    const double max_logit = *std::max_element(row, row + vocab_size);
+    double sum = 0.0;
+    for (size_t i = 0; i < vocab_size; ++i) {
+        sum += std::exp(static_cast<double>(row[i]) - max_logit);
+    }
+    return static_cast<float>(std::exp(static_cast<double>(row[no_speech_token_id]) - max_logit) / sum);
+}
+
 void process_whisper_logits(ov::Tensor logits,
                             const ov::genai::WhisperGenerationConfig& config,
                             const bool return_timestamps,
@@ -95,7 +119,8 @@ std::pair<ov::genai::EncodedResults, bool> decode(const std::shared_ptr<ov::gena
                                                   const bool return_timestamps,
                                                   const ov::genai::WhisperGenerationConfig& config,
                                                   ov::genai::RawPerfMetrics& raw_metrics,
-                                                  ov::genai::WhisperRawPerfMetrics& whisper_raw_metrics) {
+                                                  ov::genai::WhisperRawPerfMetrics& whisper_raw_metrics,
+                                                  float* no_speech_prob) {
     ov::genai::SequenceGroup::Ptr sequence_group =
         std::make_shared<ov::genai::SequenceGroup>(decode_request_id, input_ids, config);
 
@@ -136,8 +161,15 @@ std::pair<ov::genai::EncodedResults, bool> decode(const std::shared_ptr<ov::gena
     // const_cast is safe as ov::Tensor only views the data and doesn't modify it.
     const ov::Tensor input_ids_tensor{ov::element::i64, {1, input_ids.size()}, const_cast<int64_t*>(input_ids.data())};
 
+    std::optional<size_t> sot_position;
+    if (no_speech_prob) {
+        const auto sot = std::find(input_ids.begin(), input_ids.end(), config.decoder_start_token_id);
+        OPENVINO_ASSERT(sot != input_ids.end(), "Whisper decoder prompt has no start-of-transcript token.");
+        sot_position = static_cast<size_t>(std::distance(input_ids.begin(), sot));
+    }
+
     const auto infer_start = std::chrono::steady_clock::now();
-    decoder->start_async(encoder_hidden_state, input_ids_tensor, beam_idx);
+    decoder->start_async(encoder_hidden_state, input_ids_tensor, beam_idx, sot_position);
 
     auto logits = decoder->wait();
     const auto infer_end = std::chrono::steady_clock::now();
@@ -148,6 +180,10 @@ std::pair<ov::genai::EncodedResults, bool> decode(const std::shared_ptr<ov::gena
     raw_metrics.m_batch_sizes.emplace_back(batch_size);
     whisper_raw_metrics.decode_inference_durations.emplace_back(infer_ms);
 
+    if (no_speech_prob) {
+        *no_speech_prob = get_no_speech_prob(logits, config);
+    }
+
     process_whisper_logits(logits, config, return_timestamps, sequence_group->get_running_sequences());
 
     // sample last token only
@@ -157,6 +193,7 @@ std::pair<ov::genai::EncodedResults, bool> decode(const std::shared_ptr<ov::gena
 
     {
         const auto sample_start = std::chrono::steady_clock::now();
+        // The sampler uses the last logits row.
         sampler.sample({sequence_group}, logits);
         raw_metrics.m_sampling_durations.emplace_back(
             ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - sample_start));
@@ -345,6 +382,7 @@ struct AudioState {
     std::vector<int64_t> output_tokens;
     std::vector<ov::genai::Segment> segments;
     std::optional<std::vector<ov::genai::WhisperWordTiming>> words;
+    std::vector<float> no_speech_probs;
 
     bool finished() const noexcept {
         return chunk_offset >= features.n_frames;
@@ -448,6 +486,7 @@ void process_audio_window(const GenerationContext& ctx, AudioState& state) {
                                                             state.sot->tokens,
                                                             state.return_timestamps);
     round_guard.track_request(decode_request_id);
+    float no_speech_prob = 0.0f;
     auto [decoded, cancelled] = decode(ctx.decoder,
                                        prompt,
                                        encoder_hidden_state,
@@ -456,8 +495,12 @@ void process_audio_window(const GenerationContext& ctx, AudioState& state) {
                                        state.return_timestamps,
                                        ctx.config,
                                        perf_metrics.raw_metrics,
-                                       perf_metrics.whisper_raw_metrics);
+                                       perf_metrics.whisper_raw_metrics,
+                                       ctx.config.return_no_speech_prob ? &no_speech_prob : nullptr);
     ctx.decoder->reset_state();
+    if (ctx.config.return_no_speech_prob) {
+        state.no_speech_probs.push_back(no_speech_prob);
+    }
     finalize_audio_window(ctx, state, decoded.tokens[0], cancelled, encoder_hidden_state);
 
     round_guard.dismiss();
@@ -530,6 +573,9 @@ WhisperGenerateResult whisper_generate(const ov::genai::WhisperGenerationConfig&
         result.language = state.sot->language;
     }
     result.words = std::move(state.words);
+    if (config.return_no_speech_prob) {
+        result.no_speech_probs = std::move(state.no_speech_probs);
+    }
 
     // if return_timestamps wasn't enabled by user
     if (!config.return_timestamps) {

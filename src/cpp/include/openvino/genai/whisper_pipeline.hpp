@@ -90,6 +90,9 @@ struct WhisperDecodedResults {
     std::optional<std::vector<WhisperDecodedResultChunk>> chunks = std::nullopt;
     std::optional<std::vector<WhisperWordTiming>> words = std::nullopt;
     WhisperPerfMetrics perf_metrics;
+    // Set when `return_no_speech_prob` is enabled: one entry per processing window, in order. With several
+    // processing windows, entries can't be mapped to `chunks`.
+    std::optional<std::vector<float>> no_speech_probs = std::nullopt;
 
     operator std::string() const {
         std::stringstream ss;

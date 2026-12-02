@@ -604,6 +604,41 @@ For longer audio, the OpenVINO GenAI ASR pipeline automatically handles Whisper 
 
 This happens automatically when you input longer audio files.
 
+#### No-Speech Probability
+
+Set `return_no_speech_prob` to get the no-speech probability of each processing window, as defined by OpenAI Whisper `no_speech_prob`.
+It is the probability the model assigns to its no-speech token at the start-of-transcript position, computed from the raw logits before any token suppression or timestamp rules.
+`WhisperPipeline` returns the values in `no_speech_probs`; `ASRPipeline` returns them in `metadata[0]["no_speech_probs"]`.
+
+- The option is disabled by default. When it is disabled, no value is computed and the result field or metadata entry is absent.
+- Set it with `generate()` or in the generation config. It isn't accepted as a pipeline constructor property.
+- Each processing window returns one value, not one per timestamped segment. Audio up to 30 seconds with `return_timestamps` disabled gets exactly one value. Long-form audio can produce several values. They are in processing window order but can't currently be mapped to individual `chunks`.
+- The value is a model score, not a calibrated probability that the audio is silent. It doesn't reject silence or change the transcription. Applications can combine it with other signals, such as a voice activity detector, to implement their own silence or hallucination safeguards, with thresholds tuned on their own data.
+- Supported by Whisper models on CPU only. Other devices, the static NPU pipeline (`STATIC_PIPELINE=True`), and other `ASRPipeline` models reject the option.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = ov_genai.ASRPipeline(model_path, "CPU")
+
+        result = pipe.generate(raw_speech, return_no_speech_prob=True)
+        print(result.metadata[0]["no_speech_probs"])
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        int main() {
+            ov::genai::ASRPipeline pipe(model_path, "CPU");
+
+            auto result = pipe.generate(raw_speech, ov::genai::return_no_speech_prob(true));
+            for (float no_speech_prob : result.metadata->front().at("no_speech_probs").as<std::vector<float>>()) {
+                std::cout << no_speech_prob << "\n";
+            }
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
 #### Using Initial Prompts and Hotwords
 
 You can improve transcription quality and guide the model's output style by providing initial prompts or hotwords using the following parameters:

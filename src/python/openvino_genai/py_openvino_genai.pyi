@@ -151,6 +151,11 @@ class ASRGenerationConfig(GenerationConfig):
                                 pre-configured ASRForcedAligner.
         :type word_timestamps: bool
     
+        :param return_no_speech_prob: If `true`, metadata[0]["no_speech_probs"] holds the probability of the no-speech token
+                                      at the start-of-transcript position of each processing window, as defined by OpenAI
+                                      Whisper `no_speech_prob`. Whisper models on CPU only.
+        :type return_no_speech_prob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                 Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
@@ -198,6 +203,7 @@ class ASRGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_no_speech_prob: bool
     return_timestamps: bool
     task: str | None
     use_itn: bool
@@ -409,6 +415,11 @@ class ASRPipeline:
                                     For Qwen3-ASR, ASRPipeline must be constructed with a
                                     pre-configured ASRForcedAligner.
             :type word_timestamps: bool
+        
+            :param return_no_speech_prob: If `true`, metadata[0]["no_speech_probs"] holds the probability of the no-speech token
+                                          at the start-of-transcript position of each processing window, as defined by OpenAI
+                                          Whisper `no_speech_prob`. Whisper models on CPU only.
+            :type return_no_speech_prob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                     Each pair represents (layer_index, head_index).
@@ -7432,6 +7443,8 @@ class WhisperDecodedResults:
         language:           detected language for the input audio, e.g. "en".
         perf_metrics:       performance metrics with tpot, ttft, etc. of type ov::genai::WhisperPerfMetrics.
         chunks:             optional chunks of resulting sequences with timestamps
+        no_speech_probs:    set when return_no_speech_prob is enabled: one entry per processing window, in order.
+                            With several processing windows, entries can't be mapped to chunks.
     """
     def __str__(self) -> str:
         ...
@@ -7440,6 +7453,9 @@ class WhisperDecodedResults:
         ...
     @property
     def language(self) -> str:
+        ...
+    @property
+    def no_speech_probs(self) -> list[float] | None:
         ...
     @property
     def perf_metrics(self) -> WhisperPerfMetrics:
@@ -7511,6 +7527,11 @@ class WhisperGenerationConfig(GenerationConfig):
                                 WhisperPipeline("model_path", "CPU", word_timestamps=True);
         :type word_timestamps: bool
     
+        :param return_no_speech_prob: If `true` the pipeline will return `no_speech_probs`: the probability of the no-speech
+                                      token at the start-of-transcript position of each processing window, as defined by
+                                      OpenAI Whisper `no_speech_prob`. Supported on CPU only.
+        :type return_no_speech_prob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
     
@@ -7580,6 +7601,7 @@ class WhisperGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_no_speech_prob: bool
     return_timestamps: bool
     task: str | None
     word_timestamps: bool
@@ -7777,6 +7799,11 @@ class WhisperPipeline:
                                     When enabled word_timestamps=True property should be passed to WhisperPipeline constructor:
                                     WhisperPipeline("model_path", "CPU", word_timestamps=True);
             :type word_timestamps: bool
+        
+            :param return_no_speech_prob: If `true` the pipeline will return `no_speech_probs`: the probability of the no-speech
+                                          token at the start-of-transcript position of each processing window, as defined by
+                                          OpenAI Whisper `no_speech_prob`. Supported on CPU only.
+            :type return_no_speech_prob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
             :type alignment_heads: list[tuple[int, int]]

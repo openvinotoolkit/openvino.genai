@@ -146,6 +146,7 @@ public:
 
         result.language = generate_result.language;
         result.words = generate_result.words;
+        result.no_speech_probs = std::move(generate_result.no_speech_probs);
 
         result.perf_metrics = generate_result.perf_metrics;
         result.perf_metrics.raw_metrics.tokenization_durations.emplace_back(tokenization_duration_microseconds);
