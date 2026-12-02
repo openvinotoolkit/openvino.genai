@@ -770,6 +770,25 @@ TEST(TestBlockManager, EmbeddingDigestCoversEveryValueWhileTheHashSamplesFew) {
     EXPECT_EQ(first_sequence->get_digest(4, 4), same_sequence->get_digest(4, 4));
 }
 
+TEST(TestBlockManager, EmbeddingHashCoversEveryValueWhileADigestLeaseIsAlive) {
+    std::vector<std::vector<float>> first(4, std::vector<float>(200, 1.0f));
+    auto second = first;
+    second[2][1] = 2.0f;
+    ov::genai::PrefixDigestRegistry::Lease lease;
+    auto first_group = create_embedding_sequence_group(first, 44);
+    auto second_group = create_embedding_sequence_group(second, 45);
+    auto same_group = create_embedding_sequence_group(first, 46);
+    auto first_sequence = first_group->get_running_sequences().at(0);
+    auto second_sequence = second_group->get_running_sequences().at(0);
+    auto same_sequence = same_group->get_running_sequences().at(0);
+
+    // The in-process hash no longer lets one image take the digest recorded for another.
+    EXPECT_NE(first_sequence->get_hash(4, 4), second_sequence->get_hash(4, 4));
+    EXPECT_EQ(first_sequence->get_hash(4, 4), same_sequence->get_hash(4, 4));
+    EXPECT_EQ(ov::genai::PrefixDigestRegistry::instance().find(first_sequence->get_hash(4, 4)), first_sequence->get_digest(4, 4));
+    EXPECT_EQ(ov::genai::PrefixDigestRegistry::instance().find(second_sequence->get_hash(4, 4)), second_sequence->get_digest(4, 4));
+}
+
 TEST(TestBlockManager, TemporaryReservationReclaimsOldestCheckpointFirst) {
     for (size_t num_layers : {1u, 2u}) {
         ov::genai::BlockManager manager(4, true, 4, num_layers, 0, true, 4);

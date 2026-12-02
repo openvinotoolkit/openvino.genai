@@ -81,6 +81,8 @@ class Sequence {
     // Digest chain parallel to m_prefix_hashes, filled only while a digest-keyed consumer asks for it.
     std::unordered_map<size_t, std::vector<ContentHash>> m_prefix_digests;
     size_t m_prefix_publication_limit = std::numeric_limits<size_t>::max();
+    // Whether the hash covers every embedding value; fixed at the first hash so a chain never mixes both ways.
+    std::optional<bool> m_exact_embedding_hash;
     std::function<size_t(size_t, size_t)> m_prefix_hash_provider;
     SequenceGroup* m_sequence_group = nullptr;
     static std::mutex m_counter_mutex;
@@ -122,6 +124,7 @@ class Sequence {
         m_prefix_hashes(seq.m_prefix_hashes),
         m_prefix_digests(seq.m_prefix_digests),
         m_prefix_publication_limit(seq.m_prefix_publication_limit),
+        m_exact_embedding_hash(seq.m_exact_embedding_hash),
         m_prefix_hash_provider(seq.m_prefix_hash_provider),
         m_sequence_group(seq.m_sequence_group),
         m_generated_ids_embeds(seq.m_generated_ids_embeds),

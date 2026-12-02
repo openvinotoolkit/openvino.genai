@@ -29,7 +29,7 @@ size_t Sequence::_make_hash(size_t content_length, size_t block_size) {
         content.emplace_back(prefix_hashes[filled_blocks_count - 1]);
     }
 
-    _append_block_content(content, block_start_idx, content_length, /*exact_embeddings=*/false);
+    _append_block_content(content, block_start_idx, content_length, /*exact_embeddings=*/m_exact_embedding_hash.value_or(false));
     const char* data = reinterpret_cast<const char*>(content.data());
     std::size_t size = content.size() * sizeof(content[0]);
     return std::hash<std::string_view>{}(std::string_view(data, size));
@@ -172,6 +172,11 @@ size_t Sequence::get_hash(size_t content_length, size_t block_size) {
     OPENVINO_ASSERT(sequence_group, "Hash computation requires setting of sequence_group ptr.");
     OPENVINO_ASSERT(content_length > 0, "Hash computation requires positive content length");
     OPENVINO_ASSERT(block_size > 0, "Hash computation requires positive block size");
+    if (!m_exact_embedding_hash.has_value()) {
+        // A store that outlives the process keys blocks by the digest, so two embeddings that differ only in values
+        // the sampled hash skips must not share one in-process hash either, or the digest recorded for it is overwritten.
+        m_exact_embedding_hash = PrefixDigestRegistry::enabled();
+    }
     auto& prefix_hashes = m_prefix_hashes[block_size];
     size_t cur_content = block_size * (prefix_hashes.size() + 1);
     while (cur_content <= content_length)
