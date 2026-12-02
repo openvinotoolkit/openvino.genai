@@ -368,8 +368,6 @@ private:
         std::size_t hash = 0;
         // The 128-bit digest behind hash, when known; a plugin store addresses the block by it.
         std::optional<ContentHash> digest;
-        // The prefix chain from block 0 up to this block, probed right before the write. Empty when not tracked.
-        std::vector<PrefixKey> chain;
         std::vector<uint8_t> data;
     };
 
@@ -432,9 +430,6 @@ private:
         QueuedStore queued;
         queued.hash = hash;
         queued.digest = digest_locked(hash);
-        if (m_track_chains) {
-            queued.chain = chain_to_locked(hash);
-        }
         try {
             // Copy the contents out now; the block is handed over for overwriting as soon as this returns.
             queued.data = m_cache_manager.read_block(static_cast<std::size_t>(block_index));
@@ -478,19 +473,32 @@ private:
             }
             std::vector<bool> already_present(batch.size(), false);
             std::vector<bool> stored(batch.size(), false);
+            // The chains of the blocks of one batch overlap, so only the chains no other chain of the batch extends are
+            // probed, once each. They are built here and not when a block is queued, off the block manager's lock.
+            std::vector<std::vector<PrefixKey>> chains_to_probe;
+            if (m_track_chains) {
+                chains_to_probe = maximal_chains_locked(batch);
+            }
 
             lock.unlock();
             {
+                std::unordered_map<std::size_t, bool> in_store;
+                for (const std::vector<PrefixKey>& chain : chains_to_probe) {
+                    announce_prefix_tokens(chain);
+                    // Every write is preceded by a probe of its chain from block 0, so the store can place the block.
+                    const std::vector<bool> present = m_store->has_blocks(chain);
+                    for (std::size_t i = 0; i < chain.size(); ++i) {
+                        in_store[chain[i].hash] = i < present.size() && present[i];
+                    }
+                }
                 std::vector<PrefixKey> keys;
                 std::vector<const std::vector<uint8_t>*> data;
                 std::vector<std::size_t> to_write;
                 for (std::size_t i = 0; i < batch.size(); ++i) {
-                    if (!batch[i]->chain.empty()) {
-                        announce_prefix_tokens(batch[i]->chain);
-                        // Every write is preceded by a probe of its chain from block 0, so the store can place the block.
-                        const std::vector<bool> present = m_store->has_blocks(batch[i]->chain);
+                    if (m_track_chains) {
                         // No index here knows what the store holds, so the probe also tells whether to skip.
-                        already_present[i] = !present.empty() && present.back();
+                        const auto probed = in_store.find(batch[i]->hash);
+                        already_present[i] = probed != in_store.end() && probed->second;
                     }
                     if (!already_present[i]) {
                         to_write.push_back(i);
@@ -527,6 +535,29 @@ private:
             }
             m_drained_cv.notify_all();
         }
+    }
+
+    /// @return The chains of the blocks of @p batch that no other block of the batch lies behind, so that probing them
+    /// covers every block of the batch.
+    std::vector<std::vector<PrefixKey>> maximal_chains_locked(const std::vector<const QueuedStore*>& batch) const {
+        std::unordered_set<std::size_t> ancestors;
+        for (const QueuedStore* queued : batch) {
+            std::size_t current = queued->hash;
+            for (auto link = m_links.find(current); link != m_links.end() && link->second.has_parent; link = m_links.find(current)) {
+                current = link->second.parent;
+                // Whoever is behind this ancestor was walked before, so its own ancestors are known.
+                if (!ancestors.insert(current).second) {
+                    break;
+                }
+            }
+        }
+        std::vector<std::vector<PrefixKey>> chains;
+        for (const QueuedStore* queued : batch) {
+            if (ancestors.find(queued->hash) == ancestors.end()) {
+                chains.push_back(chain_to_locked(queued->hash));
+            }
+        }
+        return chains;
     }
 
     /// @return The chain from block 0 up to @p hash as far as it is known, in order.

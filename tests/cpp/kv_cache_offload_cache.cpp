@@ -818,6 +818,29 @@ TEST(TestKVCacheOffloadCache, AChainLinkThatIsUsedAgainOutlivesTheRingOfLinks) {
     EXPECT_EQ(events, expected);
 }
 
+// The chains of the blocks that wait for the writer overlap, so each is probed once, from its first block.
+TEST(TestKVCacheOffloadCache, TheChainsOfOneBatchAreProbedOnce) {
+    CacheFixture fixture;
+    std::vector<std::string> events;
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/true, events);
+    fixture.fill_block(0, /*seed=*/3);
+
+    offload_cache->on_prefix_link(/*hash=*/11, /*parent_hash=*/0, /*has_parent=*/false);
+    offload_cache->on_prefix_link(/*hash=*/22, /*parent_hash=*/11, /*has_parent=*/true);
+    offload_cache->on_prefix_link(/*hash=*/33, /*parent_hash=*/22, /*has_parent=*/true);
+    offload_cache->on_prefix_link(/*hash=*/44, /*parent_hash=*/33, /*has_parent=*/true);
+    {
+        KVCacheOffloadCache::ScopedReclamationPause pause(*offload_cache);
+        for (const size_t hash : {22, 33, 44}) {
+            offload_cache->on_blocks_overwritten(hash, make_block_set(0));
+        }
+    }
+    offload_cache->flush();
+
+    const std::vector<std::string> expected{"has_blocks 11 22 33 44", "write_block 22", "write_block 33", "write_block 44"};
+    EXPECT_EQ(events, expected);
+}
+
 TEST(TestKVCacheOffloadCache, AStoreThatWantsPrefixTokensGetsThoseKnownForItsChainBeforeEachProbeAndWrite) {
     CacheFixture fixture;
     std::vector<std::string> events;
