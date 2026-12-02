@@ -104,12 +104,14 @@ def test_video_decode_parameters_treat_nan_as_missing_and_preserve_zero(
         return []
 
     monkeypatch.setattr(f"whowhatbench.{evaluator_module}.export_to_video", lambda *_args: None)
-    evaluator._generate_data(None, generate_video, str(tmp_path))
+    result = evaluator._generate_data(None, generate_video, str(tmp_path))
 
     assert [(call["decode_timestep"], call["decode_noise_scale"]) for call in calls] == [
         (0.4, 0.0),
         (0.0, 0.7),
     ]
+    assert result["decode_timestep"].tolist() == [0.4, 0.0]
+    assert result["decode_noise_scale"].tolist() == [0.0, 0.7]
 
 
 @pytest.mark.parametrize("image_column", ["images", "image", None], ids=["images", "image", "image-dir"])
@@ -209,4 +211,87 @@ def test_video_decode_cli_options_reach_generation(
 
     assert evaluator.test_data == dataset_rows
     assert len(calls) == 1
-    assert (calls[0]["decode_timestep"], calls[0]["decode_noise_scale"]) == expected_values
+    if expected_values == (None, None):
+        assert "decode_timestep" not in calls[0]
+        assert "decode_noise_scale" not in calls[0]
+        assert "decode_timestep" not in evaluator.gt_data.columns
+        assert "decode_noise_scale" not in evaluator.gt_data.columns
+    else:
+        assert (calls[0]["decode_timestep"], calls[0]["decode_noise_scale"]) == expected_values
+        assert evaluator.gt_data["decode_timestep"].tolist() == [expected_values[0]]
+        assert evaluator.gt_data["decode_noise_scale"].tolist() == [expected_values[1]]
+
+
+@pytest.mark.parametrize(
+    ("evaluator_class", "evaluator_module", "include_images"),
+    [
+        (Text2VideoEvaluator, "text2video_evaluator", False),
+        (Image2VideoEvaluator, "image2video_evaluator", True),
+    ],
+    ids=["text-to-video", "image-to-video"],
+)
+def test_video_evaluator_preserves_positional_args_and_legacy_callback(
+    monkeypatch, tmp_path, evaluator_class, evaluator_module, include_images
+):
+    calls = []
+
+    if include_images:
+        def legacy_gen_video_fn(
+            model,
+            prompt,
+            image,
+            negative_prompt,
+            num_inference_steps,
+            width,
+            height,
+            num_frames,
+            frame_rate,
+            guidance_scale,
+            guidance_rescale,
+            generator,
+            empty_adapters,
+        ):
+            calls.append((prompt, width, height))
+            return []
+    else:
+        def legacy_gen_video_fn(
+            model,
+            prompt,
+            negative_prompt,
+            num_inference_steps,
+            width,
+            height,
+            num_frames,
+            frame_rate,
+            guidance_scale,
+            guidance_rescale,
+            generator,
+            empty_adapters,
+        ):
+            calls.append((prompt, width, height))
+            return []
+
+    test_data = {"prompt": ["legacy callback"]}
+    if include_images:
+        test_data["images"] = [Image.new("RGB", (32, 32))]
+
+    monkeypatch.setattr("whowhatbench.text2video_evaluator.VideoSimilarity", lambda: None)
+    monkeypatch.setattr(f"whowhatbench.{evaluator_module}.export_to_video", lambda *_args: None)
+
+    # 7th positional argument is crop_prompts (False), not decode_timestep
+    evaluator = evaluator_class(
+        object(),
+        str(tmp_path / "gt.csv"),
+        test_data,
+        "similarity",
+        1,
+        9,
+        False,
+        1,
+        legacy_gen_video_fn,
+    )
+
+    assert evaluator.crop_prompt is False
+    assert evaluator.decode_timestep is None
+    assert evaluator.decode_noise_scale is None
+    assert len(calls) == 1
