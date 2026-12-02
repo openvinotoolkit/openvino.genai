@@ -1832,3 +1832,33 @@ TEST(TestKVCacheOffloadCache, ATieredStoreIgnoresTheEntriesATierLeftOut) {
     EXPECT_EQ(tiered.read_blocks(keys, data), (std::vector<bool>{false, false}));
     EXPECT_EQ(tiered.write_blocks(keys, {&block, &block}), (std::vector<bool>{false, false}));
 }
+
+TEST(TestKVCacheOffloadCache, WarmPrefixCacheReleasesItsChainWhenALaterRoundThrows) {
+    constexpr size_t block_size = 4;
+    constexpr size_t num_blocks = 3;
+    BlockManager block_manager(num_blocks, /*enable_prefix_caching=*/true, block_size, /*num_layers=*/1);
+
+    // One block per round, and the second round fails before it writes into the device cache.
+    struct FailingSource : IExternalPrefixSource {
+        bool contains(size_t) const override { return true; }
+        std::vector<bool> probe(const std::vector<size_t>& chain) override { return std::vector<bool>(chain.size(), true); }
+        bool load_into(size_t, size_t) override { return true; }
+        void prefetch(const std::vector<size_t>&) override {
+            if (++num_prefetches == 2) {
+                throw std::runtime_error("the store is gone");
+            }
+        }
+        size_t max_prefetch_blocks() const override { return 1; }
+        size_t num_prefetches = 0;
+    } source;
+
+    std::vector<int64_t> tokens(num_blocks * block_size + 1);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<int64_t>(i);
+    }
+    auto consumer = make_group(tokens, /*request_id=*/37);
+
+    EXPECT_THROW(block_manager.warm_prefix_cache(consumer, source), std::runtime_error);
+    EXPECT_EQ(source.num_prefetches, 2u);
+    EXPECT_EQ(block_manager.num_free_blocks(), num_blocks) << "the block of the first round must not stay pinned";
+}

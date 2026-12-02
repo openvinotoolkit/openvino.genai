@@ -2906,6 +2906,26 @@ public:
         // Hold every chain block until the walk is over. A warmed block keeps the timestamp it was created
         // with, so releasing it immediately would make it the very next block the allocator overwrites.
         std::vector<BlocksPerLayer> chain;
+        // A round that throws (the source, or the device phase growing the cache) must not leave the chain pinned.
+        struct ChainRelease {
+            BlockManager& manager;
+            std::unique_lock<std::mutex>& lock;
+            std::vector<BlocksPerLayer>& chain;
+            ~ChainRelease() {
+                if (chain.empty()) {
+                    return;
+                }
+                try {
+                    if (!lock.owns_lock()) {
+                        lock.lock();
+                    }
+                    for (const auto& blocks : chain) {
+                        manager.free_cached_blocks(blocks);
+                    }
+                } catch (...) {
+                }
+            }
+        } chain_release{*this, lock, chain};
 
         // Blocks to read ahead for the walk, in chain order, so that they are read in one batch and not one by one.
         const auto note_to_load = [&](std::vector<size_t>& to_load, size_t hash) {
@@ -2998,6 +3018,7 @@ public:
         for (const auto& blocks : chain) {
             free_cached_blocks(blocks);
         }
+        chain.clear();
 
         GENAI_INFO("[KV_TRACE] prefix_warm_from_disk seq=%llu blocks=%zu",
                    static_cast<unsigned long long>(sequence->get_id()),
