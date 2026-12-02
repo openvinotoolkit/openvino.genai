@@ -411,7 +411,7 @@ class RerankingSimilarity:
                 scores_diff = self.MISSING_DOCUMENT_PENALTY
                 if document_idx in prediction_scores:
                     scores_diff = abs(gold_score - prediction_scores[document_idx])
-                per_query_text.append(scores_diff.item())
+                per_query_text.append(float(scores_diff))
 
             metric_per_query.append(per_query_text)
             dist = np.linalg.norm(per_query_text)
