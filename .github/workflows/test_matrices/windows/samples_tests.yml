@@ -1,5 +1,6 @@
 # Test matrix for the Windows genai_samples_tests job.
 # Each entry runs when any of its `components` is affected (has `.test`).
+# Optional `runner` overrides the job's default runner (aks-win-8-cores-16gb-test).
 # Test timed out on Windows. Ticket: 198295
 # - name: LLM
 #   marker: llm and not transformers_lower_v5
