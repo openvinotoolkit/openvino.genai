@@ -141,6 +141,10 @@
 #define OV_KVCACHE_STORE_ABI_MAJOR 1
 #define OV_KVCACHE_STORE_ABI_MINOR 3
 
+/// The value a plugin reports in OvKVCacheStoreModuleInfo::sdk_build_fingerprint. The host compares it byte-wise, so a
+/// plugin built against this header just uses the macro.
+#define OV_KVCACHE_STORE_SDK_FINGERPRINT "ov-genai-kvcache-store-abi"
+
 /// The plugin module's single C discovery entry symbol.
 #define OV_KVCACHE_STORE_ENTRY_SYMBOL "ov_pipeline_query_kvcache_store_providers"
 
@@ -623,7 +627,7 @@ typedef struct OvKVCacheStoreProviderDescriptor {
 typedef struct OvKVCacheStoreModuleInfo {
     uint32_t abi_major;                 ///< must == host MAJOR, else rejected
     uint32_t abi_minor;                 ///< must be <= host MINOR, else rejected
-    const char* sdk_build_fingerprint;  ///< must equal the host SDK fingerprint byte-wise
+    const char* sdk_build_fingerprint;  ///< must equal OV_KVCACHE_STORE_SDK_FINGERPRINT byte-wise
     const char* module_name;
     const char* module_version;
     uint32_t provider_count;

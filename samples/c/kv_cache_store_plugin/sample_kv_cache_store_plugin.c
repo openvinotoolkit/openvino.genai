@@ -1312,17 +1312,10 @@ static const OvKVCacheStoreProviderDescriptor* get_provider(uint32_t index) {
  * Module descriptor and the single exported entry point
  * ----------------------------------------------------------------------- */
 
-/* A real plugin build must set this to match the SDK/ABI build it was compiled against; the host
- * rejects any mismatch rather than risk loading a plugin built for an incompatible layout. There
- * is no public, stable value to hardcode here - a vendor obtains the correct fingerprint from the
- * host SDK release they target. The literal below only matches this repository's own dev builds,
- * which is why this sample can successfully load against the in-tree test host. */
-#define SAMPLE_SDK_BUILD_FINGERPRINT "ov-genai-kvcache-store-abi-dev"
-
 static const OvKVCacheStoreModuleInfo g_module_info = {
     OV_KVCACHE_STORE_ABI_MAJOR,
     OV_KVCACHE_STORE_ABI_MINOR,
-    SAMPLE_SDK_BUILD_FINGERPRINT,
+    OV_KVCACHE_STORE_SDK_FINGERPRINT,
     "sample-kv-cache-store-plugin",
     "1.0",
     3,

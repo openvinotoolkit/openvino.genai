@@ -25,7 +25,6 @@
 #endif
 
 #include "continuous_batching/cache/abi_kv_cache_store.hpp"
-#include "continuous_batching/cache/abi_sdk_fingerprint.hpp"
 #include "continuous_batching/cache/default_file_store.hpp"
 #include "content_hash.hpp"
 #include "logger.hpp"
@@ -88,7 +87,7 @@ bool handshake_ok(const std::string& library_path, const OvKVCacheStoreModuleInf
                    static_cast<uint32_t>(OV_KVCACHE_STORE_ABI_MINOR));
         return false;
     }
-    if (info.sdk_build_fingerprint == nullptr || std::strcmp(info.sdk_build_fingerprint, get_host_sdk_build_fingerprint()) != 0) {
+    if (info.sdk_build_fingerprint == nullptr || std::strcmp(info.sdk_build_fingerprint, OV_KVCACHE_STORE_SDK_FINGERPRINT) != 0) {
         GENAI_WARN("KV cache store plugin '%s' SDK build fingerprint does not match the host", library_path.c_str());
         return false;
     }

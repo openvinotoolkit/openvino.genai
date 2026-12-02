@@ -14,7 +14,6 @@
 #include <unordered_map>
 #include <utility>
 
-#include "continuous_batching/cache/abi_sdk_fingerprint.hpp"
 #include "continuous_batching/cache/default_file_store.hpp"
 #include "continuous_batching/cache/offload_settings.hpp"
 
@@ -407,7 +406,7 @@ const OvKVCacheStoreProviderDescriptor* get_provider(uint32_t index) {
 const OvKVCacheStoreModuleInfo g_module_info = {
     OV_KVCACHE_STORE_ABI_MAJOR,
     OV_KVCACHE_STORE_ABI_MINOR,
-    get_host_sdk_build_fingerprint(),
+    OV_KVCACHE_STORE_SDK_FINGERPRINT,
     "ov-genai-file-store",
     "1.0",
     1,
