@@ -120,6 +120,8 @@ auto cache_offload_config_docstring = R"(
     The built-in host DRAM tier is not implemented yet: dram_cache_capacity_gb is only honored by a plugin that
     advertises OV_KVCACHE_CAP_DRAM_TIER, and is otherwise ignored with a warning when an SSD tier is configured.
 
+    The properties plugin and SchedulerConfig.cache_offload return a copy: assign the edited copy back to change them.
+
     Parameters:
     :param write_policy: when blocks are written to the store: ON_EVICT (default) writes the blocks that are about to be
         overwritten in device memory, WRITE_THROUGH also writes every block right after the forward pass that completed it.
@@ -543,16 +545,13 @@ void init_continuous_batching_pipeline(py::module_& m) {
             .def_readwrite("ssd_cache_capacity_gb", &CacheOffloadConfig::ssd_cache_capacity_gb)
             .def_readwrite("kv_cache_dir", &CacheOffloadConfig::kv_cache_dir)
             .def_readwrite("reuse_ssd_cache", &CacheOffloadConfig::reuse_ssd_cache)
-            // An optional member is exposed through a reference to the member, not a copy, so that
-            // `config.plugin.library_path = ...` changes the config.
+            // A copy, not a reference into the optional: a reference would dangle once the member is reset. Edit the
+            // copy and assign it back, `config.plugin = edited`.
             .def_property("plugin",
-                          [](CacheOffloadConfig& self) -> CacheStorePluginConfig* {
-                              return self.plugin.has_value() ? &*self.plugin : nullptr;
-                          },
+                          [](const CacheOffloadConfig& self) { return self.plugin; },
                           [](CacheOffloadConfig& self, const std::optional<CacheStorePluginConfig>& plugin) {
                               self.plugin = plugin;
-                          },
-                          py::return_value_policy::reference_internal)
+                          })
             .def("validate", &CacheOffloadConfig::validate)
             .def("to_string", &CacheOffloadConfig::to_string);
 
@@ -570,16 +569,13 @@ void init_continuous_batching_pipeline(py::module_& m) {
         .def_readwrite("cache_eviction_config", &SchedulerConfig::cache_eviction_config)
         .def_readwrite("use_sparse_attention", &SchedulerConfig::use_sparse_attention)
         .def_readwrite("sparse_attention_config", &SchedulerConfig::sparse_attention_config)
-        // An optional member is exposed through a reference to the member, not a copy, so that
-        // `scheduler_config.cache_offload.ssd_cache_capacity_gb = 8` changes the config.
+        // A copy, not a reference into the optional: a reference would dangle once the member is reset. Edit the
+        // copy and assign it back, `scheduler_config.cache_offload = edited`.
         .def_property("cache_offload",
-                      [](SchedulerConfig& self) -> CacheOffloadConfig* {
-                          return self.cache_offload.has_value() ? &*self.cache_offload : nullptr;
-                      },
+                      [](const SchedulerConfig& self) { return self.cache_offload; },
                       [](SchedulerConfig& self, const std::optional<CacheOffloadConfig>& cache_offload) {
                           self.cache_offload = cache_offload;
-                      },
-                      py::return_value_policy::reference_internal)
+                      })
         .def("to_string", &SchedulerConfig::to_string);
 
     py::class_<PipelineMetrics>(m, "PipelineMetrics", pipeline_metrics_docstring)

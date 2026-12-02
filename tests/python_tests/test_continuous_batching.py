@@ -252,20 +252,38 @@ def test_cache_offload_config_keyword_construction_and_assignment(tmp_path: Path
     assert scheduler_config.cache_offload is None
 
 
-def test_cache_offload_members_are_edited_in_place(tmp_path: Path):
+def test_cache_offload_members_are_copies_that_are_assigned_back(tmp_path: Path):
     scheduler_config = SchedulerConfig()
     scheduler_config.cache_offload = CacheOffloadConfig(ssd_cache_capacity_gb=1, kv_cache_dir=str(tmp_path))
 
-    # The getters return references to the members, so an assignment through them changes the config.
+    # The getters return copies, so an assignment through them does not change the config.
     scheduler_config.cache_offload.ssd_cache_capacity_gb = 8
-    assert scheduler_config.cache_offload.ssd_cache_capacity_gb == 8
+    assert scheduler_config.cache_offload.ssd_cache_capacity_gb == 1
 
-    scheduler_config.cache_offload.plugin = CacheStorePluginConfig(library_path="plugin.dll")
-    scheduler_config.cache_offload.plugin.timeout_ms = 500
-    assert scheduler_config.cache_offload.plugin.timeout_ms == 500
+    edited = scheduler_config.cache_offload
+    edited.ssd_cache_capacity_gb = 8
+    edited.plugin = CacheStorePluginConfig(library_path="plugin.dll")
+    scheduler_config.cache_offload = edited
+    assert scheduler_config.cache_offload.ssd_cache_capacity_gb == 8
+    assert scheduler_config.cache_offload.plugin.library_path == "plugin.dll"
 
     scheduler_config.cache_offload.plugin = None
-    assert scheduler_config.cache_offload.plugin is None
+    assert scheduler_config.cache_offload.plugin is not None
+
+
+def test_cache_offload_member_outlives_the_reset_of_its_parent_member(tmp_path: Path):
+    config = CacheOffloadConfig(
+        ssd_cache_capacity_gb=1, kv_cache_dir=str(tmp_path), plugin=CacheStorePluginConfig(library_path="plugin.dll")
+    )
+    scheduler_config = SchedulerConfig()
+    scheduler_config.cache_offload = config
+
+    plugin = config.plugin
+    offload = scheduler_config.cache_offload
+    config.plugin = None
+    scheduler_config.cache_offload = None
+    assert plugin.library_path == "plugin.dll"
+    assert offload.ssd_cache_capacity_gb == 1
 
 
 @pytest.mark.parametrize(
