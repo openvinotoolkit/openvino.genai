@@ -322,7 +322,7 @@ public:
         for (auto& [type, block_mgr] : m_block_managers) {
             const size_t requested_blocks = block_mgr->get_total_block_count();
             if (m_cache_managers.at(type)->get_num_allocated_blocks() < requested_blocks) {
-                GENAI_INFO("[KV_TRACE] allocate_cache_if_needed type=%d blocks=%zu free_blocks=%zu",
+                GENAI_DEBUG("[KV_TRACE] allocate_cache_if_needed type=%d blocks=%zu free_blocks=%zu",
                            static_cast<int>(type),
                            requested_blocks,
                            block_mgr->num_free_blocks());
@@ -337,7 +337,7 @@ public:
 
     void copy_blocks(const std::map<CacheType, std::map<size_t, std::list<size_t>>>& per_type_copy_map) {
         for (const auto& [type, copy_map] : per_type_copy_map) {
-            GENAI_INFO("[KV_TRACE] copy_blocks type=%d source_blocks=%zu",
+            GENAI_DEBUG("[KV_TRACE] copy_blocks type=%d source_blocks=%zu",
                        static_cast<int>(type),
                        copy_map.size());
             m_cache_managers.at(type)->copy_blocks(copy_map);

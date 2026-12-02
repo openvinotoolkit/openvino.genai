@@ -825,7 +825,7 @@ public:
     BlocksPerLayer get_cached_block(size_t hash, std::map<uint64_t, BlocksPerLayer>& cached_blocks) {
         auto blocks_for_all_layers = m_overwriteable_blocks.get_block_to_restore(hash);
         if (!blocks_for_all_layers.empty()) {
-            GENAI_INFO("[KV_TRACE] prefix_restore hash=%zu source=overwriteable blocks=%zu",
+            GENAI_DEBUG("[KV_TRACE] prefix_restore hash=%zu source=overwriteable blocks=%zu",
                        hash,
                        blocks_for_all_layers.size());
             // use cached block from internal store
@@ -839,7 +839,7 @@ public:
             for (auto& block_ptr : cached_blocks[hash]) {
                 block_ptr->increment();
             }
-            GENAI_INFO("[KV_TRACE] prefix_restore hash=%zu source=active blocks=%zu",
+            GENAI_DEBUG("[KV_TRACE] prefix_restore hash=%zu source=active blocks=%zu",
                        hash,
                        blocks_for_all_layers.size());
             return blocks_for_all_layers;
@@ -3570,7 +3570,7 @@ private:
         OPENVINO_ASSERT(num_blocks > 0 && can_allocate_blocks(num_blocks));
 
         auto sequence_id = sequence->get_id();
-        GENAI_INFO("[KV_TRACE] logical_allocate seq=%llu blocks=%zu prompt=%zu prefix=%s free_before=%zu",
+        GENAI_DEBUG("[KV_TRACE] logical_allocate seq=%llu blocks=%zu prompt=%zu prefix=%s free_before=%zu",
                    static_cast<unsigned long long>(sequence_id),
                    num_blocks,
                    prompt_size,
@@ -3665,7 +3665,7 @@ private:
                 set_empty_linear_attention_live_state(sequence_id, live_rows);
             }
         }
-        GENAI_INFO("[KV_TRACE] logical_allocate_done seq=%llu table_blocks=%zu free_after=%zu",
+        GENAI_DEBUG("[KV_TRACE] logical_allocate_done seq=%llu table_blocks=%zu free_after=%zu",
                    static_cast<unsigned long long>(sequence_id),
                    m_block_table[sequence_id][0].size(),
                    num_free_blocks());

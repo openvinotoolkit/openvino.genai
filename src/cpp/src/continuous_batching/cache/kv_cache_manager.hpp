@@ -263,7 +263,7 @@ public:
         if (m_num_allocated_kv_blocks >= num_kv_blocks) {
             return;
         }
-        GENAI_INFO("[KV_TRACE] allocate_physical_cache old_blocks=%zu new_blocks=%zu layers=%zu",
+        GENAI_DEBUG("[KV_TRACE] allocate_physical_cache old_blocks=%zu new_blocks=%zu layers=%zu",
                    m_num_allocated_kv_blocks,
                    num_kv_blocks,
                    m_num_layers);
@@ -397,7 +397,7 @@ public:
         OPENVINO_ASSERT(block_id < m_num_allocated_kv_blocks, "Invalid KV cache block ID ", block_id);
 
         const KVCacheDiskLayout layout = get_block_layout();
-        GENAI_INFO("[KV_TRACE] KVCacheManager read_block physical_block=%zu bytes=%zu device=%s remote=%s",
+        GENAI_DEBUG("[KV_TRACE] KVCacheManager read_block physical_block=%zu bytes=%zu device=%s remote=%s",
                    block_id,
                    layout.get_slot_size(),
                    m_device.c_str(),
@@ -419,7 +419,7 @@ public:
         OPENVINO_ASSERT(block_data.size() == layout.get_slot_size(),
                         "Unexpected KV cache block byte size: got ", block_data.size(),
                         ", expected ", layout.get_slot_size());
-                GENAI_INFO("[KV_TRACE] KVCacheManager write_block physical_block=%zu bytes=%zu device=%s remote=%s",
+                GENAI_DEBUG("[KV_TRACE] KVCacheManager write_block physical_block=%zu bytes=%zu device=%s remote=%s",
                        block_id,
                        block_data.size(),
                        m_device.c_str(),
@@ -567,7 +567,7 @@ public:
             }
         }
         if (copied_blocks > 0) {
-            GENAI_INFO("[KV_TRACE] copy_physical_blocks count=%zu allocated_blocks=%zu",
+            GENAI_DEBUG("[KV_TRACE] copy_physical_blocks count=%zu allocated_blocks=%zu",
                        copied_blocks,
                        m_num_allocated_kv_blocks);
         }

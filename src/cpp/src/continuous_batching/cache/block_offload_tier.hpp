@@ -29,24 +29,6 @@
 
 namespace ov::genai {
 
-namespace offload_tier_detail {
-// TEMPORARY diagnostics helper, to be removed once the GPU cost breakdown is settled.
-class ScopedTimer {
-public:
-    explicit ScopedTimer(std::size_t& accumulator_us)
-        : m_accumulator_us(accumulator_us), m_started(std::chrono::steady_clock::now()) {}
-
-    ~ScopedTimer() {
-        m_accumulator_us += static_cast<std::size_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - m_started).count());
-    }
-
-private:
-    std::size_t& m_accumulator_us;
-    std::chrono::steady_clock::time_point m_started;
-};
-}  // namespace offload_tier_detail
-
 /// Text an instantiation's traces and diagnostics use; specialized for KVCacheManager and
 /// LinearAttentionCacheManager below so the two offload paths read exactly as they did before
 /// they shared one implementation.
@@ -84,11 +66,6 @@ public:
         std::size_t num_loaded = 0;
         std::size_t num_failed = 0;
         std::size_t num_dropped_no_buffer = 0;
-        // TEMPORARY diagnostics, to be removed once the GPU cost breakdown is settled.
-        std::size_t store_read_us = 0;
-        std::size_t store_write_us = 0;
-        std::size_t load_disk_us = 0;
-        std::size_t load_write_us = 0;
     };
 
     /**
@@ -146,16 +123,6 @@ public:
         if (m_writer.joinable()) {
             m_writer.join();
         }
-        // TEMPORARY diagnostics, to be removed once the GPU cost breakdown is settled.
-        GENAI_INFO("[KV_TRACE] %s stored=%zu loaded=%zu store_read=%zu us store_write=%zu us "
-                   "load_disk=%zu us load_write=%zu us",
-                   Traits::kCostTrace,
-                   m_statistics.num_stored,
-                   m_statistics.num_loaded,
-                   m_statistics.store_read_us,
-                   m_statistics.store_write_us,
-                   m_statistics.load_disk_us,
-                   m_statistics.load_write_us);
     }
 
     BlockOffloadTier(const BlockOffloadTier&) = delete;
@@ -261,37 +228,27 @@ public:
                 // Still on its way to disk, so the staging copy is the closest source. Copied out now, under
                 // the lock, since the writer thread could pop this entry as soon as the lock below is released.
                 staging = queued->data;
-                GENAI_INFO("[KV_TRACE] %s load hash=%zu source=staging physical_block=%zu", Traits::kClassName, hash, block_index);
+                GENAI_DEBUG("%s load hash=%zu source=staging physical_block=%zu", Traits::kClassName, hash, block_index);
                 // The device write is not a plugin call, but releasing the lock for it too keeps this path
                 // consistent with the disk path below and matches the ABI's "no host lock held" contract.
-                const auto started = std::chrono::steady_clock::now();
                 lock.unlock();
                 m_cache_manager.write_block(block_index, staging);
-                const auto write_us = static_cast<std::size_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started)
-                        .count());
                 lock.lock();
-                m_statistics.load_write_us += write_us;
             } else {
                 // Callers hold the block manager lock, so the store is not read here: only prefetch() reads it,
                 // without any host lock. A block it did not bring (over its memory budget, or lost) is a miss.
                 const auto prefetched = m_prefetched.find(hash);
                 if (prefetched == m_prefetched.end()) {
-                    GENAI_INFO("[KV_TRACE] %s load hash=%zu source=none (not prefetched)", Traits::kClassName, hash);
+                    GENAI_DEBUG("%s load hash=%zu source=none (not prefetched)", Traits::kClassName, hash);
                     return false;
                 }
                 staging = std::move(prefetched->second);
                 m_prefetched.erase(prefetched);
-                GENAI_INFO("[KV_TRACE] %s load hash=%zu source=disk physical_block=%zu", Traits::kClassName, hash, block_index);
+                GENAI_DEBUG("%s load hash=%zu source=disk physical_block=%zu", Traits::kClassName, hash, block_index);
 
-                const auto started = std::chrono::steady_clock::now();
                 lock.unlock();
                 m_cache_manager.write_block(block_index, staging);
-                const auto write_us = static_cast<std::size_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started)
-                        .count());
                 lock.lock();
-                m_statistics.load_write_us += write_us;
             }
         } catch (const std::exception& error) {
             GENAI_WARN("%s load failed for hash %zu: %s", Traits::kKind, hash, error.what());
@@ -304,8 +261,6 @@ public:
         }
 
         ++m_statistics.num_loaded;
-        // TEMPORARY diagnostics, to be removed once the GPU cost breakdown is settled.
-        GENAI_INFO("[KV_TRACE] %s index=%zu", Traits::kLoadBlockTrace, block_index);
         return true;
     }
 
@@ -333,14 +288,10 @@ public:
         }
 
         std::vector<std::vector<uint8_t>> data;
-        const auto started = std::chrono::steady_clock::now();
         // A block the store failed to read is reported as not found, and load_into reports it as a miss.
         const std::vector<bool> found = m_store->read_blocks(wanted_keys, data);
-        const auto read_us = static_cast<std::size_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
 
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_statistics.load_disk_us += read_us;
         for (std::size_t i = 0; i < wanted.size(); ++i) {
             if (i < found.size() && i < data.size() && found[i]) {
                 m_prefetched.emplace(wanted[i], std::move(data[i]));
@@ -480,7 +431,6 @@ private:
         }
         try {
             // Copy the contents out now; the block is handed over for overwriting as soon as this returns.
-            offload_tier_detail::ScopedTimer timer(m_statistics.store_read_us);
             queued.data = m_cache_manager.read_block(static_cast<std::size_t>(block_index));
         } catch (const std::exception& error) {
             GENAI_WARN("%s store failed for hash %zu: %s", Traits::kKind, hash, error.what());
@@ -489,7 +439,7 @@ private:
         }
 
         m_queued_stores.push_back(std::move(queued));
-        GENAI_INFO("[KV_TRACE] %s queue_store hash=%zu physical_block=%d queued=%zu reason=%s",
+        GENAI_DEBUG("%s queue_store hash=%zu physical_block=%d queued=%zu reason=%s",
                    Traits::kClassName,
                    hash,
                    block_index,
@@ -523,7 +473,6 @@ private:
             std::vector<bool> already_present(batch.size(), false);
             std::vector<bool> stored(batch.size(), false);
 
-            const auto write_started = std::chrono::steady_clock::now();
             lock.unlock();
             {
                 std::vector<PrefixKey> keys;
@@ -555,13 +504,7 @@ private:
                     }
                 }
             }
-            // Stop the clock before re-taking the mutex, so lock contention is not counted as write time.
-            const auto write_us = static_cast<std::size_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - write_started)
-                    .count());
             lock.lock();
-            // Accumulated only under the mutex, which get_statistics() also takes.
-            m_statistics.store_write_us += write_us;
 
             for (std::size_t i = 0; i < batch.size(); ++i) {
                 const std::size_t hash = m_queued_stores.front().hash;
@@ -671,16 +614,12 @@ template <>
 struct BlockOffloadTierTraits<KVCacheManager> {
     static constexpr const char* kKind = "KV cache offload";
     static constexpr const char* kClassName = "KVCacheOffloadCache";
-    static constexpr const char* kCostTrace = "offload_cost";
-    static constexpr const char* kLoadBlockTrace = "offload_load_block";
 };
 
 template <>
 struct BlockOffloadTierTraits<LinearAttentionCacheManager> {
     static constexpr const char* kKind = "Linear attention cache offload";
     static constexpr const char* kClassName = "LinearAttentionOffloadCache";
-    static constexpr const char* kCostTrace = "la_offload_cost";
-    static constexpr const char* kLoadBlockTrace = "la_offload_load_block";
 };
 
 }  // namespace ov::genai
