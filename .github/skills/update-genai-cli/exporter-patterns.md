@@ -1,78 +1,92 @@
-# genai-cli Exporter Patterns and Pitfalls
+# genai-cli Exporter Patterns
 
-Patterns the native exporters rely on. Each one fixed a real issue in molmo2 or flashvsr. The OpenVINO transformations
-mentioned live in `openvino/src/common/transformations/` and in the plugins.
+Patterns for native exporters. Most come from molmo2 (`exporters/molmo2/export.py`) or from knowledge carried over from
+optimum-intel exports. OpenVINO transformations are in `openvino/src/common/transformations`.
 
 ## torch.export
 
-- Use `common.torch_export`. It runs non-strict export and picks the right API for the torch version.
-  `convert_exported_program` lowers with an empty decomposition table, so `scaled_dot_product_attention` stays intact
-  for the OpenVINO fusions.
-- **Example sizes ≥ 2 for every dynamic dim**, derived dims included (`2 * frames`, `T - 1`). A size-1 example is
-  specialised to a constant.
-- Avoid slices whose size depends on a symbol, such as `x[:-1]` or `cache[:, :, -keep:]`: they add guards or fail. Use
-  `cat([mem, x])[:T]` instead, or return the full tensor and add the `Slice` to the converted `ov.Model`.
-- Mark every dim the pipeline varies as `Dim.DYNAMIC`: batch, sequence, past length, number of crops/frames, and
-  pooling windows that differ between images and video.
-- Keep head counts and head dims as literals in `view`/`reshape`. A `-1` there leaves the head dim dynamic in the IR,
-  and then the GPU plugin neither fuses RoPE nor computes GQA attention correctly, and SDPA→PagedAttention fails.
+- Use `common.torch_export` and `common.convert_exported_program`. The latter lowers with an empty decomposition table,
+  so `scaled_dot_product_attention` stays one operation, and it has no argument for extensions: with a custom
+  operation call `ov.convert_model(ep, extension=[...])` directly and set the port names yourself.
+- Example sizes of every dynamic dim must be at least 2, derived dims included. A size-1 example is specialised.
+- Avoid slices whose size depends on a symbol, such as `x[:-1]`: they add guards. Use `cat([mem, x])[:T]`, or add the
+  `Slice` to the converted `ov.Model`.
+- `Dim.DYNAMIC` for every dim the pipeline varies: batch, sequence, past length, number of crops or frames.
+- Head counts, head dims and state sizes are literals, never `-1`. A dynamic head dim breaks RoPE and SDPA fusion and
+  SDPAToPagedAttention, and it breaks GenAI cache detection (below).
 
-## Rewrite blocks into the canonical HF form
+## Canonical forms
 
-When the checkpoint's modeling code differs from the standard transformers layout, patch the modules before export (see
-`_patch_text_model_for_export` in molmo2). Keep the math identical:
+These are the forms OpenVINO fuses. Keep the math identical. When an export fails, patch the exact class the traceback
+names, not a similar one.
 
-- Split fused QKV and gate/up projections into separate `nn.Linear` layers. Use weight views, so no copy is made.
-- Write plain RMSNorm: cast to f32, `x * rsqrt(mean(x²) + eps)`, cast back, then multiply by the weight. Remove
-  autocast regions.
-- Write rotate-half RoPE and call `F.scaled_dot_product_attention` directly, with `repeat_kv` for GQA.
-- Compute RoPE cos/sin in the HF MatMul form: `inv_freq_expanded @ position_ids_expanded.float()`. Only that form keeps
-  the angles in f32 on GPU. A broadcast multiply of positions by frequencies is computed in f16 there, and is wrong past
-  a few hundred tokens. Precompute frequency tables in Python, so that `theta ** x` never appears in the graph.
+- **QKV and gate/up** projections are separate `nn.Linear` layers. Use row views of the fused weight (no copy).
+- **RMSNorm**: f32, `x * rsqrt(mean(x**2) + eps)`, cast back. No autocast regions.
+- **RoPE**: precompute the tables as constants. The angles of an in-graph RoPE use the HF form
+  `inv_freq_expanded @ position_ids_expanded.float()`, which keeps f32 on GPU. Never leave `theta ** x` or f64
+  operations in the graph. `longrope` needs a traceable rope switch.
+- **SDPA**: call `F.scaled_dot_product_attention` directly, with `repeat_kv` for GQA. Mask fill values: use
+  `torch.finfo(torch.float16).min`.
+- **MoE**: a loop `for expert: if mask.any()` fails with `GuardOnDataDependentSymNode`. Vectorize it: experts stored
+  `[experts, out, in]`, gate and up as separate parameters, `x.repeat(E, 1).view(E, -1, h)`,
+  `bmm(x, weight.transpose(1, 2))`, dense routing via `scatter`, `* routing`, `.sum(0)`. Only this form fused to
+  GatherMatmul on CPU. `unsqueeze(0).expand(E, -1, -1)` and `[experts, in, out]` weights gave the same numbers without
+  fusing. Check that `ConvertTiledMoeBlockToGatherMatmuls` and `RoPEFusion` fired by looking at the compiled model.
 
-## Stateful models and PagedAttention
+## Stateful models
 
-- KV-cache decoders: name the inputs `past_key_values.<i>.key/value` and the outputs `present.<i>.key/value`, then call
-  `make_stateful`. GenAI always feeds `beam_idx`.
-- Build masks and positions inside the model from `attention_mask`, `past_len = past_key.shape[-2]` and
-  `arange(past_len, past_len + seq_len)`. These are the forms SDPAToPagedAttention recognises. Give each RoPE table
-  its own `arange`.
-- Special attention, such as bidirectional attention between image tokens, also goes into the in-model mask. Check
-  that PagedAttention reproduces it, or document where it does not (molmo2 PA: contiguous image spans only).
-- Other states (conv memories, streaming caches): call `apply_make_stateful_transformation`, then set each `ReadValue`
-  initialiser to a zero `Broadcast` whose shape comes from the model inputs (see flashvsr `_make_stateful`). The
-  pipeline resets the states per request or video.
+- Name the cache inputs `past_key_values.<i>.key/value` and outputs `present.<i>.key/value`, then call `make_stateful`.
+  It pairs them by order, expects `inputs_embeds` to be the first input when there is no `input_ids`, and takes a
+  `batch_dim` for caches with the batch on another axis (chatglm: axis 1).
+- `utils.cpp:get_cache_types` classifies a state by its `ReadValue` init shape:
+
+  | Init shape | State |
+  | ---------- | ----- |
+  | rank 4, one dynamic dim (batch), one zero dim (sequence) | KV cache |
+  | rank 3, one dynamic dim | conv state |
+  | rank 4, one dynamic dim, no zero dim | SSM state |
+
+  So heads, head dim and state sizes must be static, and `make_stateful` sets exactly such initialisers.
+- Cross-attention KV of encoder-decoders is not an input: it becomes a state computed from `encoder_hidden_states`
+  (optimum-intel does that; `make_stateful` does not).
+- Build masks and positions inside the model from `attention_mask` and `past_len + arange(seq_len)`: those are the forms
+  SDPAToPagedAttention recognises. Give each RoPE table its own `arange`.
+- Special attention (bidirectional image tokens) also goes into the in-model mask. Check that PagedAttention reproduces
+  it, or document where it does not.
+- For other states call `apply_make_stateful_transformation`, and set each `ReadValue` initialiser to a zero `Broadcast`
+  whose shape comes from the model inputs. The pipeline resets states per request.
+
+## Compression
+
+- `--weight-format int4` without other options uses group size 128 with the `ignore` fallback: nodes whose size is not
+  divisible stay uncompressed. Tiny models need a smaller `--group-size`.
+- If int8/int4 fails, run an NNCF smoke test on a trivial MatMul before blaming the model.
+- A bf16 checkpoint exported with `--weight-format fp16` is lossy. Compare with fp32 first.
+
+## Diffusers and audio
+
+- `num_frames = k * temporal_compression + 1`. Other sizes are silently floored, so check the sizes of the reference.
+- Use a fresh `torch.Generator` per call, and compare defaults that add guidance passes between versions.
+- Validate audio outputs as well as images: length, sample rate and amplitude.
+- Zero-init and dead branches must run in a test: more layers than a layer-type pattern period, sparse budgets below the
+  prompt length, MoE offsets, more than one latent frame, block indices used by guidance inside the model.
 
 ## Custom operations
 
-- Wrap the region in `torch.library.custom_op("ns::name")` with a reference implementation. It reaches FX as
-  `ns.name.default`.
-- Convert it with `ConversionExtension("ns.name.default", fn)` passed to `ov.convert_model(..., extension=[...])`. In
-  `fn`, `context.get_input(i)` returns a tensor or SymInt as an OpenVINO output, and
-  `context.get_values_from_const_input(i, None, int)` returns an int constant. Emit opset ops there, for example
-  opset17 `SparseAttentionIndexer` + `SparseAttention` in flashvsr.
-- Use this when the PyTorch form cannot be traced efficiently, or when a dedicated OpenVINO op exists.
-
-## Weights and memory
-
-- Load in fp32. A bf16 checkpoint exported with `--weight-format fp16` is lossy. Compare against fp32 first.
-- Convert, compress and save one submodel at a time. `del` the exported program and the torch modules, then
-  `gc.collect()`.
-- Compress the main model from a saved fp32 IR read back with `ov.Core().read_model`, so the weights are memory-mapped.
-- Defaults follow optimum-cli. Without `--weight-format`, submodels over 1B weights get int8_asym. Data-aware options
-  (`--dataset`, `--quant-mode`), `--disable-stateful` and `--model-kwargs` are rejected by `NativeExporter.validate_args`.
+Wrap the region in `torch.library.custom_op("ns::name")`, convert it with `ConversionExtension("ns.name.default", fn)`,
+and emit opset ops in `fn`. `context.get_input(i)` is an OpenVINO output, and
+`context.get_values_from_const_input(i, None, int)` an int constant.
 
 ## Debugging divergences
 
-| Symptom                                        | Look at first                                                           |
-| ---------------------------------------------- | ----------------------------------------------------------------------- |
-| Prefill matches, decode diverges               | Mask/position built from the wrong length; shared dim symbols; state init |
-| CPU matches, GPU noisy                         | f64 ops or f16 RoPE angles in the IR; constants overflowing f16          |
-| Long context wrong on GPU only                 | RoPE not in MatMul form; positions not converted from int                |
-| SDPA matches, PA drifts                        | Positions/mask not in the recognised forms; shared `arange` across tables |
-| Text slightly differs only with images         | Preprocessing (resize mode, crop rounding) rather than the graph         |
-| Export fails with guards                       | Size-1 examples, symbolic slices, data-dependent Python control flow     |
+| Symptom | Look at first |
+| ------- | ------------- |
+| Prefill matches, decode diverges | mask or position from the wrong length; state init |
+| CPU matches, GPU noisy | f64 ops, f16 RoPE angles, constants overflowing f16 |
+| Long context wrong on GPU only | RoPE not in the MatMul form; positions not converted from int |
+| SDPA matches, PagedAttention drifts | positions or mask not in a recognised form; shared `arange` across tables |
+| Text differs only with images | preprocessing (resize, crop); use sizes the processor does not resize |
+| Export fails with guards | size-1 examples, symbolic slices, data-dependent control flow |
 
-Bisect order: PyTorch reference → `ov.convert_model` of the exported program → saved stateless IR (fed by name) →
-stateful IR → GenAI pipeline. Within a model, compare named intermediate outputs layer by layer to find the first
-divergence.
+Bisect order: PyTorch -> `ov.convert_model` of the exported program -> stateless IR -> stateful IR -> GenAI pipeline,
+comparing named intermediate outputs to find the first divergence.
