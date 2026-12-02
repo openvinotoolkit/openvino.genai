@@ -154,6 +154,22 @@ private:
         const size_t group_position_id = sequence_group->get_num_processed_tokens();
         const size_t prompt_len = sequence_group->get_prompt_len();
 
+        // fill_deepstack_visual_embeds() copies one row per marked position, so the counts must match.
+        // A text turn is the exception: a zero [L, 1, H] placeholder with no marked positions.
+        OPENVINO_ASSERT(mask_size >= prompt_len,
+                        "visual_pos_masks has ",
+                        mask_size,
+                        " elements, fewer than the prompt length ",
+                        prompt_len);
+        const size_t rows = deepstack_shape[1];
+        const auto marked_positions = static_cast<size_t>(std::count(mask_data, mask_data + mask_size, true));
+        OPENVINO_ASSERT(marked_positions == rows || (marked_positions == 0 && rows == 1),
+                        "deepstack_visual_embeds has ",
+                        rows,
+                        " rows but visual_pos_masks marks ",
+                        marked_positions,
+                        " vision positions");
+
         // Count vision tokens before the scheduled window
         for (size_t pos = 0; pos < group_position_id && pos < mask_size; ++pos) {
             if (mask_data[pos]) {
