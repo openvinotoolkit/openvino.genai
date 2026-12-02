@@ -1335,7 +1335,7 @@ def _remove_hidden_states(model: ov.Model) -> ov.Model:
 @SKIP_PA_ON_MACOS_ARM64
 def test_paged_attention_needs_hidden_states_output(lfm3_omni_model_path: Path, tmp_path: Path) -> None:
     _write_model(lfm3_omni_model_path, tmp_path, "language", _remove_hidden_states)
-    with pytest.raises(RuntimeError, match="no hidden_states output"):
+    with pytest.raises(RuntimeError, match="neither a hidden_states nor a last_hidden_state output"):
         ov_genai.OmniPipeline(tmp_path, "CPU", ATTENTION_BACKEND="PA")
     # Without an explicit backend the pipeline falls back to SDPA, which answers in text.
     collector = TokenCollector()
