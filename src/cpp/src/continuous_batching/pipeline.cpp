@@ -45,6 +45,18 @@ extract_prompt_lookup_from_config(ov::AnyMap& config) {
     return res;
 }
 
+// With the language model on NPU, the embedding models run on the CPU through AUTO, as in the stateful
+// NPU VLM pipeline.
+std::string inputs_embedder_device(const std::string& device, ov::AnyMap& properties) {
+    if (device != "NPU") {
+        return device;
+    }
+    auto device_properties = utils::pop_or_default<ov::AnyMap>(properties, ov::device::properties.name(), {});
+    utils::npu_auto_default_properties(device_properties);
+    properties[ov::device::properties.name()] = device_properties;
+    return "AUTO";
+}
+
 float get_load_time(std::chrono::steady_clock::time_point start_time) {
     auto stop_time = std::chrono::steady_clock::now();
     return std::chrono::duration_cast<std::chrono::milliseconds>(stop_time - start_time).count();
@@ -105,8 +117,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
 
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
-        embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model));
+        auto embedder_properties = forward_adapters_to_submodels(properties_without_draft_model);
+        const auto embedder_device = inputs_embedder_device(device, embedder_properties);
+        embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, embedder_device, embedder_properties);
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -173,8 +186,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov:
 
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
-        embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model));
+        auto embedder_properties = forward_adapters_to_submodels(properties_without_draft_model);
+        const auto embedder_device = inputs_embedder_device(device, embedder_properties);
+        embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, embedder_device, embedder_properties);
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -244,8 +258,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     auto generation_config = utils::from_config_json_if_exists(models_path);
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
-        embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model_without_gguf));
+        auto embedder_properties = forward_adapters_to_submodels(properties_without_draft_model_without_gguf);
+        const auto embedder_device = inputs_embedder_device(device, embedder_properties);
+        embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, embedder_device, embedder_properties);
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -306,8 +321,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
 
     std::shared_ptr<InputsEmbedder> embedder;
     if (!model_config_dir_path.empty() && std::filesystem::exists(model_config_dir_path / "openvino_text_embeddings_model.xml")) {
-        embedder = std::make_shared<InputsEmbedder>(model_config_dir_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+        auto embedder_properties = forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters);
+        const auto embedder_device = inputs_embedder_device(device, embedder_properties);
+        embedder = std::make_shared<InputsEmbedder>(model_config_dir_path, tokenizer, embedder_device, embedder_properties);
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -365,8 +381,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
-            embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+            auto embedder_properties = forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters);
+            const auto embedder_device = inputs_embedder_device(device, embedder_properties);
+            embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, embedder_device, embedder_properties);
         }
     }
 
@@ -432,16 +449,17 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     std::shared_ptr<InputsEmbedder> embedder = nullptr;
     if (embedder_config_dir_path.has_value()) {
         auto path = *embedder_config_dir_path;
-        embedder =
-            std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
-                                            forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+        auto embedder_properties = forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters);
+        const auto embedder_device = inputs_embedder_device(device, embedder_properties);
+        embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, path, embedder_device, embedder_properties);
     }
     else if (rt_info.find("__weights_path") != rt_info.end()) {
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
-            embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+            auto embedder_properties = forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters);
+            const auto embedder_device = inputs_embedder_device(device, embedder_properties);
+            embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, embedder_device, embedder_properties);
         }
     }
 
@@ -502,15 +520,17 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     std::shared_ptr<InputsEmbedder> embedder = nullptr;
     if (embedder_config_dir_path.has_value()) {
         auto path = *embedder_config_dir_path;
-        embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+        auto embedder_properties = forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters);
+        const auto embedder_device = inputs_embedder_device(device, embedder_properties);
+        embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, path, embedder_device, embedder_properties);
     }
     else if (rt_info.find("__weights_path") != rt_info.end()) {
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
-            embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+            auto embedder_properties = forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters);
+            const auto embedder_device = inputs_embedder_device(device, embedder_properties);
+            embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, embedder_device, embedder_properties);
         }
     }
 
