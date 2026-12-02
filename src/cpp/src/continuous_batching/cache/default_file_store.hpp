@@ -563,12 +563,16 @@ private:
         bool victim = false;
         uint64_t seq = 0;
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::unique_lock<std::mutex> lock(m_mutex);
             const auto existing = m_index.find(id);
             if (existing != m_index.end()) {
-                // Blocks are content-addressed, so the stored copy is the same bytes; it only becomes the newest.
+                // The block keeps its slot and becomes the newest. A reader that meets the rewrite half way fails the
+                // check of the payload against the header, which is a miss.
                 m_recency.splice(m_recency.end(), m_recency, existing->second.position);
-                return true;
+                const size_t own_slot = existing->second.slot;
+                const uint64_t own_seq = m_next_seq++;
+                lock.unlock();
+                return write_slot(own_slot, id, own_seq, data, /*victim=*/false);
             }
             if (!m_free_slots.empty()) {
                 slot = m_free_slots.back();
