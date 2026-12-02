@@ -83,30 +83,30 @@ TEST_F(TestPromptLookupHook, propose_candidates_searches_prompt_and_generated_to
     // The prompt alone would match {1} at 0 and give {2, 3, 4}.
     const SequenceGroup::Ptr request = make_request(0, {1, 2, 3, 4, 1}, {2}, 2);
 
-    EXPECT_EQ(hook.propose_candidates(request, request->get_sequences().front(), 3), TokenIds({3, 4, 1}));
+    EXPECT_EQ(hook.propose_candidates(request, request->get_sequences().front(), 3).tokens, TokenIds({3, 4, 1}));
 }
 
 TEST_F(TestPromptLookupHook, propose_candidates_caps_by_max_candidates) {
     const SequenceGroup::Ptr request = make_request(0, {1, 2, 3, 4, 1}, {2}, 2);
 
-    EXPECT_EQ(hook.propose_candidates(request, request->get_sequences().front(), 1), TokenIds({3}));
+    EXPECT_EQ(hook.propose_candidates(request, request->get_sequences().front(), 1).tokens, TokenIds({3}));
 }
 
 TEST_F(TestPromptLookupHook, propose_candidates_uses_request_max_ngram_size) {
     const SequenceGroup::Ptr bigram = make_request(0, {2, 8, 1, 2, 9, 1}, {2}, 2);
     const SequenceGroup::Ptr unigram = make_request(1, {2, 8, 1, 2, 9, 1}, {2}, 1);
 
-    EXPECT_EQ(hook.propose_candidates(bigram, bigram->get_sequences().front(), 2), TokenIds({9, 1}));
-    EXPECT_EQ(hook.propose_candidates(unigram, unigram->get_sequences().front(), 2), TokenIds({8, 1}));
+    EXPECT_EQ(hook.propose_candidates(bigram, bigram->get_sequences().front(), 2).tokens, TokenIds({9, 1}));
+    EXPECT_EQ(hook.propose_candidates(unigram, unigram->get_sequences().front(), 2).tokens, TokenIds({8, 1}));
 }
 
 TEST_F(TestPromptLookupHook, metrics_report_exact_window_acceptance_per_request) {
     const SequenceGroup::Ptr first = make_request(0, {1}, {}, 2);
     const SequenceGroup::Ptr second = make_request(1, {1}, {}, 2);
 
-    hook.on_validated(first, SamplerOutput::ValidatedWindow{3, 1});
-    hook.on_validated(second, SamplerOutput::ValidatedWindow{4, 0});
-    hook.on_validated(second, SamplerOutput::ValidatedWindow{4, 4});
+    hook.on_step_result(first, SpeculationStepResult{{3, 1}, 0, {}});
+    hook.on_step_result(second, SpeculationStepResult{{4, 0}, 0, {}});
+    hook.on_step_result(second, SpeculationStepResult{{4, 4}, 0, {}});
     SpeculativeDecodingMetrics metrics = hook.get_metrics();
 
     // Truncating partial sums to int would read 33.0 here and 44.333 for the overall average.
@@ -122,11 +122,15 @@ TEST_F(TestPromptLookupHook, metrics_report_exact_window_acceptance_per_request)
 TEST_F(TestPromptLookupHook, metrics_ignore_window_without_candidates) {
     const SequenceGroup::Ptr request = make_request(2, {1}, {}, 2);
 
-    hook.on_validated(request, SamplerOutput::ValidatedWindow{0, 0});
+    hook.on_step_result(request, SpeculationStepResult{{0, 0}, 0, {}});
     SpeculativeDecodingMetrics metrics = hook.get_metrics();
 
     EXPECT_TRUE(std::isnan(metrics.get_avg_acceptance_rate(2)));
     EXPECT_THROW(metrics.get_draft_accepted_tokens_counter(2), ov::Exception);
     // Last, because get_iteration_number inserts an empty entry for an unknown id.
     EXPECT_EQ(metrics.get_iteration_number(2), 0u);
+}
+
+TEST_F(TestPromptLookupHook, pads_short_proposals) {
+    EXPECT_TRUE(hook.pads_short_proposals());
 }

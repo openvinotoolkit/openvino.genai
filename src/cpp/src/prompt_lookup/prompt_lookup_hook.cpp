@@ -31,7 +31,8 @@ TokenIds find_prompt_lookup_candidates(const TokenIds& input_ids, size_t max_can
     return {};
 }
 
-void PromptLookupHook::on_validated(const SequenceGroup::Ptr& request, const SamplerOutput::ValidatedWindow& window) {
+void PromptLookupHook::on_step_result(const SequenceGroup::Ptr& request, const SpeculationStepResult& result) {
+    const SamplerOutput::ValidatedWindow& window = result.window;
     if (window.num_candidates == 0) {
         return;
     }
@@ -42,13 +43,13 @@ void PromptLookupHook::on_validated(const SequenceGroup::Ptr& request, const Sam
     m_metrics.update_draft_accepted_tokens(request_id, window.num_accepted);
 }
 
-std::vector<int64_t> PromptLookupHook::propose_candidates(const SequenceGroup::Ptr& request,
-                                                          const Sequence::Ptr& sequence,
-                                                          size_t max_candidates) {
+SpeculationProposal PromptLookupHook::propose_candidates(const SequenceGroup::Ptr& request,
+                                                         const Sequence::Ptr& sequence,
+                                                         size_t max_candidates) {
     TokenIds input_ids = request->get_prompt_ids();
     const TokenIds& generated_ids = sequence->get_generated_ids();
     input_ids.insert(input_ids.end(), generated_ids.begin(), generated_ids.end());
-    return find_prompt_lookup_candidates(input_ids, max_candidates, request->get_sampling_parameters().max_ngram_size);
+    return {find_prompt_lookup_candidates(input_ids, max_candidates, request->get_sampling_parameters().max_ngram_size)};
 }
 
 SpeculativeDecodingMetrics PromptLookupHook::get_metrics() const {

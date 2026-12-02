@@ -3,11 +3,8 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <exception>
-#include <map>
-#include <memory>
 #include <optional>
 #include <ostream>
 #include <stdexcept>
@@ -15,67 +12,13 @@
 #include <tuple>
 #include <vector>
 
-#include "continuous_batching/cache/cache_orchestrator.hpp"
-#include "continuous_batching/pipeline_impl.hpp"
-#include "continuous_batching/scheduler.hpp"
-#include "continuous_batching/speculation_hook.hpp"
 #include "helper.hpp"
-#include "openvino/genai/continuous_batching_pipeline.hpp"
-#include "openvino/genai/generation_config.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/runtime/core.hpp"
-#include "scheduler_test_utils.hpp"
-#include "sequence_group.hpp"
-#include "utils.hpp"
+#include "speculation_hook_fixture.hpp"
 
 using namespace ov::genai;
+using namespace speculation_hook_test;
 
 namespace {
-
-constexpr size_t NUM_ASSISTANT_TOKENS = 2;
-// Every logits row of the default test model is one-hot on this token.
-constexpr int64_t PREDICTED_TOKEN = 7;
-constexpr int64_t PADDING = -1;
-
-GenerationConfig make_config(size_t max_new_tokens) {
-    auto config = utils::get_greedy_config();
-    config.max_new_tokens = max_new_tokens;
-    config.num_assistant_tokens = NUM_ASSISTANT_TOKENS;
-    return config;
-}
-
-TokenIds generated_ids(const SequenceGroup::Ptr& request) {
-    return request->get_sequences().front()->get_generated_ids();
-}
-
-// One ordered log, so a single EXPECT_EQ checks call order, arguments and the reported window together.
-class FakeSpeculationHook : public ISpeculationHook {
-public:
-    void on_validated(const SequenceGroup::Ptr& request, const SamplerOutput::ValidatedWindow& window) override {
-        events.push_back("validated " + std::to_string(request->get_request_id()) + " " +
-                         std::to_string(window.num_candidates) + "/" + std::to_string(window.num_accepted));
-    }
-
-    std::vector<int64_t> propose_candidates(const SequenceGroup::Ptr& request,
-                                            const Sequence::Ptr&,
-                                            size_t max_candidates) override {
-        output_visible_at_propose = request->get_generation_stream()->can_read();
-        events.push_back("propose " + std::to_string(request->get_request_id()) + " " +
-                         std::to_string(max_candidates));
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-        return proposal;
-    }
-
-    std::vector<int64_t> proposal;
-    std::exception_ptr failure;
-    bool output_visible_at_propose = false;
-    std::vector<std::string> events;
-};
-
-using Events = std::vector<std::string>;
 
 struct AcceptanceCase {
     std::vector<int64_t> proposal;
@@ -89,92 +32,6 @@ void PrintTo(const AcceptanceCase& test_case, std::ostream* os) {
 }
 
 }  // namespace
-
-class TestSpeculationHook : public testing::Test, public ContinuousBatchingPipeline {
-protected:
-    // No scheduler or model runner: installing a hook must need neither.
-    class BareInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
-    public:
-        explicit BareInstance(bool validation_mode) {
-            m_is_validation_mode_enabled = validation_mode;
-        }
-    };
-
-    class PipelineTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
-    public:
-        // The model ignores its inputs; a forward of n tokens reads n consecutive one-hot rows of predicted_tokens.
-        explicit PipelineTestInstance(const std::shared_ptr<ISpeculationHook>& hook,
-                                      const std::vector<int64_t>& predicted_tokens = {PREDICTED_TOKEN,
-                                                                                      PREDICTED_TOKEN,
-                                                                                      PREDICTED_TOKEN},
-                                      size_t max_num_batched_tokens = 8) {
-            SchedulerConfig scheduler_config;
-            scheduler_config.num_kv_blocks = 8;
-            scheduler_config.max_num_batched_tokens = max_num_batched_tokens;
-            scheduler_config.max_num_seqs = 4;
-            m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, 4, 1),
-                                                                        scheduler_config);
-            m_sampler = std::make_shared<Sampler>();
-            m_is_validation_mode_enabled = true;
-            set_speculation_hook(hook);
-
-            ov::ParameterVector parameters;
-            const auto add_input = [&parameters](const std::string& name,
-                                                 const ov::element::Type& type,
-                                                 const ov::PartialShape& shape) {
-                auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-                parameter->output(0).get_tensor().set_names({name});
-                parameters.push_back(parameter);
-            };
-            add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("max_context_len", ov::element::i32, ov::PartialShape{});
-
-            const size_t vocab_size = 8;
-            std::vector<float> rows(predicted_tokens.size() * vocab_size, 0.0f);
-            for (size_t row = 0; row < predicted_tokens.size(); ++row) {
-                rows[row * vocab_size + static_cast<size_t>(predicted_tokens[row])] = 1.0f;
-            }
-            const auto logits = ov::op::v0::Constant::create(ov::element::f32,
-                                                             ov::Shape{predicted_tokens.size(), 1, vocab_size},
-                                                             rows);
-            logits->output(0).get_tensor().set_names({"logits"});
-            const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
-            ov::InferRequest request = ov::Core().compile_model(model, "CPU").create_infer_request();
-            m_model_runner = std::make_shared<ModelRunner>(request, 4, 1);
-        }
-
-        ~PipelineTestInstance() override {
-            drop_requests();
-        }
-
-        SequenceGroup::Ptr add_test_request(uint64_t request_id,
-                                            const std::vector<int64_t>& prompt,
-                                            const GenerationConfig& config) {
-            ov::Tensor input_ids(ov::element::i64, ov::Shape{prompt.size()});
-            std::copy(prompt.begin(), prompt.end(), input_ids.data<int64_t>());
-            const auto request = std::make_shared<SequenceGroup>(request_id, input_ids, config);
-            m_requests.push_back(request);
-            // A dropped handle stops its request, so every handle stays alive with the instance.
-            m_handles.emplace(request_id,
-                              std::make_shared<GenerationHandleImpl>(request->get_generation_stream(), config));
-            return request;
-        }
-
-        GenerationHandle& handle(uint64_t request_id) {
-            return m_handles.at(request_id);
-        }
-
-    private:
-        std::map<uint64_t, GenerationHandle> m_handles;
-    };
-
-    const std::shared_ptr<FakeSpeculationHook> hook = std::make_shared<FakeSpeculationHook>();
-};
 
 TEST_F(TestSpeculationHook, set_speculation_hook_rejects_null) {
     BareInstance pipeline(true);
