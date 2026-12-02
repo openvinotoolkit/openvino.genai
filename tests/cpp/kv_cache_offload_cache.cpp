@@ -21,6 +21,7 @@
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/kv_cache_offload_cache.hpp"
 #include "continuous_batching/cache/store_registry.hpp"
+#include "continuous_batching/cache/tiered_kv_cache_store.hpp"
 #include "store_test_utils.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "helper.hpp"
@@ -1710,4 +1711,79 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheTreatsBlocksAsMissesWhenTheBatchRea
 
     // Blocks are never read one by one under the manager lock, so a failed batch leaves them unavailable.
     EXPECT_NO_THROW(EXPECT_EQ(block_manager.warm_prefix_cache(consumer, offload_cache), 0u));
+}
+
+namespace {
+
+/// A store that answers every call with fewer entries than it was asked for, and counts its flushes.
+class ShortAnswerStore final : public IKVCacheStore {
+public:
+    explicit ShortAnswerStore(size_t block_bytes) : m_block_bytes(block_bytes) {}
+
+    std::vector<bool> has_blocks(const std::vector<PrefixKey>&) const noexcept override {
+        return {};
+    }
+    std::vector<bool> read_blocks(const std::vector<PrefixKey>&, std::vector<std::vector<uint8_t>>& data) const noexcept override {
+        data.clear();
+        return {};
+    }
+    std::vector<bool> write_blocks(const std::vector<PrefixKey>&, const std::vector<const std::vector<uint8_t>*>&) noexcept override {
+        return {};
+    }
+    void invalidate(const PrefixKey&) noexcept override {}
+    size_t block_bytes() const override {
+        return m_block_bytes;
+    }
+    size_t capacity_blocks_hint() const override {
+        return 4;
+    }
+    bool is_persistent() const override {
+        return false;
+    }
+    bool wants_chain_context() const override {
+        return false;
+    }
+    void flush() noexcept override {
+        ++num_flushes;
+    }
+
+    std::atomic<size_t> num_flushes{0};
+
+private:
+    size_t m_block_bytes;
+};
+
+}  // namespace
+
+TEST(TestKVCacheOffloadCache, AStoreThatAnswersWithFewerEntriesThanAskedIsTreatedAsMissingBlocks) {
+    CacheFixture fixture;
+    auto owned = std::make_unique<ShortAnswerStore>(fixture.cache_manager->get_block_layout().get_slot_size());
+    ShortAnswerStore* store = owned.get();
+    KVCacheOffloadCache cache(*fixture.cache_manager, std::move(owned), /*max_queued_stores=*/8);
+
+    cache.on_blocks_overwritten(/*hash=*/1, make_block_set(0));
+    cache.flush();
+    EXPECT_EQ(cache.get_statistics().num_failed, 1u);
+    EXPECT_EQ(cache.probe({1, 2}), (std::vector<bool>{false, false}));
+    std::vector<uint8_t> data;
+    EXPECT_FALSE(cache.read(/*hash=*/2, data));
+    EXPECT_NO_THROW(cache.prefetch({2}));
+    EXPECT_FALSE(cache.load_into(/*hash=*/2, /*block_index=*/1));
+    EXPECT_GE(store->num_flushes.load(), 1u) << "flush() hands the writes on to the store's own flush";
+}
+
+TEST(TestKVCacheOffloadCache, ATieredStoreIgnoresTheEntriesATierLeftOut) {
+    CacheFixture fixture;
+    const size_t block_bytes = fixture.cache_manager->get_block_layout().get_slot_size();
+    std::vector<std::unique_ptr<IKVCacheStore>> tiers;
+    tiers.push_back(std::make_unique<ShortAnswerStore>(block_bytes));
+    tiers.push_back(std::make_unique<ShortAnswerStore>(block_bytes));
+    TieredKVCacheStore tiered(std::move(tiers));
+
+    const std::vector<PrefixKey> keys{PrefixKey{1, std::nullopt}, PrefixKey{2, std::nullopt}};
+    const std::vector<uint8_t> block(block_bytes, 1);
+    EXPECT_EQ(tiered.has_blocks(keys), (std::vector<bool>{false, false}));
+    std::vector<std::vector<uint8_t>> data;
+    EXPECT_EQ(tiered.read_blocks(keys, data), (std::vector<bool>{false, false}));
+    EXPECT_EQ(tiered.write_blocks(keys, {&block, &block}), (std::vector<bool>{false, false}));
 }

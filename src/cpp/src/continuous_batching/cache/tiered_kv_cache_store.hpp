@@ -43,7 +43,8 @@ public:
                 break;
             }
             const std::vector<bool> in_tier = tier->has_blocks(chain);
-            for (size_t i = 0; i < chain.size(); ++i) {
+            // A tier that answers for fewer blocks than asked leaves the rest unknown, not present.
+            for (size_t i = 0; i < chain.size() && i < in_tier.size(); ++i) {
                 present[i] = present[i] || in_tier[i];
             }
         }
@@ -68,7 +69,7 @@ public:
             }
             std::vector<std::vector<uint8_t>> tier_data;
             const std::vector<bool> in_tier = m_tiers[tier_index]->read_blocks(missing_keys, tier_data);
-            for (size_t i = 0; i < missing_keys.size(); ++i) {
+            for (size_t i = 0; i < missing_keys.size() && i < in_tier.size() && i < tier_data.size(); ++i) {
                 if (in_tier[i]) {
                     found[missing_positions[i]] = true;
                     data[missing_positions[i]] = std::move(tier_data[i]);
@@ -83,7 +84,7 @@ public:
         std::vector<bool> written(keys.size(), false);
         for (auto& tier : m_tiers) {
             const std::vector<bool> in_tier = tier->write_blocks(keys, data);
-            for (size_t i = 0; i < keys.size(); ++i) {
+            for (size_t i = 0; i < keys.size() && i < in_tier.size(); ++i) {
                 written[i] = written[i] || in_tier[i];
             }
         }

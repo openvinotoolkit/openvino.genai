@@ -342,7 +342,7 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         m_statistics.load_disk_us += read_us;
         for (std::size_t i = 0; i < wanted.size(); ++i) {
-            if (found[i]) {
+            if (i < found.size() && i < data.size() && found[i]) {
                 m_prefetched.emplace(wanted[i], std::move(data[i]));
             } else {
                 // Not found, or the store failed to read it; either way this warm-up cannot use the block.
@@ -365,10 +365,15 @@ public:
         m_max_prefetch_bytes = bytes;
     }
 
-    /// Waits until every queued store has reached the backing file.
+    /// Waits until every queued store has been handed to the store, then flushes the store. Not to be called while a
+    /// ScopedReclamationPause holds the queued blocks back, which would wait for the pause to end.
     void flush() {
-        std::unique_lock<std::mutex> lock(m_mutex);
-        m_drained_cv.wait(lock, [this] { return m_queued_stores.empty(); });
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            OPENVINO_ASSERT(!m_reclamation_paused, Traits::kKind, " cannot be flushed while reclamation is paused");
+            m_drained_cv.wait(lock, [this] { return m_queued_stores.empty(); });
+        }
+        m_store->flush();
     }
 
     /**
@@ -386,7 +391,8 @@ public:
             key.digest = digest_locked(hash);
         }
         std::vector<std::vector<uint8_t>> blocks;
-        if (!m_store->read_blocks({key}, blocks).at(0)) {
+        const std::vector<bool> found = m_store->read_blocks({key}, blocks);
+        if (found.empty() || !found[0] || blocks.empty()) {
             return false;
         }
         block_data = std::move(blocks[0]);
@@ -542,8 +548,8 @@ private:
                     // A store reports a block it failed to write as false, so a failed write only costs a recompute.
                     const std::vector<bool> written = m_store->write_blocks(keys, data);
                     for (std::size_t i = 0; i < to_write.size(); ++i) {
-                        stored[to_write[i]] = written[i];
-                        if (!written[i]) {
+                        stored[to_write[i]] = i < written.size() && written[i];
+                        if (!stored[to_write[i]]) {
                             GENAI_INFO("%s store did not take the block with hash %zu", Traits::kKind, keys[i].hash);
                         }
                     }
