@@ -25,6 +25,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 # Reduce INFO log messages printed during SentenceTransformer and CLIP initialization
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("transformers").setLevel(logging.ERROR)
+logger = logging.getLogger(__name__)
 
 
 def evaluate_similarity(
@@ -422,6 +423,20 @@ class RerankingSimilarity:
 
 
 class VideoSimilarity:
+    """Distances between the target and the base video of each prompt, over all frames of both videos.
+
+    similarity  Cosine similarity of ViViT (google/vivit-b-16x2) embeddings, averaged over views. A view is what
+                ViViT takes: 32 consecutive frames of 224x224. The views are the fewest 32-frame clips that cover
+                all frames (spread evenly, so neighbouring clips share a few frames when the frame count is not a
+                multiple of 32), times the fewest 224x224 crops that cover the whole frame after its shorter side
+                is resized to 224, so the frame edges are scored too. Videos of fewer than 32 frames are
+                stretched to 32 by repeating frames.
+    SSIM        Of every frame pair, in grayscale, averaged over the frames.
+    LPIPS       Of every frame pair (AlexNet), averaged over the frames.
+    tLPIPS      LPIPS between the frame-to-frame differences of the two videos, i.e. of their motion, averaged
+                over all pairs of consecutive frames.
+    """
+
     def __init__(self) -> None:
         from transformers import VivitImageProcessor, VivitModel
 
@@ -435,45 +450,58 @@ class VideoSimilarity:
         # alex - faster; vgg - more rigorous assessments; to check when collecting statistics
         self.lpips_model = lpips.LPIPS(net="alex").to("cpu")
 
-    def load_video_frames(self, video_path: str, num_frames: int | None = None):
-        cap = cv2.VideoCapture(video_path)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-        # Adjust frame count to match required num_frames:
-        # interpolate if video has less frames, truncate if it has more
-        frame_idxs = np.arange(total_frames)
-        if num_frames and num_frames > total_frames:
-            frame_idxs = np.linspace(0, total_frames - 1, num_frames).astype(int)
-        elif num_frames and num_frames < total_frames:
-            frame_idxs = np.arange(num_frames)
-
+    @staticmethod
+    def load_video_frames(video_path: str) -> np.ndarray:
+        """All frames of a video as uint8 RGB, shape (T, H, W, 3)."""
+        cap = cv2.VideoCapture(str(video_path))
         frames = []
-        for i in range(total_frames):
-            ret, frame = cap.read()
-            if not ret:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
                 break
-
-            frame_count = np.count_nonzero(frame_idxs == i)
-            if frame_count == 0:
-                continue
-            # if total_frames is less than required num_frames, duplicate some of them
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            for _ in range(frame_count):
-                frames.append(frame)
-
+            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         cap.release()
+        if not frames:
+            raise ValueError(f"No frames decoded from {video_path}")
         return np.stack(frames)
 
-    def get_embedding(self, gold_video: np.ndarray, predicted_video: np.ndarray):
-        gold_inputs = self.processor(list(gold_video), return_tensors="pt")
-        with torch.no_grad():
-            gold_emb = self.model(**gold_inputs).last_hidden_state[:, 0, :]
+    @staticmethod
+    def window_starts(length: int, window: int) -> list[int]:
+        """Starts of the fewest windows of size `window` that cover `length`, spread evenly over it."""
+        count = -(-length // window)
+        return np.linspace(0, length - window, count).round().astype(int).tolist()
 
-        predicted_inputs = self.processor(list(predicted_video), return_tensors="pt")
-        predicted_emb = self.model(**predicted_inputs).last_hidden_state[:, 0, :]
+    def get_vivit_views(self, video: np.ndarray) -> torch.Tensor:
+        """ViViT inputs that together cover all frames and the whole frame, shape (views, 32, 3, 224, 224)."""
+        clip = self.embeds_model_frame_num
+        if len(video) < clip:
+            video = video[np.linspace(0, len(video) - 1, clip).astype(int)]
+        crop_height, crop_width = self.processor.crop_size["height"], self.processor.crop_size["width"]
+        # The default preprocessing resizes the shorter side to 256 and keeps the 224x224 center: on a 16:9 video
+        # that drops half of the width. Resizing the shorter side to the crop size and tiling the longer one keeps it.
+        pixels = self.processor(
+            list(video),
+            size={"shortest_edge": max(crop_height, crop_width)},
+            do_center_crop=False,
+            return_tensors="pt",
+        )["pixel_values"][0]
+        _, _, height, width = pixels.shape
+        views = [
+            pixels[start : start + clip, :, top : top + crop_height, left : left + crop_width]
+            for start in self.window_starts(len(pixels), clip)
+            for top in self.window_starts(height, crop_height)
+            for left in self.window_starts(width, crop_width)
+        ]
+        return torch.stack(views)
 
-        cos_sim_all = cosine_similarity(gold_emb.detach().numpy(), predicted_emb.detach().numpy())
-        return np.mean(np.diag(cos_sim_all))
+    @torch.no_grad()
+    def get_embedding(self, gold_video: np.ndarray, predicted_video: np.ndarray) -> float:
+        """Cosine similarity of the ViViT embeddings of the same view of both videos, averaged over the views."""
+        similarities = []
+        for gold, predicted in zip(self.get_vivit_views(gold_video), self.get_vivit_views(predicted_video)):
+            embeddings = self.model(pixel_values=torch.stack([gold, predicted])).last_hidden_state[:, 0, :]
+            similarities.append(F.cosine_similarity(embeddings[:1], embeddings[1:]).item())
+        return float(np.mean(similarities))
 
     def convert_frame_to_lpips_tensor(self, frame: np.ndarray) -> torch.Tensor:
         tensor = torch.from_numpy(frame).float().permute(2, 0, 1) / 255.0
@@ -481,64 +509,75 @@ class VideoSimilarity:
         tensor = tensor * 2 - 1
         return tensor.unsqueeze(0)
 
-    def get_lpips(self, gold_video: np.ndarray, pred_video: np.ndarray):
+    @torch.no_grad()
+    def get_lpips(self, gold_video: np.ndarray, pred_video: np.ndarray) -> float:
         lpips_scores = []
-        for i, gold_frame in enumerate(gold_video):
-            pred_frame = pred_video[i]
-            pred_lpips_frame = self.convert_frame_to_lpips_tensor(pred_frame)
-            gold_lpips_frame = self.convert_frame_to_lpips_tensor(gold_frame)
+        for gold_frame, pred_frame in zip(gold_video, pred_video):
+            gold_tensor = self.convert_frame_to_lpips_tensor(gold_frame)
+            pred_tensor = self.convert_frame_to_lpips_tensor(pred_frame)
+            lpips_scores.append(self.lpips_model(gold_tensor, pred_tensor).item())
+        return float(np.mean(lpips_scores))
 
-            with torch.no_grad():
-                score = self.lpips_model(gold_lpips_frame, pred_lpips_frame)
+    @staticmethod
+    def max_frame_difference(video: np.ndarray) -> int:
+        """Largest absolute change of a pixel value between two consecutive frames."""
+        return max(
+            int(np.abs(video[i + 1].astype(np.int16) - video[i].astype(np.int16)).max()) for i in range(len(video) - 1)
+        )
 
-            lpips_scores.append(score.item())
-
-        return np.mean(lpips_scores)
-
-    def get_frame_differences_for_tlpips(self, video: np.ndarray) -> np.ndarray:
-        differences = []
-        for i in range(len(video) - 1):
-            diff = video[i + 1].astype(np.float32) - video[i].astype(np.float32)
-            differences.append(diff)
-
-        # Convert to tensor [-1, 1] range as LPIPS expects
-        differences = torch.Tensor(np.array(differences))
-        max_diff = differences.abs().max()
+    @staticmethod
+    def get_frame_difference_for_tlpips(video: np.ndarray, index: int, max_diff: int) -> torch.Tensor:
+        """Difference between frames `index` + 1 and `index`, shape (1, 3, H, W), divided by the largest difference
+        in the video so that it is in [-1, 1] as LPIPS expects. Built one pair at a time: the differences of a whole
+        video are float32 and would take four times the memory of its frames."""
+        diff = torch.from_numpy(video[index + 1].astype(np.float32) - video[index].astype(np.float32))
         # if no changes occurred, max_diff will be 0; no normalization is required
-        if max_diff.item() != 0.0:
-            differences = differences / max_diff
-        return differences.permute(0, 3, 1, 2)
+        if max_diff != 0:
+            diff = diff / max_diff
+        return diff.permute(2, 0, 1).unsqueeze(0)
 
-    def get_temporal_lpips(self, gold_video: np.ndarray, pred_video: np.ndarray):
+    @torch.no_grad()
+    def get_temporal_lpips(self, gold_video: np.ndarray, pred_video: np.ndarray) -> float:
         """
         Temporal LPIPS: compares MOTION (frame differences) between videos
         """
-
-        gold_video_diff = self.get_frame_differences_for_tlpips(gold_video)
-        pred_video_diff = self.get_frame_differences_for_tlpips(pred_video)
+        if len(gold_video) < 2:
+            return float("nan")
+        gold_max_diff = self.max_frame_difference(gold_video)
+        pred_max_diff = self.max_frame_difference(pred_video)
 
         temporal_lpips_scores = []
-        for i in range(len(gold_video_diff)):
-            gold_tensor = gold_video_diff[i].unsqueeze(0)
-            pred_tensor = pred_video_diff[i].unsqueeze(0)
+        for i in range(len(gold_video) - 1):
+            gold_tensor = self.get_frame_difference_for_tlpips(gold_video, i, gold_max_diff)
+            pred_tensor = self.get_frame_difference_for_tlpips(pred_video, i, pred_max_diff)
+            temporal_lpips_scores.append(self.lpips_model(gold_tensor, pred_tensor).item())
+        return float(np.mean(temporal_lpips_scores))
 
-            with torch.no_grad():
-                score = self.lpips_model(gold_tensor, pred_tensor)
-
-            temporal_lpips_scores.append(score.item())
-
-        return np.mean(temporal_lpips_scores)
-
-    def get_ssim(self, gold_video: np.ndarray, pred_video: np.ndarray):
+    def get_ssim(self, gold_video: np.ndarray, pred_video: np.ndarray) -> list[float]:
         ssim_vals = []
-        for i, gold_frame in enumerate(gold_video):
+        for gold_frame, pred_frame in zip(gold_video, pred_video):
             gf_gray = cv2.cvtColor(gold_frame, cv2.COLOR_RGB2GRAY)
-            pred_frame = pred_video[i]
             pf_gray = cv2.cvtColor(pred_frame, cv2.COLOR_RGB2GRAY)
-
             ssim_vals.append(structural_similarity(gf_gray, pf_gray))
-
         return ssim_vals
+
+    @staticmethod
+    def match_frames(gold: str, prediction: str, gold_video: np.ndarray, predicted_video: np.ndarray):
+        """The two videos cut to their common frames; videos of different frame sizes cannot be compared."""
+        if gold_video.shape[1:] != predicted_video.shape[1:]:
+            raise ValueError(
+                f"Videos of different frame sizes cannot be compared: {gold} is "
+                f"{gold_video.shape[2]}x{gold_video.shape[1]}, {prediction} is "
+                f"{predicted_video.shape[2]}x{predicted_video.shape[1]}. Generate both with the same width and height."
+            )
+        if len(gold_video) != len(predicted_video):
+            frames = min(len(gold_video), len(predicted_video))
+            logger.warning(
+                f"{gold} has {len(gold_video)} frames and {prediction} has {len(predicted_video)}: "
+                f"only the first {frames} are compared. Generate both with the same number of frames."
+            )
+            gold_video, predicted_video = gold_video[:frames], predicted_video[:frames]
+        return gold_video, predicted_video
 
     def evaluate(self, data_gold, data_prediction):
         videos_gold = data_gold["videos"].values
@@ -549,9 +588,9 @@ class VideoSimilarity:
         lpips_per_video = []
         tlpips_per_video = []
         for gold, prediction in tqdm(zip(videos_gold, videos_prediction), desc="Video Similarity evaluation"):
-            # vivit requires 32 frames
-            gold_video = self.load_video_frames(str(gold), num_frames=self.embeds_model_frame_num)
-            predicted_video = self.load_video_frames(str(prediction), num_frames=self.embeds_model_frame_num)
+            gold_video, predicted_video = self.match_frames(
+                gold, prediction, self.load_video_frames(str(gold)), self.load_video_frames(str(prediction))
+            )
 
             cos_sim_mean = self.get_embedding(gold_video, predicted_video)
 

@@ -288,6 +288,38 @@ wwb --target-model ltx-video-model --gt-data video_gen_test/gt.csv --model-type 
 wwb --target-model ltx-video-model --gt-data video_gen_test/gt.csv --model-type text-to-video --genai --output ltx_video_genai
 ```
 
+#### Distilled LTX-2.x models, video size and frame count
+
+By default every video has the size given for its prompt in the dataset (the built-in prompts range from 256x128 to
+1216x704) and `--video-frames-num` frames. `--video-width` and `--video-height` give all videos one size, divisible by 32.
+
+A distilled LTX-2.x transformer, such as the one of `Lightricks/LTX-2.5-Diffusers`, is sampled with the fixed sigma
+schedule it was distilled for and with all guidance off. `--ltx2-distilled` does that: it passes diffusers'
+`DISTILLED_SIGMA_VALUES` and turns off CFG, STG and modality guidance for video and audio. `--num-inference-steps` and
+the per-prompt negative prompt and guidance scale are then ignored. It works with Diffusers (`--hf`) and Optimum Intel
+models, not with `--genai`, whose pipeline takes no sigma schedule.
+
+The target run must use the same `--video-width`, `--video-height`, `--video-frames-num`, `--seed` and
+`--ltx2-distilled` as the reference run. Videos of different sizes cannot be compared. When the frame counts differ,
+only the common frames are compared and a warning is printed.
+
+```sh
+optimum-cli export openvino -m Lightricks/LTX-2.5-Diffusers ltx25-model
+wwb --base-model Lightricks/LTX-2.5-Diffusers --gt-data ltx25_test/gt.csv --model-type text-to-video --hf --torch-dtype bf16 \
+    --ltx2-distilled --video-width 960 --video-height 544 --video-frames-num 121
+wwb --target-model ltx25-model --gt-data ltx25_test/gt.csv --model-type text-to-video --output ltx25_optimum \
+    --ltx2-distilled --video-width 960 --video-height 544 --video-frames-num 121
+```
+
+#### Video similarity metrics
+
+`similarity` is the cosine similarity of the ViViT embeddings of the target and the base video of each prompt. SSIM,
+LPIPS and tLPIPS (LPIPS of frame differences, i.e. motion) are reported per video next to it. All four use every frame
+of the videos. SSIM, LPIPS and tLPIPS use the frames at full size. ViViT takes 32 frames of 224x224, so each video is
+split into the fewest 32-frame clips and 224x224 crops that cover all frames and the whole frame (its shorter side
+resized to 224). The cosine similarity is averaged over those views. A 960x544 video of 121 frames gives 4 clips x 2
+crops. Videos of fewer than 32 frames are stretched to 32 for ViViT by repeating frames.
+
 ### Compare Text-to-video models with LoRA (LTX-Video)
 
 Community LoRA adapters for LTX-Video are available on [HuggingFace](https://huggingface.co/models?other=base_model:adapter:Lightricks/LTX-Video).
