@@ -74,6 +74,16 @@ pip install diffusers==0.41.0 transformers==5.15.1
 
 <VideoGenerationModelsTable />
 
+:::warning Video Generation Models Notes
+#### LTX-Video {#ltx-video-notes}
+
+Exporting `Lightricks/LTX-Video-0.9.5` with `optimum-cli` requires an `optimum-intel` revision that includes [huggingface/optimum-intel#2024](https://github.com/huggingface/optimum-intel/pull/2024) (commit `cd3363521fdd460a756de08c6726098765672748` or newer):
+
+```bash
+pip install "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@cd3363521fdd460a756de08c6726098765672748"
+```
+:::
+
 ## Vision Language Models (VLMs)
 
 :::tip LoRA Support
