@@ -1249,6 +1249,8 @@ class CacheOffloadConfig:
         The built-in host DRAM tier is not implemented yet: dram_cache_capacity_gb is only honored by a plugin that
         advertises OV_KVCACHE_CAP_DRAM_TIER, and is otherwise ignored with a warning when an SSD tier is configured.
     
+        The properties plugin and SchedulerConfig.cache_offload return a copy: assign the edited copy back to change them.
+    
         Parameters:
         :param write_policy: when blocks are written to the store: ON_EVICT (default) writes the blocks that are about to be
             overwritten in device memory, WRITE_THROUGH also writes every block right after the forward pass that completed it.
@@ -1287,7 +1289,7 @@ class CacheOffloadConfig:
     def dram_cache_capacity_gb(self, arg0: typing.SupportsFloat) -> None:
         ...
     @property
-    def plugin(self) -> CacheStorePluginConfig:
+    def plugin(self) -> CacheStorePluginConfig | None:
         ...
     @plugin.setter
     def plugin(self, arg1: openvino_genai.py_openvino_genai.CacheStorePluginConfig | None) -> None:
@@ -4791,7 +4793,7 @@ class SchedulerConfig:
     def cache_interval_multiplier(self, arg0: typing.SupportsInt | None) -> None:
         ...
     @property
-    def cache_offload(self) -> CacheOffloadConfig:
+    def cache_offload(self) -> CacheOffloadConfig | None:
         ...
     @cache_offload.setter
     def cache_offload(self, arg1: openvino_genai.py_openvino_genai.CacheOffloadConfig | None) -> None:
