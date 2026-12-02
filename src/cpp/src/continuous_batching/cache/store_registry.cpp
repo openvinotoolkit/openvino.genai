@@ -131,7 +131,7 @@ std::unique_ptr<IGroupedKVCacheStore> open_default_store(const std::vector<Store
         OPENVINO_ASSERT(block_bytes > 0, "KV cache offload slot size must be greater than 0");
         files.push_back({file_stem_of(group.name), block_bytes, static_cast<size_t>(group.capacity_bytes / block_bytes)});
     }
-    return std::make_unique<DefaultFileStore>(config.kv_cache_dir, name_space, files, config.reuse_ssd_cache);
+    return std::make_unique<DefaultFileStore>(config.kv_cache_dir, name_space, files, config.persistent, config.reuse_ssd_cache);
 }
 
 /// The provider of the configured plugin. Throws, naming the library, the provider and the stage, when the plugin cannot

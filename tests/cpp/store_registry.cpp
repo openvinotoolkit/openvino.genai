@@ -417,6 +417,7 @@ std::filesystem::path fresh_directory(const std::string& name) {
 OffloadSettings make_default_store_config(const std::filesystem::path& directory) {
     OffloadSettings config = make_config();
     config.kv_cache_dir = directory.string();
+    config.persistent = true;
     return config;
 }
 
@@ -439,7 +440,7 @@ std::filesystem::path find_slots_file(const std::filesystem::path& directory) {
 
 }  // namespace
 
-// A namespace with a model identity (it contains ':') is kept in kv_cache_dir for the next run.
+// A persistent store is kept in kv_cache_dir for the next run.
 TEST(TestStoreRegistry, DefaultStoreKeepsBlocksOfAModelAcrossReopening) {
     const auto directory = fresh_directory("openvino_genai_default_store_reopen");
     const OffloadSettings config = make_default_store_config(directory);
@@ -565,7 +566,9 @@ TEST(TestStoreRegistry, PersistentDefaultStoreSkipsABlockWithoutADigest) {
 TEST(TestStoreRegistry, DefaultStoreWithoutAModelIdentityLeavesNothingBehind) {
     const auto directory = fresh_directory("openvino_genai_default_store_private");
     {
-        auto store = open_kv_cache_store(make_layout(), make_default_store_config(directory), "CPU", "kv");
+        OffloadSettings config = make_default_store_config(directory);
+        config.persistent = false;
+        auto store = open_kv_cache_store(make_layout(), config, "CPU", "kv");
         EXPECT_FALSE(store->is_persistent());
         ASSERT_TRUE(write_one(*store, PrefixKey{5, std::nullopt}, make_block(5)));
     }
@@ -585,7 +588,8 @@ TEST(TestStoreRegistry, DefaultStoreRejectsACapacityWhoseFileSizeOverflows) {
     const auto directory = std::filesystem::temp_directory_path() / "openvino_genai_overflow_test";
     std::filesystem::remove_all(directory);
     std::filesystem::create_directories(directory);
-    EXPECT_THROW(DefaultFileStore(directory, "kv", {{"kv", BLOCK_SIZE, std::numeric_limits<size_t>::max() / 2}}, false),
+    EXPECT_THROW(DefaultFileStore(directory, "kv", {{"kv", BLOCK_SIZE, std::numeric_limits<size_t>::max() / 2}},
+                                  /*persistent=*/false, /*reuse_existing=*/false),
                  ov::Exception);
     std::filesystem::remove_all(directory);
 }

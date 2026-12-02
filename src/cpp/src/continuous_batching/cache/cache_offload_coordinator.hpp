@@ -89,8 +89,11 @@ public:
                 offload_config.linear_attention_capacity_bytes});
         }
 
-        GENAI_INFO("KV cache offload plan: %s", offload_config.to_string().c_str());
-        auto stores = open_grouped_kv_cache_store(specs, offload_config, device, shared_namespace(specs));
+        // Only the blocks of an identified model are of use to a later run.
+        OffloadSettings settings = offload_config;
+        settings.persistent = !m_model_identity.empty();
+        GENAI_INFO("KV cache offload plan: %s", settings.to_string().c_str());
+        auto stores = open_grouped_kv_cache_store(specs, settings, device, shared_namespace(specs));
         auto kv_store = stores->group(0);
         GENAI_INFO("[KV_TRACE] kv_cache_offload slot_bytes=%zu capacity_blocks=%zu",
                    kv_store->block_bytes(),

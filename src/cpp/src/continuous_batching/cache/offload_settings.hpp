@@ -24,6 +24,10 @@ struct OffloadSettings {
     std::uint64_t capacity_bytes = 0;
     std::uint64_t linear_attention_capacity_bytes = 0;
 
+    /// The blocks are those of an identified model, so the in-tree store keeps them in kv_cache_dir for later runs.
+    /// Otherwise its directory is private to the run and deleted at its end.
+    bool persistent = false;
+
     /// Handed to a store plugin as it is configured.
     double dram_cache_capacity_gb = 0.0;
     bool reuse_ssd_cache = true;
@@ -46,7 +50,8 @@ struct OffloadSettings {
     /// What was resolved, for the log; the user's own values are printed by CacheOffloadConfig::to_string().
     std::string to_string() const {
         std::ostringstream oss;
-        oss << "owner=" << (store_library_path.empty() ? "default_ssd" : "plugin") << " kv_cache_dir=" << kv_cache_dir
+        oss << "owner=" << (store_library_path.empty() ? "default_ssd" : "plugin")
+            << " persistent=" << (persistent ? "true" : "false") << " kv_cache_dir=" << kv_cache_dir
             << " kv_capacity_bytes=" << capacity_bytes << " la_capacity_bytes=" << linear_attention_capacity_bytes
             << " write_policy=" << (store_completed_blocks ? "WRITE_THROUGH" : "ON_EVICT")
             << " reuse_ssd_cache=" << (reuse_ssd_cache ? "true" : "false");

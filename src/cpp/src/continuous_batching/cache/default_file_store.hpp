@@ -273,11 +273,12 @@ class StoreDirectory {
 public:
     /**
      * @param root The user's `kv_cache_dir`, which has to exist.
-     * @param name_space Namespace of the store. One that carries a model identity (it contains ':') names a directory
-     * that is kept and reused by later runs; any other one gets a private directory that is deleted on destruction.
+     * @param name_space Namespace of the store; with @p persistent it names the directory.
+     * @param persistent Keep the directory and reuse it in later runs. Otherwise the store gets a private directory,
+     * which is deleted on destruction.
      */
-    StoreDirectory(const std::filesystem::path& root, const std::string& name_space)
-        : m_persistent(name_space.find(':') != std::string::npos) {
+    StoreDirectory(const std::filesystem::path& root, const std::string& name_space, bool persistent)
+        : m_persistent(persistent) {
         OPENVINO_ASSERT(!root.empty() && std::filesystem::is_directory(root),
                         "KV cache offload kv_cache_dir '", root.string(), "' is not an existing directory");
         const std::filesystem::path parent = root / ROOT_DIRECTORY_NAME;
@@ -659,11 +660,14 @@ public:
         size_t capacity_blocks;
     };
 
+    /// @param persistent Keep the blocks in the directory of @p name_space for later runs; see StoreDirectory.
     DefaultFileStore(const std::filesystem::path& kv_cache_dir,
                      const std::string& name_space,
                      const std::vector<Group>& groups,
+                     bool persistent,
                      bool reuse_existing) {
-        auto directory = std::make_shared<default_file_store_detail::StoreDirectory>(kv_cache_dir, name_space);
+        auto directory =
+            std::make_shared<default_file_store_detail::StoreDirectory>(kv_cache_dir, name_space, persistent);
         for (const Group& group : groups) {
             m_views.push_back(std::make_unique<DefaultFileGroupStore>(directory,
                                                                       group.file_stem,

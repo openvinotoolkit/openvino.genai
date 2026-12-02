@@ -353,7 +353,8 @@ OvKVCacheStatus provider_open(void* /*self*/,
             opts->directory != nullptr && opts->directory[0] != '\0' ? std::filesystem::path(opts->directory)
                                                                        : std::filesystem::temp_directory_path();
         auto files = std::make_unique<DefaultFileStore>(
-            root, "file", std::vector<DefaultFileStore::Group>{{"file", slot_bytes, capacity_blocks}}, false);
+            root, "file", std::vector<DefaultFileStore::Group>{{"file", slot_bytes, capacity_blocks}},
+            /*persistent=*/false, /*reuse_existing=*/false);
         auto store = files->group(0);
         out->store = new AbiFileStoreInstance(std::move(files), std::move(store), *block_size_bytes, witness_bytes_max);
         out->vtable = &g_store_vtable;
