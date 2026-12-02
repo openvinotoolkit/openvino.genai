@@ -796,6 +796,28 @@ TEST(TestKVCacheOffloadCache, PluginStoreWriteIsPrecededByAProbeOfItsChainFromBl
     EXPECT_EQ(events, expected);
 }
 
+// The ring of chain links is bounded; the links every prompt starts with are used all the time and must outlive it.
+TEST(TestKVCacheOffloadCache, AChainLinkThatIsUsedAgainOutlivesTheRingOfLinks) {
+    CacheFixture fixture;
+    std::vector<std::string> events;
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/true, events);
+    fixture.fill_block(0, /*seed=*/3);
+
+    offload_cache->on_prefix_link(/*hash=*/1, /*parent_hash=*/0, /*has_parent=*/false);
+    offload_cache->on_prefix_link(/*hash=*/2, /*parent_hash=*/1, /*has_parent=*/true);
+    for (size_t k = 0; k < 70000; ++k) {
+        offload_cache->on_prefix_link(/*hash=*/1000000 + k, /*parent_hash=*/0, /*has_parent=*/false);
+        if (k % 1000 == 0) {
+            offload_cache->on_prefix_link(/*hash=*/1, /*parent_hash=*/0, /*has_parent=*/false);
+        }
+    }
+    offload_cache->on_blocks_overwritten(/*hash=*/2, make_block_set(0));
+    offload_cache->flush();
+
+    const std::vector<std::string> expected{"has_blocks 1 2", "write_block 2"};
+    EXPECT_EQ(events, expected);
+}
+
 TEST(TestKVCacheOffloadCache, AStoreThatWantsPrefixTokensGetsThoseKnownForItsChainBeforeEachProbeAndWrite) {
     CacheFixture fixture;
     std::vector<std::string> events;

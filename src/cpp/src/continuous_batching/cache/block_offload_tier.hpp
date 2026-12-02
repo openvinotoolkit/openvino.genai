@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -377,19 +378,24 @@ private:
         std::size_t parent = 0;
         bool has_parent = false;
         std::optional<ContentHash> digest;
+        std::list<std::size_t>::iterator order;  ///< where the link sits in m_link_order
     };
 
     void record_link_locked(std::size_t hash,
                             std::size_t parent,
                             bool has_parent,
                             const std::optional<ContentHash>& digest) {
-        const auto [it, inserted] = m_links.try_emplace(hash, ChainLink{parent, has_parent, digest});
-        if (!inserted) {
-            const std::optional<ContentHash> known = it->second.digest;
-            it->second = ChainLink{parent, has_parent, digest ? digest : known};
+        if (const auto found = m_links.find(hash); found != m_links.end()) {
+            ChainLink& link = found->second;
+            link.parent = parent;
+            link.has_parent = has_parent;
+            link.digest = digest ? digest : link.digest;
+            // A link that is used again is the newest, so the blocks every prompt starts with outlive the ring.
+            m_link_order.splice(m_link_order.end(), m_link_order, link.order);
             return;
         }
         m_link_order.push_back(hash);
+        m_links.emplace(hash, ChainLink{parent, has_parent, digest, std::prev(m_link_order.end())});
         if (m_links.size() > m_max_links) {
             m_links.erase(m_link_order.front());
             m_link_order.pop_front();
@@ -587,7 +593,7 @@ private:
     std::unordered_set<std::size_t> m_store_hits;
     // Chain positions of published blocks, kept only for a plugin store, which wants the chain before a write.
     std::unordered_map<std::size_t, ChainLink> m_links;
-    std::deque<std::size_t> m_link_order;
+    std::list<std::size_t> m_link_order;
     std::size_t m_max_links = 0;
     std::size_t m_max_prefetch_bytes = 256ull * 1024 * 1024;
     bool m_track_chains = false;
