@@ -1484,7 +1484,7 @@ def create_evaluator(base_model, args):
                 is_genai=args.genai,
                 seed=args.seed,
                 empty_adapters=args.empty_adapters,
-                resolution=(args.video_width, args.video_height) if args.video_width is not None else None,
+                resolution=(args.video_height, args.video_width) if args.video_width is not None else None,
             )
         elif task == "image-to-video":
             return EvaluatorCLS(

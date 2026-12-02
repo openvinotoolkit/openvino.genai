@@ -200,7 +200,7 @@ def test_evaluator_resolution_replaces_prompt_sizes(tmp_path, monkeypatch):
         num_samples=3,  # the built-in prompts have different sizes: 256x128, 256x256, 704x480
         num_frames=3,
         gen_video_fn=gen_video_fn,
-        resolution=(96, 64),
+        resolution=(64, 96),  # (height, width)
     )
 
     prompts = pd.DataFrame(evaluator.collect_default_data()).iloc[:3]
