@@ -90,7 +90,7 @@
 // -----------------------------------------------------------------------------
 // WHAT THE HOST DOES WITH A STATUS:
 //   * Loading the module or `open` (any failure, including `ERR_ABI_MISMATCH`,
-//     `ERR_UNSUPPORTED` from `purge`, a missing provider): the pipeline
+//     a missing provider, an `open` that cannot honor `OV_KVCACHE_OPEN_PURGE_EXISTING`): the pipeline
 //     construction fails. There is no fallback to another store.
 //   * After `open`, a failure only costs recomputation; the pipeline never fails
 //     because of a store call.
@@ -423,6 +423,9 @@ typedef uint32_t OvKVCacheLogLevel;
 /// the callback is thread-safe and valid for the process lifetime.
 typedef void (*OvKVCacheLogFn)(OvKVCacheLogLevel level, const char* message);
 
+/// Bits of OvKVCacheStoreOpenOptions::open_flags.
+#define OV_KVCACHE_OPEN_PURGE_EXISTING 0x1u  ///< open the (directory, namespace) pair empty: drop what an earlier run left in it
+
 /// Fields after `reserved0` were appended in ABI 1.1. A plugin may read them only if it was built
 /// against 1.1 or newer; the host never loads a plugin whose minor exceeds its own.
 typedef struct OvKVCacheStoreOpenOptions {
@@ -440,6 +443,11 @@ typedef struct OvKVCacheStoreOpenOptions {
     uint64_t dram_capacity_bytes;      ///< DRAM tier budget of a provider with `OV_KVCACHE_CAP_DRAM_TIER`; 0 otherwise
     const char* debug_log_path;        ///< where the plugin may write its own debug log; NULL when not configured
     const char* device;                ///< device the model runs on, e.g. "CPU" or "GPU.0"; NULL-terminated
+    /// `OV_KVCACHE_OPEN_PURGE_EXISTING` makes `open` purge the (`directory`, namespace) pair before it initializes the
+    /// store, so a corrupt or incompatible leftover of an earlier run cannot fail the open, and nothing else is touched.
+    /// A plugin that cannot honor a flag it was given MUST fail the open.
+    uint32_t open_flags;
+    uint32_t reserved1;                ///< zero
 } OvKVCacheStoreOpenOptions;
 
 // Forward declaration: the store instance vtable is produced by `open` and is
@@ -595,10 +603,10 @@ typedef struct OvKVCacheStoreProviderVTable {
                             const OvKVCacheStoreOpenOptions* opts,
                             OvKVCacheStoreOpenResult* out);
 
-    /// Atomically purge every block of a namespace. The host calls it right after `open` of that namespace, before any
-    /// block I/O, when the user asked not to reuse the cache of an earlier run; anything but `OV_KVCACHE_OK`
-    /// (including `OV_KVCACHE_ERR_UNSUPPORTED`) fails the pipeline construction. A provider whose store cannot hold blocks
-    /// of an earlier run returns `OV_KVCACHE_OK` without doing anything.
+    /// Atomically purge every block of a namespace. The host calls it when it is done with a namespace that only one
+    /// run can use (a model whose identity could not be computed), so that its blocks do not stay behind; a failure is
+    /// logged and otherwise ignored. A provider whose store cannot hold blocks of an earlier run returns `OV_KVCACHE_OK`
+    /// without doing anything. The cache of an earlier run is purged by `OV_KVCACHE_OPEN_PURGE_EXISTING`, not by this.
     OvKVCacheStatus (*purge)(void* self, const OvKVCacheNamespace* ns);
 
     /// Enumerate stored namespaces. Fills up to `capacity` entries; `out_count`

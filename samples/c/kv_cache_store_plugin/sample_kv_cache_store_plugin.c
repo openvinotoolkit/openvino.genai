@@ -535,6 +535,20 @@ static void log_user_properties(const OvKVCacheStoreOpenOptions* opts) {
     }
 }
 
+/* Drops every block of the store. */
+static void empty_sample_store(SampleStore* store) {
+    sample_mutex_lock(&store->mutex);
+    while (store->head != NULL) {
+        SampleEntry* dead = store->head;
+        store->head = dead->next;
+        free(dead->group);
+        free(dead->data);
+        free(dead->witness);
+        free(dead);
+    }
+    sample_mutex_unlock(&store->mutex);
+}
+
 static OvKVCacheStatus provider_open(void* self,
                                      const OvKVCacheNamespace* ns,
                                      const OvKVCacheStoreOpenOptions* opts,
@@ -600,6 +614,11 @@ static OvKVCacheStatus provider_open(void* self,
     }
     sample_mutex_unlock(&g_registry_mutex);
 
+    /* Only the store of this (directory, namespace) pair is emptied; stores of other directories are not touched. */
+    if (opts != NULL && (opts->open_flags & OV_KVCACHE_OPEN_PURGE_EXISTING) != 0) {
+        empty_sample_store(store);
+    }
+
     /* Every plugin evicts by itself: with a budget, write_blocks makes room by dropping the oldest blocks. */
     if (opts != NULL && opts->capacity_bytes > 0) {
         store->max_bytes = opts->capacity_bytes;
@@ -624,17 +643,7 @@ static OvKVCacheStatus provider_purge(void* self, const OvKVCacheNamespace* ns) 
     sample_mutex_lock(&g_registry_mutex);
     for (it = g_directories; it != NULL; it = it->next) {
         if (it->ns_len == ns_len && (ns_len == 0 || memcmp(it->ns_bytes, ns->bytes, (size_t)ns_len) == 0)) {
-            SampleStore* store = it->store;
-            sample_mutex_lock(&store->mutex);
-            while (store->head != NULL) {
-                SampleEntry* dead = store->head;
-                store->head = dead->next;
-                free(dead->group);
-                free(dead->data);
-                free(dead->witness);
-                free(dead);
-            }
-            sample_mutex_unlock(&store->mutex);
+            empty_sample_store(it->store);
         }
     }
     sample_mutex_unlock(&g_registry_mutex);
@@ -1233,9 +1242,16 @@ static OvKVCacheStatus persistent_provider_open(void* self,
         store->dir = dir;
         dir = NULL;
         sample_mutex_init(&store->mutex);
-        scan_persistent_store(store, 0);
+        scan_persistent_store(store, (opts->open_flags & OV_KVCACHE_OPEN_PURGE_EXISTING) != 0);
         store->next = g_persistent_stores;
         g_persistent_stores = store;
+    } else if ((opts->open_flags & OV_KVCACHE_OPEN_PURGE_EXISTING) != 0) {
+        /* The store of this directory is already open in this process; only it is emptied. */
+        sample_mutex_lock(&store->mutex);
+        scan_persistent_store(store, 1);
+        store->blocks = 0;
+        store->bytes = 0;
+        sample_mutex_unlock(&store->mutex);
     }
     sample_mutex_unlock(&g_registry_mutex);
     free(dir);
@@ -1253,7 +1269,7 @@ static OvKVCacheStatus persistent_provider_open(void* self,
     return out->status;
 }
 
-/* The host calls this right after opening the namespace when the user asked not to reuse the cache of an earlier run. */
+/* The host calls this when it is done with a namespace that only one run can use. */
 static OvKVCacheStatus persistent_provider_purge(void* self, const OvKVCacheNamespace* ns) {
     PersistentStore* it;
     char suffix[24];

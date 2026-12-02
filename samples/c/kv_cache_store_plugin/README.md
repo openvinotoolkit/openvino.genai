@@ -103,12 +103,13 @@ nothing to it:
 | `kv_cache_dir` | `OvKVCacheStoreOpenOptions.directory` |
 | `ssd_cache_capacity_gb` | `OvKVCacheStoreOpenOptions.capacity_bytes`, in bytes (GiB * 2^30), split over the KV and the linear attention group by the host so that both reach the same number of tokens |
 | `dram_cache_capacity_gb` | `OvKVCacheStoreOpenOptions.dram_capacity_bytes`, only for a provider that advertises `OV_KVCACHE_CAP_DRAM_TIER` (0 otherwise) |
-| `reuse_ssd_cache` | `provider->purge(ns)`, called right after `open` when it is `false`; anything but `OV_KVCACHE_OK` fails the pipeline construction |
+| `reuse_ssd_cache` | `OvKVCacheStoreOpenOptions.open_flags`: `OV_KVCACHE_OPEN_PURGE_EXISTING` when it is `false`; a plugin built against ABI 1.2 or older cannot honor it and fails the pipeline construction |
 | `plugin.debug_log_path` | `OvKVCacheStoreOpenOptions.debug_log_path` (NULL when empty) |
 | the inference device | `OvKVCacheStoreOpenOptions.device` |
 
-With `reuse_ssd_cache` set to `false` the host calls `purge` for the opened namespace before any block I/O, so the
-plugin has to purge what it holds for it; `sample-persistent-file` deletes the block files of that namespace. The
+With `reuse_ssd_cache` set to `false` the host sets `OV_KVCACHE_OPEN_PURGE_EXISTING`, so `open` purges the
+(`directory`, namespace) pair before it initializes the store; `sample-persistent-file` deletes the block files of that
+directory and namespace and leaves other directories alone. The
 in-tree file store ignores `dram_cache_capacity_gb`.
 
 `CacheStorePluginConfig.timeout_ms` (default 10000) bounds how long the host waits for one asynchronous batch.

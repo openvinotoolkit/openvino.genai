@@ -200,9 +200,9 @@ same reason.
   `OV_KVCACHE_CAP_DRAM_TIER`). The sample plugin logs every property it receives when it opens a store.
 - `CacheOffloadConfig.kv_cache_dir` reaches the plugin as `OvKVCacheStoreOpenOptions.directory`, and
   `ssd_cache_capacity_gb` converted to bytes as `OvKVCacheStoreOpenOptions.capacity_bytes`. `dram_cache_capacity_gb` reaches a provider with `OV_KVCACHE_CAP_DRAM_TIER` as `dram_capacity_bytes`.
-- `reuse_ssd_cache` is `true` by default. With `false` the host calls `provider->purge(ns)` for the opened namespace
-  (one per model and cache kind) right after the open, and a failing purge fails the construction; `sample-persistent-file` deletes that namespace's block
-  files, so a restart finds nothing.
+- `reuse_ssd_cache` is `true` by default. With `false` the host sets `OV_KVCACHE_OPEN_PURGE_EXISTING` in
+  `OvKVCacheStoreOpenOptions.open_flags` of the open of each namespace (one per model and cache kind), and a plugin that cannot honor it
+  fails the construction; `sample-persistent-file` deletes the block files of that directory and namespace, so a restart finds nothing.
 - Every provider owns eviction. The host never drops blocks to free capacity and does not count blocks against the
   budget; `write_blocks` must not fail with `OV_KVCACHE_ERR_CAPACITY` for lack of space but make room by the
   plugin's own policy. The host asks the plugin (`has_blocks`, reads) whenever it needs to know whether a block is

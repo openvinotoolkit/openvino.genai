@@ -154,6 +154,11 @@ const OvKVCacheStoreProviderDescriptor* load_plugin_provider(const OffloadSettin
                    module_info->abi_minor);
     }
 
+    // The purge of the cache of an earlier run is a flag of open(), which a plugin of an older ABI does not read.
+    OPENVINO_ASSERT(config.reuse_ssd_cache || module_info->abi_minor >= 3,
+                    "KV cache store plugin '", library, "' was built against ABI 1.", module_info->abi_minor,
+                    ", which cannot purge the cache of an earlier run as reuse_ssd_cache=false asks for");
+
     const OvKVCacheStoreProviderDescriptor* provider = find_provider(*module_info, config.store_provider_name);
     // struct_bytes bounds what the host may read; open() is a tail entry, so check it covers the pointer.
     constexpr size_t provider_open_end =
@@ -203,6 +208,7 @@ PluginInstance open_plugin_instance(const OvKVCacheStoreProviderDescriptor* prov
     options.property_count = properties.size();
     options.device = device.c_str();
     options.debug_log_path = config.debug_log_path.empty() ? nullptr : config.debug_log_path.c_str();
+    options.open_flags = config.reuse_ssd_cache ? 0u : OV_KVCACHE_OPEN_PURGE_EXISTING;
     if ((provider->capabilities & OV_KVCACHE_CAP_DRAM_TIER) != 0) {
         options.dram_capacity_bytes = dram_capacity_bytes;
     }
@@ -246,17 +252,6 @@ PluginInstance open_plugin_instance(const OvKVCacheStoreProviderDescriptor* prov
 
     PluginInstance opened;
     opened.instance = std::make_shared<AbiStoreInstance>(result.vtable, result.store);
-    if (!config.reuse_ssd_cache) {
-        constexpr size_t provider_purge_end =
-            offsetof(OvKVCacheStoreProviderVTable, purge) + sizeof(OvKVCacheStoreProviderVTable::purge);
-        const OvKVCacheStatus purged = provider->vtable->struct_bytes >= provider_purge_end && provider->vtable->purge != nullptr
-                                           ? provider->vtable->purge(provider->self, &ns)
-                                           : OV_KVCACHE_ERR_UNSUPPORTED;
-        OPENVINO_ASSERT(purged == OV_KVCACHE_OK,
-                        "KV cache store plugin '", config.store_library_path,
-                        "' could not purge the cache of an earlier run (status ", static_cast<int>(purged),
-                        "), which reuse_ssd_cache=false asks for");
-    }
     opened.info.capabilities = provider->capabilities;
     const bool fingerprint_advertised = (provider->capabilities & OV_KVCACHE_CAP_SEMANTICS_FINGERPRINT) != 0;
     if (fingerprint_advertised && result.has_semantics_fingerprint != 0) {

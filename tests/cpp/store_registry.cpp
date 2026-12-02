@@ -370,7 +370,7 @@ TEST(TestStoreRegistry, SamplePersistentProviderKeepsOrPurgesBlocksAccordingToRe
     std::filesystem::remove_all(directory);
 }
 
-// A purge is asked of the plugin right after the open, and a plugin that cannot do it fails the open.
+// The purge is a flag of open(), so it covers the (directory, namespace) pair that is opened and nothing else.
 TEST(TestStoreRegistry, PluginIsPurgedWhenTheCacheOfAnEarlierRunIsNotReused) {
     const std::optional<std::string> library_path = find_sample_plugin_library();
     if (!library_path.has_value()) {
@@ -387,6 +387,26 @@ TEST(TestStoreRegistry, PluginIsPurgedWhenTheCacheOfAnEarlierRunIsNotReused) {
     config.reuse_ssd_cache = false;
     auto purged = open_kv_cache_store(make_layout(), config, "CPU", "purge_test");
     EXPECT_FALSE(has_hash(*purged, 1));
+}
+
+TEST(TestStoreRegistry, PurgingOnOpenLeavesTheSameNamespaceOfAnotherDirectoryAlone) {
+    const std::optional<std::string> library_path = find_sample_plugin_library();
+    if (!library_path.has_value()) {
+        GTEST_SKIP() << "samples/c/kv_cache_store_plugin was not built (requires -DENABLE_SAMPLES=ON)";
+    }
+
+    OffloadSettings config = make_plugin_config(*library_path, "sample-in-memory");
+    config.kv_cache_dir = "directory_a";
+    auto in_a = open_kv_cache_store(make_layout(), config, "CPU", "purge_dir_test");
+    ASSERT_TRUE(write_hash(*in_a, 1, make_block(/*seed=*/1)));
+    config.kv_cache_dir = "directory_b";
+    auto in_b = open_kv_cache_store(make_layout(), config, "CPU", "purge_dir_test");
+    ASSERT_TRUE(write_hash(*in_b, 1, make_block(/*seed=*/1)));
+
+    config.reuse_ssd_cache = false;
+    auto purged_a = open_kv_cache_store(make_layout(), config, "CPU", "purge_dir_test");
+    EXPECT_FALSE(has_hash(*purged_a, 1));
+    EXPECT_TRUE(has_hash(*in_b, 1));
 }
 
 TEST(TestStoreRegistry, StorePropertiesReachThePluginUnchanged) {
