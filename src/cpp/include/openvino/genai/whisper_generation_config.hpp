@@ -75,6 +75,10 @@ public:
     // If `true`, reports the average token log-probability for each processing window.
     bool return_avg_logprob = false;
 
+    // If `true` the pipeline will return `no_speech_probs`: one OpenAI Whisper `no_speech_prob` per processing
+    // window. Supported on CPU only.
+    bool return_no_speech_prob = false;
+
     /**
      * @brief Encoder attention alignment heads used for word-level timestamps prediction.
      * Each pair represents (layer_index, head_index).

@@ -159,6 +159,7 @@ public:
         if (generate_result.avg_logprobs.has_value()) {
             result.avg_logprobs.emplace().push_back(std::move(*generate_result.avg_logprobs));
         }
+        result.no_speech_probs = std::move(generate_result.no_speech_probs);
 
         result.perf_metrics = generate_result.perf_metrics;
         result.perf_metrics.raw_metrics.tokenization_durations.emplace_back(tokenization_duration_microseconds);

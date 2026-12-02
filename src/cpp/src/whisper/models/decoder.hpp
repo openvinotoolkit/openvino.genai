@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 
 #include "openvino/genai/whisper_generation_config.hpp"
 #include "openvino/runtime/core.hpp"
@@ -21,7 +22,12 @@ public:
     std::pair<int64_t, float> detect_language(const Tensor& encoder_hidden_state,
                                               const WhisperGenerationConfig& config);
 
-    virtual void start_async(const Tensor& encoder_hidden_state, const Tensor& input_ids, const Tensor& beam_idx) = 0;
+    // When extra_logits_position is set and differs from the last input position,
+    // logits contain its row followed by the last position's row.
+    virtual void start_async(const Tensor& encoder_hidden_state,
+                             const Tensor& input_ids,
+                             const Tensor& beam_idx,
+                             std::optional<size_t> extra_logits_position = std::nullopt) = 0;
 
     virtual Tensor wait() = 0;
 

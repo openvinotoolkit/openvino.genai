@@ -62,6 +62,7 @@ private:
         config.return_timestamps = asr_config.return_timestamps;
         config.word_timestamps = asr_config.word_timestamps;
         config.return_avg_logprob = asr_config.return_avg_logprob;
+        config.return_no_speech_prob = asr_config.return_no_speech_prob;
         config.alignment_heads = asr_config.alignment_heads;
         config.initial_prompt = asr_config.initial_prompt;
         config.hotwords = asr_config.hotwords;
@@ -131,6 +132,13 @@ private:
             for (size_t i = 0; i < num_texts; ++i) {
                 (*result.metadata)[i]["avg_logprobs"] = std::move(avg_logprobs[i]);
             }
+        }
+
+        if (whisper_result.no_speech_probs.has_value()) {
+            if (!result.metadata.has_value()) {
+                result.metadata = std::vector<ov::AnyMap>(1);
+            }
+            result.metadata->front()["no_speech_probs"] = std::move(*whisper_result.no_speech_probs);
         }
 
         return result;
