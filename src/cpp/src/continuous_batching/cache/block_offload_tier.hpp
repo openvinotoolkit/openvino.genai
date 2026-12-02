@@ -254,18 +254,19 @@ public:
 
     bool load_into(std::size_t hash, std::size_t block_index) override {
         std::unique_lock<std::mutex> lock(m_mutex);
+        std::vector<uint8_t> staging;
 
         try {
             if (const QueuedStore* queued = find_queued(hash)) {
                 // Still on its way to disk, so the staging copy is the closest source. Copied out now, under
                 // the lock, since the writer thread could pop this entry as soon as the lock below is released.
-                m_staging = queued->data;
+                staging = queued->data;
                 GENAI_INFO("[KV_TRACE] %s load hash=%zu source=staging physical_block=%zu", Traits::kClassName, hash, block_index);
                 // The device write is not a plugin call, but releasing the lock for it too keeps this path
                 // consistent with the disk path below and matches the ABI's "no host lock held" contract.
                 const auto started = std::chrono::steady_clock::now();
                 lock.unlock();
-                m_cache_manager.write_block(block_index, m_staging);
+                m_cache_manager.write_block(block_index, staging);
                 const auto write_us = static_cast<std::size_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started)
                         .count());
@@ -279,13 +280,13 @@ public:
                     GENAI_INFO("[KV_TRACE] %s load hash=%zu source=none (not prefetched)", Traits::kClassName, hash);
                     return false;
                 }
-                m_staging = std::move(prefetched->second);
+                staging = std::move(prefetched->second);
                 m_prefetched.erase(prefetched);
                 GENAI_INFO("[KV_TRACE] %s load hash=%zu source=disk physical_block=%zu", Traits::kClassName, hash, block_index);
 
                 const auto started = std::chrono::steady_clock::now();
                 lock.unlock();
-                m_cache_manager.write_block(block_index, m_staging);
+                m_cache_manager.write_block(block_index, staging);
                 const auto write_us = static_cast<std::size_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started)
                         .count());
@@ -649,7 +650,6 @@ private:
     // A store stays queued until it is published, so readers never lose sight of it.
     std::deque<QueuedStore> m_queued_stores;
     std::size_t m_max_queued_stores;
-    std::vector<uint8_t> m_staging;
     // Blocks read ahead by prefetch() and not yet consumed by load_into().
     std::unordered_map<std::size_t, std::vector<uint8_t>> m_prefetched;
     Statistics m_statistics;
