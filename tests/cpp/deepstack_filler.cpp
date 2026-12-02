@@ -302,6 +302,79 @@ TEST_F(TestDeepstackFiller, non_boolean_mask_rejected_by_group_constructor) {
 
 namespace {
 
+struct MaskRowsMismatchCase {
+    std::string label;
+    std::vector<bool> mask;
+    size_t rows;
+    std::string message;
+};
+
+void PrintTo(const MaskRowsMismatchCase& test_case, std::ostream* os) {
+    *os << test_case.label;
+}
+
+}  // namespace
+
+// The filler copies one row per marked position, so any other count would read past or misalign the rows.
+class TestDeepstackFillerMaskRowsMismatch : public TestDeepstackFiller,
+                                            public testing::WithParamInterface<MaskRowsMismatchCase> {};
+
+TEST_P(TestDeepstackFillerMaskRowsMismatch, carrying_group_throws) {
+    const auto group = make_embeddings_group(
+        VISION_ID,
+        VISION_MASK.size(),
+        {{"deepstack_visual_embeds", make_deepstack_rows(VISION_ID, LAYERS, GetParam().rows)},
+         {"visual_pos_masks", make_mask_tensor(GetParam().mask)}});
+    schedule_prompt(group);
+
+    const auto forward_group = [&] {
+        forward({group});
+    };
+    EXPECT_THAT(forward_group, testing::ThrowsMessage<ov::Exception>(testing::HasSubstr(GetParam().message)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TestDeepstackFiller,
+    TestDeepstackFillerMaskRowsMismatch,
+    testing::Values(
+        MaskRowsMismatchCase{"more_positions_than_rows",
+                             {true, true, true},
+                             2,
+                             "deepstack_visual_embeds has 2 rows but visual_pos_masks marks 3 vision positions"},
+        MaskRowsMismatchCase{"fewer_positions_than_rows",
+                             {true, false, false},
+                             2,
+                             "deepstack_visual_embeds has 2 rows but visual_pos_masks marks 1 vision positions"},
+        MaskRowsMismatchCase{"no_positions_with_two_rows",
+                             {false, false, false},
+                             2,
+                             "deepstack_visual_embeds has 2 rows but visual_pos_masks marks 0 vision positions"},
+        MaskRowsMismatchCase{"placeholder_rows_with_marked_positions",
+                             {true, true, true},
+                             1,
+                             "deepstack_visual_embeds has 1 rows but visual_pos_masks marks 3 vision positions"},
+        MaskRowsMismatchCase{"mask_shorter_than_prompt",
+                             {true, false},
+                             1,
+                             "visual_pos_masks has 2 elements, fewer than the prompt length 3"}),
+    [](const testing::TestParamInfo<MaskRowsMismatchCase>& info) {
+        return info.param.label;
+    });
+
+// The zero [L, 1, H] placeholder of a text turn marks no positions and must still be accepted.
+TEST_F(TestDeepstackFiller, zero_placeholder_with_all_false_mask_is_accepted) {
+    const auto text = make_carrying_text_group(TEXT_ID, TEXT_LEN);
+    schedule_prompt(text);
+
+    ASSERT_NO_THROW(forward({text}));
+
+    EXPECT_EQ(embeds_shape(), (ov::Shape{LAYERS, 1, HIDDEN}));
+    EXPECT_EQ(embeds(), std::vector<float>(LAYERS * HIDDEN, 0.0f));
+    EXPECT_EQ(mask(), std::vector<char>(TEXT_LEN, 0));
+}
+
+namespace {
+
 struct DeepstackTensorCase {
     std::string label;
     ov::element::Type element_type;
