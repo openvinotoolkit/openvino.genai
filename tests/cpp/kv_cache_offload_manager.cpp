@@ -99,9 +99,42 @@ TEST(TestOffloadPlan, DramAloneIsNotSupportedYetButIsIgnoredNextToAnSsdTier) {
     dram_only.dram_cache_capacity_gb = 1;
     EXPECT_THROW(resolve_offload_settings(dram_only, {{1024, 16}}), ov::Exception);
 
+    // A plugin without a DRAM tier does not serve it either.
+    dram_only.plugin = CacheStorePluginConfig{};
+    dram_only.plugin->library_path = "plugin.dll";
+    EXPECT_THROW(resolve_offload_settings(dram_only, {{1024, 16}}, StorePluginCaps{false}), ov::Exception);
+
     CacheOffloadConfig both;
     both.dram_cache_capacity_gb = 1;
     both.ssd_cache_capacity_gb = 1.0 / 1024;
     both.kv_cache_dir = std::filesystem::temp_directory_path().string();
     EXPECT_NO_THROW(resolve_offload_settings(both, {{1024, 16}}));
+}
+
+TEST(TestOffloadPlan, ADramOnlyPluginWithADramTierGetsTheDramBudgetSplitOverTheGroups) {
+    CacheOffloadConfig config;
+    config.dram_cache_capacity_gb = 1.0 / 1024;  // 1 MiB
+    config.plugin = CacheStorePluginConfig{};
+    config.plugin->library_path = "plugin.dll";
+
+    const OffloadSettings kv_only = resolve_offload_settings(config, {{1024, 16}}, StorePluginCaps{true});
+    EXPECT_EQ(kv_only.dram_capacity_bytes, 1024u * 1024u);
+    EXPECT_EQ(kv_only.capacity_bytes, 0u);
+
+    const OffloadSettings hybrid = resolve_offload_settings(config, {{1024, 16}, {64 * 1024, 128}}, StorePluginCaps{true});
+    EXPECT_GT(hybrid.dram_capacity_bytes, 0u);
+    EXPECT_GT(hybrid.linear_attention_dram_capacity_bytes, 0u);
+    EXPECT_LE(hybrid.dram_capacity_bytes + hybrid.linear_attention_dram_capacity_bytes, 1024u * 1024u);
+    EXPECT_EQ(hybrid.capacity_bytes, 0u);
+    EXPECT_EQ(hybrid.linear_attention_capacity_bytes, 0u);
+}
+
+TEST(TestOffloadPlan, ADramBudgetNextToAnSsdTierIsDroppedWhenNothingServesIt) {
+    CacheOffloadConfig config;
+    config.dram_cache_capacity_gb = 1;
+    config.ssd_cache_capacity_gb = 1.0 / 1024;
+    config.kv_cache_dir = std::filesystem::temp_directory_path().string();
+    const OffloadSettings settings = resolve_offload_settings(config, {{1024, 16}});
+    EXPECT_EQ(settings.dram_capacity_bytes, 0u);
+    EXPECT_EQ(settings.capacity_bytes, 1024u * 1024u);
 }

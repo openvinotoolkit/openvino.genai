@@ -69,7 +69,8 @@ struct CacheStorePluginConfig {
  * out of the same budget.
  *
  * The built-in host DRAM tier is not implemented yet: `dram_cache_capacity_gb` is only honored by a plugin that
- * advertises OV_KVCACHE_CAP_DRAM_TIER, and is otherwise ignored with a warning when an SSD tier is configured.
+ * advertises OV_KVCACHE_CAP_DRAM_TIER, and is otherwise ignored with a warning when an SSD tier is configured. Without an
+ * SSD tier it needs such a plugin. The DRAM budget is split over the KV and the linear attention cache like the SSD one.
  */
 struct CacheOffloadConfig {
     /// When blocks are written to the store.

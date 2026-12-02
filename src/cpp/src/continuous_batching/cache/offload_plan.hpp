@@ -68,32 +68,61 @@ inline std::size_t max_tokens_within_budget(const std::vector<GroupCost>& groups
     return low;
 }
 
+/// The bytes of each group when @p budget_bytes is split so that all groups reach the same number of tokens.
+struct GroupBudgets {
+    std::uint64_t first = 0;   ///< the KV cache
+    std::uint64_t second = 0;  ///< linear attention; 0 when the model has none
+};
+
+/// Throws, naming @p what, when the budget cannot hold one block of every group.
+inline GroupBudgets split_budget(const std::vector<GroupCost>& groups, std::uint64_t budget_bytes, const char* what) {
+    const std::size_t tokens = max_tokens_within_budget(groups, budget_bytes);
+    std::uint64_t minimum_bytes = 0;
+    for (const GroupCost& group : groups) {
+        minimum_bytes += group.block_bytes;
+    }
+    for (const GroupCost& group : groups) {
+        OPENVINO_ASSERT(blocks_for_tokens(group, tokens) >= 1,
+                        "CacheOffloadConfig ", what, " is too small: one block of every cache group needs ",
+                        minimum_bytes, " bytes at least");
+    }
+    GroupBudgets budgets;
+    budgets.first = static_cast<std::uint64_t>(blocks_for_tokens(groups[0], tokens)) * groups[0].block_bytes;
+    if (groups.size() > 1) {
+        budgets.second = static_cast<std::uint64_t>(blocks_for_tokens(groups[1], tokens)) * groups[1].block_bytes;
+    }
+    return budgets;
+}
+
 /**
  * @brief Resolves what the user configured and the model's cache groups into what the offload internals use.
  *
  * @param groups The cache groups of the model: the KV cache first, then linear attention if the model has it.
- * @return Settings with the SSD budget split over the groups so that all of them reach the same number of tokens.
- * Throws when the budget cannot hold one block of every group.
+ * @param plugin_caps What the configured plugin can do; ignored without a plugin.
+ * @return Settings with the SSD budget, and the DRAM budget of a plugin with a DRAM tier, split over the groups so that
+ * all of them reach the same number of tokens. Throws when a budget cannot hold one block of every group, or when
+ * the DRAM tier is the only one and nothing serves it.
  */
-inline OffloadSettings resolve_offload_settings(const CacheOffloadConfig& config, const std::vector<GroupCost>& groups) {
+inline OffloadSettings resolve_offload_settings(const CacheOffloadConfig& config,
+                                                const std::vector<GroupCost>& groups,
+                                                const StorePluginCaps& plugin_caps = {}) {
     config.validate();
     OPENVINO_ASSERT(!groups.empty() && groups.size() <= 2, "Cache offload serves the KV cache and at most one linear attention cache");
 
-    if (config.dram_cache_capacity_gb > 0.0) {
-        // The built-in DRAM tier does not exist yet, so the SSD tier alone is used; a plugin may keep a DRAM tier itself.
+    // The built-in DRAM tier does not exist yet; only a plugin that advertises one serves it.
+    const bool dram_requested = config.dram_cache_capacity_gb > 0.0;
+    const bool dram_served = dram_requested && config.plugin.has_value() && plugin_caps.dram_tier;
+    if (dram_requested && !dram_served) {
         OPENVINO_ASSERT(config.ssd_cache_capacity_gb > 0.0,
-                        "CacheOffloadConfig dram_cache_capacity_gb alone is not supported yet: the host DRAM tier is not implemented, "
-                        "set ssd_cache_capacity_gb as well");
-        if (!config.plugin.has_value()) {
-            GENAI_WARN("CacheOffloadConfig dram_cache_capacity_gb=%g is ignored: the host DRAM tier is not implemented yet, "
-                       "offload runs on the SSD tier only",
-                       config.dram_cache_capacity_gb);
-        }
+                        "CacheOffloadConfig dram_cache_capacity_gb alone needs a store plugin that advertises a DRAM tier "
+                        "(OV_KVCACHE_CAP_DRAM_TIER); the built-in DRAM tier is not implemented, set ssd_cache_capacity_gb as well");
+        GENAI_WARN("CacheOffloadConfig dram_cache_capacity_gb=%g is ignored: %s, so offload runs on the SSD tier only",
+                   config.dram_cache_capacity_gb,
+                   config.plugin.has_value() ? "the store plugin has no DRAM tier" : "the built-in DRAM tier is not implemented yet");
     }
 
     OffloadSettings settings;
     settings.kv_cache_dir = config.kv_cache_dir;
-    settings.dram_cache_capacity_gb = config.dram_cache_capacity_gb;
     settings.reuse_ssd_cache = config.reuse_ssd_cache;
     settings.store_completed_blocks = config.write_policy == CacheOffloadWritePolicy::WRITE_THROUGH;
     if (config.plugin.has_value()) {
@@ -104,21 +133,17 @@ inline OffloadSettings resolve_offload_settings(const CacheOffloadConfig& config
         settings.store_timeout_ms = config.plugin->timeout_ms;
     }
 
-    const auto budget_bytes = static_cast<std::uint64_t>(std::llround(config.ssd_cache_capacity_gb * (1ull << 30)));
-    const std::size_t tokens = max_tokens_within_budget(groups, budget_bytes);
-    std::uint64_t minimum_bytes = 0;
-    for (const GroupCost& group : groups) {
-        minimum_bytes += group.block_bytes;
+    if (config.ssd_cache_capacity_gb > 0.0) {
+        const auto ssd_bytes = static_cast<std::uint64_t>(std::llround(config.ssd_cache_capacity_gb * (1ull << 30)));
+        const GroupBudgets ssd = split_budget(groups, ssd_bytes, "ssd_cache_capacity_gb");
+        settings.capacity_bytes = ssd.first;
+        settings.linear_attention_capacity_bytes = ssd.second;
     }
-    for (const GroupCost& group : groups) {
-        OPENVINO_ASSERT(blocks_for_tokens(group, tokens) >= 1,
-                        "CacheOffloadConfig ssd_cache_capacity_gb is too small: one block of every cache group needs ",
-                        minimum_bytes, " bytes at least");
-    }
-    settings.capacity_bytes = static_cast<std::uint64_t>(blocks_for_tokens(groups[0], tokens)) * groups[0].block_bytes;
-    if (groups.size() > 1) {
-        settings.linear_attention_capacity_bytes =
-            static_cast<std::uint64_t>(blocks_for_tokens(groups[1], tokens)) * groups[1].block_bytes;
+    if (dram_served) {
+        const auto dram_bytes = static_cast<std::uint64_t>(std::llround(config.dram_cache_capacity_gb * (1ull << 30)));
+        const GroupBudgets dram = split_budget(groups, dram_bytes, "dram_cache_capacity_gb");
+        settings.dram_capacity_bytes = dram.first;
+        settings.linear_attention_dram_capacity_bytes = dram.second;
     }
     return settings;
 }

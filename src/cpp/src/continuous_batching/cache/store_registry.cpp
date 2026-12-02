@@ -188,7 +188,8 @@ PluginInstance open_plugin_instance(const OvKVCacheStoreProviderDescriptor* prov
                                                    const std::string& device,
                                                    const std::string& ns_string,
                                                    const std::vector<PluginGroup>& groups,
-                                                   uint64_t capacity_bytes) {
+                                                   uint64_t capacity_bytes,
+                                                   uint64_t dram_capacity_bytes) {
     // The settings of the host reach the plugin in typed fields; the properties are only the ones the user configured.
     std::vector<OvKVCacheProperty> properties;
     for (const auto& [key, value] : config.store_properties) {
@@ -203,11 +204,7 @@ PluginInstance open_plugin_instance(const OvKVCacheStoreProviderDescriptor* prov
     options.device = device.c_str();
     options.debug_log_path = config.debug_log_path.empty() ? nullptr : config.debug_log_path.c_str();
     if ((provider->capabilities & OV_KVCACHE_CAP_DRAM_TIER) != 0) {
-        options.dram_capacity_bytes = static_cast<uint64_t>(std::llround(config.dram_cache_capacity_gb * (1ull << 30)));
-    } else if (config.dram_cache_capacity_gb > 0.0) {
-        GENAI_WARN("KV cache store plugin '%s' has no DRAM tier, so dram_cache_capacity_gb=%g is ignored",
-                   config.store_library_path.c_str(),
-                   config.dram_cache_capacity_gb);
+        options.dram_capacity_bytes = dram_capacity_bytes;
     }
     std::vector<OvKVCacheGroupInfo> group_infos;
     group_infos.reserve(groups.size());
@@ -296,10 +293,12 @@ std::unique_ptr<IKVCacheStore> open_plugin_store(const OvKVCacheStoreProviderDes
                                                  const std::string& device,
                                                  const std::string& group,
                                                  size_t block_tokens,
-                                                 uint64_t capacity_bytes) {
+                                                 uint64_t capacity_bytes,
+                                                 uint64_t dram_capacity_bytes) {
     const size_t block_bytes = layout.get_slot_size();
     // The ABI opens one store instance per namespace; the group (kv / la, plus the model digest) is the namespace.
-    const auto opened = open_plugin_instance(provider, config, device, group, {{group, block_bytes, block_tokens}}, capacity_bytes);
+    const auto opened = open_plugin_instance(provider, config, device, group, {{group, block_bytes, block_tokens}}, capacity_bytes,
+                                       dram_capacity_bytes);
     return make_plugin_view(opened, group, block_bytes, capacity_bytes, config.store_timeout_ms);
 }
 
@@ -311,13 +310,26 @@ OffloadSettings config_with_capacity(const OffloadSettings& config, uint64_t cap
 
 }  // namespace
 
+StorePluginCaps query_store_plugin_capabilities(const std::string& library_path,
+                                                const std::string& provider_name,
+                                                const std::string& debug_log_path) {
+    OffloadSettings plugin;
+    plugin.store_library_path = library_path;
+    plugin.store_provider_name = provider_name;
+    plugin.debug_log_path = debug_log_path;
+    StorePluginCaps caps;
+    caps.dram_tier = (load_plugin_provider(plugin)->capabilities & OV_KVCACHE_CAP_DRAM_TIER) != 0;
+    return caps;
+}
+
 std::unique_ptr<IKVCacheStore> open_kv_cache_store(const KVCacheDiskLayout& layout,
                                                    const OffloadSettings& config,
                                                    const std::string& device,
                                                    const std::string& group,
                                                    size_t block_tokens) {
     if (!config.store_library_path.empty()) {
-        return open_plugin_store(load_plugin_provider(config), layout, config, device, group, block_tokens, config.capacity_bytes);
+        return open_plugin_store(load_plugin_provider(config), layout, config, device, group, block_tokens, config.capacity_bytes,
+                                 config.dram_capacity_bytes);
     }
     return open_default_store({StoreGroupSpec{group, group, layout, block_tokens, config.capacity_bytes}}, config, device, group)->group(0);
 }
@@ -335,11 +347,14 @@ std::unique_ptr<IGroupedKVCacheStore> open_grouped_kv_cache_store(const std::vec
     if ((provider->capabilities & OV_KVCACHE_CAP_MULTI_GROUP) != 0) {
         std::vector<PluginGroup> plugin_groups;
         uint64_t capacity_bytes = 0;
+        uint64_t dram_capacity_bytes = 0;
         for (const StoreGroupSpec& group : groups) {
             plugin_groups.push_back({group.name, group.layout.get_slot_size(), group.block_tokens});
             capacity_bytes += group.capacity_bytes;
+            dram_capacity_bytes += group.dram_capacity_bytes;
         }
-        const auto opened = open_plugin_instance(provider, config, device, shared_namespace, plugin_groups, capacity_bytes);
+        const auto opened =
+            open_plugin_instance(provider, config, device, shared_namespace, plugin_groups, capacity_bytes, dram_capacity_bytes);
         std::vector<std::unique_ptr<IKVCacheStore>> views;
         for (const StoreGroupSpec& group : groups) {
             views.push_back(make_plugin_view(opened,
@@ -360,7 +375,8 @@ std::unique_ptr<IGroupedKVCacheStore> open_grouped_kv_cache_store(const std::vec
                                           device,
                                           group.own_namespace,
                                           group.block_tokens,
-                                          group.capacity_bytes));
+                                          group.capacity_bytes,
+                                          group.dram_capacity_bytes));
     }
     return std::make_unique<ViewSetKVCacheStore>(std::move(views));
 }

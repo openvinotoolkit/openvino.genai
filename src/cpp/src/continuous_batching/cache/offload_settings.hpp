@@ -11,6 +11,11 @@
 
 namespace ov::genai {
 
+/// What a store plugin can do, as far as the resolution of the settings depends on it.
+struct StorePluginCaps {
+    bool dram_tier = false;  ///< advertises OV_KVCACHE_CAP_DRAM_TIER
+};
+
 /**
  * @brief What the offload internals need, resolved from a CacheOffloadConfig and the model by resolve_offload_settings().
  *
@@ -28,8 +33,10 @@ struct OffloadSettings {
     /// Otherwise its directory is private to the run and deleted at its end.
     bool persistent = false;
 
-    /// Handed to a store plugin as it is configured.
-    double dram_cache_capacity_gb = 0.0;
+    /// Byte budget of the DRAM tier of a plugin that has one, split over the groups like the SSD budget. 0: no DRAM tier.
+    std::uint64_t dram_capacity_bytes = 0;
+    std::uint64_t linear_attention_dram_capacity_bytes = 0;
+
     bool reuse_ssd_cache = true;
     std::string debug_log_path;
 
@@ -53,6 +60,7 @@ struct OffloadSettings {
         oss << "owner=" << (store_library_path.empty() ? "default_ssd" : "plugin")
             << " persistent=" << (persistent ? "true" : "false") << " kv_cache_dir=" << kv_cache_dir
             << " kv_capacity_bytes=" << capacity_bytes << " la_capacity_bytes=" << linear_attention_capacity_bytes
+            << " kv_dram_bytes=" << dram_capacity_bytes << " la_dram_bytes=" << linear_attention_dram_capacity_bytes
             << " write_policy=" << (store_completed_blocks ? "WRITE_THROUGH" : "ON_EVICT")
             << " reuse_ssd_cache=" << (reuse_ssd_cache ? "true" : "false");
         return oss.str();

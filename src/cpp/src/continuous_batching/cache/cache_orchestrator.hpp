@@ -277,11 +277,18 @@ public:
             groups.push_back({la_manager->get_block_layout().get_slot_size(), la_block_manager->get_block_size()});
         }
 
+        // What the plugin can do decides how the budgets are resolved, so it is inspected first.
+        StorePluginCaps plugin_caps;
+        if (offload_config.plugin.has_value()) {
+            plugin_caps = query_store_plugin_capabilities(offload_config.plugin->library_path,
+                                                          offload_config.plugin->provider_name,
+                                                          offload_config.plugin->debug_log_path);
+        }
         m_offload->enable(kv_manager,
                           kv_block_manager,
                           la_manager,
                           la_block_manager,
-                          resolve_offload_settings(offload_config, groups),
+                          resolve_offload_settings(offload_config, groups, plugin_caps),
                           device);
     }
 

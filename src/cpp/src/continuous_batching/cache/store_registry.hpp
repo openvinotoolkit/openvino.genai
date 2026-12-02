@@ -38,6 +38,14 @@ std::unique_ptr<IKVCacheStore> open_kv_cache_store(const KVCacheDiskLayout& layo
                                                    const std::string& group,
                                                    size_t block_tokens = 0);
 
+/**
+ * @brief Loads the plugin library of @p config and reports what its provider can do, so that the budgets are resolved
+ * for what the plugin serves. Throws when the plugin cannot be used, as opening a store of it would.
+ */
+StorePluginCaps query_store_plugin_capabilities(const std::string& library_path,
+                                                const std::string& provider_name,
+                                                const std::string& debug_log_path);
+
 /// One cache group of a pipeline whose store is opened together with the others.
 struct StoreGroupSpec {
     std::string name;           ///< group in the block keys of a store instance shared by all groups ("kv" / "la")
@@ -45,6 +53,7 @@ struct StoreGroupSpec {
     KVCacheDiskLayout layout;
     size_t block_tokens = 0;    ///< see open_kv_cache_store()
     uint64_t capacity_bytes = 0;
+    uint64_t dram_capacity_bytes = 0;  ///< budget of the DRAM tier of a plugin that has one
 };
 
 /**

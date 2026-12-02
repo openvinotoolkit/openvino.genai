@@ -77,7 +77,8 @@ public:
             group_name("kv", kv_manager.get_block_layout(), kv_block_tokens, device, kv_manager.get_layout_signature()),
             kv_manager.get_block_layout(),
             kv_block_tokens,
-            offload_config.capacity_bytes});
+            offload_config.capacity_bytes,
+            offload_config.dram_capacity_bytes});
         if (la_manager != nullptr) {
             // The LA block manager's block size is the checkpoint interval in tokens.
             const size_t la_interval = la_block_manager->get_block_size();
@@ -86,7 +87,8 @@ public:
                 group_name("la", la_manager->get_block_layout(), la_interval, device, la_manager->get_layout_signature()),
                 la_manager->get_block_layout(),
                 la_interval,
-                offload_config.linear_attention_capacity_bytes});
+                offload_config.linear_attention_capacity_bytes,
+                offload_config.linear_attention_dram_capacity_bytes});
         }
 
         // Only the blocks of an identified model are of use to a later run.
