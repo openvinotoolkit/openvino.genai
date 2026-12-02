@@ -79,8 +79,8 @@ class Text2VideoEvaluator(BaseEvaluator):
         resolution=None,
     ) -> None:
         """
-        :param resolution: (width, height) of every generated video. By default each prompt's "width" and "height"
-            columns are used, falling back to DEF_WIDTH x DEF_HEIGHT.
+        :param resolution: (height, width) of every generated video, in the same order as the image evaluators.
+            By default each prompt's "width" and "height" columns are used, falling back to DEF_WIDTH x DEF_HEIGHT.
         """
         assert base_model is not None or gt_data is not None, (
             "Video generation pipeline for evaluation or ground truth data must be defined"
@@ -210,7 +210,7 @@ class Text2VideoEvaluator(BaseEvaluator):
         res_data = dict(zip(data_keys, map(list, zip(*inputs))))
         if self.resolution is not None:
             # one size for every video in place of the per-prompt one, also recorded in the output .csv
-            width, height = self.resolution
+            height, width = self.resolution
             res_data["width"] = [int(width)] * len(inputs)
             res_data["height"] = [int(height)] * len(inputs)
         videos = []
