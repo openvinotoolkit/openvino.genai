@@ -33,7 +33,11 @@ namespace ov::genai {
  */
 class CacheOffloadCoordinator {
 public:
-    explicit CacheOffloadCoordinator(std::string model_identity = {}) : m_model_identity(std::move(model_identity)) {}
+    /// @param run_private The identity is one that no later run will have (the model could not be identified); a plugin
+    /// is asked to purge the namespaces of this run when the stores are closed.
+    explicit CacheOffloadCoordinator(std::string model_identity = {}, bool run_private = false)
+        : m_model_identity(std::move(model_identity)),
+          m_run_private(run_private) {}
 
     CacheOffloadCoordinator(const CacheOffloadCoordinator&) = delete;
     CacheOffloadCoordinator& operator=(const CacheOffloadCoordinator&) = delete;
@@ -95,6 +99,14 @@ public:
         OffloadSettings settings = offload_config;
         settings.persistent = !m_model_identity.empty();
         GENAI_INFO("KV cache offload plan: %s", settings.to_string().c_str());
+        if (m_run_private && !settings.store_library_path.empty()) {
+            // The purge runs after the stores are gone, since m_run_private_purge is declared before them.
+            m_run_private_purge.settings = settings;
+            for (const StoreGroupSpec& spec : specs) {
+                m_run_private_purge.namespaces.push_back(spec.own_namespace);
+            }
+            m_run_private_purge.namespaces.push_back(shared_namespace(specs));
+        }
         auto stores = open_grouped_kv_cache_store(specs, settings, device, shared_namespace(specs));
         auto kv_store = stores->group(0);
         GENAI_INFO("[KV_TRACE] kv_cache_offload slot_bytes=%zu capacity_blocks=%zu",
@@ -245,6 +257,20 @@ public:
 private:
     std::mutex m_warm_mutex;
     std::string m_model_identity;
+    bool m_run_private = false;
+
+    /// Purges what a plugin kept for a namespace that only this run could use, once the stores are closed: it is
+    /// declared before them, so it is destroyed after them.
+    struct RunPrivatePurge {
+        OffloadSettings settings;
+        std::vector<std::string> namespaces;
+        ~RunPrivatePurge() {
+            if (!namespaces.empty()) {
+                purge_plugin_namespaces(settings, namespaces);
+            }
+        }
+    } m_run_private_purge;
+
     std::unique_ptr<KVCacheOffloadCache> m_kv;
     std::unique_ptr<LinearAttentionOffloadCache> m_la;
     BlockManager* m_kv_block_manager = nullptr;

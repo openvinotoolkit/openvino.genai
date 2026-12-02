@@ -409,6 +409,34 @@ TEST(TestStoreRegistry, PurgingOnOpenLeavesTheSameNamespaceOfAnotherDirectoryAlo
     EXPECT_TRUE(has_hash(*in_b, 1));
 }
 
+// What a plugin kept for a namespace only one run could use is purged when that run is over.
+TEST(TestStoreRegistry, PurgePluginNamespacesEmptiesTheNamespacesOfARun) {
+    const std::optional<std::string> library_path = find_sample_plugin_library();
+    if (!library_path.has_value()) {
+        GTEST_SKIP() << "samples/c/kv_cache_store_plugin was not built (requires -DENABLE_SAMPLES=ON)";
+    }
+
+    const OffloadSettings config = make_plugin_config(*library_path, "sample-in-memory");
+    {
+        auto run_private = open_kv_cache_store(make_layout(), config, "CPU", "run_private_ns");
+        ASSERT_TRUE(write_hash(*run_private, 1, make_block(/*seed=*/1)));
+        auto other = open_kv_cache_store(make_layout(), config, "CPU", "kept_ns");
+        ASSERT_TRUE(write_hash(*other, 1, make_block(/*seed=*/1)));
+    }
+
+    purge_plugin_namespaces(config, {"run_private_ns"});
+
+    EXPECT_FALSE(has_hash(*open_kv_cache_store(make_layout(), config, "CPU", "run_private_ns"), 1));
+    EXPECT_TRUE(has_hash(*open_kv_cache_store(make_layout(), config, "CPU", "kept_ns"), 1));
+}
+
+// A plugin that cannot be loaded does not make the teardown throw.
+TEST(TestStoreRegistry, PurgePluginNamespacesDoesNotThrowWhenThePluginIsGone) {
+    OffloadSettings config = make_config();
+    config.store_library_path = "no_such_plugin_library";
+    EXPECT_NO_THROW(purge_plugin_namespaces(config, {"run_private_ns"}));
+}
+
 TEST(TestStoreRegistry, StorePropertiesReachThePluginUnchanged) {
     const std::optional<std::string> library_path = find_sample_plugin_library();
     if (!library_path.has_value()) {

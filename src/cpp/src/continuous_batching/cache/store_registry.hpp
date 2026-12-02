@@ -46,6 +46,12 @@ StorePluginCaps query_store_plugin_capabilities(const std::string& library_path,
                                                 const std::string& provider_name,
                                                 const std::string& debug_log_path);
 
+/**
+ * @brief Asks the plugin of @p config to purge @p namespaces, the ones only one run could use. A namespace the plugin
+ * cannot purge is logged and left; this never throws, so a destructor may call it.
+ */
+void purge_plugin_namespaces(const OffloadSettings& config, const std::vector<std::string>& namespaces) noexcept;
+
 /// One cache group of a pipeline whose store is opened together with the others.
 struct StoreGroupSpec {
     std::string name;           ///< group in the block keys of a store instance shared by all groups ("kv" / "la")

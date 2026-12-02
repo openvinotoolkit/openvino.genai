@@ -317,6 +317,32 @@ StorePluginCaps query_store_plugin_capabilities(const std::string& library_path,
     return caps;
 }
 
+void purge_plugin_namespaces(const OffloadSettings& config, const std::vector<std::string>& namespaces) noexcept {
+    try {
+        const OvKVCacheStoreProviderDescriptor* provider = load_plugin_provider(config);
+        constexpr size_t provider_purge_end =
+            offsetof(OvKVCacheStoreProviderVTable, purge) + sizeof(OvKVCacheStoreProviderVTable::purge);
+        if (provider->vtable->struct_bytes < provider_purge_end || provider->vtable->purge == nullptr) {
+            GENAI_WARN("KV cache store plugin '%s' cannot purge, so the blocks of this run stay in it", config.store_library_path.c_str());
+            return;
+        }
+        for (const std::string& name_space : namespaces) {
+            const OvKVCacheNamespace ns{reinterpret_cast<const uint8_t*>(name_space.data()), static_cast<uint64_t>(name_space.size())};
+            const OvKVCacheStatus status = provider->vtable->purge(provider->self, &ns);
+            if (status != OV_KVCACHE_OK) {
+                GENAI_WARN("KV cache store plugin '%s' failed to purge namespace '%s' (status %d)",
+                           config.store_library_path.c_str(),
+                           name_space.c_str(),
+                           static_cast<int>(status));
+            }
+        }
+    } catch (const std::exception& error) {
+        GENAI_WARN("KV cache store plugin '%s' could not purge the blocks of this run: %s", config.store_library_path.c_str(), error.what());
+    } catch (...) {
+        GENAI_WARN("KV cache store plugin '%s' could not purge the blocks of this run", config.store_library_path.c_str());
+    }
+}
+
 std::unique_ptr<IKVCacheStore> open_kv_cache_store(const KVCacheDiskLayout& layout,
                                                    const OffloadSettings& config,
                                                    const std::string& device,

@@ -192,6 +192,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     // Offloaded blocks stay in the SSD tier after this pipeline (a plugin or the in-tree store), so the namespaces
     // they are stored under need to tell models apart.
     std::string model_identity;
+    bool model_identity_is_run_private = false;
     const bool offload_requested = normalized_config.cache_offload.has_value();
 
     // Resolve per-role MODEL_PROPERTIES overlay for the language model and
@@ -302,6 +303,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
             if (normalized_config.cache_offload->plugin.has_value()) {
                 std::random_device random_device;
                 model_identity = "run_private_" + std::to_string(random_device()) + "_" + std::to_string(random_device());
+                model_identity_is_run_private = true;
             }
         }
     }
@@ -322,7 +324,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                                                         normalized_config,
                                                         get_available_memory,
                                                         hidden_state_bytes_per_token,
-                                                        model_identity);
+                                                        model_identity,
+                                                        model_identity_is_run_private);
     cache_orchestrator->set_execution_mutex(&m_execution_mutex);
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 

@@ -192,17 +192,20 @@ public:
      * @param model_identity        Digest of the model's weights. When non-empty, the offload stores are
      *                              opened under namespaces derived from it, so entries a persistent store
      *                              plugin keeps for one model are never served to another.
+     * @param model_identity_is_run_private  The identity is not one of the model but a name no later run will
+     *                              use, so a plugin purges the blocks of this run when the pipeline is gone.
      */
     static std::shared_ptr<CacheOrchestrator> create(
             ov::InferRequest& infer_request,
             SchedulerConfig& config,
             std::function<size_t(const std::string&, size_t)> get_available_memory,
             size_t hidden_state_bytes_per_token = 0,
-            const std::string& model_identity = {}) {
+            const std::string& model_identity = {},
+            bool model_identity_is_run_private = false) {
         config.validate();
 
         auto orchestrator = std::make_shared<CacheOrchestrator>();
-        orchestrator->m_offload = std::make_unique<CacheOffloadCoordinator>(model_identity);
+        orchestrator->m_offload = std::make_unique<CacheOffloadCoordinator>(model_identity, model_identity_is_run_private);
 
         auto [kv_mgr, la_mgr] = detect_cache_managers(infer_request, config);
 
