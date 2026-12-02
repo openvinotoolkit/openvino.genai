@@ -294,6 +294,17 @@ TEST(TestModelIdentityMemo, ChangedWeightsOfTheSameSizeComputeTheDigestAgain) {
     EXPECT_EQ(after, compute_weights_digest(saved.model));
 }
 
+TEST(TestModelIdentityMemo, FilesAreToldApartByTheirIdentity) {
+    SavedModel saved({1.f, 2.f, 3.f, 4.f});
+    const auto xml = identity_memo_detail::file_identity(saved.directory / "openvino_model.xml");
+    const auto bin = identity_memo_detail::file_identity(saved.directory / "openvino_model.bin");
+    ASSERT_TRUE(xml.has_value());
+    ASSERT_TRUE(bin.has_value());
+    EXPECT_NE(*xml, *bin);
+    EXPECT_EQ(xml, identity_memo_detail::file_identity(saved.directory / "openvino_model.xml"));
+    EXPECT_FALSE(identity_memo_detail::file_identity(saved.directory / "missing.bin").has_value());
+}
+
 TEST(TestModelIdentityMemo, ADamagedMemoIsReplaced) {
     SavedModel saved({1.f, 2.f, 3.f, 4.f});
     bool hit = false;

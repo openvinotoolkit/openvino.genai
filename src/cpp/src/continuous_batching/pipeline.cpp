@@ -90,6 +90,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
     const auto gguf_properties = gguf_utils::extract_gguf_properties(properties_without_draft_model);
     auto properties_without_draft_model_without_gguf = gguf_properties.rest;
     properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
+    properties_without_draft_model_without_gguf[MODEL_READ_FROM_DIRECTORY_PROPERTY] = true;
     // Reuse the frontend's tokenizer metadata instead of reopening the .gguf, as LLMPipeline does.
     const bool tokenizer_from_model = is_gguf_model(models_path) && !gguf_properties.use_legacy_reader();
     Tokenizer tokenizer =
@@ -239,6 +240,8 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
                                                     forward_adapters_to_submodels(properties_without_draft_model_without_gguf));
     }
+    // After the embedder took its properties: the flag is meant for the language model only.
+    properties_without_draft_model_without_gguf[MODEL_READ_FROM_DIRECTORY_PROPERTY] = true;
 
     utils::print_scheduler_config_info(scheduler_config);
 

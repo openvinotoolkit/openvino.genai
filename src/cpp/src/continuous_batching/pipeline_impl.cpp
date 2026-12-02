@@ -182,8 +182,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std::shared_ptr<ov::Model> model,
                                                                              const SchedulerConfig& scheduler_config,
                                                                              const std::string& device,
-                                                                             const ov::AnyMap& properties) {
+                                                                             const ov::AnyMap& all_properties) {
     m_device = device;
+    ov::AnyMap properties = all_properties;
+    const bool model_read_from_directory = properties.erase(MODEL_READ_FROM_DIRECTORY_PROPERTY) != 0;
     SchedulerConfig normalized_config = scheduler_config;
     normalized_config.validate();
 
@@ -231,7 +233,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
             // checks a few pages of the files instead of hashing every weight.
             std::optional<std::filesystem::path> model_directory;
             std::filesystem::path memo_directory;
-            if (const auto path_property = properties.find(ov::cache_model_path.name()); path_property != properties.end()) {
+            if (const auto path_property = properties.find(ov::cache_model_path.name());
+                model_read_from_directory && path_property != properties.end()) {
                 if (path_property->second.is<std::filesystem::path>()) {
                     model_directory = path_property->second.as<std::filesystem::path>();
                 } else if (path_property->second.is<std::string>()) {

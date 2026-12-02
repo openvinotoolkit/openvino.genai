@@ -14,6 +14,18 @@
 
 #include "model_identity.hpp"
 
+#ifdef _WIN32
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#else
+#    include <sys/stat.h>
+#endif
+
 namespace ov::genai {
 
 namespace identity_memo_detail {
@@ -53,8 +65,38 @@ inline std::optional<ContentHash> sampled_digest(const std::filesystem::path& pa
     return compute_content_hash(pages.data(), pages.size() * sizeof(ContentHash), size);
 }
 
-/// What tells that the weights file of a model is still the one a memo was written for: the sizes and modification
-/// times of the graph and weights files, the whole graph file and sampled pages of the weights file.
+/// Where a file lives and when its metadata last changed (device, inode and change time; on Windows the volume, file
+/// index and creation time), so that a file replaced by another of the same size and modification time is noticed.
+inline std::optional<std::string> file_identity(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const HANDLE handle =
+        CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileInformationByHandle(handle, &info) != 0;
+    CloseHandle(handle);
+    if (!ok) {
+        return std::nullopt;
+    }
+    return std::to_string(info.dwVolumeSerialNumber) + ':' + std::to_string(info.nFileIndexHigh) + ':' +
+           std::to_string(info.nFileIndexLow) + ':' + std::to_string(info.ftCreationTime.dwHighDateTime) + ':' +
+           std::to_string(info.ftCreationTime.dwLowDateTime);
+#else
+    struct stat info {};
+    if (stat(path.c_str(), &info) != 0) {
+        return std::nullopt;
+    }
+    return std::to_string(static_cast<unsigned long long>(info.st_dev)) + ':' +
+           std::to_string(static_cast<unsigned long long>(info.st_ino)) + ':' +
+           std::to_string(static_cast<long long>(info.st_ctime));
+#endif
+}
+
+/// What tells that the weights file of a model is still the one a memo was written for: the sizes, modification
+/// times and identities (see file_identity) of the graph and weights files, the whole graph file and sampled pages of the weights file.
 inline std::optional<std::string> files_stamp(const std::filesystem::path& xml, const std::filesystem::path& bin) {
     std::error_code error;
     const uint64_t xml_size = std::filesystem::file_size(xml, error);
@@ -84,8 +126,14 @@ inline std::optional<std::string> files_stamp(const std::filesystem::path& xml, 
         return std::nullopt;
     }
     const ContentHash xml_digest = compute_content_hash(xml_bytes.data(), xml_bytes.size());
+    const std::optional<std::string> xml_identity = file_identity(xml);
+    const std::optional<std::string> bin_identity = file_identity(bin);
+    if (!xml_identity.has_value() || !bin_identity.has_value()) {
+        return std::nullopt;
+    }
     const std::string text = std::to_string(xml_size) + '|' + std::to_string(xml_time) + '|' + std::to_string(bin_size) + '|' +
-                             std::to_string(bin_time) + '|' + std::to_string(model_identity_detail::IDENTITY_FORMAT_VERSION);
+                             std::to_string(bin_time) + '|' + *xml_identity + '|' + *bin_identity + '|' +
+                             std::to_string(model_identity_detail::IDENTITY_FORMAT_VERSION);
     const ContentHash parts[] = {compute_content_hash(text.data(), text.size()), xml_digest, *bin_sample};
     return model_identity_detail::to_hex(compute_content_hash(parts, sizeof(parts)));
 }
