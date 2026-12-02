@@ -33,22 +33,30 @@ inline std::size_t blocks_for_tokens(const GroupCost& group, std::size_t tokens)
  */
 inline std::size_t max_tokens_within_budget(const std::vector<GroupCost>& groups, std::uint64_t budget_bytes) {
     OPENVINO_ASSERT(!groups.empty(), "A store budget needs at least one cache group");
+    constexpr std::size_t max_tokens = std::numeric_limits<std::size_t>::max() / 2;
+    // The cost is capped at budget_bytes + 1 instead of wrapping around, so a huge reach never looks affordable.
     const auto bytes_for = [&](std::size_t tokens) {
         std::uint64_t total = 0;
         for (const GroupCost& group : groups) {
-            OPENVINO_ASSERT(group.block_bytes > 0 && group.block_tokens > 0, "A cache group needs a block size and a token span");
-            total += static_cast<std::uint64_t>(blocks_for_tokens(group, tokens)) * group.block_bytes;
+            const std::uint64_t blocks = blocks_for_tokens(group, tokens);
+            if (blocks > budget_bytes / group.block_bytes) {
+                return budget_bytes + 1;
+            }
+            total += blocks * group.block_bytes;
+            if (total > budget_bytes) {
+                return budget_bytes + 1;
+            }
         }
         return total;
     };
-    std::size_t max_block_tokens = 1;
+    // No group reaches further than its own whole blocks of the budget cover.
+    std::size_t high = max_tokens;
     for (const GroupCost& group : groups) {
-        max_block_tokens = std::max(max_block_tokens, group.block_tokens);
+        OPENVINO_ASSERT(group.block_bytes > 0 && group.block_tokens > 0, "A cache group needs a block size and a token span");
+        const std::uint64_t group_blocks = budget_bytes / group.block_bytes;
+        high = std::min<std::size_t>(high, group_blocks > max_tokens / group.block_tokens ? max_tokens : group_blocks * group.block_tokens);
     }
-    // Every group costs at least one byte per block, so no more than budget_bytes blocks of the widest group fit.
     std::size_t low = 0;
-    std::size_t high = static_cast<std::size_t>(std::min<std::uint64_t>(
-        budget_bytes, std::numeric_limits<std::size_t>::max() / (2 * max_block_tokens))) * max_block_tokens;
     while (low < high) {
         const std::size_t middle = low + (high - low + 1) / 2;
         if (bytes_for(middle) <= budget_bytes) {

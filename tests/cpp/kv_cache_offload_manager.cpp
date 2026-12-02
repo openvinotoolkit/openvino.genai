@@ -30,6 +30,31 @@ TEST(TestOffloadPlan, MaxTokensWithinBudgetFillsTheBudgetWithWholeBlocksOfEveryG
     }
 }
 
+TEST(TestOffloadPlan, MaxTokensWithinBudgetDoesNotWrapAroundOnATerabyteBudget) {
+    const std::vector<GroupCost> groups{{256ull << 10, 16}, {32ull << 20, 4096}};
+    const std::uint64_t budget = 1ull << 40;
+    const size_t tokens = max_tokens_within_budget(groups, budget);
+    const auto cost = [&](size_t reach) {
+        return blocks_for_tokens(groups[0], reach) * groups[0].block_bytes + blocks_for_tokens(groups[1], reach) * groups[1].block_bytes;
+    };
+    EXPECT_GT(tokens, 0u);
+    EXPECT_LE(cost(tokens), budget);
+    EXPECT_GT(cost(tokens + 1), budget);
+    // A single group reaches the most when the budget is the only limit.
+    const std::vector<GroupCost> single{{1, 1}};
+    EXPECT_EQ(max_tokens_within_budget(single, std::numeric_limits<std::uint64_t>::max()),
+              std::numeric_limits<size_t>::max() / 2);
+}
+
+TEST(TestOffloadPlan, ConfigRejectsACapacityThatOverflowsTheByteCount) {
+    CacheOffloadConfig config;
+    config.kv_cache_dir = std::filesystem::temp_directory_path().string();
+    config.ssd_cache_capacity_gb = CacheOffloadConfig::MAX_CAPACITY_GB;
+    EXPECT_NO_THROW(config.validate());
+    config.ssd_cache_capacity_gb = CacheOffloadConfig::MAX_CAPACITY_GB * 2;
+    EXPECT_THROW(config.validate(), ov::Exception);
+}
+
 TEST(TestOffloadPlan, ResolveSplitsTheBudgetOverTheGroupsAndLeavesTheConfigAlone) {
     CacheOffloadConfig config;
     config.ssd_cache_capacity_gb = 1.0 / 1024;  // 1 MiB

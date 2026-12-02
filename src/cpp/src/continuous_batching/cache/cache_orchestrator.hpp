@@ -1292,19 +1292,6 @@ private:
             kv_manager ? kv_manager->get_block_size_in_bytes() + kv_block_size * hidden_state_bytes_per_token : 0;
         const size_t la_block_size_in_bytes = la_manager ? la_manager->get_block_size_in_bytes() : 0;
 
-        auto bytes_for_token_target = [&](size_t token_target) {
-            size_t total_bytes = 0;
-            if (kv_manager) {
-                const size_t kv_blocks = (token_target + kv_block_size - 1) / kv_block_size;
-                total_bytes += kv_blocks * kv_block_budget_bytes;
-            }
-            if (la_manager && config.enable_prefix_caching) {
-                const size_t la_blocks = (token_target + cache_interval - 1) / cache_interval;
-                total_bytes += la_blocks * la_block_size_in_bytes;
-            }
-            return total_bytes;
-        };
-
         size_t normalized_num_kv_blocks = config.num_kv_blocks;
         size_t normalized_num_la_blocks = config.num_linear_attention_blocks;
 
@@ -1328,22 +1315,14 @@ private:
                     normalized_num_kv_blocks = (budget_in_bytes - reserved_la_bytes) / kv_block_budget_bytes;
                 }
             } else {
-                size_t low = 0;
-                size_t high = 0;
+                std::vector<GroupCost> groups;
                 if (kv_manager) {
-                    high = (budget_in_bytes / kv_block_budget_bytes) * kv_block_size;
-                } else if (la_manager) {
-                    high = (budget_in_bytes / la_block_size_in_bytes) * cache_interval;
+                    groups.push_back({kv_block_budget_bytes, kv_block_size});
                 }
-
-                while (low < high) {
-                    const size_t mid = low + (high - low + 1) / 2;
-                    if (bytes_for_token_target(mid) <= budget_in_bytes) {
-                        low = mid;
-                    } else {
-                        high = mid - 1;
-                    }
+                if (la_manager && config.enable_prefix_caching) {
+                    groups.push_back({la_block_size_in_bytes, cache_interval});
                 }
+                const size_t low = groups.empty() ? 0 : max_tokens_within_budget(groups, budget_in_bytes);
 
                 if (kv_manager) {
                     normalized_num_kv_blocks = (low + kv_block_size - 1) / kv_block_size;

@@ -92,12 +92,17 @@ struct CacheOffloadConfig {
     /// A third-party store plugin. Unset: the in-tree store.
     std::optional<CacheStorePluginConfig> plugin;
 
+    /// Largest accepted capacity in GiB, so that the byte count still fits a signed 64-bit integer.
+    static constexpr double MAX_CAPACITY_GB = 4294967296.0;
+
     /// Model-independent checks of the values; throws ov::Exception.
     void validate() const {
-        OPENVINO_ASSERT(std::isfinite(dram_cache_capacity_gb) && dram_cache_capacity_gb >= 0.0,
-                        "CacheOffloadConfig dram_cache_capacity_gb must be finite and not negative");
-        OPENVINO_ASSERT(std::isfinite(ssd_cache_capacity_gb) && ssd_cache_capacity_gb >= 0.0,
-                        "CacheOffloadConfig ssd_cache_capacity_gb must be finite and not negative");
+        OPENVINO_ASSERT(std::isfinite(dram_cache_capacity_gb) && dram_cache_capacity_gb >= 0.0 &&
+                            dram_cache_capacity_gb <= MAX_CAPACITY_GB,
+                        "CacheOffloadConfig dram_cache_capacity_gb must be finite, not negative and at most ", MAX_CAPACITY_GB);
+        OPENVINO_ASSERT(std::isfinite(ssd_cache_capacity_gb) && ssd_cache_capacity_gb >= 0.0 &&
+                            ssd_cache_capacity_gb <= MAX_CAPACITY_GB,
+                        "CacheOffloadConfig ssd_cache_capacity_gb must be finite, not negative and at most ", MAX_CAPACITY_GB);
         OPENVINO_ASSERT(dram_cache_capacity_gb > 0.0 || ssd_cache_capacity_gb > 0.0,
                         "CacheOffloadConfig needs at least one tier: set dram_cache_capacity_gb or ssd_cache_capacity_gb");
         OPENVINO_ASSERT(ssd_cache_capacity_gb == 0.0 || !kv_cache_dir.empty(),
