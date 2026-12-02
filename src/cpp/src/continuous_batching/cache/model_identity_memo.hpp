@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -113,10 +114,11 @@ inline std::filesystem::path weights_digest_memo_path(const std::filesystem::pat
  *
  * @param memo_hit Set to whether the stored digest was used.
  */
-inline std::string compute_weights_digest_memoized(const std::shared_ptr<const ov::Model>& model,
+inline std::string compute_weights_digest_memoized(const model_identity_detail::ConstantList& constants,
                                                    const std::filesystem::path& model_directory,
                                                    const std::filesystem::path& memo_directory,
-                                                   bool& memo_hit) {
+                                                   bool& memo_hit,
+                                                   const std::atomic<bool>* cancel = nullptr) {
     memo_hit = false;
     std::filesystem::path xml;
     for (const char* name : {"openvino_model.xml", "openvino_language_model.xml"}) {
@@ -127,13 +129,13 @@ inline std::string compute_weights_digest_memoized(const std::shared_ptr<const o
         }
     }
     if (xml.empty()) {
-        return compute_weights_digest(model);
+        return compute_weights_digest(constants, cancel);
     }
     std::filesystem::path bin = xml;
     bin.replace_extension(".bin");
     const std::optional<std::string> stamp = identity_memo_detail::files_stamp(xml, bin);
     if (!stamp.has_value()) {
-        return compute_weights_digest(model);
+        return compute_weights_digest(constants, cancel);
     }
 
     const std::filesystem::path memo_path = weights_digest_memo_path(memo_directory, xml);
@@ -147,7 +149,7 @@ inline std::string compute_weights_digest_memoized(const std::shared_ptr<const o
         }
     }
 
-    const std::string digest = compute_weights_digest(model);
+    const std::string digest = compute_weights_digest(constants, cancel);
     std::error_code error;
     std::filesystem::create_directories(memo_directory, error);
     if (!error) {
@@ -165,6 +167,14 @@ inline std::string compute_weights_digest_memoized(const std::shared_ptr<const o
         }
     }
     return digest;
+}
+
+/// The same for a model whose constants are not collected yet; walks the model.
+inline std::string compute_weights_digest_memoized(const std::shared_ptr<const ov::Model>& model,
+                                                   const std::filesystem::path& model_directory,
+                                                   const std::filesystem::path& memo_directory,
+                                                   bool& memo_hit) {
+    return compute_weights_digest_memoized(collect_constants(*model), model_directory, memo_directory, memo_hit);
 }
 
 }  // namespace ov::genai

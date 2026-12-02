@@ -214,6 +214,18 @@ TEST(TestModelIdentity, StructureDigestSkipsTheMiddleOfALargeConstantAndTheWeigh
     EXPECT_NE(compute_model_identity(base), compute_model_identity(changed));
 }
 
+// The identity is computed from constant handles on another thread while the model is compiled.
+TEST(TestModelIdentity, WeightsDigestOfCollectedConstantsEqualsTheDigestOfTheModelAndCanBeCancelled) {
+    const std::shared_ptr<const ov::Model> model = make_model({1.f, 2.f, 3.f, 4.f}, {2, 2});
+    const auto constants = collect_constants(*model);
+    EXPECT_EQ(compute_weights_digest(constants), compute_weights_digest(model));
+
+    std::atomic<bool> cancel{false};
+    EXPECT_EQ(compute_weights_digest(constants, &cancel), compute_weights_digest(model));
+    cancel = true;
+    EXPECT_THROW(compute_weights_digest(constants, &cancel), ov::Exception);
+}
+
 TEST(TestModelIdentity, StructureDigestCoversASmallConstantAndTheGraph) {
     const std::shared_ptr<const ov::Model> base = make_model({1.f, 2.f, 3.f, 4.f}, {2, 2});
     EXPECT_NE(compute_structure_digest(base), compute_structure_digest(make_model({1.f, 2.f, 3.f, 5.f}, {2, 2})));

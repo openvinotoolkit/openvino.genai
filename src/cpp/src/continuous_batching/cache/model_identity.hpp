@@ -14,7 +14,6 @@
 #include <set>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,6 +23,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/node.hpp"
+#include "openvino/core/parallel.hpp"
 #include "openvino/core/version.hpp"
 #include "openvino/genai/version.hpp"
 #include "openvino/op/constant.hpp"
@@ -57,6 +57,9 @@ inline ContentHash digest_of_bytes(const void* data, size_t size) {
     return combine_shard_digests(shards, size);
 }
 
+/// The numeric constants of a model (tied weights once), held so that they can be hashed without touching the model.
+using ConstantList = std::vector<std::shared_ptr<const ov::op::v0::Constant>>;
+
 /**
  * @brief The digests of all numeric constants of a model, computed on all cores before the graph is walked.
  *
@@ -65,10 +68,11 @@ inline ContentHash digest_of_bytes(const void* data, size_t size) {
  */
 class ConstantDigests final {
 public:
-    explicit ConstantDigests(const ov::Model& model) {
-        std::vector<std::shared_ptr<const ov::op::v0::Constant>> constants;
-        collect(model, constants);
+    explicit ConstantDigests(const ov::Model& model) : ConstantDigests(collect_constants(model)) {}
 
+    /// Reads only the constants, never the model they came from, so it may run while the model is compiled.
+    /// @param cancel When it turns true the hashing stops and the constructor throws.
+    explicit ConstantDigests(const ConstantList& constants, const std::atomic<bool>* cancel = nullptr) {
         struct Shard {
             size_t constant;
             size_t index;
@@ -84,26 +88,18 @@ public:
             }
         }
 
-        std::atomic<size_t> next{0};
-        const auto work = [&] {
-            for (size_t task = next.fetch_add(1); task < shards.size(); task = next.fetch_add(1)) {
-                const Shard& shard = shards[task];
-                const size_t size = constants[shard.constant]->get_byte_size();
-                const size_t begin = shard.index * SHARD_BYTES;
-                digests[shard.constant][shard.index] = compute_content_hash(
-                    static_cast<const uint8_t*>(constants[shard.constant]->get_data_ptr()) + begin,
-                    std::min(SHARD_BYTES, size - begin));
+        ov::parallel_for(shards.size(), [&](size_t task) {
+            if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+                return;
             }
-        };
-        const size_t num_threads = std::max<size_t>(1, std::min<size_t>(std::thread::hardware_concurrency(), shards.size()));
-        std::vector<std::thread> threads;
-        for (size_t i = 1; i < num_threads; ++i) {
-            threads.emplace_back(work);
-        }
-        work();
-        for (std::thread& thread : threads) {
-            thread.join();
-        }
+            const Shard& shard = shards[task];
+            const size_t size = constants[shard.constant]->get_byte_size();
+            const size_t begin = shard.index * SHARD_BYTES;
+            digests[shard.constant][shard.index] = compute_content_hash(
+                static_cast<const uint8_t*>(constants[shard.constant]->get_data_ptr()) + begin,
+                std::min(SHARD_BYTES, size - begin));
+        });
+        OPENVINO_ASSERT(cancel == nullptr || !cancel->load(), "The weights digest was cancelled");
 
         std::string described;
         for (size_t i = 0; i < constants.size(); ++i) {
@@ -127,6 +123,12 @@ public:
         return found != m_digests.end() ? found->second : digest_of_bytes(constant.get_data_ptr(), constant.get_byte_size());
     }
 
+    static ConstantList collect_constants(const ov::Model& model) {
+        ConstantList constants;
+        collect(model, constants);
+        return constants;
+    }
+
 private:
     using Key = std::pair<const void*, size_t>;
 
@@ -134,7 +136,7 @@ private:
         return {constant.get_data_ptr(), constant.get_byte_size()};
     }
 
-    static void collect(const ov::Model& model, std::vector<std::shared_ptr<const ov::op::v0::Constant>>& constants) {
+    static void collect(const ov::Model& model, ConstantList& constants) {
         std::set<Key> seen;
         for (const auto& known : constants) {
             seen.insert(key_of(*known));
@@ -454,9 +456,21 @@ inline std::string compute_structure_digest(const std::shared_ptr<const ov::Mode
     return model_identity_detail::to_hex(state);
 }
 
-/// Digest of the bytes of every numeric constant (tied weights hashed once), computed on all cores. Slow for a large model.
+/// Collects the numeric constants of @p model (tied weights once). Walks the model, so it must not run while the model is
+/// being compiled; the returned handles can then be hashed on another thread.
+inline model_identity_detail::ConstantList collect_constants(const ov::Model& model) {
+    return model_identity_detail::ConstantDigests::collect_constants(model);
+}
+
+/// Digest of the bytes of constants (tied weights hashed once), computed on all cores. Slow for a large model.
+inline std::string compute_weights_digest(const model_identity_detail::ConstantList& constants,
+                                          const std::atomic<bool>* cancel = nullptr) {
+    return model_identity_detail::to_hex(model_identity_detail::ConstantDigests(constants, cancel).combined());
+}
+
+/// Digest of the bytes of every numeric constant of @p model; see the overload for a list of constants.
 inline std::string compute_weights_digest(const std::shared_ptr<const ov::Model>& model) {
-    return model_identity_detail::to_hex(model_identity_detail::ConstantDigests(*model).combined());
+    return compute_weights_digest(collect_constants(*model));
 }
 
 /// The identity of a model from its two digests; see compute_model_identity().
