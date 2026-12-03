@@ -21,7 +21,8 @@ if(ENABLE_MISAKI_CPP)
             "${MISAKI_CPP_ROOT}/src/espeak_fallback.cpp"
             "${MISAKI_CPP_ROOT}/src/espeak_g2p.cpp"
             "${MISAKI_CPP_ROOT}/src/english_lexicon.cpp"
-            "${MISAKI_CPP_ROOT}/src/factory_stub.cpp")
+            "${MISAKI_CPP_ROOT}/src/factory_stub.cpp"
+            "${MISAKI_CPP_ROOT}/src/phonemes_g2p.cpp")
 
         target_include_directories(openvino_genai_misaki_cpp
             PUBLIC "${MISAKI_CPP_ROOT}/include")
