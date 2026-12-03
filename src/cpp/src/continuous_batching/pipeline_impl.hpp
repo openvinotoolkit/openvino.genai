@@ -164,8 +164,10 @@ protected:
     void _step();
     /// Tells m_speculation_hook what the main model ran for each request scheduled in this step.
     void _report_step_results(const ContinuousBatchingScheduler::Output& scheduler_output);
-    /// Appends the hook's candidates to requests without a pending window; pads them if the hook asks for it.
-    void _append_proposed_candidates();
+    /// Appends the hook's candidates to requests scheduled in this step without a pending window.
+    void _append_proposed_candidates(const ContinuousBatchingScheduler::Output& scheduler_output);
+    /// The largest window the hook may fill for a sequence with generated_len tokens.
+    size_t _max_candidates(const SequenceGroup& request, size_t generated_len) const;
     /// Moves the processed prefix of a request that no step has scheduled yet back to processed_tokens.
     void _rewind_awaiting_request_prefix(const SequenceGroup::Ptr& request, size_t processed_tokens);
 
@@ -263,6 +265,9 @@ public:
 
     /// @brief The token embedding of a model with embedding inputs, else null.
     EmbeddingsModel::Ptr get_embedding_model() const;
+
+    /// @brief The main infer request's tensor called name; the Eagle3 tree KV reorder binds caches through it.
+    ov::Tensor get_tensor_by_name(const std::string& name);
 
     /**
      * input_ids is a batch of input ids for generation, which can be either raw prompts or already encoded token ids,
