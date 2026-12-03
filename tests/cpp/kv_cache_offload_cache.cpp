@@ -1939,3 +1939,42 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheReleasesItsChainWhenALaterRoundThro
     EXPECT_EQ(source.num_prefetches, 2u);
     EXPECT_EQ(block_manager.num_free_blocks(), num_blocks) << "the block of the first round must not stay pinned";
 }
+
+// Restoring the first block of a chain must not take the later blocks, which are still in the device cache, as its victims.
+TEST(TestKVCacheOffloadCache, WarmPrefixCacheKeepsTheChainBlocksThatAreStillOnTheDeviceFromBeingVictims) {
+    constexpr size_t block_size = 4;
+    constexpr size_t num_blocks = 3;
+    BlockManager block_manager(num_blocks, /*enable_prefix_caching=*/true, block_size, /*num_layers=*/1);
+
+    struct EverythingSource : IExternalPrefixSource {
+        bool contains(size_t) const override { return true; }
+        std::vector<bool> probe(const std::vector<size_t>& chain) override { return std::vector<bool>(chain.size(), true); }
+        bool load_into(size_t, size_t) override { return true; }
+    } source;
+
+    std::vector<int64_t> chain_tokens(num_blocks * block_size);
+    for (size_t i = 0; i < chain_tokens.size(); ++i) {
+        chain_tokens[i] = static_cast<int64_t>(i);
+    }
+    auto producer = make_group(chain_tokens, /*request_id=*/80);
+    producer->schedule_tokens(chain_tokens.size());
+    block_manager.append_slots(producer);
+    producer->finish_iteration();
+    block_manager.free_sequence(producer->get_running_sequences().at(0)->get_id());
+
+    // Another prompt takes the oldest block, the first of the chain, so the chain is left with its two later blocks.
+    const std::vector<int64_t> other_tokens = {40, 41, 42, 43};
+    auto other = make_group(other_tokens, /*request_id=*/81);
+    other->schedule_tokens(other_tokens.size());
+    block_manager.append_slots(other);
+    other->finish_iteration();
+    block_manager.free_sequence(other->get_running_sequences().at(0)->get_id());
+
+    std::vector<int64_t> consumer_tokens = chain_tokens;
+    consumer_tokens.push_back(99);
+    auto consumer = make_group(consumer_tokens, /*request_id=*/82);
+    WarmupStats stats;
+    EXPECT_EQ(block_manager.warm_prefix_cache(consumer, source, std::numeric_limits<size_t>::max(), {}, &stats), 1u);
+    EXPECT_EQ(stats.store_hit_tokens, block_size);
+    EXPECT_EQ(stats.device_hit_tokens, (num_blocks - 1) * block_size);
+}

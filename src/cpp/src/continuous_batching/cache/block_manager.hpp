@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -2922,13 +2923,17 @@ public:
         // Hold every chain block until the walk is over. A warmed block keeps the timestamp it was created
         // with, so releasing it immediately would make it the very next block the allocator overwrites.
         std::vector<BlocksPerLayer> chain;
+        // The chain blocks that are still in the device cache. They are held from the moment the walk looks at them,
+        // since allocating a block for an earlier chain block would otherwise take one of them as its victim.
+        std::unordered_map<size_t, BlocksPerLayer> pinned;
         // A round that throws (the source, or the device phase growing the cache) must not leave the chain pinned.
         struct ChainRelease {
             BlockManager& manager;
             std::unique_lock<std::mutex>& lock;
             std::vector<BlocksPerLayer>& chain;
+            std::unordered_map<size_t, BlocksPerLayer>& pinned;
             ~ChainRelease() {
-                if (chain.empty()) {
+                if (chain.empty() && pinned.empty()) {
                     return;
                 }
                 try {
@@ -2938,15 +2943,23 @@ public:
                     for (const auto& blocks : chain) {
                         manager.free_cached_blocks(blocks);
                     }
+                    for (const auto& [hash, blocks] : pinned) {
+                        manager.free_cached_blocks(blocks);
+                    }
                 } catch (...) {
                 }
             }
-        } chain_release{*this, lock, chain};
+        } chain_release{*this, lock, chain, pinned};
 
         // Blocks to read ahead for the walk, in chain order, so that they are read in one batch and not one by one.
         const auto note_to_load = [&](std::vector<size_t>& to_load, size_t hash) {
-            if (!m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks) && available.count(hash) != 0 &&
-                m_allocator.can_allocate_blocks(to_load.size() + 1)) {
+            if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
+                if (pinned.find(hash) == pinned.end()) {
+                    pinned.emplace(hash, m_allocator.get_cached_block(hash, m_prefix_hash_to_cached_blocks));
+                }
+                return;
+            }
+            if (available.count(hash) != 0 && m_allocator.can_allocate_blocks(to_load.size() + 1)) {
                 to_load.push_back(hash);
             }
         };
@@ -2955,6 +2968,14 @@ public:
         const auto extend_chain = [&](size_t content_len) {
             const size_t block_tokens = m_restore_latest_prefix_block_only ? content_len : m_block_size;
             const auto hash = sequence->get_hash(content_len, m_block_size);
+            if (const auto held = pinned.find(hash); held != pinned.end()) {
+                chain.push_back(std::move(held->second));
+                pinned.erase(held);
+                if (stats != nullptr) {
+                    stats->device_hit_tokens += block_tokens;
+                }
+                return true;
+            }
             if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
                 chain.push_back(m_allocator.get_cached_block(hash, m_prefix_hash_to_cached_blocks));
                 if (stats != nullptr) {
@@ -3035,6 +3056,10 @@ public:
             free_cached_blocks(blocks);
         }
         chain.clear();
+        for (const auto& [hash, blocks] : pinned) {
+            free_cached_blocks(blocks);
+        }
+        pinned.clear();
 
         GENAI_INFO("[KV_TRACE] prefix_warm_from_disk seq=%llu blocks=%zu",
                    static_cast<unsigned long long>(sequence->get_id()),
