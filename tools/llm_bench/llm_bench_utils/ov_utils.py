@@ -235,7 +235,9 @@ def get_scheduler_config_genai(config_data, config_name="CB config"):
 
     if offload_config is not None:
         if not isinstance(offload_config, dict):
-            raise ValueError(f"cache_offload in {config_name} must be a JSON object, got {type(offload_config).__name__}")
+            raise ValueError(
+                f"cache_offload in {config_name} must be a JSON object, got {type(offload_config).__name__}"
+            )
         offload_kwargs = dict(offload_config)
         if "write_policy" in offload_kwargs:
             offload_kwargs["write_policy"] = getattr(
