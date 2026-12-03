@@ -9,7 +9,7 @@ This folder contains C++ examples for `ov::genai::Text2SpeechPipeline`.
 	- Usually uses a speaker embedding file.
 - **Kokoro**
 	- Uses a Kokoro model directory.
-	- Uses a speaker embedding file and language options.
+	- Uses a speaker embedding file and `--language` options.
 	- End-to-end Kokoro language support includes:
 		- `en-us` (English, United States)
 		- `en-gb` (English, United Kingdom)
@@ -18,7 +18,9 @@ This folder contains C++ examples for `ov::genai::Text2SpeechPipeline`.
 		- `hi` (Hindi)
 		- `it` (Italian)
 		- `pt-br` (Portuguese, Brazil)
-	- Not yet supported for end-to-end text generation in this flow: `ja` (Japanese), `zh` (Chinese/Mandarin).
+		- `zh` (Chinese/Mandarin)
+		- `ja` (Japanese)
+	- `input_type="phonemes"` is a Kokoro feature: SpeechT5 and Qwen3-TTS reject it instead of ignoring it.
 - **Qwen3-TTS**
 	- Three model variants are covered by one sample with subcommands:
 		- `qwen3_tts customvoice`: built-in speaker identities, with optional style `instruct`.
@@ -71,6 +73,9 @@ Within the Kokoro Text-to-Speech pipeline, `espeak-ng` is an external dependency
 - **Non-English (`es`, `fr-fr`, `hi`, `it`, `pt-br`)**:
 	`espeak-ng` serves as the primary G2P (phonemization) engine. As such, it must be installed to enable end-to-end text-to-speech generation for these languages.
 
+- **`zh` (Chinese/Mandarin) and `ja` (Japanese)**:
+	No G2P runs: the caller phonemizes (misaki for both) and the request sets `input_type=phonemes`. `espeak-ng` is not a substitute - its output in these languages does not match the phoneme set the model was trained on, so GenAI rejects raw `zh`/`ja` text rather than routing it through espeak.
+
 > **Note:**
 > `espeak-ng` is licensed under GPLv3 and must be installed separately. OpenVINO GenAI detects its presence automatically at runtime.
 
@@ -94,6 +99,11 @@ text2speech ov_Kokoro-82M "Hello, and welcome to speech generation using OpenVIN
 Kokoro (non-English):
 ```
 text2speech ov_Kokoro-82M "Hola y bienvenidos a la generación de voz utilizando OpenVINO GenAI." ov_Kokoro-82M/voices/ef_dora.bin --language es
+```
+
+Kokoro (Chinese, already phonemized by the caller - see the `--input_type` note above):
+```
+text2speech ov_Kokoro-82M "ni↓xau↓, ʂɨ↘ʨje↘." ov_Kokoro-82M/voices/zf_xiaobei.bin --language zh --input_type phonemes
 ```
 
 Text2speech with speed control:
