@@ -611,6 +611,23 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::pull_a
     m_awaiting_requests.clear();
 }
 
+void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::pull_awaiting_request(
+    uint64_t request_id) {
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    const auto found = std::find_if(m_awaiting_requests.begin(),
+                                    m_awaiting_requests.end(),
+                                    [request_id](const SequenceGroup::Ptr& request) {
+                                        return request->get_request_id() == request_id;
+                                    });
+    OPENVINO_ASSERT(found != m_awaiting_requests.end(),
+                    "Request ",
+                    request_id,
+                    " is not awaiting in the draft pipeline");
+    (*found)->pause_generation(true);
+    m_requests.push_back(*found);
+    m_awaiting_requests.erase(found);
+}
+
 void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::multistep() {
     if (dflash_mode_enabled && !m_is_validation_mode_enabled) {
         dflash_draft_multistep();
