@@ -155,16 +155,59 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::SpeculativeDecodingImpl(con
     OPENVINO_ASSERT(are_tokenizers_equal(main_model_tokenizer, draft_model_tokenizer), "Tokenizers for draft and main models are different!");
     m_tokenizer = main_model_tokenizer;
     ov::AnyMap draft_properties = draft_model_desc.properties.empty() ? main_model_desc.properties : draft_model_desc.properties;
-    // to create `main_pipeline` with enabled validation_mode and `draft_pipeline` with disabled validation mode
-    m_main_pipeline = std::make_shared<ContinuousBatchingForSpeculativeDecodingImpl>(
-        main_model_desc.model, main_model_tokenizer, main_model_desc.generation_config,
-        scheduler_configs.first, main_device, main_model_desc.properties, true);
-    m_draft_pipeline = std::make_shared<ContinuousBatchingForSpeculativeDecodingImpl>(
+    // The main validates in a core pipeline; the draft keeps validation mode off. Fast draft never has an embedder.
+    auto main = std::make_shared<ContinuousBatchingImpl>(main_model_desc.model,
+                                                         main_model_tokenizer,
+                                                         scheduler_configs.first,
+                                                         main_device,
+                                                         main_model_desc.properties,
+                                                         main_model_desc.generation_config,
+                                                         true);
+    auto draft = std::make_shared<ContinuousBatchingForSpeculativeDecodingImpl>(
         draft_model_desc.model, draft_model_tokenizer, draft_model_desc.generation_config,
         scheduler_configs.second, draft_device, draft_properties, false);
+    use_draft_hook(std::move(main), std::move(draft), {}, false);
 
     m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
-    m_draft_pipeline->raw_perf_metrics.m_inference_durations =  {{ MicroSeconds(0.0f) }};
+}
+
+void ContinuousBatchingPipeline::SpeculativeDecodingImpl::use_draft_hook(
+    std::shared_ptr<ContinuousBatchingImpl> main,
+    std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
+    DraftPipelineHook::Callbacks callbacks,
+    bool needs_hidden_states) {
+    OPENVINO_ASSERT(!m_draft_hook, "use_draft_hook() was already called");
+    OPENVINO_ASSERT(main, "A draft hook needs a main pipeline");
+    m_draft_pipeline = std::move(draft);
+    m_draft_hook = std::make_shared<DraftPipelineHook>(m_draft_pipeline,
+                                                       std::move(callbacks),
+                                                       std::function<void()>{},
+                                                       needs_hidden_states);
+    main->set_speculation_hook(m_draft_hook);
+    m_hooked_main = std::move(main);
+    GENAI_DEBUG("Speculative decoding runs the draft through a hook on the main pipeline (hidden states: %d)",
+                static_cast<int>(needs_hidden_states));
+}
+
+ContinuousBatchingPipeline::ContinuousBatchingImpl&
+ContinuousBatchingPipeline::SpeculativeDecodingImpl::main_impl() const {
+    return m_draft_hook ? *m_hooked_main : *m_main_pipeline;
+}
+
+void ContinuousBatchingPipeline::SpeculativeDecodingImpl::copy_draft_metrics() {
+    if (!m_draft_hook) {
+        m_perf_metrics.draft_model_metrics.raw_metrics = m_draft_pipeline->raw_perf_metrics;
+        m_perf_metrics.draft_markov_head_metrics.raw_metrics = m_draft_pipeline->dflash_markov_head_perf_metrics;
+        m_perf_metrics.draft_sampling_metrics.raw_metrics = m_draft_pipeline->dflash_sampling_perf_metrics;
+        return;
+    }
+    const SDPerModelsPerfMetrics draft = m_draft_hook->perf_metrics();
+    m_perf_metrics.num_draft_tokens = draft.num_draft_tokens;
+    m_perf_metrics.num_accepted_tokens = draft.num_accepted_tokens;
+    m_perf_metrics.draft_step_metrics.raw_metrics = draft.draft_step_metrics.raw_metrics;
+    m_perf_metrics.draft_model_metrics.raw_metrics = draft.draft_model_metrics.raw_metrics;
+    m_perf_metrics.draft_markov_head_metrics.raw_metrics = draft.draft_markov_head_metrics.raw_metrics;
+    m_perf_metrics.draft_sampling_metrics.raw_metrics = draft.draft_sampling_metrics.raw_metrics;
 }
 
 GenerationHandle
@@ -174,6 +217,27 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
                                                                  std::optional<ov::Tensor> prompt_ids,
                                                                  std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
+    if (m_draft_hook) {
+        // A request without assistant tokens or a confidence threshold runs on the main alone.
+        if (!sampling_params.is_assisting_generation()) {
+            return m_hooked_main->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
+        }
+        OPENVINO_ASSERT(!m_draft_hook->has_draft_request(request_id),
+                        "Request ",
+                        request_id,
+                        " already has a draft request");
+        // lm_extra_inputs feed the main model only, as on the legacy path.
+        const GenerationConfig draft_sampling_params = make_draft_sampling_params(sampling_params);
+        m_draft_hook->register_draft_request(
+            request_id,
+            m_draft_pipeline->add_request(request_id, input_ids, draft_sampling_params, prompt_ids));
+        try {
+            return m_hooked_main->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
+        } catch (...) {
+            m_draft_hook->discard_draft_request(request_id);
+            throw;
+        }
+    }
     const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
     try {
         // The speculative draft path only uses language-model inputs. Multimodal auxiliary inputs such as
@@ -195,6 +259,24 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
                                                                  const std::string& prompt,
                                                                  const ov::genai::GenerationConfig& sampling_params) {
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
+    if (m_draft_hook) {
+        if (!sampling_params.is_assisting_generation()) {
+            return m_hooked_main->add_request(request_id, prompt, sampling_params);
+        }
+        OPENVINO_ASSERT(!m_draft_hook->has_draft_request(request_id),
+                        "Request ",
+                        request_id,
+                        " already has a draft request");
+        m_draft_hook->register_draft_request(
+            request_id,
+            m_draft_pipeline->add_request(request_id, prompt, make_draft_sampling_params(sampling_params)));
+        try {
+            return m_hooked_main->add_request(request_id, prompt, sampling_params);
+        } catch (...) {
+            m_draft_hook->discard_draft_request(request_id);
+            throw;
+        }
+    }
     const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
     try {
         m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, prompt, draft_sampling_params)});
@@ -206,7 +288,7 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
 }
 
 bool ContinuousBatchingPipeline::SpeculativeDecodingImpl::has_non_finished_requests() {
-    return m_main_pipeline->has_non_finished_requests();
+    return main_impl().has_non_finished_requests();
 }
 
 void print_generated_request(const ov::genai::GeneratedRequests& requests) {
@@ -223,6 +305,10 @@ void print_generated_request(const ov::genai::GeneratedRequests& requests) {
 }
 
 void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
+    if (m_draft_hook) {
+        step_with_hook();
+        return;
+    }
     // this blocks adding new requests during step as it may break coherence between main and draft models
     std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
 
@@ -360,6 +446,40 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
     }
 }
 
+void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step_with_hook() {
+    std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
+    const auto step_start = std::chrono::steady_clock::now();
+    const double draft_before = m_draft_hook->draft_microseconds();
+    const size_t generated_before = m_draft_hook->generated_tokens();
+
+    // A failure needs no cleanup here: the core main fails its requests, and the hook fails the draft.
+    m_hooked_main->step();
+
+    const auto step_end = std::chrono::steady_clock::now();
+    m_pipeline_metrics = m_hooked_main->get_metrics();
+    const float step_duration = PerfMetrics::get_microsec(step_end - step_start);
+    // The draft forward runs inside the main step and the hook times it; max() only absorbs rounding. The draft
+    // update_request() and sync in on_step_result() stay in the main duration.
+    const float main_duration =
+        std::max(0.f, step_duration - static_cast<float>(m_draft_hook->draft_microseconds() - draft_before));
+    m_sd_metrics.main_duration += main_duration / 1e6;
+
+    const size_t num_generated_tokens = m_draft_hook->generated_tokens() - generated_before;
+    if (num_generated_tokens > 0) {
+        RawPerfMetrics& raw_perf_counters = m_perf_metrics.raw_metrics;
+        raw_perf_counters.m_token_infer_durations.emplace_back(step_duration);
+        raw_perf_counters.m_inference_durations[0] += MicroSeconds(step_duration);
+        raw_perf_counters.m_new_token_times.emplace_back(step_end);
+        raw_perf_counters.m_batch_sizes.emplace_back(num_generated_tokens);
+
+        RawPerfMetrics& main_raw_perf_counters = m_perf_metrics.main_model_metrics.raw_metrics;
+        main_raw_perf_counters.m_durations.push_back(MicroSeconds(main_duration));
+        main_raw_perf_counters.m_inference_durations[0] += MicroSeconds(m_pipeline_metrics.inference_duration);
+        main_raw_perf_counters.m_batch_sizes.push_back(num_generated_tokens);
+        m_sd_metrics.update_generated_len(num_generated_tokens);
+    }
+}
+
 std::vector<EncodedGenerationResult>
 ContinuousBatchingPipeline::SpeculativeDecodingImpl::generate(const std::vector<ov::Tensor>& input_ids,
                                                               const std::vector<GenerationConfig>& sampling_params,
@@ -374,7 +494,7 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::generate(const std::vector<
                                   ov::Tensor& main_in) {
         if (main_cfg.assistant_confidence_threshold == 0.f) {
             if (!main_cfg.num_assistant_tokens.has_value() || main_cfg.num_assistant_tokens.value() == 0) {
-                main_cfg.num_assistant_tokens = m_main_pipeline->default_num_assistant_tokens;
+                main_cfg.num_assistant_tokens = m_draft_pipeline->default_num_assistant_tokens;
             }
         }
         main_in = in_ids;
@@ -398,26 +518,47 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::generate(const std::vector<
 SpeculativeDecodingMetrics
 ContinuousBatchingPipeline::SpeculativeDecodingImpl::get_speculative_decoding_metrics() {
     std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
-    return m_sd_metrics;
+    if (!m_draft_hook) {
+        return m_sd_metrics;
+    }
+    // The hook keeps the draft side; this instance times the main steps and counts their tokens.
+    SpeculativeDecodingMetrics metrics = m_draft_hook->get_metrics();
+    metrics.main_duration = m_sd_metrics.main_duration;
+    metrics.m_generated_len = m_sd_metrics.m_generated_len;
+    return metrics;
 };
 
 void ContinuousBatchingPipeline::SpeculativeDecodingImpl::drop_requests() {
     m_draft_pipeline->finish_request();
-    m_main_pipeline->finish_request();
+    // A core main that fails a step fails and releases its requests itself.
+    if (!m_draft_hook) {
+        m_main_pipeline->finish_request();
+    }
 }
 
 void ContinuousBatchingPipeline::SpeculativeDecodingImpl::discard_awaiting_request(uint64_t request_id) {
-    m_main_pipeline->discard_awaiting_request(request_id);
+    main_impl().discard_awaiting_request(request_id);
+    if (m_draft_hook) {
+        m_draft_hook->discard_draft_request(request_id);
+        return;
+    }
     m_draft_pipeline->discard_awaiting_request(request_id);
     m_draft_generations.erase(request_id);
 }
 
 
 bool ContinuousBatchingPipeline::SpeculativeDecodingImpl::is_requests_empty() {
+    if (m_draft_hook) {
+        return !m_hooked_main->has_non_finished_requests() && m_draft_pipeline->is_requests_empty();
+    }
     return m_main_pipeline->is_requests_empty() && m_draft_pipeline->is_requests_empty();
 }
 
 std::vector<SequenceGroup::Ptr> ContinuousBatchingPipeline::SpeculativeDecodingImpl::get_awaiting_requests() {
+    // A main-only request has no draft copy, so the awaiting counts may differ.
+    if (m_draft_hook) {
+        return m_hooked_main->get_awaiting_requests();
+    }
     auto main_awaiting_requests = m_main_pipeline->get_awaiting_requests();
     auto draft_awaiting_requests = m_draft_pipeline->get_awaiting_requests();
     validate_awaiting_requests(main_awaiting_requests, draft_awaiting_requests);

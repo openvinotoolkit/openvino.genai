@@ -53,13 +53,19 @@ GeneratedSequences detail::make_generated_sequences(const SequenceGroup::Ptr& re
 ContinuousBatchingPipeline::DraftPipelineHook::DraftPipelineHook(
     std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
     Callbacks callbacks,
-    std::function<void()> draft_forward)
+    std::function<void()> draft_forward,
+    bool needs_hidden_states)
     : m_draft(std::move(draft)),
       m_callbacks(std::move(callbacks)),
-      m_draft_forward(std::move(draft_forward)) {
+      m_draft_forward(std::move(draft_forward)),
+      m_needs_hidden_states(needs_hidden_states) {
     OPENVINO_ASSERT(m_draft, "A draft pipeline hook needs a draft pipeline");
     // multistep() writes m_inference_durations[0], which the SDPI constructor leaves unsized.
     m_draft->reset_draft_perf_metrics();
+}
+
+bool ContinuousBatchingPipeline::DraftPipelineHook::needs_hidden_states() const {
+    return m_needs_hidden_states;
 }
 
 void ContinuousBatchingPipeline::DraftPipelineHook::register_draft_request(uint64_t request_id,
@@ -74,6 +80,11 @@ void ContinuousBatchingPipeline::DraftPipelineHook::discard_draft_request(uint64
     m_draft->discard_awaiting_request(request_id);
     std::lock_guard<std::mutex> lock{m_draft_handles_mutex};
     m_draft_handles.erase(request_id);
+}
+
+bool ContinuousBatchingPipeline::DraftPipelineHook::has_draft_request(uint64_t request_id) {
+    std::lock_guard<std::mutex> lock{m_draft_handles_mutex};
+    return m_draft_handles.count(request_id) > 0;
 }
 
 GenerationHandle ContinuousBatchingPipeline::DraftPipelineHook::find_draft_handle(uint64_t request_id) {
@@ -110,11 +121,14 @@ size_t ContinuousBatchingPipeline::DraftPipelineHook::on_request_added(const Seq
 
 void ContinuousBatchingPipeline::DraftPipelineHook::on_request_removed(uint64_t request_id, GenerationStatus) {
     release_draft_request(request_id);
+    m_metrics.remove_request(static_cast<int64_t>(request_id));
+    m_generated_lens.erase(request_id);
 }
 
 void ContinuousBatchingPipeline::DraftPipelineHook::on_pipeline_failed(std::exception_ptr error) noexcept {
     m_draft->fail_pipeline(std::move(error));
     m_drafted.clear();
+    m_generated_lens.clear();
     std::lock_guard<std::mutex> lock{m_draft_handles_mutex};
     m_draft_handles.clear();
 }
@@ -128,6 +142,17 @@ void ContinuousBatchingPipeline::DraftPipelineHook::before_forward() {
 void ContinuousBatchingPipeline::DraftPipelineHook::on_step_result(const SequenceGroup::Ptr& request,
                                                                    const SpeculationStepResult& result) {
     const uint64_t request_id = request->get_request_id();
+    const bool is_beam_search = request->get_sampling_parameters().is_beam_search();
+    size_t generated_len = 0;
+    for (const Sequence::Ptr& sequence : request->get_sequences()) {
+        generated_len = is_beam_search ? std::max(generated_len, sequence->get_generated_len())
+                                       : generated_len + sequence->get_generated_len();
+    }
+    // Candidates are appended after this call, so the delta is what the sampler generated (accepted + 1).
+    size_t& recorded = m_generated_lens[request_id];
+    m_generated_tokens += generated_len > recorded ? generated_len - recorded : 0;
+    recorded = generated_len;
+
     const SamplerOutput::ValidatedWindow& window = result.window;
     if (window.num_candidates > 0) {
         m_perf_metrics.num_draft_tokens += window.num_candidates;
@@ -181,6 +206,7 @@ void ContinuousBatchingPipeline::DraftPipelineHook::prepare_proposals(const std:
     m_drafted = m_draft->get_generated_requests();
     const float duration = PerfMetrics::get_microsec(std::chrono::steady_clock::now() - start);
     m_metrics.draft_duration += duration / 1e6;
+    m_draft_microseconds += duration;
 
     // Count only the steps the draft recorded, so the parts a DFlash draft records line up with its steps.
     if (m_draft->raw_perf_metrics.m_durations.size() > recorded) {
@@ -252,6 +278,19 @@ SDPerModelsPerfMetrics ContinuousBatchingPipeline::DraftPipelineHook::perf_metri
 
 SpeculativeDecodingMetrics ContinuousBatchingPipeline::DraftPipelineHook::get_metrics() const {
     return m_metrics;
+}
+
+void ContinuousBatchingPipeline::DraftPipelineHook::reset_perf_metrics() {
+    m_perf_metrics = SDPerModelsPerfMetrics();
+    m_draft->reset_draft_perf_metrics();
+}
+
+double ContinuousBatchingPipeline::DraftPipelineHook::draft_microseconds() const {
+    return m_draft_microseconds;
+}
+
+size_t ContinuousBatchingPipeline::DraftPipelineHook::generated_tokens() const {
+    return m_generated_tokens;
 }
 
 }  // namespace ov::genai
