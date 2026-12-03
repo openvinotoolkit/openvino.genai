@@ -377,8 +377,8 @@ ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::Gemma4MtpDecodingImpl(
     ov::pass::SDPAToPagedAttention(false, false, true, false).run_on_model(main_desc.model);
     std::array<size_t, 4> shared_kv_widths;
     for (size_t i = 0; i < gemma4_shared_kv_names.size(); ++i) {
-        shared_kv_widths[i] = draft_desc.model->input(gemma4_shared_kv_names[i])
-                                  .get_partial_shape()[3].get_length();
+        const auto shape = draft_desc.model->input(gemma4_shared_kv_names[i]).get_partial_shape();
+        shared_kv_widths[i] = shape[1].get_length() * shape[3].get_length();
     }
     m_main_cache_layers = find_gemma4_pa_cache_layers(main_desc.model,
                                                       {shared_kv_widths[0], shared_kv_widths[2]});
@@ -469,6 +469,8 @@ GenerationHandle ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::add_request(
         effective_config.num_assistant_tokens = m_default_num_assistant_tokens;
     }
     validate_mtp_generation_config(effective_config);
+    OPENVINO_ASSERT(effective_config.is_greedy_decoding(),
+                     "Gemma4 MTP supports greedy decoding only; do_sample must be false.");
     OPENVINO_ASSERT(!config.num_assistant_tokens || *config.num_assistant_tokens > 0,
                     "Gemma4 MTP num_assistant_tokens must be positive.");
     OPENVINO_ASSERT(*effective_config.num_assistant_tokens < m_max_num_batched_tokens,
@@ -482,6 +484,9 @@ GenerationHandle ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::add_request(
     auto handle = m_main_pipeline->add_request(request_id, embeds, effective_config, prompt_ids, lm_extra_inputs);
     auto main_group = find_awaiting_request(m_main_pipeline->get_awaiting_requests(), request_id);
     m_requests.insert_or_assign(request_id, RequestState{std::move(main_group), {}, shape[1], 0, 0});
+    if (effective_config.stop_token_ids.empty()) {
+        effective_config.stop_token_ids = m_generation_config.stop_token_ids;
+    }
     m_request_configs.insert_or_assign(request_id, effective_config);
     return handle;
 }
@@ -723,6 +728,7 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
 
 void ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::step() {
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
+    std::cout << "GEMMA4 STEP" << std::endl;
     try {
         m_main_pipeline->pull_awaiting_requests();
         const auto before = m_main_pipeline->get_generated_requests();
