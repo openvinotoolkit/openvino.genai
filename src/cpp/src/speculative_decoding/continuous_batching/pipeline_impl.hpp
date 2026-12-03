@@ -78,6 +78,8 @@ public:
 
     void finish_request(int64_t request_id = -1);
     void pull_awaiting_requests(bool is_pause_request = false);
+    // Moves the awaiting request to the running ones, paused until update_request() gives it the main model's tokens.
+    void pull_awaiting_request(uint64_t request_id);
     GeneratedRequests get_generated_requests();
     UpdateRequestResult update_request(uint64_t request_id,
                                        const GeneratedSequences& candidates,
