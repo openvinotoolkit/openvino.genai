@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -28,6 +29,8 @@
 #include "openvino/genai/version.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/loop.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/variable.hpp"
 #include "openvino/runtime/compiled_model.hpp"
@@ -177,8 +180,10 @@ inline ContentHash structure_digest_of(const ov::op::v0::Constant& constant) {
 /**
  * @brief Feeds a graph into a ContentHash: every constant, and every operator's type, attributes and connectivity.
  *
- * Node/tensor names are never used (deliberately not visited here): OpenVINO auto-generates them from a
- * process-wide counter when not set explicitly, so they are not reproducible across processes. The bodies of
+ * Node names are never used (deliberately not visited here): OpenVINO auto-generates them from a process-wide
+ * counter when not set explicitly, so they are not reproducible across processes. The tensor names of the model's
+ * parameters and results are: they are set by the exporter, GenAI binds inputs and outputs by them, and two inputs of
+ * the same type that swap names are two different models. The bodies of
  * sub-graph operations (Loop, If, TensorIterator) are hashed recursively together with the descriptions that connect
  * them to the outer graph. An attribute of a type this class cannot hash is rejected instead of skipped, since
  * skipping it would let two different models share one identity.
@@ -233,6 +238,12 @@ public:
                 const size_t source_port = source.get_index();
                 mix_bytes(&source_ordinal, sizeof(source_ordinal));
                 mix_bytes(&source_port, sizeof(source_port));
+            }
+
+            if (ov::is_type<ov::op::v0::Parameter>(op)) {
+                mix_tensor_names(op->get_output_tensor(0).get_names());
+            } else if (ov::is_type<ov::op::v0::Result>(op)) {
+                mix_tensor_names(op->get_input_tensor(0).get_names());
             }
 
             for (const auto& output : op->outputs()) {
@@ -418,6 +429,17 @@ private:
     }
     void mix_bytes(const void* data, size_t size) {
         m_state = compute_content_hash(data, size, m_state.lo ^ (m_state.hi << 1));
+    }
+
+    void mix_tensor_names(const std::unordered_set<std::string>& names) {
+        const std::set<std::string> ordered(names.begin(), names.end());
+        const size_t count = ordered.size();
+        mix_bytes(&count, sizeof(count));
+        for (const std::string& name : ordered) {
+            const size_t size = name.size();
+            mix_bytes(&size, sizeof(size));
+            mix_bytes(name.data(), size);
+        }
     }
 
     ContentHash& m_state;

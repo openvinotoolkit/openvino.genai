@@ -125,6 +125,18 @@ std::shared_ptr<ov::Model> make_model_with_subtract(const std::vector<float>& we
     return model;
 }
 
+/// Two inputs of the same type that feed Subtract, named @p first and @p second in that order.
+std::shared_ptr<ov::Model> make_model_with_two_inputs(const std::string& first, const std::string& second) {
+    auto left = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2});
+    auto right = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2});
+    left->output(0).get_tensor().set_names({first});
+    right->output(0).get_tensor().set_names({second});
+    auto difference = std::make_shared<ov::op::v1::Subtract>(left, right);
+    auto result = std::make_shared<ov::op::v0::Result>(difference);
+    result->input(0).get_tensor().set_names({"logits"});
+    return std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{left, right});
+}
+
 }  // namespace
 
 TEST(TestModelIdentity, SameWeightsGiveTheSameDigest) {
@@ -143,6 +155,19 @@ TEST(TestModelIdentity, DifferentWeightsGiveADifferentDigest) {
 TEST(TestModelIdentity, SameBytesInADifferentShapeGiveADifferentDigest) {
     EXPECT_NE(compute_model_identity(make_model({1.f, 2.f, 3.f, 4.f}, {2, 2})),
               compute_model_identity(make_model({1.f, 2.f, 3.f, 4.f}, {1, 4})));
+}
+
+TEST(TestModelIdentity, InputsOfTheSameTypeThatSwapTheirNamesGiveDifferentDigests) {
+    EXPECT_EQ(compute_model_identity(make_model_with_two_inputs("input_ids", "attention_mask")),
+              compute_model_identity(make_model_with_two_inputs("input_ids", "attention_mask")));
+    EXPECT_NE(compute_model_identity(make_model_with_two_inputs("input_ids", "attention_mask")),
+              compute_model_identity(make_model_with_two_inputs("attention_mask", "input_ids")));
+}
+
+TEST(TestModelIdentity, TheNameOfAResultTensorIsPartOfTheDigest) {
+    auto renamed = make_model_with_two_inputs("input_ids", "attention_mask");
+    renamed->get_results()[0]->input(0).get_tensor().set_names({"hidden_states"});
+    EXPECT_NE(compute_model_identity(make_model_with_two_inputs("input_ids", "attention_mask")), compute_model_identity(renamed));
 }
 
 TEST(TestModelIdentity, SameConstantsWithADifferentOperatorGiveADifferentDigest) {
