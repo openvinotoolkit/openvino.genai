@@ -1,1 +1,2 @@
 kokoro==0.9.4
+misaki[zh]==0.9.4  # zh front end for the text2speech_misaki.py sample test

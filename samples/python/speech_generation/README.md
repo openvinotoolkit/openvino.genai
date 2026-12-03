@@ -3,6 +3,7 @@
 This folder contains Python examples for `openvino_genai.Text2SpeechPipeline`:
 
 - `text2speech.py`: basic text → audio generation (SpeechT5 and Kokoro)
+- `text2speech_misaki.py`: Kokoro with a caller-side G2P (misaki) for `zh` and `ja`
 - `kokoro_phonemize_fallback.py`: Kokoro unknown-word fallback behavior
 - `qwen3_tts.py`: unified Qwen3-TTS sample with subcommands for Base, CustomVoice, and VoiceDesign
 
@@ -22,7 +23,9 @@ This folder contains Python examples for `openvino_genai.Text2SpeechPipeline`:
         - `hi` (Hindi)
         - `it` (Italian)
         - `pt-br` (Portuguese, Brazil)
-    - Not yet supported for end-to-end text generation in this flow: `ja` (Japanese), `zh` (Chinese/Mandarin).
+        - `zh` (Chinese/Mandarin)
+        - `ja` (Japanese)
+    - `input_type="phonemes"` is a Kokoro feature: Other TTS models reject it.
 - **Qwen3-TTS**
     - Three model variants are covered by one sample with subcommands:
         - `qwen3_tts.py customvoice`: built-in speaker identities, with optional style `instruct`.
@@ -91,6 +94,9 @@ Within the Kokoro Text-to-Speech pipeline, `espeak-ng` is an external dependency
 - **Non-English (`es`, `fr-fr`, `hi`, `it`, `pt-br`)**:
   `espeak-ng` serves as the primary G2P (phonemization) engine. As such, it must be installed to enable end-to-end text-to-speech generation for these languages.
 
+- **`zh` (Chinese/Mandarin) and `ja` (Japanese)**:
+  The caller needs to phonemize input_text itself using misaki, and set `input_type=phonemes`. See `text2speech_misaki.py` sample.
+
 > **Note:**
 > `espeak-ng` is licensed under GPLv3 and must be installed separately. OpenVINO GenAI detects its presence automatically at runtime.
 
@@ -116,6 +122,11 @@ Kokoro (non-English):
 python text2speech.py --speaker_embedding_file_path ov_Kokoro-82M/voices/ef_dora.bin --language es ov_Kokoro-82M "Hola y bienvenidos a la generación de voz utilizando OpenVINO GenAI."
 ```
 
+Kokoro (`zh`/`ja` need a caller-side G2P - use `text2speech_misaki.py`, sample 2 below):
+```
+python text2speech_misaki.py ov_Kokoro-82M "你好，世界。" ov_Kokoro-82M/voices/zf_xiaobei.bin
+```
+
 Text2speech with speed control:
 ```
 python text2speech.py --speaker_embedding_file_path ov_Kokoro-82M/voices/af_heart.bin --language en-us --speed 1.15 ov_Kokoro-82M "Hello from OpenVINO GenAI with a faster speaking rate."
@@ -124,7 +135,26 @@ python text2speech.py --speaker_embedding_file_path ov_Kokoro-82M/voices/af_hear
 > **Note:** `text2speech.py` targets SpeechT5 and Kokoro. Qwen3-TTS is covered by
 > `qwen3_tts.py` — see the [Qwen3-TTS samples](#qwen3-tts-samples) section.
 
-### 2) `kokoro_phonemize_fallback.py` (Kokoro only)
+### 2) `text2speech_misaki.py` (Kokoro, zh and ja)
+
+GenAI has no Chinese/Japanese text front end, so the caller phonemizes and passes `input_type="phonemes"`. This
+sample connects [misaki](https://github.com/hexgrad/misaki)'s G2P output, after two alphabet mappings, to
+`Text2SpeechPipeline`:
+
+```sh
+pip install "misaki[zh]"      # Chinese front end
+pip install "misaki[ja]" pyopenjtalk-plus   # Japanese front end (needs a dictionary back end)
+
+python text2speech_misaki.py ov_Kokoro-82M "你好，世界。" ov_Kokoro-82M/voices/zf_xiaobei.bin
+python text2speech_misaki.py ov_Kokoro-82M "こんにちは、世界。" ov_Kokoro-82M/voices/jf_alpha.bin --language ja
+```
+
+The sample prints the phoneme payload it sends, so the G2P stage is visible. GenAI rejects a payload symbol that is not
+in the model vocabulary instead of dropping it, so the sample maps the places where misaki's IPA differs from
+Kokoro's alphabet (ASCII `g` -> `ɡ`, palatal-hook letters -> base consonant + `ʲ`, e.g. `ᶄ` -> `kʲ`); see the
+[speech generation guide](https://openvinotoolkit.github.io/openvino.genai/docs/use-cases/speech-generation/#phoneme-input-for-chinese-zh-and-japanese-ja) for the full payload rules.
+
+### 3) `kokoro_phonemize_fallback.py` (Kokoro only)
 
 This sample demonstrates how to use an OpenVINO-based fallback model for phonemization, allowing you to avoid relying on `espeak-ng` when working with English languages.
 
@@ -176,7 +206,7 @@ Qwen3-TTS ships as three model variants, and this folder provides one unified sa
 
 See the [Qwen3-TTS setup](#qwen3-tts-setup) section above for export commands.
 
-### 3) `qwen3_tts.py customvoice`
+### 4) `qwen3_tts.py customvoice`
 
 Speak with one of the model's built-in speakers.
 
@@ -205,7 +235,7 @@ For `Qwen3-TTS-12Hz-1.7B/0.6B-CustomVoice` models, the supported speaker list an
 | Ono_Anna | Playful Japanese female voice with a light, nimble timbre. | Japanese |
 | Sohee | Warm Korean female voice with rich emotion. | Korean |
 
-### 4) `qwen3_tts.py voice-design`
+### 5) `qwen3_tts.py voice-design`
 
 Design a new voice purely from a natural-language description. There is no speaker list; `--instruct` is required.
 
@@ -213,7 +243,7 @@ Design a new voice purely from a natural-language description. There is no speak
 python qwen3_tts.py voice-design qwen3_tts_voicedesign_ov "H-hey! You dropped your... uh... calculus notebook? I mean, I think it's yours? Maybe?" --instruct "Male, 17 years old, tenor range, gaining confidence - deeper breath support now, though vowels still tighten when nervous"
 ```
 
-### 5) `qwen3_tts.py base`
+### 6) `qwen3_tts.py base`
 
 Clone a voice from a short reference recording.
 
