@@ -43,6 +43,7 @@ public:
     void print_acceptance_rates();
     void print(bool is_printing_per_request = false);
 
+    void remove_request(int64_t request_id);
     void clean_up();
 };
 }

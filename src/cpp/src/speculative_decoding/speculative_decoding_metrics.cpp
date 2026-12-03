@@ -158,6 +158,12 @@ void SpeculativeDecodingMetrics::print(bool is_printing_per_request) {
 
 }
 
+void SpeculativeDecodingMetrics::remove_request(int64_t request_id) {
+    m_acceptance_rate.erase(request_id);
+    m_draft_accepted_tokens.erase(request_id);
+    m_draft_generated_len.erase(request_id);
+}
+
 void SpeculativeDecodingMetrics::clean_up() {
     m_acceptance_rate.clear();
     m_draft_accepted_tokens.clear();

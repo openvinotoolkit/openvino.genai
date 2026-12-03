@@ -23,6 +23,7 @@ public:
         return true;
     }
     void on_step_result(const SequenceGroup::Ptr& request, const SpeculationStepResult& result) override;
+    void on_request_removed(uint64_t request_id, GenerationStatus status) override;
     SpeculationProposal propose_candidates(const SequenceGroup::Ptr& request,
                                            const Sequence::Ptr& sequence,
                                            size_t max_candidates) override;

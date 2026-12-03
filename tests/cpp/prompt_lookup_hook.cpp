@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "openvino/core/except.hpp"
+#include "openvino/genai/generation_handle.hpp"
 #include "prompt_lookup/prompt_lookup_hook.hpp"
 #include "sequence_group.hpp"
 #include "utils.hpp"
@@ -129,6 +130,38 @@ TEST_F(TestPromptLookupHook, metrics_ignore_window_without_candidates) {
     EXPECT_THROW(metrics.get_draft_accepted_tokens_counter(2), ov::Exception);
     // Last, because get_iteration_number inserts an empty entry for an unknown id.
     EXPECT_EQ(metrics.get_iteration_number(2), 0u);
+}
+
+TEST_F(TestPromptLookupHook, metrics_drop_removed_requests) {
+    std::vector<SequenceGroup::Ptr> requests;
+    for (uint64_t request_id = 0; request_id < 5; ++request_id) {
+        requests.push_back(make_request(request_id, {1}, {}, 2));
+        hook.on_request_added(requests.back());
+    }
+
+    hook.on_step_result(requests[0], SpeculationStepResult{{3, 1}, 0, {}});
+    hook.on_request_removed(0, GenerationStatus::FINISHED);
+    hook.on_step_result(requests[1], SpeculationStepResult{{4, 2}, 0, {}});
+    hook.on_step_result(requests[2], SpeculationStepResult{{2, 2}, 0, {}});
+    hook.on_step_result(requests[3], SpeculationStepResult{{4, 1}, 0, {}});
+    hook.on_step_result(requests[1], SpeculationStepResult{{4, 4}, 0, {}});
+    hook.on_step_result(requests[3], SpeculationStepResult{{4, 3}, 0, {}});
+    hook.on_request_removed(2, GenerationStatus::CANCEL);
+    hook.on_step_result(requests[4], SpeculationStepResult{{0, 0}, 0, {}});
+    EXPECT_NO_THROW(hook.on_request_removed(4, GenerationStatus::FINISHED));
+    SpeculativeDecodingMetrics metrics = hook.get_metrics();
+
+    // A removed id must read as unknown in both maps.
+    for (const int64_t removed_id : {0, 2, 4}) {
+        EXPECT_TRUE(std::isnan(metrics.get_avg_acceptance_rate(removed_id)));
+        EXPECT_THROW(metrics.get_draft_accepted_tokens_counter(removed_id), ov::Exception);
+    }
+    EXPECT_EQ(metrics.get_avg_acceptance_rate(1), 75.f);
+    EXPECT_EQ(metrics.get_draft_accepted_tokens_counter(1), 6u);
+    EXPECT_EQ(metrics.get_avg_acceptance_rate(3), 50.f);
+    EXPECT_EQ(metrics.get_draft_accepted_tokens_counter(3), 4u);
+    EXPECT_EQ(metrics.get_avg_acceptance_rate(-1), 62.5f);
+    EXPECT_EQ(metrics.get_draft_accepted_tokens_counter(-1), 10u);
 }
 
 TEST_F(TestPromptLookupHook, pads_short_proposals) {
