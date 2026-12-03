@@ -160,6 +160,7 @@ from .py_openvino_genai import (
     GenerationHandle,
     GenerationResult,
     GenerationStatus,
+    LinearAttentionCheckpointMode,
     SchedulerConfig,
     CacheEvictionConfig,
     AggregationMode,

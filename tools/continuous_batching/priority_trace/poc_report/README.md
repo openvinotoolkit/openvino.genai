@@ -7,6 +7,8 @@ Motivation:
 
 - OVMS: isolate interactive requests from batch jobs in one pipeline.
 - Agent serving: sub-agents fan out with a shared prefix, and agent contexts must survive tool calls.
+- Hybrid models (Qwen3.5): a resumed conversation must reuse its prefix, not only the part up to the last
+  linear-attention checkpoint.
 
 | # | Feature | API | Default | Commit |
 |---|---|---|---|---|
@@ -15,8 +17,9 @@ Motivation:
 | 3 | In-flight prefix sharing | `SchedulerConfig::share_in_flight_prefix` | off | `Add in-flight prefix` |
 | 4 | Prefix-cache LRU fix: release order, leaf first | none | always on | `Add retention policy` |
 | 5 | Prefix-cache retention hints | `GenerationConfig::cache_retention` | no hint | `Add retention policy` |
+| 6 | Linear-attention checkpoints at message boundaries | `SchedulerConfig::linear_attention_checkpoint_mode` | `INTERVAL` | `Add message-boundary linear-attention checkpoints` |
 
-Setup for all charts:
+Setup for the charts of features 1–5 (feature 6 has its own setup in its section):
 
 - TinyLlama-1.1B-Chat on CPU (Intel Core i9-14900), Debug GenAI build, so compare relative changes.
 - 256 tokens per step, prefix caching and chunked prefill on.
@@ -160,15 +163,100 @@ The KV panel stacks the cached blocks that no request uses by retention priority
 - The no-hint run varies between runs: in an identical earlier run, all three agents restored only the shared 320
   tokens on turn 2.
 
-## 6. Validation
+## 6. Linear-attention checkpoints at message boundaries
+
+A hybrid model such as Qwen3.5 (Gated DeltaNet layers) can continue a cached prefix only where its linear-attention
+(LA) state was saved. KV blocks alone aren't enough: the recurrent state at that token is needed too. The current
+`INTERVAL` mode saves the state every `KV block size × cache_interval_multiplier` tokens. A saved state is a full
+recurrent state (20 MB for Qwen3.5-0.8B, 50 MB for Qwen3.5-4B), so the automatic multiplier spaces them far apart:
+93 blocks, 2976 tokens, for Qwen3.5-0.8B. A conversation shorter than that reuses nothing, and a longer one recomputes
+everything after the last multiple of 2976.
+
+`LinearAttentionCheckpointMode::MESSAGE_BOUNDARY` saves the state where the next request is likely to continue:
+
+| Saved at | Matches the next prompt when |
+|---|---|
+| End of the first message (system prompt and tools) | Other users or sub-agents share the system prompt |
+| Start of the generation prompt (`<\|im_start\|>assistant\n`) | Always: the next turn repeats the prompt up to there |
+| End of the request's KV prefix-cache hit | Later requests share a longer prefix, e.g. branches of a conversation |
+| End of the request, at its last full KV block | The reply comes back unchanged: tool loops, thinking off |
+
+Positions are rounded down to a KV block, so the KV prefix cache restores whole blocks and no KV block is copied.
+Example, agent tool loop on Qwen3.5-0.8B:
+
+```text
+step 1 prompt, 1786 tokens:
+[system + tools][user task][<|im_start|>assistant\n<think>\n\n</think>\n\n]
+                ▲ saved     ▲ saved          the reply ends at 1817 → state saved at 1792
+step 2 prompt, 2649 tokens:
+[system + tools][user task][assistant: reply 1][tool_response 1][generation prompt]
+└──── same tokens as step 1 up to 1817 ─────┘
+restores 1792 tokens, computes 25 of reply 1 again (block rounding) and 832 new ones
+```
+
+How it works, without changes to the LA ops: with cache interval 0, the ops read the state from one block and write
+the state after the step to another (`block_indices = {read, write}`). A step that ends at a checkpoint writes to a
+fresh row, which becomes the saved state; the next step reads it and writes the sequence's own row again. Saving
+copies nothing, and a request restored from a saved state reads it in its first step. The scheduler ends a prefill
+chunk at each checkpoint. Saved states are evicted least recently used first, and their rows go back to running
+sequences when the pool is full.
+
+Both modes use an `ILinearAttentionCheckpointStrategy`. `INTERVAL` keeps its existing block-manager checkpoints and
+can write several checkpoints in one forward pass. `MESSAGE_BOUNDARY` uses `MessageBoundaryPlacement` to plan prefill
+cuts and `LinearAttentionCheckpointCache` to manage detached rows. It writes one row per forward pass.
+
+When a cache budget is configured, `MESSAGE_BOUNDARY` shares the derived LA block ceiling across live rows,
+saved states and pending writes. If the pool is full and no saved block can be reclaimed, the step skips the
+optional checkpoint and writes to the live row. Hybrid restore prepares both KV and LA before committing either.
+
+Setup: Qwen3.5-0.8B, int8 weights, CPU, Release build, 256 tokens per step, 32 generated tokens per request, prompts
+of 1.5k to 5.3k tokens. Workloads are from `hybrid_checkpoint_workload.py`. Both modes have the same LA memory: they
+peaked at 23 rows, 475 MB.
+
+![INTERVAL vs MESSAGE_BOUNDARY](hybrid_checkpoints.png)
+
+Each bar is a request's prompt. Orange hatching shows tokens an earlier request already computed but this one computed
+again, because no LA state was saved there; dashed lines are the positions `INTERVAL` mode saves the state at. The time
+to first token is written after each bar; for requests that arrive together (`shared system`, `branches`) it includes
+waiting for the requests before them.
+
+| Workload: prompt tokens computed / sum of times to first token | No prefix caching | `INTERVAL` | `MESSAGE_BOUNDARY` |
+|---|---|---|---|
+| Chat, 5 turns, reply appended verbatim | 13023 / 34.3 s | 10047 / 28.9 s | 3615 / 10.1 s (−65%) |
+| Chat, 5 turns, template with thinking (drops past `<think>`) | 12851 / 40.0 s | 9875 / 27.8 s | 3699 / 11.0 s (−60%) |
+| Chat, 5 turns, template, thinking off | 13013 / 35.7 s | 10037 / 28.0 s | 3765 / 10.7 s (−62%) |
+| Agent, 5 steps of tool calls | 17589 / 48.6 s | 11637 / 32.4 s | 5205 / 15.0 s (−54%) |
+| 5 users of one 2.9k-token system prompt, 4 at once | 15623 / 124.7 s | 15623 / 124.2 s | 4231 / 23.9 s (−81%) |
+| Conversation of 3 turns, then 3 branches at once | 15535 / 82.0 s | 15535 / 82.2 s | 4303 / 23.3 s (−72%) |
+
+Percentages compare with `INTERVAL`. In the agent loop each step takes about 2.5 s with `MESSAGE_BOUNDARY`; with
+`INTERVAL` steps get slower until the conversation passes 2976 tokens, and again after that. `INTERVAL` reuses as many
+tokens only at multiplier 1, a saved state every 32 tokens, which needs 2048 rows (42 GB) in this run.
+
+What is still computed again:
+
+- Up to 31 tokens per request from rounding to a KV block (1792 instead of 1817 above). Removing it needs a copy of
+  the partly filled KV block at each checkpoint.
+- With thinking on, the 3 tokens of `<|im_start|>assistant\n` after the boundary: the template keeps them but drops
+  the `<think>` part after them.
+
+Output: 3 of 31 requests generate a different token, at token 2, 7 or 18, from the run without prefix caching. Interval
+mode at multiplier 1 restores at the same positions and differs at the same tokens, so this is greedy-decoding noise
+from a different chunking of the prefill, not from the new mode.
+
+## 7. Validation
 
 - C++ `tests_continuous_batching`: 995 passed. The new tests cover the sharing gate, priority inheritance, the
   computed-block restore, LRU order, retention order, TTL and the shared-block maximum. The only failures are 5
   tests that also fail on the base commit (GGUF tokenizer, uninstantiated suites).
 - Python `test_continuous_batching.py` (CB subset: prefix caching, preemption, chat, split-fuse, speculative,
   Eagle3, prompt lookup, sharing, retention): 86 passed, 6 skipped.
+- Feature 6: 104 targeted `tests_continuous_batching` tests passed on CPU, 37 `tests_cache_allocation_failure` tests
+  passed, and all 5 tests in `test_hybrid_message_checkpoints.py` passed with the offline tiny Qwen3.5 export.
+  At multiplier 64 with 512 KV blocks, all five tiny-model workloads stayed within the eight-block physical LA
+  budget, and all 29 requests matched a run without prefix caching.
 
-## 7. Not in this POC
+## 8. Not in this POC
 
 - Python bindings for priority scheduling: `GenerationConfig::priority`, `PrioritySchedulingConfig`,
   `PriorityPreemptionMode`.
@@ -179,8 +267,13 @@ The KV panel stacks the cached blocks that no request uses by retention priority
 - `OV_GENAI_SCHEDULER_TRACE`: a debug trace inside the library, used to produce these charts. Not meant to be merged
   as is.
 - Release-build numbers on a customer workload.
+- `MESSAGE_BOUNDARY` with speculative decoding or prompt lookup (the pipeline throws), beam search, or without
+  `dynamic_split_fuse` (only the end-of-request checkpoint is saved).
+- `MESSAGE_BOUNDARY` docs, `.pyi` stubs, C and JS bindings, and a CI job for its Python test.
+- Token-id input with the Qwen3.5 VLM-based pipeline fails with `Tensor was not initialized`, so the workloads send
+  text prompts. Seems unrelated to this POC.
 
-## 8. Reproduce
+## 9. Reproduce
 
 ```sh
 M=<TinyLlama-1.1B-Chat OpenVINO dir>
@@ -196,3 +289,17 @@ python $T/visualize_scheduler_trace.py /tmp/ret.0.jsonl /tmp/ret.1.jsonl \
 
 The `demo` and `memory_pressure` charts are from the earlier POC run, made before features 2–5 were added. Features
 2–5 change nothing when sharing is off and no hints are set, apart from the LRU order.
+
+Feature 6 (export with the `VLM (qwen3.5)` CI recipe: `transformers==5.15.1`, optimum-intel `7995031`):
+
+```sh
+optimum-cli export openvino --model Qwen/Qwen3.5-0.8B --task image-text-to-text --weight-format int8 qwen35-0.8b
+W="--model qwen35-0.8b --scale 4 --turns 5 --num-kv-blocks 2048 --max-new-tokens 32"
+python $T/hybrid_checkpoint_workload.py $W --no-prefix-caching --out nopc.json --label "no prefix caching"
+python $T/hybrid_checkpoint_workload.py $W --out interval.json --label INTERVAL
+python $T/hybrid_checkpoint_workload.py $W --check --mode MESSAGE_BOUNDARY --out msg.json --label MESSAGE_BOUNDARY
+python $T/visualize_hybrid_checkpoints.py interval.json msg.json --intervals 2976 0 \
+    --workloads agent_tool_loop chat_template_thinking shared_system_prompt branch_conversation -o h.png
+```
+
+The images are 1500 px wide, 256-color PNG.

@@ -62,6 +62,26 @@ size_t get_available_cpu_memory() {
     return std::numeric_limits<size_t>::max();
 }
 
+// Returns the tokens the chat template appends to start a reply, or none when the tokenizer has no chat template.
+std::vector<int64_t> get_generation_prompt_tokens(ov::genai::Tokenizer tokenizer) {
+    if (tokenizer.get_chat_template().empty()) {
+        return {};
+    }
+    const ov::genai::ChatHistory history({{{"role", "user"}, {"content", "x"}}});
+    const std::string with_generation_prompt = tokenizer.apply_chat_template(history, true);
+    const std::string without_generation_prompt = tokenizer.apply_chat_template(history, false);
+    if (with_generation_prompt.size() <= without_generation_prompt.size() ||
+        with_generation_prompt.compare(0, without_generation_prompt.size(), without_generation_prompt) != 0) {
+        return {};
+    }
+    const ov::Tensor ids = tokenizer
+                               .encode(with_generation_prompt.substr(without_generation_prompt.size()),
+                                       {ov::genai::add_special_tokens(false)})
+                               .input_ids;
+    const int64_t* data = ids.data<int64_t>();
+    return std::vector<int64_t>(data, data + ids.get_size());
+}
+
 // Returns 0 when the model does not export intermediate hidden states.
 size_t get_hidden_state_bytes_per_token(const ov::CompiledModel& compiled_model) {
     for (const auto& output : compiled_model.outputs()) {
@@ -304,6 +324,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         m_hidden_state_cache = std::make_unique<HiddenStateCache>([cache_orchestrator, kv_block_size] {
             return cache_orchestrator->get_block_manager(CacheType::KV_CACHE).get_total_block_count() * kv_block_size;
         });
+    }
+
+    if (m_scheduler->linear_attention_checkpoints_need_prompt_ids()) {
+        m_scheduler->set_linear_attention_generation_prompt(get_generation_prompt_tokens(m_tokenizer));
     }
 
     m_sampler = std::make_shared<Sampler>(m_tokenizer, sampler_num_threads);
@@ -1426,9 +1450,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
 
             const std::optional<CacheRetentionConfig> retention = get_retention_on_finish(request);
             for (const auto& sequence : request->get_sequences()) {
-                if (m_scheduler->has_block_table(sequence->get_id())) {
-                    m_scheduler->free_sequence(sequence->get_id(), retention);
-                }
+                m_scheduler->free_sequence(sequence->get_id(), retention);
             }
             m_sampler->clear_request_info(request->get_request_id());
             requests_iterator = m_requests.erase(requests_iterator);
@@ -1466,9 +1488,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reset_cache_usage_stat
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
     for (const std::shared_ptr<ov::genai::SequenceGroup> request : m_requests) {
         for (const auto& sequence : request->get_sequences()) {
-            if (m_scheduler->has_block_table(sequence->get_id())) {
-                m_scheduler->free_sequence(sequence->get_id());
-            }
+            m_scheduler->free_sequence(sequence->get_id());
         }
         m_sampler->clear_request_info(request->get_request_id());
     }
@@ -1500,9 +1520,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
         for (const auto& sequence : request->get_sequences()) {
             bool sequence_released = true;
             try {
-                if (m_scheduler->has_block_table(sequence->get_id())) {
-                    m_scheduler->free_sequence(sequence->get_id());
-                }
+                m_scheduler->abort_sequence(sequence->get_id());
             } catch (...) {
                 sequence_released = false;
                 released = false;

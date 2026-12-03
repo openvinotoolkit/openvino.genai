@@ -324,6 +324,19 @@ class OverwritableBlocksHashStore {
 class CacheStateDumper;
 
 /**
+ * Holds blocks of a BlockManager pool outside any sequence and gives them back when sequences need them.
+ * BlockManager calls it with its own lock held, so implementations must not call back into the BlockManager.
+ */
+class IBlockReclaimer {
+public:
+    virtual ~IBlockReclaimer() = default;
+    /// @return Number of blocks take_reclaimable_block() can give back.
+    virtual size_t num_reclaimable_blocks() const = 0;
+    /// @return A block whose only holder was the reclaimer, which the caller returns to the pool, or nullptr.
+    virtual CacheBlock::Ptr take_reclaimable_block() = 0;
+};
+
+/**
  * @brief Maintains a layered pool of cache block descriptors, freeing or allocating them as requested.
  */
 class BlockAllocator {
@@ -724,13 +737,16 @@ public:
     void free_uncached(const BlocksPerLayer& blocks_for_all_layers) {
         OPENVINO_ASSERT(blocks_for_all_layers.size() == m_num_layers);
         for (size_t layer_idx = 0; layer_idx < m_num_layers; ++layer_idx) {
-            auto& block_ptr = blocks_for_all_layers[layer_idx];
-            block_ptr->release();
-            if (block_ptr->is_free()) {
-                m_free_blocks[layer_idx].push_back(block_ptr);
-                ++m_free_blocks_num[layer_idx];
-            }
+            free_uncached_block(blocks_for_all_layers[layer_idx], layer_idx);
         }
+    }
+
+    void free_uncached_block(const CacheBlock::Ptr& block, size_t layer_idx) {
+        if (block->get_references_count() == 1) {
+            m_free_blocks[layer_idx].push_back(block);
+            ++m_free_blocks_num[layer_idx];
+        }
+        block->release();
     }
 
     /**
@@ -989,6 +1005,7 @@ public:
  * blocks within the block table being associated with "logical" block indices.
  */
 class BlockManager {
+    friend class LinearAttentionCheckpointCache;
 public:
     struct LinearAttentionLiveState {
         size_t endpoint = 0;
@@ -1031,6 +1048,8 @@ private:
     size_t m_fixed_blocks_per_sequence = 0;  /// When > 0, each sequence gets exactly this many blocks.
     size_t m_max_total_blocks = 0;  /// When > 0, the pool may never grow beyond this many blocks.
     bool m_restore_latest_prefix_block_only = false;
+    // Gives back blocks held outside sequences when sequences need them; see set_block_reclaimer().
+    IBlockReclaimer* m_block_reclaimer = nullptr;
     // Set by enable_computed_token_tracking(); see there.
     bool m_track_computed_tokens = false;
     // Prefix hash -> sequence that allocated the registered block and writes it. Entries are dropped when the
@@ -1052,7 +1071,7 @@ private:
 
     std::map<uint64_t, LinearAttentionLiveState> m_linear_attention_live_states;
 
-    std::mutex m_cached_blocks_map_mutex;
+    mutable std::mutex m_cached_blocks_map_mutex;
 public:
     struct PrefixRestorePlan {
         std::vector<size_t> block_content_lengths;
@@ -1966,6 +1985,47 @@ public:
         return get_total_block_count() - num_free_blocks();
     }
 
+private:
+    /**
+     * Takes one block out of the pool without assigning it to a sequence, growing the pool within its ceiling
+     * when it has no free block. At the ceiling, reclaim an unpinned checkpoint if possible.
+     * Requires m_cached_blocks_map_mutex and a single-layer manager without prefix caching.
+     */
+    CacheBlock::Ptr allocate_detached_block_unlocked() {
+        OPENVINO_ASSERT(!m_enable_prefix_caching && m_num_layers == 1,
+                        "Detached blocks require a single-layer block manager without prefix caching");
+        if (!m_allocator.can_allocate_blocks(1)) {
+            const size_t grown_block_count = get_total_block_count() + 1;
+            if (can_increase_block_count_to(grown_block_count)) {
+                m_allocator.increase_block_count(grown_block_count);
+            } else {
+                reclaim_blocks(1);
+                if (!m_allocator.can_allocate_blocks(1)) {
+                    return nullptr;
+                }
+            }
+        }
+        return m_allocator.allocate_block(0);
+    }
+
+    /// Drops one holder of a detached block with m_cached_blocks_map_mutex held.
+    void release_detached_block_unlocked(const CacheBlock::Ptr& block) {
+        m_allocator.free_uncached_block(block, 0);
+    }
+
+    /**
+     * Lets sequences take blocks that @p reclaimer holds outside them: they count as free, and an allocation for a
+     * sequence that finds no free block takes them back. Only for managers without prefix caching.
+     * @param reclaimer Must outlive this manager's allocations, or nullptr to remove it.
+     */
+    void set_block_reclaimer(IBlockReclaimer* reclaimer) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        OPENVINO_ASSERT(!m_enable_prefix_caching, "Block reclaimers require a block manager without prefix caching");
+        OPENVINO_ASSERT(!reclaimer || !m_block_reclaimer, "A block reclaimer is already registered");
+        m_block_reclaimer = reclaimer;
+    }
+
+public:
     std::map<int64_t, size_t> get_cached_block_counts_by_retention_priority() const {
         return m_allocator.get_cached_block_counts_by_retention_priority();
     }
@@ -2260,6 +2320,7 @@ public:
      * @return The number of additional tokens that can be stored.
      */
     size_t available_token_slots(SequenceGroup::CPtr seq_group) const {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         if (m_fixed_blocks_per_sequence > 0) {
             // Fixed block count: once allocated, unlimited tokens can be served.
             // If not yet allocated, capacity depends on available blocks.
@@ -2295,6 +2356,7 @@ public:
      * @return Whether the allocation is feasible.
      */
     bool can_allocate_tokens(SequenceGroup::CPtr seq_group, size_t num_tokens) const {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         if (m_fixed_blocks_per_sequence > 0) {
             // Fixed block count: check if we can allocate the fixed number of blocks
             // for each running sequence that does not yet have them.
@@ -2330,6 +2392,7 @@ public:
                                                         SequenceGroup::CPtr seq_group,
                                                         size_t num_tokens,
                                                         size_t prompt_size = 0) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         std::map<size_t, std::list<size_t>> copy_blocks_map;
         if (m_fixed_blocks_per_sequence > 0) {
             auto seq_id = sequence->get_id();
@@ -2381,11 +2444,12 @@ public:
     /// @brief Grows towards @p num_blocks, clamped to the configured ceiling.
     /// @return Whether the pool actually grew.
     bool increase_block_count_up_to(size_t num_blocks) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         const size_t target = m_max_total_blocks > 0 ? std::min(num_blocks, m_max_total_blocks) : num_blocks;
         if (target <= get_total_block_count()) {
             return false;
         }
-        increase_block_count(target);
+        m_allocator.increase_block_count(target);
         return true;
     }
 
@@ -2394,6 +2458,7 @@ public:
      * @param num_blocks The new number of blocks.
      */
     void increase_block_count(size_t num_blocks) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         OPENVINO_ASSERT(can_increase_block_count_to(num_blocks),
                         "Cache block pool cannot grow to ", num_blocks,
                         " blocks: the configured budget allows at most ", m_max_total_blocks,
@@ -2628,7 +2693,8 @@ public:
      * @return Whether enough cache blocks are available to host the sequences in the group.
      */
     bool can_append_slots(SequenceGroup::CPtr seq_group) {
-        return required_blocks_count(std::move(seq_group)) <= m_allocator.num_free_blocks(0);
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        return can_allocate_blocks(required_blocks_count_unlocked(std::move(seq_group)));
     }
 
     /**
@@ -2813,6 +2879,8 @@ public:
         if (m_enable_prefix_caching) {
             OPENVINO_ASSERT(required_blocks_count_unlocked(seq_group) <= m_allocator.num_free_blocks(0),
                             "Insufficient cache blocks to append sequence group slots");
+        } else if (m_block_reclaimer) {
+            reclaim_blocks(required_blocks_count_unlocked(seq_group));
         }
         // Will always allocate the identical number of new blocks (if any) to each of the "layers" to keep the
         // number of blocks occupied by each "layer" identical at all times.
@@ -3590,10 +3658,24 @@ private:
     }
 
     bool can_allocate_blocks(size_t num_blocks) const {
-        for (size_t layer_idx = 0; layer_idx < m_num_layers; layer_idx++) {
-            if (!m_allocator.can_allocate_blocks(num_blocks, layer_idx)) return false;
+        const bool can_allocate = m_allocator.can_allocate_blocks(num_blocks);
+        if (can_allocate || !m_block_reclaimer) {
+            return can_allocate;
         }
-        return true;
+        const size_t num_reclaimable = m_block_reclaimer->num_reclaimable_blocks();
+        return m_allocator.can_allocate_blocks(num_blocks > num_reclaimable ? num_blocks - num_reclaimable : 0);
+    }
+
+    /// Takes blocks back from the reclaimer until the pool has @p num_blocks free blocks or it has none left.
+    void reclaim_blocks(size_t num_blocks) {
+        while (m_block_reclaimer && m_allocator.num_free_blocks(0) < num_blocks) {
+            std::list<CacheBlock::Ptr> free_node(1);
+            CacheBlock::Ptr block = m_block_reclaimer->take_reclaimable_block();
+            if (!block) {
+                break;
+            }
+            m_allocator.free_prepared(block, free_node, 0);
+        }
     }
 
     /// @return Whether free_sequence() releases a sequence's blocks last block first, so the prefix cache overwrites
@@ -3669,6 +3751,7 @@ private:
                 set_empty_linear_attention_live_state(sequence_id, live_rows);
             }
         } else if (!m_enable_prefix_caching) {
+            reclaim_blocks(num_blocks);
             for (size_t layer_idx = 0; layer_idx < m_block_table[sequence_id].size(); layer_idx++) {
                 auto& block_table = m_block_table[sequence_id][layer_idx];
                 for (size_t i = 0; i < num_blocks; ++i) {

@@ -175,6 +175,11 @@ public:
 
     bool has_non_finished_requests() override;
 
+    bool needs_prompt_ids() const override {
+        // Linear-attention message-boundary checkpoints find message boundaries in prompt token ids.
+        return m_scheduler->linear_attention_checkpoints_need_prompt_ids();
+    }
+
     // Removes a request that add_request() queued and no step has pulled yet.
     void discard_awaiting_request(uint64_t request_id);
 

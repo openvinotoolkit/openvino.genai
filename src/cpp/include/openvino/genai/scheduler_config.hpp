@@ -16,6 +16,30 @@ namespace ov::genai {
 inline constexpr std::size_t DEFAULT_LINEAR_ATTENTION_CACHE_INTERVAL_MULTIPLIER = 8;
 
 /**
+ * @brief Defines where a hybrid (linear-attention) model saves its linear-attention state for prefix caching.
+ * A request can continue a cached prefix only from a position where this state was saved.
+ */
+enum class LinearAttentionCheckpointMode {
+    /// Save the state every KV cache block size * cache_interval_multiplier tokens.
+    INTERVAL,
+    /// Save the state at message boundaries: where the prompt's generation prompt starts, at the end of each
+    /// request and, for requests sharing a prefix, where a request's KV prefix cache hit ends. Positions are
+    /// rounded down to a KV cache block. Fits multi-turn chats and agents, which resend the conversation with a
+    /// new message appended.
+    MESSAGE_BOUNDARY
+};
+
+inline const char* to_string(LinearAttentionCheckpointMode mode) {
+    switch (mode) {
+    case LinearAttentionCheckpointMode::INTERVAL:
+        return "INTERVAL";
+    case LinearAttentionCheckpointMode::MESSAGE_BOUNDARY:
+        return "MESSAGE_BOUNDARY";
+    }
+    return "UNKNOWN";
+}
+
+/**
  * @brief Defines whether higher-priority work may reclaim the KV cache of lower-priority requests.
  */
 enum class PriorityPreemptionMode {
@@ -96,7 +120,15 @@ struct SchedulerConfig {
     // prompts. Larger values reduce memory at the cost of coarser prefix-cache reuse.
     // For models without linear attention cache inputs, this parameter is ignored.
     // 0 is valid only when prefix caching is disabled.
+    // With linear_attention_checkpoint_mode MESSAGE_BOUNDARY, when the LA block count is derived from a
+    // configured cache budget, this interval sizes the total pool (live states, saved states and pending writes).
+    // It does not determine checkpoint positions in that mode.
     std::optional<std::size_t> cache_interval_multiplier = std::nullopt;
+
+    // Where hybrid (linear-attention) models save their linear-attention state for prefix caching.
+    // MESSAGE_BOUNDARY requires enable_prefix_caching. For models without linear attention cache inputs,
+    // this parameter is ignored.
+    LinearAttentionCheckpointMode linear_attention_checkpoint_mode = LinearAttentionCheckpointMode::INTERVAL;
 
     // whether to split prompt / generate to different scheduling phases
     // Allows to process prompt partially in case when batch size is limited. 
@@ -172,6 +204,11 @@ struct SchedulerConfig {
                 "SchedulerConfig cache_interval_multiplier must be greater than 0 when prefix caching is enabled");
         OPENVINO_ASSERT(!share_in_flight_prefix || enable_prefix_caching,
                         "SchedulerConfig share_in_flight_prefix requires enable_prefix_caching = true, got false");
+        OPENVINO_ASSERT(linear_attention_checkpoint_mode == LinearAttentionCheckpointMode::INTERVAL ||
+                            enable_prefix_caching,
+                        "SchedulerConfig linear_attention_checkpoint_mode ",
+                        ov::genai::to_string(linear_attention_checkpoint_mode),
+                        " requires enable_prefix_caching = true, got false");
     }
 
     bool operator==(const SchedulerConfig& other) const {
@@ -180,6 +217,7 @@ struct SchedulerConfig {
                dynamic_split_fuse == other.dynamic_split_fuse && use_cache_eviction == other.use_cache_eviction &&
                max_num_seqs == other.max_num_seqs && enable_prefix_caching == other.enable_prefix_caching &&
                cache_interval_multiplier == other.cache_interval_multiplier &&
+               linear_attention_checkpoint_mode == other.linear_attention_checkpoint_mode &&
                priority_scheduling_config == other.priority_scheduling_config &&
                share_in_flight_prefix == other.share_in_flight_prefix;
     }
@@ -203,6 +241,7 @@ struct SchedulerConfig {
         } else {
             oss << "  cache_interval_multiplier: unset (auto defined model-dependent)\n";
         }
+        oss << "  linear_attention_checkpoint_mode: " << ov::genai::to_string(linear_attention_checkpoint_mode) << "\n";
         oss << "  dynamic_split_fuse: " << std::boolalpha << dynamic_split_fuse << "\n";
         oss << "  use_cache_eviction: " << std::boolalpha << use_cache_eviction << "\n";
         if (use_cache_eviction) {
