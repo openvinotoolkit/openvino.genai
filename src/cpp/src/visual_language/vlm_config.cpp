@@ -43,6 +43,7 @@ VLMModelType to_vlm_model_type(const std::string& value) {
         {"minicpmv4_7", VLMModelType::MINICPMV4_7},
         {"mistral3", VLMModelType::MISTRAL3},
         {"lfm3_vl", VLMModelType::LFM3_VL},
+        {"lfm3_omni", VLMModelType::LFM3_OMNI},
         {"molmo2", VLMModelType::MOLMO2},
     };
 
@@ -127,6 +128,12 @@ VLMConfig::VLMConfig(const std::filesystem::path& json_path) {
     read_json_param(parsed, "view_separator", view_separator);
     read_json_param(parsed, "image_token_id", image_token_id);
     read_json_param(parsed, "video_token_id", video_token_id);
+
+    // InternVL (internvl_chat): tiles are resized to vision_config.image_size, as in the remote-code
+    // preprocessing. preprocessor_config.json may not carry it (e.g. GotOcr2 format with size.height/width).
+    if (model_type == VLMModelType::INTERNVL_CHAT) {
+        read_json_param(parsed, "vision_config.image_size", vision_config_image_size);
+    }
 
     // MiniCPM-V 4.6 / OCR / 4.7
     if (model_type == VLMModelType::MINICPMV4_6 || model_type == VLMModelType::MINICPM_OCR ||

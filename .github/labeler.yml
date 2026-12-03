@@ -51,8 +51,10 @@
 - 'src/cpp/include/openvino/genai/omni/**/*'
 - 'src/cpp/src/omni/**/*'
 - 'src/cpp/src/visual_language/qwen3_omni/**/*'
+- 'src/cpp/src/visual_language/lfm3_omni/**/*'
 - 'src/python/py_omni_pipeline.cpp'
 - 'tests/python_tests/test_omni_pipeline.py'
+- 'tests/python_tests/test_lfm3_omni.py'
 - 'tests/python_tests/test_omni_speech_streaming.py'
 - 'samples/cpp/omni/**/*'
 - 'samples/python/omni/**/*'
@@ -149,6 +151,7 @@
 - 'src/cpp/include/openvino/genai/whisper_generation_config.hpp'
 - 'src/cpp/include/openvino/genai/whisper_pipeline.hpp'
 - 'src/cpp/src/automatic_speech_recognition/**/*'
+- 'src/cpp/src/audio_processing/**/*'
 - 'src/cpp/src/whisper/**/*'
 - 'src/python/py_asr_pipeline.cpp'
 - 'src/python/py_whisper_pipeline.cpp'
@@ -248,7 +251,7 @@
 
 'category: genai cli':
 - 'src/python/openvino_genai/_cli/**/*'
-- 'tests/python_tests/test_genai_cli.py'
+- 'tests/python_tests/genai_cli/**/*'
 - 'tests/python_tests/utils/export.py'
 
 'category: CPP API':
