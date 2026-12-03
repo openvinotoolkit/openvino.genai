@@ -139,6 +139,8 @@ class ModelRunner {
     // Speculative decoding reads the hidden state of a sequence after a forward that did not run it.
     bool m_preserve_unscheduled_hidden_states = false;
     bool m_mtp_draft_positions = false;
+    // A speculation hook may propose trees, so this main reads tree positions and the query-to-query bias.
+    bool m_tree_verification = false;
     // a container which uses sequence group id and request id as key to store hidden states
     std::map<SequenceKey, HiddenStateRange> m_sequence_hidden_state_mapping;
     std::unordered_map<size_t, ov::Tensor> m_initial_hidden_states; // shape: [N, seq_len, hidden_size]
@@ -259,6 +261,7 @@ public:
     void enable_hidden_state_import(bool on)   { on ? m_hidden_state_flags |= HS_IMPORT   : m_hidden_state_flags &= ~HS_IMPORT; }
     void enable_hidden_state_internal(bool on) { on ? m_hidden_state_flags |= HS_INTERNAL : m_hidden_state_flags &= ~HS_INTERNAL; }
     void enable_unscheduled_hidden_state_preservation(bool on) { m_preserve_unscheduled_hidden_states = on; }
+    void enable_tree_verification() { m_tree_verification = true; }
     /// @brief Picks per scheduled request what forward() exports; speculative pipelines' HS_EXPORT adds Window for all.
     void set_hidden_state_export_policy(HiddenStateExportPolicy policy) {
         m_hidden_state_export_policy = std::move(policy);
@@ -615,7 +618,7 @@ public:
                         //   - tokens[3-6] are grandchildren at tree layer 2 (branching from layer 1 nodes)
                         // These IDs compute relative position offsets for parallel evaluation in tree-based speculative decoding (e.g., EAGLE).
                         const auto& tree_pos_ids = sequence->get_tree_metadata().tree_position_ids;
-                        if (_is_hs_export_only() && !tree_pos_ids.empty()) {
+                        if (_reads_tree_inputs() && !tree_pos_ids.empty()) {
                             OPENVINO_ASSERT(num_scheduled_tokens <= tree_pos_ids.size(),
                                            "num_scheduled_tokens (", num_scheduled_tokens,
                                            ") exceeds tree_position_ids.size() (", tree_pos_ids.size(),
@@ -640,7 +643,7 @@ public:
                             const auto& tree_pos_ids = sequence->get_tree_metadata().tree_position_ids;
                             const auto& position_ids_list = sequence->get_position_ids_list();
                             size_t effective_position_id = position_id;
-                            if (_is_hs_export_only() && !tree_pos_ids.empty()) {
+                            if (_reads_tree_inputs() && !tree_pos_ids.empty()) {
                                 OPENVINO_ASSERT(num_scheduled_tokens <= tree_pos_ids.size(),
                                                "num_scheduled_tokens (", num_scheduled_tokens,
                                                ") exceeds tree_position_ids.size() (", tree_pos_ids.size(),
@@ -754,7 +757,7 @@ public:
         if (hidden_state_input && hidden_state_input.get_size() > 0) {
             m_request.set_tensor("hidden_states", hidden_state_input);
         }
-        if (_is_hs_export_only() && m_has_qq_bias_input) {
+        if (_reads_tree_inputs() && m_has_qq_bias_input) {
             _set_query_to_query_tensors(sequence_groups, scheduler_output);
         }
         if (position_ids.get_shape().size() == 3 && position_ids.get_shape()[1] == 1) {
@@ -1010,7 +1013,7 @@ private:
     // Whether position_ids input takes M-RoPE positions [N, total_num_tokens]
     bool m_has_mrope_position_ids = false;
     // Whether model has the Eagle3 "qq_bias_begins" input (tree-decoding query-to-query bias).
-    // Guards _set_query_to_query_tensors so the HS_EXPORT flag does not bind an Eagle3-only tensor
+    // Guards _set_query_to_query_tensors so the tree inputs do not bind an Eagle3-only tensor
     // on models without qq_bias_begins.
     bool m_has_qq_bias_input = false;
 
@@ -1050,6 +1053,7 @@ private:
     bool _is_hs_export_only() const {
         return (m_hidden_state_flags & (HS_EXPORT | HS_IMPORT | HS_INTERNAL)) == HS_EXPORT;
     }
+    bool _reads_tree_inputs() const { return _is_hs_export_only() || m_tree_verification; }
     // "hidden_states" only with "intermediate_hidden_states" (Qwen3-Omni) or when a step hook asked for it, then
     // "next_hidden_states" (Qwen4Exp MTP draft), then "last_hidden_state"; nullptr when the model has none of them.
     const char* _hidden_states_output_name() const {
