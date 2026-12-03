@@ -34,6 +34,8 @@ using namespace ov::genai;
 constexpr size_t NUM_ASSISTANT_TOKENS = 2;
 // Every logits row of the default test model is one-hot on this token.
 constexpr int64_t PREDICTED_TOKEN = 7;
+// A token the model never predicts.
+constexpr int64_t DRAFT_TOKEN = 6;
 constexpr int64_t PADDING = -1;
 
 inline GenerationConfig make_config(size_t max_new_tokens) {
@@ -51,6 +53,7 @@ using Events = std::vector<std::string>;
 
 // events keeps windows with candidates and proposals, so one EXPECT_EQ checks their order, arguments and windows.
 // lifecycle keeps the other callbacks in the order they arrive.
+// calls keeps prepare and propose calls in one ordered log.
 class FakeSpeculationHook : public ISpeculationHook {
 public:
     bool needs_hidden_states() const override {
@@ -87,6 +90,7 @@ public:
     }
 
     void on_step_result(const SequenceGroup::Ptr& request, const SpeculationStepResult& result) override {
+        step_results.push_back(result);
         std::string sequences;
         for (const SpeculationSequenceResult& sequence : result.sequences) {
             sequences += " " + std::to_string(sequence.sequence_id);
@@ -108,6 +112,7 @@ public:
             event += " " + std::to_string(request->get_request_id());
         }
         lifecycle.push_back(event);
+        calls.push_back(event);
     }
 
     SpeculationProposal propose_candidates(const SequenceGroup::Ptr& request,
@@ -116,24 +121,31 @@ public:
         output_visible_at_propose = request->get_generation_stream()->can_read();
         events.push_back("propose " + std::to_string(request->get_request_id()) + " " +
                          std::to_string(max_candidates));
+        calls.push_back("propose " + std::to_string(request->get_request_id()));
         if (failure) {
             std::rethrow_exception(failure);
         }
         SpeculationProposal result{proposal};
         result.log_probs = proposal_log_probs;
+        result.draft_proposals = proposal_draft_proposals;
+        result.tree = proposal_tree;
         return result;
     }
 
     std::vector<int64_t> proposal;
     std::vector<float> proposal_log_probs;
+    std::vector<DraftProposalPtr> proposal_draft_proposals;
+    std::shared_ptr<const TreeMetaData> proposal_tree;
     std::exception_ptr failure;
     std::optional<size_t> rewind_to;
     bool pads = true;
     bool hidden_states = false;
     bool output_visible_at_propose = false;
     std::vector<SequenceGroup::Ptr> added;
+    std::vector<SpeculationStepResult> step_results;
     Events events;
     Events lifecycle;
+    Events calls;
 };
 
 }  // namespace speculation_hook_test
@@ -166,6 +178,7 @@ protected:
     public:
         // The model ignores its inputs; a forward of n tokens reads n consecutive one-hot rows of predicted_tokens.
         // A non-empty hidden_output adds that output with one 2-wide row per logits row.
+        // qq_bias_inputs adds the query-to-query bias inputs of an Eagle3 tree main model.
         explicit PipelineTestInstance(const std::shared_ptr<ISpeculationHook>& hook,
                                       const std::vector<int64_t>& predicted_tokens =
                                           {speculation_hook_test::PREDICTED_TOKEN,
@@ -173,7 +186,8 @@ protected:
                                            speculation_hook_test::PREDICTED_TOKEN},
                                       size_t max_num_batched_tokens = 8,
                                       bool enable_prefix_caching = false,
-                                      const std::string& hidden_output = "") {
+                                      const std::string& hidden_output = "",
+                                      bool qq_bias_inputs = false) {
             ov::genai::SchedulerConfig scheduler_config;
             scheduler_config.num_kv_blocks = 8;
             scheduler_config.max_num_batched_tokens = max_num_batched_tokens;
@@ -202,6 +216,10 @@ protected:
             add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
             add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
             add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+            if (qq_bias_inputs) {
+                add_input("qq_bias", ov::element::u8, ov::PartialShape::dynamic(1));
+                add_input("qq_bias_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+            }
 
             const size_t vocab_size = 8;
             std::vector<float> rows(predicted_tokens.size() * vocab_size, 0.0f);

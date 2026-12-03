@@ -15,7 +15,6 @@
 
 using namespace ov::genai;
 using namespace speculation_hook_test;
-using testing::AllOf;
 using testing::HasSubstr;
 using testing::ThrowsMessage;
 
@@ -274,15 +273,4 @@ TEST_F(TestSpeculationHookLifecycle, prepare_proposals_gets_requests_without_pen
 
     // A 4-token budget runs request 0's window only, so request 1 keeps its pending window and gets no proposal.
     EXPECT_EQ(hook->lifecycle, Events({"before_forward", "step_result 0 2/0 2 0", "prepare 0"}));
-}
-
-TEST_F(TestSpeculationHookLifecycle, proposal_with_log_probs_fails_until_supported) {
-    PipelineTestInstance pipeline(hook);
-    hook->proposal = {6};
-    hook->proposal_log_probs = {-0.5f};
-    pipeline.add_test_request(3, {1}, make_config(8));
-
-    EXPECT_THAT([&pipeline] { pipeline.step(); },
-                ThrowsMessage<ov::Exception>(AllOf(HasSubstr("log-probs, draft proposals or a tree for sequence"),
-                                                   HasSubstr("of request 3"))));
 }
