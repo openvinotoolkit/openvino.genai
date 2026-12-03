@@ -11,25 +11,12 @@ import openvino_genai
 
 from tqdm import tqdm
 from transformers import set_seed
-from contextlib import contextmanager
-from datasets.packaged_modules.parquet.parquet import Parquet
 
-from .utils import parquet_generate_tables
+from .utils import parquet_generate_tables, patched_parquet
 from .registry import register_evaluator
 from .text2image_evaluator import Text2ImageEvaluator
 
 from .whowhat_metrics import ImageSimilarity
-
-
-# monkey patch of Parquet._generate_tables to avoid issue https://github.com/huggingface/datasets/issues/7357
-@contextmanager
-def patched_parquet(_custom_generate_tables):
-    orig = Parquet._generate_tables
-    Parquet._generate_tables = _custom_generate_tables
-    try:
-        yield
-    finally:
-        Parquet._generate_tables = orig
 
 
 def preprocess_fn(example):
@@ -80,7 +67,7 @@ class InpaintingEvaluator(Text2ImageEvaluator):
         self.similarity = None
         self.similarity = ImageSimilarity(similarity_model_id)
         self.last_cmp = None
-        self.gt_dir = os.path.dirname(gt_data)
+        self.gt_dir = os.path.dirname(gt_data or "")
         self.generation_fn = gen_image_fn
         self.is_genai = is_genai
         self.resolution = None

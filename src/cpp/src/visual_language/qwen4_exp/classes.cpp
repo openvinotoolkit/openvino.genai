@@ -9,12 +9,39 @@
 
 namespace ov::genai {
 
+namespace {
+
+std::string patch_qwen4_chat_template(const std::string& chat_template) {
+    const std::string pending_sort = "{%- set order.pending = order.pending | sort(attribute='position') -%}";
+    const std::string replacement =
+        "{%- set order.sorted_pending = [] -%}"
+        "{%- for call_id in order.call_ids -%}"
+        "{%-     set position = loop.index0 -%}"
+        "{%-     for item in order.pending -%}"
+        "{%-         if item.position == position -%}"
+        "{%-             set order.sorted_pending = order.sorted_pending + [item] -%}"
+        "{%-         endif -%}"
+        "{%-     endfor -%}"
+        "{%- endfor -%}"
+        "{%- set order.pending = order.sorted_pending -%}";
+    std::string patched = utils::patch_chat_template_undefined_tests(chat_template);
+    size_t position = 0;
+    while ((position = patched.find(pending_sort, position)) != std::string::npos) {
+        patched.replace(position, pending_sort.size(), replacement);
+        position += replacement.size();
+    }
+    return patched;
+}
+
+}  // namespace
+
 InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(const VLMConfig& vlm_config,
                                                  const VLMModelSource& source,
                                                  const Tokenizer& tokenizer,
                                                  const std::string& device,
                                                  const ov::AnyMap device_config)
     : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config) {
+    set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
     m_has_ngram_embeddings = source.has_model("ngram_embeddings");
 
     if (!m_has_ngram_embeddings) {
