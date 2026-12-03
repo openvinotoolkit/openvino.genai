@@ -35,6 +35,16 @@ size_t Sequence::_make_hash(size_t content_length, size_t block_size) {
     return std::hash<std::string_view>{}(std::string_view(data, size));
 }
 
+// Embeddings hashed with every value (a digest is recorded) are read once: the in-process hash is folded from the
+// digest, which is much faster than std::hash over all the values. The hash of token ids never depends on a digest.
+size_t Sequence::_make_prefix_hash(size_t content_length, size_t block_size) {
+    if (m_type != SequenceGroupType::EMBEDDINGS || !m_exact_embedding_hash.value_or(false)) {
+        return _make_hash(content_length, block_size);
+    }
+    const ContentHash digest = get_digest(content_length, block_size);
+    return static_cast<size_t>(digest.lo ^ (digest.hi * 0x9E3779B97F4A7C15ull));
+}
+
 ContentHash Sequence::_make_digest(size_t content_length, size_t block_size) {
     OPENVINO_ASSERT(content_length > 0, "Digest computation requires positive content length");
     OPENVINO_ASSERT(block_size > 0, "Digest computation requires positive block size");
@@ -181,7 +191,7 @@ size_t Sequence::get_hash(size_t content_length, size_t block_size) {
     size_t cur_content = block_size * (prefix_hashes.size() + 1);
     while (cur_content <= content_length)
     {
-        prefix_hashes.push_back(_make_hash(cur_content, block_size));
+        prefix_hashes.push_back(_make_prefix_hash(cur_content, block_size));
         cur_content += block_size;
     }
     if (content_length % block_size == 0) {
@@ -190,7 +200,7 @@ size_t Sequence::get_hash(size_t content_length, size_t block_size) {
         return hash;
     }
     
-    const size_t hash = _make_hash(content_length, block_size);
+    const size_t hash = _make_prefix_hash(content_length, block_size);
     record_digest(hash, content_length, block_size);
     return hash;
 }

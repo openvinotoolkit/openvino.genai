@@ -797,6 +797,29 @@ TEST(TestBlockManager, EmbeddingHashCoversEveryValueWhileADigestLeaseIsAlive) {
     EXPECT_EQ(ov::genai::PrefixDigestRegistry::instance().find(second_sequence->get_hash(4, 4)), second_sequence->get_digest(4, 4));
 }
 
+TEST(TestBlockManager, EmbeddingHashUnderADigestLeaseChainsThePrefix) {
+    std::vector<std::vector<float>> first(8, std::vector<float>(8, 1.0f));
+    auto other = first;
+    other[0][0] = 2.0f;  // only the first block differs; the second block holds the same values in both
+    ov::genai::PrefixDigestRegistry::Lease lease;
+    auto first_group = create_embedding_sequence_group(first, 47);
+    auto other_group = create_embedding_sequence_group(other, 48);
+    auto fresh_group = create_embedding_sequence_group(first, 49);
+    auto first_sequence = first_group->get_running_sequences().at(0);
+    auto other_sequence = other_group->get_running_sequences().at(0);
+    auto fresh_sequence = fresh_group->get_running_sequences().at(0);
+
+    const size_t last_block = first_sequence->get_hash(8, 4);
+    const size_t partial_block = first_sequence->get_hash(6, 4);
+    EXPECT_NE(last_block, other_sequence->get_hash(8, 4));
+    EXPECT_NE(partial_block, other_sequence->get_hash(6, 4));
+    EXPECT_NE(last_block, partial_block);
+    // Asking for the last block first gives what asking block by block gives.
+    EXPECT_EQ(fresh_sequence->get_hash(4, 4), first_sequence->get_hash(4, 4));
+    EXPECT_EQ(fresh_sequence->get_hash(8, 4), last_block);
+    EXPECT_EQ(fresh_sequence->get_hash(6, 4), partial_block);
+}
+
 TEST(TestBlockManager, TemporaryReservationReclaimsOldestCheckpointFirst) {
     for (size_t num_layers : {1u, 2u}) {
         ov::genai::BlockManager manager(4, true, 4, num_layers, 0, true, 4);

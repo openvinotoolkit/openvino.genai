@@ -99,6 +99,7 @@ class Sequence {
     static constexpr size_t m_embeddings_hash_calculation_stride = 50; // the stride with which values are taken from embeddings vector
 
     size_t _make_hash(size_t content_length, size_t block_size);
+    size_t _make_prefix_hash(size_t content_length, size_t block_size);
     ContentHash _make_digest(size_t content_length, size_t block_size);
     void record_digest(size_t hash, size_t content_length, size_t block_size);
     /// @param exact_embeddings Whether an embedding enters the content with all its values (the digest, which a store
