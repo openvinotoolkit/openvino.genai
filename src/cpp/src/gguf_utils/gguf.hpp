@@ -3,11 +3,10 @@
 
 #pragma once
 
-#include <assert.h>
-#include <stdio.h>
-
+#include <cassert>
 #include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -26,14 +25,13 @@ using GGUFLoad = std::tuple<std::unordered_map<std::string, GGUFMetaData>,
                             std::unordered_map<std::string, gguf_tensor_type>>;
 
 template <typename... Args>
-std::string format(std::string fmt, Args... args) {
-    size_t bufferSize = 1000;
-    char* buffer = new char[bufferSize];
-    int n = sprintf(buffer, fmt.c_str(), args...);
-    OPENVINO_ASSERT(n >= 0 && n < (int)bufferSize - 1);
-
-    std::string fmtStr(buffer);
-    delete[] buffer;
+std::string format(const std::string& fmt, Args... args) {
+    int size_s = std::snprintf(nullptr, 0, fmt.c_str(), args...);
+    OPENVINO_ASSERT(size_s >= 0, "Error during string formatting.");
+    auto size = static_cast<size_t>(size_s);
+    std::string fmtStr(size, '\0');
+    int written = std::snprintf(fmtStr.data(), size + 1, fmt.c_str(), args...);
+    OPENVINO_ASSERT(written >= 0 && static_cast<size_t>(written) == size, "Error during string formatting.");
     return fmtStr;
 }
 
