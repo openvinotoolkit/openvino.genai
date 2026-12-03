@@ -125,7 +125,6 @@ class OPENVINO_GENAI_EXPORTS WhisperPipeline {
     class WhisperPipelineImplBase;
     std::unique_ptr<WhisperPipelineImplBase> m_impl;
 
-    class StaticWhisperPipeline;
     class WhisperPipelineStatefulImpl;
 
 public:
