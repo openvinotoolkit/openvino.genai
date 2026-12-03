@@ -43,6 +43,10 @@ void PromptLookupHook::on_step_result(const SequenceGroup::Ptr& request, const S
     m_metrics.update_draft_accepted_tokens(request_id, window.num_accepted);
 }
 
+void PromptLookupHook::on_request_removed(uint64_t request_id, GenerationStatus /*status*/) {
+    m_metrics.remove_request(static_cast<int64_t>(request_id));
+}
+
 SpeculationProposal PromptLookupHook::propose_candidates(const SequenceGroup::Ptr& request,
                                                          const Sequence::Ptr& sequence,
                                                          size_t max_candidates) {
