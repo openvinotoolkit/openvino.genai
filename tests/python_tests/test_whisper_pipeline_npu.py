@@ -178,3 +178,26 @@ def test_whisper_npu_language_detection_en(model_descr, sample_from_dataset):
     expected, actual_out = get_word_timestamps_results_cpu_npu(model_path, sample_from_dataset)
     compare_results_with_assert(expected, actual_out)
     assert expected.language == actual_out.language == "en"
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+@pytest.mark.parametrize("sample_from_multilingual_dataset", ["de"], indirect=True)
+def test_whisper_npu_language_detection_after_previous_inference(
+    model_descr, sample_from_dataset, sample_from_multilingual_dataset
+):
+    _, model_path = load_and_save_whisper_model(model_descr)
+    cpu_pipe = ov_genai.WhisperPipeline(model_path, "CPU", word_timestamps=True)
+    npu_pipe = ov_genai.WhisperPipeline(model_path, "NPU", word_timestamps=True, **NPUW_CPU_PROPERTIES)
+
+    english_expected = cpu_pipe.generate(sample_from_dataset, max_new_tokens=30)
+    english_result = npu_pipe.generate(sample_from_dataset, max_new_tokens=30)
+    german_expected = cpu_pipe.generate(sample_from_multilingual_dataset, max_new_tokens=30)
+    german_result = npu_pipe.generate(sample_from_multilingual_dataset, max_new_tokens=30)
+
+    compare_results_with_assert(english_expected, english_result)
+    compare_word_timestamps_results_with_assert(english_expected, english_result)
+    compare_results_with_assert(german_expected, german_result)
+    compare_word_timestamps_results_with_assert(german_expected, german_result)
+    assert english_expected.language == english_result.language == "en"
+    assert german_expected.language == german_result.language == "de"
