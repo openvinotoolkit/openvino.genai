@@ -146,6 +146,7 @@ protected:
     class DFlashDecodingImpl;
     class MtpDecodingImpl;
     class PromptLookupImpl;
+    class DraftPipelineHook;
 
     friend class ContinuousBatchingForSpeculativeDecodingImpl;
 
@@ -157,6 +158,7 @@ protected:
     friend class DFlashDecodingImpl;
     friend class MtpDecodingImpl;
     friend class PromptLookupImpl;
+    friend class DraftPipelineHook;
     friend class VLMPipeline;
     friend class ContinuousBatchingAdapter;
     friend class Qwen3TTSContinuousBatchingImpl;
