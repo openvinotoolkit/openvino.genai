@@ -15,6 +15,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -48,6 +49,10 @@ constexpr uint32_t FORMAT_VERSION = 1;
 constexpr size_t HEADER_BYTES = 64;
 constexpr size_t STRIDE_ALIGNMENT = 4096;
 constexpr const char* ROOT_DIRECTORY_NAME = "ov_kvcache_v1";
+/// Names the directories of stores that are deleted with their pipeline.
+constexpr const char* PRIVATE_DIRECTORY_PREFIX = "run_";
+/// How often a read follows a block that was stored again into another slot.
+constexpr int MAX_READ_RETRIES = 16;
 
 struct SlotHeader {
     uint64_t seq = 0;
@@ -285,6 +290,7 @@ public:
         std::error_code error;
         std::filesystem::create_directories(parent, error);
         OPENVINO_ASSERT(!error, "Failed to create '", parent.string(), "': ", error.message());
+        remove_abandoned_private_directories(parent);
         m_path = parent / (m_persistent ? to_hex(compute_content_hash(name_space.data(), name_space.size()))
                                         : make_private_name());
         std::filesystem::create_directories(m_path, error);
@@ -312,10 +318,29 @@ public:
     }
 
 private:
+    /// A private directory is deleted by its destructor, which a crashed process never ran. Its lock is gone with the
+    /// process, so a private directory that can be locked belongs to nobody and its pre-allocated slot files are freed.
+    static void remove_abandoned_private_directories(const std::filesystem::path& parent) noexcept {
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(parent, error), end; !error && it != end; it.increment(error)) {
+            if (!it->is_directory(error) || it->path().filename().string().rfind(PRIVATE_DIRECTORY_PREFIX, 0) != 0) {
+                continue;
+            }
+            try {
+                ExclusiveFileLock owner(it->path() / "LOCK");
+            } catch (const std::exception&) {
+                continue;  // its pipeline is still running
+            }
+            std::filesystem::remove_all(it->path(), error);
+            GENAI_INFO("Removed the abandoned KV cache directory '%s'", it->path().string().c_str());
+            error.clear();
+        }
+    }
+
     static std::string make_private_name() {
         static std::atomic<uint64_t> counter{0};
         std::random_device random_device;
-        return "run_" + std::to_string(counter.fetch_add(1)) + "_" + std::to_string(random_device()) + "_" +
+        return std::string(PRIVATE_DIRECTORY_PREFIX) + std::to_string(counter.fetch_add(1)) + "_" + std::to_string(random_device()) + "_" +
                std::to_string(random_device());
     }
 
@@ -392,7 +417,7 @@ public:
             SlotHeader header;
             read_header(slot, header);
             m_recency.push_back(header.key);
-            m_index.emplace(header.key, Entry{slot, std::prev(m_recency.end())});
+            m_index.emplace(header.key, Entry{slot, std::prev(m_recency.end()), header.seq});
         }
         for (size_t slot = m_capacity_blocks; slot > 0; --slot) {
             if (!used[slot - 1]) {
@@ -436,6 +461,7 @@ public:
             size_t position;
             ContentHash id;
             size_t slot;
+            uint64_t seq;  // of the stored copy; a slot that was reused for the same block has another one
         };
         std::vector<bool> found(keys.size(), false);
         data.assign(keys.size(), {});
@@ -447,7 +473,7 @@ public:
                 const auto it = id.has_value() ? m_index.find(*id) : m_index.end();
                 if (it != m_index.end()) {
                     m_recency.splice(m_recency.end(), m_recency, it->second.position);
-                    claims.push_back({i, *id, it->second.slot});
+                    claims.push_back({i, *id, it->second.slot, it->second.seq});
                 }
             }
         }
@@ -460,14 +486,32 @@ public:
                 damaged.push_back(claim);
             }
         }
-        if (!damaged.empty()) {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            for (const Claim& claim : damaged) {
-                // A slot that was reused for another block since the lookup is not damaged, only no longer this block's.
-                const auto it = m_index.find(claim.id);
-                if (it != m_index.end() && it->second.slot == claim.slot) {
-                    GENAI_WARN("DefaultFileStore found slot %zu damaged, treating the block as missing", claim.slot);
-                    discard_locked(claim.id);
+        // A block that was stored again since the lookup has another copy: the one that failed is not damaged, only no
+        // longer the block's, so the block is read from where it is now.
+        for (int attempt = 0; !damaged.empty(); ++attempt) {
+            std::vector<Claim> moved;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                for (const Claim& claim : damaged) {
+                    const auto it = m_index.find(claim.id);
+                    if (it == m_index.end()) {
+                        continue;
+                    }
+                    if (it->second.seq == claim.seq) {
+                        GENAI_WARN("DefaultFileStore found slot %zu damaged, treating the block as missing", claim.slot);
+                        discard_locked(claim.id);
+                    } else if (attempt < default_file_store_detail::MAX_READ_RETRIES) {
+                        moved.push_back({claim.position, claim.id, it->second.slot, it->second.seq});
+                    }
+                }
+            }
+            damaged.clear();
+            for (const Claim& claim : moved) {
+                if (read_slot(claim.slot, claim.id, data[claim.position])) {
+                    found[claim.position] = true;
+                } else {
+                    data[claim.position].clear();
+                    damaged.push_back(claim);
                 }
             }
         }
@@ -512,6 +556,7 @@ private:
     struct Entry {
         size_t slot;
         Recency::iterator position;
+        uint64_t seq;
     };
 
     static size_t align_up(size_t value, size_t alignment) {
@@ -557,24 +602,17 @@ private:
         m_index.erase(it);
     }
 
-    /// Stores a block that is not stored yet. Its slot belongs to this call until it is entered into the index, so no
-    /// reader is sent to a slot that is being written.
+    /// Stores a block. Its slot belongs to this call until it is entered into the index, so no reader is sent to a slot
+    /// that is being written; a block that is stored with other bytes gets a new slot and gives the old one back.
     bool write_block(const ContentHash& id, const std::vector<uint8_t>& data) {
+        if (const std::optional<size_t> stored_slot = touch(id); stored_slot.has_value() && holds_block(*stored_slot, id, data)) {
+            return true;  // blocks are content-addressed, so the stored copy is the same bytes
+        }
         size_t slot = 0;
         bool victim = false;
         uint64_t seq = 0;
         {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            const auto existing = m_index.find(id);
-            if (existing != m_index.end()) {
-                // The block keeps its slot and becomes the newest. A reader that meets the rewrite half way fails the
-                // check of the payload against the header, which is a miss.
-                m_recency.splice(m_recency.end(), m_recency, existing->second.position);
-                const size_t own_slot = existing->second.slot;
-                const uint64_t own_seq = m_next_seq++;
-                lock.unlock();
-                return write_slot(own_slot, id, own_seq, data, /*victim=*/false);
-            }
+            std::lock_guard<std::mutex> lock(m_mutex);
             if (!m_free_slots.empty()) {
                 slot = m_free_slots.back();
                 m_free_slots.pop_back();
@@ -598,16 +636,28 @@ private:
             m_free_slots.push_back(slot);
             return false;
         }
-        const auto raced = m_index.find(id);
-        if (raced != m_index.end()) {
-            // Another write entered the same block meanwhile; keep that slot and give this one back.
-            invalidate_slot(slot);
-            m_free_slots.push_back(slot);
-            return true;
-        }
+        discard_locked(id);  // the bytes it held before, or those of a write that entered the block meanwhile
         m_recency.push_back(id);
-        m_index.emplace(id, Entry{slot, std::prev(m_recency.end())});
+        m_index.emplace(id, Entry{slot, std::prev(m_recency.end()), seq});
         return true;
+    }
+
+    /// Makes the block the newest of the LRU. @return Its slot, if it is stored.
+    std::optional<size_t> touch(const ContentHash& id) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_index.find(id);
+        if (it == m_index.end()) {
+            return std::nullopt;
+        }
+        m_recency.splice(m_recency.end(), m_recency, it->second.position);
+        return it->second.slot;
+    }
+
+    /// @return Whether the slot holds the block @p id with exactly the bytes of @p data, judged by its header.
+    bool holds_block(size_t slot, const ContentHash& id, const std::vector<uint8_t>& data) const {
+        default_file_store_detail::SlotHeader header;
+        return read_header(slot, header) && header.key == id && header.payload_bytes == data.size() &&
+               header.payload_hash == compute_content_hash(data.data(), data.size());
     }
 
     /// The payload is written before the header, so a crash between the two leaves a slot that fails the check on read.

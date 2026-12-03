@@ -674,3 +674,42 @@ TEST(TestStoreRegistry, DefaultStoreServesReadsWhileAnotherThreadWritesAndEvicts
     ASSERT_TRUE(read_hash(*store, num_hashes, newest));
     EXPECT_EQ(newest, make_block(static_cast<uint8_t>(num_hashes)));
 }
+
+// A block that is stored again with other bytes is replaced as a whole: a reader meets the old bytes or the new ones,
+// and the block is never dropped as damaged while the rewrite is under way.
+TEST(TestStoreRegistry, RewritingABlockNeverDropsItOrShowsAHalfWrittenOneToAReader) {
+    const auto directory = fresh_directory("openvino_genai_default_store_rewrite");
+    auto store = open_kv_cache_store(make_layout(), make_default_store_config(directory), "CPU", "kv:model_a");
+    ASSERT_TRUE(write_one(*store, digest_key(1), make_block(1)));
+    std::atomic<bool> done{false};
+    std::atomic<size_t> dropped{0};
+    std::atomic<size_t> wrong{0};
+
+    std::thread writer([&] {
+        for (size_t round = 0; round < 2000; ++round) {
+            write_one(*store, digest_key(1), make_block(round % 2 == 0 ? 2 : 1));
+        }
+        done = true;
+    });
+    std::thread reader([&] {
+        while (!done) {
+            std::vector<std::vector<uint8_t>> data;
+            if (store->read_blocks({digest_key(1)}, data)[0] && data[0] != make_block(1) && data[0] != make_block(2)) {
+                ++wrong;
+            }
+            if (!has_one(*store, digest_key(1))) {
+                ++dropped;
+            }
+        }
+    });
+    writer.join();
+    reader.join();
+
+    EXPECT_EQ(dropped.load(), 0u);
+    EXPECT_EQ(wrong.load(), 0u);
+    std::vector<std::vector<uint8_t>> last;
+    EXPECT_TRUE(store->read_blocks({digest_key(1)}, last)[0]);
+    EXPECT_EQ(free_blocks(*store), NUM_BLOCKS - 1);
+    store.reset();
+    std::filesystem::remove_all(directory);
+}
