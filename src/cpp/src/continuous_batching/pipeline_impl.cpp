@@ -25,6 +25,7 @@
 #include "omni/omni_streamer_step_hook.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
+#include "sampling/candidates_validation.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -121,6 +122,14 @@ overloaded(Ts...) -> overloaded<Ts...>;
 
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config) {
+    // A speculative strategy converts the main model itself, for example with a query-to-query bias input.
+    const auto& ops = model->get_ops();
+    if (std::any_of(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& op) {
+            return std::string(op->get_type_name()) == "PagedAttentionExtension";
+        })) {
+        GENAI_DEBUG("The model already has PagedAttentionExtension operations, so it is not converted again");
+        return;
+    }
     const bool need_per_layer_kv_cache_control = scheduler_config.use_cache_eviction;
     const bool allow_cache_rotation = scheduler_config.cache_eviction_config.apply_rotation;
     const bool allow_xattention = scheduler_config.use_sparse_attention &&
@@ -1095,7 +1104,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         static ManualTimer speculation_timer("speculation hook");
         speculation_timer.start();
         _report_step_results(scheduler_output);
-        _append_proposed_candidates();
+        _append_proposed_candidates(scheduler_output);
         speculation_timer.end();
     }
 
@@ -1160,6 +1169,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(st
         m_model_runner->use_hidden_states_output();
         _install_hidden_state_export_policy();
     }
+    if (m_model_runner) {
+        m_model_runner->enable_tree_verification();
+    }
     m_speculation_hook = std::move(hook);
     m_speculation_needs_hidden_states = needs_hidden_states;
     GENAI_DEBUG("Installed a speculation hook, needs_hidden_states=%d", static_cast<int>(needs_hidden_states));
@@ -1181,15 +1193,46 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_step_results(
         for (const Sequence::Ptr& sequence : request->get_running_sequences()) {
             SpeculationSequenceResult sequence_result;
             sequence_result.sequence_id = sequence->get_grouped_id();
+            const ov::Tensor hidden_state = sequence->get_hidden_state();
+            if (m_speculation_needs_hidden_states && hidden_state) {
+                // The rows are a view of the infer request output, which the next forward overwrites.
+                sequence_result.hidden_states = ov::Tensor(hidden_state.get_element_type(), hidden_state.get_shape());
+                hidden_state.copy_to(sequence_result.hidden_states);
+                sequence_result.hidden_states_first_position = sequence->get_hidden_state_first_position();
+            }
+            // verify_draft_tree keeps the indices in the metadata until the next tree, so a step without a window
+            // would report stale ones.
+            if (result.window.num_candidates > 0 && request->get_sampling_parameters().is_tree_search()) {
+                sequence_result.validated_indices = sequence->get_tree_metadata().validated_indices;
+            }
             result.sequences.push_back(std::move(sequence_result));
         }
         m_speculation_hook->on_step_result(request, result);
     }
 }
 
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candidates() {
+size_t ContinuousBatchingPipeline::ContinuousBatchingImpl::_max_candidates(const SequenceGroup& request,
+                                                                           size_t generated_len) const {
+    const GenerationConfig& params = request.get_sampling_parameters();
+    const size_t num_assistant_tokens = params.num_assistant_tokens.value_or(0);
+    // verify_draft_tree stops at max_new_tokens, and a tree's node count is not its depth.
+    if (params.is_tree_search()) {
+        return num_assistant_tokens;
+    }
+    // The window, base token included, runs in one forward of at most max_num_batched_tokens.
+    const size_t bound = num_assistant_tokens > 0 || params.assistant_confidence_threshold == 0.f
+                             ? num_assistant_tokens
+                             : m_scheduler->get_config().max_num_batched_tokens - 1;
+    const size_t max_new_tokens = request.get_max_new_tokens();
+    return std::min(bound, max_new_tokens > generated_len ? max_new_tokens - generated_len - 1 : 0);
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candidates(
+    const ContinuousBatchingScheduler::Output& scheduler_output) {
     std::vector<SequenceGroup::Ptr> requests;
-    for (const SequenceGroup::Ptr& request : m_requests) {
+    // The hook got a fresh step result only for requests that ran in this step.
+    for (const auto request_index : scheduler_output.m_scheduled_sequence_groups_ids) {
+        const SequenceGroup::Ptr& request = m_requests.at(request_index);
         // _free_non_running_requests() removes a stopped or cancelled request at the end of this step.
         if (request->handle_stopped() || request->handle_cancelled()) {
             continue;
@@ -1203,44 +1246,102 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candid
     m_speculation_hook->prepare_proposals(requests);
     const bool pads_short_proposals = m_speculation_hook->pads_short_proposals();
     for (const SequenceGroup::Ptr& request : requests) {
+        const bool is_tree_search = request->get_sampling_parameters().is_tree_search();
         const size_t num_assistant_tokens = request->get_sampling_parameters().num_assistant_tokens.value_or(0);
-        const size_t max_new_tokens = request->get_max_new_tokens();
         size_t max_validation_len = 0;
         for (const Sequence::Ptr& sequence : request->get_running_sequences()) {
             const size_t generated_len = sequence->get_generated_len();
             if (generated_len == 0) {
                 continue;
             }
-            const size_t max_candidates =
-                std::min(num_assistant_tokens, max_new_tokens > generated_len ? max_new_tokens - generated_len - 1 : 0);
-            std::vector<int64_t> candidates;
+            const size_t max_candidates = _max_candidates(*request, generated_len);
+            SpeculationProposal proposal;
             if (max_candidates > 0) {
-                SpeculationProposal proposal = m_speculation_hook->propose_candidates(request, sequence, max_candidates);
-                // The pipeline has no consumer for log-probs, draft proposals or trees yet.
-                OPENVINO_ASSERT(proposal.log_probs.empty() && proposal.draft_proposals.empty() && !proposal.tree,
-                                "The speculation hook proposed log-probs, draft proposals or a tree for sequence ",
-                                sequence->get_id(),
-                                " of request ",
-                                request->get_request_id(),
-                                ", which the pipeline does not support yet");
-                candidates = std::move(proposal.tokens);
-                OPENVINO_ASSERT(candidates.size() <= max_candidates,
+                proposal = m_speculation_hook->propose_candidates(request, sequence, max_candidates);
+                OPENVINO_ASSERT(proposal.tokens.size() <= max_candidates,
                                 "The speculation hook proposed ",
-                                candidates.size(),
+                                proposal.tokens.size(),
                                 " candidates for sequence ",
                                 sequence->get_id(),
                                 " of request ",
                                 request->get_request_id(),
                                 ", more than the limit of ",
                                 max_candidates);
+                OPENVINO_ASSERT(proposal.log_probs.empty() || proposal.log_probs.size() == proposal.tokens.size(),
+                                "The speculation hook proposed ",
+                                proposal.log_probs.size(),
+                                " log-probs for ",
+                                proposal.tokens.size(),
+                                " candidates of sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id());
+                OPENVINO_ASSERT(
+                    proposal.draft_proposals.empty() || proposal.draft_proposals.size() == proposal.tokens.size(),
+                    "The speculation hook proposed ",
+                    proposal.draft_proposals.size(),
+                    " draft proposals for ",
+                    proposal.tokens.size(),
+                    " candidates of sequence ",
+                    sequence->get_id(),
+                    " of request ",
+                    request->get_request_id());
             }
-            if (pads_short_proposals) {
-                candidates.resize(num_assistant_tokens, PADDING_TOKEN_ID);
+            for (size_t i = 0; i < proposal.tokens.size(); ++i) {
+                sequence->append_token(proposal.tokens[i], proposal.log_probs.empty() ? 0.f : proposal.log_probs[i]);
+                const DraftProposalPtr draft_proposal =
+                    proposal.draft_proposals.empty() ? nullptr : proposal.draft_proposals[i];
+                if (draft_proposal && !draft_proposal->empty()) {
+                    detail::validate_draft_proposal(*draft_proposal);
+                    sequence->set_draft_proposal(sequence->get_generated_len() - 1, draft_proposal);
+                }
             }
-            for (const int64_t candidate : candidates) {
-                sequence->append_token(candidate, 0);
+            size_t window = proposal.tokens.size();
+            // Pads without truncating: a threshold-mode proposal has no num_assistant_tokens to resize to.
+            for (; pads_short_proposals && window < num_assistant_tokens; ++window) {
+                sequence->append_token(PADDING_TOKEN_ID, 0);
             }
-            max_validation_len = std::max(max_validation_len, candidates.size());
+            if (proposal.tree) {
+                OPENVINO_ASSERT(is_tree_search,
+                                "The speculation hook proposed a tree for sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id(),
+                                ", which does not use tree search");
+                OPENVINO_ASSERT(proposal.tree->tree_mask.size() == window + 1,
+                                "The tree mask proposed for sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id(),
+                                " has ",
+                                proposal.tree->tree_mask.size(),
+                                " rows, but the window has ",
+                                window + 1,
+                                " tokens");
+                OPENVINO_ASSERT(proposal.tree->tree_position_ids.size() == window + 1,
+                                "The tree proposed for sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id(),
+                                " has ",
+                                proposal.tree->tree_position_ids.size(),
+                                " position ids, but the window has ",
+                                window + 1,
+                                " tokens");
+                TreeMetaData tree = *proposal.tree;
+                // validated_indices describe the window that just ran, which the hook reads in the next step result.
+                tree.validated_indices = sequence->get_tree_metadata().validated_indices;
+                sequence->set_tree_metadata(std::move(tree));
+            } else {
+                OPENVINO_ASSERT(window == 0 || !is_tree_search,
+                                "The speculation hook proposed ",
+                                proposal.tokens.size(),
+                                " candidates without a tree for tree-search sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id());
+            }
+            max_validation_len = std::max(max_validation_len, window);
         }
         request->set_num_validated_tokens(max_validation_len);
     }
@@ -1297,6 +1398,11 @@ HiddenStateExport ContinuousBatchingPipeline::ContinuousBatchingImpl::_hidden_st
 
 EmbeddingsModel::Ptr ContinuousBatchingPipeline::ContinuousBatchingImpl::get_embedding_model() const {
     return m_inputs_embedder ? m_inputs_embedder->get_embedding_model() : nullptr;
+}
+
+ov::Tensor ContinuousBatchingPipeline::ContinuousBatchingImpl::get_tensor_by_name(const std::string& name) {
+    OPENVINO_ASSERT(m_model_runner, "Cannot read tensor ", name, " of a pipeline without a model runner");
+    return m_model_runner->get_infer_request().get_tensor(name);
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_adapters(const std::optional<AdapterConfig>& adapters) {
