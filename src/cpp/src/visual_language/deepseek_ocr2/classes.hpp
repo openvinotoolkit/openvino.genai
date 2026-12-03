@@ -12,7 +12,7 @@ namespace ov::genai {
 
 class VisionEncoderDeepseekOCR2 : public VisionEncoder {
 public:
-    VisionEncoderDeepseekOCR2(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
+    VisionEncoderDeepseekOCR2(const VLMModelSource& source, const std::string& device, const ov::AnyMap& properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
 

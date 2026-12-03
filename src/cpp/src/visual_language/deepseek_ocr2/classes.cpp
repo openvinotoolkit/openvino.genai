@@ -306,7 +306,7 @@ ov::Tensor build_merged_visual_features(const ov::Tensor& global_features,
 
 VisionEncoderDeepseekOCR2::VisionEncoderDeepseekOCR2(const VLMModelSource& source,
                                                      const std::string& device,
-                                                     const ov::AnyMap properties)
+                                                     const ov::AnyMap& properties)
     : VisionEncoder(source, device, properties) {
     auto compiled_tiles =
         source.compile_model("vision_embeddings_tiles",
