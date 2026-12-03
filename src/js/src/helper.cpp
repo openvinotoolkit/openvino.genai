@@ -1819,8 +1819,10 @@ Napi::Value cpp_to_js<ov::genai::SpeechGenerationConfig, Napi::Value>(
     obj.Set("speed", cpp_to_js<float, Napi::Value>(env, config.speed));
     obj.Set("max_phoneme_length", cpp_to_js<size_t, Napi::Value>(env, static_cast<size_t>(config.max_phoneme_length)));
     if (config.phonemize_fallback_model_dir.has_value()) {
+        const auto fallback_dir_u8 = config.phonemize_fallback_model_dir.value().u8string();
+        const std::string fallback_dir(reinterpret_cast<const char*>(fallback_dir_u8.data()), fallback_dir_u8.size());
         obj.Set("phonemize_fallback_model_dir",
-                Napi::String::New(env, config.phonemize_fallback_model_dir.value().u8string()));
+                Napi::String::New(env, fallback_dir));
     } else {
         obj.Set("phonemize_fallback_model_dir", env.Undefined());
     }
