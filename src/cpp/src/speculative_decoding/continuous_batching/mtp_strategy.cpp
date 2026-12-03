@@ -728,7 +728,6 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
 
 void ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::step() {
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
-    std::cout << "GEMMA4 STEP" << std::endl;
     try {
         m_main_pipeline->pull_awaiting_requests();
         const auto before = m_main_pipeline->get_generated_requests();
