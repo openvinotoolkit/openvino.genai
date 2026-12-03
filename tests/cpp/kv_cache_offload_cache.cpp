@@ -843,6 +843,42 @@ TEST(TestKVCacheOffloadCache, TheChainsOfOneBatchAreProbedOnce) {
     EXPECT_EQ(events, expected);
 }
 
+// The blocks that wait for the writer are copies in host memory, so their bytes are bounded, not only their number.
+TEST(TestKVCacheOffloadCache, TheStagingQueueIsBoundedInBytesNotOnlyInBlocks) {
+    CacheFixture fixture;
+    auto offload_cache = make_offload_cache(fixture, /*num_slots=*/8);
+    const size_t block_bytes = fixture.cache_manager->get_block_layout().get_slot_size();
+    offload_cache->set_max_staging_bytes(2 * block_bytes);
+    fixture.fill_block(0, /*seed=*/3);
+
+    {
+        KVCacheOffloadCache::ScopedReclamationPause pause(*offload_cache);
+        for (const size_t hash : {11, 22, 33, 44}) {
+            offload_cache->on_blocks_overwritten(hash, make_block_set(0));
+        }
+        EXPECT_EQ(offload_cache->get_statistics().num_dropped_no_buffer, 2u);
+    }
+    offload_cache->flush();
+    EXPECT_EQ(offload_cache->get_statistics().num_stored, 2u);
+}
+
+TEST(TestKVCacheOffloadCache, ABudgetBelowOneBlockStillStagesOneBlock) {
+    CacheFixture fixture;
+    auto offload_cache = make_offload_cache(fixture, /*num_slots=*/8);
+    offload_cache->set_max_staging_bytes(1);
+    fixture.fill_block(0, /*seed=*/3);
+
+    {
+        KVCacheOffloadCache::ScopedReclamationPause pause(*offload_cache);
+        offload_cache->on_blocks_overwritten(/*hash=*/11, make_block_set(0));
+        offload_cache->on_blocks_overwritten(/*hash=*/22, make_block_set(0));
+        EXPECT_EQ(offload_cache->get_statistics().num_dropped_no_buffer, 1u);
+    }
+    offload_cache->flush();
+    EXPECT_EQ(offload_cache->get_statistics().num_stored, 1u);
+    EXPECT_THROW(offload_cache->set_max_staging_bytes(0), ov::Exception);
+}
+
 TEST(TestKVCacheOffloadCache, AStoreThatWantsPrefixTokensGetsThoseKnownForItsChainBeforeEachProbeAndWrite) {
     CacheFixture fixture;
     std::vector<std::string> events;

@@ -317,6 +317,13 @@ public:
         m_max_prefetch_bytes = bytes;
     }
 
+    /// Bounds the host memory the blocks that wait for the writer hold; see max_queued_stores().
+    void set_max_staging_bytes(std::size_t bytes) {
+        OPENVINO_ASSERT(bytes > 0, Traits::kKind, " needs a staging budget greater than 0");
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_max_staging_bytes = bytes;
+    }
+
     /// Waits until every queued store has been handed to the store, then flushes the store. Not to be called while a
     /// ScopedReclamationPause holds the queued blocks back, which would wait for the pause to end.
     void flush() {
@@ -421,7 +428,7 @@ private:
             return;
         }
 
-        if (m_queued_stores.size() >= m_max_queued_stores) {
+        if (m_queued_stores.size() >= max_queued_stores()) {
             // Waiting here would stall block allocation, and a missing entry only costs recomputation.
             ++m_statistics.num_dropped_no_buffer;
             return;
@@ -627,6 +634,7 @@ private:
     std::list<std::size_t> m_link_order;
     std::size_t m_max_links = 0;
     std::size_t m_max_prefetch_bytes = 256ull * 1024 * 1024;
+    std::size_t m_max_staging_bytes = 256ull * 1024 * 1024;
     bool m_track_chains = false;
     // Held for a plugin store, so that Sequence records the digests it is keyed by.
     std::optional<PrefixDigestRegistry::Lease> m_digest_lease;
@@ -636,6 +644,12 @@ private:
     // A store stays queued until it is published, so readers never lose sight of it.
     std::deque<QueuedStore> m_queued_stores;
     std::size_t m_max_queued_stores;
+
+    /// Blocks that may wait for the writer: the slot count, and no more than fit the staging bytes. Needs m_mutex.
+    std::size_t max_queued_stores() const {
+        return std::min(m_max_queued_stores,
+                        std::max<std::size_t>(1, m_max_staging_bytes / std::max<std::size_t>(1, m_store->block_bytes())));
+    }
     // Blocks read ahead by prefetch() and not yet consumed by load_into().
     std::unordered_map<std::size_t, std::vector<uint8_t>> m_prefetched;
     Statistics m_statistics;
