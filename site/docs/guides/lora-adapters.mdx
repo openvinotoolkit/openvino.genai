@@ -99,6 +99,25 @@ See [Supported Models](/docs/supported-models/) for the list of models that supp
     </TabItemCpp>
 </LanguageTabs>
 
+### Migrating VLM Adapter Configuration
+
+When creating a `VLMPipeline`, pass `adapters` as a top-level property. If you previously set `adapters` under a model role in `MODEL_PROPERTIES`, move it out of that map. The pipeline applies the adapters to the components they target.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = ov_genai.VLMPipeline(model_path, "CPU", adapters=adapter_config)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        #include "openvino/genai/visual_language/pipeline.hpp"
+
+        ov::genai::VLMPipeline pipe(model_path, "CPU", ov::genai::adapters(adapter_config));
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
 ## LoRA Adapters Sources
 
 1. **Hugging Face:** Browse adapters for various models at [huggingface.co/models](https://huggingface.co/models?other=lora) using "LoRA" filter.
