@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+
+import pytest
+
 from whowhatbench.text_evaluator import TextEvaluator
 
 
-def test_text_evaluator_batch_generation_path(monkeypatch):
+@pytest.mark.parametrize("batch_size_arg", ["batch_size", "seqs_per_request"])
+def test_text_evaluator_batch_generation_path(monkeypatch, batch_size_arg):
     monkeypatch.setattr("whowhatbench.text_evaluator.TextSimilarity", lambda _: None)
 
     class DummyGenerationConfig:
@@ -17,10 +21,7 @@ def test_text_evaluator_batch_generation_path(monkeypatch):
 
         def generate(self, batch, configs):
             self.calls.append((list(batch), list(configs)))
-            return [
-                SimpleNamespace(m_generation_ids=["answer1"]),
-                SimpleNamespace(m_generation_ids=["answer2"]),
-            ]
+            return [SimpleNamespace(m_generation_ids=[f"answer{prompt}"]) for prompt in batch]
 
     prompts = ["1", "2", "3", "4"]
     config = DummyGenerationConfig()
@@ -32,12 +33,11 @@ def test_text_evaluator_batch_generation_path(monkeypatch):
         test_data=prompts,
         metrics="similarity",
         generation_config=config,
-        seqs_per_request=2,
+        num_samples=3,
         long_prompt=False,
+        **{batch_size_arg: 2},
     )
 
-    assert len(model.calls) == 2
-    assert model.calls[0][0] == prompts[:2] and model.calls[1][0] == prompts[2:]
-    assert evaluator.gt_data["prompts"].tolist() == prompts
-    assert model.calls[0][1] == [config, config]
-    assert evaluator.gt_data["answers"].tolist() == ["answer1", "answer2", "answer1", "answer2"]
+    assert model.calls == [(prompts[:2], [config, config]), (prompts[2:3], [config])]
+    assert evaluator.gt_data["prompts"].tolist() == prompts[:3]
+    assert evaluator.gt_data["answers"].tolist() == ["answer1", "answer2", "answer3"]
