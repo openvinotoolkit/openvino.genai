@@ -461,8 +461,7 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
     OPENVINO_ASSERT(!step_state ||
                         ((sampling_params_copy.is_greedy_decoding() || sampling_params_copy.is_multinomial()) &&
                          sampling_params_copy.num_return_sequences == 1 &&
-                         !sampling_params_copy.is_assisting_generation() && !sampling_params_copy.is_prompt_lookup() &&
-                         !m_is_validation_mode_enabled),
+                         !sampling_params_copy.is_assisting_generation() && !m_is_validation_mode_enabled),
                     "Model-specific step work supports one greedy or sampled sequence per request, without beam "
                     "search, tree search, assisted generation or prompt lookup");
     OPENVINO_ASSERT(!step_payload || step_state,
