@@ -29,6 +29,7 @@ SpeechGenerationConfig::SpeechGenerationConfig(const std::filesystem::path& json
         read_json_param(data, "threshold", threshold);
         read_json_param(data, "language", language);
         read_json_param(data, "max_phoneme_length", max_phoneme_length);
+        read_json_param(data, "input_type", input_type);
         read_json_param(data, "phonemize_fallback_model_dir", phonemize_fallback_model_dir);
 
         read_json_param(data, "speaker", speaker);
@@ -52,6 +53,7 @@ void SpeechGenerationConfig::update_generation_config(const ov::AnyMap& config_m
     read_anymap_param(config_map, "threshold", threshold);
     read_anymap_param(config_map, "language", language);
     read_anymap_param(config_map, "max_phoneme_length", max_phoneme_length);
+    read_anymap_param(config_map, "input_type", input_type);
     read_anymap_param(config_map, "phonemize_fallback_model_dir", phonemize_fallback_model_dir);
 
     read_anymap_param(config_map, "speaker", speaker);
@@ -74,6 +76,10 @@ void SpeechGenerationConfig::validate() const {
     OPENVINO_ASSERT(maxlenratio > minlenratio, "maxlenratio must be greater than minlenratio");
     OPENVINO_ASSERT(0.0f <= threshold && threshold <= 1.0f, "threshold must be in the range [0; 1]");
     OPENVINO_ASSERT(max_phoneme_length > 0, "max_phoneme_length must be positive");
+    OPENVINO_ASSERT(input_type == "text" || input_type == "phonemes",
+                    "input_type must be 'text' or 'phonemes', got '",
+                    input_type,
+                    "'");
     OPENVINO_ASSERT(!phonemize_fallback_model_dir.has_value() || !phonemize_fallback_model_dir->empty(),
                     "phonemize_fallback_model_dir must be unset or a non-empty path");
     if (subtalker_dosample) {

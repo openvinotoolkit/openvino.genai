@@ -163,6 +163,10 @@ Text2SpeechDecodedResults Qwen3TTSImpl::decode_from_prefill(const ov::Tensor& ta
 Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>& texts,
                                                  const ov::Tensor& speaker_embedding,
                                                  const SpeechGenerationConfig& generation_config) {
+    OPENVINO_ASSERT(generation_config.input_type == "text",
+                    "Qwen3-TTS does not implement input_type='",
+                    generation_config.input_type,
+                    "'.");
     Text2SpeechDecodedResults result;
     result.output_sample_rate = m_engine.output_sample_rate();
 

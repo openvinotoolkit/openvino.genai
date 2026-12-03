@@ -56,6 +56,11 @@ public:
     // Maximum phoneme sequence length per Kokoro preprocessing chunk.
     uint32_t max_phoneme_length = 510;
 
+    // Input form for Kokoro: "text" (default) runs the G2P selected by `language`; "phonemes" takes input already in
+    // the model's phoneme alphabet and skips G2P (required for `zh` and `ja`).
+    // TTS models other than Kokoro accept only "text".
+    std::string input_type = "text";
+
     // Optional OpenVINO phonemizer fallback model directory.
     // This fallback is used only during text phonemization / G2P (graphemes -> phonemes),
     // before acoustic inference.
@@ -124,6 +129,7 @@ static constexpr ov::Property<float> speed{"speed"};
 
 static constexpr ov::Property<std::string> speech_language{"language"};
 static constexpr ov::Property<uint32_t> max_phoneme_length{"max_phoneme_length"};
+static constexpr ov::Property<std::string> speech_input_type{"input_type"};
 static constexpr ov::Property<std::filesystem::path> phonemize_fallback_model_dir{"phonemize_fallback_model_dir"};
 
 static constexpr ov::Property<std::string> speaker{"speaker"};
