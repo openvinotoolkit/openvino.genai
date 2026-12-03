@@ -27,10 +27,19 @@ public:
 private:
     ContinuousBatchingPipeline m_impl;
 
+    // Streaming is rolled out in stages; it isn't available yet for this backend.
+    std::unique_ptr<ASRStreamingSessionImpl> create_streaming_session_impl(const ASRStreamingConfig&,
+                                                                           const ASRGenerationConfig&) override {
+        OPENVINO_THROW(
+            "Streaming is not yet supported for Qwen3-ASR's PagedAttention/continuous-batching backend "
+            "(ATTENTION_BACKEND=PA). Construct the pipeline with ATTENTION_BACKEND=\"SDPA\" for streaming.");
+    }
+
     std::vector<std::string> infer(const std::vector<AudioChunk>& chunks,
                                    const ASRGenerationConfig& config,
                                    ASRPerfMetrics& perf_metrics,
-                                   const std::shared_ptr<StreamerBase>& streamer) override;
+                                   const std::shared_ptr<StreamerBase>& streamer,
+                                   const std::string& streaming_prefix = "") override;
 };
 
 /**
@@ -53,7 +62,8 @@ private:
     std::vector<std::string> infer(const std::vector<AudioChunk>& chunks,
                                    const ASRGenerationConfig& config,
                                    ASRPerfMetrics& perf_metrics,
-                                   const std::shared_ptr<StreamerBase>& streamer) override;
+                                   const std::shared_ptr<StreamerBase>& streamer,
+                                   const std::string& streaming_prefix = "") override;
 };
 
 /**
