@@ -436,7 +436,11 @@ private:
 
         QueuedStore queued;
         queued.hash = hash;
-        queued.digest = digest_locked(hash);
+        // The block carries its own digest; the lookups by hash only serve a block that was published without one.
+        queued.digest = blocks.front()->get_digest();
+        if (!queued.digest) {
+            queued.digest = digest_locked(hash);
+        }
         try {
             // Copy the contents out now; the block is handed over for overwriting as soon as this returns.
             queued.data = m_cache_manager.read_block(static_cast<std::size_t>(block_index));

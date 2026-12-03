@@ -879,6 +879,45 @@ TEST(TestKVCacheOffloadCache, ABudgetBelowOneBlockStillStagesOneBlock) {
     EXPECT_THROW(offload_cache->set_max_staging_bytes(0), ov::Exception);
 }
 
+// The digest of a persistent write is taken from the block, so it does not depend on the process-wide registry still
+// remembering the hash when the block is finally evicted.
+TEST(TestKVCacheOffloadCache, AnEvictedBlockIsPersistedEvenWhenTheDigestRegistryHasForgottenItsHash) {
+    CacheFixture fixture;
+    OffloadSettings config = make_offload_config(fixture, /*num_slots=*/4);
+    config.persistent = true;
+    auto store = open_kv_cache_store(fixture.cache_manager->get_block_layout(), config, "CPU", "kv:aged_digest");
+    KVCacheOffloadCache offload_cache(*fixture.cache_manager, std::move(store), /*max_queued_stores=*/8);  // takes the digest lease
+    fixture.fill_block(0, /*seed=*/3);
+
+    constexpr size_t hash = 0x5eed0001;
+    PrefixDigestRegistry::instance().record(hash, ContentHash{hash, hash * 3});
+    auto blocks = make_block_set(0);
+    blocks.front()->set_hash(hash);
+    for (size_t i = 0; i < (size_t{1} << 18) + 16; ++i) {
+        PrefixDigestRegistry::instance().record(0x7000000 + i, ContentHash{i, i});
+    }
+    ASSERT_FALSE(PrefixDigestRegistry::instance().find(hash).has_value());
+
+    offload_cache.on_blocks_overwritten(hash, blocks);
+    offload_cache.flush();
+
+    EXPECT_EQ(offload_cache.get_statistics().num_stored, 1u);
+    EXPECT_EQ(offload_cache.get_statistics().num_failed, 0u);
+}
+
+TEST(TestKVCacheOffloadCache, ABlockDoesNotKeepTheDigestOfAnotherHash) {
+    PrefixDigestRegistry::Lease lease;
+    CacheBlock block(0);
+    PrefixDigestRegistry::instance().record(0x5eed0002, ContentHash{7, 8});
+    block.set_hash(0x5eed0002);
+    ASSERT_TRUE(block.get_digest().has_value());
+
+    block.set_hash(0x5eed0003);  // a hash the registry never saw
+    EXPECT_FALSE(block.get_digest().has_value());
+    block.clear_published_hash();
+    EXPECT_FALSE(block.get_digest().has_value());
+}
+
 TEST(TestKVCacheOffloadCache, AStoreThatWantsPrefixTokensGetsThoseKnownForItsChainBeforeEachProbeAndWrite) {
     CacheFixture fixture;
     std::vector<std::string> events;
