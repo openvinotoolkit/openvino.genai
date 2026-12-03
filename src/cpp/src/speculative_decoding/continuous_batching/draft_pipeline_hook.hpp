@@ -25,7 +25,8 @@ GeneratedSequences make_generated_sequences(const SequenceGroup::Ptr& request, c
 }  // namespace detail
 
 /// @brief Runs a draft pipeline around the steps of a main pipeline in validation mode.
-/// register_draft_request() and discard_draft_request() may run on any thread, the rest on the main step thread.
+/// register_draft_request(), discard_draft_request() and has_draft_request() may run on any thread, the rest on the
+/// main step thread.
 class ContinuousBatchingPipeline::DraftPipelineHook final : public ISpeculationHook {
 public:
     /// @brief Strategy work around the draft; an empty member keeps the fast-draft behavior.
@@ -40,14 +41,20 @@ public:
     };
 
     /// @param draft_forward Replaces draft->multistep() when set, so tests run without a model.
+    /// @param needs_hidden_states What needs_hidden_states() reports; the main exports Window rows when true.
     DraftPipelineHook(std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
                       Callbacks callbacks,
-                      std::function<void()> draft_forward = {});
+                      std::function<void()> draft_forward = {},
+                      bool needs_hidden_states = false);
+
+    bool needs_hidden_states() const override;
 
     /// @brief Registers the draft copy the caller added to the draft pipeline; call it before adding the main request.
     void register_draft_request(uint64_t request_id, GenerationHandle draft_handle);
     /// @brief Removes the awaiting draft copy of a request whose main add_request() failed.
     void discard_draft_request(uint64_t request_id);
+    /// @brief True while a draft copy of the request is registered.
+    bool has_draft_request(uint64_t request_id);
 
     size_t on_request_added(const SequenceGroup::Ptr& request) override;
     void on_request_removed(uint64_t request_id, GenerationStatus status) override;
@@ -62,6 +69,11 @@ public:
     // Both getters are read on the main step thread or after it stops.
     SDPerModelsPerfMetrics perf_metrics() const;
     SpeculativeDecodingMetrics get_metrics() const;
+    /// @brief Starts new per-generate draft metrics; the cumulative counters below keep running.
+    void reset_perf_metrics();
+    // Cumulative since construction; the forwarder diffs them around one main step.
+    double draft_microseconds() const;
+    size_t generated_tokens() const;
 
 private:
     /// @brief Null for a request that runs on the main pipeline alone.
@@ -72,7 +84,8 @@ private:
     std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> m_draft;
     Callbacks m_callbacks;
     std::function<void()> m_draft_forward;
-    // register_draft_request() and discard_draft_request() run on the caller's thread.
+    bool m_needs_hidden_states;
+    // register_draft_request(), discard_draft_request() and has_draft_request() run on the caller's thread.
     std::mutex m_draft_handles_mutex;
     std::map<uint64_t, GenerationHandle> m_draft_handles;
     // The draft's tokens after the last prepare_proposals().
@@ -81,6 +94,10 @@ private:
     bool m_counts_draft_step = false;
     SDPerModelsPerfMetrics m_perf_metrics;
     SpeculativeDecodingMetrics m_metrics;
+    double m_draft_microseconds = 0;
+    size_t m_generated_tokens = 0;
+    // The generated length of each request at its last step result; touched only on the main step thread.
+    std::map<uint64_t, size_t> m_generated_lens;
 };
 
 }  // namespace ov::genai

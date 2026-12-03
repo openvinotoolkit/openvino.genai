@@ -4,15 +4,25 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 #include "continuous_batching/cache/block_manager.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
+#include "speculative_decoding/continuous_batching/draft_pipeline_hook.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 #include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
 #include "prompt_lookup/prompt_lookup_hook.hpp"
@@ -202,6 +212,43 @@ public:
     MOCK_METHOD(size_t, get_num_allocated_blocks, (), (const, override));
 };
 
+// Every logits row of the hook-path main model is one-hot on this token.
+constexpr int64_t HOOK_MAIN_TOKEN = 7;
+// The 8 KV blocks of 4 tokens hold the one short request of the hook-path test.
+constexpr size_t HOOK_NUM_KV_BLOCKS = 8;
+const std::vector<int64_t> HOOK_PROMPT = {1, 2, 3, 4};
+const std::string DRAFT_FAILURE = "draft failure";
+
+// The model ignores its inputs. It has 8 rows, one per batched token, because the sampler slices rows unchecked.
+ov::InferRequest compile_one_hot_model(int64_t token) {
+    ov::ParameterVector parameters;
+    const auto add_input = [&parameters](const std::string& name,
+                                         const ov::element::Type& type,
+                                         const ov::PartialShape& shape) {
+        auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        parameter->output(0).get_tensor().set_names({name});
+        parameters.push_back(parameter);
+    };
+    add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+    add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+    add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+
+    constexpr size_t num_rows = 8;
+    constexpr size_t vocab_size = 8;
+    std::vector<float> rows(num_rows * vocab_size, 0.0f);
+    for (size_t row = 0; row < num_rows; ++row) {
+        rows[row * vocab_size + static_cast<size_t>(token)] = 1.0f;
+    }
+    const auto logits = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{num_rows, 1, vocab_size}, rows);
+    logits->output(0).get_tensor().set_names({"logits"});
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
+    return ov::Core().compile_model(model, "CPU").create_infer_request();
+}
+
 class PreparedCacheAllocationFailure : public testing::TestWithParam<size_t>,
                                        public ov::genai::ContinuousBatchingPipeline {
 protected:
@@ -235,19 +282,51 @@ protected:
         }
     };
 
-    class FailurePropagationStrategy : public SpeculativeDecodingImpl {
+    // A core main in validation mode; prepare_proposals runs only after a main forward, so it needs a model.
+    class HookMainPipeline : public ContinuousBatchingImpl {
     public:
-        FailurePropagationStrategy(const std::shared_ptr<DraftPipeline>& main,
-                                   const std::shared_ptr<DraftPipeline>& draft,
-                                   uint64_t request_id,
-                                   const ov::genai::GenerationHandle& draft_handle) {
-            m_main_pipeline = main;
-            m_draft_pipeline = draft;
-            m_draft_generations.emplace(request_id, draft_handle);
+        explicit HookMainPipeline(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler) {
+            m_scheduler = scheduler;
+            m_sampler = std::make_shared<ov::genai::Sampler>();
+            m_is_validation_mode_enabled = true;
+            // add_request() copies the default stop tokens, and the default eos -1 is not a valid one.
+            m_generation_config.set_eos_token_id(0);
+            m_model_runner = std::make_shared<ov::genai::ModelRunner>(compile_one_hot_model(HOOK_MAIN_TOKEN), 4, 1);
         }
 
-        size_t draft_handle_count() const {
-            return m_draft_generations.size();
+        size_t request_count() {
+            std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+            return m_requests.size() + m_awaiting_requests.size();
+        }
+    };
+
+    // No model runner: the failed draft throws at step() entry, before any forward.
+    class HookDraftPipeline : public ContinuousBatchingForSpeculativeDecodingImpl {
+    public:
+        explicit HookDraftPipeline(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler) {
+            m_scheduler = scheduler;
+            m_sampler = std::make_shared<ov::genai::Sampler>();
+            m_generation_config.set_eos_token_id(0);
+        }
+    };
+
+    class FailurePropagationStrategy : public SpeculativeDecodingImpl {
+    public:
+        FailurePropagationStrategy(std::shared_ptr<ContinuousBatchingImpl> main,
+                                   std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
+                                   std::exception_ptr draft_failure) {
+            DraftPipelineHook::Callbacks callbacks;
+            // The draft fails while it holds the pulled copy, so the draft forward of this main step raises the error.
+            // The raw pointer is safe: the hook owns both the draft and this callback.
+            callbacks.after_draft_sync = [draft = draft.get(), draft_failure](const SequenceGroup::Ptr&,
+                                                                              const ov::genai::SpeculationStepResult&) {
+                draft->fail_pipeline(draft_failure);
+            };
+            use_draft_hook(std::move(main), std::move(draft), std::move(callbacks), false);
+        }
+
+        bool has_draft(uint64_t request_id) {
+            return m_draft_hook->has_draft_request(request_id);
         }
     };
 
@@ -351,6 +430,17 @@ protected:
         return orchestrator;
     }
 
+    // KV only: a linear-attention cache would make the main commit LA state the fake model has no inputs for.
+    // It ignores GetParam() and has 1 layer, matching ModelRunner(..., 4, 1).
+    static std::shared_ptr<CacheOrchestrator> make_kv_orchestrator() {
+        auto orchestrator = std::make_shared<CacheOrchestrator>();
+        orchestrator->register_cache_type(CacheType::KV_CACHE,
+                                          std::make_unique<testing::NiceMock<RowOnlyCacheManager>>(),
+                                          std::make_unique<BlockManager>(HOOK_NUM_KV_BLOCKS, false, 4, 1),
+                                          false);
+        return orchestrator;
+    }
+
     SequenceGroup::Ptr make_group(uint64_t request_id) {
         return std::make_shared<SequenceGroup>(request_id,
                                                std::vector<int64_t>{1, 2, 3, 4},
@@ -380,40 +470,38 @@ TEST_P(PreparedCacheAllocationFailure, EmbeddingPrefixVerificationRequiresStrate
 }
 
 TEST_P(PreparedCacheAllocationFailure, DraftFailurePropagatesToMainPipeline) {
-    auto main_scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_orchestrator(), ov::genai::SchedulerConfig{});
-    auto draft_scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_orchestrator(), ov::genai::SchedulerConfig{});
-    auto main_group = make_group(0);
-    auto draft_group = make_group(0);
-    auto main_pipeline = std::make_shared<DraftPipeline>(main_scheduler, main_group);
-    auto draft_pipeline = std::make_shared<DraftPipeline>(draft_scheduler, draft_group);
-    auto main_handle = std::make_shared<ov::genai::GenerationHandleImpl>(main_group->get_generation_stream(),
-                                                                         main_group->get_sampling_parameters());
-    auto draft_handle = std::make_shared<ov::genai::GenerationHandleImpl>(draft_group->get_generation_stream(),
-                                                                          draft_group->get_sampling_parameters());
-    FailurePropagationStrategy strategy(main_pipeline, draft_pipeline, 0, draft_handle);
+    ov::genai::SchedulerConfig config;
+    config.num_kv_blocks = HOOK_NUM_KV_BLOCKS;
+    config.max_num_batched_tokens = 8;
+    config.max_num_seqs = 4;
+    auto main_scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_kv_orchestrator(), config);
+    auto draft_scheduler =
+        std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_kv_orchestrator(), config, true, 1, false);
+    auto main_pipeline = std::make_shared<HookMainPipeline>(main_scheduler);
+    auto draft_pipeline = std::make_shared<HookDraftPipeline>(draft_scheduler);
+    FailurePropagationStrategy strategy(main_pipeline,
+                                        draft_pipeline,
+                                        std::make_exception_ptr(std::logic_error(DRAFT_FAILURE)));
+    ov::genai::GenerationConfig generation_config;
+    generation_config.max_new_tokens = 4;
+    generation_config.num_assistant_tokens = 2;
+    ov::Tensor input_ids(ov::element::i64, ov::Shape{HOOK_PROMPT.size()});
+    std::copy(HOOK_PROMPT.begin(), HOOK_PROMPT.end(), input_ids.data<int64_t>());
+    auto main_handle = strategy.add_request(0, input_ids, generation_config);
 
-    draft_pipeline->fail_pipeline(std::make_exception_ptr(std::logic_error("draft failure")));
-
+    // The first throw comes from the draft forward inside the main step, the second from the main's sticky failure.
     for (size_t attempt = 0; attempt < 2; ++attempt) {
-        EXPECT_THROW(
-            try { strategy.step(); } catch (const std::logic_error& error) {
-                EXPECT_STREQ(error.what(), "draft failure");
-                throw;
-            },
-            std::logic_error);
+        EXPECT_THAT([&] { strategy.step(); },
+                    testing::ThrowsMessage<std::logic_error>(testing::StrEq(DRAFT_FAILURE)));
     }
     EXPECT_EQ(main_handle->get_status(), ov::genai::GenerationStatus::FAILED);
     EXPECT_TRUE(main_handle->can_read());
     for (size_t attempt = 0; attempt < 2; ++attempt) {
-        EXPECT_THROW(
-            try { main_handle->read(); } catch (const std::logic_error& error) {
-                EXPECT_STREQ(error.what(), "draft failure");
-                throw;
-            },
-            std::logic_error);
+        EXPECT_THAT([&] { main_handle->read(); },
+                    testing::ThrowsMessage<std::logic_error>(testing::StrEq(DRAFT_FAILURE)));
     }
-    EXPECT_EQ(strategy.draft_handle_count(), 0u);
-    EXPECT_TRUE(main_pipeline->is_requests_empty());
+    EXPECT_FALSE(strategy.has_draft(0));
+    EXPECT_EQ(main_pipeline->request_count(), 0u);
     EXPECT_TRUE(draft_pipeline->is_requests_empty());
 }
 
