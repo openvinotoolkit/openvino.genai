@@ -62,8 +62,8 @@ reference, not the PA target.
    draft and acceptance metrics are updated.
 
 The implementation uses a single assistant infer request under the speculative
-pipeline's step lock. Multiple target requests can be scheduled together, but
-the assistant calls are made per request, not as one assistant batch.
+pipeline's step lock. At each draft position, active requests are batched into
+one assistant inference; requests leave the batch when they stop or reach their draft limit.
 
 ### Configuration and compatibility
 

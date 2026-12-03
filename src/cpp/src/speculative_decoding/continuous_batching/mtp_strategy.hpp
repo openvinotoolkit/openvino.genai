@@ -86,6 +86,11 @@ public:
     void step() override;
 
 protected:
+    void discard_awaiting_request(uint64_t request_id) {
+        m_main_pipeline->discard_awaiting_request(request_id);
+        m_requests.erase(request_id);
+        m_request_configs.erase(request_id);
+     }
     void drop_requests();
     bool is_requests_empty();
     std::vector<SequenceGroup::Ptr> get_awaiting_requests();
