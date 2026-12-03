@@ -8,6 +8,7 @@
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "openvino/genai/speculative_decoding/perf_metrics.hpp"
+#include "speculative_decoding/continuous_batching/draft_pipeline_hook.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 #include "speculative_decoding/speculative_decoding_metrics.hpp"
 #include "utils.hpp"
@@ -48,8 +49,8 @@ std::vector<EncodedGenerationResult> generate_common(
         OPENVINO_ASSERT(sampling_params[i - 1].adapters == sampling_params[i].adapters,
                         "LoRA adapters must be same for all requests");
     }
-    self->main_pipeline()->set_adapters(sampling_params[0].adapters);
-    self->draft_pipeline()->set_adapters(sampling_params[0].adapters);
+    self->main_impl().set_adapters(sampling_params[0].adapters);
+    self->m_draft_pipeline->set_adapters(sampling_params[0].adapters);
 
     auto streamer_ptr = std::make_shared<ThreadedStreamerWrapper>(streamer, self->tokenizer());
 
@@ -119,9 +120,7 @@ std::vector<EncodedGenerationResult> generate_common(
 
     OPENVINO_ASSERT(self->is_requests_empty(), "Internal error: current request is supposed to be dropped within step() function as completed");
 
-    self->perf_metrics().draft_model_metrics.raw_metrics = self->draft_pipeline()->raw_perf_metrics;
-    self->perf_metrics().draft_markov_head_metrics.raw_metrics = self->draft_pipeline()->dflash_markov_head_perf_metrics;
-    self->perf_metrics().draft_sampling_metrics.raw_metrics = self->draft_pipeline()->dflash_sampling_perf_metrics;
+    self->copy_draft_metrics();
     uint64_t generate_duration_us = strategy.stop_timer(t_start);
 
     std::vector<EncodedGenerationResult> results;
@@ -190,14 +189,34 @@ protected:
     SpeculativeDecodingMetrics m_sd_metrics;
     ov::genai::SDPerModelsPerfMetrics m_perf_metrics;
 
-    // Mutex protecting access to m_draft_generations, so add_request and step methods can be called from different threads
+    // Keeps add_request, step and the metrics getter apart in both modes; in hook mode it also keeps draft add_request
+    // and the draft forward inside the main step apart.
     std::mutex m_draft_generations_mutex;
     std::map<uint64_t, GenerationHandle> m_draft_generations;
 
+    // Hook mode (use_draft_hook): a core main in validation mode drives the draft through m_draft_hook; m_main_pipeline
+    // and m_draft_generations stay empty. Null on the legacy path.
+    std::shared_ptr<ContinuousBatchingImpl> m_hooked_main;
+    std::shared_ptr<DraftPipelineHook> m_draft_hook;
+
     void reset_generate_metrics() {
         m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
-        m_draft_pipeline->reset_draft_perf_metrics();
+        if (m_draft_hook) {
+            m_draft_hook->reset_perf_metrics();
+        } else {
+            m_draft_pipeline->reset_draft_perf_metrics();
+        }
     }
+
+    /// @brief Runs this instance on main with draft behind a DraftPipelineHook; call it once, from the constructor.
+    void use_draft_hook(std::shared_ptr<ContinuousBatchingImpl> main,
+                        std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
+                        DraftPipelineHook::Callbacks callbacks,
+                        bool needs_hidden_states);
+    /// @brief The main pipeline of either mode.
+    ContinuousBatchingImpl& main_impl() const;
+    /// @brief Copies the draft-side metrics into m_perf_metrics at the end of generate().
+    void copy_draft_metrics();
 
     static int64_t compute_rope_delta(const ov::Tensor& position_ids);
     // The draft copy of a request never stops on its own, and it samples from a stream independent of the
@@ -214,6 +233,8 @@ protected:
     bool is_requests_empty();
     std::vector<SequenceGroup::Ptr> get_awaiting_requests();
     std::pair<ov::genai::SchedulerConfig, ov::genai::SchedulerConfig> init_speculative_models(const ov::genai::ModelDesc& main_model_desc, const ov::genai::ModelDesc& draft_model_desc);
+private:
+    void step_with_hook();
 public:
     template<class Impl>
     friend std::vector<EncodedGenerationResult> generate_common(
@@ -239,7 +260,7 @@ public:
                                  const ov::genai::GenerationConfig& sampling_params) override;
 
     std::optional<AdapterConfig> get_pipeline_adapters() const override {
-        return m_main_pipeline->get_pipeline_adapters();
+        return main_impl().get_pipeline_adapters();
     }
 
     bool has_non_finished_requests() override;
@@ -257,8 +278,6 @@ public:
     SpeculativeDecodingMetrics get_speculative_decoding_metrics();
     SDPerModelsPerfMetrics& perf_metrics() { return m_perf_metrics; }
     SDPerModelsPerfMetrics const& perf_metrics() const { return m_perf_metrics; }
-    std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl>& draft_pipeline() { return m_draft_pipeline; }
-    std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl>& main_pipeline() { return m_main_pipeline; }
 
     Tokenizer& tokenizer() { return m_tokenizer; }
     const Tokenizer& tokenizer() const { return m_tokenizer; }
