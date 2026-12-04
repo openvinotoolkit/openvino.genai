@@ -257,11 +257,11 @@ protected:
         return result;
     }
 
-    // Adds request 0, pairs it with its draft copy and hands the prompt step to the draft: main processed the 8 prompt
-    // rows and sampled MAIN_TOKEN.
-    SequenceGroup::Ptr start_request() {
-        add(0);
-        SequenceGroup::Ptr request = main_request(0);
+    // Adds the request, pairs it with its draft copy and hands the prompt step to the draft: main processed the 8
+    // prompt rows and sampled MAIN_TOKEN.
+    SequenceGroup::Ptr start_request(uint64_t request_id = 0) {
+        add(request_id);
+        SequenceGroup::Ptr request = main_request(request_id);
         EXPECT_EQ(strategy->hook().on_request_added(request), 0u);
         sequence(request)->append_token(MAIN_TOKEN, 0.0f);
         {
@@ -339,17 +339,22 @@ TEST_F(TestDFlashHook, missed_window_gives_an_empty_proposal) {
 TEST_F(TestDFlashHook, stopped_draft_is_released_on_the_next_step_result) {
     const SequenceGroup::Ptr request = start_request();
     stop_draft_of(request);
-    // The real draft step runs over the stopped request before the hook releases it.
+    // Request 1 has a window, so the real draft step runs while the stopped request is in the draft batch.
+    const SequenceGroup::Ptr drafting = start_request(1);
     draft->skip_forward = false;
-    strategy->hook().prepare_proposals({request});
+    strategy->hook().prepare_proposals({request, drafting});
     EXPECT_TRUE(strategy->hook().propose_candidates(request, sequence(request), 3).tokens.empty());
+    EXPECT_EQ(strategy->hook().propose_candidates(drafting, sequence(drafting), 3).tokens, CANDIDATES);
 
     sequence(request)->append_token(18, 0.0f);
     strategy->hook().on_step_result(request, step_result(request, 10, make_hidden_rows(1, 52.0f), 9));
 
     EXPECT_FALSE(strategy->has_draft(0));
+    EXPECT_FALSE(draft->running(0));
+    EXPECT_TRUE(strategy->has_draft(1));
     strategy->hook().prepare_proposals({request});
     EXPECT_TRUE(strategy->hook().propose_candidates(request, sequence(request), 3).tokens.empty());
+    strategy->hook().on_request_removed(1, GenerationStatus::FINISHED);
 }
 
 struct PrefixAlignmentCase {
@@ -357,6 +362,8 @@ struct PrefixAlignmentCase {
     bool prefix_caching;
     size_t main_prefix;
     size_t expected_prefix;
+    // A finished request of PROMPT has left its prompt blocks in the draft cache.
+    bool warm_draft_cache = false;
 };
 
 class TestDFlashHookPrefixAlignment : public TestDFlashHook,
@@ -365,6 +372,12 @@ class TestDFlashHookPrefixAlignment : public TestDFlashHook,
 TEST_P(TestDFlashHookPrefixAlignment, main_rewinds_to_the_draft_prefix) {
     const PrefixAlignmentCase& test_case = GetParam();
     build(test_case.prefix_caching);
+    if (test_case.warm_draft_cache) {
+        const std::vector<EncodedGenerationResult> warmup =
+            strategy->generate({prompt_tensor()}, {make_config(NUM_ASSISTANT_TOKENS, 5)}, std::monostate{});
+        ASSERT_EQ(warmup.size(), 1u);
+        ASSERT_EQ(warmup[0].m_status, GenerationStatus::FINISHED);
+    }
     add(0);
     const SequenceGroup::Ptr request = main_request(0);
     // As the main restore of a prefix-cache hit.
@@ -376,13 +389,19 @@ TEST_P(TestDFlashHookPrefixAlignment, main_rewinds_to_the_draft_prefix) {
     EXPECT_EQ(request->get_num_prefix_cache_hit_tokens(), test_case.expected_prefix);
     ASSERT_TRUE(draft->running(0));
     EXPECT_EQ(draft->running(0)->get_num_processed_tokens(), test_case.prefix_caching ? test_case.expected_prefix : 0);
+    // Frees the restored blocks of both copies.
+    strategy->hook().on_request_removed(0, GenerationStatus::FINISHED);
+    main->discard_awaiting_request(0);
 }
 
 INSTANTIATE_TEST_SUITE_P(PrefixAlignment,
                          TestDFlashHookPrefixAlignment,
                          testing::Values(PrefixAlignmentCase{"caching_off", false, 4, 4},
                                          // The draft cache is cold, so the main gives up its 4 restored tokens.
-                                         PrefixAlignmentCase{"cold_draft_cache", true, 4, 0}),
+                                         PrefixAlignmentCase{"cold_draft_cache", true, 4, 0},
+                                         // The draft holds the same prefix, so neither side gives anything up.
+                                         PrefixAlignmentCase{"warm_draft_cache", true, 4, 4, true},
+                                         PrefixAlignmentCase{"warm_draft_cache_cold_main", true, 0, 0, true}),
                          [](const testing::TestParamInfo<PrefixAlignmentCase>& info) {
                              return std::string(info.param.name);
                          });
