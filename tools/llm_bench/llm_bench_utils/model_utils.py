@@ -173,6 +173,8 @@ def parse_dataset_columns(columns):
             )
         if not name:
             raise RuntimeError(f"Empty column name in --dataset_column '{item}'")
+        if DATASET_COLUMN_ROLES[role] in parsed:
+            raise RuntimeError(f"--dataset_column sets the {role} column more than once, got {columns}")
         parsed[DATASET_COLUMN_ROLES[role]] = name
     if "prompt" not in parsed:
         raise RuntimeError(f"--dataset_column must contain a text column, got {columns}")

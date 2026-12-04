@@ -5,7 +5,7 @@ from __future__ import annotations
 import collections.abc
 import openvino._pyopenvino
 import typing
-__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'ASRStreamingConfig', 'ASRStreamingResult', 'ASRStreamingSession', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
+__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
 class ASRDecodedResultChunk:
     """
     
@@ -325,6 +325,9 @@ class ASRPipeline:
                     forced_aligner (ASRForcedAligner): Pre-constructed forced aligner instance.
                         Only supported for Qwen3-ASR. Required when requesting
                         generate(..., word_timestamps=True).
+                    chunk_length_s (int): Maximum length in seconds of an audio chunk processed by one inference.
+                        Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
+                        By default CPU and GPU do not split audio and NPU uses 30 seconds.
         """
     def generate(self, audio_inputs: collections.abc.Sequence[typing.SupportsFloat] | collections.abc.Sequence[collections.abc.Sequence[typing.SupportsFloat]], generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> ASRDecodedResults:
         """
@@ -489,112 +492,6 @@ class ASRRawPerfMetrics:
     @property
     def word_level_timestamps_processing_durations(self) -> list[float]:
         ...
-class ASRStreamingConfig:
-    """
-    
-        ASRStreamingConfig
-    
-        Parameters of an ASRStreamingSession.
-    
-        :param chunk_size_sec: Audio duration between two decode passes. Must be > 0.
-        :type chunk_size_sec: float
-    
-        :param unfixed_token_num: Re-decode models: tokens at the tail of each pass treated as unstable and excluded
-                                  from committed text.
-        :type unfixed_token_num: int
-    
-        :param unfixed_chunk_num: Re-decode models: chunks of already decoded audio kept in the window for re-decoding.
-        :type unfixed_chunk_num: int
-    
-        :param window_chunk_num: Re-decode models: audio window bound in chunks. 0 = unbounded.
-                                 Must be 0 or greater than unfixed_chunk_num.
-        :type window_chunk_num: int
-    """
-    def __init__(self) -> None:
-        ...
-    @property
-    def chunk_size_sec(self) -> float:
-        ...
-    @chunk_size_sec.setter
-    def chunk_size_sec(self, arg0: typing.SupportsFloat) -> None:
-        ...
-    @property
-    def unfixed_chunk_num(self) -> int:
-        ...
-    @unfixed_chunk_num.setter
-    def unfixed_chunk_num(self, arg0: typing.SupportsInt) -> None:
-        ...
-    @property
-    def unfixed_token_num(self) -> int:
-        ...
-    @unfixed_token_num.setter
-    def unfixed_token_num(self, arg0: typing.SupportsInt) -> None:
-        ...
-    @property
-    def window_chunk_num(self) -> int:
-        ...
-    @window_chunk_num.setter
-    def window_chunk_num(self, arg0: typing.SupportsInt) -> None:
-        ...
-class ASRStreamingResult:
-    """
-    
-        Result of one decode pass of an ASRStreamingSession.
-    
-        :param language: Detected or forced language.
-        :type language: str
-    
-        :param committed_text: All stable text so far. Append-only across results.
-        :type committed_text: str
-    
-        :param new_committed_text: Stable text added by this result.
-        :type new_committed_text: str
-    
-        :param partial_text: Unstable tail that may change in the next result. Always empty for native streaming models.
-        :type partial_text: str
-    
-        :param is_final: True for the last result after end().
-        :type is_final: bool
-    
-        :param perf_metrics: Metrics of this decode pass.
-        :type perf_metrics: ASRPerfMetrics
-    """
-    committed_text: str
-    is_final: bool
-    language: str
-    new_committed_text: str
-    partial_text: str
-    perf_metrics: ASRPerfMetrics
-    def __init__(self) -> None:
-        ...
-    def __repr__(self) -> str:
-        ...
-class ASRStreamingSession:
-    """
-    
-        Streaming transcription of one audio stream.
-    
-        push() only buffers audio. read() returns the next result and runs the decode pass that produces it on the calling
-        thread. end() closes input; subsequent read() calls drain the remaining audio and the last result has
-        is_final == True. push()/end() may be called from one thread while read() is called from another.
-        The constructor raises if the pipeline cannot serve another concurrent session.
-    """
-    def __init__(self, pipeline: ..., streaming_config: openvino_genai.py_openvino_genai.ASRStreamingConfig | None = None, generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None) -> None:
-        ...
-    def __repr__(self) -> str:
-        ...
-    def end(self) -> None:
-        """
-        Close input. read() then drains the remaining audio.
-        """
-    def push(self, pcm16k: collections.abc.Sequence[typing.SupportsFloat]) -> None:
-        """
-        Append mono 16 kHz float32 audio samples. Never runs inference.
-        """
-    def read(self) -> openvino_genai.py_openvino_genai.ASRStreamingResult | None:
-        """
-        Return the next result, or None if no decode pass is due or the final result was already returned.
-        """
 class Adapter:
     """
     Immutable LoRA Adapter that carries the adaptation matrices and serves as unique adapter identifier.
@@ -2030,6 +1927,7 @@ class GenerationConfig:
     echo: bool
     ignore_eos: bool
     include_stop_str_in_output: bool
+    reasoning_config: openvino_genai.py_openvino_genai.ReasoningConfig | None
     return_omni_outputs: bool
     stop_criteria: StopCriteria
     stream_text2speech: bool
@@ -4475,6 +4373,59 @@ class RawPerfMetrics:
         ...
     @property
     def tokenization_durations(self) -> list[float]:
+        ...
+class ReasoningConfig:
+    """
+    
+        Structure to configure the reasoning (thinking) budget.
+    
+        The budget counts every token generated by the model from the start of generation,
+        NOT from the moment a reasoning-opening tag is detected: models exist that reason
+        without emitting the opening tag (abliterated weights), and a prefilled closed
+        reasoning block in the prompt does not stop such models from rambling. Counting
+        from the start keeps the budget effective in all these cases.
+    
+        Semantics:
+         - While the count of generated tokens is below `budget`, generation is untouched.
+         - If the model emits `end_token_id` on its own (reasoning closed naturally),
+           the transformer deactivates itself and never intervenes again.
+         - When the count reaches `budget` and `end_token_id` has not been generated,
+           all logits are suppressed except `end_token_id`: the reasoning section is
+           force-closed and the model continues generating the visible answer normally.
+    
+        Parameters:
+        budget:        maximum number of generated tokens allowed before the reasoning
+                       section is force-closed. Must be > 0 and <= max_new_tokens.
+        end_token_id:  token id that closes the reasoning section (e.g. the id of the
+                       closing think tag). Must be >= 0.
+    
+        Example:
+            config = ov_genai.GenerationConfig(max_new_tokens=8192)
+            config.reasoning_config = ov_genai.ReasoningConfig(budget=4096, end_token_id=151658)
+        
+    """
+    __hash__: typing.ClassVar[None] = None
+    def __eq__(self, arg0: ReasoningConfig) -> bool:
+        ...
+    @typing.overload
+    def __init__(self) -> None:
+        ...
+    @typing.overload
+    def __init__(self, budget: typing.SupportsInt, end_token_id: typing.SupportsInt) -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+    @property
+    def budget(self) -> int:
+        ...
+    @budget.setter
+    def budget(self, arg0: typing.SupportsInt) -> None:
+        ...
+    @property
+    def end_token_id(self) -> int:
+        ...
+    @end_token_id.setter
+    def end_token_id(self, arg0: typing.SupportsInt) -> None:
         ...
 class ReasoningIncrementalParser(IncrementalParser):
     def __init__(self, expect_open_tag: bool = True, keep_original_content: bool = True, open_tag: str = '<think>', close_tag: str = '</think>') -> None:
