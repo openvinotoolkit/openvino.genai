@@ -117,6 +117,11 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
     // Qwen3ASRPipelineBase::generate() allows a streamer only for a single chunk.
     const std::shared_ptr<StreamerBase> chunk_streamer = create_chunk_streamer(streamer, config);
     std::vector<int64_t> streamed_ids;
+    // Set to the step count a completed step() must reach for this call to be done, whenever stream_available_tokens()
+    // stops a handle early: handle->stop() flips the handle's status immediately, but the backend only frees its
+    // resources and publishes its perf metrics the next time step() actually runs. Without this, requests_running()
+    // would already read false and let the loop below return before that step ever happens.
+    uint64_t cleanup_step_target = 0;
     const auto stream_available_tokens = [&]() {
         GenerationHandle& handle = handles.front();
         while (handle->can_read()) {
@@ -124,6 +129,7 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
                 streamed_ids.insert(streamed_ids.end(), output.generated_ids.begin(), output.generated_ids.end());
                 if (chunk_streamer->write(output.generated_ids) != StreamingStatus::RUNNING) {
                     handle->stop();
+                    cleanup_step_target = m_steps_completed + 1;
                 }
             }
         }
@@ -141,7 +147,7 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
         if (chunk_streamer) {
             stream_available_tokens();
         }
-        if (!requests_running()) {
+        if (!requests_running() && m_steps_completed >= cleanup_step_target) {
             break;
         }
         if (m_stepping) {
@@ -162,6 +168,7 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
         }
         lock.lock();
         m_stepping = false;
+        ++m_steps_completed;
         m_step_cv.notify_all();
     }
     lock.unlock();

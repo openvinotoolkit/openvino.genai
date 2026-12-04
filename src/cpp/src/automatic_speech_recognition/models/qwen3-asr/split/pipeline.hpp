@@ -42,6 +42,11 @@ private:
     std::mutex m_step_mutex;
     std::condition_variable m_step_cv;
     bool m_stepping = false;
+    // Incremented after every completed step(), so a caller that just called handle->stop() -- which flips the
+    // handle's status immediately, before the backend has run the step() that actually frees its resources and
+    // publishes its perf metrics -- can tell whether a step has run since, rather than trusting its own handles'
+    // status alone.
+    uint64_t m_steps_completed = 0;
 
     std::vector<std::string> infer(const std::vector<AudioChunk>& chunks,
                                    const ASRGenerationConfig& config,
