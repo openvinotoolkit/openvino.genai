@@ -139,7 +139,9 @@ auto asr_streaming_session_docstring = R"(
     push() only buffers audio. read() returns the next result and runs the decode pass that produces it on the calling
     thread. end() closes input; subsequent read() calls drain the remaining audio and the last result has
     is_final == True. push()/end() may be called from one thread while read() is called from another.
-    The constructor raises if the pipeline cannot serve another concurrent session.
+    The pipeline's concurrency slot is reserved by the first read() that runs a decode pass and released as soon as
+    the last decode pass (after end()) completes. read() raises if the pipeline cannot serve another concurrent
+    session at that point.
 )";
 
 auto asr_generation_config_docstring = R"(
@@ -473,7 +475,9 @@ void init_asr_pipeline(py::module_& m) {
                  py::gil_scoped_release release;
                  return session.read();
              },
-             "Return the next result, or None if no decode pass is due or the final result was already returned.")
+             "Return the next result, or None if no decode pass is due or the final result was already returned. "
+             "Raises if this is the first read() to need a decode pass and the pipeline cannot serve another "
+             "concurrent session right now.")
         .def("__repr__", [](const ASRStreamingSession&) {
             return py::str("ASRStreamingSession()");
         });
