@@ -57,14 +57,6 @@ void update_npu_properties(const std::filesystem::path& models_dir, ov::AnyMap& 
     }
 }
 
-void npu_auto_default_properties(ov::AnyMap& device_properties) {
-    auto auto_properties = utils::pop_or_default<ov::AnyMap>(device_properties, "AUTO", {});
-    auto_properties.insert(ov::device::priorities("CPU"));
-    auto_properties.insert(ov::intel_auto::enable_startup_fallback(false));
-
-    device_properties["AUTO"] = auto_properties;
-}
-
 constexpr std::array<const char*, 3> LFM3_SPEECH_MODELS{"depth_decoder", "audio_out_embeddings", "audio_decoder"};
 
 }
@@ -224,7 +216,7 @@ private:
 
         const auto embedder_device = m_is_npu ? "AUTO" : device;
         if (m_is_npu) {
-            npu_auto_default_properties(device_properties);
+            utils::npu_auto_default_properties(device_properties);
         }
         if (!device_properties.empty()) {
             properties_copy[ov::device::properties.name()] = device_properties;
@@ -1242,6 +1234,21 @@ bool requires_sdpa(const std::filesystem::path& models_dir) {
     return vlm_config.model_type == VLMModelType::LFM3_OMNI;
 }
 
+// NPUW_PA selects the NPU PA front-end for the language model. A VLM's properties also go to its embedding
+// models, which run on the CPU, so NPUW_PA moves under the language model's role, with NPUW on, as for the
+// stateful NPU pipeline.
+ov::AnyMap scope_npuw_pa_to_language_model(ov::AnyMap properties) {
+    properties.erase("NPUW_PA");
+    properties.erase("NPU_USE_NPUW");
+    auto model_properties = utils::pop_or_default<ov::AnyMap>(properties, utils::PER_MODEL_PROPERTIES, {});
+    auto language_model = utils::pop_or_default<ov::AnyMap>(model_properties, "language_model", {});
+    language_model["NPUW_PA"] = "YES";
+    language_model["NPU_USE_NPUW"] = "YES";
+    model_properties["language_model"] = language_model;
+    properties[utils::PER_MODEL_PROPERTIES] = model_properties;
+    return properties;
+}
+
 VLMPipeline::VLMPipeline(
     const std::filesystem::path& models_dir,
     const std::string& device,
@@ -1253,7 +1260,13 @@ VLMPipeline::VLMPipeline(
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
     utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
-    if (device == "NPU") {
+    if (utils::use_npuw_pa(device, user_properties, properties, attention_backend)) {
+        // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
+        auto [plugin_properties, scheduler_config] =
+            utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
+        m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(
+            models_dir, scheduler_config, device, scope_npuw_pa_to_language_model(plugin_properties));
+    } else if (device == "NPU") {
         auto it = properties.find("scheduler_config");
         OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
         m_pimpl = std::make_shared<VLMPipelineImpl>(models_dir, device, properties);
@@ -1306,7 +1319,18 @@ VLMPipeline::VLMPipeline(
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
     utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
-    if (device == "NPU") {
+    if (utils::use_npuw_pa(device, user_properties, properties, attention_backend)) {
+        // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
+        auto [plugin_properties, scheduler_config] =
+            utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
+        m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(models_map,
+                                                                 tokenizer,
+                                                                 config_dir_path,
+                                                                 scheduler_config,
+                                                                 device,
+                                                                 scope_npuw_pa_to_language_model(plugin_properties),
+                                                                 generation_config);
+    } else if (device == "NPU") {
         auto it = properties.find("scheduler_config");
         OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
         m_pimpl = std::make_shared<VLMPipelineImpl>(models_map, tokenizer, config_dir_path, device, properties, generation_config);
