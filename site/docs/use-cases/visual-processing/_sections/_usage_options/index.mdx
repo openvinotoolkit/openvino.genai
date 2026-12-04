@@ -220,6 +220,13 @@ Similar to [text generation](/docs/use-cases/text-generation/#use-different-gene
   </LanguageTabs>
 </BasicGenerationConfiguration>
 
+### Continuous Batching and Prefix Caching
+
+On CPU and GPU, `VLMPipeline` uses the PagedAttention backend for Continuous Batching where supported, with prefix caching enabled by default.
+With default backend selection, it falls back to SDPA if PagedAttention cannot be initialized.
+PagedAttention and prefix caching can be configured with `SchedulerConfig`.
+Refer to [Continuous Batching](/docs/concepts/optimization-techniques/continuous-batching) and [Prefix Caching](/docs/concepts/optimization-techniques/prefix-caching) for more details.
+
 ### Video Metadata and Sampling
 
 When a video is provided as an input, video metadata can be passed along with the video to control the sampling of video frames.
