@@ -56,6 +56,15 @@ public:
     // Maximum phoneme sequence length per Kokoro preprocessing chunk.
     uint32_t max_phoneme_length = 510;
 
+    // Input form for Kokoro. "text" (default): GenAI phonemizes with the G2P selected by `language`. "phonemes":
+    // the input is already in this model's phoneme alphabet, so no text front end runs and unknown symbols throw.
+    // Use it for `zh` and `ja`, which have no text front end here, and for callers with their own front end.
+    // Phonemes mode chunks independently of `language`: a newline ends a chunk, ASCII .!? ends a sentence, sentences
+    // pack up to 400 bytes and max_phoneme_length codepoints, a sentence that does not fit is packed at spaces (never
+    // sliced) and a run without spaces is rejected. Phoneme chunks are never truncated; text mode truncates.
+    // SpeechT5 and Qwen3-TTS reject any value other than "text".
+    std::string input_type = "text";
+
     // Optional OpenVINO phonemizer fallback model directory.
     // This fallback is used only during text phonemization / G2P (graphemes -> phonemes),
     // before acoustic inference.
@@ -124,6 +133,9 @@ static constexpr ov::Property<float> speed{"speed"};
 
 static constexpr ov::Property<std::string> speech_language{"language"};
 static constexpr ov::Property<uint32_t> max_phoneme_length{"max_phoneme_length"};
+// Prefix follows `speech_language`: the key stays unprefixed, the C++ identifier carries the namespace it
+// belongs to, because a bare `input_type` reads like a model tensor type at a call site.
+static constexpr ov::Property<std::string> speech_input_type{"input_type"};
 static constexpr ov::Property<std::filesystem::path> phonemize_fallback_model_dir{"phonemize_fallback_model_dir"};
 
 static constexpr ov::Property<std::string> speaker{"speaker"};

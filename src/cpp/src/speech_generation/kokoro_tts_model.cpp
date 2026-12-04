@@ -8,6 +8,7 @@
 #include <chrono>
 #include <codecvt>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <locale>
@@ -355,14 +356,35 @@ std::string normalize_language_variant(const std::string& language) {
     if (normalized == "p" || normalized == "pt-br") {
         return "pt-br";
     }
+    // zh and ja have no G2P in GenAI (`kokoro/pipeline.py` binds misaki.zh.ZHG2P for lang_code='z' and
+    // misaki.ja.JAG2P for 'j'), and espeak symbols for them do not match the trained phoneme set. The tags are
+    // accepted because the acoustic network is language-agnostic: the language is served by callers that phonemize
+    // themselves and set input_type=phonemes. Raw text for them is rejected in ensure_g2p_initialized(), not silently
+    // espeak'd.
+    if (normalized == "z" || normalized == "zh" || normalized == "zh-cn" || normalized == "cmn") {
+        return "zh";
+    }
+    if (normalized == "j" || normalized == "ja" || normalized == "ja-jp") {
+        return "ja";
+    }
 
     OPENVINO_THROW("Unsupported Kokoro language '",
                    language,
-                   "'. Supported values: en-us, en-gb, es, fr-fr, hi, it, pt-br (aliases: a, b, e, f, h, i, p)");
+                   "'. Supported values: en-us, en-gb, es, fr-fr, hi, it, pt-br "
+                   "(aliases: a, b, e, f, h, i, p); zh (aliases: z, zh-cn, cmn) and ja (aliases: j, ja-jp) require "
+                   "input_type=phonemes");
 }
 
 bool is_english_variant(const std::string& language_variant) {
     return language_variant == "en-us" || language_variant == "en-gb";
+}
+
+bool is_phonemes_only_language(const std::string& language_variant) {
+    return language_variant == "zh" || language_variant == "ja";
+}
+
+bool input_is_phonemes(const ov::genai::SpeechGenerationConfig& generation_config) {
+    return generation_config.input_type == "phonemes";
 }
 
 std::string to_utf8(char32_t codepoint) {
@@ -449,6 +471,56 @@ std::u32string from_utf8(const std::string& input) {
     return output;
 }
 
+std::optional<std::size_t> first_invalid_utf8_byte(const std::string& input) {
+    // Strict companion of the lenient from_utf8 above: it accepts exactly the sequences from_utf8 decodes (RFC 3629
+    // form, no overlong encoding, no surrogate code point, nothing above U+10FFFF) and returns the offset of the first
+    // byte that cannot start one, or nullopt when the whole string is well-formed.
+    const size_t size = input.size();
+    size_t index = 0;
+    while (index < size) {
+        const unsigned char b0 = static_cast<unsigned char>(input[index]);
+        size_t length = 0;
+        char32_t min_codepoint = 0;
+        unsigned char payload_mask = 0;
+        if ((b0 & 0x80) == 0) {
+            length = 1;
+            payload_mask = 0x7F;
+        } else if ((b0 & 0xE0) == 0xC0) {
+            length = 2;
+            payload_mask = 0x1F;
+            min_codepoint = 0x80;
+        } else if ((b0 & 0xF0) == 0xE0) {
+            length = 3;
+            payload_mask = 0x0F;
+            min_codepoint = 0x800;
+        } else if ((b0 & 0xF8) == 0xF0) {
+            length = 4;
+            payload_mask = 0x07;
+            min_codepoint = 0x10000;
+        } else {
+            // Not a leading byte: a 0x80..0xBF continuation byte or 0xF8..0xFF.
+            return index;
+        }
+        if (index + length > size) {
+            // Truncated sequence: the payload ends before the code point is complete.
+            return index;
+        }
+        char32_t codepoint = b0 & payload_mask;
+        for (size_t offset = 1; offset < length; ++offset) {
+            const unsigned char byte = static_cast<unsigned char>(input[index + offset]);
+            if ((byte & 0xC0) != 0x80) {
+                return index;
+            }
+            codepoint = (codepoint << 6) | (byte & 0x3F);
+        }
+        if (codepoint < min_codepoint || (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint > 0x10FFFF) {
+            return index;
+        }
+        index += length;
+    }
+    return std::nullopt;
+}
+
 size_t utf8_codepoint_length(const std::string& input) {
     // Python parity: `len(ps)` counts Unicode code points, not UTF-8 bytes.
     return from_utf8(input).size();
@@ -484,7 +556,36 @@ std::vector<std::string> split_by_newline_groups(const std::string& text) {
     return segments;
 }
 
-std::vector<std::string> split_non_english_chunks(const std::string& graphemes, const size_t chunk_size = 400) {
+// ASCII sentence punctuation ('.', '!', '?') ends a sentence; a run of them stays together.
+std::vector<std::string> split_sentences_on_ascii_stops(const std::string& text) {
+    std::vector<std::string> sentences;
+    std::string current;
+    auto is_sentence_punct = [](char c) {
+        return c == '.' || c == '!' || c == '?';
+    };
+
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        current.push_back(c);
+        if (is_sentence_punct(c)) {
+            while (i + 1 < text.size() && is_sentence_punct(text[i + 1])) {
+                current.push_back(text[++i]);
+            }
+            sentences.push_back(current);
+            current.clear();
+        }
+    }
+    if (!current.empty()) {
+        sentences.push_back(current);
+    }
+    return sentences;
+}
+
+// Shared by the non-English text path and the phonemes path, so both keep the same chunk layout.
+constexpr std::size_t kNonEnglishBundleBytes = 400;
+
+std::vector<std::string> split_non_english_chunks(const std::string& graphemes,
+                                                  const size_t chunk_size = kNonEnglishBundleBytes) {
     std::vector<std::string> chunks;
     if (graphemes.empty()) {
         return chunks;
@@ -513,26 +614,7 @@ std::vector<std::string> split_non_english_chunks(const std::string& graphemes, 
     };
 
     // Split text into sentences on punctuation marks.
-    std::vector<std::string> sentences;
-    std::string current;
-    auto is_sentence_punct = [](char c) {
-        return c == '.' || c == '!' || c == '?';
-    };
-
-    for (size_t i = 0; i < graphemes.size(); ++i) {
-        const char c = graphemes[i];
-        current.push_back(c);
-        if (is_sentence_punct(c)) {
-            while (i + 1 < graphemes.size() && is_sentence_punct(graphemes[i + 1])) {
-                current.push_back(graphemes[++i]);
-            }
-            sentences.push_back(current);
-            current.clear();
-        }
-    }
-    if (!current.empty()) {
-        sentences.push_back(current);
-    }
+    const auto sentences = split_sentences_on_ascii_stops(graphemes);
 
     // Bundle sentences into chunks, respecting chunk_size.
     // If a single sentence exceeds chunk_size, split it by code points.
@@ -620,10 +702,21 @@ void install_fallback_if_available(std::unique_ptr<misaki::G2P>& g2p,
     g2p->set_fallback_hook(espeak_fallback.as_hook());
 }
 
+// The caller's limit, capped by what the model context can hold (BOS + phonemes + EOS).
+std::size_t context_phoneme_capacity(uint32_t context_length) {
+    return context_length > 2 ? static_cast<std::size_t>(context_length - 2) : 0;
+}
+
+std::size_t max_phoneme_codepoints(const ov::genai::SpeechGenerationConfig& generation_config,
+                                   uint32_t context_length) {
+    return std::min<std::size_t>(generation_config.max_phoneme_length, context_phoneme_capacity(context_length));
+}
+
 std::vector<std::string> phonemize_single_text(misaki::G2P& g2p,
                                                const std::string& text,
                                                const ov::genai::SpeechGenerationConfig& generation_config,
-                                               const std::string& language_variant) {
+                                               const std::string& language_variant,
+                                               const uint32_t context_length) {
     auto rstrip_spaces = [](std::string value) {
         while (!value.empty() && value.back() == ' ') {
             value.pop_back();
@@ -697,8 +790,117 @@ std::vector<std::string> phonemize_single_text(misaki::G2P& g2p,
         return tokens.size();
     };
 
+    const bool phonemes_mode = input_is_phonemes(generation_config);
     const auto segments = split_by_newline_groups(text);
     std::vector<std::string> phoneme_chunks;
+
+    if (phonemes_mode) {
+        // The payload is the caller's own phonemes, so it has to be well-formed UTF-8. The lenient decoder passes a
+        // stray byte through as a code point, and here such a code point may be a real vocabulary symbol (0xE7 decodes
+        // to U+00E7), which would silently add a phoneme nobody sent. Text mode keeps the lenient behaviour.
+        const auto invalid_byte = first_invalid_utf8_byte(text);
+        char byte_hex[8] = "0x00";
+        if (invalid_byte.has_value()) {
+            std::snprintf(byte_hex, sizeof(byte_hex), "0x%02X",
+                          static_cast<unsigned>(static_cast<unsigned char>(text[*invalid_byte])));
+        }
+        OPENVINO_ASSERT(!invalid_byte.has_value(),
+                        "Kokoro input_type='phonemes' payload has invalid UTF-8: the sequence starting with byte ",
+                        byte_hex,
+                        " at byte offset ",
+                        invalid_byte.value_or(0),
+                        " is not a well-formed code point. This mode skips G2P: the payload must be valid UTF-8 in "
+                        "this model's phoneme alphabet.");
+
+        // Chunked by payload kind, not by language: the caller already ran the front end, so the English token
+        // waterfall does not apply. Sentences pack while they fit the limits; a longer sentence is packed between
+        // spaces (never inside a symbol cluster) and nothing is truncated.
+        const std::size_t max_codepoints = max_phoneme_codepoints(generation_config, context_length);
+        const std::size_t context_codepoints = context_phoneme_capacity(context_length);
+        constexpr std::size_t bundle_bytes = kNonEnglishBundleBytes;
+        OPENVINO_ASSERT(max_codepoints > 0,
+                        "Kokoro context length must be greater than 2 to include BOS/EOS and at least one token");
+
+        // Byte-exact: what the caller sent is what the parity evidence was measured on. A separator-only chunk is
+        // dropped; the identity engine is what keeps a stale text engine from touching the payload.
+        auto push_chunk = [&](const std::string& value) {
+            if (value.find_first_not_of(' ') == std::string::npos) {
+                return;
+            }
+            const std::string ps = g2p.phonemize(value);
+            if (!ps.empty()) {
+                phoneme_chunks.push_back(sanitize_utf8(ps));
+            }
+        };
+
+        for (const auto& segment : segments) {
+            std::string chunk;
+            // The separator a piece carries is part of the emitted chunk, so it counts against both limits; pieces are
+            // payload substrings, so nothing is inserted between them.
+            auto fits = [&](const std::string& piece) {
+                const std::string candidate = chunk + piece;
+                return candidate.size() <= bundle_bytes && utf8_codepoint_length(candidate) <= max_codepoints;
+            };
+            auto append = [&](const std::string& piece) {
+                if (!chunk.empty() && !fits(piece)) {
+                    push_chunk(chunk);
+                    chunk.clear();
+                }
+                chunk += piece;
+            };
+            auto flush_chunk = [&]() {
+                if (!chunk.empty()) {
+                    push_chunk(chunk);
+                    chunk.clear();
+                }
+            };
+
+            for (const auto& sentence : split_sentences_on_ascii_stops(segment)) {
+                if (sentence.size() <= bundle_bytes && utf8_codepoint_length(sentence) <= max_codepoints) {
+                    append(sentence);
+                    continue;
+                }
+
+                // Too long for one bundle: own chunk sequence, packed between spaces.
+                flush_chunk();
+                std::size_t group_start = 0;
+                while (group_start < sentence.size()) {
+                    std::size_t group_end = sentence.find(' ', group_start);
+                    if (group_end == std::string::npos) {
+                        group_end = sentence.size();
+                    } else {
+                        ++group_end;  // the trailing space belongs to the group, so the payload stays byte-exact
+                    }
+                    const std::string group = sentence.substr(group_start, group_end - group_start);
+                    group_start = group_end;
+
+                    // A group keeps the space that ends it, and that space is emitted, so it counts here too.
+                    const std::size_t group_codepoints = utf8_codepoint_length(group);
+                    OPENVINO_ASSERT(group.size() <= bundle_bytes && group_codepoints <= max_codepoints,
+                                    "Kokoro input_type='phonemes' got a run of ",
+                                    group_codepoints,
+                                    " codepoints up to the next space (",
+                                    group.size(),
+                                    " bytes, starting with '",
+                                    truncate_utf8_codepoints(group, 12),
+                                    "'), but one chunk may hold at most ",
+                                    max_codepoints,
+                                    " codepoints / ",
+                                    bundle_bytes,
+                                    " bytes (max_phoneme_length=",
+                                    generation_config.max_phoneme_length,
+                                    ", model context allows ",
+                                    context_codepoints,
+                                    "). Insert a newline, or a space between symbols - a phoneme payload is never "
+                                    "sliced through a symbol cluster.");
+                    append(group);
+                }
+                flush_chunk();
+            }
+            flush_chunk();
+        }
+        return phoneme_chunks;
+    }
 
     if (!is_english_variant(language_variant)) {
         for (const auto& segment : segments) {
@@ -717,7 +919,9 @@ std::vector<std::string> phonemize_single_text(misaki::G2P& g2p,
                     continue;
                 }
 
-                if (utf8_codepoint_length(ps) > generation_config.max_phoneme_length) {
+                // Text mode keeps the historical behaviour: an oversized chunk is truncated silently.
+                const size_t ps_length = utf8_codepoint_length(ps);
+                if (ps_length > generation_config.max_phoneme_length) {
                     ps = truncate_utf8_codepoints(ps, generation_config.max_phoneme_length);
                 }
 
@@ -903,23 +1107,50 @@ KokoroTTSImpl::KokoroTTSImpl(const std::filesystem::path& models_path,
 
 void KokoroTTSImpl::ensure_g2p_initialized(const SpeechGenerationConfig& generation_config) {
     const std::string language_variant = normalize_language_variant(generation_config.language);
+    const bool phonemes_mode = input_is_phonemes(generation_config);
 
-    const bool requires_new_engine = !m_g2p || language_variant != m_runtime->language_variant();
+    // Checked on every call, not only when the engine is rebuilt: the same pipeline object can
+    // be asked for zh with input_type="text" after a zh phonemes call, and would otherwise be
+    // served by the identity engine left over from the previous request.
+    if (is_phonemes_only_language(language_variant) && !phonemes_mode) {
+        OPENVINO_THROW("Kokoro language '",
+                       language_variant,
+                       "' has no text front end in GenAI (got input_type='",
+                       generation_config.input_type,
+                       "'; misaki ",
+                       language_variant == "zh" ? "zh: jieba + pypinyin + pinyin_to_ipa + cn2an"
+                                                : "ja: pyopenjtalk or cutlet + a kana to IPA map",
+                       "; espeak symbols do not match the trained phoneme set). Run a ",
+                       language_variant,
+                       " front end in the caller and pass its output with input_type='phonemes'.");
+    }
+
+    const bool requires_new_engine = !m_g2p || language_variant != m_runtime->language_variant() ||
+                                     phonemes_mode != m_input_phonemes;
     if (requires_new_engine) {
-        m_runtime->set_language_variant(language_variant);
-        // Python parity: language change rebinds G2P behavior (see `KPipeline.__init__`).
-        if (is_english_variant(language_variant)) {
-            m_g2p = misaki::make_engine("en", language_variant);
+        // Build first, commit after: if construction throws, the recorded language and mode must stay
+        // untouched, or the next call with the same arguments would see no change and reuse the stale engine.
+        std::unique_ptr<misaki::G2P> g2p;
+        // phonemes mode comes before the language: the caller already phonemized, so the payload is not
+        // text in any language and must not go through a language G2P - English included.
+        if (phonemes_mode) {
+            g2p = misaki::make_engine("phonemes", language_variant);
+        } else if (is_english_variant(language_variant)) {
+            g2p = misaki::make_engine("en", language_variant);
         } else {
-            m_g2p = misaki::make_engine("espeak", language_variant);
+            g2p = misaki::make_engine("espeak", language_variant);
         }
+        m_g2p = std::move(g2p);
+        m_runtime->set_language_variant(language_variant);
+        m_input_phonemes = phonemes_mode;
         // Ensure fallback policy is applied for a newly created engine.
         m_fallback_initialized = false;
     }
 
     const bool fallback_config_changed = !m_fallback_initialized ||
                                          generation_config.phonemize_fallback_model_dir != m_phonemize_fallback_model_dir;
-    if (is_english_variant(language_variant) && (requires_new_engine || fallback_config_changed)) {
+    // The fallback phonemizer only applies to text phonemization, so phonemes mode never installs it.
+    if (!phonemes_mode && is_english_variant(language_variant) && (requires_new_engine || fallback_config_changed)) {
         install_fallback_if_available(m_g2p, language_variant, generation_config);
         m_fallback_initialized = true;
         m_phonemize_fallback_model_dir = generation_config.phonemize_fallback_model_dir;
@@ -950,7 +1181,20 @@ Text2SpeechDecodedResults KokoroTTSImpl::generate(const std::vector<std::string>
     std::vector<std::vector<std::string>> all_phoneme_chunks;
     all_phoneme_chunks.reserve(texts.size());
     for (const auto& text : texts) {
-        auto phoneme_chunks = phonemize_single_text(*m_g2p, text, generation_config, language_variant);
+        auto phoneme_chunks = phonemize_single_text(*m_g2p,
+                                                     text,
+                                                     generation_config,
+                                                     language_variant,
+                                                     m_runtime->context_length());
+        if (input_is_phonemes(generation_config)) {
+            // Audit trail for phoneme passthrough: exactly what the acoustic model received. DEBUG because
+            // this is caller payload, and service logs (for example OVMS) keep INFO.
+            for (const auto& chunk : phoneme_chunks) {
+                GENAI_DEBUG("Kokoro input_type=phonemes chunk (%zu codepoints): %s",
+                           utf8_codepoint_length(chunk),
+                           chunk.c_str());
+            }
+        }
         all_phoneme_chunks.push_back(std::move(phoneme_chunks));
     }
 
@@ -978,11 +1222,47 @@ Text2SpeechDecodedResults KokoroTTSImpl::synthesize_from_phoneme_chunks(
 
     const auto& vocab = m_runtime->vocab();
     const uint32_t context_length = m_runtime->context_length();
-    const size_t max_input_phoneme_length = std::min<size_t>(
-        generation_config.max_phoneme_length,
-        context_length > 2 ? static_cast<size_t>(context_length - 2) : static_cast<size_t>(0));
+    const size_t max_input_phoneme_length = max_phoneme_codepoints(generation_config, context_length);
     OPENVINO_ASSERT(max_input_phoneme_length > 0,
                     "Kokoro context length must be greater than 2 to include BOS/EOS and at least one token");
+
+    if (input_is_phonemes(generation_config)) {
+        // Validate the whole payload before the first chunk, so a bad symbol cannot leave partial audio behind.
+        // Offenders are printed as U+XXXX too: combining marks and tone arrows do not survive a quoted string.
+        const auto to_hex = [](char32_t cp) {
+            // Zero-pad to four digits (U+0303, not U+303).
+            char buffer[16];
+            std::snprintf(buffer, sizeof(buffer), "U+%04X", static_cast<unsigned>(cp));
+            return std::string(buffer);
+        };
+        std::string unknown_symbols;
+        std::string unknown_codepoints;
+        for (const auto& phoneme_chunks : all_phoneme_chunks) {
+            for (const auto& phonemes : phoneme_chunks) {
+                for (char32_t cp : from_utf8(phonemes)) {
+                    const std::string key = to_utf8(cp);
+                    if (vocab.find(key) != vocab.end() || unknown_symbols.find(key) != std::string::npos) {
+                        continue;
+                    }
+                    unknown_symbols += key;
+                    if (!unknown_codepoints.empty()) {
+                        unknown_codepoints += ", ";
+                    }
+                    unknown_codepoints += to_hex(cp);
+                }
+            }
+        }
+        OPENVINO_ASSERT(unknown_symbols.empty(),
+                        "Kokoro input_type='phonemes' got symbols outside the model phoneme vocabulary: '",
+                        unknown_symbols,
+                        "' (",
+                        unknown_codepoints,
+                        "). This mode skips G2P, so the payload must already be in this model's phoneme "
+                        "alphabet (zh: misaki pinyin -> IPA + tone arrows, CJK punctuation mapped to ASCII; ja: "
+                        "misaki's ASCII g -> IPA U+0261 and the palatal-hook letters U+1D80..U+1D89 and U+01AB -> "
+                        "base consonant + U+02B2). CJK, kana or full-width "
+                        "symbols mean raw text was sent.");
+    }
 
     for (const auto& phoneme_chunks : all_phoneme_chunks) {
         std::vector<float> merged_audio;
@@ -991,6 +1271,12 @@ Text2SpeechDecodedResults KokoroTTSImpl::synthesize_from_phoneme_chunks(
             auto codepoints = from_utf8(phonemes);
             const size_t uncapped_phoneme_length = codepoints.size();
             if (uncapped_phoneme_length > max_input_phoneme_length) {
+                // Phonemes mode packs to this limit, so reaching it would mean a lost payload: reject, never truncate.
+                OPENVINO_ASSERT(!input_is_phonemes(generation_config),
+                                "Kokoro input_type='phonemes' chunk of ",
+                                uncapped_phoneme_length,
+                                " codepoints exceeds the model limit ",
+                                max_input_phoneme_length);
                 GENAI_WARN("Kokoro phoneme chunk length %zu exceeds limit %zu. Truncating to fit model input.",
                            uncapped_phoneme_length,
                            max_input_phoneme_length);

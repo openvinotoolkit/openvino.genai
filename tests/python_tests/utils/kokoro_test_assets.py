@@ -87,6 +87,10 @@ def generate_tiny_kokoro_model(output_dir: Path) -> Path:
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         "əɚɝɪʊʌæɑɔɛɜɒɹɾθðŋʃʒʤʧˈˌ"
         "àáâãäåèéêëìíîïòóôõöùúûüýÿ"
+        # The rest of the real Kokoro-82M alphabet (config.json "vocab"): IPA extensions, tone arrows and
+        # typographic punctuation. Without them the phoneme-input tests (``input_type="phonemes"``, how zh is
+        # served) would be rejected as out-of-vocabulary - see TestKokoroPhonemeInput in test_kokoro_pipeline.py.
+        "…“”̃ʣʥʦʨᵝꭧᵊɐβɕçɖɟɡɥɨʝɯɰɳɲɴøɸœɻʁɽʂʈʋɣɤχʎʔːʰʲ↓→↗↘ᵻ"
     )
     deduped: list[str] = []
     seen: set[str] = set()
@@ -94,8 +98,9 @@ def generate_tiny_kokoro_model(output_dir: Path) -> Path:
         if ch not in seen:
             deduped.append(ch)
             seen.add(ch)
-        if len(deduped) >= 177:
-            break
+    # n_token below is 178, i.e. 177 symbols plus the pad entry. A longer alphabet would be truncated silently and
+    # the extra symbols would be reported as out-of-vocabulary by every phoneme test.
+    assert len(deduped) <= 177, f"fixture alphabet holds {len(deduped)} symbols, n_token allows 177"
     vocab = {ch: i + 1 for i, ch in enumerate(deduped)}
 
     config = {
@@ -349,7 +354,9 @@ def export_g2p_model_to_openvino(local_model_path: Path, output_path: Path) -> P
 
 def prepare_tiny_kokoro_model_path(converted_models_dir: Path) -> Path:
     """Prepare tiny random Kokoro model in cache and return its path."""
-    model_path = Path(converted_models_dir) / "tiny-random-kokoro"
+    # The suffix is part of the cache key on purpose: OV_CACHE directories are reused across runs, so a
+    # fixture change (vocabulary, config, shapes) must not be served from an older export.
+    model_path = Path(converted_models_dir) / "tiny-random-kokoro-v3"
     manager = AtomicDownloadManager(model_path)
     manager.execute(lambda temp_path: generate_tiny_kokoro_model(temp_path / "model"))
     _flatten_atomic_model_dir(model_path)
@@ -358,7 +365,8 @@ def prepare_tiny_kokoro_model_path(converted_models_dir: Path) -> Path:
 
 def prepare_tiny_kokoro_ov_path(converted_models_dir: Path, tiny_kokoro_model_path: Path) -> Path:
     """Prepare tiny random Kokoro OpenVINO export in cache and return its path."""
-    ov_path = Path(converted_models_dir) / "tiny-random-kokoro-ov"
+    # Must match prepare_tiny_kokoro_model_path's suffix: see the note there about cache reuse.
+    ov_path = Path(converted_models_dir) / "tiny-random-kokoro-ov-v3"
     voice_bin = ov_path / "voices" / "tiny_voice.bin"
 
     if not (ov_path / "openvino_model.xml").exists() or not voice_bin.exists():

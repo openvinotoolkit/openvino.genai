@@ -28,7 +28,12 @@ def main():
         default=None,
         help="Path to the binary file with a speaker embedding. Required for Kokoro.",
     )
-    parser.add_argument("--language", default="", help="Optional language, e.g. en-us, en-gb, es, fr-fr, hi, it, pt-br")
+    parser.add_argument(
+        "--language",
+        default="",
+        help="Optional language, e.g. en-us, en-gb, es, fr-fr, hi, it, pt-br (zh/ja need already-phonemized input: "
+        "see text2speech_misaki.py)",
+    )
     parser.add_argument("--speed", type=float, default=1.0, help="Optional speech speed multiplier (default: 1.0)")
     parser.add_argument("--device", nargs="?", default="CPU", help="Device to run the model on (default: CPU)")
     args = parser.parse_args()

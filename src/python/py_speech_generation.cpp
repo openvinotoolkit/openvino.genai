@@ -53,6 +53,18 @@ auto speech_generation_config_docstring = R"(
     :param max_phoneme_length: maximum phoneme chunk length for Kokoro preprocessing.
     :type max_phoneme_length: int
 
+    :param input_type: input form for Kokoro: "text" (GenAI phonemizes with the G2P selected by
+                      `language`) or "phonemes" (the input already carries this model's phoneme alphabet:
+                      no text front end runs, and symbols outside the model vocabulary are rejected).
+                      Use it for `zh` and `ja`, which have no text front end in GenAI, and for callers
+                      that run their own front end (misaki zh and misaki ja are the reference).
+                      Phonemes mode chunks independently of `language`: a newline ends a chunk, ASCII
+                      `.!?` ends a sentence, sentences pack while the chunk stays within 400 bytes and
+                      `max_phoneme_length` codepoints, a longer sentence is packed at spaces (a symbol
+                      cluster is never split) and a run without spaces raises. Phoneme chunks are never
+                      truncated; text mode truncates an oversized chunk. Other backends reject the mode.
+    :type input_type: str
+
     :param phonemize_fallback_model_dir: Optional OpenVINO fallback phonemizer model directory.
                                          This applies only to fallback during phonemize / G2P
                                          (graphemes to phonemes), before acoustic model inference.
@@ -218,6 +230,7 @@ void init_speech_generation_pipeline(py::module_& m) {
         .def_readwrite("threshold", &SpeechGenerationConfig::threshold)
         .def_readwrite("language", &SpeechGenerationConfig::language)
         .def_readwrite("max_phoneme_length", &SpeechGenerationConfig::max_phoneme_length)
+        .def_readwrite("input_type", &SpeechGenerationConfig::input_type)
         .def_readwrite("phonemize_fallback_model_dir", &SpeechGenerationConfig::phonemize_fallback_model_dir)
         .def_readwrite("speaker", &SpeechGenerationConfig::speaker)
         .def_readwrite("instruct", &SpeechGenerationConfig::instruct)
