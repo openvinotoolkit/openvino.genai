@@ -102,6 +102,12 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
                                                                   const std::string& streaming_prefix) {
     const std::string prompt = build_text_prompt(config, streaming_prefix);
     const GenerationConfig chunk_config = create_chunk_generation_config(config);
+    // Checked before add_request() so a rejected call leaves no request behind. stream_available_tokens() merges
+    // every sequence of a request into one streamer callback and one streamed_ids vector, so more than one return
+    // sequence would interleave multiple transcriptions into what looks like a single one.
+    OPENVINO_ASSERT(!streamer || chunk_config.num_return_sequences == 1,
+                    "Qwen3-ASR streaming requires num_return_sequences == 1, got ",
+                    chunk_config.num_return_sequences);
 
     std::vector<GenerationHandle> handles;
     std::vector<uint64_t> request_ids;
@@ -134,7 +140,10 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
                 streamed_ids.insert(streamed_ids.end(), output.generated_ids.begin(), output.generated_ids.end());
                 if (chunk_streamer->write(output.generated_ids) != StreamingStatus::RUNNING) {
                     handle->stop();
-                    cleanup_step_target = m_steps_completed + 1;
+                    // A step already in flight (m_stepping) may have already passed its cleanup check before this
+                    // stop() call updated the handle's status, so its completion doesn't count; require the one
+                    // after it instead. Only a step that hasn't started yet is guaranteed to start after stop().
+                    cleanup_step_target = m_steps_completed + (m_stepping ? 2 : 1);
                 }
             }
         }
@@ -176,14 +185,21 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
         ++m_steps_completed;
         m_step_cv.notify_all();
     }
-    lock.unlock();
+    // Terminal tokens can still be queued once the loop above exits; drain them under the same mutex, since
+    // stream_available_tokens() reads m_steps_completed/m_stepping. end() touches only the streamer, not that
+    // shared state, so it can run unlocked.
     if (chunk_streamer) {
         stream_available_tokens();
+    }
+    lock.unlock();
+    if (chunk_streamer) {
         chunk_streamer->end();
     }
 
     std::vector<std::string> texts;
+    std::vector<VLMDecodedResults> results;
     texts.reserve(handles.size());
+    results.reserve(handles.size());
     for (size_t i = 0; i < handles.size(); ++i) {
         GenerationHandle& handle = handles[i];
         // Cache exhaustion can mark a request IGNORED after it has already generated some tokens, so read_all()
@@ -208,8 +224,12 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
             result.perf_metrics.raw_metrics.m_inference_durations.emplace_back(0.0f);
         }
         texts.push_back(result.texts.front());
-        append_perf_metrics({std::move(result)}, perf_metrics);
+        results.push_back(std::move(result));
     }
+    // One call for every chunk this infer() submitted: append_perf_metrics() takes shared step/decoder timings from
+    // only the first result, since chunks scheduled in the same step share that step's inference duration. Calling
+    // it per handle would count that duration once per chunk instead of once per step.
+    append_perf_metrics(results, perf_metrics);
     return texts;
 }
 
