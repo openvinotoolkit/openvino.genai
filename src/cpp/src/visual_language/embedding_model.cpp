@@ -70,6 +70,20 @@ EmbeddingsModel::EmbeddingsModel(const std::string& model,
     m_embeddings_requests_queue = init(compiled_model);
 }
 
+EmbeddingsModel::EmbeddingsModel(const std::shared_ptr<ov::Model>& model,
+                                 const float scale_emb,
+                                 const std::string& device,
+                                 const ov::AnyMap& properties) {
+    OPENVINO_ASSERT(model, "Text embeddings model is null");
+    // merge_postprocess() edits the model; keep the caller's copy intact
+    std::shared_ptr<ov::Model> m_model = model->clone();
+    merge_postprocess(m_model, scale_emb);
+    const auto text_embeddings_props = utils::get_model_properties(properties, "text_embeddings", device);
+    ov::CompiledModel compiled_model = utils::singleton_core().compile_model(m_model, device, text_embeddings_props);
+    ov::genai::utils::print_compiled_model_properties(compiled_model, "text embeddings model");
+    m_embeddings_requests_queue = init(compiled_model);
+}
+
 std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>>& EmbeddingsModel::get_request_queue() {
     return this->m_embeddings_requests_queue;
 }
