@@ -7,6 +7,7 @@
 #include <pybind11/stl_bind.h>
 #include <pybind11/stl/filesystem.h>
 #include <pybind11/functional.h>
+#include <pybind11/chrono.h>
 
 #include "py_utils.hpp"
 
@@ -17,6 +18,7 @@ using ov::genai::StopCriteria;
 using ov::genai::StructuralTagItem;
 using ov::genai::StructuralTagsConfig;
 using ov::genai::StructuredOutputConfig;
+using ov::genai::CacheRetentionConfig;
 using ov::genai::GenerationConfig;
 
 namespace {
@@ -167,6 +169,8 @@ char generation_config_docstring[] = R"(
     logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
                     Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
     apply_chat_template: whether to apply chat_template for non-chat scenarios
+    cache_retention: retention hint for the request's blocks in the prefix cache after it finishes, see CacheRetentionConfig.
+                     Only supported by the continuous-batching backend. (default: None)
     stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                         produced instead of handing over the whole sequence once text generation has finished, so speech starts
                         before the text is complete. Requires talker_speech_config.return_audio and the continuous-batching backend.
@@ -208,6 +212,26 @@ char generation_config_docstring[] = R"(
     num_assistant_tokens (tree search): overall number of candidate (non-root) tokens submitted to the target model for
                                         verification. Total tree nodes = num_assistant_tokens + 1 (including root).
                                         Must not exceed 100. Larger values are rejected by validate().
+)";
+
+char cache_retention_config_docstring[] = R"(
+    Retention hint for the prefix-cache blocks of a request (GenerationConfig.cache_retention).
+
+    When the request finishes, its blocks that stay in the prefix cache (SchedulerConfig.enable_prefix_caching) get a
+    hold with this priority. When the cache needs a block, it overwrites the block with the lowest retention priority
+    first, and the least recently released one among blocks of the same priority. A block held by several requests
+    uses the highest of their unexpired holds; a block without holds has priority 0.
+
+    The hint changes only which cached block is overwritten first. It never keeps a request from being scheduled and
+    never preempts a running request. It is independent of request scheduling priority. A cancelled request adds no
+    hold. Only the continuous-batching backend supports it.
+
+    Parameters:
+    priority: larger values are kept longer. Negative values are overwritten before blocks without a hint, for example
+              the last call of an agent that won't be resumed. (default: 0)
+    ttl:      datetime.timedelta, how long the hold lasts after the request finishes. None: until the block is
+              overwritten. Serving layers should set it for per-session hints, so contexts that are never resumed
+              don't outrank newer ones indefinitely. (default: None)
 )";
 
 template <typename PyClass>
@@ -427,6 +451,19 @@ void init_generation_config(py::module_& m) {
         );
 
 
+    py::class_<CacheRetentionConfig>(m, "CacheRetentionConfig", cache_retention_config_docstring)
+        .def(py::init([](int64_t priority, std::optional<std::chrono::milliseconds> ttl) {
+                 return CacheRetentionConfig{priority, ttl};
+             }),
+             py::arg("priority") = 0,
+             py::arg("ttl") = std::nullopt)
+        .def_readwrite("priority", &CacheRetentionConfig::priority)
+        .def_readwrite("ttl", &CacheRetentionConfig::ttl)
+        .def("__repr__", [](const CacheRetentionConfig& self) {
+            return "CacheRetentionConfig(priority=" + std::to_string(self.priority) +
+                   ", ttl=" + py::repr(py::cast(self.ttl)).cast<std::string>() + ")";
+        });
+
     // Binding for GenerationConfig
     py::class_<GenerationConfig>(m, "GenerationConfig", generation_config_docstring)
         .def(py::init<std::filesystem::path>(), py::arg("json_path"), "path where generation_config.json is stored")
@@ -465,6 +502,7 @@ void init_generation_config(py::module_& m) {
         .def_readwrite("include_stop_str_in_output", &GenerationConfig::include_stop_str_in_output)
         .def_readwrite("stop_token_ids", &GenerationConfig::stop_token_ids)
         .def_readwrite("structured_output_config", &GenerationConfig::structured_output_config)
+        .def_readwrite("cache_retention", &GenerationConfig::cache_retention)
         .def_readwrite("parsers", &GenerationConfig::parsers)
         .def_readwrite("adapters", &GenerationConfig::adapters)
         .def_readwrite("apply_chat_template", &GenerationConfig::apply_chat_template)

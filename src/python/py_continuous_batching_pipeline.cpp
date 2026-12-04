@@ -30,6 +30,7 @@ using ov::genai::GenerationOutput;
 using ov::genai::GenerationFinishReason;
 using ov::genai::GenerationStatus;
 using ov::genai::SchedulerConfig;
+using ov::genai::LinearAttentionCheckpointMode;
 using ov::genai::PipelineMetrics;
 using ov::genai::KVCrushAnchorPointMode;
 using ov::genai::KVCrushConfig;
@@ -123,6 +124,11 @@ auto scheduler_config_docstring = R"(
                                 prefix-cache reuse.
                                 For models without linear attention cache inputs, this parameter is ignored.
                                 0 is valid only when prefix caching is disabled.
+                                With linear_attention_checkpoint_mode MESSAGE_BOUNDARY the interval sets the memory
+                                for saved states instead of their positions: one saved state per interval of KV cache capacity.
+    linear_attention_checkpoint_mode: where hybrid (linear-attention) models save their linear-attention state for
+                                prefix caching, LinearAttentionCheckpointMode.INTERVAL (default) or MESSAGE_BOUNDARY.
+                                MESSAGE_BOUNDARY requires enable_prefix_caching.
     dynamic_split_fuse:         whether to split prompt / generate to different scheduling phases.
 
     vLLM-like settings:
@@ -133,6 +139,10 @@ auto scheduler_config_docstring = R"(
         This results in more RAM usage, maximum RAM usage is determined by cache_size or num_kv_blocks parameters.
         When turned off only KV-cache required for batch calculation is kept in memory and
         when a sequence has finished generation its cache is released.
+    share_in_flight_prefix:     Compute a shared prompt prefix once for requests that run at the same time.
+        A new request whose next prompt blocks are being computed by another running request waits, without
+        taking token budget or KV blocks, and reuses those blocks from the prefix cache as they are computed.
+        Requires enable_prefix_caching.
     use_cache_eviction:         Whether to use cache eviction during generation.
     cache_eviction_config       Cache eviction configuration struct.
     use_sparse_attention        Whether to use sparse attention during prefill.
@@ -434,6 +444,15 @@ void init_continuous_batching_pipeline(py::module_& m) {
             .def_readwrite("xattention_stride", &SparseAttentionConfig::xattention_stride)
             .def("to_string", &SparseAttentionConfig::to_string);
 
+    py::enum_<LinearAttentionCheckpointMode>(m, "LinearAttentionCheckpointMode",
+                            R"(Defines where a hybrid (linear-attention) model saves its linear-attention state for prefix caching.
+                               A request can continue a cached prefix only from a position where this state was saved.
+                               :param LinearAttentionCheckpointMode.INTERVAL: Save the state every KV cache block size * cache_interval_multiplier tokens.
+                               :param LinearAttentionCheckpointMode.MESSAGE_BOUNDARY: Save the state at message boundaries: where the prompt's generation prompt starts, at the end of each request and, for requests sharing a prefix, where a request's KV prefix cache hit ends. Positions are rounded down to a KV cache block. Fits multi-turn chats and agents, which resend the conversation with a new message appended.
+)")
+            .value("INTERVAL", LinearAttentionCheckpointMode::INTERVAL)
+            .value("MESSAGE_BOUNDARY", LinearAttentionCheckpointMode::MESSAGE_BOUNDARY);
+
     py::class_<SchedulerConfig>(m, "SchedulerConfig", scheduler_config_docstring)
         .def(py::init<>())
         .def_readwrite("max_num_batched_tokens", &SchedulerConfig::max_num_batched_tokens)
@@ -441,9 +460,11 @@ void init_continuous_batching_pipeline(py::module_& m) {
         .def_readwrite("cache_size", &SchedulerConfig::cache_size)
         .def_readwrite("num_linear_attention_blocks", &SchedulerConfig::num_linear_attention_blocks)
         .def_readwrite("cache_interval_multiplier", &SchedulerConfig::cache_interval_multiplier)
+        .def_readwrite("linear_attention_checkpoint_mode", &SchedulerConfig::linear_attention_checkpoint_mode)
         .def_readwrite("dynamic_split_fuse", &SchedulerConfig::dynamic_split_fuse)
         .def_readwrite("max_num_seqs", &SchedulerConfig::max_num_seqs)
         .def_readwrite("enable_prefix_caching", &SchedulerConfig::enable_prefix_caching)
+        .def_readwrite("share_in_flight_prefix", &SchedulerConfig::share_in_flight_prefix)
         .def_readwrite("use_cache_eviction", &SchedulerConfig::use_cache_eviction)
         .def_readwrite("cache_eviction_config", &SchedulerConfig::cache_eviction_config)
         .def_readwrite("use_sparse_attention", &SchedulerConfig::use_sparse_attention)

@@ -8,6 +8,7 @@
 #include "openvino/genai/lora_adapter.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
 #include "continuous_batching/cache/hidden_state_cache.hpp"
+#include "continuous_batching/scheduler_trace.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
 namespace ov::genai {
@@ -23,6 +24,8 @@ protected:
     std::unique_ptr<HiddenStateCache> m_hidden_state_cache;
     std::optional<AdapterController> m_adapter_controller;
     std::shared_ptr<Sampler> m_sampler;
+    // Set when the OV_GENAI_SCHEDULER_TRACE environment variable is defined.
+    std::unique_ptr<SchedulerTrace> m_scheduler_trace;
 
     // current requests to process
     std::vector<SequenceGroup::Ptr> m_requests;
@@ -171,6 +174,11 @@ public:
                                  const ov::genai::GenerationConfig& sampling_params) override;
 
     bool has_non_finished_requests() override;
+
+    bool needs_prompt_ids() const override {
+        // Linear-attention message-boundary checkpoints find message boundaries in prompt token ids.
+        return m_scheduler->linear_attention_checkpoints_need_prompt_ids();
+    }
 
     // Removes a request that add_request() queued and no step has pulled yet.
     void discard_awaiting_request(uint64_t request_id);
