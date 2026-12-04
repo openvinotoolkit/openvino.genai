@@ -1,5 +1,6 @@
 # Test matrix for the Windows genai_tests_wheel job.
 # Each entry runs when any of its `components` is affected (has `.test`).
+# Optional `runner` overrides the job's default runner (aks-win-8-cores-16gb-test).
 - name: ASR
   cmd: |-
     python -m pytest -s -v tests/python_tests/test_asr_pipeline.py -m "not transformers_lower_v5"
@@ -353,6 +354,7 @@
     python -m pip install transformers==4.48.0 diffusers==0.35.2
     python -m pytest -v ./tools/who_what_benchmark/tests -m nanollava
   timeout: 90
+  runner: aks-win-16-cores-32gb-test
   components:
     - WWB
 
