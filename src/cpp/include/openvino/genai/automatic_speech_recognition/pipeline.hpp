@@ -100,6 +100,9 @@ public:
 
     ~ASRPipeline();
 
+    ASRPipeline(const ASRPipeline&) = delete;
+    ASRPipeline& operator=(const ASRPipeline&) = delete;
+
     /**
      * @brief Transcribes a single audio input or a batch of audio inputs.
      *
