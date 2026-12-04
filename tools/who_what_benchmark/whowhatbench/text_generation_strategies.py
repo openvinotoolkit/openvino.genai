@@ -120,7 +120,7 @@ class LlamaCPPGeneration(BaseGenerationStrategy):
 
 
 def _first_sequence_per_prompt(sequences, prompt_count):
-    # Both backends group multiple return sequences for the same prompt in consecutive rows.
+    # HF/Optimum and GenAI LLMPipeline group return sequences for each prompt in consecutive rows.
     if len(sequences) <= prompt_count:
         return sequences
     return sequences[:: len(sequences) // prompt_count]
@@ -152,8 +152,6 @@ class GenAIGeneration(BaseGenerationStrategy):
         generation_config_extra=None,
         context: TextGenerationContext | None = None,
     ) -> GenerationResults | list[GenerationResults]:
-        single_prompt = isinstance(question, str)
-        prompts = [question] if single_prompt else question
         generate_kwargs = dict(
             do_sample=False,
             max_new_tokens=max_new_tokens,
@@ -168,39 +166,42 @@ class GenAIGeneration(BaseGenerationStrategy):
         if generation_config_extra:
             generate_kwargs.update(generation_config_extra)
 
-        results = self._generate(model, prompts, single_prompt, generate_kwargs, context)
-        return results[0] if single_prompt else results
+        results = self._generate(model, question, generate_kwargs, context)
+        return results[0] if isinstance(question, str) else results
 
     @staticmethod
-    def _generate_text(model, prompts, single_prompt, generate_kwargs, context):
-        output = model.generate(prompts[0] if single_prompt else prompts, **generate_kwargs)
-        texts = [output] if isinstance(output, str) else _first_sequence_per_prompt(output.texts, len(prompts))
+    def _generate_text(model, question, generate_kwargs, context):
+        output = model.generate(question, **generate_kwargs)
+        prompt_count = 1 if isinstance(question, str) else len(question)
+        texts = _first_sequence_per_prompt([output] if isinstance(output, str) else output.texts, prompt_count)
         return [GenerationResults(answer_text=text) for text in texts]
 
     @staticmethod
-    def _generate_continuous_batch(model, prompts, single_prompt, generate_kwargs, context):
+    def _generate_continuous_batch(model, question, generate_kwargs, context):
+        prompts = [question] if isinstance(question, str) else question
         output = model.generate(prompts, [context.generation_config] * len(prompts))
         return [GenerationResults(answer_text=result.m_generation_ids[0]) for result in output]
 
     @staticmethod
-    def _generate_encoded(model, prompts, single_prompt, generate_kwargs, context):
+    def _generate_encoded(model, question, generate_kwargs, context):
         tokenizer = model.get_tokenizer()
         use_chat_template = generate_kwargs["apply_chat_template"]
         if use_chat_template:
             import openvino_genai
 
-            prompts = [
-                tokenizer.apply_chat_template(
+            def apply_template(prompt):
+                return tokenizer.apply_chat_template(
                     openvino_genai.ChatHistory([{"role": "user", "content": prompt}]), add_generation_prompt=True
                 )
-                for prompt in prompts
-            ]
 
-        tokenized_input = tokenizer.encode(
-            prompts[0] if single_prompt else prompts, add_special_tokens=not use_chat_template, padding_side="left"
-        )
+            if isinstance(question, str):
+                question = apply_template(question)
+            else:
+                question = [apply_template(text) for text in question]
+
+        tokenized_input = tokenizer.encode(question, add_special_tokens=not use_chat_template, padding_side="left")
         output = model.generate(tokenized_input, **generate_kwargs)
-        generated_tokens = _first_sequence_per_prompt(output.tokens, len(prompts))
+        generated_tokens = _first_sequence_per_prompt(output.tokens, tokenized_input.input_ids.shape[0])
         return [
             GenerationResults(
                 answer_text=tokenizer.decode(tokens),
@@ -236,22 +237,23 @@ class OptimumHFGeneration(BaseGenerationStrategy):
         single_prompt = isinstance(prompt, str)
         prompts = [prompt] if single_prompt else prompt
         device = getattr(model, "device", "cpu")
-        drop_token_type_ids = "token_type_ids" not in inspect.signature(model.forward).parameters
         encoded = []
-        for prompt in prompts:
+        for text in prompts:
             if use_chat_template:
                 inputs = tokenizer.apply_chat_template(
-                    [{"role": "user", "content": prompt}],
+                    [{"role": "user", "content": text}],
                     tokenize=True,
                     add_generation_prompt=True,
                     return_tensors="pt",
                     return_dict=True,
                 ).to(device)
             else:
-                inputs = tokenizer(prompt, return_tensors="pt").to(device)
-            if drop_token_type_ids:
-                inputs.pop("token_type_ids", None)
+                inputs = tokenizer(text, return_tensors="pt").to(device)
             encoded.append(inputs)
+
+        if "token_type_ids" in encoded[0] and "token_type_ids" not in inspect.signature(model.forward).parameters:
+            for inputs in encoded:
+                inputs.pop("token_type_ids", None)
 
         if len(encoded) == 1:
             batch_inputs = encoded[0]
@@ -259,6 +261,8 @@ class OptimumHFGeneration(BaseGenerationStrategy):
         else:
             padded_len = max(inputs["input_ids"].shape[-1] for inputs in encoded)
             pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+            if pad_token_id is None:
+                pad_token_id = model.generation_config.pad_token_id
             batch_inputs = {}
             for key in encoded[0]:
                 batch_inputs[key] = encoded[0][key].new_full(
@@ -276,9 +280,10 @@ class OptimumHFGeneration(BaseGenerationStrategy):
         eos_token_ids = None
         if len(encoded) > 1:
             eos_token_id = model.generation_config.eos_token_id
-            eos_token_ids = torch.tensor(
-                [eos_token_id] if isinstance(eos_token_id, int) else (eos_token_id or []), device=tokens.device
-            )
+            if isinstance(eos_token_id, int):
+                eos_token_id = [eos_token_id]
+            if eos_token_id:
+                eos_token_ids = torch.tensor(eos_token_id, device=tokens.device)
 
         results = []
         for row, inputs in enumerate(encoded):
