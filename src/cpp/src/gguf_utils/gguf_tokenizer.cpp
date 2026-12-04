@@ -150,8 +150,10 @@ bool is_skipped_on_decode(int32_t token_type) {
     return token_type == GGUF_TOKEN_CONTROL;
 }
 
+// No capture groups: SpecialTokensSplit falls back to the full match, and one group per token makes
+// PCRE2 matching very slow for vocabularies with thousands of special tokens.
 std::string quote_meta(const std::string& str) {
-    std::string result = "(";
+    std::string result;
     for (char c : str) {
         const auto byte = static_cast<unsigned char>(c);
         // Escaping UTF-8 bytes of non-ASCII characters would break the regex.
@@ -160,7 +162,6 @@ std::string quote_meta(const std::string& str) {
         }
         result += c;
     }
-    result += ")";
     return result;
 }
 
