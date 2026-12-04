@@ -317,6 +317,11 @@ public:
         m_max_prefetch_bytes = bytes;
     }
 
+    /// Host memory the blocks that wait for the writer may hold. A block that does not fit is dropped, and one dropped
+    /// block ends the prefix that can be restored, so it must hold the blocks a prefill step completes at once:
+    /// 256 blocks of 1.1 MiB (Gemma 4 26B) when a step has 4096 tokens.
+    static constexpr std::size_t kDefaultMaxStagingBytes = std::size_t{1} << 30;
+
     /// Bounds the host memory the blocks that wait for the writer hold; see max_queued_stores().
     void set_max_staging_bytes(std::size_t bytes) {
         OPENVINO_ASSERT(bytes > 0, Traits::kKind, " needs a staging budget greater than 0");
@@ -638,7 +643,7 @@ private:
     std::list<std::size_t> m_link_order;
     std::size_t m_max_links = 0;
     std::size_t m_max_prefetch_bytes = 256ull * 1024 * 1024;
-    std::size_t m_max_staging_bytes = 256ull * 1024 * 1024;
+    std::size_t m_max_staging_bytes = kDefaultMaxStagingBytes;
     bool m_track_chains = false;
     // Held for a plugin store, so that Sequence records the digests it is keyed by.
     std::optional<PrefixDigestRegistry::Lease> m_digest_lease;

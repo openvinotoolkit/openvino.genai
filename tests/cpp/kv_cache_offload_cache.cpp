@@ -862,6 +862,14 @@ TEST(TestKVCacheOffloadCache, TheStagingQueueIsBoundedInBytesNotOnlyInBlocks) {
     EXPECT_EQ(offload_cache->get_statistics().num_stored, 2u);
 }
 
+// One dropped block ends the prefix a later request can restore, so a prefill step must fit: Gemma 4 26B has blocks of
+// 1.1 MiB and a step of 4096 tokens completes 256 of them.
+TEST(TestKVCacheOffloadCache, TheDefaultStagingBudgetHoldsAPrefillStepOfLargeBlocks) {
+    constexpr size_t gemma_block_bytes = 1139840;
+    constexpr size_t blocks_per_step = 4096 / 16;
+    EXPECT_GE(KVCacheOffloadCache::kDefaultMaxStagingBytes / gemma_block_bytes, blocks_per_step);
+}
+
 TEST(TestKVCacheOffloadCache, ABudgetBelowOneBlockStillStagesOneBlock) {
     CacheFixture fixture;
     auto offload_cache = make_offload_cache(fixture, /*num_slots=*/8);
