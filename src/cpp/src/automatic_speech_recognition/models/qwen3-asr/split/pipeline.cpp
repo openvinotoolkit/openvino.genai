@@ -104,15 +104,19 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
     const GenerationConfig chunk_config = create_chunk_generation_config(config);
 
     std::vector<GenerationHandle> handles;
+    std::vector<uint64_t> request_ids;
     handles.reserve(chunks.size());
+    request_ids.reserve(chunks.size());
     for (const AudioChunk& chunk : chunks) {
+        const uint64_t request_id = m_next_request_id++;
         // add_request() encodes the audio synchronously, so the non-owning tensor is valid for the call.
-        handles.push_back(m_impl.add_request(m_next_request_id++,
+        handles.push_back(m_impl.add_request(request_id,
                                              prompt,
                                              std::vector<ov::Tensor>{},
                                              std::vector<ov::Tensor>{},
                                              std::vector<ov::Tensor>{wrap_chunk_audio(chunk)},
                                              chunk_config));
+        request_ids.push_back(request_id);
     }
 
     // Qwen3ASRPipelineBase::generate() allows a streamer only for a single chunk.
@@ -180,7 +184,12 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
 
     std::vector<std::string> texts;
     texts.reserve(handles.size());
-    for (GenerationHandle& handle : handles) {
+    for (size_t i = 0; i < handles.size(); ++i) {
+        GenerationHandle& handle = handles[i];
+        // Cache exhaustion can mark a request IGNORED after it has already generated some tokens, so read_all()
+        // returning nonempty output doesn't by itself mean the transcription is complete.
+        utils::assert_request_was_scheduled(handle->get_status(), request_ids[i]);
+
         std::vector<int64_t> generated_ids;
         if (chunk_streamer) {
             generated_ids = std::move(streamed_ids);
