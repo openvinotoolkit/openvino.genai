@@ -34,6 +34,10 @@ TASK_MAPPING = {
 
 
 WWB_SIMILARITY_THRESHOLD = 0.95
+# llm_bench cannot start these tasks without an input image, so pass a prompt file that provides one.
+LLM_BENCH_PROMPT_FILES = {
+    "image-to-image": Path("tools/llm_bench/prompts/stable-diffusion-i2i.jsonl"),
+}
 OV_RUNTIME_CONFIG_JSON = (
     '{"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32", "DYNAMIC_QUANTIZATION_GROUP_SIZE": 0}'
 )
@@ -178,6 +182,15 @@ class OptimumExportTool(ToolWrapper):
         super().__init__(name="optimum_export", commands_list=cmd, work_dir=work_dir)
 
 
+def _llm_bench_input_args(task: str) -> list[str]:
+    prompt_file = LLM_BENCH_PROMPT_FILES.get(task)
+    if prompt_file is None:
+        return []
+    if not prompt_file.is_file():
+        raise FileNotFoundError(f"llm_bench prompt file not found: {prompt_file}")
+    return ["-pf", str(prompt_file)]
+
+
 class GenAILlmBenchTool(ToolWrapper):
     def __init__(self, model_dir: Path, task: str, device: str, work_dir: Path):
         llm_bench_script_path = Path("tools/llm_bench/benchmark.py")
@@ -195,6 +208,7 @@ class GenAILlmBenchTool(ToolWrapper):
             "1",
             "--task",
             task,
+            *_llm_bench_input_args(task),
             "--load_config",
             OV_RUNTIME_CONFIG_JSON,
         ]
@@ -225,6 +239,7 @@ class OptimumLlmBenchTool(ToolWrapper):
             "1",
             "--task",
             task,
+            *_llm_bench_input_args(task),
             "--optimum",
             "--load_config",
             OV_RUNTIME_CONFIG_JSON,
