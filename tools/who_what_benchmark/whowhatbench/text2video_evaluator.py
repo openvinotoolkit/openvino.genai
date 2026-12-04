@@ -52,6 +52,51 @@ def ltx2_distilled_gen_video_fn(model, prompt, width, height, num_frames, frame_
     return output.frames[0]
 
 
+def _is_missing(value):
+    # A prompt string is never missing. pd.isna on a list or dict returns an array, which is not a cell.
+    if isinstance(value, (str, bytes, list, tuple, dict)):
+        return False
+    return bool(pd.isna(value))
+
+
+def _cell(row, key):
+    if key not in row.index:
+        return None
+    value = row[key]
+    if _is_missing(value):
+        return None
+    return value
+
+
+def _text2video_table(test_data):
+    """Build a prompt table from a CSV path, a column dict, or a list of prompts or records.
+
+    ``load_prompts()`` uses the column name ``prompts``. Image-to-video already reads columns by
+    name; this does the same so a prompt-only table does not index off the end of the row.
+    """
+    if isinstance(test_data, str):
+        table = pd.read_csv(test_data)
+    elif isinstance(test_data, dict):
+        table = pd.DataFrame.from_dict(dict(test_data))
+    elif isinstance(test_data, list):
+        if test_data and isinstance(test_data[0], dict):
+            table = pd.DataFrame(test_data)
+        else:
+            table = pd.DataFrame({"prompt": list(test_data)})
+    else:
+        raise TypeError(
+            "text-to-video test_data must be a CSV path, a column dict, or a list of prompts, "
+            f"got {type(test_data).__name__}"
+        )
+    if "prompt" not in table.columns and "prompts" in table.columns:
+        table = table.rename(columns={"prompts": "prompt"})
+    if "prompt" not in table.columns:
+        raise ValueError(
+            f"text-to-video test_data must include a 'prompt' or 'prompts' column, got columns: {list(table.columns)}"
+        )
+    return table
+
+
 @register_evaluator("text-to-video")
 class Text2VideoEvaluator(BaseEvaluator):
     DEF_NUM_FRAMES = 33
@@ -61,12 +106,14 @@ class Text2VideoEvaluator(BaseEvaluator):
     DEF_HEIGHT = 480
     DEF_GUIDANCE_SCALE = 3
     DEF_GUIDANCE_RESCALE = 0
+    # Same default as whowhatbench/prompts/text_to_video_prompts.json.
+    DEF_NEGATIVE_PROMPT = "worst quality, inconsistent motion, blurry, jittery, distorted"
 
     def __init__(
         self,
         base_model: Any = None,
         gt_data: str = None,
-        test_data: Union[str, list] = None,
+        test_data: Union[str, list, dict] = None,
         metrics="similarity",
         num_inference_steps=25,
         num_frames=33,
@@ -192,27 +239,15 @@ class Text2VideoEvaluator(BaseEvaluator):
 
         generation_fn = gen_video_fn or default_gen_video_fn
 
-        data_keys = ["prompt", "negative_prompt", "width", "height", "guidance_scale"]
         if self.test_data:
-            if isinstance(self.test_data, str):
-                data = pd.read_csv(self.test_data)
-            else:
-                if isinstance(self.test_data, dict):
-                    assert "prompt" in self.test_data
-                    data = dict(self.test_data)
-                else:
-                    data = {"prompt": list(self.test_data)}
-                data = pd.DataFrame.from_dict(data)
+            data = _text2video_table(self.test_data)
         else:
-            data = pd.DataFrame.from_dict(self.collect_default_data())
+            # DataFrame.from_dict(list) is deprecated; the constructor reads records directly.
+            data = pd.DataFrame(self.collect_default_data())
+        if self.num_samples is not None:
+            data = data.iloc[: self.num_samples]
 
-        inputs = data.values if self.num_samples is None else data.values[: self.num_samples]
-        res_data = dict(zip(data_keys, map(list, zip(*inputs))))
-        if self.resolution is not None:
-            # one size for every video in place of the per-prompt one, also recorded in the output .csv
-            height, width = self.resolution
-            res_data["width"] = [int(width)] * len(inputs)
-            res_data["height"] = [int(height)] * len(inputs)
+        res_data = {key: [] for key in ("prompt", "negative_prompt", "width", "height", "guidance_scale")}
         videos = []
 
         rng = torch.Generator(device="cpu")
@@ -220,24 +255,49 @@ class Text2VideoEvaluator(BaseEvaluator):
         if not os.path.exists(videos_dir):
             os.makedirs(videos_dir)
 
-        for i, input in tqdm(enumerate(inputs), total=len(inputs), desc="Evaluate pipeline"):
+        for i, (_, row) in tqdm(enumerate(data.iterrows()), total=len(data), desc="Evaluate pipeline"):
             set_seed(self.seed)
             rng = rng.manual_seed(self.seed)
-            guidance_rescale = input[5] if len(input) > 5 else self.DEF_GUIDANCE_RESCALE
+            prompt = _cell(row, "prompt")
+            if prompt is None:
+                raise ValueError(f"text-to-video row {i} has no prompt")
+            negative_prompt = _cell(row, "negative_prompt")
+            if negative_prompt is None:
+                negative_prompt = self.DEF_NEGATIVE_PROMPT
+            width = _cell(row, "width")
+            height = _cell(row, "height")
+            guidance_scale = _cell(row, "guidance_scale")
+            guidance_rescale = _cell(row, "guidance_rescale")
+            width = self.DEF_WIDTH if width is None else int(width)
+            height = self.DEF_HEIGHT if height is None else int(height)
+            if self.resolution is not None:
+                # one size for every video in place of the per-prompt one, also recorded in the output .csv
+                height, width = self.resolution
+                width = int(width)
+                height = int(height)
+            if guidance_scale is None:
+                guidance_scale = self.DEF_GUIDANCE_SCALE
+            if guidance_rescale is None:
+                guidance_rescale = self.DEF_GUIDANCE_RESCALE
             frames = generation_fn(
                 model,
-                prompt=input[0],
-                negative_prompt=input[1],
+                prompt=prompt,
+                negative_prompt=negative_prompt,
                 num_inference_steps=self.num_inference_steps,
-                width=res_data["width"][i],
-                height=res_data["height"][i],
+                width=width,
+                height=height,
                 num_frames=self.num_frames,
                 frame_rate=self.frame_rate,
-                guidance_scale=input[4],
+                guidance_scale=guidance_scale,
                 guidance_rescale=guidance_rescale,
                 generator=openvino_genai.TorchGenerator(self.seed) if self.is_genai else rng,
                 empty_adapters=self.empty_adapters,
             )
+            res_data["prompt"].append(prompt)
+            res_data["negative_prompt"].append(negative_prompt)
+            res_data["width"].append(width)
+            res_data["height"].append(height)
+            res_data["guidance_scale"].append(guidance_scale)
             video_path = os.path.join(videos_dir, f"video_{i}.mp4")
             export_to_video(frames, video_path, self.frame_rate)
             videos.append(video_path)
