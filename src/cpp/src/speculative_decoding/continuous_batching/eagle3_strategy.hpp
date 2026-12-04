@@ -77,6 +77,15 @@ public:
                                  const std::string& prompt,
                                  const ov::genai::GenerationConfig& sampling_params) override;
 protected:
+    // Only for init_hook_mode() callers that bring their own pipelines.
+    Eagle3DecodingImpl() = default;
+    /// @brief Runs linear windows on a core main with draft behind a DraftPipelineHook; call it once, instead of the
+    /// public constructor's pipelines.
+    void init_hook_mode(std::shared_ptr<ContinuousBatchingImpl> main,
+                        std::shared_ptr<ContinuousBatchingForEagle3DecodingImpl> draft,
+                        const std::shared_ptr<ov::op::v0::Constant>& d2t);
+    // Restores and rewinds the awaiting draft copy to the processed prefix it shares with main_request; returns it.
+    size_t align_restored_prefix(const SequenceGroup::Ptr& main_request);
     void align_request_pair_processed_prefix(uint64_t request_id) override;
     void validate_awaiting_requests(const std::vector<SequenceGroup::Ptr>& main_awaiting_requests,
                                     const std::vector<SequenceGroup::Ptr>& draft_awaiting_requests) const override;
@@ -91,5 +100,13 @@ protected:
     std::shared_ptr<KVUpdateWrapper> m_kv_update_wrapper;
     ov::Tensor create_draft_input_embeddings(const ov::Tensor& original_input_embeddings);
     static ov::Tensor trim_first_token_sequence_tensor(const ov::Tensor& tensor, const char* tensor_name);
+
+private:
+    // The draft reads the main hidden rows on its first forward of a step and its own rows on the later ones.
+    static void configure_draft(ContinuousBatchingForEagle3DecodingImpl& draft,
+                                const std::shared_ptr<ov::op::v0::Constant>& d2t);
+    // True when the request gets no draft copy; on the hook path it also rejects tree and duplicate draft requests.
+    bool runs_main_only(uint64_t request_id, const GenerationConfig& sampling_params);
+    void keep_draft_handle(uint64_t request_id, GenerationHandle draft_handle);
 };
 }
