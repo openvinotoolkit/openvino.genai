@@ -3,7 +3,6 @@
 
 #include "pipeline.hpp"
 
-#include <algorithm>
 #include <chrono>
 
 #include "utils.hpp"
@@ -116,9 +115,11 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
                                                                   ASRPerfMetrics& perf_metrics,
                                                                   const std::shared_ptr<StreamerBase>& streamer,
                                                                   const std::string& streaming_prefix) {
-    // Only reached from a streaming session's decode pass (see the class comment). ASRStreamingSession's own
-    // read()/push() is how its caller observes results incrementally, so this path never has a streamer of its own.
+    // Only reached from a streaming session's decode pass (see the class comment), which always submits exactly one
+    // chunk at a time. ASRStreamingSession's own read()/push() is how its caller observes results incrementally, so
+    // this path never has a streamer of its own either.
     OPENVINO_ASSERT(!streamer, "Qwen3-ASR streaming decode does not accept a streamer.");
+    OPENVINO_ASSERT(chunks.size() == 1, "Qwen3-ASR streaming decode takes exactly one chunk, got ", chunks.size());
 
     {
         const std::lock_guard<std::mutex> lock{m_step_mutex};
@@ -131,33 +132,19 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
 
     const std::string prompt = build_text_prompt(config, streaming_prefix);
     const GenerationConfig chunk_config = create_chunk_generation_config(config);
-
-    std::vector<GenerationHandle> handles;
-    std::vector<uint64_t> request_ids;
-    handles.reserve(chunks.size());
-    request_ids.reserve(chunks.size());
-    for (const AudioChunk& chunk : chunks) {
-        const uint64_t request_id = m_next_request_id++;
-        // add_request() encodes the audio synchronously, so the non-owning tensor is valid for the call.
-        handles.push_back(m_impl.add_request(request_id,
-                                             prompt,
-                                             std::vector<ov::Tensor>{},
-                                             std::vector<ov::Tensor>{},
-                                             std::vector<ov::Tensor>{wrap_chunk_audio(chunk)},
-                                             chunk_config));
-        request_ids.push_back(request_id);
-    }
-
-    const auto requests_running = [&handles]() {
-        return std::any_of(handles.begin(), handles.end(), [](const GenerationHandle& handle) {
-            return handle->get_status() == GenerationStatus::RUNNING;
-        });
-    };
+    const uint64_t request_id = m_next_request_id++;
+    // add_request() encodes the audio synchronously, so the non-owning tensor is valid for the call.
+    const GenerationHandle handle = m_impl.add_request(request_id,
+                                                       prompt,
+                                                       std::vector<ov::Tensor>{},
+                                                       std::vector<ov::Tensor>{},
+                                                       std::vector<ov::Tensor>{wrap_chunk_audio(chunks.front())},
+                                                       chunk_config);
 
     // Concurrent infer() calls take turns: one runs step(), which advances the requests of all calls, and the others
     // wait for that step to end and then re-check their own requests.
     std::unique_lock<std::mutex> lock{m_step_mutex};
-    while (requests_running()) {
+    while (handle->get_status() == GenerationStatus::RUNNING) {
         if (m_stepping) {
             m_step_cv.wait(lock);
             continue;
@@ -180,36 +167,25 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
     }
     lock.unlock();
 
-    std::vector<std::string> texts;
-    std::vector<VLMDecodedResults> results;
-    texts.reserve(handles.size());
-    results.reserve(handles.size());
-    for (size_t i = 0; i < handles.size(); ++i) {
-        GenerationHandle& handle = handles[i];
-        // Cache exhaustion can mark a request IGNORED after it has already generated some tokens, so read_all()
-        // returning nonempty output doesn't by itself mean the transcription is complete.
-        utils::assert_request_was_scheduled(handle->get_status(), request_ids[i]);
+    // Cache exhaustion can mark a request IGNORED after it has already generated some tokens, so read_all()
+    // returning nonempty output doesn't by itself mean the transcription is complete.
+    utils::assert_request_was_scheduled(handle->get_status(), request_id);
 
-        const std::vector<GenerationOutput> outputs = handle->read_all();
-        OPENVINO_ASSERT(!outputs.empty(), "Qwen3-ASR request produced no output.");
-        const std::vector<int64_t>& generated_ids = outputs.front().generated_ids;
+    const std::vector<GenerationOutput> outputs = handle->read_all();
+    OPENVINO_ASSERT(!outputs.empty(), "Qwen3-ASR request produced no output.");
+    const std::vector<int64_t>& generated_ids = outputs.front().generated_ids;
 
-        const auto decode_start_time = std::chrono::steady_clock::now();
-        VLMDecodedResults result;
-        result.texts.push_back(m_tokenizer.decode(generated_ids));
-        result.perf_metrics = handle->get_vlm_perf_metrics();
-        PerfMetrics::emplace_duration(result.perf_metrics.raw_metrics.detokenization_durations, decode_start_time);
-        if (result.perf_metrics.raw_metrics.m_inference_durations.empty()) {
-            result.perf_metrics.raw_metrics.m_inference_durations.emplace_back(0.0f);
-        }
-        texts.push_back(result.texts.front());
-        results.push_back(std::move(result));
+    const auto decode_start_time = std::chrono::steady_clock::now();
+    VLMDecodedResults result;
+    result.texts.push_back(m_tokenizer.decode(generated_ids));
+    result.perf_metrics = handle->get_vlm_perf_metrics();
+    PerfMetrics::emplace_duration(result.perf_metrics.raw_metrics.detokenization_durations, decode_start_time);
+    if (result.perf_metrics.raw_metrics.m_inference_durations.empty()) {
+        result.perf_metrics.raw_metrics.m_inference_durations.emplace_back(0.0f);
     }
-    // One call for every chunk this infer() submitted: append_perf_metrics() takes shared step/decoder timings from
-    // only the first result, since chunks scheduled in the same step share that step's inference duration. Calling
-    // it per handle would count that duration once per chunk instead of once per step.
-    append_perf_metrics(results, perf_metrics);
-    return texts;
+    const std::string text = result.texts.front();
+    append_perf_metrics({std::move(result)}, perf_metrics);
+    return {text};
 }
 
 std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer_exclusive(const std::vector<AudioChunk>& chunks,
