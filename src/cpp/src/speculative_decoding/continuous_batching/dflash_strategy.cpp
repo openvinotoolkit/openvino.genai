@@ -200,7 +200,8 @@ void ContinuousBatchingPipeline::DFlashDecodingImpl::use_dflash_hook(
         if (!draft->is_prefix_caching_enabled()) {
             return main_prefix;
         }
-        // The draft needs target rows from its restored length on, so the main rewinds to the draft's prefix.
+        // The draft needs target rows from its restored length on, so the main rewinds to the draft's prefix. A
+        // linear-attention main may restore below it; the draft KV stays valid then, as after a preemption.
         const size_t prefix = draft->restore_awaiting_prefix(request->get_request_id(), main_prefix);
         request->set_num_prefix_cache_hit_tokens(prefix);
         return prefix;
