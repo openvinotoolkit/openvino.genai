@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <new>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -219,20 +220,23 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests
     m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.end());
     const std::vector<SequenceGroup::Ptr> pulled = std::move(m_awaiting_requests);
     m_awaiting_requests.clear();
+    if (m_speculation_hook) {
+        std::vector<SequenceGroup::Ptr> failed;
+        // The lock stays held because add_request() restores prefixes in the scheduler under it.
+        for (const SequenceGroup::Ptr& request : pulled) {
+            const size_t matched_prefix = m_speculation_hook->on_request_added(request);
+            // Inserted before the rewind, whose assert fails the pipeline, so the hook still hears of the removal.
+            m_speculation_requests.insert(request->get_request_id());
+            if (!_rewind_awaiting_request_prefix(request, matched_prefix)) {
+                failed.push_back(request);
+            }
+        }
+        _release_failed_requests(failed);
+    }
     m_pipeline_metrics.requests = m_requests.size();
-    if (!m_speculation_hook) {
-        return;
-    }
-    // The lock stays held because add_request() restores prefixes in the scheduler under it.
-    for (const SequenceGroup::Ptr& request : pulled) {
-        const size_t matched_prefix = m_speculation_hook->on_request_added(request);
-        // Inserted before the rewind, whose assert fails the pipeline, so the hook still hears of the removal.
-        m_speculation_requests.insert(request->get_request_id());
-        _rewind_awaiting_request_prefix(request, matched_prefix);
-    }
 }
 
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::_rewind_awaiting_request_prefix(
+bool ContinuousBatchingPipeline::ContinuousBatchingImpl::_rewind_awaiting_request_prefix(
     const SequenceGroup::Ptr& request,
     size_t processed_tokens) {
     const size_t current_processed_tokens = request->get_num_processed_tokens();
@@ -243,11 +247,42 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_rewind_awaiting_reques
                     current_processed_tokens,
                     ", target_processed_tokens=",
                     processed_tokens);
-    if (processed_tokens < current_processed_tokens) {
+    if (processed_tokens == current_processed_tokens) {
+        return true;
+    }
+    if (!m_scheduler->has_linear_attention_cache()) {
         request->update_processed_tokens_num(processed_tokens);
         std::vector<SequenceGroup::Ptr> requests_to_cleanup{request};
         m_scheduler->clean_empty_blocks(requests_to_cleanup);
+        return true;
     }
+    // A plain rewind would keep the live linear-attention state at the restored checkpoint. The restore picks a
+    // KV position and a checkpoint that agree, at or below the hook's prefix.
+    try {
+        _restore_awaiting_request_prefix(request, processed_tokens);
+    } catch (const std::bad_alloc&) {
+        GENAI_WARN("Request %llu failed: out of memory while restoring its prefix up to %zu tokens",
+                   static_cast<unsigned long long>(request->get_request_id()),
+                   processed_tokens);
+        request->fail_generation(std::current_exception());
+        return false;
+    }
+    GENAI_DEBUG("Request %llu prefix restored again: hook=%zu main=%zu",
+                static_cast<unsigned long long>(request->get_request_id()),
+                processed_tokens,
+                request->get_num_processed_tokens());
+    return true;
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_restore_awaiting_request_prefix(
+    const SequenceGroup::Ptr& request,
+    size_t ceiling) {
+    for (const auto& sequence : request->get_sequences()) {
+        m_scheduler->free_sequence(sequence->get_id());
+    }
+    request->update_processed_tokens_num(0);
+    m_scheduler->restore_cached_blocks(request, ceiling);
+    request->set_num_prefix_cache_hit_tokens(request->get_num_processed_tokens());
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std::shared_ptr<ov::Model> model,
