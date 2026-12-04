@@ -46,6 +46,11 @@ public:
         release();
     }
 
+    /// True if this slot currently holds a live reservation.
+    explicit operator bool() const {
+        return m_counter != nullptr;
+    }
+
 private:
     void release() {
         if (m_counter) {
@@ -79,8 +84,9 @@ public:
     void end();
     std::optional<ASRStreamingResult> read();
 
-    /// Keep the pipeline implementation and the session slot alive for the lifetime of the session.
-    void attach(std::shared_ptr<ASRPipelineImplBase> owner, ASRStreamingSessionSlot slot, size_t chunk_size_samples);
+    /// Keep the pipeline implementation alive for the lifetime of the session. The concurrency slot (m_slot) is
+    /// reserved separately, by read() -- see its member comment below.
+    void attach(std::shared_ptr<ASRPipelineImplBase> owner, size_t chunk_size_samples);
 
 protected:
     /// Run one decode pass. audio holds chunk_size samples, or the remaining samples (possibly none) when is_last.
@@ -96,7 +102,12 @@ private:
     std::mutex m_read_mutex;
     bool m_final_returned = false;
 
-    // Declared last so that the slot is released and the owner destroyed after subclass members.
+    // Declared last so that the slot is released and the owner destroyed after subclass members, and so that
+    // m_slot -- destroyed before m_owner, by reverse declaration order -- never decrements through a dangling
+    // pointer (its counter points into *m_owner). m_slot is reserved by read(), on the first read() that runs a
+    // decode pass, and released right after the last one (after end()) completes. This means a slot-constrained
+    // backend only needs a prior session's last decode pass to have completed before serving a new one, not for
+    // that prior session's destructor to have run.
     std::shared_ptr<ASRPipelineImplBase> m_owner;
     ASRStreamingSessionSlot m_slot;
 };

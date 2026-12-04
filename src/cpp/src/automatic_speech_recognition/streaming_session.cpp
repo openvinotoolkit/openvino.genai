@@ -33,15 +33,12 @@ ASRStreamingSessionImpl::ASRStreamingSessionImpl(size_t chunk_size_samples) : m_
     OPENVINO_ASSERT(m_chunk_size_samples > 0, "ASR streaming chunk size must be positive.");
 }
 
-void ASRStreamingSessionImpl::attach(std::shared_ptr<ASRPipelineImplBase> owner,
-                                       ASRStreamingSessionSlot slot,
-                                       size_t chunk_size_samples) {
+void ASRStreamingSessionImpl::attach(std::shared_ptr<ASRPipelineImplBase> owner, size_t chunk_size_samples) {
     if (m_chunk_size_samples == 0) {
         m_chunk_size_samples = chunk_size_samples;
     }
     OPENVINO_ASSERT(m_chunk_size_samples > 0, "ASR streaming chunk size must be positive.");
     m_owner = std::move(owner);
-    m_slot = std::move(slot);
 }
 
 std::optional<ASRPartialResult> ASRStreamingSessionImpl::push_chunk(const std::vector<float>&) {
@@ -95,6 +92,25 @@ std::optional<ASRStreamingResult> ASRStreamingSessionImpl::read() {
         return std::nullopt;
     }
 
+    // Decide whether a decode pass is due without reserving the concurrency slot yet -- only a read() that will
+    // actually run one needs it. push()/end() may run concurrently with the rest of this function, but never make
+    // a pass that was due stop being due (end() freezes the buffer for good; push() can only grow it), so this
+    // snapshot stays valid for the real extraction below.
+    {
+        const std::lock_guard<std::mutex> input_lock{m_input_mutex};
+        const bool decode_due =
+            (m_ended && m_buffer.size() <= m_chunk_size_samples) || m_buffer.size() >= m_chunk_size_samples;
+        if (!decode_due) {
+            return std::nullopt;
+        }
+    }
+
+    // Reserve this session's concurrency slot before touching m_buffer, so a failed acquisition (pipeline at
+    // capacity) never consumes buffered audio without processing it.
+    if (!m_slot) {
+        m_slot = m_owner->acquire_streaming_session_slot();
+    }
+
     std::vector<float> audio;
     bool is_last = false;
     {
@@ -115,6 +131,10 @@ std::optional<ASRStreamingResult> ASRStreamingSessionImpl::read() {
     if (is_last) {
         result.is_final = true;
         m_final_returned = true;
+        // Release the slot right after the last decode pass completes, before control returns to the
+        // application, so a slot-constrained backend can serve the next session as soon as this one's actual
+        // decode work is done.
+        m_slot = ASRStreamingSessionSlot{};
     }
     return result;
 }
@@ -124,12 +144,9 @@ ASRStreamingSession::ASRStreamingSession(ASRPipeline& pipeline,
                                          const std::optional<ASRGenerationConfig>& generation_config) {
     validate_streaming_config(streaming_config);
     std::shared_ptr<ASRPipelineImplBase> owner = pipeline.m_impl;
-    ASRStreamingSessionSlot slot = owner->acquire_streaming_session_slot();
     const ASRGenerationConfig resolved = generation_config.value_or(pipeline.get_generation_config());
     m_impl = owner->create_streaming_session_impl(streaming_config, resolved);
-    m_impl->attach(std::move(owner),
-                   std::move(slot),
-                   static_cast<size_t>(streaming_config.chunk_size_sec * SAMPLE_RATE));
+    m_impl->attach(std::move(owner), static_cast<size_t>(streaming_config.chunk_size_sec * SAMPLE_RATE));
 }
 
 ASRStreamingSession::~ASRStreamingSession() = default;

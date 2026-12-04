@@ -52,8 +52,10 @@ struct OPENVINO_GENAI_EXPORTS ASRStreamingResult {
  * is_final == true.
  *
  * Threading: push() and end() may be called from one producer thread while read() is called from one consumer thread.
- * Sessions of one pipeline may be used from different threads. The constructor throws if the pipeline cannot serve
- * another concurrent session. The session co-owns the pipeline implementation and may outlive the ASRPipeline.
+ * Sessions of one pipeline may be used from different threads. The pipeline's concurrency slot is reserved by the
+ * first read() that runs a decode pass and released as soon as the last decode pass (after end()) completes.
+ * read() throws if the pipeline cannot serve another concurrent session at that point. The session co-owns the
+ * pipeline implementation and may outlive the ASRPipeline.
  */
 class OPENVINO_GENAI_EXPORTS ASRStreamingSession {
 public:
@@ -75,7 +77,8 @@ public:
     void end();
 
     /// Return the next result, or std::nullopt if no decode pass is due (not enough buffered audio and end() not
-    /// called) or the final result was already returned. Blocks while the decode pass runs.
+    /// called) or the final result was already returned. Blocks while the decode pass runs. Throws if this is the
+    /// first read() to need a decode pass and the pipeline cannot serve another concurrent session right now.
     std::optional<ASRStreamingResult> read();
 
 private:
