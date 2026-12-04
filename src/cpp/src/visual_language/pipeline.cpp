@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <optional>
 #include <random>
 
@@ -65,6 +66,14 @@ void npu_auto_default_properties(ov::AnyMap& device_properties) {
     device_properties["AUTO"] = auto_properties;
 }
 
+bool uses_fixed_npu_capacity(const ov::AnyMap& properties) {
+    constexpr std::array capacity_keys{"MAX_PROMPT_LEN", "MIN_RESPONSE_LEN", "NPUW_LLM_MAX_PROMPT_LEN",
+                                       "NPUW_LLM_MIN_RESPONSE_LEN", "BLOB_PATH", "EXPORT_BLOB"};
+    return std::any_of(capacity_keys.begin(), capacity_keys.end(), [&](const char* key) {
+        return properties.count(key) || properties.count(std::string{"++"} + key);
+    });
+}
+
 constexpr std::array<const char*, 3> LFM3_SPEECH_MODELS{"depth_decoder", "audio_out_embeddings", "audio_decoder"};
 
 }
@@ -117,6 +126,13 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     // or logits[N, 1, vocab_size] for non-NPU if slice_before_matmul transformation
     // is successfully applied (pattern may not match all model architectures).
     ov::InferRequest m_language;
+    struct NpuPromptBuckets {
+        std::shared_ptr<ov::Model> model;
+        ov::AnyMap properties;
+        utils::KVAxesPosition kv_pos;
+        std::map<size_t, ov::InferRequest> requests;
+    };
+    std::optional<NpuPromptBuckets> m_npu_prompt_buckets;
     // LoRA adapter controller
     std::optional<AdapterController> m_adapter_controller;
     // True if chat mode is activated to save conversation
@@ -198,6 +214,7 @@ private:
 
         auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
         auto& properties_copy = filtered_properties.fork();
+        const bool use_npu_prompt_buckets = utils::pop_or_default(properties_copy, utils::NPU_PROMPT_BUCKETS, false);
         if (m_generation_config.adapters) {
             // Forward the adapters to InputsEmbedder sub-models before the language model prefix is set below.
             properties_copy[utils::FORWARDED_ADAPTERS_PROPERTY] = *m_generation_config.adapters;
@@ -239,8 +256,15 @@ private:
 
         ov::CompiledModel compiled_language_model;
         if (m_is_npu) {
-            utils::KVDesc kv_desc;
             update_npu_properties(models_dir, lm_properties);
+            if (use_npu_prompt_buckets && m_vlm_config.model_type == VLMModelType::QWEN3_ASR &&
+                !m_adapter_controller && !uses_fixed_npu_capacity(lm_properties)) {
+                m_max_prompt_len = utils::DEFAULT_NPU_MAX_PROMPT_LEN;
+                m_npu_prompt_buckets.emplace(NpuPromptBuckets{language_model, std::move(lm_properties), kv_pos, {}});
+                finalize_initialization(language_model, kv_pos);
+                return;
+            }
+            utils::KVDesc kv_desc;
             std::tie(compiled_language_model, kv_desc) = utils::compile_decoder_for_npu(
                 language_model,
                 lm_properties,
@@ -463,8 +487,10 @@ public:
         auto& raw_counters = perf_metrics.raw_metrics;
 
         if (!m_is_chat_conversation) {
-            reset_language_state();
-            m_language.get_tensor("attention_mask").set_shape({1, 0});
+            if (!m_npu_prompt_buckets) {
+                reset_language_state();
+                m_language.get_tensor("attention_mask").set_shape({1, 0});
+            }
             // A previous generate() that threw after tokenization skipped the cache_state.reset_state() at the end of
             // generate().
             m_inputs_embedder->get_cache_state().reset_state();
@@ -1015,6 +1041,29 @@ public:
     }
 
 private:
+    void prepare_npu_prompt_bucket(size_t prompt_len, const GenerationConfig& generation_config) {
+        const size_t max_new_tokens = generation_config.get_max_new_tokens(prompt_len);
+        const size_t min_response_len = utils::DEFAULT_NPU_MIN_RESPONSE_LEN;
+        const size_t extra_tokens = max_new_tokens > min_response_len ? max_new_tokens - min_response_len : 0;
+        const size_t required_capacity = prompt_len + std::min(extra_tokens, m_max_prompt_len - prompt_len);
+        constexpr std::array<size_t, 5> capacities{64, 128, 256, 512, utils::DEFAULT_NPU_MAX_PROMPT_LEN};
+        const size_t capacity = *std::lower_bound(capacities.begin(), capacities.end(), required_capacity);
+        auto& buckets = *m_npu_prompt_buckets;
+        auto request = buckets.requests.find(capacity);
+        if (request == buckets.requests.end()) {
+            auto properties = buckets.properties;
+            properties["MAX_PROMPT_LEN"] = static_cast<int>(capacity);
+            auto compiled = utils::compile_decoder_for_npu(buckets.model->clone(), properties, buckets.kv_pos).first;
+            const auto title = "VLM language model (prompt capacity " + std::to_string(capacity) + ")";
+            utils::print_compiled_model_properties(compiled, title.c_str());
+            request = buckets.requests.emplace(capacity, compiled.create_infer_request()).first;
+        } else {
+            request->second.reset_state();
+        }
+        m_language = request->second;
+        m_language.get_tensor("attention_mask").set_shape({1, 0});
+    }
+
     void reset_language_state() {
         if (m_adapter_controller) {
             // Preserve adapter-owned state variables
@@ -1094,6 +1143,9 @@ private:
                 "VLM pipeline on NPU may only process input embeddings up to ", m_max_prompt_len,
                 " tokens. ", inputs_embeds.get_shape().at(1), " is passed.\nSet the \"MAX_PROMPT_LEN\""
                 " config option to increase the limit.");
+            if (m_npu_prompt_buckets) {
+                prepare_npu_prompt_bucket(inputs_embeds.get_shape().at(1), generation_config);
+            }
         }
 
         utils::CacheState& cache_state = m_inputs_embedder->get_cache_state();

@@ -41,6 +41,10 @@ namespace ov {
 namespace genai {
 namespace utils {
 
+inline constexpr char NPU_PROMPT_BUCKETS[] = "GENAI_NPU_PROMPT_BUCKETS";
+inline constexpr uint32_t DEFAULT_NPU_MAX_PROMPT_LEN = 1024;
+inline constexpr uint32_t DEFAULT_NPU_MIN_RESPONSE_LEN = 128;
+
 // Variable template that checks if a type has begin() and end() member functions
 template<typename, typename = void>
 constexpr bool is_container = false;

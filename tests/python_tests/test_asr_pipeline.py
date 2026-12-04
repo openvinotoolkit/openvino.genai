@@ -1387,6 +1387,22 @@ def test_qwen3_asr_split_multi_chunk_audio(pipelines_fixture, device):
             assert result.perf_metrics.get_num_generated_tokens() == 8
 
 
+@pytest.mark.qwen3_asr_split_export
+@pytest.mark.skipif(**should_skip_npuw_tests())
+def test_qwen3_asr_split_npu_prompt_buckets():
+    model_path = qwen3_asr_split_model_path()
+    bucketed = ov_genai.ASRPipeline(model_path, "NPU")
+    fixed = ov_genai.ASRPipeline(model_path, "NPU", MAX_PROMPT_LEN=1024)
+    options = dict(language="English", max_new_tokens=4, ignore_eos=True)
+    for seconds in (1, 5, 15, 1):
+        audio = make_deterministic_audio(seconds * 16000)
+        expected = fixed.generate(audio, **options)
+        result = bucketed.generate(audio, **options)
+        assert result.texts == expected.texts
+        assert result.languages == expected.languages
+        assert result.perf_metrics.get_num_generated_tokens() == expected.perf_metrics.get_num_generated_tokens() == 4
+
+
 @pytest.mark.parametrize("model_id", ["openai/whisper-tiny", QWEN3_ASR_MODEL_ID])
 def test_attention_backend_without_paged_attention(model_id):
     _, path, _, _ = read_asr_model(
