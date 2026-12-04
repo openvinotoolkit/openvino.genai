@@ -94,8 +94,8 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
     request->set_num_validated_tokens(0);
     if (hidden_rows < window.context_rows) {
         // The rows no longer reach the committed positions because an earlier window did not run, and the
-        // draft cannot rebuild them. The draft request stops; the speculative step removes it, and the target
-        // continues the request without speculation.
+        // draft cannot rebuild them. The draft request stops and proposes nothing; the hook releases it at the next
+        // step result, and the target continues the request without speculation.
         GENAI_WARN("Request %llu: the DFlash draft could not run its window; continuing without speculative decoding.",
                    static_cast<unsigned long long>(request_id));
         request->set_generation_status(GenerationStatus::STOP);
@@ -106,7 +106,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
     if (window.context_rows > 0) {
         auto [roi_begin, roi_end] =
             utils::make_roi(target.hidden_states.get_shape(), 0, hidden_rows - window.context_rows, hidden_rows);
-        // The view is read by the next draft forward, before the next target inference overwrites it.
+        // The view keeps the owned step-result rows alive until the next draft forward reads them.
         m_model_runner->set_initial_hidden_state(request_id,
                                                  ov::Tensor(target.hidden_states, roi_begin, roi_end));
     }
