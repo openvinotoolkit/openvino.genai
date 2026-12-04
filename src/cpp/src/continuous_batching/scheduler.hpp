@@ -16,13 +16,13 @@
 #include <variant>
 #include <vector>
 
-#include "openvino/runtime/intel_gpu/properties.hpp"
-#include "openvino/genai/scheduler_config.hpp"
-#include "continuous_batching/cache/cache_orchestrator.hpp"
-#include "sequence_group.hpp"
-#include "continuous_batching/sparse_attention.hpp"
-#include "utils.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
+#include "continuous_batching/cache/cache_orchestrator.hpp"
+#include "continuous_batching/sparse_attention.hpp"
+#include "openvino/genai/scheduler_config.hpp"
+#include "openvino/runtime/intel_gpu/properties.hpp"
+#include "sequence_group.hpp"
+#include "utils.hpp"
 
 namespace ov::genai {
 namespace detail {
@@ -66,12 +66,12 @@ public:
     struct KVPagedAttentionGlobalData {
         KVPagedAttentionGlobalData() = default;
 
-        explicit KVPagedAttentionGlobalData(const SchedulerConfig& config) :
-            apply_sparse_attention_mask(config.use_sparse_attention && config.sparse_attention_config.mode == SparseAttentionMode::TRISHAPE),
-            xattention_block_size(config.sparse_attention_config.xattention_block_size),
-            xattention_stride(config.sparse_attention_config.xattention_stride),
-            adaptive_rkv_start_size(config.cache_eviction_config.get_start_size()) {
-        }
+        explicit KVPagedAttentionGlobalData(const SchedulerConfig& config)
+            : apply_sparse_attention_mask(config.use_sparse_attention &&
+                                          config.sparse_attention_config.mode == SparseAttentionMode::TRISHAPE),
+              xattention_block_size(config.sparse_attention_config.xattention_block_size),
+              xattention_stride(config.sparse_attention_config.xattention_stride),
+              adaptive_rkv_start_size(config.cache_eviction_config.get_start_size()) {}
 
         bool apply_sparse_attention_mask = false;
         size_t xattention_block_size = 0;
@@ -90,7 +90,7 @@ private:
     bool m_dynamic_memory_allocation = false;
     // Dynamic KV-cache allocation params
     size_t m_kv_blocks_initial_multiplier = 2;
-    const float m_cache_growth_num_tokens = 256; // Number of tokens by which KV-cache is increased
+    const float m_cache_growth_num_tokens = 256;  // Number of tokens by which KV-cache is increased
 
     size_t m_snapkv_window_size = 1;
     bool m_is_validation_mode_enabled = true;
@@ -114,8 +114,7 @@ private:
             }
         }
 
-        std::optional<GroupReservation> try_reserve_group(SequenceGroup::CPtr sequence_group,
-                                                          size_t num_blocks) {
+        std::optional<GroupReservation> try_reserve_group(SequenceGroup::CPtr sequence_group, size_t num_blocks) {
             GroupReservation group_reservation;
             try {
                 for (const auto& sequence : sequence_group->get_running_sequences()) {
@@ -130,8 +129,7 @@ private:
                                     "sequence ",
                                     seq_id);
                     group_reservation.sequence_ids.push_back(seq_id);
-                    auto [reservation_it, inserted] =
-                        m_reservations.emplace(seq_id, nullptr);
+                    auto [reservation_it, inserted] = m_reservations.emplace(seq_id, nullptr);
                     OPENVINO_ASSERT(inserted);
                     reservation_it->second = std::make_unique<CacheOrchestrator::LinearAttentionScratchLease>(
                         m_cache_orchestrator.prepare_linear_attention_scratch(seq_id, num_blocks));
@@ -239,7 +237,8 @@ public:
             m_kv_paged_attention_global_data = global_data;
         }
 
-        void set_sparse_attention_skipped_logical_blocks(uint64_t seq_id, const std::set<size_t>& skipped_logical_blocks) {
+        void set_sparse_attention_skipped_logical_blocks(uint64_t seq_id,
+                                                         const std::set<size_t>& skipped_logical_blocks) {
             KVPagedAttentionData& kv_data = m_kv_paged_attention_data[seq_id];
             kv_data.sparse_attention_skipped_logical_blocks = skipped_logical_blocks;
         }
@@ -265,13 +264,15 @@ public:
         const KVPagedAttentionData& get_kv_paged_attention_data(uint64_t seq_id) const {
             auto it = m_kv_paged_attention_data.find(seq_id);
             OPENVINO_ASSERT(it != m_kv_paged_attention_data.end(),
-                            "KV paged attention data was not scheduled for sequence ", seq_id);
+                            "KV paged attention data was not scheduled for sequence ",
+                            seq_id);
             return it->second;
         }
 
         const KVPagedAttentionGlobalData& get_kv_paged_attention_global_data() const {
             static const KVPagedAttentionGlobalData default_global_data;
-            return m_kv_paged_attention_global_data != nullptr ? *m_kv_paged_attention_global_data : default_global_data;
+            return m_kv_paged_attention_global_data != nullptr ? *m_kv_paged_attention_global_data
+                                                               : default_global_data;
         }
 
         bool has_score_aggregation_window(uint64_t seq_id) const {
@@ -281,7 +282,9 @@ public:
 
         size_t get_score_aggregation_window(uint64_t seq_id) const {
             const KVPagedAttentionData& kv_data = get_kv_paged_attention_data(seq_id);
-            OPENVINO_ASSERT(kv_data.has_score_aggregation_window, "Score aggregation window was not scheduled for sequence ", seq_id);
+            OPENVINO_ASSERT(kv_data.has_score_aggregation_window,
+                            "Score aggregation window was not scheduled for sequence ",
+                            seq_id);
             return kv_data.score_aggregation_window;
         }
 
@@ -319,19 +322,23 @@ public:
         const LinearAttentionPagingData& get_linear_attention_paging_data(uint64_t seq_id) const {
             auto it = m_linear_attention_paging_data.find(seq_id);
             OPENVINO_ASSERT(it != m_linear_attention_paging_data.end(),
-                            "Linear attention paging data was not scheduled for sequence ", seq_id);
+                            "Linear attention paging data was not scheduled for sequence ",
+                            seq_id);
             return it->second;
         }
     };
 
-    ContinuousBatchingScheduler(std::shared_ptr<CacheOrchestrator> cache_orchestrator, const SchedulerConfig & config = {}, bool can_use_partial_preemption = true, size_t snapkv_window_size = 1, bool is_validation_mode_enabled = true) :
-        m_can_use_partial_preemption(can_use_partial_preemption),
-        m_config(config),
-        m_kv_paged_attention_global_data(std::make_shared<const KVPagedAttentionGlobalData>(config)),
-        m_cache_orchestrator(std::move(cache_orchestrator)),
-        m_snapkv_window_size(snapkv_window_size),
-        m_is_validation_mode_enabled(is_validation_mode_enabled) {
-    }
+    ContinuousBatchingScheduler(std::shared_ptr<CacheOrchestrator> cache_orchestrator,
+                                const SchedulerConfig& config = {},
+                                bool can_use_partial_preemption = true,
+                                size_t snapkv_window_size = 1,
+                                bool is_validation_mode_enabled = true)
+        : m_can_use_partial_preemption(can_use_partial_preemption),
+          m_config(config),
+          m_kv_paged_attention_global_data(std::make_shared<const KVPagedAttentionGlobalData>(config)),
+          m_cache_orchestrator(std::move(cache_orchestrator)),
+          m_snapkv_window_size(snapkv_window_size),
+          m_is_validation_mode_enabled(is_validation_mode_enabled) {}
 
     void release() {
         m_cache_orchestrator.reset();
@@ -361,22 +368,35 @@ public:
         if (m_config.dynamic_split_fuse) {
             // deepspeed-mii case
             // generation phase is always scheduled first
-            _schedule_generate_phase_dynamic_split_fuse(
-                sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
+            size_t scheduled_running_seqs = 0;
+            _schedule_generate_phase_dynamic_split_fuse(sequence_groups,
+                                                        scheduler_output,
+                                                        typed_block_copy_map,
+                                                        linear_attention_reservations,
+                                                        scheduled_running_seqs);
             // some tokens from generation prompt are also scheduled
-            _schedule_prompt_phase_dynamic_split_fuse(
-                sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
+            _schedule_prompt_phase_dynamic_split_fuse(sequence_groups,
+                                                      scheduler_output,
+                                                      typed_block_copy_map,
+                                                      linear_attention_reservations,
+                                                      scheduled_running_seqs);
         } else {
             // vLLM case
             // schedule prompt phase using whole prompt's input_ids
 
-            _schedule_prompt_phase_vllm(
-                sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
+            _schedule_prompt_phase_vllm(sequence_groups,
+                                        scheduler_output,
+                                        typed_block_copy_map,
+                                        linear_attention_reservations);
 
+            size_t scheduled_running_seqs = 0;
             if (!scheduler_output.is_prompt) {
                 // prompt sequences are not scheduler => scheduler generation phase by dynamic_split_fuse implementation
-                _schedule_generate_phase_dynamic_split_fuse(
-                    sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
+                _schedule_generate_phase_dynamic_split_fuse(sequence_groups,
+                                                            scheduler_output,
+                                                            typed_block_copy_map,
+                                                            linear_attention_reservations,
+                                                            scheduled_running_seqs);
             }
         }
 
@@ -434,7 +454,8 @@ public:
 
     /// @brief Validates that a stated pool ceiling can hold all committed rows and one scratch window.
     /// @param num_live_sequences All live sequences, including non-verifying ones. Do not clamp this
-    ///        to max_num_seqs; dynamic_split_fuse does not enforce that limit.
+    ///        to max_num_seqs; dynamic_split_fuse enforces max_num_seqs when it is greater than zero
+    ///        for one scheduling pass, not for all live sequences.
     /// @param window_rows Rows one verification window borrows, 1 + num_assistant_tokens.
     void check_linear_attention_borrow_pool_floor(size_t num_live_sequences, size_t window_rows) {
         if (!m_cache_orchestrator->has_linear_attention_cache()) {
@@ -451,17 +472,25 @@ public:
         const size_t prefix_headroom_rows = m_config.enable_prefix_caching ? 1 : 0;
         const size_t required_rows = num_live_sequences + window_rows + prefix_headroom_rows;
         OPENVINO_ASSERT(ceiling_rows >= required_rows,
-                        "The borrowed speculative linear-attention window needs ", num_live_sequences,
-                        " committed recurrent-state rows (one per concurrently live sequence) plus ", window_rows,
-                        " borrowed scratch rows (1 + num_assistant_tokens) plus ", prefix_headroom_rows,
+                        "The borrowed speculative linear-attention window needs ",
+                        num_live_sequences,
+                        " committed recurrent-state rows (one per concurrently live sequence) plus ",
+                        window_rows,
+                        " borrowed scratch rows (1 + num_assistant_tokens) plus ",
+                        prefix_headroom_rows,
                         " prefix continuation headroom rows coexisting in the shared pool, i.e. ",
-                        required_rows, " rows, but num_linear_attention_blocks caps the whole pool at ",
-                        ceiling_rows, " rows, so admission alone would fill it and every verification window "
+                        required_rows,
+                        " rows, but num_linear_attention_blocks caps the whole pool at ",
+                        ceiling_rows,
+                        " rows, so admission alone would fill it and every verification window "
                         "would be deferred forever and its request dropped out of memory; raise "
-                        "num_linear_attention_blocks to at least ", required_rows,
-                        ", or submit at most ", ceiling_rows > window_rows ? ceiling_rows - window_rows : 0,
+                        "num_linear_attention_blocks to at least ",
+                        required_rows,
+                        ", or submit at most ",
+                        ceiling_rows > window_rows ? ceiling_rows - window_rows : 0,
                         " concurrent requests, or lower num_assistant_tokens to at most ",
-                        ceiling_rows > num_live_sequences + 1 ? ceiling_rows - num_live_sequences - 1 : 0, ".");
+                        ceiling_rows > num_live_sequences + 1 ? ceiling_rows - num_live_sequences - 1 : 0,
+                        ".");
     }
 
     size_t get_num_kv_logical_blocks(SequenceGroup::CPtr seq_group) const {
@@ -493,9 +522,7 @@ public:
         return m_config;
     }
 
-    void publish_completed_blocks(const Sequence::Ptr& sequence,
-                                  size_t processed_before,
-                                  size_t processed_after) {
+    void publish_completed_blocks(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
         m_cache_orchestrator->publish_completed_blocks(sequence, processed_before, processed_after);
     }
 
@@ -508,12 +535,15 @@ public:
         return m_cache_orchestrator->can_reserve_linear_attention_temporary_blocks(seq_id, num_blocks);
     }
 
-    void free_blocks_from_sequence(size_t seq_id, const std::vector<std::set<size_t>>& per_layer_logical_block_indices_to_free, CacheType cache_type) {
+    void free_blocks_from_sequence(size_t seq_id,
+                                   const std::vector<std::set<size_t>>& per_layer_logical_block_indices_to_free,
+                                   CacheType cache_type) {
         m_cache_orchestrator->free_blocks_from_sequence(seq_id, per_layer_logical_block_indices_to_free, cache_type);
     }
 
     void clear_cache() {
-        OPENVINO_ASSERT(m_config.enable_prefix_caching == false, "Cache should not be cleared if prefix caching is enabled.");
+        OPENVINO_ASSERT(m_config.enable_prefix_caching == false,
+                        "Cache should not be cleared if prefix caching is enabled.");
         m_cache_orchestrator->clear();
     }
 
@@ -544,14 +574,14 @@ private:
         return num_running;
     }
 
-
     bool _preempt_by_recompute(SequenceGroup::Ptr victim, SequenceGroup::CPtr target) {
         size_t processed_tokens = victim->get_num_processed_tokens();
         size_t prev_blocks_count = m_cache_orchestrator->num_free_blocks();
         size_t preempted_tokens = 0;
         bool was_evicted_from = (victim->get_num_evicted_tokens() != 0);
 
-        if (!m_cache_orchestrator->can_partially_preempt(victim, target) || !m_can_use_partial_preemption || was_evicted_from) {
+        if (!m_cache_orchestrator->can_partially_preempt(victim, target) || !m_can_use_partial_preemption ||
+            was_evicted_from) {
             auto sequences = victim->get_not_finished_sequences();
             for (size_t s = 0; s < sequences.size(); ++s) {
                 auto seq_id = sequences[s]->get_id();
@@ -567,8 +597,7 @@ private:
 
         if (victim->get_sampling_parameters().is_beam_search()) {
             preempted_tokens = m_cache_orchestrator->free_partially_beam_search_group_for_target(victim, target);
-        }
-        else {
+        } else {
             preempted_tokens = m_cache_orchestrator->free_group_partially_for_target(victim, target);
         }
 
@@ -578,7 +607,7 @@ private:
         if (!m_config.dynamic_split_fuse && processed_tokens - preempted_tokens < victim->get_prompt_len()) {
             // preempt prompt fully to not leave partially generated prompt
             preempted_tokens = processed_tokens;
-            for (auto sequence: victim->get_not_finished_sequences()) {
+            for (auto sequence : victim->get_not_finished_sequences()) {
                 auto seq_id = sequence->get_id();
                 if (m_cache_orchestrator->has_block_table(seq_id)) {
                     free_sequence(seq_id);
@@ -590,8 +619,8 @@ private:
         return m_cache_orchestrator->num_free_blocks() > prev_blocks_count;
     }
 
-    std::optional<size_t> _get_low_priority_sequence_group_id(
-        const std::vector<SequenceGroup::Ptr>& sequence_groups, size_t sequence_group_id) {
+    std::optional<size_t> _get_low_priority_sequence_group_id(const std::vector<SequenceGroup::Ptr>& sequence_groups,
+                                                              size_t sequence_group_id) {
         for (size_t group_idx = sequence_groups.size(); group_idx > sequence_group_id + 1;) {
             --group_idx;
             const SequenceGroup::Ptr& sequence_group = sequence_groups[group_idx];
@@ -612,12 +641,13 @@ private:
         // check whether current sequence requires a new slot / block
         while (!m_cache_orchestrator->can_append_slots(sequence_group)) {
             // let's run a sequence for eviction
-            const auto evicted_sequence_group_id = _get_low_priority_sequence_group_id(sequence_groups, sequence_group_id);
+            const auto evicted_sequence_group_id =
+                _get_low_priority_sequence_group_id(sequence_groups, sequence_group_id);
 
             if (!evicted_sequence_group_id) {
                 break;
             }
-            if (!_preempt_by_recompute(sequence_groups[*evicted_sequence_group_id], sequence_group)){
+            if (!_preempt_by_recompute(sequence_groups[*evicted_sequence_group_id], sequence_group)) {
                 break;
             }
         }
@@ -635,15 +665,26 @@ private:
         }
         const size_t validation_window = num_candidates + 1;
         const size_t num_running_seqs = sequence_group->num_running_seqs();
-        OPENVINO_ASSERT(m_config.max_num_batched_tokens >= validation_window * num_running_seqs,
-                        "max_num_batched_tokens (", m_config.max_num_batched_tokens,
-                        ") is too small to ever schedule the speculative validation windows of ", num_running_seqs,
-                        " running sequences of ", validation_window, " tokens each (1 base + ", num_candidates,
-                        " candidates) for sequence group ", sequence_group->get_request_id(),
-                        "; increase max_num_batched_tokens to at least (num_assistant_tokens + 1) * num_return_sequences");
+        OPENVINO_ASSERT(
+            m_config.max_num_batched_tokens >= validation_window * num_running_seqs,
+            "max_num_batched_tokens (",
+            m_config.max_num_batched_tokens,
+            ") is too small to ever schedule the speculative validation windows of ",
+            num_running_seqs,
+            " running sequences of ",
+            validation_window,
+            " tokens each (1 base + ",
+            num_candidates,
+            " candidates) for sequence group ",
+            sequence_group->get_request_id(),
+            "; increase max_num_batched_tokens to at least (num_assistant_tokens + 1) * num_return_sequences");
         OPENVINO_ASSERT(num_available_tokens >= validation_window,
-                        "Sequence group ", sequence_group->get_request_id(), " has ", num_available_tokens,
-                        " tokens to schedule, fewer than its validation window of ", validation_window);
+                        "Sequence group ",
+                        sequence_group->get_request_id(),
+                        " has ",
+                        num_available_tokens,
+                        " tokens to schedule, fewer than its validation window of ",
+                        validation_window);
         return std::min(num_scheduled_tokens, num_available_tokens - validation_window);
     }
 
@@ -651,7 +692,8 @@ private:
         std::vector<SequenceGroup::Ptr>& sequence_groups,
         Output& scheduler_output,
         std::map<CacheType, std::map<size_t, std::list<size_t>>>& typed_block_copy_map,
-        LinearAttentionReservationTransaction& linear_attention_reservations) {
+        LinearAttentionReservationTransaction& linear_attention_reservations,
+        size_t& scheduled_running_seqs) {
         // in the current method we need to balance multiple prompts (or parts of prompts) between
         // available amount of tokens in megabatch
         // Considerations:
@@ -662,14 +704,19 @@ private:
 
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
-            if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
+            if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() &&
+                !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);
+                if (m_config.max_num_seqs > 0 && scheduled_running_seqs + num_running_seqs > m_config.max_num_seqs) {
+                    break;
+                }
                 Sequence::Ptr sequence = (*sequence_group)[0];
                 uint64_t seq_id = sequence->get_id();
 
-                size_t num_tokens_in_megabatch = m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
+                size_t num_tokens_in_megabatch =
+                    m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
                 size_t num_available_tokens = sequence_group->get_num_available_tokens_for_batching();
 
                 // apply megabatch limitations
@@ -691,16 +738,21 @@ private:
                         break;
                     }
                 }
-                num_scheduled_tokens = std::min(num_scheduled_tokens, m_cache_orchestrator->available_token_slots(sequence_group));
-                num_scheduled_tokens = _fit_validation_window(sequence_group, num_available_tokens, num_scheduled_tokens);
+                num_scheduled_tokens =
+                    std::min(num_scheduled_tokens, m_cache_orchestrator->available_token_slots(sequence_group));
+                num_scheduled_tokens =
+                    _fit_validation_window(sequence_group, num_available_tokens, num_scheduled_tokens);
 
                 if (num_scheduled_tokens > 0) {
                     // allocate KV blocks if required
-                    auto per_type_copy_map = m_cache_orchestrator->allocate_tokens(
-                        sequence, sequence_group, num_scheduled_tokens, sequence_group->get_prompt_len());
+                    auto per_type_copy_map = m_cache_orchestrator->allocate_tokens(sequence,
+                                                                                   sequence_group,
+                                                                                   num_scheduled_tokens,
+                                                                                   sequence_group->get_prompt_len());
                     merge_block_copy_maps(typed_block_copy_map, per_type_copy_map);
                     // and schedule tokens
                     sequence_group->schedule_tokens(num_scheduled_tokens);
+                    scheduled_running_seqs += num_running_seqs;
 
                     // add information to scheduler_output
                     {
@@ -714,14 +766,15 @@ private:
                                 _classify_linear_attention_paging(sequence_group,
                                                                   detail::LinearAttentionPagingStep::PREFILL);
                             const auto& la_blocks = m_cache_orchestrator->get_linear_attention_block_table(seq_id);
-                            const size_t la_block_logical_start = m_cache_orchestrator->get_linear_attention_block_table_logical_start(seq_id);
+                            const size_t la_block_logical_start =
+                                m_cache_orchestrator->get_linear_attention_block_table_logical_start(seq_id);
                             _publish_linear_attention_paging_data(scheduler_output,
-                                                                 sequence_group,
-                                                                 seq_id,
-                                                                 linear_attention_mode,
-                                                                 la_blocks,
-                                                                 la_block_logical_start,
-                                                                 linear_attention_reservations);
+                                                                  sequence_group,
+                                                                  seq_id,
+                                                                  linear_attention_mode,
+                                                                  la_blocks,
+                                                                  la_block_logical_start,
+                                                                  linear_attention_reservations);
                         }
                     }
                 }
@@ -733,22 +786,32 @@ private:
         }
     }
 
-    void _schedule_generate_phase_dynamic_split_fuse(const std::vector<SequenceGroup::Ptr>& sequence_groups,
-                                                     Output& scheduler_output,
-                                                     std::map<CacheType, std::map<size_t, std::list<size_t>>>& typed_block_copy_map,
-                                                     LinearAttentionReservationTransaction& linear_attention_reservations) {
+    void _schedule_generate_phase_dynamic_split_fuse(
+        const std::vector<SequenceGroup::Ptr>& sequence_groups,
+        Output& scheduler_output,
+        std::map<CacheType, std::map<size_t, std::list<size_t>>>& typed_block_copy_map,
+        LinearAttentionReservationTransaction& linear_attention_reservations,
+        size_t& scheduled_running_seqs) {
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
+            if (m_config.max_num_seqs > 0 && scheduled_running_seqs >= m_config.max_num_seqs) {
+                break;
+            }
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             // Note, that can_generate_tokens will mix preempted sequence groups
             // and real generate ones
             // Question: do we need to schedule preempted first as it's done in vLLM?
             // Answer: preempted sequences have low priority, so they should be after "running" ones. So, here we
             //         keep latencies for sequence groups of high priority
-            if (sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
+            if (sequence_group->can_generate_tokens() && !sequence_group->is_waiting() &&
+                !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
                 OPENVINO_ASSERT(!sequence_group->has_finished());
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 OPENVINO_ASSERT(num_running_seqs);
-                size_t num_tokens_in_megabatch = m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
+                if (m_config.max_num_seqs > 0 && scheduled_running_seqs + num_running_seqs > m_config.max_num_seqs) {
+                    continue;
+                }
+                size_t num_tokens_in_megabatch =
+                    m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
                 size_t available_tokens_per_seq_in_megabatch = num_tokens_in_megabatch / num_running_seqs;
 
                 // we cannot schedule even a single token per each sequence in a group
@@ -761,24 +824,28 @@ private:
 
                 const std::optional<detail::LinearAttentionPagingMode> linear_attention_mode =
                     m_cache_orchestrator->has_linear_attention_cache()
-                        ? std::make_optional(_classify_linear_attention_paging(
-                              sequence_group,
-                              detail::LinearAttentionPagingStep::DECODE))
+                        ? std::make_optional(
+                              _classify_linear_attention_paging(sequence_group,
+                                                                detail::LinearAttentionPagingStep::DECODE))
                         : std::nullopt;
                 std::optional<LinearAttentionReservationTransaction::GroupReservation>
                     linear_attention_group_reservation;
 
                 // Speculative LA paging runs the whole validation window in one step, with no rows before it.
                 const bool is_speculative_linear_attention_window =
-                    linear_attention_mode &&
-                    linear_attention_mode->step() == detail::LinearAttentionPagingStep::VERIFY;
+                    linear_attention_mode && linear_attention_mode->step() == detail::LinearAttentionPagingStep::VERIFY;
                 if (is_speculative_linear_attention_window) {
                     const size_t validation_window = sequence_group->get_num_tokens_to_validate() + 1;
                     OPENVINO_ASSERT(num_available_tokens_per_seq == validation_window,
                                     "Speculative linear-attention validation window must be scheduled atomically as ",
-                                    validation_window, " tokens (1 base + ", sequence_group->get_num_tokens_to_validate(),
-                                    " candidates) for sequence group ", sequence_group->get_request_id(), ", but ",
-                                    num_available_tokens_per_seq, " tokens are pending; recompute/eviction of a validating "
+                                    validation_window,
+                                    " tokens (1 base + ",
+                                    sequence_group->get_num_tokens_to_validate(),
+                                    " candidates) for sequence group ",
+                                    sequence_group->get_request_id(),
+                                    ", but ",
+                                    num_available_tokens_per_seq,
+                                    " tokens are pending; recompute/eviction of a validating "
                                     "sequence is not supported with linear-attention speculative decoding");
                 }
 
@@ -817,7 +884,9 @@ private:
                 }
 
                 // allocate new slots
-                std::map<CacheType, std::map<size_t, std::list<size_t>>> per_type_copy_map = m_cache_orchestrator->append_slots(sequence_group);
+                std::map<CacheType, std::map<size_t, std::list<size_t>>> per_type_copy_map =
+                    m_cache_orchestrator->append_slots(sequence_group);
+                scheduled_running_seqs += num_running_seqs;
 
                 // add information to scheduler_output
                 {
@@ -826,7 +895,7 @@ private:
                     scheduler_output.m_total_num_scheduled_tokens += num_scheduled_tokens_per_seq * num_running_seqs;
 
                     std::vector<Sequence::Ptr> running_seqs = sequence_group->get_running_sequences();
-                    for (const auto & seq : sequence_group->get_running_sequences()) {
+                    for (const auto& seq : sequence_group->get_running_sequences()) {
                         size_t seq_id = seq->get_id();
                         // block tables for each running sequence within a group
                         _set_kv_paged_attention_data(scheduler_output, sequence_group, seq_id);
@@ -839,14 +908,15 @@ private:
                         for (const auto& seq : sequence_group->get_running_sequences()) {
                             size_t sid = seq->get_id();
                             const auto& la_blocks = m_cache_orchestrator->get_linear_attention_block_table(sid);
-                            const size_t la_block_logical_start = m_cache_orchestrator->get_linear_attention_block_table_logical_start(sid);
+                            const size_t la_block_logical_start =
+                                m_cache_orchestrator->get_linear_attention_block_table_logical_start(sid);
                             _publish_linear_attention_paging_data(scheduler_output,
-                                                                 sequence_group,
-                                                                 sid,
-                                                                 *linear_attention_mode,
-                                                                 la_blocks,
-                                                                 la_block_logical_start,
-                                                                 linear_attention_reservations);
+                                                                  sequence_group,
+                                                                  sid,
+                                                                  *linear_attention_mode,
+                                                                  la_blocks,
+                                                                  la_block_logical_start,
+                                                                  linear_attention_reservations);
                         }
                     }
                 }
@@ -854,44 +924,61 @@ private:
                 // if we added maximum amount of tokens to compute
                 if (scheduler_output.m_total_num_scheduled_tokens == m_config.max_num_batched_tokens)
                     break;
+                if (m_config.max_num_seqs > 0 && scheduled_running_seqs >= m_config.max_num_seqs)
+                    break;
             }
         }
     }
 
-    void _schedule_prompt_phase_vllm(
-        std::vector<SequenceGroup::Ptr>& sequence_groups,
-        Output& scheduler_output,
-        std::map<CacheType, std::map<size_t, std::list<size_t>>>& typed_block_copy_map,
-        LinearAttentionReservationTransaction& linear_attention_reservations) {
+    void _schedule_prompt_phase_vllm(std::vector<SequenceGroup::Ptr>& sequence_groups,
+                                     Output& scheduler_output,
+                                     std::map<CacheType, std::map<size_t, std::list<size_t>>>& typed_block_copy_map,
+                                     LinearAttentionReservationTransaction& linear_attention_reservations) {
         // Current scheduling method schedules prompts only in a manner similar to vLLM:
         // - Limits max batch size by:
         //   - max_num_seqs (256 in vLLM's defaults)
         //   - max_num_batched_tokens (max_model_length (and at least 2048) in vLLM's defaults)
 
         OPENVINO_ASSERT(!m_config.dynamic_split_fuse, "Internal error: we are in vLLM scheduling");
-        OPENVINO_ASSERT(m_config.max_num_seqs <= m_config.max_num_batched_tokens, "Max num batched tokens (", m_config.max_num_batched_tokens,
-            ") must be greater or equal to max num sequences (", m_config.max_num_seqs, ")");
-        OPENVINO_ASSERT(scheduler_output.m_scheduled_sequence_groups_ids.empty(), "Internal error: in vLLM scheduling, prompt phase is always first one");
+        OPENVINO_ASSERT(m_config.max_num_seqs <= m_config.max_num_batched_tokens,
+                        "Max num batched tokens (",
+                        m_config.max_num_batched_tokens,
+                        ") must be greater or equal to max num sequences (",
+                        m_config.max_num_seqs,
+                        ")");
+        OPENVINO_ASSERT(scheduler_output.m_scheduled_sequence_groups_ids.empty(),
+                        "Internal error: in vLLM scheduling, prompt phase is always first one");
 
-        // TODO: it currently does not handle beam search, where beam width should contribute to total number of "num running sequences"
+        // TODO: it currently does not handle beam search, where beam width should contribute to total number of "num
+        // running sequences"
         size_t num_running_sequence_groups = _num_running_sequence_groups(sequence_groups);
 
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
-            const bool recompute_evicted_sequences = sequence_group->get_num_processed_tokens() == 0 && !m_can_use_partial_preemption;
-            if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
+            const bool recompute_evicted_sequences =
+                sequence_group->get_num_processed_tokens() == 0 && !m_can_use_partial_preemption;
+            if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) &&
+                !sequence_group->is_waiting() && !sequence_group->handle_stopped() &&
+                !sequence_group->handle_cancelled()) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);
-                // here we also assume that sequence must be scheduler in a single shot and has no already generated context
+                // here we also assume that sequence must be scheduler in a single shot and has no already generated
+                // context
                 if (!m_config.enable_prefix_caching)
                     OPENVINO_ASSERT(sequence_group->get_context_len() == 0);
-                size_t num_available_tokens_in_megabatch = m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
+                size_t num_available_tokens_in_megabatch =
+                    m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
                 size_t sequence_len = sequence_group->get_num_available_tokens_for_batching();
 
                 // TODO: better handling
                 // e.g. return status that sequence is ignored and cannot be processed by current scheduling algorithm
-                OPENVINO_ASSERT(m_config.max_num_batched_tokens >= sequence_len, "Sequence length (", sequence_len, ") is longer than max number of tokens in batch (", m_config.max_num_batched_tokens, ")");
+                OPENVINO_ASSERT(m_config.max_num_batched_tokens >= sequence_len,
+                                "Sequence length (",
+                                sequence_len,
+                                ") is longer than max number of tokens in batch (",
+                                m_config.max_num_batched_tokens,
+                                ")");
 
                 // if we limited by max_num_seqs condition
                 if (num_running_sequence_groups >= m_config.max_num_seqs)
@@ -902,7 +989,7 @@ private:
                     break;
 
                 // apply KV cache limitations
-                while (!m_cache_orchestrator->can_allocate_tokens(sequence_group, sequence_len)){
+                while (!m_cache_orchestrator->can_allocate_tokens(sequence_group, sequence_len)) {
                     if (!_try_increase_cache(sequence_group, sequence_len)) {
                         break;
                     }
@@ -932,14 +1019,15 @@ private:
                                 _classify_linear_attention_paging(sequence_group,
                                                                   detail::LinearAttentionPagingStep::PREFILL);
                             const auto& la_blocks = m_cache_orchestrator->get_linear_attention_block_table(seq_id);
-                            const size_t la_block_logical_start = m_cache_orchestrator->get_linear_attention_block_table_logical_start(seq_id);
+                            const size_t la_block_logical_start =
+                                m_cache_orchestrator->get_linear_attention_block_table_logical_start(seq_id);
                             _publish_linear_attention_paging_data(scheduler_output,
-                                                                 sequence_group,
-                                                                 seq_id,
-                                                                 linear_attention_mode,
-                                                                 la_blocks,
-                                                                 la_block_logical_start,
-                                                                 linear_attention_reservations);
+                                                                  sequence_group,
+                                                                  seq_id,
+                                                                  linear_attention_mode,
+                                                                  la_blocks,
+                                                                  la_block_logical_start,
+                                                                  linear_attention_reservations);
                         }
                     }
 
@@ -962,15 +1050,16 @@ private:
     // sized to each group's expected total length. Also accumulates the total concurrent sequence
     // count (for fixed-size-per-sequence pools).
     std::vector<std::pair<size_t, size_t>> _build_sequence_token_targets(
-            const std::vector<SequenceGroup::Ptr>& sequence_groups,
-            size_t& total_concurrent_seqs) {
+        const std::vector<SequenceGroup::Ptr>& sequence_groups,
+        size_t& total_concurrent_seqs) {
         std::vector<std::pair<size_t, size_t>> sequence_token_targets;
         sequence_token_targets.reserve(sequence_groups.size());
         total_concurrent_seqs = 0;
         for (size_t idx = 0; idx < sequence_groups.size(); idx++) {
             size_t seq_length = sequence_groups[idx]->get_prompt_len() * m_kv_blocks_initial_multiplier;
             const auto& gen_config = sequence_groups[idx]->get_sampling_parameters();
-            seq_length = std::min(seq_length, sequence_groups[idx]->get_prompt_len() + sequence_groups[idx]->get_max_new_tokens());
+            seq_length = std::min(seq_length,
+                                  sequence_groups[idx]->get_prompt_len() + sequence_groups[idx]->get_max_new_tokens());
             size_t concurrent_seqs = 1;
             if (gen_config.is_beam_search()) {
                 concurrent_seqs = gen_config.num_beams;
@@ -1013,8 +1102,10 @@ private:
 
         // Only (re)reserve when a prompt-phase sequence is entering this round; pure generation
         // steps need no capacity change.
-        const bool has_pending_prompt = std::any_of(sequence_groups.begin(), sequence_groups.end(),
-            [&](const SequenceGroup::Ptr& sg) { return is_active(sg) && !sg->can_generate_tokens(); });
+        const bool has_pending_prompt =
+            std::any_of(sequence_groups.begin(), sequence_groups.end(), [&](const SequenceGroup::Ptr& sg) {
+                return is_active(sg) && !sg->can_generate_tokens();
+            });
         if (!has_pending_prompt) {
             return;
         }
@@ -1072,9 +1163,9 @@ private:
         if (device.find("GPU") == std::string::npos) {
             grew_capacity = m_cache_orchestrator->grow_capacity_by_tokens(growth_tokens) || grew_capacity;
         } else {
-            const size_t available_gpu_memory = utils::get_available_gpu_memory(
-                m_cache_orchestrator->get_device(),
-                m_cache_orchestrator->get_num_cache_tensors());
+            const size_t available_gpu_memory =
+                utils::get_available_gpu_memory(m_cache_orchestrator->get_device(),
+                                                m_cache_orchestrator->get_num_cache_tensors());
             size_t required_memory = m_cache_orchestrator->memory_cost_for_additional_tokens(growth_tokens);
             if (required_memory <= available_gpu_memory) {
                 grew_capacity = m_cache_orchestrator->grow_capacity_by_tokens(growth_tokens) || grew_capacity;
@@ -1108,7 +1199,8 @@ private:
               latest_row_index(latest_row),
               reserved_block_indices(std::move(reserved_blocks)) {
             OPENVINO_ASSERT(!reserved_block_indices.empty(),
-                            "Speculative linear-attention plan requires reserved rows for sequence ", seq_id);
+                            "Speculative linear-attention plan requires reserved rows for sequence ",
+                            seq_id);
         }
 
         uint64_t seq_id;
@@ -1130,12 +1222,10 @@ private:
         size_t write_block_table_end;
     };
 
-    using LinearAttentionPagingPlan = std::variant<NonSpeculativeLinearAttentionPlan,
-                                                   SpeculativeLinearAttentionPlan,
-                                                   PrefixLinearAttentionPlan>;
+    using LinearAttentionPagingPlan =
+        std::variant<NonSpeculativeLinearAttentionPlan, SpeculativeLinearAttentionPlan, PrefixLinearAttentionPlan>;
 
-    void _validate_linear_attention_paging_modes(
-        const std::vector<SequenceGroup::Ptr>& sequence_groups) const {
+    void _validate_linear_attention_paging_modes(const std::vector<SequenceGroup::Ptr>& sequence_groups) const {
         if (!m_cache_orchestrator->has_linear_attention_cache()) {
             return;
         }
@@ -1147,9 +1237,10 @@ private:
             if (mode.history() == detail::LinearAttentionPagingHistory::PREFIX_CHECKPOINTS &&
                 mode.step() == detail::LinearAttentionPagingStep::VERIFY) {
                 const auto& params = sequence_group->get_sampling_parameters();
-                OPENVINO_ASSERT(params.is_greedy_decoding() && params.num_return_sequences == 1 &&
-                                    params.assistant_confidence_threshold == 0.f,
-                                "Prefix linear-attention verification requires one greedy sequence and a static window");
+                OPENVINO_ASSERT(
+                    params.is_greedy_decoding() && params.num_return_sequences == 1 &&
+                        params.assistant_confidence_threshold == 0.f,
+                    "Prefix linear-attention verification requires one greedy sequence and a static window");
             }
         }
     }
@@ -1158,84 +1249,90 @@ private:
         SequenceGroup::CPtr sequence_group,
         detail::LinearAttentionPagingStep current_step) const {
         const size_t num_tokens_to_validate = sequence_group->get_num_tokens_to_validate();
-        const auto history = m_config.enable_prefix_caching
-                                 ? detail::LinearAttentionPagingHistory::PREFIX_CHECKPOINTS
-                                 : detail::LinearAttentionPagingHistory::LIVE_ONLY;
-        const auto step = m_is_validation_mode_enabled &&
-                      current_step != detail::LinearAttentionPagingStep::PREFILL && num_tokens_to_validate > 0
+        const auto history = m_config.enable_prefix_caching ? detail::LinearAttentionPagingHistory::PREFIX_CHECKPOINTS
+                                                            : detail::LinearAttentionPagingHistory::LIVE_ONLY;
+        const auto step = m_is_validation_mode_enabled && current_step != detail::LinearAttentionPagingStep::PREFILL &&
+                                  num_tokens_to_validate > 0
                               ? detail::LinearAttentionPagingStep::VERIFY
                               : current_step;
         return {history, step};
     }
 
-    static void assert_linear_attention_row_is_exclusive(uint64_t seq_id,
-                                                         const CacheBlock::Ptr& block) {
+    static void assert_linear_attention_row_is_exclusive(uint64_t seq_id, const CacheBlock::Ptr& block) {
         OPENVINO_ASSERT(!block->copy_on_write(),
-                        "Linear-attention sequence ", seq_id,
-                        " cannot publish shared row ", block->get_index(),
+                        "Linear-attention sequence ",
+                        seq_id,
+                        " cannot publish shared row ",
+                        block->get_index(),
                         " for writing; cache row copy-on-write is required before constructing paging data");
     }
 
-    static std::array<size_t, 3> get_prefix_linear_attention_block_range(
-        uint64_t seq_id,
-        size_t num_processed_tokens,
-        size_t num_scheduled_tokens,
-        size_t cache_interval,
-        size_t block_table_logical_start,
-        size_t block_table_size) {
-        const size_t read_block_position =
-            num_processed_tokens == 0 ? 0 : (num_processed_tokens - 1) / cache_interval;
+    static std::array<size_t, 3> get_prefix_linear_attention_block_range(uint64_t seq_id,
+                                                                         size_t num_processed_tokens,
+                                                                         size_t num_scheduled_tokens,
+                                                                         size_t cache_interval,
+                                                                         size_t block_table_logical_start,
+                                                                         size_t block_table_size) {
+        const size_t read_block_position = num_processed_tokens == 0 ? 0 : (num_processed_tokens - 1) / cache_interval;
         const size_t write_block_begin = num_processed_tokens / cache_interval;
         const size_t write_blocks_count =
-            (num_processed_tokens % cache_interval + num_scheduled_tokens + cache_interval - 1) /
-            cache_interval;
+            (num_processed_tokens % cache_interval + num_scheduled_tokens + cache_interval - 1) / cache_interval;
         OPENVINO_ASSERT(read_block_position >= block_table_logical_start,
-                        "Linear attention read block precedes restored block table for sequence ", seq_id,
-                        ": read position ", read_block_position, ", table starts at ",
+                        "Linear attention read block precedes restored block table for sequence ",
+                        seq_id,
+                        ": read position ",
+                        read_block_position,
+                        ", table starts at ",
                         block_table_logical_start);
         OPENVINO_ASSERT(write_block_begin >= block_table_logical_start,
-                        "Linear attention write blocks precede restored block table for sequence ", seq_id,
-                        ": write position ", write_block_begin, ", table starts at ",
+                        "Linear attention write blocks precede restored block table for sequence ",
+                        seq_id,
+                        ": write position ",
+                        write_block_begin,
+                        ", table starts at ",
                         block_table_logical_start);
         const size_t read_block_table_position = read_block_position - block_table_logical_start;
         const size_t write_block_table_begin = write_block_begin - block_table_logical_start;
         const size_t write_block_table_end = write_block_table_begin + write_blocks_count;
         OPENVINO_ASSERT(write_block_table_end <= block_table_size,
-                        "Linear attention block table has insufficient writable blocks for sequence ", seq_id,
-                        ": expected at least ", write_block_table_end, " blocks from logical start ",
-                        block_table_logical_start, ", got ", block_table_size);
+                        "Linear attention block table has insufficient writable blocks for sequence ",
+                        seq_id,
+                        ": expected at least ",
+                        write_block_table_end,
+                        " blocks from logical start ",
+                        block_table_logical_start,
+                        ", got ",
+                        block_table_size);
         return {read_block_table_position, write_block_table_begin, write_block_table_end};
     }
 
-    LinearAttentionPagingPlan _make_linear_attention_paging_plan(const detail::LinearAttentionPagingMode& mode,
-                                                                 SequenceGroup::CPtr sequence_group,
-                                                                 uint64_t seq_id,
-                                                                 const BlocksPerLayer& la_blocks,
-                                                                 size_t block_table_logical_start,
-                                                                 const LinearAttentionReservationTransaction&
-                                                                     linear_attention_reservations) {
+    LinearAttentionPagingPlan _make_linear_attention_paging_plan(
+        const detail::LinearAttentionPagingMode& mode,
+        SequenceGroup::CPtr sequence_group,
+        uint64_t seq_id,
+        const BlocksPerLayer& la_blocks,
+        size_t block_table_logical_start,
+        const LinearAttentionReservationTransaction& linear_attention_reservations) {
         const size_t num_processed_tokens = sequence_group->get_num_processed_tokens();
         const size_t num_scheduled_tokens = sequence_group->get_num_scheduled_tokens();
         if (mode.history() == detail::LinearAttentionPagingHistory::PREFIX_CHECKPOINTS &&
             mode.step() != detail::LinearAttentionPagingStep::VERIFY) {
             OPENVINO_ASSERT(num_scheduled_tokens > 0,
-                            "Linear attention paging requires scheduled tokens for sequence ", seq_id);
-            const size_t cache_interval =
-                m_cache_orchestrator->get_block_size(CacheType::LINEAR_ATTENTION_CACHE);
+                            "Linear attention paging requires scheduled tokens for sequence ",
+                            seq_id);
+            const size_t cache_interval = m_cache_orchestrator->get_block_size(CacheType::LINEAR_ATTENTION_CACHE);
             OPENVINO_ASSERT(cache_interval > 0,
                             "Internal error: linear attention cache interval must be greater than 0 when prefix "
                             "caching is enabled");
-            const auto block_range = get_prefix_linear_attention_block_range(
-                seq_id,
-                num_processed_tokens,
-                num_scheduled_tokens,
-                cache_interval,
-                block_table_logical_start,
-                la_blocks.size());
+            const auto block_range = get_prefix_linear_attention_block_range(seq_id,
+                                                                             num_processed_tokens,
+                                                                             num_scheduled_tokens,
+                                                                             cache_interval,
+                                                                             block_table_logical_start,
+                                                                             la_blocks.size());
             const size_t write_block_table_begin = block_range[1];
             const size_t write_block_table_end = block_range[2];
-            for (size_t block_position = write_block_table_begin;
-                 block_position < write_block_table_end;
+            for (size_t block_position = write_block_table_begin; block_position < write_block_table_end;
                  ++block_position) {
                 assert_linear_attention_row_is_exclusive(seq_id, la_blocks[block_position]);
             }
@@ -1255,10 +1352,10 @@ private:
         switch (mode.step()) {
         case detail::LinearAttentionPagingStep::PREFILL:
         case detail::LinearAttentionPagingStep::DECODE: {
-            auto& block_manager =
-                m_cache_orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE);
+            auto& block_manager = m_cache_orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE);
             OPENVINO_ASSERT(!block_manager.has_temporary_blocks(seq_id),
-                            "Non-speculative linear-attention sequence ", seq_id,
+                            "Non-speculative linear-attention sequence ",
+                            seq_id,
                             " still owns temporary rows");
             assert_linear_attention_row_is_exclusive(seq_id, la_blocks.back());
             return NonSpeculativeLinearAttentionPlan{
@@ -1271,8 +1368,13 @@ private:
             const size_t num_tokens_to_validate = sequence_group->get_num_tokens_to_validate();
             OPENVINO_ASSERT(num_scheduled_tokens == num_tokens_to_validate + 1,
                             "Speculative linear-attention validation window was not scheduled atomically for sequence ",
-                            seq_id, ": scheduled ", num_scheduled_tokens, " tokens, expected ",
-                            num_tokens_to_validate + 1, " (", num_tokens_to_validate,
+                            seq_id,
+                            ": scheduled ",
+                            num_scheduled_tokens,
+                            " tokens, expected ",
+                            num_tokens_to_validate + 1,
+                            " (",
+                            num_tokens_to_validate,
                             " candidates + 1 base token)");
             return SpeculativeLinearAttentionPlan{
                 seq_id,
@@ -1289,11 +1391,9 @@ private:
     static Output::LinearAttentionPagingData _build_linear_attention_paging_data(
         const NonSpeculativeLinearAttentionPlan& plan) {
         Output::LinearAttentionPagingData paging_data;
-        paging_data.past_length =
-            checked_size_to_int32(plan.num_processed_tokens, "past length", plan.seq_id);
+        paging_data.past_length = checked_size_to_int32(plan.num_processed_tokens, "past length", plan.seq_id);
         paging_data.num_processed_tokens_before = plan.num_processed_tokens;
-        const int32_t latest_row =
-            checked_size_to_int32(plan.latest_row_index, "latest row index", plan.seq_id);
+        const int32_t latest_row = checked_size_to_int32(plan.latest_row_index, "latest row index", plan.seq_id);
         paging_data.block_indices = {latest_row, latest_row};
         return paging_data;
     }
@@ -1301,8 +1401,7 @@ private:
     static Output::LinearAttentionPagingData _build_linear_attention_paging_data(
         const SpeculativeLinearAttentionPlan& plan) {
         Output::LinearAttentionPagingData paging_data;
-        paging_data.past_length =
-            checked_size_to_int32(plan.num_processed_tokens, "past length", plan.seq_id);
+        paging_data.past_length = checked_size_to_int32(plan.num_processed_tokens, "past length", plan.seq_id);
         paging_data.block_indices.reserve(1 + plan.reserved_block_indices.size());
         paging_data.block_indices.push_back(
             checked_size_to_int32(plan.latest_row_index, "latest row index", plan.seq_id));
@@ -1310,8 +1409,11 @@ private:
             paging_data.block_indices.push_back(checked_block_index_to_int32(block_index, plan.seq_id));
         }
         OPENVINO_ASSERT(paging_data.block_indices.size() == plan.num_scheduled_tokens + 1,
-                        "Borrowed speculative linear-attention window for sequence ", plan.seq_id,
-                        " has ", paging_data.block_indices.size(), " entries, expected ",
+                        "Borrowed speculative linear-attention window for sequence ",
+                        plan.seq_id,
+                        " has ",
+                        paging_data.block_indices.size(),
+                        " entries, expected ",
                         plan.num_scheduled_tokens + 1);
         paging_data.cache_interval = 1;
         paging_data.is_speculative = true;
@@ -1322,17 +1424,14 @@ private:
     static Output::LinearAttentionPagingData _build_linear_attention_paging_data(
         const PrefixLinearAttentionPlan& plan) {
         Output::LinearAttentionPagingData paging_data;
-        paging_data.past_length =
-            checked_size_to_int32(plan.num_processed_tokens, "past length", plan.seq_id);
+        paging_data.past_length = checked_size_to_int32(plan.num_processed_tokens, "past length", plan.seq_id);
         paging_data.num_processed_tokens_before = plan.num_processed_tokens;
-        paging_data.cache_interval =
-            checked_size_to_int32(plan.cache_interval, "cache interval", plan.seq_id);
+        paging_data.cache_interval = checked_size_to_int32(plan.cache_interval, "cache interval", plan.seq_id);
         const size_t write_blocks_count = plan.write_block_table_end - plan.write_block_table_begin;
         paging_data.block_indices.reserve(1 + write_blocks_count);
         paging_data.block_indices.push_back(
             checked_block_index_to_int32(plan.blocks[plan.read_block_table_position]->get_index(), plan.seq_id));
-        for (size_t block_position = plan.write_block_table_begin;
-             block_position < plan.write_block_table_end;
+        for (size_t block_position = plan.write_block_table_begin; block_position < plan.write_block_table_end;
              ++block_position) {
             paging_data.block_indices.push_back(
                 checked_block_index_to_int32(plan.blocks[block_position]->get_index(), plan.seq_id));
@@ -1340,66 +1439,63 @@ private:
         return paging_data;
     }
 
-    void _publish_linear_attention_paging_data(Output& scheduler_output,
-                                               SequenceGroup::CPtr sequence_group,
-                                               uint64_t seq_id,
-                                               const detail::LinearAttentionPagingMode& mode,
-                                               const BlocksPerLayer& la_blocks,
-                                               size_t block_table_logical_start,
-                                               const LinearAttentionReservationTransaction&
-                                                   linear_attention_reservations) {
+    void _publish_linear_attention_paging_data(
+        Output& scheduler_output,
+        SequenceGroup::CPtr sequence_group,
+        uint64_t seq_id,
+        const detail::LinearAttentionPagingMode& mode,
+        const BlocksPerLayer& la_blocks,
+        size_t block_table_logical_start,
+        const LinearAttentionReservationTransaction& linear_attention_reservations) {
         OPENVINO_ASSERT(!la_blocks.empty(), "Linear attention block table empty for sequence ", seq_id);
-        auto plan = _make_linear_attention_paging_plan(
-            mode,
-            sequence_group,
-            seq_id,
-            la_blocks,
-            block_table_logical_start,
-            linear_attention_reservations);
-        auto paging_data = std::visit(
-            utils::overloaded{
-                [](const NonSpeculativeLinearAttentionPlan& non_speculative_plan) {
-                    return _build_linear_attention_paging_data(non_speculative_plan);
-                },
-                [](const SpeculativeLinearAttentionPlan& speculative_plan) {
-                    return _build_linear_attention_paging_data(speculative_plan);
-                },
-                [](const PrefixLinearAttentionPlan& prefix_plan) {
-                    return _build_linear_attention_paging_data(prefix_plan);
-                },
-            },
-            plan);
+        auto plan = _make_linear_attention_paging_plan(mode,
+                                                       sequence_group,
+                                                       seq_id,
+                                                       la_blocks,
+                                                       block_table_logical_start,
+                                                       linear_attention_reservations);
+        auto paging_data = std::visit(utils::overloaded{
+                                          [](const NonSpeculativeLinearAttentionPlan& non_speculative_plan) {
+                                              return _build_linear_attention_paging_data(non_speculative_plan);
+                                          },
+                                          [](const SpeculativeLinearAttentionPlan& speculative_plan) {
+                                              return _build_linear_attention_paging_data(speculative_plan);
+                                          },
+                                          [](const PrefixLinearAttentionPlan& prefix_plan) {
+                                              return _build_linear_attention_paging_data(prefix_plan);
+                                          },
+                                      },
+                                      plan);
         scheduler_output.set_linear_attention_paging_data(seq_id, std::move(paging_data));
     }
 
-    void _set_kv_paged_attention_data(Output& scheduler_output,
-                                      SequenceGroup::Ptr sequence_group,
-                                      uint64_t seq_id) {
+    void _set_kv_paged_attention_data(Output& scheduler_output, SequenceGroup::Ptr sequence_group, uint64_t seq_id) {
         if (!m_cache_orchestrator->has_kv_cache()) {
             return;
         }
 
         scheduler_output.set_kv_block_tables(seq_id,
-                             m_cache_orchestrator->get_kv_block_tables(seq_id),
-                             sequence_group->get_num_processed_tokens());
+                                             m_cache_orchestrator->get_kv_block_tables(seq_id),
+                                             sequence_group->get_num_processed_tokens());
         scheduler_output.set_score_aggregation_window(seq_id, _schedule_scores_to_aggregate(sequence_group));
-        const size_t num_processed_tokens_after_chunk = sequence_group->get_num_processed_tokens() +
-                                                        sequence_group->get_num_scheduled_tokens();
+        const size_t num_processed_tokens_after_chunk =
+            sequence_group->get_num_processed_tokens() + sequence_group->get_num_scheduled_tokens();
         if (m_kv_paged_attention_global_data->apply_sparse_attention_mask &&
             num_processed_tokens_after_chunk <= sequence_group->get_prompt_len()) {
-            TriShapeSparseAttentionTokenSkipper skipper(get_block_size(CacheType::KV_CACHE),
-                    m_config.sparse_attention_config.num_last_dense_tokens_in_prefill,
-                    m_config.sparse_attention_config.num_retained_start_tokens_in_cache,
-                    m_config.sparse_attention_config.num_retained_recent_tokens_in_cache);
-            scheduler_output.set_sparse_attention_skipped_logical_blocks(seq_id, skipper.get_skipped_blocks(sequence_group));
+            TriShapeSparseAttentionTokenSkipper skipper(
+                get_block_size(CacheType::KV_CACHE),
+                m_config.sparse_attention_config.num_last_dense_tokens_in_prefill,
+                m_config.sparse_attention_config.num_retained_start_tokens_in_cache,
+                m_config.sparse_attention_config.num_retained_recent_tokens_in_cache);
+            scheduler_output.set_sparse_attention_skipped_logical_blocks(seq_id,
+                                                                         skipper.get_skipped_blocks(sequence_group));
         }
         scheduler_output.set_xattention_threshold(seq_id, _schedule_xattention_threshold(sequence_group));
         scheduler_output.set_adaptive_rkv_evictable_size(seq_id, _schedule_adaptive_rkv_evictable_size(sequence_group));
     }
 
-    static void merge_block_copy_maps(
-        std::map<CacheType, std::map<size_t, std::list<size_t>>>& destination,
-        std::map<CacheType, std::map<size_t, std::list<size_t>>>& source) {
+    static void merge_block_copy_maps(std::map<CacheType, std::map<size_t, std::list<size_t>>>& destination,
+                                      std::map<CacheType, std::map<size_t, std::list<size_t>>>& source) {
         for (auto& [type, copy_map] : source) {
             auto& destination_copy_map = destination[type];
             for (auto& [source_index, destination_indexes] : copy_map) {
@@ -1411,18 +1507,27 @@ private:
 
     static int32_t checked_size_to_int32(size_t value, const char* value_name, uint64_t seq_id) {
         OPENVINO_ASSERT(value <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
-                        "Linear attention paging ", value_name, " for sequence ", seq_id,
-                        " exceeds int32_t maximum: ", value);
+                        "Linear attention paging ",
+                        value_name,
+                        " for sequence ",
+                        seq_id,
+                        " exceeds int32_t maximum: ",
+                        value);
         return static_cast<int32_t>(value);
     }
 
     static int32_t checked_block_index_to_int32(int block_index, uint64_t seq_id) {
         OPENVINO_ASSERT(block_index >= 0,
-                        "Linear attention paging block index for sequence ", seq_id,
-                        " must be non-negative: ", block_index);
-        OPENVINO_ASSERT(static_cast<uint64_t>(block_index) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
-                        "Linear attention paging block index for sequence ", seq_id,
-                        " exceeds int32_t maximum: ", block_index);
+                        "Linear attention paging block index for sequence ",
+                        seq_id,
+                        " must be non-negative: ",
+                        block_index);
+        OPENVINO_ASSERT(
+            static_cast<uint64_t>(block_index) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+            "Linear attention paging block index for sequence ",
+            seq_id,
+            " exceeds int32_t maximum: ",
+            block_index);
         return static_cast<int32_t>(block_index);
     }
 
@@ -1437,7 +1542,8 @@ private:
     }
 
     float _schedule_xattention_threshold(SequenceGroup::Ptr sequence_group) {
-        if (!(m_config.use_sparse_attention && m_config.sparse_attention_config.mode == SparseAttentionMode::XATTENTION)) {
+        if (!(m_config.use_sparse_attention &&
+              m_config.sparse_attention_config.mode == SparseAttentionMode::XATTENTION)) {
             return 0.0;
         }
         if (sequence_group->can_generate_tokens() && sequence_group->get_num_scheduled_tokens() == 1) {
@@ -1446,9 +1552,12 @@ private:
         }
 
         size_t prompt_len = sequence_group->get_prompt_len();
-        size_t num_processed_tokens_after_this_chunk = sequence_group->get_num_processed_tokens() + sequence_group->get_num_scheduled_tokens();
+        size_t num_processed_tokens_after_this_chunk =
+            sequence_group->get_num_processed_tokens() + sequence_group->get_num_scheduled_tokens();
 
-        if (num_processed_tokens_after_this_chunk < prompt_len && (prompt_len - num_processed_tokens_after_this_chunk) < m_config.sparse_attention_config.num_last_dense_tokens_in_prefill) {
+        if (num_processed_tokens_after_this_chunk < prompt_len &&
+            (prompt_len - num_processed_tokens_after_this_chunk) <
+                m_config.sparse_attention_config.num_last_dense_tokens_in_prefill) {
             // dense attention chunk, potentially overspilling to an extra chunk before that
             return 0.0;
         }
@@ -1457,7 +1566,8 @@ private:
     }
 
     size_t _schedule_adaptive_rkv_evictable_size(SequenceGroup::Ptr sequence_group) {
-        if (!(m_config.use_cache_eviction && m_config.cache_eviction_config.aggregation_mode == AggregationMode::ADAPTIVE_RKV)) {
+        if (!(m_config.use_cache_eviction &&
+              m_config.cache_eviction_config.aggregation_mode == AggregationMode::ADAPTIVE_RKV)) {
             return 0;
         }
         if (!sequence_group->can_generate_tokens()) {
@@ -1472,15 +1582,17 @@ private:
 
         const size_t kv_block_size = get_block_size(CacheType::KV_CACHE);
         if (sequence_group->get_num_cached_tokens() % kv_block_size != 0) {
-            // Only request similarity computation once every block since eviction can only occur with a block granularity
+            // Only request similarity computation once every block since eviction can only occur with a block
+            // granularity
             return 0;
         }
 
-        size_t non_evictable_size = m_config.cache_eviction_config.get_max_cache_size() - m_config.cache_eviction_config.get_evictable_size();
+        size_t non_evictable_size =
+            m_config.cache_eviction_config.get_max_cache_size() - m_config.cache_eviction_config.get_evictable_size();
         OPENVINO_ASSERT(get_num_kv_logical_blocks(sequence_group) * kv_block_size >= non_evictable_size);
 
         return get_num_kv_logical_blocks(sequence_group) * kv_block_size - non_evictable_size;
     }
 };
 
-}
+}  // namespace ov::genai
