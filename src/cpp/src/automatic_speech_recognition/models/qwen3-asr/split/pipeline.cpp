@@ -168,6 +168,7 @@ std::unique_ptr<ASRPipelineImplBase> create_qwen3_asr_split_pipeline(const std::
                         "Qwen3-ASR NPU split export supports only the SDPA attention backend.");
         auto sdpa_properties = properties_without_backend;
         sdpa_properties["ATTENTION_BACKEND"] = SDPA_BACKEND;
+        sdpa_properties[utils::NPU_PROMPT_BUCKETS] = true;
         return std::make_unique<Qwen3ASRVLMPipelineAdapter>(models_path, device, sdpa_properties);
     }
 
