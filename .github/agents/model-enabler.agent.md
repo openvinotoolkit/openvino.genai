@@ -22,9 +22,21 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 Expect the user to provide:
 
 - **model_id**: HuggingFace model identifier (e.g. `google/gemma-3-4b-it`), or path to local directory with exported OpenVINO IR model (tiny-random or real weights).
-- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`)
+- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`). Use `image-text-to-text` for every VLM, including VLMs with video input.
 
-If either is missing, ask for them before proceeding.
+If `model_id` is missing, ask for it before proceeding. If `task` is missing, detect the model kind (see **Model Kind**) and use the export task it prints; ask the user only when the model is not an LLM or VLM.
+
+## Model Kind
+
+Before Step 1, classify the model as `llm`, `vlm-image` (image input only) or `vlm-video` (image and video input):
+
+```bash
+python .github/skills/model-checker/scripts/detect_model_kind.py <model_id_or_path>
+```
+
+The script needs no exported IR: for a HuggingFace model ID it downloads the config files only. It prints the kind, the matching export task and the evidence; its limits are listed in the **model-checker** skill ("Model kind"). If the printed export task differs from the task the user gave, stop and ask the user to confirm the task.
+
+For `image-text-to-text`, `check_model.py` runs the same detection before export and, for `vlm-video`, runs the WWB accuracy check with image inputs and again with video inputs (`--model-type visual-video-text`). Carry the kind through all steps and into the final report.
 
 ## Prerequisites
 
@@ -46,9 +58,9 @@ Read and follow the **model-checker** skill.
 
 Read **model-checker** step results. Depending on the results:
 
-- If all steps passed, proceed to Step 4.
-- If optimum-intel export failed or wwb results for optimum-intel below threshold, proceed to Step 5 with a summary of the failure, the analysis report path, and relevant log paths.
-- If GenAI inference test failed or wwb results for GenAI below threshold, proceed to Step 2.
+- If all steps passed, proceed to Step 4. For `vlm-video` this requires both the image and the video WWB pass.
+- If optimum-intel export failed or wwb results for optimum-intel below threshold (image or video pass), proceed to Step 5 with a summary of the failure, the analysis report path, and relevant log paths.
+- If GenAI inference test failed or wwb results for GenAI below threshold (image or video pass), proceed to Step 2.
 - If wwb or llm_bench execution failed proceed to **llm-bench-fail-analyzer** or **wwb-fail-analyzer** skill.
 
 ### Step 2: Model Analysis
@@ -61,7 +73,7 @@ If the analysis agent reports the model is missing from the installed `transform
 
 Select the enablement skill based on the task:
 
-- **`image-text-to-text`** → Read and follow the **vlm-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2.
+- **`image-text-to-text`** → Read and follow the **vlm-model-enabler** skill. Pass the `model_id`, `task` and the model kind as input. The skill will read the analysis report from Step 2. It covers both `vlm-image` and `vlm-video`: image and video input share one implementation path, and video adds frame sampling, video preprocessing parameters and the video prompt placeholder to it. If only the video WWB pass failed in Step 1, image input already works and the skill adds those video parts to the existing implementation.
 - Other tasks → Proceed with implementation based on the failure analysis and the analysis report from Step 2.
 
 Before modifying shared model code, check backward compatibility:
@@ -84,11 +96,12 @@ Read and follow the **update-docs** skill.
 Report a structured summary:
 
 - **Model**: `<model_id>` (`<task>`)
+- **Model kind**: `llm` / `vlm-image` / `vlm-video`, and whether it was detected or set by `--video-input`
 - **Validation**: PASSED / FAILED
 - **Analysis Report**: `.model_analysis/<model_type>_analysis.md` (path, key findings)
 - **Performance** (if passed):
   - 1st token latency, 2nd token latency, throughput
-  - Optimum similarity / GenAI similarity
+  - Optimum similarity / GenAI similarity; for `vlm-video` report image and video similarities separately
 - **Tools Failure Analysis** (if wwb-fail-analyzer or llm-bench-fail-analyzer was run):
   - **Root Cause**: Brief description of what failed and why
   - **Recommendations**: Actionable next steps from the analyzer
@@ -97,7 +110,7 @@ Report a structured summary:
   - **Enabled/Not Enabled** if passed all model-checker steps
   - **Details**: Provide a summary of changes. Highlight design and architectural decisions made during enablement.
 - **Tests Status**:
-  - **Added/Not Added** for `tests/python_tests` coverage with the tiny-random VLM model
+  - **Added/Not Added** for `tests/python_tests` coverage with the tiny-random VLM model (for `vlm-video`: image and video tests)
   - **Tiny-random model**: `<tiny_random_model_id>` and how it was identified (optimum-intel description or HuggingFace Hub)
   - **Validation**: pytest command and result, or blocker if not run
 - **Docs Update Status**:

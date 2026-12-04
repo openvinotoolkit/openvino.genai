@@ -1,12 +1,12 @@
 ---
 name: vlm-model-enabler
-description: "Enables VLM models for GenAI VLM pipelines."
+description: "Enables VLM models with image and video inputs for GenAI VLM pipelines."
 argument-hint: "HuggingFace model_id and task (e.g. google/gemma-3n-E2B-it image-text-to-text), or a path to an already converted OpenVINO IR model directory (model_dir)."
 ---
 
 # VLM Model Enabler
 
-Enables a new VLM model in the GenAI VLM pipeline. Follows a strict 4-step workflow with checkpoints.
+Enables a new VLM model in the GenAI VLM pipeline, or adds video input to a VLM that GenAI already supports for images. Follows a strict 4-step workflow with checkpoints. Image and video input share one implementation path (Step 3); video adds its own preprocessing to it.
 
 ## Input
 
@@ -20,6 +20,31 @@ All intermediate assets for one model go in
 create the directory if it does not exist. Never share this directory between
 different model types; this keeps parallel and resumed enablement runs isolated.
 
+## Model Kind
+
+Detect the model kind before Step 1. No exported IR is needed; for a HuggingFace model ID the script downloads the config files only:
+
+```bash
+python .github/skills/model-checker/scripts/detect_model_kind.py <model_id_or_path>
+```
+
+| Kind        | Steps to follow                                                   |
+| ----------- | ----------------------------------------------------------------- |
+| `llm`       | None. The model is not a VLM; stop and report this to the caller. |
+| `vlm-image` | 1 – 4, skipping the parts marked **Video**.                       |
+| `vlm-video` | 1 – 4, including the parts marked **Video**.                      |
+
+The detector reads config files only; its limits are listed in the
+**model-checker** skill ("Model kind"). The analysis report is the second
+source: if its `Transformers` section shows that the upstream processor accepts
+video while the detector printed `vlm-image`, treat the model as `vlm-video`
+and pass `--video-input on` to `check_model.py` in Step 3.4.
+
+If GenAI already supports the model for images and only video input is
+missing, complete Step 1, confirm the Step 2 checkpoint and the image part of
+the Step 3 checkpoint still pass without source changes, then do the **Video**
+parts of Step 3 and Step 4.
+
 ## Rules
 
 - Create `.py` files for all experiments — avoid inline multi-line Python snippets; keep shell commands minimal and only for build/run steps.
@@ -30,7 +55,7 @@ different model types; this keeps parallel and resumed enablement runs isolated.
 
 - [genai-vlm-architecture.md](genai-vlm-architecture.md) — GenAI VLM pipeline interfaces and new-model checklist. Read the "Adding a New Model — Checklist" section before Step 2.
 - [model-inference-text-to-text.md](model-inference-text-to-text.md) — Supplementary test templates and debugging tips for text-only mode (Step 2).
-- [model-inference-image-text.md](model-inference-image-text.md) — Supplementary test templates, preprocessing utilities list, and debugging tips for image-text mode (Step 3).
+- [model-inference-image-text.md](model-inference-image-text.md) — Supplementary test templates, preprocessing utilities list, and debugging tips for image-text and video-text mode (Step 3).
 
 ---
 
@@ -48,8 +73,10 @@ If it does not exist, prefer asking the caller to invoke the `model-analysis` ag
 
 Using the report, decide:
 
-- **Closest GenAI model**: compare the report's sub-model layout, preprocessing, and special tokens against existing implementations in `src/cpp/src/visual_language/*/classes.hpp`. Pick the closest one as the reference.
+- **Model kind**: `vlm-image` or `vlm-video`, with the detector evidence (see **Model Kind**).
+- **Closest GenAI model**: compare the report's sub-model layout, preprocessing, and special tokens against existing implementations in `src/cpp/src/visual_language/*/classes.hpp`. Pick the closest one as the reference. For `vlm-video`, prefer a reference whose `VisionEncoder` subclass overrides `encode_frames()`.
 - **Required changes**: list files to create or modify (enum in `vlm_config.hpp`, new `<model_type>/classes.{hpp,cpp}`, factory registrations, etc.). Use [genai-vlm-architecture.md](genai-vlm-architecture.md) "Adding a New Model — Checklist" as the structure.
+- **Video path** (`vlm-video` only): what the upstream processor does for video on top of the image path — frame sampling, video processor parameters, grouping of frames, tokens per frame, the video placeholder and per-frame text (timestamps, separators). Also record any module the model runs for video features only (see Step 3).
 - **Gaps**: anything in the report that existing GenAI infrastructure does not cover (custom position IDs, extra LM inputs, dynamic image tiling, etc.).
 
 ### Checkpoint
@@ -58,9 +85,11 @@ Append a `## GenAI Enablement Design` section to `.model_analysis/<model_type>_a
 
 ```
 ## GenAI Enablement Design
+- Model kind: <vlm-image | vlm-video> — <detector evidence, or the upstream source that overrides it>
 - Closest GenAI model: <name> — because <reason>
 - Required changes:
   - <file>: <what changes>
+- Video path: <frame sampling, video processor params, frame grouping, tokens per frame, prompt placeholder; video-only modules> (vlm-video only)
 - Gaps: <items needing new infrastructure>
 ```
 
@@ -124,9 +153,27 @@ Create and run `.model_enabler/<model_type>/test_text_only_compare.py` — compa
 
 ---
 
-## Step 3 — Image-Text Inference
+## Step 3 — Image-Text and Video-Text Inference
 
-**Goal:** VLMPipeline generates correct text with image input, semantically close to optimum-intel.
+**Goal:** VLMPipeline generates correct text with image input, semantically close to optimum-intel. For `vlm-video`, it also generates correct text with video input, and WWB similarity with video inputs meets the model-checker threshold.
+
+Image and video input share one implementation path. Video differs from image only in what the upstream processor does before the model runs: frame sampling, pixel preprocessing parameters, and the placeholder text it puts into the prompt.
+
+| Stage                                             | Image and video                                         | Video only                                                             |
+| ------------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------- |
+| Input preparation                                 | —                                                       | Frame sampling and `VideoMetadata` in `encode_videos()`                |
+| Pixel preprocessing                               | One function, parameterized by the processor config     | `VideoProcessorConfig` values; grouping of frames                      |
+| Vision encoder, projector / merger / resampler    | Same IR sub-models, same inference code                 | —                                                                      |
+| Prompt placeholder expansion                      | One routine                                             | Video token, tokens per frame, per-frame text (timestamps, separators) |
+| Embedding merge                                   | One function, parameterized by the placeholder token ID | —                                                                      |
+| Position IDs, LM inputs, chat history, generation | Same code                                               | —                                                                      |
+
+Rules that follow from the table:
+
+- Implement and verify image input first. It validates every shared stage, so a later video failure is in a video-only cell.
+- Do not copy image code for video. Call the shared function with video parameters.
+- The parts marked **Video** below apply to `vlm-video` only.
+- Exception: if the analysis report shows that upstream runs a module for video features only (for example pooling or a resampler that image features skip), implement it as a video-only stage and list it under Gaps in Step 1.
 
 ### 3.1 Implement vision preprocessing + encoding
 
@@ -135,6 +182,12 @@ Replace the VisionEncoder stub. Key references:
 - `preprocessor_config.json` for resize/normalization params
 - `clip.hpp`/`clip.cpp` for available resize utilities (`bilinear_resize`, `bicubic_resize`, etc.)
 - The closest model implementation identified in Step 1
+
+**Video.** Keep preprocessing and vision encoder inference in one function that takes the processor config as a parameter. Call it from `encode()` with `m_processor_config` and from `encode_frames()` with `m_video_processor_config`. Add only what the upstream video processor does differently:
+
+- Parameters from `video_preprocessor_config.json`, or from the `video_processor` section of `processor_config.json`. Add fields the model needs to `VideoProcessorConfig`.
+- Grouping of frames (temporal patches, or one encoder call per frame) and packing the result into `EncodedVideo`.
+- `IInputsEmbedder::encode_videos()`: sample frames and fill `VideoMetadata` the way the upstream video processor does, then call `encode_frames()`. Reuse `sample_video_if_needed()` and `to_single_image_tensors()` of `IInputsEmbedder`.
 
 ### 3.2 Implement embedding merge
 
@@ -163,7 +216,9 @@ final tokenized `input_ids` contains that ID and that its occurrence count
 equals the number of image-embedding rows inserted by the model-specific
 embedder. A prompt containing only the textual placeholder is not sufficient.
 
-### 3.3 Build and verify
+**Video.** Implement prompt normalization and merge once, in the image/video overloads of `normalize_prompt()` and `get_inputs_embeds()`, and make the image-only overloads call them with an empty video list. Merge image and video embeddings with the same function; only the placeholder token ID it looks for differs. The video-specific work is the placeholder expansion: the video token, the number of tokens per frame or per group of frames, and the per-frame text upstream produces. Keep the order of images and videos within one prompt (`image_sequence`, `video_sequence`). The rules above on tokenizer recovery, hard-coded IDs and placeholder counts apply to the video placeholder token as well.
+
+### 3.3 Build and verify image input
 
 Rebuild, then create and run:
 
@@ -183,10 +238,43 @@ Also inspect effective precision at every stage. Models may use `dtype`,
 `forward()`. Verify actual tensor and parameter dtypes; do not assume an fp32
 export merely because the command requested fp32.
 
+### 3.4 Build and verify video input (**Video**)
+
+Do this after 3.3 passes. Rebuild, then create and run:
+
+- `.model_enabler/<model_type>/test_video_text_compare.py` — compare GenAI vs optimum-intel on 3 video prompts
+
+Re-run `test_text_only_compare.py` and `test_image_text_compare.py`. Video support must not change text-only or image results.
+
+Then measure accuracy with who-what-benchmark (`--model-type visual-video-text`). Run it through the **model-checker** skill; do not call `wwb` directly:
+
+```bash
+python3 .github/skills/model-checker/scripts/check_model.py \
+    --model-id <model_id_or_path> \
+    --task image-text-to-text \
+    --work-dir .model_enabler/<model_type>/model_checker \
+    --skip-export --skip-llm-bench
+```
+
+For a `vlm-video` model the script runs the image pass (`visual-text`, `<work-dir>/wwb`) and the video pass (`visual-video-text`, `<work-dir>/wwb_video`). Add `--skip-wwb-ground-truth` on later runs to reuse both ground-truth files.
+
+If video output differs while image output is correct, the shared stages are already validated. Compare the video-only stages first, in order:
+
+1. number of frames and their indices after sampling (WWB passes already sampled frames; GenAI must not resample them differently from the upstream processor);
+2. video processor outputs: parameters taken from the video config, shapes, value ranges, grouping of frames, spatial grids;
+3. video placeholder count, positions and per-frame text in the prompt.
+
+Only then go through the list in 3.3. For WWB, read `<work-dir>/wwb_video/*.log` and the per-sample CSV files in `<work-dir>/wwb_video/genai`.
+
+If the Optimum target evaluation of the video pass fails or is below the threshold, the gap is in optimum-intel, not in GenAI. Report it to the caller instead of changing GenAI.
+
 ### Checkpoint
 
 - [ ] Build succeeds
 - [ ] `.model_enabler/<model_type>/test_image_text_compare.py` shows semantically similar outputs
+- [ ] **Video**: `.model_enabler/<model_type>/test_video_text_compare.py` shows semantically similar outputs
+- [ ] **Video**: text-only and image-text comparison scripts still pass after the video changes
+- [ ] **Video**: WWB image pass and video pass both meet the similarity threshold (`check_model.py` exits with code 0)
 
 ---
 
@@ -199,7 +287,8 @@ Every newly enabled model must add repository tests:
    - If it is not documented there, look it up directly on HuggingFace Hub.
    - Matching the `optimum-intel-internal-testing/tiny-random-*` prefix, for example `optimum-intel-internal-testing/tiny-random-gemma4-unified-it`.
 2. **Add the model to VLM Python tests**:
-   - Prefer extending `tests/python_tests/test_vlm_pipeline.py` with the tiny-random model id, prompt image tag, video tag if applicable, resolution, and any targeted skip/xfail entry required by an already-tracked issue.
+   - Prefer extending `tests/python_tests/test_vlm_pipeline.py` with the tiny-random model id, prompt image tag, resolution, and any targeted skip/xfail entry required by an already-tracked issue.
+   - For `vlm-video`, also add the model to `VIDEO_MODEL_IDS` and its native video tag to `VIDEO_TAG_GENERATOR_BY_MODEL` in the same file (and to `RESOLUTION_BY_VIDEO_MODEL` if the default resolution does not fit), so the video tests run for it. Add the model with `visual-video-text` to `VISUAL_VIDEO_TEXT_MODELS` in `tools/who_what_benchmark/tests/test_cli_vlm.py`.
    - Add a dedicated `tests/python_tests/test_<model_type>_*.py` only when the new model requires behavior that does not fit the shared VLM pipeline suite.
    - Use the existing VLM fixtures and converted-model cache helpers; do not use the full-size model in repository tests.
 3. **Validate locally**:
@@ -223,7 +312,8 @@ Do not report successful enablement after GenAI source changes unless the test
 is added and its exact pytest result is recorded. If local execution is
 blocked, add the test and report the exact blocker and expected CI coverage.
 Confirm that the narrow pytest command collected at least one test; a passing
-command with every test deselected is not validation.
+command with every test deselected is not validation. For `vlm-video`, the
+collected tests must include video tests for the new model.
 
 ---
 
@@ -231,8 +321,9 @@ command with every test deselected is not validation.
 
 Before declaring the model enabled:
 
-- [ ] `.model_analysis/<model_type>_analysis.md` exists with the `## GenAI Enablement Design` section
+- [ ] `.model_analysis/<model_type>_analysis.md` exists with the `## GenAI Enablement Design` section, including the model kind
 - [ ] All test scripts exist and pass in `.model_enabler/<model_type>/`
+- [ ] For `vlm-video`: WWB video pass (`visual-video-text`) meets the similarity threshold, and image and video similarities are recorded
 - [ ] Tiny-random repository coverage is added under `tests/python_tests/`
 - [ ] Narrow pytest command/result, or the exact local blocker, is recorded
 - [ ] `git diff --name-only` contains the intended source, test, and docs files only

@@ -15,7 +15,7 @@ You are a model-analysis specialist for OpenVINO GenAI. You produce a structured
 ## Inputs
 
 - **model_id_or_ir_path** (required): HuggingFace model id (`org/name`) or path to an exported OpenVINO IR directory.
-- **task** (optional): optimum-cli task. If omitted and an export is needed, ask the user.
+- **task** (optional): optimum-cli task. If omitted and an export is needed, use the export task printed by `detect_model_kind.py` (Step 1); ask the user if the model is not an LLM or VLM.
 
 If the input is a HuggingFace id and no exported IR exists, export it first via `optimum-cli export openvino --model <model_id> --task <task> .model_analysis/model_ir`. If an IR path is given, skip export.
 
@@ -51,6 +51,13 @@ Track each step with the todo tool.
 - If input is an IR directory: read `config.json` → `model_type`, architecture class name, and any `auto_map`.
 - If input is a HuggingFace id: read its `config.json` from the HF cache after export (or via `huggingface_hub.snapshot_download(..., allow_patterns=["config.json","preprocessor_config.json"])` if export hasn't run).
 - Record: `model_id`, `model_type`, architecture class, declared task, modality (text / vision-text / audio-text / text-to-image / etc.).
+- Detect the model kind and record the printed kind and evidence. This needs no exported IR; for a HuggingFace id only the config files are downloaded:
+
+  ```bash
+  python .github/skills/model-checker/scripts/detect_model_kind.py <model_id_or_ir_path>
+  ```
+
+  The kind is `llm`, `vlm-image` (image input only) or `vlm-video` (image and video input). The detector reads config files only. If Step 3 shows that the upstream processor accepts video while the detector printed `vlm-image`, record `vlm-video` and name the upstream file and function that prove it.
 
 ### Step 2 — Inspect exported IR
 
@@ -80,7 +87,8 @@ In `<transformers_path>/models/<model_type>/`:
 
 - Identify the `modeling_*.py` class matching the architecture from Step 1.
 - Record the `forward()` signature for each sub-model (text, vision, projector, audio, etc.).
-- Record image / audio / video preprocessing entry points (`processing_*.py`, `image_processing_*.py`).
+- Record image / audio / video preprocessing entry points (`processing_*.py`, `image_processing_*.py`, `video_processing_*.py`).
+- For a model with video input, record how frames are sampled (fps, frame count limits), how frames are preprocessed and grouped, how many tokens a video produces, and the video placeholder and per-frame text (timestamps, separators) the processor puts into the prompt.
 - Record special tokens, placeholder strings, and any custom position-id / RoPE logic.
 
 ### Step 4 — Inspect optimum-intel source
@@ -104,6 +112,7 @@ Write `.model_analysis/<model_type>_analysis.md` with this exact structure:
 - model_type: <…>
 - architecture: <class name>
 - task / modality: <…>
+- model kind: <llm | vlm-image | vlm-video> — <detector evidence or upstream source>
 - transformers version: <…>   optimum-intel version: <…>
 
 ## Exported IR
@@ -115,6 +124,7 @@ Write `.model_analysis/<model_type>_analysis.md` with this exact structure:
 - module path: <resolved path>/models/<model_type>/
 - forward signatures: <per sub-model>
 - preprocessing: resize=<…> normalize mean=<…> std=<…> pad=<…>
+- video preprocessing: <frame sampling, resize/normalize, frame grouping, tokens per video, prompt placeholder> or "not supported"
 - special tokens: <…>
 - position ids / RoPE: <…>
 
