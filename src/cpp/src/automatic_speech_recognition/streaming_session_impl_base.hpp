@@ -16,7 +16,8 @@ namespace ov::genai {
 
 class ASRPipelineImplBase;
 
-/// Result of the legacy push_chunk()/finish() session interface. Used only by sessions not yet ported to process().
+/// Result of the push_chunk()/finish() session interface, a narrower alternative to process() for implementations
+/// that split a decode pass into a per-chunk step and a final step.
 struct ASRPartialResult {
     std::string language;
     std::string committed_text;
@@ -65,19 +66,19 @@ private:
  * @brief Implements the push()/end()/read() contract of ASRStreamingSession.
  *
  * Splits buffered audio into decode passes of exactly chunk_size samples. After end() the remaining audio forms the
- * last pass. Subclasses implement process() for one pass. Sessions not yet ported to process() override the legacy
- * push_chunk()/finish() interface instead; the default process() forwards to it.
+ * last pass. Subclasses implement process() for one pass, or override push_chunk()/finish() instead to split a pass
+ * into a per-chunk step and a final step; the default process() forwards to them.
  */
 class ASRStreamingSessionImpl {
 public:
-    /// Legacy constructor. The chunk size is taken from ASRStreamingConfig in attach().
+    /// Chunk size left unset; attach() must supply it.
     ASRStreamingSessionImpl() = default;
     explicit ASRStreamingSessionImpl(size_t chunk_size_samples);
     virtual ~ASRStreamingSessionImpl() = default;
 
-    /// Legacy interface: buffer audio and decode once a chunk is accumulated.
+    /// Decode one pushed chunk. An alternative to overriding process() directly -- see the class comment.
     virtual std::optional<ASRPartialResult> push_chunk(const std::vector<float>& pcm16k);
-    /// Legacy interface: decode the remaining audio and commit the unstable tail.
+    /// Decode the remaining audio and commit the unstable tail. Paired with push_chunk().
     virtual ASRPartialResult finish();
 
     void push(const std::vector<float>& pcm16k);
