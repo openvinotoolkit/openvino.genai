@@ -44,6 +44,19 @@ protected:
                                            const std::shared_ptr<StreamerBase>& streamer,
                                            const std::string& streaming_prefix = "") = 0;
 
+    /**
+     * @brief Transcribe audio chunks for a single, non-streaming generate() call. Calls infer() by default.
+     * Qwen3ASRContinuousBatchingAdapter overrides this: see its declaration for why a plain generate() call needs
+     * different handling from a streaming session's decode on that backend.
+     */
+    virtual std::vector<std::string> infer_exclusive(const std::vector<AudioChunk>& chunks,
+                                                      const ASRGenerationConfig& config,
+                                                      ASRPerfMetrics& perf_metrics,
+                                                      const std::shared_ptr<StreamerBase>& streamer,
+                                                      const std::string& streaming_prefix = "") {
+        return infer(chunks, config, perf_metrics, streamer, streaming_prefix);
+    }
+
     std::string build_text_prompt(const ASRGenerationConfig& config,
                                  const std::string& streaming_prefix = "") const;
 

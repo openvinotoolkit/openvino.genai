@@ -85,6 +85,22 @@ void append_perf_metrics(const std::vector<ov::genai::VLMDecodedResults>& result
     }
 }
 
+// Decrements a shared counter on destruction. Pairs with manually checking a precondition and incrementing the
+// counter under the same mutex lock, so the check and the increment happen as one atomic step; the matching
+// decrement on any exit path (return or exception) only needs to re-acquire the mutex.
+class CounterDecrementGuard {
+public:
+    CounterDecrementGuard(std::mutex& mutex, size_t& counter) : m_mutex{mutex}, m_counter{counter} {}
+    ~CounterDecrementGuard() {
+        const std::lock_guard<std::mutex> lock{m_mutex};
+        --m_counter;
+    }
+
+private:
+    std::mutex& m_mutex;
+    size_t& m_counter;
+};
+
 }  // namespace
 
 namespace ov::genai {
@@ -100,14 +116,21 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
                                                                   ASRPerfMetrics& perf_metrics,
                                                                   const std::shared_ptr<StreamerBase>& streamer,
                                                                   const std::string& streaming_prefix) {
+    // Only reached from a streaming session's decode pass (see the class comment). ASRStreamingSession's own
+    // read()/push() is how its caller observes results incrementally, so this path never has a streamer of its own.
+    OPENVINO_ASSERT(!streamer, "Qwen3-ASR streaming decode does not accept a streamer.");
+
+    {
+        const std::lock_guard<std::mutex> lock{m_step_mutex};
+        OPENVINO_ASSERT(m_active_exclusive_calls == 0,
+                        "Qwen3-ASR: a streaming decode cannot run on this pipeline while a non-streaming generate() "
+                        "call is using it.");
+        ++m_active_streaming_calls;
+    }
+    const CounterDecrementGuard active_call_guard{m_step_mutex, m_active_streaming_calls};
+
     const std::string prompt = build_text_prompt(config, streaming_prefix);
     const GenerationConfig chunk_config = create_chunk_generation_config(config);
-    // Checked before add_request() so a rejected call leaves no request behind. stream_available_tokens() merges
-    // every sequence of a request into one streamer callback and one streamed_ids vector, so more than one return
-    // sequence would interleave multiple transcriptions into what looks like a single one.
-    OPENVINO_ASSERT(!streamer || chunk_config.num_return_sequences == 1,
-                    "Qwen3-ASR streaming requires num_return_sequences == 1, got ",
-                    chunk_config.num_return_sequences);
 
     std::vector<GenerationHandle> handles;
     std::vector<uint64_t> request_ids;
@@ -125,29 +148,6 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
         request_ids.push_back(request_id);
     }
 
-    // Qwen3ASRPipelineBase::generate() allows a streamer only for a single chunk.
-    const std::shared_ptr<StreamerBase> chunk_streamer = create_chunk_streamer(streamer, config);
-    std::vector<int64_t> streamed_ids;
-    // Set to the step count a completed step() must reach for this call to be done, whenever stream_available_tokens()
-    // stops a handle early: handle->stop() flips the handle's status immediately, but the backend only frees its
-    // resources and publishes its perf metrics the next time step() actually runs. Without this, requests_running()
-    // would already read false and let the loop below return before that step ever happens.
-    uint64_t cleanup_step_target = 0;
-    const auto stream_available_tokens = [&]() {
-        GenerationHandle& handle = handles.front();
-        while (handle->can_read()) {
-            for (const auto& [sequence_id, output] : handle->read()) {
-                streamed_ids.insert(streamed_ids.end(), output.generated_ids.begin(), output.generated_ids.end());
-                if (chunk_streamer->write(output.generated_ids) != StreamingStatus::RUNNING) {
-                    handle->stop();
-                    // A step already in flight (m_stepping) may have already passed its cleanup check before this
-                    // stop() call updated the handle's status, so its completion doesn't count; require the one
-                    // after it instead. Only a step that hasn't started yet is guaranteed to start after stop().
-                    cleanup_step_target = m_steps_completed + (m_stepping ? 2 : 1);
-                }
-            }
-        }
-    };
     const auto requests_running = [&handles]() {
         return std::any_of(handles.begin(), handles.end(), [](const GenerationHandle& handle) {
             return handle->get_status() == GenerationStatus::RUNNING;
@@ -157,13 +157,7 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
     // Concurrent infer() calls take turns: one runs step(), which advances the requests of all calls, and the others
     // wait for that step to end and then re-check their own requests.
     std::unique_lock<std::mutex> lock{m_step_mutex};
-    while (true) {
-        if (chunk_streamer) {
-            stream_available_tokens();
-        }
-        if (!requests_running() && m_steps_completed >= cleanup_step_target) {
-            break;
-        }
+    while (requests_running()) {
         if (m_stepping) {
             m_step_cv.wait(lock);
             continue;
@@ -182,19 +176,9 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
         }
         lock.lock();
         m_stepping = false;
-        ++m_steps_completed;
         m_step_cv.notify_all();
     }
-    // Terminal tokens can still be queued once the loop above exits; drain them under the same mutex, since
-    // stream_available_tokens() reads m_steps_completed/m_stepping. end() touches only the streamer, not that
-    // shared state, so it can run unlocked.
-    if (chunk_streamer) {
-        stream_available_tokens();
-    }
     lock.unlock();
-    if (chunk_streamer) {
-        chunk_streamer->end();
-    }
 
     std::vector<std::string> texts;
     std::vector<VLMDecodedResults> results;
@@ -206,14 +190,9 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
         // returning nonempty output doesn't by itself mean the transcription is complete.
         utils::assert_request_was_scheduled(handle->get_status(), request_ids[i]);
 
-        std::vector<int64_t> generated_ids;
-        if (chunk_streamer) {
-            generated_ids = std::move(streamed_ids);
-        } else {
-            const std::vector<GenerationOutput> outputs = handle->read_all();
-            OPENVINO_ASSERT(!outputs.empty(), "Qwen3-ASR request produced no output.");
-            generated_ids = outputs.front().generated_ids;
-        }
+        const std::vector<GenerationOutput> outputs = handle->read_all();
+        OPENVINO_ASSERT(!outputs.empty(), "Qwen3-ASR request produced no output.");
+        const std::vector<int64_t>& generated_ids = outputs.front().generated_ids;
 
         const auto decode_start_time = std::chrono::steady_clock::now();
         VLMDecodedResults result;
@@ -230,6 +209,47 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
     // only the first result, since chunks scheduled in the same step share that step's inference duration. Calling
     // it per handle would count that duration once per chunk instead of once per step.
     append_perf_metrics(results, perf_metrics);
+    return texts;
+}
+
+std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer_exclusive(const std::vector<AudioChunk>& chunks,
+                                                                            const ASRGenerationConfig& config,
+                                                                            ASRPerfMetrics& perf_metrics,
+                                                                            const std::shared_ptr<StreamerBase>& streamer,
+                                                                            const std::string& streaming_prefix) {
+    {
+        const std::lock_guard<std::mutex> lock{m_step_mutex};
+        OPENVINO_ASSERT(m_active_streaming_calls == 0 && m_active_exclusive_calls == 0,
+                        "Qwen3-ASR: this generate() call cannot run while another generate() call or a streaming "
+                        "session is using this pipeline.");
+        ++m_active_exclusive_calls;
+    }
+    const CounterDecrementGuard active_call_guard{m_step_mutex, m_active_exclusive_calls};
+
+    const std::string prompt = build_text_prompt(config, streaming_prefix);
+
+    std::vector<std::vector<ov::Tensor>> audios;
+    audios.reserve(chunks.size());
+    for (const AudioChunk& chunk : chunks) {
+        audios.push_back({wrap_chunk_audio(chunk)});
+    }
+
+    // Qwen3ASRPipelineBase::generate() allows a streamer only for a single chunk.
+    const StreamerVariant chunk_streamer =
+        streamer ? StreamerVariant{create_chunk_streamer(streamer, config)} : StreamerVariant{std::monostate{}};
+    const std::vector<VLMDecodedResults> results =
+        m_impl.generate(std::vector<std::string>(chunks.size(), prompt),
+                        audios_batches(audios),
+                        generation_config_batches(
+                            std::vector<GenerationConfig>(chunks.size(), create_chunk_generation_config(config))),
+                        ov::genai::streamer(chunk_streamer));
+    append_perf_metrics(results, perf_metrics);
+
+    std::vector<std::string> texts;
+    texts.reserve(results.size());
+    for (const VLMDecodedResults& result : results) {
+        texts.push_back(result.texts.at(0));
+    }
     return texts;
 }
 

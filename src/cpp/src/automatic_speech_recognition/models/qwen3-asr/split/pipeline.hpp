@@ -20,9 +20,12 @@ namespace ov::genai {
 
 /**
  * @brief Runs Qwen3-ASR split export (audio encoder, text embeddings and language model) through
- * ContinuousBatchingPipeline with PagedAttention backend. Every infer() call submits its audio chunks as requests.
- * Concurrent infer() calls take turns running ContinuousBatchingPipeline::step(); each step advances the requests of
- * all calls, so streaming sessions and generate() calls from different threads share one batch.
+ * ContinuousBatchingPipeline with PagedAttention backend. infer() submits its audio chunks as requests and steps
+ * them cooperatively with any other concurrent infer() call, so concurrent streaming sessions (and a streaming
+ * session alongside a generate() call's decode of one chunk) share one batch. infer_exclusive(), used for a plain
+ * generate() call, instead runs its chunks through ContinuousBatchingPipeline::generate() directly, which requires
+ * sole use of the pipeline for its duration -- so it cannot run at the same time as any infer() call, streaming or
+ * not. Only concurrent infer() calls may share this pipeline.
  */
 class Qwen3ASRContinuousBatchingAdapter : public Qwen3ASRPipelineBase {
 public:
@@ -42,17 +45,25 @@ private:
     std::mutex m_step_mutex;
     std::condition_variable m_step_cv;
     bool m_stepping = false;
-    // Incremented after every completed step(), so a caller that just called handle->stop() -- which flips the
-    // handle's status immediately, before the backend has run the step() that actually frees its resources and
-    // publishes its perf metrics -- can tell whether a step has run since, rather than trusting its own handles'
-    // status alone.
-    uint64_t m_steps_completed = 0;
+    // Both guarded by m_step_mutex. infer() requires m_active_exclusive_calls == 0 before registering itself in
+    // m_active_streaming_calls; infer_exclusive() requires both counters to be 0 before registering itself in
+    // m_active_exclusive_calls. This keeps a generate() call (infer_exclusive()) and a streaming decode (infer())
+    // mutually exclusive on this pipeline, while letting any number of infer() calls run concurrently with
+    // each other.
+    size_t m_active_streaming_calls = 0;
+    size_t m_active_exclusive_calls = 0;
 
     std::vector<std::string> infer(const std::vector<AudioChunk>& chunks,
                                    const ASRGenerationConfig& config,
                                    ASRPerfMetrics& perf_metrics,
                                    const std::shared_ptr<StreamerBase>& streamer,
                                    const std::string& streaming_prefix = "") override;
+
+    std::vector<std::string> infer_exclusive(const std::vector<AudioChunk>& chunks,
+                                             const ASRGenerationConfig& config,
+                                             ASRPerfMetrics& perf_metrics,
+                                             const std::shared_ptr<StreamerBase>& streamer,
+                                             const std::string& streaming_prefix = "") override;
 };
 
 /**

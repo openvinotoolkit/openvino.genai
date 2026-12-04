@@ -83,7 +83,7 @@ ASRDecodedResults Qwen3ASRPipelineBase::generate(const AudiosView& audios,
                     chunks.size(),
                     " chunks. Call generate() without a streamer.");
 
-    const auto infer_results = infer(chunks, config, results.perf_metrics, streamer);
+    const auto infer_results = infer_exclusive(chunks, config, results.perf_metrics, streamer);
     if (streamer) {
         streamer->end();
     }
