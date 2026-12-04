@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <variant>
+#include <vector>
 
 #include "openvino/openvino.hpp"
 #include "gguf_metadata.hpp"
@@ -26,13 +27,20 @@ using GGUFLoad = std::tuple<std::unordered_map<std::string, GGUFMetaData>,
 
 template <typename... Args>
 std::string format(const std::string& fmt, Args... args) {
-    int size_s = std::snprintf(nullptr, 0, fmt.c_str(), args...);
+    auto run_snprintf = [&](char* dst, size_t cap) -> int {
+        if constexpr (sizeof...(Args) == 0) {
+            return std::snprintf(dst, cap, fmt.c_str(), 0);
+        } else {
+            return std::snprintf(dst, cap, fmt.c_str(), args...);
+        }
+    };
+    int size_s = run_snprintf(nullptr, 0);
     OPENVINO_ASSERT(size_s >= 0, "Error during string formatting.");
     auto size = static_cast<size_t>(size_s);
-    std::string fmtStr(size, '\0');
-    int written = std::snprintf(fmtStr.data(), size + 1, fmt.c_str(), args...);
+    std::vector<char> buffer(size + 1);
+    int written = run_snprintf(buffer.data(), buffer.size());
     OPENVINO_ASSERT(written >= 0 && static_cast<size_t>(written) == size, "Error during string formatting.");
-    return fmtStr;
+    return std::string(buffer.data(), size);
 }
 
 ov::Shape get_shape(const gguf_tensor& tensor);
