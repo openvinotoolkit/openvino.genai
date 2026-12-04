@@ -76,7 +76,8 @@ public:
                                 const std::string& device,
                                 const ov::AnyMap& properties)
         : WhisperPipelineImplBase{models_path},
-          m_sampler(m_tokenizer) {
+          m_sampler(m_tokenizer),
+          m_is_npu(device == "NPU") {
         ov::AnyMap properties_copy = properties;
         m_generation_config.update_generation_config(properties_copy);
         erase_whisper_generation_config_keys(properties_copy);
@@ -126,6 +127,9 @@ public:
                                    const std::shared_ptr<StreamerBase> streamer) override {
         auto start_time = std::chrono::steady_clock::now();
         WhisperGenerationConfig config = utils::prepare_per_generate_config(m_generation_config, generation_config);
+        OPENVINO_ASSERT(!m_is_npu || !config.return_avg_logprob,
+                        "'return_avg_logprob' is not supported on NPU device. Use CPU or disable "
+                        "'return_avg_logprob'.");
 
         auto [context_tokens, tokenization_duration_microseconds] = prepare_context_tokens(config, m_tokenizer);
 
@@ -146,6 +150,7 @@ public:
 
         result.language = generate_result.language;
         result.words = generate_result.words;
+        result.avg_logprobs = std::move(generate_result.avg_logprobs);
 
         result.perf_metrics = generate_result.perf_metrics;
         result.perf_metrics.raw_metrics.tokenization_durations.emplace_back(tokenization_duration_microseconds);
@@ -179,6 +184,7 @@ private:
     ov::InferRequest m_encoder;
     std::shared_ptr<ov::genai::WhisperDecoder> m_decoder;
     Sampler m_sampler;
+    bool m_is_npu;
 };
 
 std::pair<std::string, Any> generation_config(const WhisperGenerationConfig& config) {

@@ -13,13 +13,15 @@ import functools
 import pytest
 import openvino
 import datasets
-from transformers import AutoProcessor, AutoTokenizer
+from transformers import AutoProcessor, AutoTokenizer, LogitsProcessor, LogitsProcessorList
 from transformers.pipelines.automatic_speech_recognition import AutomaticSpeechRecognitionPipeline
 from optimum.intel.openvino import OVModelForSpeechSeq2Seq
 import gc
 import json
 import typing
+import math
 import numpy as np
+import torch
 import pathlib
 import importlib.metadata as metadata
 from packaging.version import parse
@@ -1239,6 +1241,132 @@ def test_random_sampling(model_descr, sample_from_dataset, pipeline_type):
     )
 
     assert genai_result.texts[0] != hf_result["text"]
+
+
+AVG_LOGPROB_TOLERANCE = 1e-3
+SAMPLING_AVG_LOGPROB_TOLERANCE = 5e-3
+EOT_LOGPROB_TOLERANCE = 5e-4
+
+
+class ScoreRecorder(LogitsProcessor):
+    def __init__(self) -> None:
+        self.scores: list[torch.Tensor] = []
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        self.scores.append(scores[0].detach().clone())
+        return scores
+
+
+def openai_avg_logprob(token_logprobs: list[float], ends_with_eot: bool) -> float:
+    return sum(token_logprobs) / (len(token_logprobs) - int(ends_with_eot) + 1)
+
+
+def teacher_forced_logprobs(hf_pipe, sample, prompt: list[int], tokens: list[int], genai_config) -> list[float]:
+    input_features = hf_pipe.feature_extractor(sample, sampling_rate=16000, return_tensors="pt").input_features
+    decoder_input_ids = torch.tensor([prompt + tokens[:-1]])
+    logits = hf_pipe.model(input_features=input_features, decoder_input_ids=decoder_input_ids).logits
+    logits = logits[0, len(prompt) - 1 :]
+    logits[:, genai_config.suppress_tokens] = -math.inf
+    logits[0, genai_config.begin_suppress_tokens] = -math.inf
+    logprobs = torch.log_softmax(logits, dim=-1)
+    return [logprobs[step, token].item() for step, token in enumerate(tokens)]
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+@pytest.mark.parametrize("streamer_for_test", ["Streamer"], indirect=True)
+@pytest.mark.parametrize(
+    "generate_kwargs,avg_logprob_tolerance",
+    [
+        pytest.param({}, AVG_LOGPROB_TOLERANCE, id="greedy"),
+        pytest.param(
+            {"do_sample": True, "temperature": 0.7, "top_p": 0.9, "rng_seed": 42},
+            SAMPLING_AVG_LOGPROB_TOLERANCE,
+            id="sampling",
+        ),
+    ],
+)
+def test_avg_logprob_matches_teacher_forced_reference(
+    model_descr, sample_from_dataset, streamer_for_test, generate_kwargs, avg_logprob_tolerance
+):
+    _, _, hf_pipe, genai_pipe = read_asr_model(model_descr)
+    genai_config = genai_pipe.get_generation_config()
+    streamer, result_handler = streamer_for_test
+
+    default_result = genai_pipe.generate(sample_from_dataset, language="en", **generate_kwargs)
+    result = genai_pipe.generate(
+        sample_from_dataset, language="en", return_avg_logprob=True, streamer=streamer, **generate_kwargs
+    )
+
+    assert default_result.avg_logprobs is None
+    assert result.texts == default_result.texts
+
+    tokens = result_handler.container.copy()
+    prompt = [
+        genai_config.decoder_start_token_id,
+        genai_config.lang_to_id["<|en|>"],
+        genai_config.transcribe_token_id,
+        genai_config.no_timestamps_token_id,
+    ]
+    logprobs = teacher_forced_logprobs(hf_pipe, sample_from_dataset, prompt, tokens, genai_config)
+    ends_with_eot = tokens[-1] == genai_config.eos_token_id
+    expected = openai_avg_logprob(logprobs, ends_with_eot)
+    assert result.avg_logprobs == pytest.approx([expected], abs=avg_logprob_tolerance)
+
+    if not generate_kwargs:
+        assert ends_with_eot
+        result_handler.reset()
+        truncated_result = genai_pipe.generate(
+            sample_from_dataset,
+            language="en",
+            return_avg_logprob=True,
+            streamer=streamer,
+            max_new_tokens=len(tokens) - 1,
+        )
+        assert result_handler.container == tokens[:-1]
+        truncated_expected = openai_avg_logprob(logprobs[:-1], ends_with_eot=False)
+        assert truncated_result.avg_logprobs == pytest.approx([truncated_expected], abs=AVG_LOGPROB_TOLERANCE)
+
+        eot_contribution = len(tokens) * (result.avg_logprobs[0] - truncated_result.avg_logprobs[0])
+        assert logprobs[-1] < -2 * EOT_LOGPROB_TOLERANCE
+        assert eot_contribution == pytest.approx(logprobs[-1], abs=EOT_LOGPROB_TOLERANCE)
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_avg_logprob_with_timestamps_matches_hf(model_descr, sample_from_dataset):
+    _, _, hf_pipe, genai_pipe = read_asr_model(model_descr, pipeline_type=PipelineType.ASR)
+    eos_token_id = genai_pipe.get_generation_config().eos_token_id
+
+    result = genai_pipe.generate(sample_from_dataset, language="en", return_timestamps=True, return_avg_logprob=True)
+
+    input_features = hf_pipe.feature_extractor(sample_from_dataset, sampling_rate=16000, return_tensors="pt")
+    recorder = ScoreRecorder()
+    hf_pipe.model.generate(
+        input_features.input_features,
+        language="en",
+        task="transcribe",
+        return_timestamps=True,
+        logits_processor=LogitsProcessorList([recorder]),
+    )
+    logprobs = [torch.log_softmax(scores, dim=-1).max().item() for scores in recorder.scores]
+    ends_with_eot = recorder.scores[-1].argmax().item() == eos_token_id
+
+    expected = openai_avg_logprob(logprobs, ends_with_eot)
+    assert result.metadata[0]["avg_logprobs"] == pytest.approx([expected], abs=AVG_LOGPROB_TOLERANCE)
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0, "long_form": True}], indirect=True)
+def test_avg_logprob_longform_has_one_entry_per_window(model_descr, sample_from_dataset):
+    _, _, _, genai_pipe = read_asr_model(model_descr)
+
+    result = genai_pipe.generate(sample_from_dataset, language="en", return_avg_logprob=True)
+
+    num_windows = len(result.perf_metrics.whisper_raw_metrics.encode_inference_durations)
+    assert num_windows > 1
+    assert len(result.avg_logprobs) == num_windows
+    assert all(-math.inf < avg_logprob <= 0.0 for avg_logprob in result.avg_logprobs)
 
 
 @pytest.mark.parametrize(
