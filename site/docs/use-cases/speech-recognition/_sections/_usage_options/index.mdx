@@ -559,6 +559,10 @@ Qwen3-ASR streaming supports only audio that fits a single chunk. On NPU, this m
 If the recording requires multiple chunks, `generate()` throws an exception when a streamer is passed. Call `generate()` without a streamer instead.
 
 On NPU, `MAX_PROMPT_LEN` limits the input for each chunk, including audio embeddings and text tokens. The input is rejected if it exceeds this limit.
+The split pipeline uses a fixed prompt capacity by default. To enable automatic capacity selection, pass `NPU_PROMPT_BUCKETS=True` when constructing the Qwen3-ASR split ASR pipeline on NPU.
+With bucketing enabled, the pipeline chooses a capacity of 64, 128, 256, 512, or 1024 tokens based on each chunk's input length and generation budget.
+The first request for each capacity compiles the corresponding NPU language model and can take longer. Subsequent requests reuse that model. Keeping multiple compiled language models increases memory use; the audio encoder and text embeddings model are shared across capacities.
+An explicit `MAX_PROMPT_LEN` or `MIN_RESPONSE_LEN`, or compiled blob import or export, takes precedence over bucketing and uses a fixed capacity.
 `MIN_RESPONSE_LEN` adds room for generated tokens in the compiled KV cache; it is not a minimum output length. The input and generated tokens share the cache, so the available output budget depends on the input length.
 If the cache fills before decoding finishes, the transcription can be truncated. Increase `MIN_RESPONSE_LEN` if more output capacity is needed.
 

@@ -22,6 +22,7 @@
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/inputs_embedder.hpp"
 #include "visual_language/lfm3_omni/speech_engine.hpp"
+#include "visual_language/npu_prompt_buckets.hpp"
 #include "visual_language/pipeline_base.hpp"
 #include "visual_language/embeddings_registry.hpp"
 #include "visual_language/vlm_chat_context.hpp"
@@ -117,6 +118,7 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     // or logits[N, 1, vocab_size] for non-NPU if slice_before_matmul transformation
     // is successfully applied (pattern may not match all model architectures).
     ov::InferRequest m_language;
+    std::optional<utils::NpuPromptBuckets> m_npu_prompt_buckets;
     // LoRA adapter controller
     std::optional<AdapterController> m_adapter_controller;
     // True if chat mode is activated to save conversation
@@ -198,6 +200,7 @@ private:
 
         auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
         auto& properties_copy = filtered_properties.fork();
+        const bool use_npu_prompt_buckets = utils::pop_or_default(properties_copy, utils::NPU_PROMPT_BUCKETS, false);
         if (m_generation_config.adapters) {
             // Forward the adapters to InputsEmbedder sub-models before the language model prefix is set below.
             properties_copy[utils::FORWARDED_ADAPTERS_PROPERTY] = *m_generation_config.adapters;
@@ -239,8 +242,15 @@ private:
 
         ov::CompiledModel compiled_language_model;
         if (m_is_npu) {
-            utils::KVDesc kv_desc;
             update_npu_properties(models_dir, lm_properties);
+            if (use_npu_prompt_buckets && m_vlm_config.model_type == VLMModelType::QWEN3_ASR &&
+                !m_adapter_controller && !utils::NpuPromptBuckets::has_fixed_capacity(lm_properties)) {
+                m_max_prompt_len = utils::DEFAULT_NPU_MAX_PROMPT_LEN;
+                m_npu_prompt_buckets.emplace(language_model, std::move(lm_properties), kv_pos);
+                finalize_initialization(language_model, kv_pos);
+                return;
+            }
+            utils::KVDesc kv_desc;
             std::tie(compiled_language_model, kv_desc) = utils::compile_decoder_for_npu(
                 language_model,
                 lm_properties,
@@ -463,8 +473,10 @@ public:
         auto& raw_counters = perf_metrics.raw_metrics;
 
         if (!m_is_chat_conversation) {
-            reset_language_state();
-            m_language.get_tensor("attention_mask").set_shape({1, 0});
+            if (!m_npu_prompt_buckets) {
+                reset_language_state();
+                m_language.get_tensor("attention_mask").set_shape({1, 0});
+            }
             // A previous generate() that threw after tokenization skipped the cache_state.reset_state() at the end of
             // generate().
             m_inputs_embedder->get_cache_state().reset_state();
@@ -803,8 +815,10 @@ public:
         m_active_history = history_state;
 
         if (use_full_history) {
-            reset_language_state();
-            m_language.get_tensor("attention_mask").set_shape({1, 0});
+            if (!m_npu_prompt_buckets) {
+                reset_language_state();
+                m_language.get_tensor("attention_mask").set_shape({1, 0});
+            }
             m_inputs_embedder->get_cache_state().reset_state();
             m_inputs_embedder->start_chat("");
             m_embedder_has_chat_history = true;
@@ -963,8 +977,10 @@ public:
         m_video_id = 0;
         m_audio_id = 0;
         // Resetting state may be slow.
-        reset_language_state();
-        m_language.get_tensor("attention_mask").set_shape({0, 0});
+        if (m_language) {
+            reset_language_state();
+            m_language.get_tensor("attention_mask").set_shape({0, 0});
+        }
         // clear all chat history
         m_inputs_embedder->finish_chat();
         m_embedder_has_chat_history = false;
@@ -1094,6 +1110,9 @@ private:
                 "VLM pipeline on NPU may only process input embeddings up to ", m_max_prompt_len,
                 " tokens. ", inputs_embeds.get_shape().at(1), " is passed.\nSet the \"MAX_PROMPT_LEN\""
                 " config option to increase the limit.");
+            if (m_npu_prompt_buckets) {
+                m_language = m_npu_prompt_buckets->prepare(inputs_embeds.get_shape().at(1), generation_config);
+            }
         }
 
         utils::CacheState& cache_state = m_inputs_embedder->get_cache_state();
