@@ -1234,27 +1234,16 @@ bool requires_sdpa(const std::filesystem::path& models_dir) {
     return vlm_config.model_type == VLMModelType::LFM3_OMNI;
 }
 
-// The NPUW PA front-end serves the language model only. NPUW_PA and NPU_USE_NPUW move under its role,
-// so the embedding models compile as in the stateful NPU pipeline.
-ov::AnyMap scope_npuw_pa_to_language_model(ov::AnyMap properties, const std::string& device) {
-    auto language_model = utils::get_model_properties(properties, "language_model", device);
-    // NPUW_PA is an NPUW option, so NPUW is on by default, as for the stateful NPU pipeline
-    utils::set_config_default(language_model, "NPU_USE_NPUW", std::string{"YES"});
-    for (const char* name : {"NPUW_PA", "NPU_USE_NPUW"}) {
-        properties.erase(name);
-    }
-    auto device_properties = utils::pop_or_default<ov::AnyMap>(properties, ov::device::properties.name(), {});
-    if (auto it = device_properties.find(device); it != device_properties.end()) {
-        auto npu_properties = it->second.as<ov::AnyMap>();
-        for (const char* name : {"NPUW_PA", "NPU_USE_NPUW"}) {
-            npu_properties.erase(name);
-        }
-        it->second = npu_properties;
-    }
-    if (!device_properties.empty()) {
-        properties[ov::device::properties.name()] = device_properties;
-    }
+// NPUW_PA selects the NPU PA front-end for the language model. A VLM's properties also go to its embedding
+// models, which run on the CPU, so NPUW_PA moves under the language model's role, with NPUW on, as for the
+// stateful NPU pipeline.
+ov::AnyMap scope_npuw_pa_to_language_model(ov::AnyMap properties) {
+    properties.erase("NPUW_PA");
+    properties.erase("NPU_USE_NPUW");
     auto model_properties = utils::pop_or_default<ov::AnyMap>(properties, utils::PER_MODEL_PROPERTIES, {});
+    auto language_model = utils::pop_or_default<ov::AnyMap>(model_properties, "language_model", {});
+    language_model["NPUW_PA"] = "YES";
+    language_model["NPU_USE_NPUW"] = "YES";
     model_properties["language_model"] = language_model;
     properties[utils::PER_MODEL_PROPERTIES] = model_properties;
     return properties;
@@ -1276,7 +1265,7 @@ VLMPipeline::VLMPipeline(
         auto [plugin_properties, scheduler_config] =
             utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
         m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(
-            models_dir, scheduler_config, device, scope_npuw_pa_to_language_model(plugin_properties, device));
+            models_dir, scheduler_config, device, scope_npuw_pa_to_language_model(plugin_properties));
     } else if (device == "NPU") {
         auto it = properties.find("scheduler_config");
         OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
@@ -1339,7 +1328,7 @@ VLMPipeline::VLMPipeline(
                                                                  config_dir_path,
                                                                  scheduler_config,
                                                                  device,
-                                                                 scope_npuw_pa_to_language_model(plugin_properties, device),
+                                                                 scope_npuw_pa_to_language_model(plugin_properties),
                                                                  generation_config);
     } else if (device == "NPU") {
         auto it = properties.find("scheduler_config");
