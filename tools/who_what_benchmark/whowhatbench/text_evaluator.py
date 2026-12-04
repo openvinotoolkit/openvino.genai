@@ -98,12 +98,7 @@ class TextEvaluator(BaseEvaluator):
         self.is_genai = is_genai or generation_config is not None
         self.is_llamacpp = is_llamacpp
         self.generation_strategy = GenerationStrategy.create(
-            self.metrics_list,
-            self.is_genai,
-            self.is_llamacpp,
-            self.kld_ctx,
-            self.kld_chunk,
-            continuous_batching=generation_config is not None,
+            self.metrics_list, self.is_genai, self.is_llamacpp, self.kld_ctx, self.kld_chunk
         )
         self.requisted_artifacts = ArtifactsSchema(self.metrics_list, self.long_prompt)
 

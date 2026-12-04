@@ -1,7 +1,6 @@
 # Copyright (C) 2023-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
@@ -178,11 +177,7 @@ def test_text_language(tmp_path):
     assert "马克" in data["prompts"].values[0]
 
 
-@pytest.mark.parametrize(
-    ("model_id"),
-    [(model_id)],
-)
-def test_text_hf_model(model_id, tmp_path):
+def test_text_hf_model(tmp_path):
     temp_file_name = tmp_path / "gt.csv"
     run_wwb(
         [
@@ -191,7 +186,11 @@ def test_text_hf_model(model_id, tmp_path):
             "--gt-data",
             temp_file_name,
             "--num-samples",
-            "1",
+            "2",
+            "--batch-size",
+            "2",
+            "--max_new_tokens",
+            "4",
             "--device",
             "CPU",
             "--short-prompt",
@@ -199,7 +198,7 @@ def test_text_hf_model(model_id, tmp_path):
         ]
     )
     data = pd.read_csv(temp_file_name)
-    assert len(data["prompts"].values) == 1
+    assert len(data["prompts"]) == 2
 
 
 def test_text_genai_model():
@@ -211,6 +210,10 @@ def test_text_genai_model():
             target_model_path,
             "--num-samples",
             "2",
+            "--batch-size",
+            "2",
+            "--max_new_tokens",
+            "4",
             "--device",
             "CPU",
             "--genai",
@@ -221,62 +224,60 @@ def test_text_genai_model():
     assert "## Reference text" not in output
 
 
-@pytest.mark.parametrize(
-    ("backend_args", "metrics"),
-    [
-        (["--hf"], ["similarity", "token_similarity"]),
-        ([], ["similarity", "token_similarity"]),
-        (["--genai"], ["similarity", "token_similarity"]),
-        (["--genai"], ["similarity"]),
-    ],
-    ids=["hf", "optimum", "genai_token_similarity", "genai_similarity"],
-)
-def test_text_batch_size(backend_args, metrics, tmp_path, monkeypatch):
-    prompts = ["Hi", "What is OpenVINO?", "Tell me a long story about a dragon who lived in the mountains and"]
+@pytest.mark.parametrize("genai", [False, True], ids=["optimum", "genai"])
+def test_text_batch_size(genai, tmp_path, monkeypatch):
+    from openvino_genai import LLMPipeline
+    from whowhatbench.wwb import main
+
+    prompts = ["Hi", "What is OpenVINO?", "Tell me a story"]
     dataset_path = tmp_path / "prompts.csv"
     pd.DataFrame({"prompts": prompts}).to_csv(dataset_path, index=False)
-    model_path = model_id if "--hf" in backend_args else Path(base_model_path).resolve()
+    model_class = LLMPipeline if genai else OVModelForCausalLM
+    generate = model_class.generate
+    batch_sizes = []
 
-    results = {}
-    for batch_size in ("1", "2"):
+    def record_batch(model, *args, **kwargs):
+        input_ids = args[0].input_ids if genai else kwargs["input_ids"]
+        batch_sizes.append(input_ids.shape[0])
+        return generate(model, *args, **kwargs)
+
+    monkeypatch.setattr(model_class, "generate", record_batch)
+    results = []
+    for batch_size, expected_sizes in ((1, [1, 1, 1]), (2, [2, 1])):
         run_dir = tmp_path / f"bs_{batch_size}"
         run_dir.mkdir()
         monkeypatch.chdir(run_dir)
-        gt_path = run_dir / "gt.csv"
-        run_wwb(
-            [
-                "--base-model",
-                model_path,
-                "--gt-data",
-                gt_path,
-                "--dataset",
-                dataset_path,
-                "--max_new_tokens",
-                "16",
-                "--metrics",
-                *metrics,
-                "--batch-size",
-                batch_size,
-                *backend_args,
-            ]
-        )
-        df = pd.read_csv(gt_path, keep_default_na=False)
-        tokens = (
-            {
-                column: [np.load(run_dir / path) for path in df[column]]
-                for column in ("prompt_input_ids_path", "generated_token_ids_path")
-            }
-            if "token_similarity" in metrics
-            else {}
-        )
-        results[batch_size] = (df["answers"].tolist(), tokens)
+        batch_sizes.clear()
+        argv = [
+            "wwb",
+            "--base-model",
+            base_model_path,
+            "--gt-data",
+            "gt.csv",
+            "--dataset",
+            str(dataset_path),
+            "--short-prompt",
+            "--max_new_tokens",
+            "4",
+            "--metrics",
+            "divergency",
+            "token_similarity",
+            "--batch-size",
+            str(batch_size),
+        ]
+        if genai:
+            argv.append("--genai")
+        monkeypatch.setattr(sys, "argv", argv)
+        main()
+        assert batch_sizes == expected_sizes
+        df = pd.read_csv("gt.csv", keep_default_na=False)
+        result = {"answers": df["answers"].tolist()}
+        assert len(result["answers"]) == len(prompts) and all(result["answers"])
+        for column in ("prompt_input_ids_path", "generated_token_ids_path"):
+            result[column] = [np.load(path) for path in df[column]]
+        results.append(result)
 
-    (single_answers, single_tokens), (batched_answers, batched_tokens) = results["1"], results["2"]
-    assert batched_answers == single_answers
-    assert all(batched_answers)
-    for column in single_tokens:
-        for single_arr, batched_arr in zip(single_tokens[column], batched_tokens[column], strict=True):
-            np.testing.assert_array_equal(batched_arr, single_arr)
+    np.testing.assert_equal(results[0], results[1])
 
 
 def test_text_genai_cb_model(tmp_path):

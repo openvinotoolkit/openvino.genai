@@ -9,6 +9,7 @@ import numpy as np
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Protocol
+from torch.nn.utils.rnn import pad_sequence
 
 from whowhatbench.utils import patch_awq_for_inference, get_ignore_parameters_flag
 from whowhatbench.artifacts_manager import GenerationResults, Metrics
@@ -129,14 +130,8 @@ def _first_sequence_per_prompt(sequences, prompt_count):
 class GenAIGeneration(BaseGenerationStrategy):
     supports_batching = True
 
-    def __init__(self, metrics_list: list = None, *, continuous_batching=False, **kwargs):
+    def __init__(self, metrics_list: list = None, **kwargs):
         super().__init__(metrics_list)
-        if continuous_batching:
-            self._generate = self._generate_continuous_batch
-        elif metrics_list and Metrics.TOKEN_SIMILARITY.value in metrics_list:
-            self._generate = self._generate_encoded
-        else:
-            self._generate = self._generate_text
 
     def run_generation(
         self,
@@ -152,38 +147,37 @@ class GenAIGeneration(BaseGenerationStrategy):
         generation_config_extra=None,
         context: TextGenerationContext | None = None,
     ) -> GenerationResults | list[GenerationResults]:
-        generate_kwargs = dict(
-            do_sample=False,
-            max_new_tokens=max_new_tokens,
-            apply_chat_template=use_chat_template,
-            num_assistant_tokens=num_assistant_tokens,
-            assistant_confidence_threshold=assistant_confidence_threshold,
-        )
-        if empty_adapters:
-            import openvino_genai
+        single_prompt = isinstance(question, str)
+        if context is not None and context.generation_config is not None:
+            prompts = [question] if single_prompt else question
+            output = model.generate(prompts, [context.generation_config] * len(prompts))
+            results = [GenerationResults(answer_text=result.m_generation_ids[0]) for result in output]
+        else:
+            generate_kwargs = dict(
+                do_sample=False,
+                max_new_tokens=max_new_tokens,
+                apply_chat_template=use_chat_template,
+                num_assistant_tokens=num_assistant_tokens,
+                assistant_confidence_threshold=assistant_confidence_threshold,
+            )
+            if empty_adapters:
+                import openvino_genai
 
-            generate_kwargs["adapters"] = openvino_genai.AdapterConfig()
-        if generation_config_extra:
-            generate_kwargs.update(generation_config_extra)
+                generate_kwargs["adapters"] = openvino_genai.AdapterConfig()
+            if generation_config_extra:
+                generate_kwargs.update(generation_config_extra)
 
-        results = self._generate(model, question, generate_kwargs, context)
-        return results[0] if isinstance(question, str) else results
+            if self.metrics_list and Metrics.TOKEN_SIMILARITY.value in self.metrics_list:
+                results = self._generate_encoded(model, question, generate_kwargs)
+            else:
+                output = model.generate(question, **generate_kwargs)
+                texts = [output] if isinstance(output, str) else output.texts
+                texts = _first_sequence_per_prompt(texts, 1 if single_prompt else len(question))
+                results = [GenerationResults(answer_text=text) for text in texts]
+        return results[0] if single_prompt else results
 
     @staticmethod
-    def _generate_text(model, question, generate_kwargs, context):
-        output = model.generate(question, **generate_kwargs)
-        prompt_count = 1 if isinstance(question, str) else len(question)
-        texts = _first_sequence_per_prompt([output] if isinstance(output, str) else output.texts, prompt_count)
-        return [GenerationResults(answer_text=text) for text in texts]
-
-    @staticmethod
-    def _generate_continuous_batch(model, question, generate_kwargs, context):
-        prompts = [question] if isinstance(question, str) else question
-        output = model.generate(prompts, [context.generation_config] * len(prompts))
-        return [GenerationResults(answer_text=result.m_generation_ids[0]) for result in output]
-
-    @staticmethod
-    def _generate_encoded(model, question, generate_kwargs, context):
+    def _generate_encoded(model, question, generate_kwargs):
         tokenizer = model.get_tokenizer()
         use_chat_template = generate_kwargs["apply_chat_template"]
         if use_chat_template:
@@ -255,21 +249,17 @@ class OptimumHFGeneration(BaseGenerationStrategy):
             for inputs in encoded:
                 inputs.pop("token_type_ids", None)
 
-        if len(encoded) == 1:
-            batch_inputs = encoded[0]
-            padded_len = batch_inputs["input_ids"].shape[-1]
-        else:
-            padded_len = max(inputs["input_ids"].shape[-1] for inputs in encoded)
+        batch_inputs = encoded[0]
+        if len(encoded) > 1:
             pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
             if pad_token_id is None:
                 pad_token_id = model.generation_config.pad_token_id
             batch_inputs = {}
             for key in encoded[0]:
-                batch_inputs[key] = encoded[0][key].new_full(
-                    (len(encoded), padded_len), pad_token_id if key == "input_ids" else 0
-                )
-                for row, inputs in enumerate(encoded):
-                    batch_inputs[key][row, padded_len - inputs[key].shape[-1] :] = inputs[key][0]
+                rows = [inputs[key][0] for inputs in encoded]
+                fill = pad_token_id if key == "input_ids" else 0
+                batch_inputs[key] = pad_sequence(rows, batch_first=True, padding_value=fill, padding_side="left")
+        padded_len = batch_inputs["input_ids"].shape[-1]
 
         with patch_awq_for_inference(getattr(model, "is_awq", None) is not None):
             tokens = model.generate(
@@ -541,17 +531,14 @@ class GenerationStrategy:
     TEXT_ANSWER_METRICS = (Metrics.SIMILARITY.value, Metrics.DIVERGENCY.value, Metrics.TOKEN_SIMILARITY.value)
 
     @staticmethod
-    def create(
-        metrics_list, is_genai, is_llamacpp, kld_ctx=None, kld_chunk=None, *, continuous_batching=False
-    ) -> BaseGenerationStrategy:
+    def create(metrics_list, is_genai, is_llamacpp, kld_ctx=None, kld_chunk=None) -> BaseGenerationStrategy:
         is_kl_requested = Metrics.KL_DIVERGENCY.value in metrics_list
         is_answer_requested = any(metric in metrics_list for metric in GenerationStrategy.TEXT_ANSWER_METRICS)
-        is_genai = is_genai or continuous_batching
 
         strategies = []
         if is_answer_requested:
             if is_genai:
-                strategies.append(GenAIGeneration(metrics_list, continuous_batching=continuous_batching))
+                strategies.append(GenAIGeneration(metrics_list))
             elif is_llamacpp:
                 strategies.append(LlamaCPPGeneration(metrics_list))
             else:
