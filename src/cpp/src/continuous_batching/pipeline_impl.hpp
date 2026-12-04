@@ -168,8 +168,11 @@ protected:
     void _append_proposed_candidates(const ContinuousBatchingScheduler::Output& scheduler_output);
     /// The largest window the hook may fill for a sequence with generated_len tokens.
     size_t _max_candidates(const SequenceGroup& request, size_t generated_len) const;
-    /// Moves the processed prefix of a request that no step has scheduled yet back to processed_tokens.
-    void _rewind_awaiting_request_prefix(const SequenceGroup::Ptr& request, size_t processed_tokens);
+    /// Moves the processed prefix of a request that no step has scheduled yet back to at most processed_tokens.
+    /// Returns false when a linear-attention re-restore ran out of memory; the request then carries the error.
+    bool _rewind_awaiting_request_prefix(const SequenceGroup::Ptr& request, size_t processed_tokens);
+    /// Frees the blocks of a request that no step has scheduled yet and restores its prefix up to ceiling.
+    virtual void _restore_awaiting_request_prefix(const SequenceGroup::Ptr& request, size_t ceiling);
 
     virtual void drop_requests();
 
