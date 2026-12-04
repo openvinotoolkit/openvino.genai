@@ -12,7 +12,7 @@ from importlib.resources import files
 from .registry import register_evaluator, BaseEvaluator
 from .whowhat_metrics import TextDivergency, TextSimilarity, KLDivergency
 from .text_generation_strategies import GenerationStrategy, TextGenerationFn, TextGenerationContext
-from .artifacts_manager import GenerationResults, Metrics, ArtifactsSchema, ArtifactsManager
+from .artifacts_manager import Metrics, ArtifactsSchema, ArtifactsManager
 
 
 PROMPTS_FILE = 'text_prompts.yaml'
@@ -48,6 +48,7 @@ class TextEvaluator(BaseEvaluator):
         is_genai=False,
         is_llamacpp=False,
         output_dir=None,
+        batch_size=1,
     ) -> None:
         assert (
             base_model is not None or gt_data is not None
@@ -60,7 +61,6 @@ class TextEvaluator(BaseEvaluator):
         self._crop_question = crop_question
         self.num_samples = num_samples
         self.generation_config = generation_config
-        self.seqs_per_request = seqs_per_request
         if gen_answer_fn is not None:
             self.generation_fn = gen_answer_fn
         self.use_chat_template = use_chat_template
@@ -69,8 +69,11 @@ class TextEvaluator(BaseEvaluator):
         self.generation_config_extra = generation_config_extra or {}
         self.kld_ctx = kld_ctx
         self.kld_chunk = kld_chunk
-        if self.generation_config is not None:
-            assert self.seqs_per_request is not None
+        if generation_config is not None and seqs_per_request is not None and batch_size == 1:
+            batch_size = seqs_per_request
+        if batch_size < 1:
+            raise ValueError("batch_size must be a positive integer.")
+        self.batch_size = batch_size
         self.empty_adapters = empty_adapters
 
         # Take language from the base model if provided
@@ -92,7 +95,7 @@ class TextEvaluator(BaseEvaluator):
         if not self.metrics_list:
             self.metrics_list = [Metrics.SIMILARITY.value]
 
-        self.is_genai = is_genai
+        self.is_genai = is_genai or generation_config is not None
         self.is_llamacpp = is_llamacpp
         self.generation_strategy = GenerationStrategy.create(
             self.metrics_list, self.is_genai, self.is_llamacpp, self.kld_ctx, self.kld_chunk
@@ -136,11 +139,11 @@ class TextEvaluator(BaseEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             reference_token_ids_path = None
-            if isinstance(self.gt_data, pd.DataFrame) and "prompt_input_ids_path" in self.gt_data.columns:
-                reference_token_ids_path = []
-                for _, row in self.gt_data.iterrows():
-                    if isinstance(row.get("prompt_input_ids_path"), str):
-                        reference_token_ids_path.append(row["prompt_input_ids_path"])
+            if self.generation_config is None and (
+                gen_answer_fn is not None or Metrics.KL_DIVERGENCY.value in self.metrics_list
+            ):
+                paths = self.gt_data.get("prompt_input_ids_path", [])
+                reference_token_ids_path = [path for path in paths[: self.num_samples] if isinstance(path, str)]
 
             predictions = self._generate_data(
                 model_or_data,
@@ -203,7 +206,17 @@ class TextEvaluator(BaseEvaluator):
         reference_token_ids_path=None,
         output_dir=None,
     ):
-        gen_answer_fn = gen_answer_fn or self.generation_strategy.run_generation
+        run_generation = self.generation_strategy.run_generation
+        if generation_config is not None:
+            for key, value in self.generation_config_extra.items():
+                if hasattr(generation_config, key):
+                    setattr(generation_config, key, value)
+        elif gen_answer_fn is not None:
+            if self.batch_size > 1:
+                raise ValueError("batch_size > 1 is not supported with a custom gen_answer_fn.")
+            run_generation = gen_answer_fn
+        if self.batch_size > 1 and not self.generation_strategy.supports_batching:
+            raise NotImplementedError(f"{self.generation_strategy.whoami} does not support batch_size > 1.")
 
         if self.test_data:
             if isinstance(self.test_data, str):
@@ -221,22 +234,23 @@ class TextEvaluator(BaseEvaluator):
             prompt_data = yaml.safe_load(data_path.read_text(encoding='utf-8'))
             data = pd.DataFrame.from_dict(prompt_data[self.language])
 
-        prompt_data = data["prompts"]
-        prompts = prompt_data.values if self.num_samples is None else prompt_data.values[: self.num_samples]
+        prompts = data["prompts"].values[: self.num_samples]
 
         artifacts_collector = ArtifactsManager(self.requisted_artifacts, output_dir)
-        generated_token_ids = artifacts_collector.collect_metadata_for_generation(reference_token_ids_path)
+        reference_ids = artifacts_collector.collect_metadata_for_generation(reference_token_ids_path)
 
-        if generation_config is None:
-            for sample_idx, p in enumerate(tqdm(prompts, desc="Evaluate pipeline")):
-                reference_tokens = None
-                if generated_token_ids is not None and sample_idx < len(generated_token_ids):
-                    reference_tokens = generated_token_ids[sample_idx]
-
-                output = gen_answer_fn(
+        single_prompt = self.batch_size == 1
+        with tqdm(total=len(prompts), desc="Evaluate pipeline") as progress_bar:
+            for start in range(0, len(prompts), self.batch_size):
+                batch = list(prompts[start : start + self.batch_size])
+                context = TextGenerationContext(
+                    reference_tokens=reference_ids[start] if reference_ids and start < len(reference_ids) else None,
+                    generation_config=generation_config,
+                )
+                output = run_generation(
                     model,
                     self.tokenizer,
-                    p,
+                    batch[0] if single_prompt else batch,
                     self.max_new_tokens,
                     self._crop_question,
                     self.use_chat_template,
@@ -244,40 +258,11 @@ class TextEvaluator(BaseEvaluator):
                     self.num_assistant_tokens,
                     self.assistant_confidence_threshold,
                     generation_config_extra=self.generation_config_extra,
-                    context=TextGenerationContext(reference_tokens=reference_tokens),
+                    context=context,
                 )
-
-                artifacts_collector.collect(
-                    sample_idx,
-                    p,
-                    output,
-                )
-        else:
-            if self.generation_config_extra:
-                for k, v in self.generation_config_extra.items():
-                    if hasattr(generation_config, k):
-                        setattr(generation_config, k, v)
-            with tqdm(total=len(prompt_data.values), desc="Evaluate pipeline") as progress_bar:
-                batch = []
-                for p_idx, p in enumerate(prompt_data.values):
-                    progress_bar.update(1)
-                    batch.append(p)
-                    if (
-                        len(batch) == self.seqs_per_request
-                        or p_idx == len(prompt_data.values) - 1
-                    ):
-                        batch_start_idx = p_idx - len(batch) + 1
-                        ans_batch = model.generate(
-                            batch, [generation_config] * len(batch)
-                        )
-                        for batch_offset, ans in enumerate(ans_batch):
-                            sample_idx = batch_start_idx + batch_offset
-                            artifacts_collector.collect(
-                                sample_idx,
-                                batch[batch_offset],
-                                GenerationResults(answer_text=ans.m_generation_ids[0]),
-                            )
-
-                        batch.clear()
+                outputs = [output] if single_prompt else output
+                for idx, (prompt, result) in enumerate(zip(batch, outputs, strict=True), start):
+                    artifacts_collector.collect(idx, prompt, result)
+                progress_bar.update(len(batch))
 
         return artifacts_collector.build_csv(self.language, self.long_prompt, self.metrics_list)
