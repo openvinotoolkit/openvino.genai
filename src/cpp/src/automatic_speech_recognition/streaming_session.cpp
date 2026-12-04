@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <chrono>
+#include <cmath>
+#include <limits>
 
 #include "openvino/genai/automatic_speech_recognition/streaming_session.hpp"
 
@@ -16,15 +18,27 @@ namespace {
 constexpr size_t SAMPLE_RATE = 16000;
 
 void validate_streaming_config(const ASRStreamingConfig& config) {
-    OPENVINO_ASSERT(config.chunk_size_sec > 0.0f,
-                    "ASRStreamingConfig: chunk_size_sec must be > 0, got ",
-                    config.chunk_size_sec);
     OPENVINO_ASSERT(config.window_chunk_num == 0 || config.window_chunk_num > config.unfixed_chunk_num,
                     "ASRStreamingConfig: window_chunk_num (",
                     config.window_chunk_num,
                     ") must be 0 (unbounded) or greater than unfixed_chunk_num (",
                     config.unfixed_chunk_num,
                     ")");
+}
+
+// Validates chunk_size_sec and resolves it to a sample count.
+size_t resolve_chunk_size_samples(const ASRStreamingConfig& config) {
+    OPENVINO_ASSERT(std::isfinite(config.chunk_size_sec) && config.chunk_size_sec > 0.0f,
+                    "ASRStreamingConfig: chunk_size_sec must be a finite value > 0, got ",
+                    config.chunk_size_sec);
+    const double samples = static_cast<double>(config.chunk_size_sec) * static_cast<double>(SAMPLE_RATE);
+    OPENVINO_ASSERT(samples >= 1.0 && samples <= static_cast<double>(std::numeric_limits<size_t>::max()),
+                    "ASRStreamingConfig: chunk_size_sec (",
+                    config.chunk_size_sec,
+                    ") must correspond to at least one sample and be representable at ",
+                    SAMPLE_RATE,
+                    " Hz");
+    return static_cast<size_t>(samples);
 }
 
 }  // namespace
@@ -143,10 +157,11 @@ ASRStreamingSession::ASRStreamingSession(ASRPipeline& pipeline,
                                          const ASRStreamingConfig& streaming_config,
                                          const std::optional<ASRGenerationConfig>& generation_config) {
     validate_streaming_config(streaming_config);
+    const size_t chunk_size_samples = resolve_chunk_size_samples(streaming_config);
     std::shared_ptr<ASRPipelineImplBase> owner = pipeline.m_impl;
     const ASRGenerationConfig resolved = generation_config.value_or(pipeline.get_generation_config());
     m_impl = owner->create_streaming_session_impl(streaming_config, resolved);
-    m_impl->attach(std::move(owner), static_cast<size_t>(streaming_config.chunk_size_sec * SAMPLE_RATE));
+    m_impl->attach(std::move(owner), chunk_size_samples);
 }
 
 ASRStreamingSession::~ASRStreamingSession() = default;
