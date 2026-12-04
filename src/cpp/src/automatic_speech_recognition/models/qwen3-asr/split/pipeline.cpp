@@ -4,6 +4,7 @@
 #include "pipeline.hpp"
 
 #include <algorithm>
+#include <chrono>
 
 #include "utils.hpp"
 
@@ -189,9 +190,11 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
             generated_ids = outputs.front().generated_ids;
         }
 
+        const auto decode_start_time = std::chrono::steady_clock::now();
         VLMDecodedResults result;
         result.texts.push_back(m_tokenizer.decode(generated_ids));
         result.perf_metrics = handle->get_vlm_perf_metrics();
+        PerfMetrics::emplace_duration(result.perf_metrics.raw_metrics.detokenization_durations, decode_start_time);
         if (result.perf_metrics.raw_metrics.m_inference_durations.empty()) {
             result.perf_metrics.raw_metrics.m_inference_durations.emplace_back(0.0f);
         }
