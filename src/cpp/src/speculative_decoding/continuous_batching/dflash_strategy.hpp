@@ -11,9 +11,9 @@
 
 namespace ov::genai {
 
-// DFlash speculative decoding on continuous batching: the target validates candidates and exports the
-// hidden states of the requested layers; the draft proposes each request's candidates in one forward
-// over the window [target hidden-state context rows ; seed + mask block rows].
+// DFlash speculative decoding on continuous batching: the target validates candidates in a core pipeline and hands the
+// hidden states of the requested layers to the draft hook; the draft proposes each request's candidates in one
+// forward over the window [target hidden-state context rows ; seed + mask block rows].
 class ContinuousBatchingPipeline::DFlashDecodingImpl : public ContinuousBatchingPipeline::SpeculativeDecodingImpl {
 public:
     DFlashDecodingImpl(const ov::genai::ModelDesc& main_model_desc,
@@ -40,13 +40,15 @@ public:
 
 protected:
     DFlashDecodingImpl() = default;
-    void align_request_pair_processed_prefix(uint64_t request_id) override;
-    void validate_awaiting_requests(const std::vector<SequenceGroup::Ptr>& main_awaiting_requests,
-                                    const std::vector<SequenceGroup::Ptr>& draft_awaiting_requests) const override;
+    /// @brief Installs the DFlash draft hook on main; call it once, from the constructor.
+    void use_dflash_hook(std::shared_ptr<ContinuousBatchingImpl> main,
+                         std::shared_ptr<ContinuousBatchingForDFlashDecodingImpl> draft);
     void validate_request_config(const GenerationConfig& config) const;
     static GenerationConfig make_draft_generation_config(const GenerationConfig& config);
 
     ov::genai::utils::dflash::DFlashRTInfo m_rt_info;
+    // Read from the stateful target, since the core main exposes no linear-attention getter.
+    bool m_target_has_linear_attention = false;
 };
 
 }  // namespace ov::genai

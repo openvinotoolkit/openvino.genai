@@ -964,15 +964,47 @@ TEST_F(DFlashCBPipelineTest, RejectedCandidatesLeaveThePenaltyHistory) {
     ASSERT_EQ(generated(group), (std::vector<int64_t>{7, 17, 30, 20, 21, 25}));
 }
 
+namespace {
+
+// A target with the last_hidden_state output that the speculation hook needs; the rejection tests never run it.
+ov::InferRequest compile_hidden_state_main() {
+    auto input_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape::dynamic(1));
+    input_ids->output(0).get_tensor().set_names({"input_ids"});
+    auto logits = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 8}, {0.0f});
+    logits->output(0).get_tensor().set_names({"logits"});
+    auto hidden = ov::op::v0::Constant::create(ov::element::f32, {1, 1, HIDDEN_SIZE}, {0.0f});
+    hidden->output(0).get_tensor().set_names({"last_hidden_state"});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{logits, hidden}, ov::ParameterVector{input_ids});
+    return ov::Core().compile_model(model, "CPU").create_infer_request();
+}
+
+}  // namespace
+
 class DFlashStrategyTest : public testing::Test, public ov::genai::ContinuousBatchingPipeline {
 protected:
+    class HookMain : public ContinuousBatchingImpl {
+    public:
+        HookMain() {
+            m_sampler = std::make_shared<ov::genai::Sampler>();
+            m_is_validation_mode_enabled = true;
+            m_model_runner = std::make_shared<ov::genai::ModelRunner>(compile_hidden_state_main(), 4, 1);
+        }
+    };
+
+    // The strategy runs on the hook path, with pipelines that let the tests see whether a request reached them.
     class StrategyInstance : public DFlashDecodingImpl {
     public:
-        explicit StrategyInstance(ov::genai::ModelInputType input_type = ov::genai::ModelInputType::TOKENS) {
+        explicit StrategyInstance(ov::genai::ModelInputType input_type = ov::genai::ModelInputType::TOKENS)
+            : main(std::make_shared<HookMain>()),
+              draft(std::make_shared<ContinuousBatchingForDFlashDecodingImpl>()) {
             m_model_input_type = input_type;
+            use_dflash_hook(main, draft);
         }
         using DFlashDecodingImpl::make_draft_generation_config;
         using DFlashDecodingImpl::validate_request_config;
+
+        std::shared_ptr<HookMain> main;
+        std::shared_ptr<ContinuousBatchingForDFlashDecodingImpl> draft;
     };
 
     static void expect_rejected(const ov::genai::GenerationConfig& config,
@@ -986,6 +1018,8 @@ protected:
         } catch (const ov::Exception& exception) {
             EXPECT_NE(std::string(exception.what()).find(expected_message), std::string::npos) << exception.what();
         }
+        EXPECT_TRUE(strategy.main->get_awaiting_requests().empty());
+        EXPECT_FALSE(strategy.draft->find_awaiting_request(0));
     }
 };
 
