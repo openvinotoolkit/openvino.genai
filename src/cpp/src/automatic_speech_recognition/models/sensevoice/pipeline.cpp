@@ -359,6 +359,7 @@ void SenseVoiceSmall::validate_generation_config(const ASRGenerationConfig& conf
                     "SenseVoiceSmall uses single-pass CTC greedy decoding and does not support beam search, "
                     "sampling, or tree (EAGLE) decoding. Set num_beams=1, do_sample=false, tree_depth=0.");
     OPENVINO_ASSERT(!config.is_assisting_generation(), "SenseVoiceSmall does not support assisted generation.");
+    OPENVINO_ASSERT(!config.return_no_speech_prob, "SenseVoiceSmall does not support 'return_no_speech_prob'.");
 }
 
 }  // namespace ov::genai
