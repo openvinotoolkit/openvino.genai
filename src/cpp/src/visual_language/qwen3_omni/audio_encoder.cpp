@@ -22,24 +22,22 @@ constexpr size_t WHISPER_N_FFT = 400;
 constexpr size_t WHISPER_HOP_LENGTH = 160;
 }  // namespace
 
-AudioEncoderQwen3Omni::AudioEncoderQwen3Omni(const std::filesystem::path& model_dir,
+AudioEncoderQwen3Omni::AudioEncoderQwen3Omni(const VLMModelSource& source,
                                              const VLMConfig& config,
                                              const std::string& device,
                                              const ov::AnyMap& properties)
     : m_config(config),
-      m_feature_extractor(config.audio_config_num_mel_bins,
-                          WHISPER_SAMPLING_RATE,
-                          WHISPER_N_FFT,
-                          WHISPER_HOP_LENGTH) {
-    // Resolve canonical paths to prevent path traversal via attacker-controlled model_dir.
-    const auto canonical_model_dir = std::filesystem::weakly_canonical(model_dir);
-    auto model_path = model_dir / "openvino_audio_encoder_model.xml";
-    auto canonical_model_path = std::filesystem::weakly_canonical(model_path);
-    OPENVINO_ASSERT(canonical_model_path.string().rfind(canonical_model_dir.string(), 0) == 0,
-                    "Refusing to load audio encoder file outside model_dir: ",
-                    canonical_model_path.string());
+      m_feature_extractor(config.audio_config_num_mel_bins, WHISPER_SAMPLING_RATE, WHISPER_N_FFT, WHISPER_HOP_LENGTH) {
+    if (const auto* dir_source = dynamic_cast<const VLMDirectoryModelSource*>(&source)) {
+        // Resolve canonical paths to prevent path traversal via attacker-controlled model_dir.
+        const auto canonical_model_dir = std::filesystem::weakly_canonical(dir_source->config_dir());
+        auto canonical_model_path = std::filesystem::weakly_canonical(dir_source->model_path("audio_encoder"));
+        OPENVINO_ASSERT(canonical_model_path.string().rfind(canonical_model_dir.string(), 0) == 0,
+                        "Refusing to load audio encoder file outside model_dir: ",
+                        canonical_model_path.string());
+    }
     // Audio encoder is optional - model works as text+vision VLM without it
-    if (!std::filesystem::exists(model_path)) {
+    if (!source.has_model("audio_encoder")) {
         return;
     }
 
@@ -48,7 +46,7 @@ AudioEncoderQwen3Omni::AudioEncoderQwen3Omni(const std::filesystem::path& model_
     OPENVINO_ASSERT(m_config.audio_config_n_window > 0,
                     "audio_config.n_window must be > 0");
 
-    auto model = utils::singleton_core().read_model(model_path);
+    auto model = source.read_model("audio_encoder");
     auto compiled = utils::singleton_core().compile_model(
         model, device, utils::get_model_properties(properties, "audio_encoder", device));
     m_ireq_queue = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
