@@ -3968,3 +3968,113 @@ TEST_P(ValidationWindowSchedulerTest, recompute_runs_its_validation_window_after
 }
 
 INSTANTIATE_TEST_SUITE_P(WithAndWithoutDynamicSplitFuse, ValidationWindowSchedulerTest, ::testing::Bool());
+
+// A separate prefill budget for the prompt phase of dynamic_split_fuse scheduling. By default the prompt phase
+// shares max_num_batched_tokens with the tokens the generation phase already scheduled in the same step, which
+// throttles deep prefill queues at high concurrency (openvino.genai#4972). max_num_prefill_tokens > 0 gives the
+// prompt phase its own budget, but only while the queue is deep: a single waiting prompt keeps the shared budget
+// so that shallow queues do not pay for the knob.
+TEST(TestScheduler, prompt_phase_shares_batched_tokens_with_generation_phase_by_default) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.max_num_batched_tokens = 32;
+    scheduler_config.num_kv_blocks = 32;
+    scheduler_config.max_num_seqs = 4;
+    scheduler_config.dynamic_split_fuse = true;
+    // max_num_prefill_tokens stays 0
+
+    std::vector<uint64_t> tokens(40);
+    std::iota(tokens.begin(), tokens.end(), 0);
+
+    auto make_request = [&tokens](uint64_t request_id) {
+        return std::make_shared<SequenceGroup>(
+            request_id,
+            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+            utils::get_greedy_config());
+    };
+
+    std::vector<SequenceGroup::Ptr> requests = {make_request(0), make_request(1)};
+    ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+
+    auto out = scheduler.schedule(requests);
+    // the first prompt consumes the whole budget, the second one is left with the leftovers - nothing
+    EXPECT_EQ(out.m_total_num_scheduled_tokens, 32u);
+    EXPECT_EQ(requests[0]->get_num_scheduled_tokens(), 32u);
+    EXPECT_EQ(requests[1]->get_num_scheduled_tokens(), 0u);
+
+    free_requests(scheduler, requests);
+}
+
+TEST(TestScheduler, separate_prefill_budget_gives_every_waiting_prompt_its_own_allowance) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.max_num_batched_tokens = 32;
+    // the same budget for the prompt phase, independent of the decode tokens of the same step
+    scheduler_config.max_num_prefill_tokens = 32;
+    scheduler_config.num_kv_blocks = 32;
+    scheduler_config.max_num_seqs = 4;
+    scheduler_config.dynamic_split_fuse = true;
+
+    std::vector<uint64_t> tokens(40);
+    std::iota(tokens.begin(), tokens.end(), 0);
+
+    auto make_request = [&tokens](uint64_t request_id) {
+        return std::make_shared<SequenceGroup>(
+            request_id,
+            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+            utils::get_greedy_config());
+    };
+
+    std::vector<SequenceGroup::Ptr> requests = {make_request(0), make_request(1)};
+    ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+
+    auto out = scheduler.schedule(requests);
+    // a single scheduling step now runs both prompts at full speed: 32 + 32 tokens, twice
+    // max_num_batched_tokens
+    EXPECT_EQ(out.m_total_num_scheduled_tokens, 64u);
+    EXPECT_EQ(requests[0]->get_num_scheduled_tokens(), 32u);
+    EXPECT_EQ(requests[1]->get_num_scheduled_tokens(), 32u);
+
+    free_requests(scheduler, requests);
+}
+
+TEST(TestScheduler, separate_prefill_budget_keeps_the_shared_budget_for_a_single_waiting_prompt) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.max_num_batched_tokens = 32;
+    // larger than the shared budget, so that it would change the token count below if the depth gate let it through
+    scheduler_config.max_num_prefill_tokens = 64;
+    scheduler_config.num_kv_blocks = 32;
+    scheduler_config.max_num_seqs = 4;
+    scheduler_config.dynamic_split_fuse = true;
+
+    std::vector<uint64_t> prompt_tokens(32);
+    std::iota(prompt_tokens.begin(), prompt_tokens.end(), 0);
+    std::vector<uint64_t> queued_tokens(40);
+    std::iota(queued_tokens.begin(), queued_tokens.end(), 0);
+
+    auto make_request = [](std::vector<uint64_t>& tokens, uint64_t request_id) {
+        return std::make_shared<SequenceGroup>(
+            request_id,
+            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+            utils::get_greedy_config());
+    };
+
+    std::vector<SequenceGroup::Ptr> requests = {make_request(prompt_tokens, 0)};
+    ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+
+    // prefill the first request, it fills the token budget exactly and moves to the generation phase
+    auto out1 = scheduler.schedule(requests);
+    ASSERT_EQ(out1.m_total_num_scheduled_tokens, 32u);
+    for (auto& sequence : requests[0]->get_running_sequences()) {
+        sequence->append_token(16, 0.9);
+    }
+    requests[0]->finish_iteration();
+
+    // a new prompt arrives: the generation phase of the first request is scheduled first, so a single
+    // waiting prompt keeps the shared budget (32 - 1 scheduled decode token) instead of max_num_prefill_tokens
+    requests.push_back(make_request(queued_tokens, 1));
+    auto out2 = scheduler.schedule(requests);
+    EXPECT_EQ(out2.m_total_num_scheduled_tokens, 32u);
+    EXPECT_EQ(requests[0]->get_num_scheduled_tokens(), 1u);
+    EXPECT_EQ(requests[1]->get_num_scheduled_tokens(), 31u);
+
+    free_requests(scheduler, requests);
+}

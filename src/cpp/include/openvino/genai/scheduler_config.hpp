@@ -22,6 +22,15 @@ struct SchedulerConfig {
     // When ContinuousBatching is invoked from LLMPipeline (client scenario) by default max_num_batched_tokens is not limited.
     std::size_t max_num_batched_tokens = 256;
 
+    // A separate per-step budget for prefill tokens (dynamic_split_fuse mode only).
+    // When 0 (default), the prompt phase shares max_num_batched_tokens with the
+    // decode tokens scheduled in the same step - and since the generation phase is
+    // scheduled first, deep prefill queues drain with whatever budget the running
+    // decodes leave behind, which inflates TTFT at high concurrency. When > 0, the
+    // prompt phase gets its own budget of this many tokens per step regardless of
+    // the decode load, trading a heavier step for faster prefill admission.
+    std::size_t max_num_prefill_tokens = 0;
+
     // total number of KV blocks available to scheduler logic
     std::size_t num_kv_blocks = 0;
 
@@ -110,7 +119,8 @@ struct SchedulerConfig {
                cache_size == other.cache_size && num_linear_attention_blocks == other.num_linear_attention_blocks &&
                dynamic_split_fuse == other.dynamic_split_fuse && use_cache_eviction == other.use_cache_eviction &&
                max_num_seqs == other.max_num_seqs && enable_prefix_caching == other.enable_prefix_caching &&
-               cache_interval_multiplier == other.cache_interval_multiplier;
+               cache_interval_multiplier == other.cache_interval_multiplier &&
+               max_num_prefill_tokens == other.max_num_prefill_tokens;
     }
 
     /**
@@ -124,6 +134,7 @@ struct SchedulerConfig {
         std::ostringstream oss;
         oss << "SchedulerConfig { \n";
         oss << "  max_num_batched_tokens: " << max_num_batched_tokens << "\n";
+        oss << "  max_num_prefill_tokens: " << max_num_prefill_tokens << " (0 = share max_num_batched_tokens with decode)\n";
         oss << "  num_kv_blocks: " << num_kv_blocks << "\n";
         oss << "  cache_size: " << cache_size << "\n";
         oss << "  num_linear_attention_blocks: " << num_linear_attention_blocks << "\n";
