@@ -21,7 +21,13 @@ from whowhatbench.model_loaders import TORCH_DTYPES, load_model
 from whowhatbench import EVALUATOR_REGISTRY
 from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_support
 from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
-from whowhatbench.utils import get_json_config, load_audio_dataset, resolve_json_dataset_path, read_json_dataset
+from whowhatbench.utils import (
+    get_json_config,
+    load_audio_dataset,
+    load_video_prompts,
+    read_json_dataset,
+    resolve_json_dataset_path,
+)
 from whowhatbench.artifacts_manager import Metrics
 
 # Configure logging
@@ -313,6 +319,18 @@ def parse_args():
         type=int,
         default=None,
         help="Defines the number of denoising steps for image and video generation.",
+    )
+    parser.add_argument(
+        "--decode-timestep",
+        type=float,
+        default=None,
+        help="Text-to-video/image-to-video specific parameter that defines the timestep conditioning value passed to the VAE decoder.",
+    )
+    parser.add_argument(
+        "--decode-noise-scale",
+        type=float,
+        default=None,
+        help="Text-to-video/image-to-video specific parameter that defines the noise interpolation factor applied before VAE decoding.",
     )
     parser.add_argument(
         "--seed",
@@ -645,6 +663,8 @@ def check_args(args):
 def load_prompts(args):
     if args.dataset is None:
         return None
+    if getattr(args, "model_type", None) in ("text-to-video", "image-to-video"):
+        return load_video_prompts(args, load_dataset_fn=load_dataset)
     # Allow passing a local CSV file through the same --dataset interface.
     # This keeps VLM evaluation deterministic and independent of remote dataset
     # availability. The CSV must contain a "prompts" column and may optionally
@@ -676,16 +696,17 @@ def load_prompts(args):
             return str(path)
 
         prompts = list(df["prompts"])
+        if "videos" in df.columns:
+            videos = [_resolve_media(v) for v in df["videos"]]
+        else:
+            videos = [None] * len(prompts)
+
         if "images" in df.columns:
             images = [
                 load_image(resolved) if (resolved := _resolve_media(v)) is not None else None for v in df["images"]
             ]
         else:
             images = [None] * len(prompts)
-        if "videos" in df.columns:
-            videos = [_resolve_media(v) for v in df["videos"]]
-        else:
-            videos = [None] * len(prompts)
 
         return {"prompts": prompts, "images": images, "videos": videos}
 
@@ -1062,10 +1083,16 @@ def genai_gen_text2video(
     frame_rate=25,
     guidance_scale=3,
     guidance_rescale=0,
+    decode_timestep=None,
+    decode_noise_scale=None,
     generator=None,
     empty_adapters=False,
 ):
     kwargs = {"negative_prompt": negative_prompt} if guidance_scale > 1 else {}
+    if decode_timestep is not None:
+        kwargs["decode_timestep"] = decode_timestep
+    if decode_noise_scale is not None:
+        kwargs["decode_noise_scale"] = decode_noise_scale
     if empty_adapters:
         import openvino_genai
 
@@ -1098,10 +1125,16 @@ def genai_gen_image2video(
     frame_rate=25,
     guidance_scale=3,
     guidance_rescale=0,
+    decode_timestep=None,
+    decode_noise_scale=None,
     generator=None,
     empty_adapters=False,
 ):
     kwargs = {"negative_prompt": negative_prompt} if guidance_scale > 1 else {}
+    if decode_timestep is not None:
+        kwargs["decode_timestep"] = decode_timestep
+    if decode_noise_scale is not None:
+        kwargs["decode_noise_scale"] = decode_noise_scale
     if empty_adapters:
         import openvino_genai
 
@@ -1428,6 +1461,8 @@ def create_evaluator(base_model, args):
                 num_samples=args.num_samples,
                 num_inference_steps=args.num_inference_steps,
                 num_frames=args.video_frames_num,
+                decode_timestep=args.decode_timestep,
+                decode_noise_scale=args.decode_noise_scale,
                 gen_video_fn=genai_gen_text2video if args.genai else None,
                 is_genai=args.genai,
                 seed=args.seed,
@@ -1437,10 +1472,12 @@ def create_evaluator(base_model, args):
             return EvaluatorCLS(
                 base_model=base_model,
                 gt_data=args.gt_data,
-                test_data=prompts,
+                test_data=get_prompts(),
                 num_samples=args.num_samples,
                 num_inference_steps=args.num_inference_steps,
                 num_frames=args.video_frames_num,
+                decode_timestep=args.decode_timestep,
+                decode_noise_scale=args.decode_noise_scale,
                 gen_video_fn=genai_gen_image2video if args.genai else None,
                 is_genai=args.genai,
                 seed=args.seed,

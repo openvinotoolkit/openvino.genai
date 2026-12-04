@@ -4,6 +4,7 @@ type VideoGenerationModelType = {
   imageToVideo: boolean;
   loraSupport: boolean;
   links: string[];
+  notesLink?: string;
 };
 
 export const VIDEO_GENERATION_MODELS: VideoGenerationModelType[] = [
@@ -12,7 +13,8 @@ export const VIDEO_GENERATION_MODELS: VideoGenerationModelType[] = [
     textToVideo: true,
     imageToVideo: true,
     loraSupport: true,
-    links: ['https://huggingface.co/Lightricks/LTX-Video'],
+    links: ['https://huggingface.co/Lightricks/LTX-Video', 'https://huggingface.co/Lightricks/LTX-Video-0.9.5'],
+    notesLink: '#ltx-video-notes',
   },
   {
     architecture: 'LTX-2',
