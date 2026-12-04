@@ -35,7 +35,20 @@ Qwen3ASRStreamingSessionImpl::Qwen3ASRStreamingSessionImpl(Qwen3ASRPipelineBase*
       m_streaming_config{streaming_config},
       m_generation_config{generation_config},
       m_chunk_size_samples{static_cast<size_t>(streaming_config.chunk_size_sec *
-                                               pipeline->m_feature_extractor.sampling_rate)} {}
+                                               pipeline->m_feature_extractor.sampling_rate)} {
+    // The first WARMUP_PASSES decode passes never commit (see trim_rollback()), so their audio must still be in the
+    // window the first time a pass is eligible to commit -- otherwise that audio is evicted with nothing having ever
+    // committed it, permanently losing it. A window of at least WARMUP_PASSES chunks guarantees the sliding window
+    // cannot evict any audio until chunk count already exceeds WARMUP_PASSES, by which point the pass straddling the
+    // warmup/post-warmup boundary has already decoded (and had the chance to commit) that audio as one contiguous
+    // window.
+    OPENVINO_ASSERT(streaming_config.window_chunk_num == 0 || streaming_config.window_chunk_num >= WARMUP_PASSES,
+                    "ASRStreamingConfig: window_chunk_num (",
+                    streaming_config.window_chunk_num,
+                    ") must be 0 (unbounded) or at least ",
+                    WARMUP_PASSES,
+                    " for Qwen3-ASR streaming, so warmup audio cannot be evicted before it is ever committed.");
+}
 
 std::string Qwen3ASRStreamingSessionImpl::trim_rollback(const std::string& raw) const {
     if (m_chunk_count < WARMUP_PASSES || raw.empty()) {
