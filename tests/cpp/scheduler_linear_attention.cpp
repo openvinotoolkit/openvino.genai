@@ -3,20 +3,22 @@
 //
 
 #include <gtest/gtest.h>
+
 #include <algorithm>
 #include <numeric>
 #include <set>
-#include "openvino/runtime/core.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/parameter.hpp"
+
+#include "continuous_batching/cache/cache_orchestrator.hpp"
+#include "continuous_batching/pipeline_impl.hpp"
+#include "continuous_batching/scheduler.hpp"
+#include "helper.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/generation_config.hpp"
-#include "sequence_group.hpp"
-#include "continuous_batching/scheduler.hpp"
-#include "continuous_batching/pipeline_impl.hpp"
-#include "continuous_batching/cache/cache_orchestrator.hpp"
-#include "helper.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
+#include "sequence_group.hpp"
 #include "utils.hpp"
 
 using namespace ov::genai;
@@ -35,10 +37,11 @@ protected:
             _publish_completed_cache_blocks(scheduler_output);
         }
 
-        void commit_linear_attention_checkpoint_transactions(const std::shared_ptr<ContinuousBatchingScheduler>& scheduler,
-                                                             const std::vector<SequenceGroup::Ptr>& requests,
-                                                             ContinuousBatchingScheduler::Output& scheduler_output,
-                                                             const SamplerOutput& sampler_output) {
+        void commit_linear_attention_checkpoint_transactions(
+            const std::shared_ptr<ContinuousBatchingScheduler>& scheduler,
+            const std::vector<SequenceGroup::Ptr>& requests,
+            ContinuousBatchingScheduler::Output& scheduler_output,
+            const SamplerOutput& sampler_output) {
             m_scheduler = scheduler;
             m_requests = requests;
             _commit_linear_attention_checkpoint_transactions(scheduler_output, sampler_output);
@@ -58,10 +61,10 @@ TEST_F(CBPublicationTest, kv_prefix_caching_republishes_accepted_completed_cow_t
     auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
 
     std::vector<uint64_t> source_tokens = {0, 1, 2, 3, 4, 5};
-    SequenceGroup::Ptr source_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {source_tokens.size()}, source_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr source_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {source_tokens.size()}, source_tokens.data()),
+                                        utils::get_greedy_config());
     const uint64_t source_seq_id = source_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> source_requests = {source_group};
     std::ignore = scheduler->schedule(source_requests);
@@ -123,8 +126,8 @@ SchedulerConfig make_speculative_linear_attention_scheduler_config() {
 
 // Prompt-processes one sequence and leaves it ready for verification.
 SequenceGroup::Ptr make_prompt_processed_sequence_group(ContinuousBatchingScheduler& scheduler,
-                                                       std::vector<SequenceGroup::Ptr>& requests,
-                                                       const std::vector<uint64_t>& tokens) {
+                                                        std::vector<SequenceGroup::Ptr>& requests,
+                                                        const std::vector<uint64_t>& tokens) {
     SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
         0,
         ov::Tensor(ov::element::i64, {tokens.size()}, const_cast<uint64_t*>(tokens.data())),
@@ -171,11 +174,9 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_fork_cows_latest_rows_bef
     ASSERT_TRUE(output.has_linear_attention_paging_data(parent->get_id()));
     ASSERT_TRUE(output.has_linear_attention_paging_data(child->get_id()));
     EXPECT_EQ(output.get_linear_attention_paging_data(parent->get_id()).block_indices,
-              (std::vector<int32_t>{static_cast<int32_t>(parent_latest_row),
-                                    static_cast<int32_t>(parent_latest_row)}));
+              (std::vector<int32_t>{static_cast<int32_t>(parent_latest_row), static_cast<int32_t>(parent_latest_row)}));
     EXPECT_EQ(output.get_linear_attention_paging_data(child->get_id()).block_indices,
-              (std::vector<int32_t>{static_cast<int32_t>(child_latest_row),
-                                    static_cast<int32_t>(child_latest_row)}));
+              (std::vector<int32_t>{static_cast<int32_t>(child_latest_row), static_cast<int32_t>(child_latest_row)}));
     EXPECT_EQ(orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE).num_free_blocks(),
               free_rows_before - 1);
 
@@ -271,10 +272,7 @@ TEST_F(CBPublicationTest, real_sampler_acceptance_promotes_linear_attention_chec
         {{1, 2, 3}, 2, true},
     };
     const std::vector<float> logits{
-        0, 1.f, 0, 0, 0,
-        0, 0, 1.f, 0, 0,
-        0, 0, 0, 1.f, 0,
-        0, 0, 0, 0, 1.f,
+        0, 1.f, 0, 0, 0, 0, 0, 1.f, 0, 0, 0, 0, 0, 1.f, 0, 0, 0, 0, 0, 1.f,
     };
 
     for (const AcceptanceCase& acceptance_case : cases) {
@@ -316,8 +314,7 @@ TEST_F(CBPublicationTest, real_sampler_acceptance_promotes_linear_attention_chec
         const SamplerOutput sampler_output = sampler.sample(requests, validation_logits, true, false, true);
 
         ASSERT_EQ(sampler_output.acceptance_by_sequence.count(sequence_id), 1u);
-        ASSERT_EQ(sampler_output.acceptance_by_sequence.at(sequence_id).accepted_depth,
-                  acceptance_case.expected_depth);
+        ASSERT_EQ(sampler_output.acceptance_by_sequence.at(sequence_id).accepted_depth, acceptance_case.expected_depth);
         EXPECT_EQ(sequence_group->get_num_processed_tokens(), prompt.size());
         auto& kv_block_manager = orchestrator->get_block_manager(CacheType::KV_CACHE);
         const size_t allocated_kv_blocks = kv_block_manager.get_block_tables(sequence_id).front().size();
@@ -336,8 +333,7 @@ TEST_F(CBPublicationTest, real_sampler_acceptance_promotes_linear_attention_chec
         const auto& kv_block_tables = orchestrator->get_kv_block_tables(sequence_id);
         ASSERT_FALSE(kv_block_tables.empty());
         EXPECT_EQ(kv_block_tables.front().size(), expected_kv_blocks);
-        EXPECT_EQ(kv_block_manager.num_free_blocks(),
-              free_kv_blocks_before + allocated_kv_blocks - expected_kv_blocks);
+        EXPECT_EQ(kv_block_manager.num_free_blocks(), free_kv_blocks_before + allocated_kv_blocks - expected_kv_blocks);
         EXPECT_EQ(sequence->has_finished(), acceptance_case.stop_on_second_token);
         if (acceptance_case.stop_on_second_token) {
             EXPECT_EQ(sequence->get_finish_reason(), GenerationFinishReason::STOP);
@@ -350,10 +346,11 @@ TEST_F(CBPublicationTest, invalid_second_kv_tail_target_leaves_all_tables_and_fr
     SchedulerConfig scheduler_config = make_speculative_linear_attention_scheduler_config();
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
     auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
-    auto first_group = std::make_shared<SequenceGroup>(
-        0, std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7}, utils::get_greedy_config());
-    auto second_group = std::make_shared<SequenceGroup>(
-        1, std::vector<int64_t>{8, 9, 10, 11, 12, 13, 14, 15}, utils::get_greedy_config());
+    auto first_group =
+        std::make_shared<SequenceGroup>(0, std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7}, utils::get_greedy_config());
+    auto second_group = std::make_shared<SequenceGroup>(1,
+                                                        std::vector<int64_t>{8, 9, 10, 11, 12, 13, 14, 15},
+                                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests{first_group, second_group};
     std::ignore = scheduler->schedule(requests);
 
@@ -385,10 +382,9 @@ TEST_F(CBPublicationTest, missing_second_acceptance_does_not_promote_first_linea
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
     auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
     scheduler->ensure_linear_attention_pool_blocks(6);
-    auto first_group = std::make_shared<SequenceGroup>(
-        0, std::vector<int64_t>{0, 1, 2, 3}, utils::get_greedy_config());
-    auto second_group = std::make_shared<SequenceGroup>(
-        1, std::vector<int64_t>{4, 5, 6, 7}, utils::get_greedy_config());
+    auto first_group = std::make_shared<SequenceGroup>(0, std::vector<int64_t>{0, 1, 2, 3}, utils::get_greedy_config());
+    auto second_group =
+        std::make_shared<SequenceGroup>(1, std::vector<int64_t>{4, 5, 6, 7}, utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests{first_group, second_group};
     std::ignore = scheduler->schedule(requests);
     first_group->finish_iteration();
@@ -410,12 +406,11 @@ TEST_F(CBPublicationTest, missing_second_acceptance_does_not_promote_first_linea
     ASSERT_TRUE(block_manager.has_temporary_blocks(second_id));
 
     SamplerOutput sampler_output;
-    sampler_output.acceptance_by_sequence.emplace(
-        first_id, SamplerOutput::AcceptanceResult{accepted_depth, 4 + accepted_depth});
+    sampler_output.acceptance_by_sequence.emplace(first_id,
+                                                  SamplerOutput::AcceptanceResult{accepted_depth, 4 + accepted_depth});
     PipelineTestInstance pipeline;
-    EXPECT_THROW(
-        pipeline.commit_linear_attention_checkpoint_transactions(scheduler, requests, output, sampler_output),
-        ov::Exception);
+    EXPECT_THROW(pipeline.commit_linear_attention_checkpoint_transactions(scheduler, requests, output, sampler_output),
+                 ov::Exception);
 
     const auto& first_state_after = block_manager.get_linear_attention_live_state(first_id);
     const auto& second_state_after = block_manager.get_linear_attention_live_state(second_id);
@@ -452,10 +447,9 @@ TEST_F(CBPublicationTest, invalid_second_slot_does_not_promote_first_linear_atte
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
     auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
     scheduler->ensure_linear_attention_pool_blocks(6);
-    auto first_group = std::make_shared<SequenceGroup>(
-        0, std::vector<int64_t>{0, 1, 2, 3}, utils::get_greedy_config());
-    auto second_group = std::make_shared<SequenceGroup>(
-        1, std::vector<int64_t>{4, 5, 6, 7}, utils::get_greedy_config());
+    auto first_group = std::make_shared<SequenceGroup>(0, std::vector<int64_t>{0, 1, 2, 3}, utils::get_greedy_config());
+    auto second_group =
+        std::make_shared<SequenceGroup>(1, std::vector<int64_t>{4, 5, 6, 7}, utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests{first_group, second_group};
     std::ignore = scheduler->schedule(requests);
     first_group->finish_iteration();
@@ -478,9 +472,8 @@ TEST_F(CBPublicationTest, invalid_second_slot_does_not_promote_first_linear_atte
     sampler_output.acceptance_by_sequence.emplace(second_id, SamplerOutput::AcceptanceResult{3, 7});
 
     PipelineTestInstance pipeline;
-    EXPECT_THROW(
-        pipeline.commit_linear_attention_checkpoint_transactions(scheduler, requests, output, sampler_output),
-        ov::Exception);
+    EXPECT_THROW(pipeline.commit_linear_attention_checkpoint_transactions(scheduler, requests, output, sampler_output),
+                 ov::Exception);
 
     const auto& first_state_after = block_manager.get_linear_attention_live_state(first_id);
     const auto& second_state_after = block_manager.get_linear_attention_live_state(second_id);
@@ -506,8 +499,8 @@ TEST_F(CBPublicationTest, abandoned_moved_prepared_promotion_preserves_scratch_u
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config, TEST_BLOCK_SIZE, 1, 2);
     auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
     scheduler->ensure_linear_attention_pool_blocks(3);
-    auto sequence_group = std::make_shared<SequenceGroup>(
-        0, std::vector<int64_t>{0, 1, 2, 3}, utils::get_greedy_config());
+    auto sequence_group =
+        std::make_shared<SequenceGroup>(0, std::vector<int64_t>{0, 1, 2, 3}, utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests{sequence_group};
     std::ignore = scheduler->schedule(requests);
     sequence_group->finish_iteration();
@@ -521,15 +514,13 @@ TEST_F(CBPublicationTest, abandoned_moved_prepared_promotion_preserves_scratch_u
     const size_t free_rows_before = block_manager.num_free_blocks();
     auto* lease = output.m_linear_attention_scratch_leases.at(sequence_id).get();
     const std::vector<CacheOrchestrator::LinearAttentionScratchLease*> leases{lease};
-    const std::vector<BlockManager::TemporaryPromotionRequest> promotion_requests{
-        lease->promotion_request(1)};
+    const std::vector<BlockManager::TemporaryPromotionRequest> promotion_requests{lease->promotion_request(1)};
     auto mismatched_requests = promotion_requests;
     ++mismatched_requests.front().expected_generation;
     EXPECT_THROW(CacheOrchestrator::LinearAttentionScratchLease::prepare_promotions(leases, mismatched_requests),
                  ov::Exception);
     {
-        auto prepared = CacheOrchestrator::LinearAttentionScratchLease::prepare_promotions(
-            leases, promotion_requests);
+        auto prepared = CacheOrchestrator::LinearAttentionScratchLease::prepare_promotions(leases, promotion_requests);
         auto moved = std::move(prepared);
         EXPECT_THROW(prepared.apply(), ov::Exception);
     }
@@ -541,8 +532,7 @@ TEST_F(CBPublicationTest, abandoned_moved_prepared_promotion_preserves_scratch_u
     EXPECT_TRUE(block_manager.has_temporary_blocks(sequence_id));
     EXPECT_EQ(block_manager.num_free_blocks(), free_rows_before);
     {
-        auto prepared = CacheOrchestrator::LinearAttentionScratchLease::prepare_promotions(
-            leases, promotion_requests);
+        auto prepared = CacheOrchestrator::LinearAttentionScratchLease::prepare_promotions(leases, promotion_requests);
         const auto& promoted_indices = prepared.apply();
         ASSERT_EQ(promoted_indices.size(), 1u);
         const auto& committed_state = block_manager.get_linear_attention_live_state(sequence_id);
@@ -567,8 +557,8 @@ TEST_F(CBPublicationTest, non_prefix_prefill_then_decode_advances_linear_attenti
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
     auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
     std::vector<SequenceGroup::Ptr> requests;
-    auto sequence_group = std::make_shared<SequenceGroup>(
-        0, std::vector<int64_t>{0, 1, 2, 3}, utils::get_greedy_config());
+    auto sequence_group =
+        std::make_shared<SequenceGroup>(0, std::vector<int64_t>{0, 1, 2, 3}, utils::get_greedy_config());
     requests.push_back(sequence_group);
     const uint64_t sequence_id = sequence_group->get_running_sequences().front()->get_id();
     PipelineTestInstance pipeline;
@@ -577,7 +567,8 @@ TEST_F(CBPublicationTest, non_prefix_prefill_then_decode_advances_linear_attenti
     sequence_group->finish_iteration();
     pipeline.publish_completed_cache_blocks(scheduler, requests, prefill_output);
     EXPECT_EQ(orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE)
-                  .get_linear_attention_live_state(sequence_id).endpoint,
+                  .get_linear_attention_live_state(sequence_id)
+                  .endpoint,
               4u);
 
     sequence_group->get_running_sequences().front()->append_token(42, 0.f);
@@ -585,7 +576,8 @@ TEST_F(CBPublicationTest, non_prefix_prefill_then_decode_advances_linear_attenti
     sequence_group->finish_iteration();
     pipeline.publish_completed_cache_blocks(scheduler, requests, decode_output);
     EXPECT_EQ(orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE)
-                  .get_linear_attention_live_state(sequence_id).endpoint,
+                  .get_linear_attention_live_state(sequence_id)
+                  .endpoint,
               5u);
     scheduler->free_sequence(sequence_id);
 }
@@ -597,8 +589,8 @@ TEST_F(CBPublicationTest, prefix_prefill_append_updates_live_endpoint_and_row) {
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
     auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
     std::vector<SequenceGroup::Ptr> requests;
-    auto sequence_group = std::make_shared<SequenceGroup>(
-        0, std::vector<int64_t>{0, 1, 2, 3, 4, 5}, utils::get_greedy_config());
+    auto sequence_group =
+        std::make_shared<SequenceGroup>(0, std::vector<int64_t>{0, 1, 2, 3, 4, 5}, utils::get_greedy_config());
     requests.push_back(sequence_group);
     const uint64_t sequence_id = sequence_group->get_running_sequences().front()->get_id();
 
@@ -611,7 +603,8 @@ TEST_F(CBPublicationTest, prefix_prefill_append_updates_live_endpoint_and_row) {
     const auto& live_state = block_manager.get_linear_attention_live_state(sequence_id);
     EXPECT_EQ(live_state.endpoint, 6u);
     ASSERT_EQ(live_state.rows.size(), 1u);
-    EXPECT_EQ(live_state.rows.front()->get_index(), block_manager.get_block_tables(sequence_id).at(0).at(1)->get_index());
+    EXPECT_EQ(live_state.rows.front()->get_index(),
+              block_manager.get_block_tables(sequence_id).at(0).at(1)->get_index());
     scheduler->free_sequence(sequence_id);
 }
 
@@ -622,8 +615,7 @@ TEST_F(CBPublicationTest, multinomial_speculative_commit_preserves_processed_dep
     auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
     scheduler->ensure_linear_attention_pool_blocks(1 + (1 + accepted_depth));
     auto sampling_config = utils::get_multinomial_config();
-    auto sequence_group = std::make_shared<SequenceGroup>(
-        0, std::vector<int64_t>{0, 1, 2, 3}, sampling_config);
+    auto sequence_group = std::make_shared<SequenceGroup>(0, std::vector<int64_t>{0, 1, 2, 3}, sampling_config);
     std::vector<SequenceGroup::Ptr> requests{sequence_group};
     std::ignore = scheduler->schedule(requests);
     sequence_group->finish_iteration();
@@ -632,8 +624,8 @@ TEST_F(CBPublicationTest, multinomial_speculative_commit_preserves_processed_dep
     sequence_group->set_num_validated_tokens(accepted_depth);
     const uint64_t sequence_id = sequence_group->get_running_sequences().front()->get_id();
     ContinuousBatchingScheduler::Output output = scheduler->schedule(requests);
-    const size_t promoted_row = static_cast<size_t>(
-        output.get_linear_attention_paging_data(sequence_id).block_indices.at(accepted_depth));
+    const size_t promoted_row =
+        static_cast<size_t>(output.get_linear_attention_paging_data(sequence_id).block_indices.at(accepted_depth));
     sequence_group->update_processed_tokens_num(4 + accepted_depth);
 
     PipelineTestInstance pipeline;
@@ -762,10 +754,10 @@ TEST(TestScheduler, linear_attention_borrowed_release_keeps_latest_row) {
     auto& la_block_manager = orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE);
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto seq = seq_group->get_running_sequences()[0];
     orchestrator->allocate_tokens(seq, seq_group, 1, seq_group->get_prompt_len());
     const uint64_t seq_id = seq->get_id();
@@ -790,9 +782,9 @@ TEST(TestScheduler, linear_attention_borrowed_release_keeps_latest_row) {
 namespace {
 // Prompt-processes several sequences and leaves them ready for a speculative step.
 std::vector<SequenceGroup::Ptr> make_prompt_processed_sequence_groups(ContinuousBatchingScheduler& scheduler,
-                                                                     std::vector<SequenceGroup::Ptr>& requests,
-                                                                     size_t num_groups,
-                                                                     const std::vector<uint64_t>& tokens) {
+                                                                      std::vector<SequenceGroup::Ptr>& requests,
+                                                                      size_t num_groups,
+                                                                      const std::vector<uint64_t>& tokens) {
     std::vector<SequenceGroup::Ptr> groups;
     for (size_t idx = 0; idx < num_groups; ++idx) {
         SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
@@ -1025,16 +1017,16 @@ TEST(TestScheduler, linear_attention_can_reserve_temporary_blocks_agrees_with_re
 
     // Every temporary slot owns one synchronized row across all layers.
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr multi_layer_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr multi_layer_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto multi_layer_sequence = multi_layer_group->get_running_sequences()[0];
     BlockManager multi_layer_manager(/*num_blocks=*/8,
-                                    /*enable_prefix_caching=*/false,
-                                    /*block_size=*/1,
-                                    /*num_layers=*/2,
-                                    /*fixed_blocks_per_sequence=*/1);
+                                     /*enable_prefix_caching=*/false,
+                                     /*block_size=*/1,
+                                     /*num_layers=*/2,
+                                     /*fixed_blocks_per_sequence=*/1);
     multi_layer_manager.allocate_tokens(multi_layer_sequence,
                                         multi_layer_group,
                                         1,
@@ -1042,8 +1034,7 @@ TEST(TestScheduler, linear_attention_can_reserve_temporary_blocks_agrees_with_re
     const uint64_t multi_layer_seq_id = multi_layer_sequence->get_id();
     ASSERT_TRUE(multi_layer_manager.has_block_table(multi_layer_seq_id));
     EXPECT_TRUE(multi_layer_manager.can_reserve_temporary_blocks(multi_layer_seq_id, 1));
-    const std::vector<int> multi_layer_rows =
-        multi_layer_manager.reserve_temporary_blocks(multi_layer_seq_id, 1);
+    const std::vector<int> multi_layer_rows = multi_layer_manager.reserve_temporary_blocks(multi_layer_seq_id, 1);
     ASSERT_EQ(multi_layer_rows.size(), 1u);
     EXPECT_TRUE(multi_layer_manager.has_temporary_blocks(multi_layer_seq_id));
     multi_layer_manager.release_temporary_blocks(multi_layer_seq_id);
@@ -1054,7 +1045,8 @@ TEST(TestScheduler, linear_attention_can_reserve_temporary_blocks_agrees_with_re
 // num_linear_attention_blocks is a hard ceiling when explicitly configured.
 
 // Admission pre-sizing clamps to the configured ceiling; scheduling then defers excess windows.
-TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrowed_admission_reservation_clamped_to_configured_pool_budget) {
+TEST(TestScheduler,
+     hybrid_non_prefix_linear_attention_borrowed_admission_reservation_clamped_to_configured_pool_budget) {
     constexpr size_t N = 2;
     constexpr size_t WINDOW = N + 1;
     SchedulerConfig scheduler_config = make_speculative_linear_attention_scheduler_config();
@@ -1205,8 +1197,8 @@ TEST(TestScheduler, linear_attention_pool_blocks_high_water_tracks_growth_that_o
 // A window may fit by itself while the committed rows make the full requirement exceed the ceiling.
 TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrow_pool_budget_below_live_plus_window_asserts) {
     constexpr size_t N = 2;
-    constexpr size_t WINDOW = 1 + N;   // 3
-    constexpr size_t S_LIVE = 6;       // concurrently verifying sequences
+    constexpr size_t WINDOW = 1 + N;  // 3
+    constexpr size_t S_LIVE = 6;      // concurrently verifying sequences
     SchedulerConfig scheduler_config = make_speculative_linear_attention_scheduler_config();
     scheduler_config.max_num_seqs = S_LIVE;
     // One row short of the S_live + W floor.
@@ -1232,7 +1224,7 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrow_pool_budget_below_
         const std::string message(ex.what());
         EXPECT_NE(message.find(std::to_string(S_LIVE + WINDOW) + " rows"), std::string::npos) << message;
         EXPECT_NE(message.find("num_linear_attention_blocks"), std::string::npos) << message;
-        // dynamic_split_fuse can make submitted request count exceed max_num_seqs.
+        // The pool-floor check must account for live requests beyond one scheduling pass.
         EXPECT_NE(message.find("concurrent requests"), std::string::npos) << message;
         EXPECT_NE(message.find("num_assistant_tokens"), std::string::npos) << message;
     }
@@ -1257,8 +1249,77 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrow_pool_budget_at_liv
     ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(orchestrator, scheduler_config);
 
     EXPECT_NO_THROW(scheduler.check_linear_attention_borrow_pool_floor(S_LIVE, WINDOW));
-    // dynamic_split_fuse does not clamp live sequences to max_num_seqs.
+    // The per-pass cap does not reduce the pool floor for all live sequences.
     EXPECT_THROW(scheduler.check_linear_attention_borrow_pool_floor(S_LIVE + 4, WINDOW), ov::Exception);
+}
+
+TEST(TestScheduler, hybrid_dynamic_split_fuse_max_num_seqs_prevents_mixed_prefill_decode) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.max_num_batched_tokens = 32;
+    scheduler_config.num_kv_blocks = 8;
+    scheduler_config.num_linear_attention_blocks = 8;
+    scheduler_config.dynamic_split_fuse = true;
+    scheduler_config.max_num_seqs = 1;
+
+    std::vector<uint64_t> tokens = {0, 1, 2, 3};
+    SequenceGroup::Ptr seq_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
+    const uint64_t seq_id1 = seq_group1->get_running_sequences()[0]->get_id();
+    const uint64_t seq_id2 = seq_group2->get_running_sequences()[0]->get_id();
+    std::vector<SequenceGroup::Ptr> requests = {seq_group1, seq_group2};
+
+    auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config,
+                                                       TEST_BLOCK_SIZE,
+                                                       /*kv_num_layers=*/1,
+                                                       /*la_num_layers=*/1);
+    ContinuousBatchingScheduler scheduler(orchestrator, scheduler_config);
+    auto& la_block_manager = orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE);
+
+    const auto prompt_out = scheduler.schedule(requests);
+    EXPECT_EQ(prompt_out.m_scheduled_sequence_groups_ids, std::vector<uint64_t>({0}));
+    EXPECT_EQ(prompt_out.m_total_num_scheduled_tokens, tokens.size());
+    ASSERT_TRUE(la_block_manager.has_block_table(seq_id1));
+    EXPECT_FALSE(la_block_manager.has_block_table(seq_id2));
+    ASSERT_TRUE(prompt_out.has_linear_attention_paging_data(seq_id1));
+    EXPECT_FALSE(prompt_out.has_linear_attention_paging_data(seq_id2));
+
+    const size_t live_row = orchestrator->get_linear_attention_latest_row(seq_id1);
+    const int live_row_ref_count =
+        orchestrator->get_linear_attention_block_table(seq_id1).at(0)->get_references_count();
+    const size_t live_endpoint = la_block_manager.get_linear_attention_live_state(seq_id1).endpoint;
+
+    seq_group1->get_running_sequences()[0]->append_token(42, 0.9f);
+    seq_group1->finish_iteration();
+
+    const auto mixed_out = scheduler.schedule(requests);
+    EXPECT_EQ(mixed_out.m_scheduled_sequence_groups_ids, std::vector<uint64_t>({0}));
+    EXPECT_EQ(mixed_out.m_total_num_scheduled_tokens, 1u);
+    ASSERT_TRUE(mixed_out.has_linear_attention_paging_data(seq_id1));
+    EXPECT_FALSE(mixed_out.has_linear_attention_paging_data(seq_id2));
+    EXPECT_FALSE(la_block_manager.has_block_table(seq_id2));
+    EXPECT_EQ(orchestrator->get_linear_attention_latest_row(seq_id1), live_row);
+    EXPECT_EQ(orchestrator->get_linear_attention_block_table(seq_id1).at(0)->get_references_count(),
+              live_row_ref_count);
+    EXPECT_EQ(la_block_manager.get_linear_attention_live_state(seq_id1).endpoint, live_endpoint);
+
+    seq_group1->get_running_sequences()[0]->append_token(43, 0.9f);
+    seq_group1->finish_iteration();
+    seq_group1->get_running_sequences()[0]->set_status(SequenceStatus::FINISHED);
+    scheduler.free_sequence(seq_id1);
+
+    const auto next_out = scheduler.schedule(requests);
+    EXPECT_EQ(next_out.m_scheduled_sequence_groups_ids, std::vector<uint64_t>({1}));
+    EXPECT_EQ(next_out.m_total_num_scheduled_tokens, tokens.size());
+    EXPECT_TRUE(la_block_manager.has_block_table(seq_id2));
+    ASSERT_TRUE(next_out.has_linear_attention_paging_data(seq_id2));
+
+    scheduler.free_sequence(seq_id2);
 }
 
 // An uncapped pool can grow to satisfy the admission floor.
@@ -1287,9 +1348,9 @@ TEST(TestScheduler, linear_attention_borrow_pool_floor_silent_while_pool_is_unca
 // Non-verifying sequences also own committed rows and count toward S_live.
 TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrow_pool_floor_counts_non_verifying_live_sequences) {
     constexpr size_t N = 2;
-    constexpr size_t WINDOW = 1 + N;          // 3
-    constexpr size_t S_VERIFYING = 2;         // speculative sequences
-    constexpr size_t S_PLAIN = 4;             // non-speculative sequences, one committed row each
+    constexpr size_t WINDOW = 1 + N;                  // 3
+    constexpr size_t S_VERIFYING = 2;                 // speculative sequences
+    constexpr size_t S_PLAIN = 4;                     // non-speculative sequences, one committed row each
     constexpr size_t S_LIVE = S_VERIFYING + S_PLAIN;  // 6
     constexpr size_t CEILING = 6;
     static_assert(S_VERIFYING + WINDOW <= CEILING, "the old verifying-only bound must accept this ceiling");
@@ -1337,7 +1398,7 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrow_pool_floor_homogen
     static_assert(S_LIVE + S_VERIFYING * WINDOW == S_VERIFYING * (1 + WINDOW),
                   "homogeneous growth target must not move");
 
-    {   // One row below the floor: rejected, as before.
+    {  // One row below the floor: rejected, as before.
         SchedulerConfig scheduler_config = make_speculative_linear_attention_scheduler_config();
         scheduler_config.max_num_seqs = S_LIVE;
         scheduler_config.num_linear_attention_blocks = S_LIVE + WINDOW - 1;
@@ -1351,7 +1412,7 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrow_pool_floor_homogen
         ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(orchestrator, scheduler_config);
         EXPECT_THROW(scheduler.check_linear_attention_borrow_pool_floor(S_LIVE, WINDOW), ov::Exception);
     }
-    {   // Exactly at the floor: accepted, as before.
+    {  // Exactly at the floor: accepted, as before.
         SchedulerConfig scheduler_config = make_speculative_linear_attention_scheduler_config();
         scheduler_config.max_num_seqs = S_LIVE;
         scheduler_config.num_linear_attention_blocks = S_LIVE + WINDOW;
@@ -1365,7 +1426,7 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrow_pool_floor_homogen
         ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(orchestrator, scheduler_config);
         EXPECT_NO_THROW(scheduler.check_linear_attention_borrow_pool_floor(S_LIVE, WINDOW));
     }
-    {   // The new and old growth targets also request the same number of rows.
+    {  // The new and old growth targets also request the same number of rows.
         SchedulerConfig scheduler_config = make_speculative_linear_attention_scheduler_config();
         scheduler_config.max_num_seqs = S_LIVE;
         scheduler_config.num_linear_attention_blocks = 1;
