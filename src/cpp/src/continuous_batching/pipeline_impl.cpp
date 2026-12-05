@@ -338,6 +338,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         normalized_config.enable_prefix_caching ? get_hidden_state_bytes_per_token(compiled_model) : 0;
     auto cache_orchestrator =
         CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
+    m_cache_orchestrator = cache_orchestrator;
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 
     if (cache_orchestrator->has_kv_cache()) {
@@ -1404,6 +1405,35 @@ EmbeddingsModel::Ptr ContinuousBatchingPipeline::ContinuousBatchingImpl::get_emb
 ov::Tensor ContinuousBatchingPipeline::ContinuousBatchingImpl::get_tensor_by_name(const std::string& name) {
     OPENVINO_ASSERT(m_model_runner, "Cannot read tensor ", name, " of a pipeline without a model runner");
     return m_model_runner->get_infer_request().get_tensor(name);
+}
+
+PagedKvView ContinuousBatchingPipeline::ContinuousBatchingImpl::get_paged_kv_view(uint64_t request_id,
+                                                                                  const std::vector<size_t>& layer_ids) {
+    const auto cache_orchestrator = m_cache_orchestrator.lock();
+    OPENVINO_ASSERT(cache_orchestrator && cache_orchestrator->has_kv_cache(),
+                    "Cannot view the paged K/V of request ", request_id, ": the pipeline has no KV cache");
+    const auto group_it = std::find_if(m_requests.begin(), m_requests.end(), [request_id](const SequenceGroup::Ptr& group) {
+        return group->get_request_id() == request_id;
+    });
+    OPENVINO_ASSERT(group_it != m_requests.end(), "Cannot view the paged K/V of request ", request_id, ": it is not running");
+    const SequenceGroup::Ptr& group = *group_it;
+    const auto running_sequences = group->get_running_sequences();
+    OPENVINO_ASSERT(running_sequences.size() == 1,
+                    "A paged K/V view needs one running sequence, request ", request_id, " has ", running_sequences.size(),
+                    " (0 when it is preempted)");
+    OPENVINO_ASSERT(!m_scheduler->get_config().use_cache_eviction,
+                    "A paged K/V view needs one block table shared by all layers, which cache eviction breaks; "
+                    "request ", request_id, " runs with use_cache_eviction=true");
+    const uint64_t seq_id = running_sequences[0]->get_id();
+    OPENVINO_ASSERT(cache_orchestrator->get_block_manager(CacheType::KV_CACHE).has_block_table(seq_id),
+                    "Sequence ", seq_id, " of request ", request_id, " holds no KV blocks; it has not been scheduled yet");
+    const auto& kv_cache_manager =
+        static_cast<const KVCacheManager&>(cache_orchestrator->get_cache_manager(CacheType::KV_CACHE));
+    OPENVINO_ASSERT(cache_orchestrator->get_block_size(CacheType::KV_CACHE) == kv_cache_manager.get_block_size(),
+                    "The KV block table uses blocks of ", cache_orchestrator->get_block_size(CacheType::KV_CACHE),
+                    " tokens, but the KV cache tensors hold ", kv_cache_manager.get_block_size());
+    const auto& block_table = cache_orchestrator->get_kv_block_tables(seq_id)[0];
+    return make_paged_kv_view(kv_cache_manager, block_table, group->get_num_processed_tokens(), layer_ids);
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_adapters(const std::optional<AdapterConfig>& adapters) {
