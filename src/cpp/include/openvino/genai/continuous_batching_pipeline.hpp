@@ -147,6 +147,7 @@ protected:
     class MtpDecodingImpl;
     class PromptLookupImpl;
     class DraftPipelineHook;
+    class SharedKvAssistantHook;
 
     friend class ContinuousBatchingForSpeculativeDecodingImpl;
 
@@ -159,6 +160,7 @@ protected:
     friend class MtpDecodingImpl;
     friend class PromptLookupImpl;
     friend class DraftPipelineHook;
+    friend class SharedKvAssistantHook;
     friend class VLMPipeline;
     friend class ContinuousBatchingAdapter;
     friend class Qwen3TTSContinuousBatchingImpl;
