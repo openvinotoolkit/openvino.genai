@@ -10,6 +10,7 @@
 #include "openvino/genai/lora_adapter.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
 #include "continuous_batching/cache/hidden_state_cache.hpp"
+#include "continuous_batching/paged_kv_view.hpp"
 #include "continuous_batching/step_hook.hpp"
 #include "continuous_batching/speculation_hook.hpp"
 #include "visual_language/inputs_embedder.hpp"
@@ -23,6 +24,8 @@ class ContinuousBatchingPipeline::ContinuousBatchingImpl : public ContinuousBatc
 protected:
     std::shared_ptr<ContinuousBatchingScheduler> m_scheduler;
     std::shared_ptr<ModelRunner> m_model_runner;
+    // Not owning: it must not keep the caches alive past Scheduler::release().
+    std::weak_ptr<CacheOrchestrator> m_cache_orchestrator;
     // Only for models exporting intermediate hidden states, with prefix caching on.
     std::unique_ptr<HiddenStateCache> m_hidden_state_cache;
     std::optional<AdapterController> m_adapter_controller;
@@ -270,6 +273,10 @@ public:
 
     /// @brief The main infer request's tensor called name; the Eagle3 tree KV reorder binds caches through it.
     ov::Tensor get_tensor_by_name(const std::string& name);
+
+    /// @brief The live paged K/V of layer_ids for request_id, whose past_len is its processed token count.
+    /// Needs one running sequence and no cache eviction; call it on the thread that drives step().
+    PagedKvView get_paged_kv_view(uint64_t request_id, const std::vector<size_t>& layer_ids);
 
     /**
      * input_ids is a batch of input ids for generation, which can be either raw prompts or already encoded token ids,
