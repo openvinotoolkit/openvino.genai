@@ -40,6 +40,9 @@ struct SpeculationSequenceResult {
 struct SpeculationStepResult {
     SamplerOutput::ValidatedWindow window;
     size_t num_processed_tokens = 0;
+    /// @brief Position of the request in this step's forward batch, the index into block_indices_begins when every
+    /// request runs one sequence.
+    size_t forward_index = 0;
     std::vector<SpeculationSequenceResult> sequences;
 };
 

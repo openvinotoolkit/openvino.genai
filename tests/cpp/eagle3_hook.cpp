@@ -5,9 +5,17 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <ostream>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -93,10 +101,14 @@ ov::ParameterVector paged_attention_inputs() {
     return parameters;
 }
 
-std::shared_ptr<ov::Node> one_hot_logits(int64_t token) {
+// A runner-up token gets half the score, so a tree draft puts it on its second branch.
+std::shared_ptr<ov::Node> one_hot_logits(int64_t token, std::optional<int64_t> runner_up = std::nullopt) {
     std::vector<float> rows(NUM_ROWS * VOCAB_SIZE, 0.0f);
     for (size_t row = 0; row < NUM_ROWS; ++row) {
         rows[row * VOCAB_SIZE + static_cast<size_t>(token)] = 1.0f;
+        if (runner_up) {
+            rows[row * VOCAB_SIZE + static_cast<size_t>(*runner_up)] = 0.5f;
+        }
     }
     auto logits = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{NUM_ROWS, 1, VOCAB_SIZE}, rows);
     logits->output(0).get_tensor().set_names({"logits"});
@@ -118,7 +130,7 @@ ov::InferRequest compile_main_model() {
 }
 
 // The draft passes its hidden_states input through, so its own later rows keep the imported values.
-ov::InferRequest compile_draft_model(int64_t token) {
+ov::InferRequest compile_draft_model(int64_t token, std::optional<int64_t> runner_up) {
     ov::ParameterVector parameters = paged_attention_inputs();
     auto hidden_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32,
                                                                 ov::PartialShape{-1, 1, static_cast<int64_t>(HIDDEN_SIZE)});
@@ -127,7 +139,8 @@ ov::InferRequest compile_draft_model(int64_t token) {
     const auto one = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
     const auto hidden_output = std::make_shared<ov::op::v1::Multiply>(hidden_input, one);
     hidden_output->output(0).get_tensor().set_names({"last_hidden_state"});
-    const auto model = std::make_shared<ov::Model>(ov::OutputVector{one_hot_logits(token), hidden_output}, parameters);
+    const auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{one_hot_logits(token, runner_up), hidden_output}, parameters);
     return ov::Core().compile_model(model, "CPU").create_infer_request();
 }
 
@@ -136,6 +149,48 @@ struct RowsCase {
     int64_t draft_token;
     Window first_window;
     std::vector<float> rows_after_window;
+};
+
+// The remap pairs (src, dst, ...) and the per-sequence begins of one KV reorder the strategy ran.
+struct Reorder {
+    std::vector<int32_t> indices;
+    std::vector<int32_t> begins;
+    bool operator==(const Reorder& other) const {
+        return indices == other.indices && begins == other.begins;
+    }
+};
+
+std::ostream& operator<<(std::ostream& os, const Reorder& reorder) {
+    os << "indices {";
+    for (const int32_t index : reorder.indices) {
+        os << index << ",";
+    }
+    os << "} begins {";
+    for (const int32_t begin : reorder.begins) {
+        os << begin << ",";
+    }
+    return os << "}";
+}
+
+std::vector<int32_t> i32_values(const ov::Tensor& tensor) {
+    const int32_t* data = tensor.data<const int32_t>();
+    return std::vector<int32_t>(data, data + tensor.get_size());
+}
+
+GenerationConfig make_tree_config(size_t max_new_tokens = 8) {
+    GenerationConfig config = make_config(NUM_ASSISTANT_TOKENS, max_new_tokens);
+    // Two depth-1 branches under the base token.
+    config.tree_depth = 1;
+    config.branching_factor = 2;
+    return config;
+}
+
+struct TreeCase {
+    const char* name;
+    int64_t draft_token;
+    int64_t runner_up;
+    std::vector<float> rows_after_window;
+    std::vector<Reorder> reorders;
 };
 
 struct PrefixCase {
@@ -163,6 +218,9 @@ protected:
         }
 
         void step() override {
+            if (before_step) {
+                before_step();
+            }
             ContinuousBatchingImpl::step();
             for (const auto& [request_id, window] : m_validated_windows) {
                 if (window.num_candidates > 0) {
@@ -171,12 +229,17 @@ protected:
             }
         }
 
+        const std::vector<SequenceGroup::Ptr>& requests() const {
+            return m_requests;
+        }
+
         std::vector<Window> windows;
+        std::function<void()> before_step;
     };
 
     class DraftInstance : public ContinuousBatchingPipeline::ContinuousBatchingForEagle3DecodingImpl {
     public:
-        explicit DraftInstance(int64_t token) {
+        DraftInstance(int64_t token, std::optional<int64_t> runner_up) {
             const SchedulerConfig config = make_scheduler_config();
             m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(config, 4, 1),
                                                                         config,
@@ -186,8 +249,12 @@ protected:
             m_sampler = std::make_shared<Sampler>();
             m_sampler->set_collect_draft_proposals(true);
             m_generation_config.set_eos_token_id(0);
-            m_model_runner = std::make_shared<ModelRunner>(compile_draft_model(token), 4, 1);
+            m_model_runner = std::make_shared<ModelRunner>(compile_draft_model(token, runner_up), 4, 1);
             eagle_mode_enabled = true;
+        }
+
+        const std::vector<SequenceGroup::Ptr>& requests() const {
+            return m_requests;
         }
 
         // The first draft forward of a step imports the main rows; it records their first column.
@@ -211,8 +278,15 @@ protected:
 
     class Strategy : public ContinuousBatchingPipeline::Eagle3DecodingImpl {
     public:
-        Strategy(std::shared_ptr<MainInstance> main, std::shared_ptr<DraftInstance> draft) {
-            init_hook_mode(std::move(main), std::move(draft), nullptr);
+        Strategy(std::shared_ptr<MainInstance> main,
+                 std::shared_ptr<DraftInstance> draft,
+                 std::function<void(const ov::Tensor&, const ov::Tensor&)> kv_reorder) {
+            init_hook_mode(std::move(main), std::move(draft), nullptr, std::move(kv_reorder));
+        }
+
+        // As the constructor sets it for a linear-attention main with prefix caching.
+        void set_main_may_restore_below_aligned_prefix() {
+            m_main_may_restore_below_aligned_prefix = true;
         }
 
         bool has_draft(uint64_t request_id) {
@@ -229,10 +303,20 @@ protected:
         build(OTHER_TOKEN);
     }
 
-    void build(int64_t draft_token) {
+    void build(int64_t draft_token, std::optional<int64_t> runner_up = std::nullopt) {
         main = std::make_shared<MainInstance>();
-        draft = std::make_shared<DraftInstance>(draft_token);
-        strategy = std::make_shared<Strategy>(main, draft);
+        draft = std::make_shared<DraftInstance>(draft_token, runner_up);
+        strategy = std::make_shared<Strategy>(main, draft, [this](const ov::Tensor& indices, const ov::Tensor& begins) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(reorder_delay_ms.load()));
+            if (fail_reorder) {
+                throw std::runtime_error("reorder failed");
+            }
+            {
+                std::lock_guard<std::mutex> lock{reorders_mutex};
+                reorders.push_back({i32_values(indices), i32_values(begins)});
+            }
+            ++finished_reorders;
+        });
     }
 
     GenerationHandle add(uint64_t request_id,
@@ -268,6 +352,27 @@ protected:
         return std::vector<int64_t>(max_new_tokens, MAIN_TOKEN);
     }
 
+    // The first count reorders; a later one may still run on its thread.
+    std::vector<Reorder> first_reorders(size_t count) {
+        std::lock_guard<std::mutex> lock{reorders_mutex};
+        return std::vector<Reorder>(reorders.begin(), reorders.begin() + std::min(count, reorders.size()));
+    }
+
+    // Sorted by request id, since the core keeps the windows of a step unordered.
+    std::vector<Window> sorted_windows() const {
+        std::vector<Window> windows = main->windows;
+        std::stable_sort(windows.begin(), windows.end(), [](const Window& left, const Window& right) {
+            return left.request_id < right.request_id;
+        });
+        return windows;
+    }
+
+    std::mutex reorders_mutex;
+    std::vector<Reorder> reorders;
+    std::atomic<size_t> finished_reorders{0};
+    std::atomic<int64_t> reorder_delay_ms{0};
+    std::atomic<bool> fail_reorder{false};
+    // Declared after the reorder state, so the strategy joins its reorder before that state goes away.
     std::shared_ptr<MainInstance> main;
     std::shared_ptr<DraftInstance> draft;
     std::shared_ptr<Strategy> strategy;
@@ -330,6 +435,8 @@ TEST_P(TestEagle3HookRows, draft_imports_rows_kept_by_window) {
 
     run_to_end();
     EXPECT_EQ(ids(handle), main_output(max_new_tokens));
+    // A linear window writes its accepted rows in place.
+    EXPECT_TRUE(first_reorders(1).empty());
 }
 
 // The window validates the base token and two candidates; the draft keeps the rows up to the last accepted one.
@@ -393,17 +500,6 @@ TEST_F(TestEagle3Hook, request_without_assistant_tokens_runs_on_main_only) {
     }
 }
 
-TEST_F(TestEagle3Hook, tree_request_is_rejected) {
-    GenerationConfig config = make_config();
-    config.tree_depth = 2;
-
-    EXPECT_THAT([&] { add(0, config); },
-                testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("tree search is not supported")));
-    EXPECT_FALSE(strategy->has_draft(0));
-    EXPECT_FALSE(draft->find_awaiting_request(0));
-    EXPECT_TRUE(main->get_awaiting_requests().empty());
-}
-
 TEST_F(TestEagle3Hook, main_add_failure_leaves_no_draft_copy) {
     // A window of 9 tokens exceeds max_num_batched_tokens; only the validation-mode main checks it.
     EXPECT_THAT([&] { add(0, make_config(8)); },
@@ -431,4 +527,187 @@ TEST_F(TestEagle3Hook, duplicate_request_id_is_rejected) {
     EXPECT_THAT([&] { add(0); }, testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("already has a draft request")));
     EXPECT_TRUE(strategy->has_draft(0));
     EXPECT_EQ(main->get_awaiting_requests().size(), 1u);
+}
+
+TEST_F(TestEagle3Hook, linear_attention_main_with_prefix_caching_rejects_drafting_requests) {
+    strategy->set_main_may_restore_below_aligned_prefix();
+
+    EXPECT_THAT([&] { add(0); },
+                testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("Request 0: Eagle3 speculative decoding of a "
+                                                                         "main model with linear-attention state does "
+                                                                         "not support prefix caching")));
+    EXPECT_FALSE(strategy->has_draft(0));
+    EXPECT_TRUE(draft->get_awaiting_requests().empty());
+    EXPECT_TRUE(main->get_awaiting_requests().empty());
+
+    // Without a draft copy there is no prefix to align.
+    const GenerationHandle main_only = add(1, make_config(0));
+    run_to_end();
+    EXPECT_EQ(ids(main_only), main_output());
+}
+
+class TestEagle3HookTree : public TestEagle3Hook, public testing::WithParamInterface<TreeCase> {
+protected:
+    void SetUp() override {
+        build(GetParam().draft_token, GetParam().runner_up);
+    }
+};
+
+TEST_P(TestEagle3HookTree, window_follows_accepted_path) {
+    const GenerationHandle handle = add(0, make_tree_config());
+
+    step_recording_import();
+
+    // The core puts the draft tree on the main sequence with the candidates.
+    ASSERT_EQ(main->requests().size(), 1u);
+    ASSERT_EQ(draft->requests().size(), 1u);
+    const TreeMetaData& main_tree = main->requests()[0]->get_sequences().front()->get_tree_metadata();
+    const TreeMetaData& draft_tree = draft->requests()[0]->get_sequences().front()->get_tree_metadata();
+    EXPECT_EQ(main_tree.tree_position_ids, (std::vector<int64_t>{0, 1, 1}));
+    EXPECT_EQ(main_tree.tree_position_ids, draft_tree.tree_position_ids);
+    EXPECT_EQ(main_tree.tree_mask, draft_tree.tree_mask);
+    EXPECT_EQ(main_tree.retrieve_indices, draft_tree.retrieve_indices);
+
+    step_recording_import();
+
+    // The main model accepts the branch with its token, and the draft imports the base row and that branch's row.
+    ASSERT_EQ(main->windows.size(), 1u);
+    EXPECT_EQ(main->windows[0], (Window{0, 2, 1}));
+    ASSERT_EQ(draft->imported_rows.size(), 2u);
+    EXPECT_EQ(draft->imported_rows[1], GetParam().rows_after_window);
+    // The next step joins the reorder before it reads the cache.
+    strategy->step();
+    EXPECT_EQ(first_reorders(1), GetParam().reorders);
+
+    run_to_end();
+    EXPECT_EQ(ids(handle), main_output(8));
+}
+
+// The window has the base token at position 4 and the branches at 5 and 6. Only an accepted second branch moves.
+INSTANTIATE_TEST_SUITE_P(Branches,
+                         TestEagle3HookTree,
+                         testing::Values(TreeCase{"first_accepted", MAIN_TOKEN, OTHER_TOKEN, {1, 2}, {}},
+                                         TreeCase{"second_accepted",
+                                                  OTHER_TOKEN,
+                                                  MAIN_TOKEN,
+                                                  {1, 3},
+                                                  {Reorder{{6, 5}, {0, 1}}}}),
+                         [](const testing::TestParamInfo<TreeCase>& info) {
+                             return info.param.name;
+                         });
+
+struct BatchCase {
+    const char* name;
+    size_t first_max_new_tokens;
+    std::vector<Reorder> reorders;
+};
+
+class TestEagle3HookTreeBatch : public TestEagle3Hook, public testing::WithParamInterface<BatchCase> {
+protected:
+    void SetUp() override {
+        build(OTHER_TOKEN, MAIN_TOKEN);
+    }
+};
+
+TEST_P(TestEagle3HookTreeBatch, reorder_targets_forward_position) {
+    const GenerationHandle first = add(0, make_tree_config(GetParam().first_max_new_tokens));
+    const GenerationHandle second = add(1, make_tree_config());
+
+    // Both prefills, then both tree windows in one forward.
+    strategy->step();
+    strategy->step();
+    EXPECT_EQ(sorted_windows(), (std::vector<Window>{{0, 2, 1}, {1, 2, 1}}));
+    // The next step joins the reorders.
+    strategy->step();
+    EXPECT_EQ(first_reorders(GetParam().reorders.size()), GetParam().reorders);
+    run_to_end();
+    EXPECT_EQ(ids(first), main_output(GetParam().first_max_new_tokens));
+    EXPECT_EQ(ids(second), main_output(8));
+}
+
+// Each reorder fills only its request's slice of the two-sequence forward. A request that finished in the window needs
+// no reorder, and the other one still names its own position 1.
+INSTANTIATE_TEST_SUITE_P(Requests,
+                         TestEagle3HookTreeBatch,
+                         testing::Values(BatchCase{"both_continue",
+                                                   8,
+                                                   {Reorder{{6, 5}, {0, 1, 1}}, Reorder{{6, 5}, {0, 0, 1}}}},
+                                         BatchCase{"first_finishes", 3, {Reorder{{6, 5}, {0, 0, 1}}}}),
+                         [](const testing::TestParamInfo<BatchCase>& info) {
+                             return info.param.name;
+                         });
+
+class TestEagle3HookTreeReorder : public TestEagle3Hook {
+protected:
+    void SetUp() override {
+        build(OTHER_TOKEN, MAIN_TOKEN);
+        // Long enough that a missing join lets the next step start first.
+        reorder_delay_ms = 200;
+    }
+
+    // Runs the prefill and the tree window, which starts a reorder.
+    GenerationHandle start_reorder() {
+        GenerationHandle handle = add(0, make_tree_config());
+        strategy->step();
+        strategy->step();
+        return handle;
+    }
+};
+
+TEST_F(TestEagle3HookTreeReorder, next_main_step_starts_after_reorder) {
+    std::vector<size_t> finished_at_main_step;
+    main->before_step = [this, &finished_at_main_step]() {
+        finished_at_main_step.push_back(finished_reorders.load());
+    };
+
+    const GenerationHandle handle = start_reorder();
+    strategy->step();
+
+    EXPECT_EQ(finished_at_main_step, (std::vector<size_t>{0, 0, 1}));
+    main->before_step = {};
+    reorder_delay_ms = 0;
+    run_to_end();
+    EXPECT_EQ(ids(handle), main_output(8));
+}
+
+TEST_F(TestEagle3HookTreeReorder, destructor_joins_reorder) {
+    start_reorder();
+
+    strategy.reset();
+
+    EXPECT_EQ(finished_reorders.load(), 1u);
+}
+
+TEST_F(TestEagle3HookTreeReorder, failed_reorder_fails_next_step) {
+    fail_reorder = true;
+    const GenerationHandle handle = start_reorder();
+
+    EXPECT_THAT([&] { strategy->step(); },
+                testing::ThrowsMessage<std::runtime_error>(testing::HasSubstr("reorder failed")));
+    EXPECT_EQ(handle->get_status(), GenerationStatus::FAILED);
+}
+
+TEST_F(TestEagle3Hook, tree_survivor_with_forked_id_gets_candidates) {
+    build(OTHER_TOKEN, MAIN_TOKEN);
+    GenerationConfig config = make_tree_config();
+    // A second layer forks a branch, and the tree search keeps that fork as its survivor.
+    config.tree_depth = 2;
+    const GenerationHandle handle = add(0, config);
+
+    strategy->step();
+
+    ASSERT_EQ(main->requests().size(), 1u);
+    ASSERT_EQ(draft->requests().size(), 1u);
+    const auto main_sequences = main->requests()[0]->get_running_sequences();
+    const auto draft_sequences = draft->requests()[0]->get_running_sequences();
+    ASSERT_EQ(main_sequences.size(), 1u);
+    ASSERT_EQ(draft_sequences.size(), 1u);
+    EXPECT_NE(draft_sequences[0]->get_grouped_id(), main_sequences[0]->get_grouped_id());
+
+    strategy->step();
+
+    ASSERT_FALSE(main->windows.empty());
+    EXPECT_GT(main->windows.front().num_candidates, 0u);
+    run_to_end();
+    EXPECT_EQ(ids(handle), main_output(8));
 }
