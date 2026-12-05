@@ -141,7 +141,16 @@ std::optional<ASRStreamingResult> ASRStreamingSessionImpl::read() {
         }
     }
 
-    ASRStreamingResult result = process(audio, is_last);
+    ASRStreamingResult result;
+    try {
+        result = process(audio, is_last);
+    } catch (...) {
+        // Put the consumed audio back so a retried read() decodes it again instead of silently skipping it
+        // (e.g. as an empty final chunk, were is_last set and m_buffer left empty).
+        const std::lock_guard<std::mutex> input_lock{m_input_mutex};
+        m_buffer.insert(m_buffer.begin(), audio.begin(), audio.end());
+        throw;
+    }
     if (is_last) {
         result.is_final = true;
         m_final_returned = true;

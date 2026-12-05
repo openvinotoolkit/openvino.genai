@@ -210,16 +210,31 @@ ASRStreamingResult Qwen3ASRStreamingSessionImpl::process(const std::vector<float
 
     m_current_new_committed_text.clear();
     if (!audio.empty()) {
-        // m_audio_accum has been fully decoded by every previous pass, so its size before the merge is exactly
-        // how much audio is safe to drop.
-        const size_t already_inferred_samples = m_audio_accum.size();
-        m_audio_accum.insert(m_audio_accum.end(), audio.begin(), audio.end());
-        m_total_dropped_samples += apply_sliding_window_drop(m_audio_accum,
-                                                             already_inferred_samples,
-                                                             m_chunk_size_samples,
-                                                             m_streaming_config.window_chunk_num,
-                                                             m_streaming_config.unfixed_chunk_num);
-        decode_current_accum(perf_metrics);
+        // decode_current_accum() calls into infer_streaming_chunk(), which can throw (e.g. a PA backend
+        // rejecting a decode that races a concurrent exclusive generate() call). Snapshot every piece of
+        // state this block mutates ahead of that call and restore it on failure, so a caller that retries
+        // with the same audio (see ASRStreamingSessionImpl::read()) sees exactly the pre-pass state rather
+        // than this audio being accounted for twice.
+        std::vector<float> saved_audio_accum = m_audio_accum;
+        const size_t saved_total_dropped_samples = m_total_dropped_samples;
+        std::deque<CommitRecord> saved_commit_history = m_commit_history;
+        try {
+            // m_audio_accum has been fully decoded by every previous pass, so its size before the merge is
+            // exactly how much audio is safe to drop.
+            const size_t already_inferred_samples = m_audio_accum.size();
+            m_audio_accum.insert(m_audio_accum.end(), audio.begin(), audio.end());
+            m_total_dropped_samples += apply_sliding_window_drop(m_audio_accum,
+                                                                 already_inferred_samples,
+                                                                 m_chunk_size_samples,
+                                                                 m_streaming_config.window_chunk_num,
+                                                                 m_streaming_config.unfixed_chunk_num);
+            decode_current_accum(perf_metrics);
+        } catch (...) {
+            m_audio_accum = std::move(saved_audio_accum);
+            m_total_dropped_samples = saved_total_dropped_samples;
+            m_commit_history = std::move(saved_commit_history);
+            throw;
+        }
     }
 
     if (is_last) {
