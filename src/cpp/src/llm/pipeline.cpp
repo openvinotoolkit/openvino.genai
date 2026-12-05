@@ -19,6 +19,8 @@
 #include "speculative_decoding/stateful/fast_draft_strategy.hpp"
 #include "speculative_decoding/stateful/gemma4_mtp_strategy.hpp"
 #include "utils.hpp"
+#include "logger.hpp"
+#include "gguf_utils/gguf_modeling.hpp"
 #include "gguf_utils/gguf_utils.hpp"
 #include "gguf_utils/gguf_tokenizer.hpp"
 #include "model_desc.hpp"
@@ -72,6 +74,16 @@ bool should_use_stateful_pipeline(bool is_npu_requested,
                                   const std::shared_ptr<ov::Model>& main_model,
                                   const ov::AnyMap& properties) {
     if (is_npu_requested) {
+        return true;
+    }
+    // Only the stateful pipeline feeds the split GGUF n-gram lookup.
+    if (has_gguf_ngram_embeddings_model(main_model)) {
+        if (attention_backend == ov::genai::PA_BACKEND && !has_draft_model)
+            GENAI_INFO("GGUF model with a split n-gram lookup runs with the SDPA attention backend");
+        // The MTP draft reads no n-gram rows, but this model's recurrent states need the continuous
+        // batching pipeline for speculative decoding, which does not feed a split GGUF lookup yet.
+        OPENVINO_ASSERT(!has_draft_model,
+                        "Speculative decoding is not supported yet for GGUF models with n-gram embeddings");
         return true;
     }
     if (has_draft_model && attention_backend == ov::genai::SDPA_BACKEND) {
