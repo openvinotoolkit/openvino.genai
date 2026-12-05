@@ -3,6 +3,8 @@
 
 #include "pipeline.hpp"
 
+#include <chrono>
+
 #include "utils.hpp"
 
 namespace {
@@ -82,6 +84,22 @@ void append_perf_metrics(const std::vector<ov::genai::VLMDecodedResults>& result
     }
 }
 
+// Decrements a shared counter on destruction. Pairs with manually checking a precondition and incrementing the
+// counter under the same mutex lock, so the check and the increment happen as one atomic step; the matching
+// decrement on any exit path (return or exception) only needs to re-acquire the mutex.
+class CounterDecrementGuard {
+public:
+    CounterDecrementGuard(std::mutex& mutex, size_t& counter) : m_mutex{mutex}, m_counter{counter} {}
+    ~CounterDecrementGuard() {
+        const std::lock_guard<std::mutex> lock{m_mutex};
+        --m_counter;
+    }
+
+private:
+    std::mutex& m_mutex;
+    size_t& m_counter;
+};
+
 }  // namespace
 
 namespace ov::genai {
@@ -95,8 +113,96 @@ Qwen3ASRContinuousBatchingAdapter::Qwen3ASRContinuousBatchingAdapter(const std::
 std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vector<AudioChunk>& chunks,
                                                                   const ASRGenerationConfig& config,
                                                                   ASRPerfMetrics& perf_metrics,
-                                                                  const std::shared_ptr<StreamerBase>& streamer) {
-    const std::string prompt = build_text_prompt(config);
+                                                                  const std::shared_ptr<StreamerBase>& streamer,
+                                                                  const std::string& streaming_prefix) {
+    // Only reached from a streaming session's decode pass (see the class comment), which always submits exactly one
+    // chunk at a time. ASRStreamingSession's own read()/push() is how its caller observes results incrementally, so
+    // this path never has a streamer of its own either.
+    OPENVINO_ASSERT(!streamer, "Qwen3-ASR streaming decode does not accept a streamer.");
+    OPENVINO_ASSERT(chunks.size() == 1, "Qwen3-ASR streaming decode takes exactly one chunk, got ", chunks.size());
+
+    {
+        const std::lock_guard<std::mutex> lock{m_step_mutex};
+        OPENVINO_ASSERT(m_active_exclusive_calls == 0,
+                        "Qwen3-ASR: a streaming decode cannot run on this pipeline while a non-streaming generate() "
+                        "call is using it.");
+        ++m_active_streaming_calls;
+    }
+    const CounterDecrementGuard active_call_guard{m_step_mutex, m_active_streaming_calls};
+
+    const std::string prompt = build_text_prompt(config, streaming_prefix);
+    const GenerationConfig chunk_config = create_chunk_generation_config(config);
+    const uint64_t request_id = m_next_request_id++;
+    // add_request() encodes the audio synchronously, so the non-owning tensor is valid for the call.
+    const GenerationHandle handle = m_impl.add_request(request_id,
+                                                       prompt,
+                                                       std::vector<ov::Tensor>{},
+                                                       std::vector<ov::Tensor>{},
+                                                       std::vector<ov::Tensor>{wrap_chunk_audio(chunks.front())},
+                                                       chunk_config);
+
+    // Concurrent infer() calls take turns: one runs step(), which advances the requests of all calls, and the others
+    // wait for that step to end and then re-check their own requests.
+    std::unique_lock<std::mutex> lock{m_step_mutex};
+    while (handle->get_status() == GenerationStatus::RUNNING) {
+        if (m_stepping) {
+            m_step_cv.wait(lock);
+            continue;
+        }
+        m_stepping = true;
+        lock.unlock();
+        try {
+            if (m_impl.has_non_finished_requests()) {
+                m_impl.step();
+            }
+        } catch (...) {
+            lock.lock();
+            m_stepping = false;
+            m_step_cv.notify_all();
+            throw;
+        }
+        lock.lock();
+        m_stepping = false;
+        m_step_cv.notify_all();
+    }
+    lock.unlock();
+
+    // Cache exhaustion can mark a request IGNORED after it has already generated some tokens, so read_all()
+    // returning nonempty output doesn't by itself mean the transcription is complete.
+    utils::assert_request_was_scheduled(handle->get_status(), request_id);
+
+    const std::vector<GenerationOutput> outputs = handle->read_all();
+    OPENVINO_ASSERT(!outputs.empty(), "Qwen3-ASR request produced no output.");
+    const std::vector<int64_t>& generated_ids = outputs.front().generated_ids;
+
+    const auto decode_start_time = std::chrono::steady_clock::now();
+    VLMDecodedResults result;
+    result.texts.push_back(m_tokenizer.decode(generated_ids));
+    result.perf_metrics = handle->get_vlm_perf_metrics();
+    PerfMetrics::emplace_duration(result.perf_metrics.raw_metrics.detokenization_durations, decode_start_time);
+    if (result.perf_metrics.raw_metrics.m_inference_durations.empty()) {
+        result.perf_metrics.raw_metrics.m_inference_durations.emplace_back(0.0f);
+    }
+    const std::string text = result.texts.front();
+    append_perf_metrics({std::move(result)}, perf_metrics);
+    return {text};
+}
+
+std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer_exclusive(const std::vector<AudioChunk>& chunks,
+                                                                            const ASRGenerationConfig& config,
+                                                                            ASRPerfMetrics& perf_metrics,
+                                                                            const std::shared_ptr<StreamerBase>& streamer,
+                                                                            const std::string& streaming_prefix) {
+    {
+        const std::lock_guard<std::mutex> lock{m_step_mutex};
+        OPENVINO_ASSERT(m_active_streaming_calls == 0 && m_active_exclusive_calls == 0,
+                        "Qwen3-ASR: this generate() call cannot run while another generate() call or a streaming "
+                        "session is using this pipeline.");
+        ++m_active_exclusive_calls;
+    }
+    const CounterDecrementGuard active_call_guard{m_step_mutex, m_active_exclusive_calls};
+
+    const std::string prompt = build_text_prompt(config, streaming_prefix);
 
     std::vector<std::vector<ov::Tensor>> audios;
     audios.reserve(chunks.size());
@@ -107,11 +213,12 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
     // Qwen3ASRPipelineBase::generate() allows a streamer only for a single chunk.
     const StreamerVariant chunk_streamer =
         streamer ? StreamerVariant{create_chunk_streamer(streamer, config)} : StreamerVariant{std::monostate{}};
-    const std::vector<VLMDecodedResults> results = m_impl.generate(
-        std::vector<std::string>(chunks.size(), prompt),
-        audios_batches(audios),
-        generation_config_batches(std::vector<GenerationConfig>(chunks.size(), create_chunk_generation_config(config))),
-        ov::genai::streamer(chunk_streamer));
+    const std::vector<VLMDecodedResults> results =
+        m_impl.generate(std::vector<std::string>(chunks.size(), prompt),
+                        audios_batches(audios),
+                        generation_config_batches(
+                            std::vector<GenerationConfig>(chunks.size(), create_chunk_generation_config(config))),
+                        ov::genai::streamer(chunk_streamer));
     append_perf_metrics(results, perf_metrics);
 
     std::vector<std::string> texts;
@@ -140,8 +247,18 @@ Qwen3ASRVLMPipelineAdapter::Qwen3ASRVLMPipelineAdapter(const std::filesystem::pa
 std::vector<std::string> Qwen3ASRVLMPipelineAdapter::infer(const std::vector<AudioChunk>& chunks,
                                                            const ASRGenerationConfig& config,
                                                            ASRPerfMetrics& perf_metrics,
-                                                           const std::shared_ptr<StreamerBase>& streamer) {
-    const std::string prompt = build_text_prompt(config);
+                                                           const std::shared_ptr<StreamerBase>& streamer,
+                                                           const std::string& streaming_prefix) {
+    {
+        const std::lock_guard<std::mutex> lock{m_infer_mutex};
+        OPENVINO_ASSERT(m_active_infer_calls == 0,
+                        "Qwen3-ASR: this pipeline cannot run a decode while another decode (streaming or "
+                        "generate()) is already using it.");
+        ++m_active_infer_calls;
+    }
+    const CounterDecrementGuard active_call_guard{m_infer_mutex, m_active_infer_calls};
+
+    const std::string prompt = build_text_prompt(config, streaming_prefix);
     const GenerationConfig chunk_config = create_chunk_generation_config(config);
     // Qwen3ASRPipelineBase::generate() allows a streamer only for a single chunk.
     const StreamerVariant chunk_streamer =
