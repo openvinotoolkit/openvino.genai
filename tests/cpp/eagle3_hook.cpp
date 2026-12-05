@@ -222,11 +222,17 @@ protected:
                 before_step();
             }
             ContinuousBatchingImpl::step();
-            for (const auto& [request_id, window] : m_validated_windows) {
+        }
+
+        // Records what the main validated, independently of the hook.
+        void _commit_linear_attention_checkpoint_transactions(ContinuousBatchingScheduler::Output& scheduler_output,
+                                                              const SamplerOutput& sampler_output) override {
+            for (const auto& [request_id, window] : sampler_output.validated_windows) {
                 if (window.num_candidates > 0) {
                     windows.push_back({request_id, window.num_candidates, window.num_accepted});
                 }
             }
+            ContinuousBatchingImpl::_commit_linear_attention_checkpoint_transactions(scheduler_output, sampler_output);
         }
 
         const std::vector<SequenceGroup::Ptr>& requests() const {
@@ -280,9 +286,8 @@ protected:
     public:
         Strategy(std::shared_ptr<MainInstance> main,
                  std::shared_ptr<DraftInstance> draft,
-                 std::function<void(const ov::Tensor&, const ov::Tensor&)> kv_reorder) {
-            init_hook_mode(std::move(main), std::move(draft), nullptr, std::move(kv_reorder));
-        }
+                 std::function<void(const ov::Tensor&, const ov::Tensor&)> kv_reorder)
+            : Eagle3DecodingImpl(std::move(main), std::move(draft), nullptr, std::move(kv_reorder)) {}
 
         // As the constructor sets it for a linear-attention main with prefix caching.
         void set_main_may_restore_below_aligned_prefix() {

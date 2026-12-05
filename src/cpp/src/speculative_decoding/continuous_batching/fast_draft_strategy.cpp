@@ -140,8 +140,9 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::init_speculative_models(con
     return std::make_pair(main_scheduler_config_updated, draft_scheduler_config);
 }
 
-ContinuousBatchingPipeline::SpeculativeDecodingImpl::SpeculativeDecodingImpl(const ov::genai::ModelDesc& main_model_desc,
-                                                                             const ov::genai::ModelDesc& draft_model_desc) {
+ContinuousBatchingPipeline::SpeculativeDecodingImpl::Pipelines
+ContinuousBatchingPipeline::SpeculativeDecodingImpl::create_pipelines(const ov::genai::ModelDesc& main_model_desc,
+                                                                      const ov::genai::ModelDesc& draft_model_desc) {
     auto scheduler_configs = init_speculative_models(main_model_desc, draft_model_desc);
 
     auto main_device = main_model_desc.device;
@@ -153,9 +154,8 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::SpeculativeDecodingImpl(con
 
     // todo: remove this condition after support of CVS-154103
     OPENVINO_ASSERT(are_tokenizers_equal(main_model_tokenizer, draft_model_tokenizer), "Tokenizers for draft and main models are different!");
-    m_tokenizer = main_model_tokenizer;
     ov::AnyMap draft_properties = draft_model_desc.properties.empty() ? main_model_desc.properties : draft_model_desc.properties;
-    // The main validates in a core pipeline; the draft keeps validation mode off. Fast draft never has an embedder.
+    // The main validates in a core pipeline. Fast draft never has an embedder.
     auto main = std::make_shared<ContinuousBatchingImpl>(main_model_desc.model,
                                                          main_model_tokenizer,
                                                          scheduler_configs.first,
@@ -165,42 +165,37 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::SpeculativeDecodingImpl(con
                                                          true);
     auto draft = std::make_shared<ContinuousBatchingForSpeculativeDecodingImpl>(
         draft_model_desc.model, draft_model_tokenizer, draft_model_desc.generation_config,
-        scheduler_configs.second, draft_device, draft_properties, false);
-    use_draft_hook(std::move(main), std::move(draft), {}, false);
-
-    m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
+        scheduler_configs.second, draft_device, draft_properties);
+    return {std::move(main), std::move(draft)};
 }
 
-void ContinuousBatchingPipeline::SpeculativeDecodingImpl::use_draft_hook(
-    std::shared_ptr<ContinuousBatchingImpl> main,
-    std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
-    DraftPipelineHook::Callbacks callbacks,
-    bool needs_hidden_states) {
-    OPENVINO_ASSERT(!m_draft_hook, "use_draft_hook() was already called");
-    OPENVINO_ASSERT(main, "A draft hook needs a main pipeline");
-    m_draft_pipeline = std::move(draft);
+ContinuousBatchingPipeline::SpeculativeDecodingImpl::SpeculativeDecodingImpl(const ov::genai::ModelDesc& main_model_desc,
+                                                                             const ov::genai::ModelDesc& draft_model_desc)
+    : SpeculativeDecodingImpl(create_pipelines(main_model_desc, draft_model_desc), {}, false) {
+    m_tokenizer = main_model_desc.tokenizer;
+}
+
+ContinuousBatchingPipeline::SpeculativeDecodingImpl::SpeculativeDecodingImpl(Pipelines pipelines,
+                                                                             DraftPipelineHook::Callbacks callbacks,
+                                                                             bool needs_hidden_states)
+    : m_main_pipeline(std::move(pipelines.main)),
+      m_draft_pipeline(std::move(pipelines.draft)) {
+    OPENVINO_ASSERT(m_main_pipeline, "Speculative decoding needs a main pipeline");
     m_draft_hook = std::make_shared<DraftPipelineHook>(m_draft_pipeline,
                                                        std::move(callbacks),
                                                        std::function<void()>{},
                                                        needs_hidden_states);
-    main->set_speculation_hook(m_draft_hook);
-    m_hooked_main = std::move(main);
+    m_main_pipeline->set_speculation_hook(m_draft_hook);
     GENAI_DEBUG("Speculative decoding runs the draft through a hook on the main pipeline (hidden states: %d)",
                 static_cast<int>(needs_hidden_states));
 }
 
-ContinuousBatchingPipeline::ContinuousBatchingImpl&
-ContinuousBatchingPipeline::SpeculativeDecodingImpl::main_impl() const {
-    return m_draft_hook ? *m_hooked_main : *m_main_pipeline;
+void ContinuousBatchingPipeline::SpeculativeDecodingImpl::reset_generate_metrics() {
+    m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
+    m_draft_hook->reset_perf_metrics();
 }
 
 void ContinuousBatchingPipeline::SpeculativeDecodingImpl::copy_draft_metrics() {
-    if (!m_draft_hook) {
-        m_perf_metrics.draft_model_metrics.raw_metrics = m_draft_pipeline->raw_perf_metrics;
-        m_perf_metrics.draft_markov_head_metrics.raw_metrics = m_draft_pipeline->dflash_markov_head_perf_metrics;
-        m_perf_metrics.draft_sampling_metrics.raw_metrics = m_draft_pipeline->dflash_sampling_perf_metrics;
-        return;
-    }
     const SDPerModelsPerfMetrics draft = m_draft_hook->perf_metrics();
     m_perf_metrics.num_draft_tokens = draft.num_draft_tokens;
     m_perf_metrics.num_accepted_tokens = draft.num_accepted_tokens;
@@ -216,40 +211,24 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
                                                                  const ov::genai::GenerationConfig& sampling_params,
                                                                  std::optional<ov::Tensor> prompt_ids,
                                                                  std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
-    std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
-    if (m_draft_hook) {
-        // A request without assistant tokens or a confidence threshold runs on the main alone.
-        if (!sampling_params.is_assisting_generation()) {
-            return m_hooked_main->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
-        }
-        OPENVINO_ASSERT(!m_draft_hook->has_draft_request(request_id),
-                        "Request ",
-                        request_id,
-                        " already has a draft request");
-        // lm_extra_inputs feed the main model only, as on the legacy path.
-        const GenerationConfig draft_sampling_params = make_draft_sampling_params(sampling_params);
-        m_draft_hook->register_draft_request(
-            request_id,
-            m_draft_pipeline->add_request(request_id, input_ids, draft_sampling_params, prompt_ids));
-        try {
-            return m_hooked_main->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
-        } catch (...) {
-            m_draft_hook->discard_draft_request(request_id);
-            throw;
-        }
+    std::lock_guard<std::mutex> lock(m_step_mutex);
+    // A request without assistant tokens or a confidence threshold runs on the main alone.
+    if (!sampling_params.is_assisting_generation()) {
+        return m_main_pipeline->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
     }
-    const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
+    OPENVINO_ASSERT(!m_draft_hook->has_draft_request(request_id),
+                    "Request ",
+                    request_id,
+                    " already has a draft request");
+    // Multimodal auxiliary inputs such as deepstack/visual tensors feed the main model only.
+    const GenerationConfig draft_sampling_params = make_draft_sampling_params(sampling_params);
+    m_draft_hook->register_draft_request(
+        request_id,
+        m_draft_pipeline->add_request(request_id, input_ids, draft_sampling_params, prompt_ids));
     try {
-        // The speculative draft path only uses language-model inputs. Multimodal auxiliary inputs such as
-        // deepstack/visual tensors are consumed only by the main model, so lm_extra_inputs are not forwarded here.
-        m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, input_ids, draft_sampling_params, prompt_ids)});
-        return m_main_pipeline->add_request(request_id,
-                                            input_ids,
-                                            sampling_params,
-                                            prompt_ids,
-                                            lm_extra_inputs);
+        return m_main_pipeline->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
     } catch (...) {
-        discard_awaiting_request(request_id);
+        m_draft_hook->discard_draft_request(request_id);
         throw;
     }
 }
@@ -258,205 +237,40 @@ GenerationHandle
 ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t request_id,
                                                                  const std::string& prompt,
                                                                  const ov::genai::GenerationConfig& sampling_params) {
-    std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
-    if (m_draft_hook) {
-        if (!sampling_params.is_assisting_generation()) {
-            return m_hooked_main->add_request(request_id, prompt, sampling_params);
-        }
-        OPENVINO_ASSERT(!m_draft_hook->has_draft_request(request_id),
-                        "Request ",
-                        request_id,
-                        " already has a draft request");
-        m_draft_hook->register_draft_request(
-            request_id,
-            m_draft_pipeline->add_request(request_id, prompt, make_draft_sampling_params(sampling_params)));
-        try {
-            return m_hooked_main->add_request(request_id, prompt, sampling_params);
-        } catch (...) {
-            m_draft_hook->discard_draft_request(request_id);
-            throw;
-        }
+    std::lock_guard<std::mutex> lock(m_step_mutex);
+    if (!sampling_params.is_assisting_generation()) {
+        return m_main_pipeline->add_request(request_id, prompt, sampling_params);
     }
-    const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
+    OPENVINO_ASSERT(!m_draft_hook->has_draft_request(request_id),
+                    "Request ",
+                    request_id,
+                    " already has a draft request");
+    m_draft_hook->register_draft_request(
+        request_id,
+        m_draft_pipeline->add_request(request_id, prompt, make_draft_sampling_params(sampling_params)));
     try {
-        m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, prompt, draft_sampling_params)});
         return m_main_pipeline->add_request(request_id, prompt, sampling_params);
     } catch (...) {
-        discard_awaiting_request(request_id);
+        m_draft_hook->discard_draft_request(request_id);
         throw;
     }
 }
 
 bool ContinuousBatchingPipeline::SpeculativeDecodingImpl::has_non_finished_requests() {
-    return main_impl().has_non_finished_requests();
-}
-
-void print_generated_request(const ov::genai::GeneratedRequests& requests) {
-    for (const auto& request : requests) {
-        for (const auto& sequence : request.second) {
-            std::cout << "request_id: " << request.first << " | sequence_id: " << sequence.first << " | ";
-            for (const auto& token_id : sequence.second.token_ids) {
-                std::cout << token_id << " ";
-            }
-            std::cout << std::endl;
-        }
-        std::cout << std::endl;
-    }
+    return m_main_pipeline->has_non_finished_requests();
 }
 
 void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
-    if (m_draft_hook) {
-        step_with_hook();
-        return;
-    }
-    // this blocks adding new requests during step as it may break coherence between main and draft models
-    std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
-
-    try {
-        auto& raw_perf_counters = m_perf_metrics.raw_metrics;
-        auto& main_raw_perf_counters = m_perf_metrics.main_model_metrics.raw_metrics;
-
-        const auto step_start = std::chrono::steady_clock::now();
-
-        m_draft_pipeline->pull_awaiting_requests(true);
-        m_main_pipeline->pull_awaiting_requests();
-
-        // generate candidates by draft model
-        const auto draft_start = std::chrono::steady_clock::now();
-        const size_t num_recorded_draft_steps = m_draft_pipeline->raw_perf_metrics.m_durations.size();
-        m_draft_pipeline->multistep();
-        const auto draft_end = std::chrono::steady_clock::now();
-        m_sd_metrics.draft_duration += PerfMetrics::get_microsec(draft_end - draft_start) / 1e6;
-        m_pipeline_metrics = m_main_pipeline->get_metrics();
-
-        // to generate num_matches statistic
-        std::map<int64_t, UpdateRequestResult> update_sequence_info;
-        // put candidates to model KV cache
-        auto draft_generated_requests = m_draft_pipeline->get_generated_requests();
-        size_t num_submitted_candidates = 0;
-        for (const auto& candidate : draft_generated_requests) {
-            auto update_result = m_main_pipeline->update_request(candidate.first, candidate.second, false);
-            num_submitted_candidates += update_result.inserted_tokens_cnt;
-            update_sequence_info.insert({{candidate.first, update_result}});
-        }
-        m_main_pipeline->sync_generated_embeddings();
-        // only steps the draft pipeline recorded, so that the parts a DFlash draft records line up with its steps
-        if (m_draft_pipeline->raw_perf_metrics.m_durations.size() > num_recorded_draft_steps) {
-            const MicroSeconds draft_step_duration(
-                PerfMetrics::get_microsec(std::chrono::steady_clock::now() - draft_start));
-            auto& draft_step_raw_metrics = m_perf_metrics.draft_step_metrics.raw_metrics;
-            draft_step_raw_metrics.m_durations.push_back(draft_step_duration);
-            draft_step_raw_metrics.m_batch_sizes.push_back(num_submitted_candidates);
-            draft_step_raw_metrics.m_inference_durations[0] += draft_step_duration;
-        }
-
-        // to ensure extras steps, if any, are finished before main model generation
-        if (m_sync_future.valid()) {
-            m_sync_future.get();
-        }
-
-        const auto main_start = std::chrono::steady_clock::now();
-        m_main_pipeline->step();
-        const auto main_end = std::chrono::steady_clock::now();
-        const auto main_duration = PerfMetrics::get_microsec(main_end - main_start);
-        m_sd_metrics.main_duration += main_duration / 1e6;
-        m_pipeline_metrics = m_main_pipeline->get_metrics();
-
-        auto main_generated_requests = m_main_pipeline->get_generated_requests();
-        for (const auto& checked_sequence : main_generated_requests) {
-            m_draft_pipeline->update_request(checked_sequence.first, checked_sequence.second, true);
-        }
-        m_draft_pipeline->sync_generated_embeddings();
-
-        // The main request continues alone when its draft request ended: the draft pipeline ran out of KV cache
-        // (IGNORED, logged here) or stopped the request itself (STOP, logged where it stopped; only a DFlash window
-        // that could not run). A handle is dropped only after its request ended, since dropping it stops the request.
-        // An ended draft request is no longer among the draft's generated requests, so it is dropped here even when
-        // the main request finished in this step.
-        for (auto draft_it = m_draft_generations.begin(); draft_it != m_draft_generations.end();) {
-            const uint64_t request_id = draft_it->first;
-            const GenerationStatus draft_status = draft_it->second->get_status();
-            if (draft_status != GenerationStatus::IGNORED && draft_status != GenerationStatus::STOP) {
-                ++draft_it;
-                continue;
-            }
-            if (draft_status == GenerationStatus::IGNORED && main_generated_requests.count(request_id)) {
-                GENAI_WARN("Request %llu: the draft model ran out of KV cache; continuing without speculative decoding.",
-                           static_cast<unsigned long long>(request_id));
-            }
-            m_draft_pipeline->finish_request(request_id);
-            draft_it = m_draft_generations.erase(draft_it);
-        }
-
-        // finish draft request if the generation was completed
-        for (const auto& draft_request : draft_generated_requests) {
-            auto request_id = draft_request.first;
-            if (!main_generated_requests.count(request_id)) {
-                m_draft_pipeline->finish_request(request_id);
-                // remove draft_generation_handle from queue
-                m_draft_generations.erase(request_id);
-            }
-            auto updated_seq_info = update_sequence_info[request_id];
-            m_sd_metrics.update_draft_generated_len(request_id, updated_seq_info.inserted_tokens_cnt);
-        }
-        // A validation window runs in one forward, so the main model's step validated each of its windows in full.
-        for (const auto& [request_id, window] : m_main_pipeline->get_validated_windows()) {
-            m_perf_metrics.num_draft_tokens += window.num_candidates;
-            m_perf_metrics.num_accepted_tokens += window.num_accepted;
-            m_sd_metrics.update_acceptance_rate(request_id,
-                                                100.f * static_cast<float>(window.num_accepted) / window.num_candidates);
-            m_sd_metrics.update_draft_accepted_tokens(request_id, window.num_accepted);
-        }
-
-        const auto step_end = std::chrono::steady_clock::now();
-        const auto step_microsec_duration = PerfMetrics::get_microsec(step_end - step_start);
-
-        // update perf metrics
-        const auto num_generated_tokens = m_main_pipeline->get_processed_tokens_per_iteration();
-        if (num_generated_tokens > 0) {
-            raw_perf_counters.m_token_infer_durations.emplace_back(step_microsec_duration);
-            raw_perf_counters.m_inference_durations[0] += MicroSeconds(step_microsec_duration);
-            raw_perf_counters.m_new_token_times.emplace_back(main_end);
-            raw_perf_counters.m_batch_sizes.emplace_back(num_generated_tokens);
-
-            auto m_main_pipeline_metrics = m_main_pipeline->get_metrics();
-            main_raw_perf_counters.m_durations.push_back(MicroSeconds(main_duration));
-            main_raw_perf_counters.m_inference_durations[0] += MicroSeconds(m_main_pipeline_metrics.inference_duration);
-            main_raw_perf_counters.m_batch_sizes.push_back(num_generated_tokens);  // or should be processed + generated
-            m_sd_metrics.update_generated_len(num_generated_tokens);
-        }
-
-        if (main_generated_requests.empty() && utils::env_setup_for_print_debug_info()) {
-            m_sd_metrics.print(true);
-            m_sd_metrics.clean_up();
-        }
-    } catch (...) {
-        const std::exception_ptr error = std::current_exception();
-        if (m_sync_future.valid()) {
-            try {
-                m_sync_future.get();
-            } catch (...) {
-                // Preserve the failure that entered this cleanup path.
-            }
-        }
-        m_main_pipeline->fail_pipeline(error);
-        m_draft_pipeline->fail_pipeline(error);
-        m_draft_generations.clear();
-        std::rethrow_exception(error);
-    }
-}
-
-void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step_with_hook() {
-    std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
+    std::lock_guard<std::mutex> lock{m_step_mutex};
     const auto step_start = std::chrono::steady_clock::now();
     const double draft_before = m_draft_hook->draft_microseconds();
     const size_t generated_before = m_draft_hook->generated_tokens();
 
     // A failure needs no cleanup here: the core main fails its requests, and the hook fails the draft.
-    m_hooked_main->step();
+    m_main_pipeline->step();
 
     const auto step_end = std::chrono::steady_clock::now();
-    m_pipeline_metrics = m_hooked_main->get_metrics();
+    m_pipeline_metrics = m_main_pipeline->get_metrics();
     const float step_duration = PerfMetrics::get_microsec(step_end - step_start);
     // The draft forward runs inside the main step and the hook times it; max() only absorbs rounding. The draft
     // update_request() and sync in on_step_result() stay in the main duration.
@@ -487,82 +301,170 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::generate(const std::vector<
                                                               const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
                                                               const std::optional<std::vector<ov::Tensor>>& prompt_ids,
                                                               const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
-    GenerateStrategy strategy;
-    strategy.prepare_request = [this](size_t,
-                                  const ov::Tensor& in_ids,
-                                  GenerationConfig& main_cfg,
-                                  ov::Tensor& main_in) {
-        if (main_cfg.assistant_confidence_threshold == 0.f) {
-            if (!main_cfg.num_assistant_tokens.has_value() || main_cfg.num_assistant_tokens.value() == 0) {
-                main_cfg.num_assistant_tokens = m_draft_pipeline->default_num_assistant_tokens;
+    OPENVINO_ASSERT(input_ids.size() == sampling_params.size(),
+                    "generate() needs one generation config per prompt, got ",
+                    sampling_params.size(),
+                    " for ",
+                    input_ids.size());
+    const auto streamer_ptr = std::make_shared<ThreadedStreamerWrapper>(streamer, m_tokenizer);
+    OPENVINO_ASSERT(!streamer_ptr->has_callback() ||
+                    (input_ids.size() == 1 &&
+                     (sampling_params[0].is_greedy_decoding() || sampling_params[0].is_multinomial())),
+                    "Streaming only supports batch size=1 with greedy/multinomial");
+    std::vector<GenerationConfig> configs = sampling_params;
+    for (GenerationConfig& config : configs) {
+        if (config.assistant_confidence_threshold == 0.f &&
+            (!config.num_assistant_tokens.has_value() || config.num_assistant_tokens.value() == 0)) {
+            config.num_assistant_tokens = m_draft_pipeline->default_num_assistant_tokens;
+        }
+    }
+    return generate_requests(input_ids, configs, streamer_ptr, position_ids, prompt_ids, lm_extra_inputs_list);
+}
+
+std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::SpeculativeDecodingImpl::generate_requests(
+    const std::vector<ov::Tensor>& input_ids,
+    const std::vector<GenerationConfig>& sampling_params,
+    const std::shared_ptr<ThreadedStreamerWrapper>& streamer_ptr,
+    const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
+    const std::optional<std::vector<ov::Tensor>>& prompt_ids,
+    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
+    reset_generate_metrics();
+
+    OPENVINO_ASSERT(!has_non_finished_requests(),
+                    "Generate cannot be called while ContinuousBatchingPipeline is already running");
+
+    const auto t_start = std::chrono::steady_clock::now();
+
+    for (size_t i = 1; i < sampling_params.size(); ++i) {
+        OPENVINO_ASSERT(sampling_params[i - 1].adapters == sampling_params[i].adapters,
+                        "LoRA adapters must be same for all requests");
+    }
+    m_main_pipeline->set_adapters(sampling_params[0].adapters);
+    m_draft_pipeline->set_adapters(sampling_params[0].adapters);
+
+    if (position_ids.has_value()) {
+        OPENVINO_ASSERT(position_ids->size() == input_ids.size(),
+                        "position_ids size must match input_ids size.");
+    }
+    if (lm_extra_inputs_list.has_value()) {
+        OPENVINO_ASSERT(lm_extra_inputs_list->size() == input_ids.size(),
+                        "lm_extra_inputs_list size must match input_ids size.");
+    }
+
+    std::vector<GenerationHandle> main_generations;
+    try {
+        for (size_t rid = 0; rid < input_ids.size(); ++rid) {
+            const bool has_valid_prompt_ids = prompt_ids.has_value() && rid < prompt_ids->size();
+
+            if (position_ids.has_value() && m_inputs_embedder) {
+                const auto [position_ids_tensor, rope_delta] = (*position_ids)[rid];
+                m_inputs_embedder->set_position_ids(position_ids_tensor);
+                // TODO: The rope_delta here has to be recomputed, if rope_delta is not provided then a stale value is used
+                if (rope_delta.has_value()) {
+                    m_inputs_embedder->set_rope_delta(*rope_delta);
+                }
+            }
+
+            main_generations.push_back(add_request(
+                rid,
+                input_ids[rid],
+                sampling_params[rid],
+                has_valid_prompt_ids ? std::make_optional((*prompt_ids)[rid]) : std::nullopt,
+                lm_extra_inputs_list.has_value() ? std::make_optional((*lm_extra_inputs_list)[rid]) : std::nullopt));
+        }
+    } catch (...) {
+        std::lock_guard<std::mutex> lock{m_step_mutex};
+        for (size_t rid = 0; rid < main_generations.size(); ++rid) {
+            discard_request(rid);
+        }
+        throw;
+    }
+
+    const std::vector<SequenceGroup::Ptr> all_requests = m_main_pipeline->get_awaiting_requests();
+    GenerationHandle& generation = main_generations.at(0);
+
+    streamer_ptr->start();
+    while (has_non_finished_requests()) {
+        try {
+            step();
+        } catch (...) {
+            // The core main released its requests when its step failed.
+            m_draft_pipeline->finish_request();
+            streamer_ptr->end();
+            std::rethrow_exception(std::current_exception());
+        }
+        stream_tokens(streamer_ptr, generation);
+    }
+    streamer_ptr->end();
+
+    OPENVINO_ASSERT(m_draft_pipeline->is_requests_empty(),
+                    "Internal error: the draft requests are supposed to be dropped within step() function as completed");
+
+    copy_draft_metrics();
+    const uint64_t generate_duration_us = PerfMetrics::get_microsec(std::chrono::steady_clock::now() - t_start);
+
+    std::vector<EncodedGenerationResult> results;
+    results.reserve(all_requests.size());
+
+    for (size_t rid = 0; rid < all_requests.size(); ++rid) {
+        const auto& request = all_requests[rid];
+        const auto& cfg = request->get_sampling_parameters();
+        const auto& seqs = request->get_finished_sequences();
+        size_t num_out = std::min(cfg.num_return_sequences, seqs.size());
+
+        EncodedGenerationResult result;
+        result.m_request_id = rid;
+        result.m_generation_ids.resize(num_out);
+        result.m_scores.resize(num_out);
+        result.m_finish_reasons.resize(num_out, GenerationFinishReason::NONE);
+        result.m_status = main_generations[rid]->get_status();
+
+        for (size_t i = 0; i < num_out; ++i) {
+            const auto& seq = seqs[i];
+            float score = cfg.is_beam_search() ?
+                        seq->get_beam_search_score(cfg) :
+                        seq->get_cumulative_log_prob();
+            const auto& gen_ids = seq->get_generated_ids();
+            if (cfg.echo) {
+                result.m_generation_ids[i] = request->get_prompt_ids();
+            }
+            std::copy(gen_ids.begin(), gen_ids.end(),
+                    std::back_inserter(result.m_generation_ids[i]));
+            result.m_scores[i] = score;
+            result.m_finish_reasons[i] = seq->get_finish_reason();
+            if (result.m_finish_reasons[i] == GenerationFinishReason::NONE && request->handle_stopped()) {
+                result.m_finish_reasons[i] = request->get_generation_stream()->get_finish_reason();
             }
         }
-        main_in = in_ids;
-    };
-    strategy.check_streaming = [](const std::shared_ptr<ThreadedStreamerWrapper>& streamer_ptr,
-                                  const std::vector<ov::Tensor>& input_ids,
-                                  const std::vector<GenerationConfig>& sampling_params) {
-        OPENVINO_ASSERT(!streamer_ptr->has_callback() ||
-                        (input_ids.size() == 1 &&
-                         (sampling_params[0].is_greedy_decoding() || sampling_params[0].is_multinomial())),
-                        "Streaming only supports batch size=1 with greedy/multinomial");
-    };
-    strategy.start_timer = [](){ return std::chrono::steady_clock::now(); };
-    strategy.stop_timer  = [](const TimePoint& start){
-        return PerfMetrics::get_microsec(std::chrono::steady_clock::now() - start);
-    };
 
-    return generate_common(this, input_ids, sampling_params, streamer, position_ids, prompt_ids, lm_extra_inputs_list, strategy);
+        m_perf_metrics.raw_metrics.generate_durations.clear();
+        m_perf_metrics.raw_metrics.generate_durations.emplace_back(generate_duration_us);
+        m_perf_metrics.num_input_tokens = request->get_prompt_len();
+        m_perf_metrics.num_prefix_cache_hit_tokens = request->get_num_prefix_cache_hit_tokens();
+        m_perf_metrics.evaluate_statistics(t_start);
+
+        result.perf_metrics = m_perf_metrics;
+        result.extended_perf_metrics = std::make_shared<SDPerModelsPerfMetrics>(m_perf_metrics);
+        results.push_back(std::move(result));
+    }
+
+    OPENVINO_ASSERT(results.size() == input_ids.size());
+    return results;
+}
+
+void ContinuousBatchingPipeline::SpeculativeDecodingImpl::discard_request(uint64_t request_id) {
+    m_main_pipeline->discard_awaiting_request(request_id);
+    m_draft_hook->discard_draft_request(request_id);
 }
 
 SpeculativeDecodingMetrics
 ContinuousBatchingPipeline::SpeculativeDecodingImpl::get_speculative_decoding_metrics() {
-    std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
-    if (!m_draft_hook) {
-        return m_sd_metrics;
-    }
+    std::lock_guard<std::mutex> lock{m_step_mutex};
     // The hook keeps the draft side; this instance times the main steps and counts their tokens.
     SpeculativeDecodingMetrics metrics = m_draft_hook->get_metrics();
     metrics.main_duration = m_sd_metrics.main_duration;
     metrics.m_generated_len = m_sd_metrics.m_generated_len;
     return metrics;
-};
-
-void ContinuousBatchingPipeline::SpeculativeDecodingImpl::drop_requests() {
-    m_draft_pipeline->finish_request();
-    // A core main that fails a step fails and releases its requests itself.
-    if (!m_draft_hook) {
-        m_main_pipeline->finish_request();
-    }
 }
 
-void ContinuousBatchingPipeline::SpeculativeDecodingImpl::discard_awaiting_request(uint64_t request_id) {
-    main_impl().discard_awaiting_request(request_id);
-    if (m_draft_hook) {
-        m_draft_hook->discard_draft_request(request_id);
-        return;
-    }
-    m_draft_pipeline->discard_awaiting_request(request_id);
-    m_draft_generations.erase(request_id);
-}
-
-
-bool ContinuousBatchingPipeline::SpeculativeDecodingImpl::is_requests_empty() {
-    if (m_draft_hook) {
-        return !m_hooked_main->has_non_finished_requests() && m_draft_pipeline->is_requests_empty();
-    }
-    return m_main_pipeline->is_requests_empty() && m_draft_pipeline->is_requests_empty();
-}
-
-std::vector<SequenceGroup::Ptr> ContinuousBatchingPipeline::SpeculativeDecodingImpl::get_awaiting_requests() {
-    // A main-only request has no draft copy, so the awaiting counts may differ.
-    if (m_draft_hook) {
-        return m_hooked_main->get_awaiting_requests();
-    }
-    auto main_awaiting_requests = m_main_pipeline->get_awaiting_requests();
-    auto draft_awaiting_requests = m_draft_pipeline->get_awaiting_requests();
-    validate_awaiting_requests(main_awaiting_requests, draft_awaiting_requests);
-    return main_awaiting_requests;
-}
-
-}
+}  // namespace ov::genai

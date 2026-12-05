@@ -37,16 +37,15 @@ size_t insert_tokens_to_sequence(Sequence::Ptr& sequence,
                                  const std::vector<int64_t>& token_ids,
                                  const std::vector<float>& token_log_probs,
                                  LogitProcessor& logit_processor,
-                                 bool is_update_sampler,
                                  const std::vector<DraftProposalPtr>& draft_proposals);
 size_t init_request(SequenceGroup::Ptr request,
                     const GeneratedSequences& candidates,
                     LogitProcessor& logit_processor,
-                    bool is_update_logit_processor,
                     bool is_init_all_sequences_in_request = false);
 
 }  // namespace detail
 
+// The draft pipeline of speculative decoding. It runs in non-validation mode behind a DraftPipelineHook.
 class ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
 public:
     const std::size_t default_num_assistant_tokens = 5;
@@ -58,8 +57,7 @@ public:
                                                  const GenerationConfig& generation_config,
                                                  const SchedulerConfig& scheduler_config,
                                                  const std::string& device,
-                                                 const ov::AnyMap& plugin_config,
-                                                 bool is_validation_mode_enabled);
+                                                 const ov::AnyMap& plugin_config);
 
     ContinuousBatchingForSpeculativeDecodingImpl(const std::shared_ptr<ov::Model>& model,
                                                  std::shared_ptr<InputsEmbedder> inputs_embedder,
@@ -67,8 +65,7 @@ public:
                                                  const GenerationConfig& generation_config,
                                                  const SchedulerConfig& scheduler_config,
                                                  const std::string& device,
-                                                 const ov::AnyMap& plugin_config,
-                                                 bool is_validation_mode_enabled);
+                                                 const ov::AnyMap& plugin_config);
 
     void multistep();
 
@@ -77,24 +74,27 @@ public:
     }
 
     void finish_request(int64_t request_id = -1);
-    void pull_awaiting_requests(bool is_pause_request = false);
     // Moves the awaiting request to the running ones, paused until update_request() gives it the main model's tokens.
     void pull_awaiting_request(uint64_t request_id);
     GeneratedRequests get_generated_requests();
-    UpdateRequestResult update_request(uint64_t request_id,
-                                       const GeneratedSequences& candidates,
-                                       bool is_update_logit_processor);
+    // Synchronizes the draft copy of a request with the main model's tokens.
+    UpdateRequestResult update_request(uint64_t request_id, const GeneratedSequences& candidates);
     void sync_generated_embeddings();
     bool is_requests_empty();
 
     size_t get_processed_tokens_per_iteration();
-    const std::unordered_map<uint64_t, SamplerOutput::ValidatedWindow>& get_validated_windows() const {
-        return m_validated_windows;
-    }
 
-    // Rewinds an awaiting request to an earlier processed-prefix position and synchronizes
-    // physical block tables with the updated logical context.
-    bool rewind_awaiting_request_prefix(uint64_t request_id, size_t processed_tokens);
+    /// @brief Moves the awaiting request back to at most processed_tokens; false when a linear-attention re-restore
+    /// ran out of memory.
+    bool rewind_awaiting_prefix(uint64_t request_id, size_t processed_tokens) {
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        for (const auto& group : m_awaiting_requests) {
+            if (group->get_request_id() == request_id) {
+                return _rewind_awaiting_request_prefix(group, processed_tokens);
+            }
+        }
+        OPENVINO_THROW("Prefix rewind requires an awaiting request: ", request_id);
+    }
 
     bool is_prefix_caching_enabled() const {
         return m_scheduler->get_config().enable_prefix_caching;
@@ -157,28 +157,6 @@ public:
         }
     }
 
-    ov::Any get_model_property(const std::string& name) {
-        OPENVINO_ASSERT(m_model_runner, "get_model_property('", name, "') called before model runner is initialized");
-        auto compiled_model = m_model_runner->get_infer_request().get_compiled_model();
-        const auto supported = compiled_model.get_property(ov::supported_properties);
-        OPENVINO_ASSERT(std::find(supported.begin(), supported.end(), name) != supported.end(),
-                        "Compiled model does not support property '",
-                        name,
-                        "'");
-        return compiled_model.get_property(name);
-    }
-
-
-    // Returns the actual runtime element type of the compiled model's KV cache inputs.
-    // Plugins may select a KV cache precision that differs from the ov::hint::kv_cache_precision
-    // property value (for example, CPU promotes the cache to bf16 based on the resolved inference
-    // precision regardless of the configured hint), so the precision must be read from the
-    // compiled model's key_cache input port to match the tensors actually bound by the scheduler.
-    ov::element::Type get_kv_cache_element_type() {
-        OPENVINO_ASSERT(m_model_runner, "get_kv_cache_element_type() called before model runner is initialized");
-        return utils::get_compiled_kv_cache_precision(m_model_runner->get_infer_request().get_compiled_model());
-    }
-
     /**
      * @brief Enables/disables export of the model's `last_hidden_state`, delegating to the model runner.
      *        Shared by EAGLE3 and MTP hidden-state pairing.
@@ -230,22 +208,17 @@ protected:
 
     // The DFlash draft takes the target's tokens and plans one window for the next draft forward.
     UpdateRequestResult update_dflash_draft_request(const SequenceGroup::Ptr& request,
-                                                    const GeneratedSequences& candidates,
-                                                    bool is_update_logit_processor);
+                                                    const GeneratedSequences& candidates);
     // The DFlash draft forwards each planned window once; the sampler takes the candidates in that step.
     void dflash_draft_multistep();
 
 private:
-    // Per-strategy update_request bodies; each serves both the validating main and the draft pipeline.
+    // Per-strategy update_request bodies.
     UpdateRequestResult update_fast_draft_request(const SequenceGroup::Ptr& request,
-                                                  const GeneratedSequences& candidates,
-                                                  bool is_update_logit_processor);
-    UpdateRequestResult update_mtp_request(const SequenceGroup::Ptr& request,
-                                           const GeneratedSequences& candidates,
-                                           bool is_update_logit_processor);
+                                                  const GeneratedSequences& candidates);
+    UpdateRequestResult update_mtp_request(const SequenceGroup::Ptr& request, const GeneratedSequences& candidates);
     UpdateRequestResult update_eagle3_request(const SequenceGroup::Ptr& request,
-                                              const GeneratedSequences& candidates,
-                                              bool is_update_logit_processor);
+                                              const GeneratedSequences& candidates);
     // Steps shared by the per-strategy updates after the sequences are synchronized.
     void update_num_validated_tokens(const SequenceGroup::Ptr& request,
                                      const UpdateRequestResult& result,

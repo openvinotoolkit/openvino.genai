@@ -49,8 +49,7 @@ size_t detail::count_target_rows_up_to_processed_length(const GeneratedSequence&
 UpdateRequestResult
 ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_dflash_draft_request(
     const SequenceGroup::Ptr& request,
-    const GeneratedSequences& candidates,
-    bool is_update_logit_processor) {
+    const GeneratedSequences& candidates) {
     UpdateRequestResult result{0, 0};
     const uint64_t request_id = request->get_request_id();
     std::vector<Sequence::Ptr> running_sequences = request->get_running_sequences();
@@ -71,11 +70,8 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
                                                                    target.token_ids,
                                                                    target.log_probs,
                                                                    logit_processor,
-                                                                   is_update_logit_processor,
                                                                    {});
-    if (is_update_logit_processor) {
-        logit_processor.update_generated_len(sequence->get_generated_len());
-    }
+    logit_processor.update_generated_len(sequence->get_generated_len());
     // The target has validated the candidates the proposals came with.
     sequence->clear_draft_proposals();
 

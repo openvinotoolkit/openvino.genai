@@ -6,9 +6,26 @@
 #include "gtest/gtest.h"
 
 #include "openvino/genai/speculative_decoding/perf_metrics.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
 #include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 #include "utils.hpp"
+
+namespace {
+// A model with the last_hidden_state output that an MTP main needs to accept its hook; no forward runs.
+ov::InferRequest compile_hidden_state_model() {
+    auto input_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape::dynamic(1));
+    input_ids->output(0).get_tensor().set_names({"input_ids"});
+    const auto logits = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 2}, {0.0f});
+    logits->output(0).get_tensor().set_names({"logits"});
+    const auto hidden = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 2}, {0.0f});
+    hidden->output(0).get_tensor().set_names({"last_hidden_state"});
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits, hidden}, ov::ParameterVector{input_ids});
+    return ov::Core().compile_model(model, "CPU").create_infer_request();
+}
+}  // namespace
 
 class CBForSDTest : public testing::Test, public ov::genai::ContinuousBatchingPipeline {
 protected:
@@ -25,27 +42,12 @@ protected:
             ov::genai::SequenceGroup::Ptr sequence_group = std::make_shared<ov::genai::SequenceGroup>(request_id, input_ids,
                                                                                 sampling_params);
 
-            {
-                std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-                m_awaiting_requests.push_back(sequence_group);
-            }
-            pull_awaiting_requests();
+            m_requests.push_back(sequence_group);
             return std::make_shared<ov::genai::GenerationHandleImpl>(sequence_group->get_generation_stream(), sampling_params);
         };
 
-        void register_generated_tokens(uint64_t request_id, const std::vector<int64_t>& token_ids) {
-            auto& logit_processor = m_sampler->get_logit_processor(request_id);
-            for (auto token_id : token_ids) {
-                logit_processor.register_new_generated_token(token_id);
-            }
-        }
-
         void enable_mtp_mode() {
             mtp_mode_enabled = true;
-        }
-
-        void enable_validation_mode() {
-            m_is_validation_mode_enabled = true;
         }
 
         bool is_waiting(uint64_t request_id) const {
@@ -56,12 +58,12 @@ protected:
             return (*request_it)->is_waiting();
         }
 
-        size_t get_num_tokens_to_validate(uint64_t request_id) const {
+        void set_draft_proposal(uint64_t request_id, size_t position, const ov::genai::DraftProposalPtr& proposal) {
             auto request_it = std::find_if(m_requests.begin(), m_requests.end(), [request_id](const ov::genai::SequenceGroup::Ptr& request) {
                 return request->get_request_id() == request_id;
             });
             OPENVINO_ASSERT(request_it != m_requests.end(), "Request is not found");
-            return (*request_it)->get_num_tokens_to_validate();
+            (*request_it)->get_running_sequences().front()->set_draft_proposal(position, proposal);
         }
 
         bool can_publish_kv_only_completed_blocks() const {
@@ -70,9 +72,20 @@ protected:
 
     };
 
+    class MtpMainTestInstance : public ContinuousBatchingPipeline::MtpDecodingImpl::MainPipeline {
+    public:
+        MtpMainTestInstance() {
+            m_is_validation_mode_enabled = true;
+            m_model_runner = std::make_shared<ov::genai::ModelRunner>(compile_hidden_state_model(), 4, 1);
+        }
+    };
+
+    // Admission rejects a request before add_request() reaches the pipelines, which only have to accept the hook.
     class MtpPipelineTestInstance : public ContinuousBatchingPipeline::MtpDecodingImpl {
     public:
-        MtpPipelineTestInstance() = default;
+        MtpPipelineTestInstance()
+            : MtpDecodingImpl(std::make_shared<MtpMainTestInstance>(),
+                              std::make_shared<ContinuousBatchingForMtpDecodingImpl>()) {}
         using MtpDecodingImpl::make_draft_generation_config;
         using MtpDecodingImpl::make_draft_sampling_params;
     };
@@ -364,7 +377,7 @@ TEST_F(CBForSDTest, init_sequence_by_not_empty__one_sequence) {
     ov::genai::GeneratedSequences candidate{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
     
     auto before = m_pipeline.get_generated_requests();
-    auto update_result = m_pipeline.update_request(0, candidate, true);
+    auto update_result = m_pipeline.update_request(0, candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 3);
 
@@ -385,7 +398,7 @@ TEST_F(CBForSDTest, init_sequence_by_empty__one_sequence) {
     ov::genai::GeneratedSequences candidate{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
     
     auto before = m_pipeline.get_generated_requests();
-    auto update_result = m_pipeline.update_request(0, candidate, true);
+    auto update_result = m_pipeline.update_request(0, candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 0);
 
@@ -405,14 +418,14 @@ TEST_F(CBForSDTest, no_updated_tokens__one_sequence) {
     std::vector<float> log_probs = { 0.1f, 0.2f, 0.3f };
     ov::genai::GeneratedSequences candidate{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
     
-    auto update_result = m_pipeline.update_request(0, candidate, true);
+    auto update_result = m_pipeline.update_request(0, candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 3);
 
     ov::genai::GeneratedSequences candidate_1{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
 
     auto before = m_pipeline.get_generated_requests();
-    update_result = m_pipeline.update_request(0, candidate_1, true);
+    update_result = m_pipeline.update_request(0, candidate_1);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 0);
 
@@ -432,7 +445,7 @@ TEST_F(CBForSDTest, remove_tokens__one_sequence) {
     std::vector<float> log_probs = { 0.1f, 0.2f, 0.3f };
     ov::genai::GeneratedSequences candidate{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
     
-    auto update_result = m_pipeline.update_request(0, candidate, true);
+    auto update_result = m_pipeline.update_request(0, candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 3);
 
@@ -441,7 +454,7 @@ TEST_F(CBForSDTest, remove_tokens__one_sequence) {
     ov::genai::GeneratedSequences candidate_1{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
 
     auto before = m_pipeline.get_generated_requests();
-    update_result = m_pipeline.update_request(0, candidate_1, true);
+    update_result = m_pipeline.update_request(0, candidate_1);
     ASSERT_EQ(update_result.removed_tokens_cnt, 1);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 0);
 
@@ -461,7 +474,7 @@ TEST_F(CBForSDTest, mtp_rejection_pauses_draft_generation) {
     std::vector<float> log_probs = {0.1f, 0.2f, 0.3f};
     ov::genai::GeneratedSequences candidate{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
 
-    auto update_result = m_pipeline.update_request(0, candidate, true);
+    auto update_result = m_pipeline.update_request(0, candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 3);
     ASSERT_FALSE(m_pipeline.is_waiting(0));
@@ -471,7 +484,7 @@ TEST_F(CBForSDTest, mtp_rejection_pauses_draft_generation) {
     log_probs = {0.1f, 0.2f};
     ov::genai::GeneratedSequences rejected_candidate{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
 
-    update_result = m_pipeline.update_request(0, rejected_candidate, true);
+    update_result = m_pipeline.update_request(0, rejected_candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 1);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 0);
     ASSERT_TRUE(m_pipeline.is_waiting(0));
@@ -487,55 +500,17 @@ TEST_F(CBForSDTest, draft_waits_while_the_main_model_inserts_no_token__one_seque
     std::vector<int64_t> tokens = {0, 1, 2};
     std::vector<float> log_probs = {0.1f, 0.2f, 0.3f};
     ov::genai::GeneratedSequences candidate{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
-    ASSERT_EQ(m_pipeline.update_request(0, candidate, true).inserted_tokens_cnt, 3);
+    ASSERT_EQ(m_pipeline.update_request(0, candidate).inserted_tokens_cnt, 3);
     ASSERT_FALSE(m_pipeline.is_waiting(0));
 
-    ASSERT_EQ(m_pipeline.update_request(0, candidate, true).inserted_tokens_cnt, 0);
+    ASSERT_EQ(m_pipeline.update_request(0, candidate).inserted_tokens_cnt, 0);
     EXPECT_TRUE(m_pipeline.is_waiting(0));
 
     tokens.push_back(3);
     log_probs.push_back(0.4f);
     ov::genai::GeneratedSequences candidate_1{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
-    ASSERT_EQ(m_pipeline.update_request(0, candidate_1, true).inserted_tokens_cnt, 1);
+    ASSERT_EQ(m_pipeline.update_request(0, candidate_1).inserted_tokens_cnt, 1);
     EXPECT_FALSE(m_pipeline.is_waiting(0));
-}
-
-// The main model did not run the window of the candidates, so it keeps them when the draft sends them again.
-TEST_F(CBForSDTest, main_model_keeps_the_candidates_it_has_not_validated__one_sequence) {
-    m_pipeline.enable_validation_mode();
-    std::vector<int64_t> input_vector{0, 1, 2, 3, 4};
-    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 5}, input_vector.data());
-    m_pipeline.add_request(0, input_tensor);
-
-    std::vector<int64_t> tokens = {10, 11};
-    std::vector<float> log_probs = {0.1f, 0.2f};
-    ov::genai::GeneratedSequences candidate{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
-    ASSERT_EQ(m_pipeline.update_request(0, candidate, false).inserted_tokens_cnt, 2);
-    ASSERT_EQ(m_pipeline.get_num_tokens_to_validate(0), 2u);
-
-    const auto resent = m_pipeline.update_request(0, candidate, false);
-    ASSERT_EQ(resent.removed_tokens_cnt, 0);
-    ASSERT_EQ(resent.inserted_tokens_cnt, 0);
-    EXPECT_EQ(m_pipeline.get_num_tokens_to_validate(0), 2u);
-}
-
-// The draft waits while the main model has not run the window of the candidates, and a window that grew could outgrow
-// max_num_batched_tokens, so candidates added to it are an error.
-TEST_F(CBForSDTest, main_model_rejects_candidates_added_to_a_window_it_has_not_validated__one_sequence) {
-    m_pipeline.enable_validation_mode();
-    std::vector<int64_t> input_vector{0, 1, 2, 3, 4};
-    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 5}, input_vector.data());
-    m_pipeline.add_request(0, input_tensor);
-
-    std::vector<int64_t> tokens = {10, 11};
-    std::vector<float> log_probs = {0.1f, 0.2f};
-    ov::genai::GeneratedSequences candidate{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
-    ASSERT_EQ(m_pipeline.update_request(0, candidate, false).inserted_tokens_cnt, 2);
-
-    tokens.insert(tokens.end(), {12, 13});
-    log_probs.insert(log_probs.end(), {0.3f, 0.4f});
-    ov::genai::GeneratedSequences candidate_1{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
-    EXPECT_THROW(m_pipeline.update_request(0, candidate_1, false), ov::Exception);
 }
 
 TEST_F(CBForSDTest, remove_and_replace_tokens__one_sequence) {
@@ -547,7 +522,7 @@ TEST_F(CBForSDTest, remove_and_replace_tokens__one_sequence) {
     std::vector<float> log_probs = { 0.1f, 0.2f, 0.3f };
     ov::genai::GeneratedSequences candidate{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
     
-    auto update_result = m_pipeline.update_request(0, candidate, true);
+    auto update_result = m_pipeline.update_request(0, candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 3);
 
@@ -556,7 +531,7 @@ TEST_F(CBForSDTest, remove_and_replace_tokens__one_sequence) {
     ov::genai::GeneratedSequences candidate_1{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
 
     auto before = m_pipeline.get_generated_requests();
-    update_result = m_pipeline.update_request(0, candidate_1, true);
+    update_result = m_pipeline.update_request(0, candidate_1);
     ASSERT_EQ(update_result.removed_tokens_cnt, 1);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 1);
 
@@ -576,7 +551,7 @@ TEST_F(CBForSDTest, add_tokens__one_sequence) {
     std::vector<float> log_probs = { 0.1f, 0.2f, 0.3f };
     ov::genai::GeneratedSequences candidate{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
     
-    auto update_result = m_pipeline.update_request(0, candidate, true);
+    auto update_result = m_pipeline.update_request(0, candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 3);
 
@@ -585,7 +560,7 @@ TEST_F(CBForSDTest, add_tokens__one_sequence) {
     ov::genai::GeneratedSequences candidate_1{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
 
     auto before = m_pipeline.get_generated_requests();
-    update_result = m_pipeline.update_request(0, candidate_1, true);
+    update_result = m_pipeline.update_request(0, candidate_1);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 2);
 
@@ -596,104 +571,25 @@ TEST_F(CBForSDTest, add_tokens__one_sequence) {
     ASSERT_EQ(after.at(0).at(0).log_probs, log_probs);
 }
 
-// The main sampler verifies each candidate against the q(.) stored at its position, so proposals must stay attached
-// to the tokens they were drafted for across update rounds.
-TEST_F(CBForSDTest, draft_proposals_follow_inserted_tokens__one_sequence) {
+// Synchronizing a draft sequence with the main model's tokens commits them, so their proposals are dropped.
+TEST_F(CBForSDTest, draft_sync_drops_draft_proposals__one_sequence) {
     std::vector<int64_t> input_vector{0, 1, 2, 3, 4};
     ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 5}, input_vector.data());
     m_pipeline.add_request(0, input_tensor);
 
-    std::vector<int64_t> tokens = { 0, 1, 2 };
-    std::vector<float> log_probs = { 0.1f, 0.2f, 0.3f };
-    ov::genai::GeneratedSequences candidate{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
-    ASSERT_EQ(m_pipeline.update_request(0, candidate, false).inserted_tokens_cnt, 3);
+    std::vector<int64_t> tokens = {0, 1, 2};
+    std::vector<float> log_probs = {0.1f, 0.2f, 0.3f};
+    ov::genai::GeneratedSequences candidate{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
+    ASSERT_EQ(m_pipeline.update_request(0, candidate).inserted_tokens_cnt, 3);
+    m_pipeline.set_draft_proposal(
+        0, 2, std::make_shared<const ov::genai::DraftProposal>(ov::genai::DraftProposal{{3, 4}, {0.75f, 0.25f}}));
+    ASSERT_FALSE(m_pipeline.get_generated_requests().at(0).at(0).draft_proposals.empty());
 
-    // The draft proposed tokens 3 and 4 this round.
-    tokens = { 0, 1, 2, 3, 4 };
-    log_probs = { 0.1f, 0.2f, 0.3f, 0.4f, 0.5f };
-    const auto q3 = std::make_shared<const ov::genai::DraftProposal>(ov::genai::DraftProposal{{3, 4}, {0.75f, 0.25f}});
-    const auto q4 = std::make_shared<const ov::genai::DraftProposal>(ov::genai::DraftProposal{{}, {0, 0, 0, 0, 1.f}});
-    ov::genai::GeneratedSequences candidate_1{
-        { 0, ov::genai::GeneratedSequence(tokens, log_probs, 0, {}, nullptr, {nullptr, nullptr, nullptr, q3, q4}) }};
-    ASSERT_EQ(m_pipeline.update_request(0, candidate_1, false).inserted_tokens_cnt, 2);
-
-    auto proposals = m_pipeline.get_generated_requests().at(0).at(0).draft_proposals;
-    ASSERT_EQ(proposals, (std::vector<ov::genai::DraftProposalPtr>{nullptr, nullptr, nullptr, q3, q4}));
-
-    // A round without proposals leaves the pending ones in place.
-    tokens.push_back(5);
-    log_probs.push_back(0.6f);
-    ov::genai::GeneratedSequences candidate_2{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
-    ASSERT_EQ(m_pipeline.update_request(0, candidate_2, false).inserted_tokens_cnt, 1);
-    proposals = m_pipeline.get_generated_requests().at(0).at(0).draft_proposals;
-    ASSERT_EQ(proposals, (std::vector<ov::genai::DraftProposalPtr>{nullptr, nullptr, nullptr, q3, q4, nullptr}));
-
-    // Synchronizing a draft sequence with the main model's tokens commits them, so their proposals are dropped.
-    ASSERT_EQ(m_pipeline.update_request(0, candidate_2, true).inserted_tokens_cnt, 0);
+    tokens.push_back(3);
+    log_probs.push_back(0.4f);
+    ov::genai::GeneratedSequences candidate_1{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
+    ASSERT_EQ(m_pipeline.update_request(0, candidate_1).inserted_tokens_cnt, 1);
     EXPECT_TRUE(m_pipeline.get_generated_requests().at(0).at(0).draft_proposals.empty());
-}
-
-TEST_F(CBForSDTest, rejects_invalid_draft_proposal__one_sequence) {
-    std::vector<int64_t> input_vector{0, 1, 2, 3, 4};
-    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 5}, input_vector.data());
-    m_pipeline.add_request(0, input_tensor);
-
-    std::vector<int64_t> tokens = { 0 };
-    std::vector<float> log_probs = { 0.1f };
-    ov::genai::GeneratedSequences candidate{{ 0, ov::genai::GeneratedSequence(tokens, log_probs) }};
-    ASSERT_EQ(m_pipeline.update_request(0, candidate, false).inserted_tokens_cnt, 1);
-
-    tokens = { 0, 1 };
-    log_probs = { 0.1f, 0.2f };
-    const auto misaligned =
-        std::make_shared<const ov::genai::DraftProposal>(ov::genai::DraftProposal{{1, 2}, {1.0f}});
-    ov::genai::GeneratedSequences candidate_1{
-        { 0, ov::genai::GeneratedSequence(tokens, log_probs, 0, {}, nullptr, {nullptr, misaligned}) }};
-    EXPECT_THROW(m_pipeline.update_request(0, candidate_1, false), ov::Exception);
-}
-
-TEST_F(CBForSDTest, dflash_candidate_update_without_logit_processor_update__one_sequence) {
-    std::vector<int64_t> input_vector{0, 1, 2, 3, 4};
-    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 5}, input_vector.data());
-    m_pipeline.add_request(0, input_tensor);
-
-    std::vector<int64_t> target_seed_tokens = {10, 11};
-    std::vector<float> target_seed_log_probs = {0.1f, 0.2f};
-    ov::genai::GeneratedSequences target_seed{
-        {0, ov::genai::GeneratedSequence(target_seed_tokens, target_seed_log_probs)}
-    };
-    auto update_result = m_pipeline.update_request(0, target_seed, true);
-    ASSERT_EQ(update_result.removed_tokens_cnt, 0);
-    ASSERT_EQ(update_result.inserted_tokens_cnt, 2);
-
-    std::vector<int64_t> draft_candidate_tokens = {10, 11, 20, 21, 22};
-    std::vector<float> draft_candidate_log_probs = {0.0f, 0.0f, 0.3f, 0.4f, 0.5f};
-    ov::genai::GeneratedSequences draft_candidate{
-        {0, ov::genai::GeneratedSequence(draft_candidate_tokens, draft_candidate_log_probs)}
-    };
-    update_result = m_pipeline.update_request(0, draft_candidate, false);
-    ASSERT_EQ(update_result.removed_tokens_cnt, 0);
-    ASSERT_EQ(update_result.inserted_tokens_cnt, 3);
-
-    auto after_draft_update = m_pipeline.get_generated_requests();
-    std::vector<float> expected_draft_log_probs = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f};
-    ASSERT_EQ(after_draft_update.at(0).at(0).token_ids, draft_candidate_tokens);
-    ASSERT_EQ(after_draft_update.at(0).at(0).log_probs, expected_draft_log_probs);
-    m_pipeline.register_generated_tokens(0, {20, 21, 22});
-
-    std::vector<int64_t> validated_tokens = {10, 11, 20, 99};
-    std::vector<float> validated_log_probs = {0.0f, 0.0f, 0.3f, 0.9f};
-    ov::genai::GeneratedSequences validated_target{
-        {0, ov::genai::GeneratedSequence(validated_tokens, validated_log_probs)}
-    };
-    update_result = m_pipeline.update_request(0, validated_target, false);
-    ASSERT_EQ(update_result.removed_tokens_cnt, 2);
-    ASSERT_EQ(update_result.inserted_tokens_cnt, 1);
-
-    auto after_validation_update = m_pipeline.get_generated_requests();
-    std::vector<float> expected_validated_log_probs = {0.1f, 0.2f, 0.3f, 0.9f};
-    ASSERT_EQ(after_validation_update.at(0).at(0).token_ids, validated_tokens);
-    ASSERT_EQ(after_validation_update.at(0).at(0).log_probs, expected_validated_log_probs);
 }
 
 TEST_F(CBForSDTest, update_empty_sequence_by_not_empty__two_sequence) {
@@ -711,7 +607,7 @@ TEST_F(CBForSDTest, update_empty_sequence_by_not_empty__two_sequence) {
     };
     
     auto before = m_pipeline.get_generated_requests();
-    auto update_result = m_pipeline.update_request(0, candidate, true);
+    auto update_result = m_pipeline.update_request(0, candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 3);
 
@@ -802,7 +698,7 @@ TEST_F(CBForSDTest, no_updated_tokens__two_sequence) {
     };
 
     auto before = m_pipeline.get_generated_requests();
-    update_result = m_pipeline.update_request(0, candidate_1, true);
+    update_result = m_pipeline.update_request(0, candidate_1);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 0);
 
@@ -837,7 +733,7 @@ TEST_F(CBForSDTest, remove_tokens__two_sequence) {
     };
 
     auto before = m_pipeline.get_generated_requests();
-    update_result = m_pipeline.update_request(0, candidate_1, true);
+    update_result = m_pipeline.update_request(0, candidate_1);
     ASSERT_EQ(update_result.removed_tokens_cnt, 1);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 0);
 
@@ -876,7 +772,7 @@ TEST_F(CBForSDTest, remove_and_replace_tokens__two_sequence) {
     };
 
     auto before = m_pipeline.get_generated_requests();
-    update_result = m_pipeline.update_request(0, candidate_1, true);
+    update_result = m_pipeline.update_request(0, candidate_1);
     ASSERT_EQ(update_result.removed_tokens_cnt, 1);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 1);
 
@@ -917,7 +813,7 @@ TEST_F(CBForSDTest, add_tokens__two_sequence) {
     };
 
     auto before = m_pipeline.get_generated_requests();
-    update_result = m_pipeline.update_request(0, candidate_1, true);
+    update_result = m_pipeline.update_request(0, candidate_1);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 2);
 
