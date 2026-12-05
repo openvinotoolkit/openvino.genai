@@ -1103,3 +1103,66 @@ def test_tokenizer_properties(tmp_path, property_dict):
     text = "What is OpenVINO?"
     result = ov_tokenizer.encode(text)
     assert result.input_ids.data.size > 0
+
+
+PHI_4_CHAT_TEMPLATE = (
+    "{% for message in messages %}{% if (message['role'] == 'system') %}"
+    "{{'<|im_start|>system<|im_sep|>' + message['content'] + '<|im_end|>'}}"
+    "{% elif (message['role'] == 'user') %}{{'<|im_start|>user<|im_sep|>' + message['content'] + '<|im_end|>'}}"
+    "{% elif (message['role'] == 'assistant') %}"
+    "{{'<|im_start|>assistant<|im_sep|>' + message['content'] + '<|im_end|>'}}"
+    "{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant<|im_sep|>' }}{% endif %}"
+)
+
+PHI_4_MINI_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{% if message['role'] == 'system' and 'tools' in message and message['tools'] is not none %}"
+    "{{ '<|' + message['role'] + '|>' + message['content'] + '<|tool|>' + message['tools'] + '<|/tool|>' + '<|end|>' }}"
+    "{% else %}{{ '<|' + message['role'] + '|>' + message['content'] + '<|end|>' }}{% endif %}{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<|assistant|>' }}{% else %}{{ eos_token }}{% endif %}"
+)
+
+
+@pytest.mark.parametrize(
+    "chat_template,end_of_turn,user_turn",
+    [
+        (PHI_4_CHAT_TEMPLATE, "<|im_end|>", "<|im_start|>user<|im_sep|>Hi"),
+        (PHI_4_MINI_CHAT_TEMPLATE, "<|end|>", "<|user|>Hi"),
+    ],
+    ids=["phi-4", "phi-4-mini"],
+)
+def test_tool_call_example_polyfill_keeps_system_turn_open(tmp_path, chat_template, end_of_turn, user_turn):
+    # The template has no native tool support, so the tools and an example tool call are added to the
+    # system turn. The example must not carry the template's end-of-turn token, which would close the
+    # system turn early and leave a stray end-of-turn token before the user turn.
+    tokenizer = generate_tokenizer(tmp_path, ChatTemplates(None, None, None, None, None))
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            },
+        }
+    ]
+
+    prompt = tokenizer.apply_chat_template(
+        ChatHistory([{"role": "user", "content": "Hi"}]),
+        add_generation_prompt=True,
+        chat_template=chat_template,
+        tools=tools,
+    )
+
+    example_start = prompt.index("Example tool call syntax:")
+    user_start = prompt.index(user_turn)
+    system_tail = prompt[example_start:user_start]
+
+    assert '"tool_name"' in system_tail
+    # Only the end-of-turn token that closes the system turn.
+    assert system_tail.count(end_of_turn) == 1
+    assert system_tail.endswith(end_of_turn)
