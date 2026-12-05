@@ -3,7 +3,6 @@
 
 #include "speculative_decoding/continuous_batching/eagle3_draft_pipeline.hpp"
 
-#include <map>
 #include <numeric>
 #include <optional>
 
@@ -100,19 +99,27 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
                 const size_t current_len = hidden_state.get_shape()[0];
 
                 std::vector<size_t> indices;
-                if (!request->get_sampling_parameters().is_tree_search()) {
-                    OPENVINO_ASSERT(result.removed_tokens_cnt < current_len,
-                                    "Cannot remove ",
-                                    result.removed_tokens_cnt,
-                                    " tokens from hidden state with length ",
-                                    current_len);
-                    const size_t keep_len = current_len - result.removed_tokens_cnt;
-                    indices.resize(keep_len);
+                const bool ran_tree_window = request->get_sampling_parameters().is_tree_search() &&
+                                             candidate_sequence.tree_metadata &&
+                                             !candidate_sequence.tree_metadata->validated_indices.empty();
+                if (!ran_tree_window) {
+                    // The rows up to the main's processed prefix are valid. The draft may hold tokens the main never
+                    // validated, so the count comes from positions, not from the removed draft tokens.
+                    const size_t first_position = candidate_sequence.hidden_states_first_position;
+                    const size_t main_processed = candidate_sequence.num_processed_tokens;
+                    OPENVINO_ASSERT(main_processed > first_position && main_processed - first_position <= current_len,
+                                    "The main model processed ",
+                                    main_processed,
+                                    " tokens, which does not end inside its ",
+                                    current_len,
+                                    " hidden rows from position ",
+                                    first_position,
+                                    ", request_id=",
+                                    request_id);
+                    indices.resize(main_processed - first_position);
                     std::iota(indices.begin(), indices.end(), 0);
                 } else {
                     result.inserted_tokens_cnt = 1;  // reset to 1
-                    OPENVINO_ASSERT(candidate_sequence.tree_metadata,
-                                    "tree_search candidate is missing tree_metadata snapshot");
                     indices = candidate_sequence.tree_metadata->validated_indices;
                     auto total_candidates_count = candidate_sequence.tree_metadata->tree_position_ids.size();
                     result.removed_tokens_cnt = total_candidates_count - indices.size() + 1;
@@ -228,83 +235,6 @@ bool ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::s
     return m_scheduler->get_config().dynamic_split_fuse &&
            m_scheduler->get_expected_num_scheduled_tokens(request->get_request_id()) > 0 &&
            request->get_num_processed_tokens() < request->get_prompt_len();
-}
-
-void ContinuousBatchingPipeline::ContinuousBatchingForEagle3DecodingImpl::collect_block_update_info(
-    const GeneratedRequests& main_generated_requests,
-    std::vector<int32_t>& block_update_indices,
-    std::vector<int32_t>& block_update_begins) const {
-    block_update_indices.clear();
-    block_update_begins.clear();
-    block_update_begins.resize(main_generated_requests.size() + 1, 0);
-
-    std::map<size_t, std::map<size_t, size_t>> remap_indices;
-    size_t total_indices_to_remap = 0;
-    size_t i = 0;
-    for (auto& request_entry : main_generated_requests) {
-        const auto request_id = request_entry.first;
-        const auto& sequences = request_entry.second;
-
-        auto seq_group_it = std::find_if(m_requests.begin(), m_requests.end(),
-                                         [request_id](const SequenceGroup::Ptr& sg) { return sg->get_request_id() == request_id; });
-        if (seq_group_it == m_requests.end()) {
-            block_update_begins[i + 1] = static_cast<int32_t>(total_indices_to_remap);
-            i++;
-            continue;
-        }
-
-        OPENVINO_ASSERT(sequences.size() == 1);
-        for (const auto& seq_entry : sequences) {
-            if (!seq_entry.second.tree_metadata) {
-                continue;
-            }
-            const auto& validated_indices = seq_entry.second.tree_metadata->validated_indices;
-            if (validated_indices.empty()) {
-                continue;
-            }
-
-            const size_t num_processed_tokens = (*seq_group_it)->get_num_processed_tokens();
-            OPENVINO_ASSERT(num_processed_tokens >= validated_indices.size(),
-                            "collect_block_update_info: num_processed_tokens (",
-                            num_processed_tokens,
-                            ") is smaller than validated_indices.size() (",
-                            validated_indices.size(),
-                            ")");
-            const size_t prev_num_processed_tokens = num_processed_tokens - validated_indices.size();
-            size_t index = prev_num_processed_tokens;
-
-            for (const auto& idx : validated_indices) {
-                const size_t src_idx = prev_num_processed_tokens + idx;
-                if (src_idx == index) {
-                    ++index;
-                    continue;
-                }
-
-                remap_indices[i].emplace(src_idx, index);  // src idx, dst idx
-                ++index;
-            }
-
-            const auto remap_it = remap_indices.find(i);
-            if (remap_it != remap_indices.end() && !remap_it->second.empty()) {
-                total_indices_to_remap += remap_it->second.size();
-            }
-        }
-        block_update_begins[i + 1] = static_cast<int32_t>(total_indices_to_remap);
-        i++;
-    }
-
-    if (!remap_indices.empty()) {
-        block_update_indices.resize(2 * total_indices_to_remap);  // each remap index has src and dst idx
-        size_t filled_count = 0;
-        for (const auto& [_, indices_map] : remap_indices) {
-            for (const auto& [src_idx, dst_idx] : indices_map) {
-                const size_t tensor_offset = 2 * filled_count;
-                block_update_indices[tensor_offset] = static_cast<int32_t>(src_idx);
-                block_update_indices[tensor_offset + 1] = static_cast<int32_t>(dst_idx);
-                ++filled_count;
-            }
-        }
-    }
 }
 
 }  // namespace ov::genai

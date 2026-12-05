@@ -1213,12 +1213,15 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(st
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_step_results(
     const ContinuousBatchingScheduler::Output& scheduler_output) {
-    for (const auto request_index : scheduler_output.m_scheduled_sequence_groups_ids) {
-        const SequenceGroup::Ptr& request = m_requests.at(request_index);
+    const auto& scheduled = scheduler_output.m_scheduled_sequence_groups_ids;
+    for (size_t forward_index = 0; forward_index < scheduled.size(); ++forward_index) {
+        const SequenceGroup::Ptr& request = m_requests.at(scheduled[forward_index]);
+        // A skipped request still ran in the forward, so it keeps its position.
         if (request->handle_stopped() || request->handle_cancelled()) {
             continue;
         }
         SpeculationStepResult result;
+        result.forward_index = forward_index;
         const auto window = m_validated_windows.find(request->get_request_id());
         if (window != m_validated_windows.end()) {
             result.window = window->second;

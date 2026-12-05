@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <future>
+#include <optional>
 
 #include "continuous_batching/pipeline_base.hpp"
 #include "eagle3_strategy.hpp"
@@ -59,6 +61,13 @@ KVUpdateWrapper::KVUpdateWrapper(const ov::genai::ModelDesc& kv_model_desc) {
 ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::genai::ModelDesc& main_model_desc,
                                                                  const ov::genai::ModelDesc& draft_model_desc,
                                                                  const std::vector<int32_t>& hidden_layers) {
+    auto main_model = main_model_desc.model;
+    auto draft_model = draft_model_desc.model;
+    OPENVINO_ASSERT(main_model && draft_model, "Eagle3 speculative decoding needs a main and a draft model");
+    // Read before init_speculative_models() converts the linear-attention states to paged inputs.
+    m_main_may_restore_below_aligned_prefix =
+        utils::has_linear_attention_states(main_model) && main_model_desc.scheduler_config.enable_prefix_caching;
+
     // Enable query-to-query bias for Eagle3 main model only
     ov::genai::ModelDesc main_model_desc_with_qq_bias = main_model_desc;
     main_model_desc_with_qq_bias.properties["query_to_query_bias"] = true;
@@ -69,10 +78,6 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
         m_model_input_type = ModelInputType::EMBEDDINGS;
         m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
     }
-
-    auto main_model = main_model_desc.model;
-    auto draft_model = draft_model_desc.model;
-    OPENVINO_ASSERT(main_model && draft_model);
 
     auto main_device = main_model_desc.device;
     std::string draft_device = draft_model_desc.device.empty() ? main_model_desc.device : draft_model_desc.device;
@@ -95,75 +100,116 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
 
     // to create kv cache update pipeline for main model post-validation
     auto kv_model = utils::eagle3::create_eagle3_kv_update_model(main_model);
-    // to create `main_pipeline` with enabled validation_mode and `draft_pipeline` with disabled validation mode
 
+    // The main validates in a core pipeline; the draft keeps validation mode off.
+    std::shared_ptr<ContinuousBatchingImpl> main;
+    std::shared_ptr<ContinuousBatchingForEagle3DecodingImpl> draft;
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
-        m_main_pipeline = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(main_model,
-                                                                                    m_inputs_embedder,
-                                                                                    main_model_tokenizer,
-                                                                                    main_model_desc.generation_config,
-                                                                                    scheduler_configs.first,
-                                                                                    main_device,
-                                                                                    main_model_desc.properties,
-                                                                                    true);
-        m_draft_pipeline = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(draft_model,
-                                                                                     m_inputs_embedder,
-                                                                                     draft_model_tokenizer,
-                                                                                     draft_model_desc.generation_config,
-                                                                                     scheduler_configs.second,
-                                                                                     draft_device,
-                                                                                     draft_properties,
-                                                                                     false);
+        main = std::make_shared<ContinuousBatchingImpl>(main_model,
+                                                        m_inputs_embedder,
+                                                        main_model_tokenizer,
+                                                        scheduler_configs.first,
+                                                        main_device,
+                                                        main_model_desc.properties,
+                                                        main_model_desc.generation_config,
+                                                        true);
+        draft = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(draft_model,
+                                                                          m_inputs_embedder,
+                                                                          draft_model_tokenizer,
+                                                                          draft_model_desc.generation_config,
+                                                                          scheduler_configs.second,
+                                                                          draft_device,
+                                                                          draft_properties,
+                                                                          false);
     } else {
-        m_main_pipeline = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(main_model,
-                                                                                    main_model_tokenizer,
-                                                                                    main_model_desc.generation_config,
-                                                                                    scheduler_configs.first,
-                                                                                    main_device,
-                                                                                    main_model_desc.properties,
-                                                                                    true);
-        m_draft_pipeline = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(draft_model,
-                                                                                     draft_model_tokenizer,
-                                                                                     draft_model_desc.generation_config,
-                                                                                     scheduler_configs.second,
-                                                                                     draft_device,
-                                                                                     draft_properties,
-                                                                                     false);
+        main = std::make_shared<ContinuousBatchingImpl>(main_model,
+                                                        main_model_tokenizer,
+                                                        scheduler_configs.first,
+                                                        main_device,
+                                                        main_model_desc.properties,
+                                                        main_model_desc.generation_config,
+                                                        true);
+        draft = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(draft_model,
+                                                                          draft_model_tokenizer,
+                                                                          draft_model_desc.generation_config,
+                                                                          scheduler_configs.second,
+                                                                          draft_device,
+                                                                          draft_properties,
+                                                                          false);
     }
     ov::genai::ModelDesc kv_model_desc;
     kv_model_desc.model = kv_model;
     kv_model_desc.device = std::move(main_device);
     // as of now, only kv cache information is needed for kv update model
+    std::optional<ov::element::Type> kv_cache_precision_hint;
     if (main_model_desc.properties.count(ov::hint::kv_cache_precision.name()) > 0) {
-        kv_model_desc.properties[ov::hint::kv_cache_precision.name()] =
-            main_model_desc.properties.at(ov::hint::kv_cache_precision.name());
+        const ov::Any& hint = main_model_desc.properties.at(ov::hint::kv_cache_precision.name());
+        kv_model_desc.properties[ov::hint::kv_cache_precision.name()] = hint;
+        kv_cache_precision_hint = hint.as<ov::element::Type>();
     } else {
         GENAI_INFO("kv cache precision not specified in main model properties. Leave to the plugin for default precision.");
     }
 
-    // Read the runtime KV cache precision from the compiled main model's key_cache input port: plugins may resolve the
-    // actual cache precision independently of that hint (e.g. CPU promoting to bf16 when kv cache precision hint is
-    // fp16, GPU promoting to i8 when kv cache precision hint is u8, and for GPU, when the hint is u4, the kv data are
-    // packed as uint8 and be reinterpreted to u4 inside plugin), and the reorder model must match the precision of the
-    // tensors actually bound by the runtime.
-    const auto rt_kv_cache_precision = m_main_pipeline->get_kv_cache_element_type();
-    const auto kv_cache_precision =
-        m_main_pipeline->get_model_property(ov::hint::kv_cache_precision.name()).as<ov::element::Type>();
+    const auto& kv_inputs = kv_model->inputs();
+    const auto first_key_cache =
+        std::find_if(kv_inputs.begin(), kv_inputs.end(), [](const ov::Output<ov::Node>& input) {
+            return input.get_any_name().find("key_cache.") == 0;
+        });
+    OPENVINO_ASSERT(first_key_cache != kv_inputs.end(), "The Eagle3 KV update model has no key_cache input");
+    // Read the runtime KV cache precision from the main model's key_cache input: plugins may resolve the actual cache
+    // precision independently of the hint (e.g. CPU promoting to bf16 when the hint is fp16, GPU promoting to i8 when
+    // the hint is u8, and for GPU, when the hint is u4, the kv data are packed as uint8 and reinterpreted to u4 inside
+    // the plugin), and the reorder model must match the precision of the tensors actually bound by the runtime.
+    const auto rt_kv_cache_precision = main->get_tensor_by_name(first_key_cache->get_any_name()).get_element_type();
     // transformation for kv update model: u4 KV cache is stored as u8 internally,
     // so the reorder pass operates on u8 while the original precision is preserved in rt_info.
-    kv_model->set_rt_info(kv_cache_precision, "auxiliary_kv_cache_precision");
+    kv_model->set_rt_info(kv_cache_precision_hint.value_or(rt_kv_cache_precision), "auxiliary_kv_cache_precision");
     ov::pass::PaKVReorderFusion(rt_kv_cache_precision).run_on_model(kv_model);
 
-    m_kv_update_wrapper = std::make_shared<KVUpdateWrapper>(kv_model_desc);
+    // The reorder binds the main tensors of the last forward; the destructor joins it before main goes away.
+    KVReorder kv_reorder = [wrapper = std::make_shared<KVUpdateWrapper>(kv_model_desc), main_pipeline = main.get()](
+                               const ov::Tensor& block_update_indices,
+                               const ov::Tensor& block_update_indices_begins) {
+        std::vector<ov::Tensor> key_caches, value_caches;
+        for (const auto& input : wrapper->get_compiled_model().inputs()) {
+            const std::string input_name = input.get_any_name();
+            if (input_name.find("key_cache.") != 0) {
+                continue;
+            }
+            // Extract layer_id from "key_cache.N" format (note: uses dot, not underscore)
+            const size_t layer_id = std::stoul(input_name.substr(std::string("key_cache.").size()));
+            if (layer_id >= key_caches.size()) {
+                key_caches.resize(layer_id + 1);
+                value_caches.resize(layer_id + 1);
+            }
+            key_caches[layer_id] = main_pipeline->get_tensor_by_name(input_name);
+            value_caches[layer_id] = main_pipeline->get_tensor_by_name("value_cache." + std::to_string(layer_id));
+        }
+        wrapper->infer(main_pipeline->get_tensor_by_name("block_indices"),
+                       main_pipeline->get_tensor_by_name("block_indices_begins"),
+                       block_update_indices,
+                       block_update_indices_begins,
+                       key_caches,
+                       value_caches);
+    };
 
-    m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
-    m_perf_metrics.raw_metrics.m_inference_durations = {{MicroSeconds(0.0f)}};
-    m_draft_pipeline->raw_perf_metrics.m_inference_durations = {{ MicroSeconds(0.0f) }};
+    init_hook_mode(std::move(main),
+                   std::move(draft),
+                   utils::eagle3::extract_d2t_mapping_table(draft_model),
+                   std::move(kv_reorder));
+}
 
-    // specific params update for eagle pipeline
-    // check draft_model, retrieve d2t table if exists
-    auto d2t_tensor = utils::eagle3::extract_d2t_mapping_table(draft_model);
-    update_eagle_pipeline_params(d2t_tensor);
+ContinuousBatchingPipeline::Eagle3DecodingImpl::~Eagle3DecodingImpl() {
+    if (!m_sync_future.valid()) {
+        return;
+    }
+    try {
+        m_sync_future.get();
+    } catch (const std::exception& error) {
+        GENAI_WARN("The Eagle3 KV cache reorder failed while the pipeline was destroyed: %s", error.what());
+    } catch (...) {
+        GENAI_WARN("The Eagle3 KV cache reorder failed while the pipeline was destroyed");
+    }
 }
 
 ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input(const ov::Tensor& original_input) {
@@ -238,33 +284,25 @@ size_t ContinuousBatchingPipeline::Eagle3DecodingImpl::align_restored_prefix(con
     return common_restored_prefix;
 }
 
-void ContinuousBatchingPipeline::Eagle3DecodingImpl::align_request_pair_processed_prefix(uint64_t request_id) {
-    auto main_request = m_main_pipeline->find_awaiting_request(request_id);
-    OPENVINO_ASSERT(main_request,
-                    "Failed to find the awaiting main request for Eagle3 alignment, request_id=",
-                    request_id);
-    const size_t main_processed = main_request->get_num_processed_tokens();
-    const size_t aligned_prefix = align_restored_prefix(main_request);
-    if (aligned_prefix < main_processed) {
-        const bool rewound = m_main_pipeline->rewind_awaiting_request_prefix(request_id, aligned_prefix);
-        OPENVINO_ASSERT(rewound,
-                        "Failed to rewind main awaiting request for Eagle3 alignment, request_id=",
-                        request_id,
-                        ", target_processed_tokens=",
-                        aligned_prefix);
-    }
-}
-
 void ContinuousBatchingPipeline::Eagle3DecodingImpl::init_hook_mode(
     std::shared_ptr<ContinuousBatchingImpl> main,
     std::shared_ptr<ContinuousBatchingForEagle3DecodingImpl> draft,
-    const std::shared_ptr<ov::op::v0::Constant>& d2t) {
+    const std::shared_ptr<ov::op::v0::Constant>& d2t,
+    KVReorder kv_reorder) {
     OPENVINO_ASSERT(draft, "The Eagle3 hook mode needs a draft pipeline");
+    OPENVINO_ASSERT(kv_reorder, "The Eagle3 hook mode needs a KV reorder for tree windows");
     configure_draft(*draft, d2t);
+    m_kv_reorder = std::move(kv_reorder);
     DraftPipelineHook::Callbacks callbacks;
     // The core rewinds the main request to the returned prefix.
     callbacks.align_restored_prefix = [this](const SequenceGroup::Ptr& main_request) {
         return align_restored_prefix(main_request);
+    };
+    callbacks.after_draft_sync = [this](const SequenceGroup::Ptr&, const SpeculationStepResult& result) {
+        launch_kv_reorder(result);
+    };
+    callbacks.before_main_forward = [this]() {
+        join_kv_reorder();
     };
     // The main exports the hidden rows of its fused aux layers, which the draft reads.
     use_draft_hook(std::move(main), std::move(draft), std::move(callbacks), true);
@@ -272,53 +310,78 @@ void ContinuousBatchingPipeline::Eagle3DecodingImpl::init_hook_mode(
 
 bool ContinuousBatchingPipeline::Eagle3DecodingImpl::runs_main_only(uint64_t request_id,
                                                                      const GenerationConfig& sampling_params) {
-    if (!m_draft_hook) {
-        return sampling_params.num_assistant_tokens.has_value() && sampling_params.num_assistant_tokens.value() == 0;
-    }
-    OPENVINO_ASSERT(!sampling_params.is_tree_search(),
-                    "Eagle3 tree search is not supported on the speculation hook path yet, request_id=",
-                    request_id,
-                    ", tree_depth=",
-                    sampling_params.tree_depth);
     // The core exports hidden rows and proposes candidates only for assisting requests.
     if (!sampling_params.is_assisting_generation()) {
         return true;
     }
+    OPENVINO_ASSERT(!m_main_may_restore_below_aligned_prefix,
+                    "Request ",
+                    request_id,
+                    ": Eagle3 speculative decoding of a main model with linear-attention state does not support "
+                    "prefix caching, because the main model may restore a shorter prompt prefix than the draft model. "
+                    "Set enable_prefix_caching to false, or num_assistant_tokens to 0 for this request.");
     OPENVINO_ASSERT(!m_draft_hook->has_draft_request(request_id), "Request ", request_id, " already has a draft request");
     return false;
 }
 
-void ContinuousBatchingPipeline::Eagle3DecodingImpl::keep_draft_handle(uint64_t request_id,
-                                                                        GenerationHandle draft_handle) {
-    if (m_draft_hook) {
-        m_draft_hook->register_draft_request(request_id, std::move(draft_handle));
-    } else {
-        m_draft_generations.insert({request_id, std::move(draft_handle)});
+void ContinuousBatchingPipeline::Eagle3DecodingImpl::launch_kv_reorder(const SpeculationStepResult& result) {
+    // validate_single_sequence() keeps every Eagle3 request at one sequence.
+    OPENVINO_ASSERT(result.sequences.size() == 1,
+                    "The Eagle3 KV reorder expects one sequence per request, got ",
+                    result.sequences.size());
+    const std::vector<size_t>& validated_indices = result.sequences.front().validated_indices;
+    if (validated_indices.empty()) {
+        return;
     }
-}
-
-void ContinuousBatchingPipeline::Eagle3DecodingImpl::validate_awaiting_requests(
-    const std::vector<SequenceGroup::Ptr>& main_awaiting_requests,
-    const std::vector<SequenceGroup::Ptr>& draft_awaiting_requests) const {
-    size_t expected_draft_requests = 0;
-
-    for (const auto& request : main_awaiting_requests) {
-        OPENVINO_ASSERT(request, "Eagle3 main awaiting request pointer is null.");
-
-        const auto& sampling_params = request->get_sampling_parameters();
-        const bool is_main_only =
-            sampling_params.num_assistant_tokens.has_value() && sampling_params.num_assistant_tokens.value() == 0;
-        if (!is_main_only) {
-            ++expected_draft_requests;
+    OPENVINO_ASSERT(result.num_processed_tokens >= validated_indices.size(),
+                    "The Eagle3 KV reorder got num_processed_tokens ",
+                    result.num_processed_tokens,
+                    ", smaller than the ",
+                    validated_indices.size(),
+                    " validated indices");
+    // The window starts at its base token, and the accepted path moves to the positions right after it.
+    const size_t window_begin = result.num_processed_tokens - validated_indices.size();
+    std::vector<int32_t> remap;
+    for (size_t dst = 0; dst < validated_indices.size(); ++dst) {
+        if (validated_indices[dst] != dst) {
+            remap.push_back(static_cast<int32_t>(window_begin + validated_indices[dst]));
+            remap.push_back(static_cast<int32_t>(window_begin + dst));
         }
     }
+    if (remap.empty()) {
+        return;
+    }
 
-    OPENVINO_ASSERT(draft_awaiting_requests.size() == expected_draft_requests,
-                    "Eagle3 awaiting request mismatch: draft queue size is ",
-                    draft_awaiting_requests.size(),
-                    ", but expected ",
-                    expected_draft_requests,
-                    " (number of main requests with speculative decoding enabled).");
+    // Reorders of one step share the main infer request, so they run one at a time.
+    join_kv_reorder();
+    // The op reads block_update_indices_begins in step with the block_indices_begins of the forward that ran.
+    const size_t batch_size = m_hooked_main->get_tensor_by_name("block_indices_begins").get_size() - 1;
+    OPENVINO_ASSERT(result.forward_index < batch_size,
+                    "The Eagle3 KV reorder got forward_index ",
+                    result.forward_index,
+                    " outside the forward batch of ",
+                    batch_size,
+                    " sequences");
+    ov::Tensor block_update_indices(ov::element::i32, ov::Shape{remap.size()});
+    std::copy(remap.begin(), remap.end(), block_update_indices.data<int32_t>());
+    ov::Tensor block_update_indices_begins(ov::element::i32, ov::Shape{batch_size + 1});
+    int32_t* begins = block_update_indices_begins.data<int32_t>();
+    for (size_t sequence = 0; sequence <= batch_size; ++sequence) {
+        begins[sequence] = sequence <= result.forward_index ? 0 : static_cast<int32_t>(remap.size() / 2);
+    }
+
+    m_sync_future = std::async(std::launch::async,
+                               [reorder = m_kv_reorder,
+                                block_update_indices = std::move(block_update_indices),
+                                block_update_indices_begins = std::move(block_update_indices_begins)]() {
+                                   reorder(block_update_indices, block_update_indices_begins);
+                               });
+}
+
+void ContinuousBatchingPipeline::Eagle3DecodingImpl::join_kv_reorder() {
+    if (m_sync_future.valid()) {
+        m_sync_future.get();
+    }
 }
 
 ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input_embeddings(const ov::Tensor& original_input_embeddings) {
@@ -333,11 +396,6 @@ ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input_em
     return ov::Tensor(original_input_embeddings,
                       ov::Coordinate{0, 1, 0},
                       ov::Coordinate{1, shape[1], shape[2]});
-}
-
-void ContinuousBatchingPipeline::Eagle3DecodingImpl::update_eagle_pipeline_params(const std::shared_ptr<ov::op::v0::Constant>& d2t_tensor) {
-    m_main_pipeline->set_hidden_state_export_needed(true);
-    configure_draft(*std::static_pointer_cast<ContinuousBatchingForEagle3DecodingImpl>(m_draft_pipeline), d2t_tensor);
 }
 
 std::unordered_map<std::string, ov::Tensor>
@@ -376,7 +434,7 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
     if (runs_main_only(request_id, sampling_params)) {
         // No speculative draft for this request: run only the main model.
         extract_draft_embeddings(lm_extra_inputs);
-        return main_impl().add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
+        return m_hooked_main->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
     }
 
     const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
@@ -410,29 +468,17 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
     try {
         // The speculative draft path only uses language-model inputs. Multimodal auxiliary inputs such as
         // deepstack/visual tensors are consumed only by the main model, so lm_extra_inputs are not forwarded here.
-        keep_draft_handle(request_id,
-                          m_draft_pipeline->add_request(request_id, draft_input, draft_sampling_params, draft_prompt_ids));
+        m_draft_hook->register_draft_request(
+            request_id,
+            m_draft_pipeline->add_request(request_id, draft_input, draft_sampling_params, draft_prompt_ids));
         // Restore main position_ids/rope_delta before adding to the main pipeline.
         restore_main_position_ids();
-        if (m_draft_hook) {
-            // The hook aligns the prefixes when the core takes the request.
-            return m_hooked_main->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
-        }
-        auto main_generation = m_main_pipeline->add_request(request_id,
-                                                            input_ids,
-                                                            sampling_params,
-                                                            prompt_ids,
-                                                            lm_extra_inputs);
-        align_request_pair_processed_prefix(request_id);
-        return main_generation;
+        // The hook aligns the prefixes when the core takes the request.
+        return m_hooked_main->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
     } catch (...) {
         restore_main_position_ids();
         // A failed core add queued nothing, and a main-only request with the same id must stay.
-        if (m_draft_hook) {
-            m_draft_hook->discard_draft_request(request_id);
-        } else {
-            discard_awaiting_request(request_id);
-        }
+        m_draft_hook->discard_draft_request(request_id);
         throw;
     }
 }
@@ -449,7 +495,7 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
 
     if (runs_main_only(request_id, sampling_params)) {
-        return main_impl().add_request(request_id, prompt, sampling_params);
+        return m_hooked_main->add_request(request_id, prompt, sampling_params);
     }
 
     const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
@@ -458,19 +504,12 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
     auto input_ids = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(false)).input_ids;
     ov::Tensor draft_input_ids = create_draft_input(input_ids);
     try {
-        keep_draft_handle(request_id, m_draft_pipeline->add_request(request_id, draft_input_ids, draft_sampling_params));
-        if (m_draft_hook) {
-            return m_hooked_main->add_request(request_id, input_ids, sampling_params);
-        }
-        auto main_generation = m_main_pipeline->add_request(request_id, input_ids, sampling_params);
-        align_request_pair_processed_prefix(request_id);
-        return main_generation;
+        m_draft_hook->register_draft_request(
+            request_id,
+            m_draft_pipeline->add_request(request_id, draft_input_ids, draft_sampling_params));
+        return m_hooked_main->add_request(request_id, input_ids, sampling_params);
     } catch (...) {
-        if (m_draft_hook) {
-            m_draft_hook->discard_draft_request(request_id);
-        } else {
-            discard_awaiting_request(request_id);
-        }
+        m_draft_hook->discard_draft_request(request_id);
         throw;
     }
 }
@@ -535,61 +574,24 @@ ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::trim_first_token_sequ
 }
 
 void ContinuousBatchingPipeline::Eagle3DecodingImpl::step() {
-    // general step for speculative decoding
-    ContinuousBatchingPipeline::SpeculativeDecodingImpl::step();
-    // The KV reorder below serves only tree windows, which the hook path does not take yet.
-    if (m_draft_hook) {
-        return;
+    // schedule() may grow or copy the main KV cache before before_forward(), so the reorder must end first. Its error
+    // comes out of before_forward(), where the core fails its requests.
+    if (m_sync_future.valid()) {
+        m_sync_future.wait();
     }
-    auto main_pipeline = std::static_pointer_cast<ContinuousBatchingForEagle3DecodingImpl>(m_main_pipeline);
-    // specific step for eagle3 to update main model kv cache after validation
-    {
-        // Launch KV update asynchronously
-        m_sync_future = std::async(std::launch::async, [wrapper = m_kv_update_wrapper, main_pipeline = std::move(main_pipeline)]() mutable {
-            auto main_generated_requests = main_pipeline->get_generated_requests();
-            std::vector<int32_t> block_update_indices, block_update_begins;
-            main_pipeline->collect_block_update_info(main_generated_requests,
-                                                     block_update_indices,
-                                                     block_update_begins);
-
-            if (block_update_indices.empty()) {
-                return;
-            }
-
-            ov::Tensor block_indices_tensor = main_pipeline->get_tensor_by_name("block_indices");
-            ov::Tensor block_indices_begins_tensor = main_pipeline->get_tensor_by_name("block_indices_begins");
-            ov::Tensor block_update_indices_tensor(ov::element::i32,
-                                                   {block_update_indices.size()},
-                                                   block_update_indices.data());
-            ov::Tensor block_update_indices_begins_tensor(ov::element::i32,
-                                                          {block_update_begins.size()},
-                                                          block_update_begins.data());
-
-            // Collect KV caches directly from main model's infer request
-            // The infer request already has all KV cache tensors set by cache_manager
-            std::vector<ov::Tensor> key_caches, value_caches;
-            for (const auto& input : wrapper->get_compiled_model().inputs()) {
-                auto input_name = input.get_any_name();
-                if (input_name.find("key_cache.") == 0) {
-                    // Extract layer_id from "key_cache.N" format (note: uses dot, not underscore)
-                    size_t layer_id = std::stoul(input_name.substr(std::string("key_cache.").size()));
-                    if (layer_id >= key_caches.size()) {
-                        key_caches.resize(layer_id + 1);
-                        value_caches.resize(layer_id + 1);
-                    }
-                    // Get tensors directly from main model's infer request instead of going through scheduler
-                    key_caches[layer_id] = main_pipeline->get_tensor_by_name(input_name);
-                    value_caches[layer_id] = main_pipeline->get_tensor_by_name("value_cache." + std::to_string(layer_id));
-                }
-            }
-
-            wrapper->infer(block_indices_tensor,
-                          block_indices_begins_tensor,
-                          block_update_indices_tensor,
-                          block_update_indices_begins_tensor,
-                          key_caches,
-                          value_caches);
-        });
+    try {
+        ContinuousBatchingPipeline::SpeculativeDecodingImpl::step();
+    } catch (...) {
+        // DraftPipelineHook::on_pipeline_failed() calls no strategy callback, so a reorder started in this step is
+        // joined here. The step failure is the one to report.
+        try {
+            join_kv_reorder();
+        } catch (const std::exception& error) {
+            GENAI_WARN("The Eagle3 KV cache reorder also failed: %s", error.what());
+        } catch (...) {
+            GENAI_WARN("The Eagle3 KV cache reorder also failed");
+        }
+        throw;
     }
 }
 }  // namespace ov::genai

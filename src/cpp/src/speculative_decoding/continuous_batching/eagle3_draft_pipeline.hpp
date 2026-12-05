@@ -75,17 +75,6 @@ public:
         }
     }
 
-    void collect_block_update_info(const GeneratedRequests& main_generated_requests,
-                                   std::vector<int32_t>& block_update_indices,
-                                   std::vector<int32_t>& block_update_begins) const;
-
-    ov::Tensor get_tensor_by_name(const std::string& name) {
-        if (m_model_runner) {
-            return m_model_runner->get_infer_request().get_tensor(name);
-        }
-        return {};
-    }
-
     // Restores the deferred draft prefix under a main-aware hash identity, capped at `ceiling` draft
     // tokens. Binding the draft cache identity to the main model's image-aware prefix hash ensures a draft
     // block is reused only when the main model restored the same image-dependent context, preventing reuse
@@ -111,7 +100,7 @@ public:
     }
 
 protected:
-    // Defer the draft (embeddings) prefix restore to align_request_pair_processed_prefix(), which binds the
+    // Defer the draft (embeddings) prefix restore to Eagle3DecodingImpl::align_restored_prefix(), which binds the
     // draft cache identity to the main model's image-aware hash before restoring. Restoring here with the
     // draft's own image-blind text embeddings could reuse blocks produced for a different image.
     void initialize_prefix_cache(const SequenceGroup::Ptr& group) override {
