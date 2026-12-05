@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <future>
 #include <random>
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
@@ -15,163 +14,6 @@
 #include "model_desc.hpp"
 
 namespace ov::genai {
-struct GenerateStrategy {
-    std::function<void(size_t,
-                       const ov::Tensor& in_ids,
-                       GenerationConfig& main_cfg,
-                       ov::Tensor& main_in)> prepare_request;
-    std::function<void(const std::shared_ptr<ThreadedStreamerWrapper>&,
-                       const std::vector<ov::Tensor>&,
-                       const std::vector<GenerationConfig>&)> check_streaming;
-    std::function<TimePoint()> start_timer;
-    std::function<uint64_t(TimePoint)> stop_timer;
-};
-
-template<class Impl>
-std::vector<EncodedGenerationResult> generate_common(
-    Impl* self,
-    const std::vector<ov::Tensor>& input_ids,
-    const std::vector<GenerationConfig>& sampling_params,
-    const StreamerVariant& streamer,
-    std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>> position_ids,
-    std::optional<std::vector<ov::Tensor>> prompt_ids,
-    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list,
-    GenerateStrategy& strategy) {
-    self->reset_generate_metrics();
-
-    OPENVINO_ASSERT(!self->has_non_finished_requests(),
-                    "Generate cannot be called while ContinuousBatchingPipeline is already running");
-    OPENVINO_ASSERT(input_ids.size() == sampling_params.size());
-
-    auto t_start = strategy.start_timer();
-
-    for (size_t i = 1; i < sampling_params.size(); ++i) {
-        OPENVINO_ASSERT(sampling_params[i - 1].adapters == sampling_params[i].adapters,
-                        "LoRA adapters must be same for all requests");
-    }
-    self->main_impl().set_adapters(sampling_params[0].adapters);
-    self->m_draft_pipeline->set_adapters(sampling_params[0].adapters);
-
-    auto streamer_ptr = std::make_shared<ThreadedStreamerWrapper>(streamer, self->tokenizer());
-
-    strategy.check_streaming(streamer_ptr, input_ids, sampling_params);
-    if (position_ids.has_value()) {
-        OPENVINO_ASSERT(position_ids->size() == input_ids.size(),
-                        "position_ids size must match input_ids size.");
-    }
-    if (lm_extra_inputs_list.has_value()) {
-        OPENVINO_ASSERT(lm_extra_inputs_list->size() == input_ids.size(),
-                        "lm_extra_inputs_list size must match input_ids size.");
-    }
-
-    std::vector<GenerationHandle> main_generations;
-    try {
-        for (size_t rid = 0; rid < input_ids.size(); ++rid) {
-            GenerationConfig main_cfg = sampling_params[rid];
-            ov::Tensor main_in;
-            strategy.prepare_request(rid, input_ids[rid], main_cfg, main_in);
-
-            const bool has_valid_prompt_ids = prompt_ids.has_value() && rid < prompt_ids->size();
-
-            if (position_ids.has_value() && self->m_inputs_embedder) {
-                const auto [position_ids_tensor, rope_delta] = (*position_ids)[rid];
-                self->m_inputs_embedder->set_position_ids(position_ids_tensor);
-                // TODO: The rope_delta here has to be recomputed, if rope_delta is not provided then a stale value is used
-                if (rope_delta.has_value()) {
-                    self->m_inputs_embedder->set_rope_delta(*rope_delta);
-                }
-            }
-
-            main_generations.push_back(self->add_request(
-                rid,
-                main_in,
-                main_cfg,
-                has_valid_prompt_ids ? std::make_optional((*prompt_ids)[rid]) : std::nullopt,
-                lm_extra_inputs_list.has_value() ? std::make_optional((*lm_extra_inputs_list)[rid]) : std::nullopt));
-        }
-    } catch (...) {
-        std::lock_guard<std::mutex> lock{self->m_draft_generations_mutex};
-        for (size_t rid = 0; rid < main_generations.size(); ++rid) {
-            self->discard_awaiting_request(rid);
-        }
-        throw;
-    }
-
-    auto all_requests = self->get_awaiting_requests();
-    GenerationHandle& generation = main_generations.at(0);
-
-    streamer_ptr->start();
-    while (self->has_non_finished_requests()) {
-        try {
-            self->step();
-        } catch (...) {
-            self->drop_requests();
-            streamer_ptr->end();
-            std::rethrow_exception(std::current_exception());
-        }
-        self->stream_tokens(streamer_ptr, generation);
-    }
-    streamer_ptr->end();
-
-    // clear kv status if any
-    if (self->m_sync_future.valid()) {
-        self->m_sync_future.get();
-    }
-
-    OPENVINO_ASSERT(self->is_requests_empty(), "Internal error: current request is supposed to be dropped within step() function as completed");
-
-    self->copy_draft_metrics();
-    uint64_t generate_duration_us = strategy.stop_timer(t_start);
-
-    std::vector<EncodedGenerationResult> results;
-    results.reserve(all_requests.size());
-
-    for (size_t rid = 0; rid < all_requests.size(); ++rid) {
-        const auto& request = all_requests[rid];
-        const auto& cfg = request->get_sampling_parameters();
-        const auto& seqs = request->get_finished_sequences();
-        size_t num_out = std::min(cfg.num_return_sequences, seqs.size());
-
-        EncodedGenerationResult result;
-        result.m_request_id = rid;
-        result.m_generation_ids.resize(num_out);
-        result.m_scores.resize(num_out);
-        result.m_finish_reasons.resize(num_out, GenerationFinishReason::NONE);
-        result.m_status = main_generations[rid]->get_status();
-
-        for (size_t i = 0; i < num_out; ++i) {
-            const auto& seq = seqs[i];
-            float score = cfg.is_beam_search() ?
-                        seq->get_beam_search_score(cfg) :
-                        seq->get_cumulative_log_prob();
-            const auto& gen_ids = seq->get_generated_ids();
-            if (cfg.echo) {
-                result.m_generation_ids[i] = request->get_prompt_ids();
-            }
-            std::copy(gen_ids.begin(), gen_ids.end(),
-                    std::back_inserter(result.m_generation_ids[i]));
-            result.m_scores[i] = score;
-            result.m_finish_reasons[i] = seq->get_finish_reason();
-            if (result.m_finish_reasons[i] == GenerationFinishReason::NONE && request->handle_stopped()) {
-                result.m_finish_reasons[i] = request->get_generation_stream()->get_finish_reason();
-            }
-        }
-
-        self->perf_metrics().raw_metrics.generate_durations.clear();
-        self->perf_metrics().raw_metrics.generate_durations.emplace_back(generate_duration_us);
-        self->perf_metrics().num_input_tokens = request->get_prompt_len();
-        self->perf_metrics().num_prefix_cache_hit_tokens = request->get_num_prefix_cache_hit_tokens();
-        self->perf_metrics().evaluate_statistics(t_start);
-
-        result.perf_metrics = self->perf_metrics();
-        result.extended_perf_metrics = std::make_shared<SDPerModelsPerfMetrics>(self->perf_metrics());
-        results.push_back(std::move(result));
-    }
-
-    OPENVINO_ASSERT(results.size() == input_ids.size());
-    return results;
-}
-
 namespace detail {
 inline constexpr uint32_t PROPOSAL_RNG_SEED_SALT = 0x9E3779B9U;
 
@@ -183,71 +25,7 @@ inline std::mt19937::result_type proposal_rng_seed(size_t generation_seed) {
 }  // namespace detail
 
 class ContinuousBatchingPipeline::SpeculativeDecodingImpl : public ContinuousBatchingPipeline::IContinuousBatchingPipeline {
-protected:
-    std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> m_main_pipeline, m_draft_pipeline;
-    // Metrics
-    SpeculativeDecodingMetrics m_sd_metrics;
-    ov::genai::SDPerModelsPerfMetrics m_perf_metrics;
-
-    // Keeps add_request, step and the metrics getter apart in both modes; in hook mode it also keeps draft add_request
-    // and the draft forward inside the main step apart.
-    std::mutex m_draft_generations_mutex;
-    std::map<uint64_t, GenerationHandle> m_draft_generations;
-
-    // Hook mode (use_draft_hook): a core main in validation mode drives the draft through m_draft_hook; m_main_pipeline
-    // and m_draft_generations stay empty. Null on the legacy path.
-    std::shared_ptr<ContinuousBatchingImpl> m_hooked_main;
-    std::shared_ptr<DraftPipelineHook> m_draft_hook;
-
-    void reset_generate_metrics() {
-        m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
-        if (m_draft_hook) {
-            m_draft_hook->reset_perf_metrics();
-        } else {
-            m_draft_pipeline->reset_draft_perf_metrics();
-        }
-    }
-
-    /// @brief Runs this instance on main with draft behind a DraftPipelineHook; call it once, from the constructor.
-    void use_draft_hook(std::shared_ptr<ContinuousBatchingImpl> main,
-                        std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
-                        DraftPipelineHook::Callbacks callbacks,
-                        bool needs_hidden_states);
-    /// @brief The main pipeline of either mode.
-    ContinuousBatchingImpl& main_impl() const;
-    /// @brief Copies the draft-side metrics into m_perf_metrics at the end of generate().
-    void copy_draft_metrics();
-
-    static int64_t compute_rope_delta(const ov::Tensor& position_ids);
-    // The draft copy of a request never stops on its own, and it samples from a stream independent of the
-    // main request's, whose draws accept or reject the drafted tokens. A sampled draft requests no log-probs.
-    static GenerationConfig make_draft_sampling_params(const GenerationConfig& sampling_params);
-    void drop_requests();
-    // Removes a request that add_request() queued from both pipelines. Callers hold m_draft_generations_mutex.
-    void discard_awaiting_request(uint64_t request_id);
-    virtual void align_request_pair_processed_prefix(uint64_t) {}
-    virtual void validate_awaiting_requests(const std::vector<SequenceGroup::Ptr>& main_awaiting_requests,
-                                            const std::vector<SequenceGroup::Ptr>& draft_awaiting_requests) const {
-        OPENVINO_ASSERT(main_awaiting_requests.size() == draft_awaiting_requests.size());
-    }
-    bool is_requests_empty();
-    std::vector<SequenceGroup::Ptr> get_awaiting_requests();
-    std::pair<ov::genai::SchedulerConfig, ov::genai::SchedulerConfig> init_speculative_models(const ov::genai::ModelDesc& main_model_desc, const ov::genai::ModelDesc& draft_model_desc);
-private:
-    void step_with_hook();
 public:
-    template<class Impl>
-    friend std::vector<EncodedGenerationResult> generate_common(
-            Impl* self,
-            const std::vector<ov::Tensor>& input_ids,
-            const std::vector<GenerationConfig>& sampling_params,
-            const StreamerVariant& streamer,
-            std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>> position_ids,
-            std::optional<std::vector<ov::Tensor>> prompt_ids,
-            const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list,
-            GenerateStrategy& strategy);
-
-    SpeculativeDecodingImpl() = default;
     SpeculativeDecodingImpl(const ov::genai::ModelDesc& main_model_desc, const ov::genai::ModelDesc& draft_model_desc);
 
     GenerationHandle add_request(uint64_t request_id,
@@ -260,7 +38,7 @@ public:
                                  const ov::genai::GenerationConfig& sampling_params) override;
 
     std::optional<AdapterConfig> get_pipeline_adapters() const override {
-        return main_impl().get_pipeline_adapters();
+        return m_main_pipeline->get_pipeline_adapters();
     }
 
     bool has_non_finished_requests() override;
@@ -279,10 +57,52 @@ public:
     SDPerModelsPerfMetrics& perf_metrics() { return m_perf_metrics; }
     SDPerModelsPerfMetrics const& perf_metrics() const { return m_perf_metrics; }
 
-    Tokenizer& tokenizer() { return m_tokenizer; }
-    const Tokenizer& tokenizer() const { return m_tokenizer; }
-    // extra sync point for main and draft pipelines, if valid
-    std::future<void> m_sync_future;
+protected:
+    struct Pipelines {
+        std::shared_ptr<ContinuousBatchingImpl> main;
+        std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft;
+    };
+
+    /// @brief Runs pipelines.main in validation mode with pipelines.draft behind a DraftPipelineHook.
+    SpeculativeDecodingImpl(Pipelines pipelines, DraftPipelineHook::Callbacks callbacks, bool needs_hidden_states);
+
+    // The core main validates the candidates the draft proposes through m_draft_hook.
+    std::shared_ptr<ContinuousBatchingImpl> m_main_pipeline;
+    std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> m_draft_pipeline;
+    std::shared_ptr<DraftPipelineHook> m_draft_hook;
+    // Metrics
+    SpeculativeDecodingMetrics m_sd_metrics;
+    ov::genai::SDPerModelsPerfMetrics m_perf_metrics;
+
+    // Keeps add_request, step and the metrics getter apart, and so draft add_request and the draft forward inside
+    // the main step.
+    std::mutex m_step_mutex;
+
+    /// @brief Runs a generate() whose strategy already checked the streamer and completed the configs.
+    std::vector<EncodedGenerationResult> generate_requests(
+        const std::vector<ov::Tensor>& input_ids,
+        const std::vector<GenerationConfig>& sampling_params,
+        const std::shared_ptr<ThreadedStreamerWrapper>& streamer_ptr,
+        const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
+        const std::optional<std::vector<ov::Tensor>>& prompt_ids,
+        const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list);
+    /// @brief Removes a request that add_request() queued from the main and the draft. Callers hold m_step_mutex.
+    void discard_request(uint64_t request_id);
+
+    static int64_t compute_rope_delta(const ov::Tensor& position_ids);
+    // The draft copy of a request never stops on its own, and it samples from a stream independent of the
+    // main request's, whose draws accept or reject the drafted tokens. A sampled draft requests no log-probs.
+    static GenerationConfig make_draft_sampling_params(const GenerationConfig& sampling_params);
+    static std::pair<ov::genai::SchedulerConfig, ov::genai::SchedulerConfig> init_speculative_models(
+        const ov::genai::ModelDesc& main_model_desc,
+        const ov::genai::ModelDesc& draft_model_desc);
+
+private:
+    static Pipelines create_pipelines(const ov::genai::ModelDesc& main_model_desc,
+                                      const ov::genai::ModelDesc& draft_model_desc);
+    void reset_generate_metrics();
+    /// @brief Copies the draft-side metrics into m_perf_metrics at the end of generate().
+    void copy_draft_metrics();
 };
 
 }  // namespace ov::genai

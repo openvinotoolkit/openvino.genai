@@ -225,9 +225,8 @@ protected:
 
     class Strategy : public ContinuousBatchingPipeline::MtpDecodingImpl {
     public:
-        Strategy(const std::shared_ptr<Main>& main, const std::shared_ptr<Draft>& draft) {
-            use_mtp_hook(main, draft);
-        }
+        Strategy(const std::shared_ptr<Main>& main, const std::shared_ptr<Draft>& draft)
+            : MtpDecodingImpl(main, draft) {}
 
         DraftPipelineHook& hook() {
             return *m_draft_hook;

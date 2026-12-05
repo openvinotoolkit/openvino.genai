@@ -10,16 +10,13 @@ namespace ov::genai {
 
 UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_eagle3_request(
     const SequenceGroup::Ptr& request,
-    const GeneratedSequences& candidates,
-    bool is_update_logit_processor) {
+    const GeneratedSequences& candidates) {
     UpdateRequestResult result{0, 0};
     const uint64_t request_id = request->get_request_id();
     std::vector<Sequence::Ptr> running_sequences = request->get_running_sequences();
     OPENVINO_ASSERT(running_sequences.size() > 0);
     size_t min_generated_tokens, min_candidate_len;
     int num_tokens_needs_kv_update = -1;
-    // Pause hidden-state-paired drafting when the main request was deferred.
-    const bool requires_main_hidden_state = !m_is_validation_mode_enabled;
     // get_generated_requests() duplicates this request-level value into every candidate.
     // Keep one copy here and verify that producer invariant before using it for group-wide alignment.
     std::optional<size_t> main_num_processed_tokens;
@@ -39,26 +36,25 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
             return candidate.second.hidden_states && candidate.second.hidden_states.get_size() > 0;
         });
     const bool main_published_hidden_state = published_hidden_state_it != candidates.end();
-    const bool should_pause_for_missing_main_hidden_state = requires_main_hidden_state && !main_published_hidden_state;
+    // Pause hidden-state-paired drafting when the main request was deferred.
+    const bool should_pause_for_missing_main_hidden_state = !main_published_hidden_state;
     if (running_sequences.front()->get_generated_len() == 0 && !request->get_num_tokens_to_validate()) {
         m_sampler->create_logit_processor(request_id, request->get_sampling_parameters(), request->get_prompt_ids());
         auto& logit_processor = m_sampler->get_logit_processor(request_id);
         result.inserted_tokens_cnt =
-            detail::init_request(request, candidates, logit_processor, is_update_logit_processor);
+            detail::init_request(request, candidates, logit_processor);
         min_generated_tokens = result.inserted_tokens_cnt;
         running_sequences = request->get_running_sequences();
         min_candidate_len = result.inserted_tokens_cnt;
-        if (requires_main_hidden_state && main_published_hidden_state) {
+        if (main_published_hidden_state) {
             m_model_runner->set_initial_hidden_state(request_id, published_hidden_state_it->second.hidden_states);
         }
     } else {
         // update existing sequences by the candidates
         auto& logit_processor = m_sampler->get_logit_processor(request_id);
         // in tree search case, we only consider the prefix with the same token ids and same positions as valid prefix
-        auto need_prefix_adjustment =
-            request->get_sampling_parameters().is_tree_search() && !m_is_validation_mode_enabled;
-        std::tie(min_generated_tokens, min_candidate_len) =
-            detail::get_prefix_len(running_sequences, candidates, need_prefix_adjustment);
+        std::tie(min_generated_tokens, min_candidate_len) = detail::get_prefix_len(
+            running_sequences, candidates, request->get_sampling_parameters().is_tree_search());
 
         for (auto& running_sequence : running_sequences) {
             const GeneratedSequence* candidate_ptr = detail::find_candidate_for(running_sequence, candidates);
@@ -78,10 +74,9 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
                                                                            candidate_token_ids,
                                                                            candidate_token_log_probs,
                                                                            logit_processor,
-                                                                           is_update_logit_processor,
                                                                            candidate_sequence.draft_proposals);
             // handle hidden states for eagle mode
-            if (!m_is_validation_mode_enabled && result.inserted_tokens_cnt > 0) {
+            if (result.inserted_tokens_cnt > 0) {
                 // Eagle mode hidden state management currently supports only single sequence
                 OPENVINO_ASSERT(running_sequences.size() == 1,
                                 "Eagle mode hidden state update currently supports only single sequence generation. "
@@ -137,22 +132,12 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
                 // Safe cast: we know indices is not empty (asserted above)
                 num_tokens_needs_kv_update = static_cast<int>(indices.size()) - 1;
             }
-            if (candidate_sequence.tree_metadata && m_is_validation_mode_enabled && result.inserted_tokens_cnt > 0) {
-                TreeMetaData merged = *candidate_sequence.tree_metadata;
-                merged.validated_indices = running_sequence->get_tree_metadata().validated_indices;
-                running_sequence->set_tree_metadata(std::move(merged));
-            }
-            if (is_update_logit_processor) {
-                // Main-model synchronization commits every retained draft
-                // token; proposal distributions are only needed until then.
-                running_sequence->clear_draft_proposals();
-            }
+            // Main-model synchronization commits every retained draft
+            // token; proposal distributions are only needed until then.
+            running_sequence->clear_draft_proposals();
         }
-        // we should update a logit processor just for draft model to generate the same tokens
-        // logit processors of main model will be updated in sampler while validation mode
-        if (is_update_logit_processor) {
-            logit_processor.update_generated_len(min_candidate_len);
-        }
+        // the draft logit processor follows the main model's tokens, so the draft generates the same tokens
+        logit_processor.update_generated_len(min_candidate_len);
     }
 
     // update request context information to provide correct scheduling phase
@@ -183,8 +168,7 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     // so this extra token only compensates that offset and keeps expected scheduled tokens bounded by main.
     const size_t current_num_processed_tokens = request->get_num_processed_tokens();
     const bool is_prompt_phase = current_num_processed_tokens < prompt_len;
-    if (!m_is_validation_mode_enabled && m_scheduler && m_scheduler->get_config().dynamic_split_fuse &&
-        is_prompt_phase) {
+    if (m_scheduler && m_scheduler->get_config().dynamic_split_fuse && is_prompt_phase) {
         const size_t main_processed_tokens = main_num_processed_tokens.value_or(0);
         const size_t scheduled_delta = main_processed_tokens > current_num_processed_tokens
                                            ? main_processed_tokens - current_num_processed_tokens
@@ -209,18 +193,13 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     // 2. When `main_model` does not generate a new token, which usually happens when processing a portion of prompt (we can
     //    slice prompt into chunks when dynamic_split_fuse is enabled),
     //    in this case, `draft_model` can also begin processing the same portion of prompt.
-    if (!m_is_validation_mode_enabled) {
-        bool pause_gen_status = false;
-        generated_len -= result.removed_tokens_cnt;
-        generated_len += result.inserted_tokens_cnt;
-        const bool has_generation_started = generated_len != 0 || min_candidate_len != 0;
-        const bool should_pause_for_main_alignment = main_num_processed_tokens.value_or(0) == 0;
-        if (generated_len >= max_new_tokens - 1 || (has_generation_started && result.inserted_tokens_cnt == 0) ||
-            should_pause_for_main_alignment || should_pause_for_missing_main_hidden_state) {
-            pause_gen_status = true;
-        }
-        request->pause_generation(pause_gen_status);
-    }
+    generated_len -= result.removed_tokens_cnt;
+    generated_len += result.inserted_tokens_cnt;
+    const bool has_generation_started = generated_len != 0 || min_candidate_len != 0;
+    const bool should_pause_for_main_alignment = main_num_processed_tokens.value_or(0) == 0;
+    request->pause_generation(generated_len >= max_new_tokens - 1 ||
+                              (has_generation_started && result.inserted_tokens_cnt == 0) ||
+                              should_pause_for_main_alignment || should_pause_for_missing_main_hidden_state);
     return result;
 }
 
