@@ -23,7 +23,9 @@ constexpr const char* KEY_CACHE_PREFIX = "key_cache.";
 constexpr const char* VALUE_CACHE_PREFIX = "value_cache.";
 
 bool has_output(const std::shared_ptr<ov::Model>& model, const std::string& name) {
-    return std::any_of(model->outputs().begin(), model->outputs().end(), [&name](const ov::Output<ov::Node>& output) {
+    // outputs() returns a copy, so both iterators must come from one vector.
+    const std::vector<ov::Output<ov::Node>> outputs = model->outputs();
+    return std::any_of(outputs.begin(), outputs.end(), [&name](const ov::Output<ov::Node>& output) {
         return output.get_names().count(name) > 0;
     });
 }
