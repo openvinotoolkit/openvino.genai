@@ -249,6 +249,15 @@ std::vector<std::string> Qwen3ASRVLMPipelineAdapter::infer(const std::vector<Aud
                                                            ASRPerfMetrics& perf_metrics,
                                                            const std::shared_ptr<StreamerBase>& streamer,
                                                            const std::string& streaming_prefix) {
+    {
+        const std::lock_guard<std::mutex> lock{m_infer_mutex};
+        OPENVINO_ASSERT(m_active_infer_calls == 0,
+                        "Qwen3-ASR: this pipeline cannot run a decode while another decode (streaming or "
+                        "generate()) is already using it.");
+        ++m_active_infer_calls;
+    }
+    const CounterDecrementGuard active_call_guard{m_infer_mutex, m_active_infer_calls};
+
     const std::string prompt = build_text_prompt(config, streaming_prefix);
     const GenerationConfig chunk_config = create_chunk_generation_config(config);
     // Qwen3ASRPipelineBase::generate() allows a streamer only for a single chunk.

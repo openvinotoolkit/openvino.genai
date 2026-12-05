@@ -68,6 +68,9 @@ private:
 
 /**
  * @brief Runs Qwen3-ASR split export through VLMPipeline with SDPA backend. Audio chunks are transcribed sequentially.
+ * A single VLMPipeline instance is not safe for concurrent use -- it resets its shared language-model request and
+ * embedder cache at the start of each call -- so infer() rejects an overlapping call (whether another streaming
+ * decode or a plain generate() call) with an exception rather than letting them corrupt each other's state.
  */
 class Qwen3ASRVLMPipelineAdapter : public Qwen3ASRPipelineBase {
 public:
@@ -82,6 +85,10 @@ private:
                                const ov::AnyMap& properties);
 
     std::unique_ptr<VLMPipeline> m_impl;
+    // Guards against two calls (streaming or exclusive -- infer() is the only entry point for both on this
+    // backend) running on m_impl at the same time. See the class comment for why that's unsafe.
+    std::mutex m_infer_mutex;
+    size_t m_active_infer_calls = 0;
 
     std::vector<std::string> infer(const std::vector<AudioChunk>& chunks,
                                    const ASRGenerationConfig& config,
