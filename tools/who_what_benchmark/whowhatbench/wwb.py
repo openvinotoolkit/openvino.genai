@@ -201,6 +201,7 @@ def parse_args():
         help="Dataset source. For non-agent model types, this is passed to datasets.load_dataset "
         "as path,name (for example wikitext,wikitext-2-v1) and must follow Hugging Face datasets semantics. "
         "Image-to-image model types also accept a local .json/.jsonl manifest. "
+        "Text and text-to-image model types also accept a local .csv or .json/.jsonl file. "
         "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
         "messages/tools records. If not provided, built-in defaults are used.",
     )
@@ -209,7 +210,8 @@ def parse_args():
         type=str,
         default=None,
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
-        "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
+        "(for example question or context in squad), or column name in a local CSV/JSON dataset. "
+        "Defaults to 'text' for prompt-based tasks ('prompts' for a local CSV) "
         "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
         "Ignored for text-agent/visual-text-agent JSON datasets.",
     )
@@ -635,6 +637,9 @@ def check_args(args):
     if args.llamacpp_chat and not args.llamacpp:
         raise ValueError("--llamacpp-chat requires --llamacpp")
 
+    # Remember whether --dataset-field was passed explicitly: local CSV datasets
+    # fall back to the "prompts" column only when it was not.
+    args.dataset_field_is_default = args.dataset_field is None
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 
@@ -642,9 +647,52 @@ def check_args(args):
         raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
 
 
+# Pipelines whose prompts are a single text field. For these, --dataset also
+# accepts a local .csv/.json/.jsonl file and --dataset-field selects the column.
+LOCAL_TEXT_DATASET_MODEL_TYPES = ("text", "text-to-image")
+
+
+def load_local_text_prompts(dataset_path: Path, args):
+    """Load prompts for single-text-field pipelines from a local CSV or JSON/JSONL file.
+
+    CSV files use the --dataset-field column when it is passed explicitly and the
+    "prompts" column otherwise. JSON/JSONL files use --dataset-field (default "text").
+    """
+    suffix = dataset_path.suffix.lower()
+    field_is_default = getattr(args, "dataset_field_is_default", False)
+    if suffix == ".csv":
+        columns = pd.read_csv(dataset_path, nrows=0).columns
+        field = "prompts" if field_is_default or not args.dataset_field else args.dataset_field
+        if field not in columns:
+            raise ValueError(
+                f"Local dataset CSV '{dataset_path}' must contain a '{field}' column, got columns: {list(columns)}. "
+                "Use --dataset-field to choose the prompt column."
+            )
+        res = pd.read_csv(dataset_path, usecols=[field])[field].tolist()
+    else:
+        dataset_split = args.split if args.split is not None else "train"
+        data = load_dataset("json", data_files=str(dataset_path), split=dataset_split)
+        field = args.dataset_field or "text"
+        if field not in data.column_names:
+            raise ValueError(
+                f"Local dataset '{dataset_path}' must contain a '{field}' field, got fields: {data.column_names}. "
+                "Use --dataset-field to choose the prompt field."
+            )
+        res = data[field]
+    logger.info("Prompts source local file %s, field %s: count=%d", dataset_path, field, len(res))
+    return {"prompts": list(res)}
+
+
 def load_prompts(args):
     if args.dataset is None:
         return None
+    local_path = Path(args.dataset).expanduser()
+    if (
+        getattr(args, "model_type", None) in LOCAL_TEXT_DATASET_MODEL_TYPES
+        and local_path.suffix.lower() in (".csv", ".json", ".jsonl")
+        and local_path.is_file()
+    ):
+        return load_local_text_prompts(local_path, args)
     # Allow passing a local CSV file through the same --dataset interface.
     # This keeps VLM evaluation deterministic and independent of remote dataset
     # availability. The CSV must contain a "prompts" column and may optionally
