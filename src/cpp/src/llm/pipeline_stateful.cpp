@@ -8,6 +8,7 @@
 #include "lora/helper.hpp"
 #include "lm_encoding.hpp"
 #include "logger.hpp"
+#include "gguf_utils/gguf_modeling.hpp"
 #include "openvino/genai/text_streamer.hpp"
 
 #include "utils.hpp"
@@ -53,6 +54,19 @@ StatefulLLMPipeline::StatefulLLMPipeline(
     if (device.find("NPU") != std::string::npos) {
         m_is_npu = true;
         m_use_full_chat_history = true;
+    }
+
+    if (const auto ngram = take_gguf_ngram_embeddings_model(model)) {
+        OPENVINO_ASSERT(!m_is_npu, "GGUF models with n-gram embeddings are not supported on NPU");
+        const auto& history = ngram->input("ngram_history").get_partial_shape();
+        OPENVINO_ASSERT(history.rank().is_static() && history.size() == 2 && history[1].is_static(),
+                        "ngram_history must have shape [batch, n - 1], got ", history);
+        m_ngram_context = static_cast<size_t>(history[1].get_length());
+        m_ngram_padding_token = ngram->get_rt_info<int64_t>("ngram_padding_token_id");
+        // The hash is computed exactly only on CPU, and the table stays in host memory.
+        auto compiled_ngram = utils::singleton_core().compile_model(ngram, "CPU");
+        ov::genai::utils::print_compiled_model_properties(compiled_ngram, "GGUF n-gram embeddings model");
+        m_ngram_request = compiled_ngram.create_infer_request();
     }
 
     // FIXME: slicing produces incorrect results for some models on NPU.
@@ -422,7 +436,7 @@ EncodedResults StatefulLLMPipeline::generate(
         (config.is_greedy_decoding() || config.is_multinomial()),
         "Currently streaming is possible only with batch size=1 and only for greedy or multinomial decoding");
 
-    auto num_inputs = m_model_runner.get_compiled_model().inputs().size();
+    auto num_inputs = m_model_runner.get_compiled_model().inputs().size() - (m_ngram_request ? 1 : 0);
     OPENVINO_ASSERT(num_inputs == 4 || num_inputs == 3, "Model should have 3 or 4 inputs: "
                     "either (input_ids, attention_mask, beam_idx) or "
                     "(input_ids, attention_mask, position_ids, beam_idx) "
@@ -502,6 +516,29 @@ EncodedResults StatefulLLMPipeline::generate(
     if (m_is_npu) {
         max_kv_cache_size = ov::genai::utils::get_npu_kv_cache_capacity(m_model_runner.get_compiled_model());
     }
+    std::unordered_map<std::string, ov::Tensor> lm_extra_inputs;
+    std::function<ov::Tensor(const ov::Tensor&, const ov::Tensor&)> ngram_embeddings_callback;
+    if (m_ngram_request) {
+        OPENVINO_ASSERT(batch_size == 1, "GGUF models with n-gram embeddings support batch size 1");
+        // The history holds the last n - 1 cached tokens; a new sequence starts from the padding token.
+        ov::Tensor history(ov::element::i64, {1, m_ngram_context});
+        std::fill_n(history.data<int64_t>(), m_ngram_context, m_ngram_padding_token);
+        const auto& cached = m_cache_state.get_state();
+        const size_t context = std::min(cached.size(), m_ngram_context);
+        std::copy(cached.end() - context, cached.end(), history.data<int64_t>() + m_ngram_context - context);
+        // Masked prompt positions must not enter the n-grams of real tokens.
+        ov::Tensor prompt_ids(ov::element::i64, input_ids.get_shape());
+        const int64_t* ids = input_ids.data<const int64_t>();
+        const int64_t* mask = attention_mask.data<const int64_t>();
+        for (size_t i = 0; i < prompt_ids.get_size(); ++i)
+            prompt_ids.data<int64_t>()[i] = mask[i] ? ids[i] : m_ngram_padding_token;
+        auto [ngram_embeddings, new_history] = get_ngram_embeddings(prompt_ids, history);
+        lm_extra_inputs["ngram_embeddings"] = std::move(ngram_embeddings);
+        lm_extra_inputs["ngram_history"] = std::move(new_history);
+        ngram_embeddings_callback = [this](const ov::Tensor& new_input_ids, const ov::Tensor& ngram_history) {
+            return get_ngram_embeddings(new_input_ids, ngram_history).first;
+        };
+    }
     ov::genai::utils::GenerationFinishInfo finish_info = get_lm_encoded_results(
         m_model_runner,
         input_ids,
@@ -513,7 +550,11 @@ EncodedResults StatefulLLMPipeline::generate(
         m_cache_state,
         nullptr,
         std::nullopt,
-        max_kv_cache_size
+        max_kv_cache_size,
+        true,
+        lm_extra_inputs,
+        nullptr,
+        ngram_embeddings_callback
     );
     ov::genai::EncodedResults& result = finish_info.results;
     m_chat_generation_finish_status = finish_info.streaming_finish_status;
@@ -552,6 +593,21 @@ void StatefulLLMPipeline::start_chat(const std::string& system_message) {
         return;
 
     m_history.push_back({{"role", "system"}, {"content", system_message}});
+}
+
+std::pair<ov::Tensor, ov::Tensor> StatefulLLMPipeline::get_ngram_embeddings(const ov::Tensor& input_ids,
+                                                                            const ov::Tensor& ngram_history) {
+    m_ngram_request->set_tensor("input_ids", input_ids);
+    m_ngram_request->set_tensor("ngram_history", ngram_history);
+    m_ngram_request->infer();
+    // Copies: the request reuses its output buffers on the next call.
+    const auto copy = [](const ov::Tensor& source) {
+        ov::Tensor target(source.get_element_type(), source.get_shape());
+        source.copy_to(target);
+        return target;
+    };
+    return {copy(m_ngram_request->get_tensor("ngram_embeddings")),
+            copy(m_ngram_request->get_tensor("new_ngram_history"))};
 }
 
 void StatefulLLMPipeline::reset_state() {
