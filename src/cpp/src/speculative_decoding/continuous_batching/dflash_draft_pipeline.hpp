@@ -44,8 +44,7 @@ public:
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
-                                                       plugin_config,
-                                                       false) {
+                                                       plugin_config) {
         dflash_mode_enabled = true;
         enable_dflash_draft(mask_token_id, candidate_position_offset, std::move(candidate_selector));
     }
@@ -66,8 +65,7 @@ public:
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
-                                                       plugin_config,
-                                                       false) {
+                                                       plugin_config) {
         dflash_mode_enabled = true;
         // The draft is a text model: sequential positions instead of the target's M-RoPE positions.
         m_model_runner->enable_mtp_draft_positions(true);

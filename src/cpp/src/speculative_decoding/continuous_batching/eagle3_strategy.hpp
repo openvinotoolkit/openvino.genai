@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <future>
 
 #include "fast_draft_strategy.hpp"
 #include "openvino/op/constant.hpp"
@@ -45,18 +46,6 @@ private:
 };
 class ContinuousBatchingPipeline::Eagle3DecodingImpl : public ContinuousBatchingPipeline::SpeculativeDecodingImpl {
 public:
-    template<class Impl>
-    friend std::vector<EncodedGenerationResult> generate_common(
-        Impl*,
-        const std::vector<ov::Tensor>&,
-        const std::vector<GenerationConfig>&,
-        const StreamerVariant&,
-        std::optional<std::vector<ov::Tensor>>,
-        std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>,
-        std::optional<std::vector<ov::Tensor>>,
-        const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>&,
-        GenerateStrategy&);
-
     Eagle3DecodingImpl(const ov::genai::ModelDesc& main_model_desc, const ov::genai::ModelDesc& draft_model_desc, const std::vector<int>& hidden_layers_to_abstract);
 
     std::vector<EncodedGenerationResult>
@@ -87,13 +76,11 @@ protected:
     using KVReorder =
         std::function<void(const ov::Tensor& block_update_indices, const ov::Tensor& block_update_indices_begins)>;
 
-    // Only for init_hook_mode() callers that bring their own pipelines.
-    Eagle3DecodingImpl() = default;
-    /// @brief Runs on a core main with draft behind a DraftPipelineHook; call it once.
-    void init_hook_mode(std::shared_ptr<ContinuousBatchingImpl> main,
-                        std::shared_ptr<ContinuousBatchingForEagle3DecodingImpl> draft,
-                        const std::shared_ptr<ov::op::v0::Constant>& d2t,
-                        KVReorder kv_reorder);
+    /// @brief Runs a core main with draft behind a DraftPipelineHook.
+    Eagle3DecodingImpl(std::shared_ptr<ContinuousBatchingImpl> main,
+                       std::shared_ptr<ContinuousBatchingForEagle3DecodingImpl> draft,
+                       const std::shared_ptr<ov::op::v0::Constant>& d2t,
+                       KVReorder kv_reorder);
     // Restores and rewinds the awaiting draft copy to the processed prefix it shares with main_request; returns it.
     size_t align_restored_prefix(const SequenceGroup::Ptr& main_request);
     void prepare_inputs_embedder(const GenerationConfig& sampling_params) const override;
@@ -110,6 +97,18 @@ protected:
     bool m_main_may_restore_below_aligned_prefix = false;
 
 private:
+    struct Eagle3Pipelines {
+        std::shared_ptr<ContinuousBatchingImpl> main;
+        std::shared_ptr<ContinuousBatchingForEagle3DecodingImpl> draft;
+        std::shared_ptr<ov::op::v0::Constant> d2t;
+        KVReorder kv_reorder;
+        bool main_may_restore_below_aligned_prefix = false;
+    };
+
+    explicit Eagle3DecodingImpl(Eagle3Pipelines pipelines);
+    static Eagle3Pipelines create_pipelines(const ov::genai::ModelDesc& main_model_desc,
+                                            const ov::genai::ModelDesc& draft_model_desc,
+                                            const std::vector<int>& hidden_layers);
     // The draft reads the main hidden rows on its first forward of a step and its own rows on the later ones.
     static void configure_draft(ContinuousBatchingForEagle3DecodingImpl& draft,
                                 const std::shared_ptr<ov::op::v0::Constant>& d2t);
@@ -122,5 +121,7 @@ private:
     void join_kv_reorder();
 
     KVReorder m_kv_reorder;
+    // The reorder in flight; it runs between the end of a main step and the next main forward.
+    std::future<void> m_kv_reorder_future;
 };
 }

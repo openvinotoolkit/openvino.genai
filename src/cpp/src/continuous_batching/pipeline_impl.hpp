@@ -43,8 +43,6 @@ protected:
 
     // for perf metrics
     size_t m_batch_size = 0; // stored number of processed tokens on last step
-    // the validation windows that the last step validated, by request id
-    std::unordered_map<uint64_t, SamplerOutput::ValidatedWindow> m_validated_windows;
 
     // flag to enable validation mode for sampler
     bool m_is_validation_mode_enabled = false;
@@ -168,7 +166,8 @@ protected:
     HiddenStateExport _hidden_state_export_of(const SequenceGroup& request) const;
     void _step();
     /// Tells m_speculation_hook what the main model ran for each request scheduled in this step.
-    void _report_step_results(const ContinuousBatchingScheduler::Output& scheduler_output);
+    void _report_step_results(const ContinuousBatchingScheduler::Output& scheduler_output,
+                              const std::unordered_map<uint64_t, SamplerOutput::ValidatedWindow>& validated_windows);
     /// Appends the hook's candidates to requests scheduled in this step without a pending window.
     void _append_proposed_candidates(const ContinuousBatchingScheduler::Output& scheduler_output);
     /// The largest window the hook may fill for a sequence with generated_len tokens.

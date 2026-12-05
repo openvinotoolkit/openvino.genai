@@ -22,7 +22,7 @@ MtpDraftUpdatePlan make_mtp_draft_update_plan(size_t main_hidden_state_len, size
 
 }  // namespace detail
 
-// EMBEDDINGS pipeline used by MTP main and draft models.
+// EMBEDDINGS pipeline of the MTP draft model.
 class ContinuousBatchingPipeline::ContinuousBatchingForMtpDecodingImpl
     : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
 public:
@@ -48,17 +48,15 @@ public:
                                          const GenerationConfig& generation_config,
                                          const SchedulerConfig& scheduler_config,
                                          const std::string& device,
-                                         const ov::AnyMap& plugin_config,
-                                         bool is_validation_mode_enabled)
+                                         const ov::AnyMap& plugin_config)
         : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                        tokenizer,
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
-                                                       plugin_config,
-                                                       is_validation_mode_enabled) {
+                                                       plugin_config) {
         mtp_mode_enabled = true;
-        validate_prefix_cache_support(scheduler_config, is_validation_mode_enabled);
+        validate_prefix_cache_support(scheduler_config);
         m_inputs_embedder = inputs_embedder;
         m_model_runner->set_inputs_embedder(inputs_embedder);
         m_model_input_type = ModelInputType::EMBEDDINGS;
@@ -71,10 +69,8 @@ public:
     }
 
 protected:
-    void validate_prefix_cache_support(const SchedulerConfig& scheduler_config,
-                                       bool is_validation_mode_enabled) const {
-        OPENVINO_ASSERT(!scheduler_config.enable_prefix_caching || is_validation_mode_enabled ||
-                    !m_scheduler->has_linear_attention_cache(),
+    void validate_prefix_cache_support(const SchedulerConfig& scheduler_config) const {
+        OPENVINO_ASSERT(!scheduler_config.enable_prefix_caching || !m_scheduler->has_linear_attention_cache(),
                 "Prefix-enabled MTP draft pipelines with linear-attention state are not supported");
     }
 };

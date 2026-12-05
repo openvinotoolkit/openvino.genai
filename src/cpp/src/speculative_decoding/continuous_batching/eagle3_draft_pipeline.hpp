@@ -19,15 +19,13 @@ public:
                                             const GenerationConfig& generation_config,
                                             const SchedulerConfig& scheduler_config,
                                             const std::string& device,
-                                            const ov::AnyMap& plugin_config,
-                                            bool is_validation_mode_enabled)
+                                            const ov::AnyMap& plugin_config)
         : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                        tokenizer,
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
-                                                       plugin_config,
-                                                       is_validation_mode_enabled) {
+                                                       plugin_config) {
         eagle_mode_enabled = true;
     };
 
@@ -37,28 +35,22 @@ public:
                                             const GenerationConfig& generation_config,
                                             const SchedulerConfig& scheduler_config,
                                             const std::string& device,
-                                            const ov::AnyMap& plugin_config,
-                                            bool is_validation_mode_enabled)
+                                            const ov::AnyMap& plugin_config)
         : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                        std::move(inputs_embedder),
                                                        tokenizer,
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
-                                                       plugin_config,
-                                                       is_validation_mode_enabled) {
+                                                       plugin_config) {
         eagle_mode_enabled = true;
     };
 
     void step() override {
         // draft model may be disabled by num_assistant_tokens = 0
-        if (!m_is_validation_mode_enabled) {
-            m_batch_size = 0;
-        }
+        m_batch_size = 0;
         ContinuousBatchingForSpeculativeDecodingImpl::step();
     }
-
-    bool is_requests_empty();
 
     /**
      * @brief Sets the draft-to-token (d2t) mapping for draft decoding.
@@ -104,7 +96,7 @@ protected:
     // draft cache identity to the main model's image-aware hash before restoring. Restoring here with the
     // draft's own image-blind text embeddings could reuse blocks produced for a different image.
     void initialize_prefix_cache(const SequenceGroup::Ptr& group) override {
-        if (!m_is_validation_mode_enabled && m_model_input_type == ModelInputType::EMBEDDINGS) {
+        if (m_model_input_type == ModelInputType::EMBEDDINGS) {
             return;
         }
         ContinuousBatchingImpl::initialize_prefix_cache(group);
@@ -112,9 +104,9 @@ protected:
 
     // The embeddings draft gets a finite publication limit in restore_draft_prefix_with_identity(), so its
     // prompt blocks are allocated unpublished and must be published here to be reusable; the limit keeps
-    // speculative tails unpublished. The main model keeps the speculative default and publishes inline.
+    // speculative tails unpublished. A token draft keeps the speculative default and publishes inline.
     bool _can_publish_kv_only_completed_blocks() const override {
-        return !m_is_validation_mode_enabled && m_model_input_type == ModelInputType::EMBEDDINGS;
+        return m_model_input_type == ModelInputType::EMBEDDINGS;
     }
 };
 

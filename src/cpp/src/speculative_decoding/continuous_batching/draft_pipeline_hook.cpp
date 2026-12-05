@@ -178,7 +178,7 @@ void ContinuousBatchingPipeline::DraftPipelineHook::on_step_result(const Sequenc
         release_draft_request(request_id);
         return;
     }
-    m_draft->update_request(request_id, detail::make_generated_sequences(request, result), true);
+    m_draft->update_request(request_id, detail::make_generated_sequences(request, result));
     m_draft->sync_generated_embeddings();
     if (m_callbacks.after_draft_sync) {
         m_callbacks.after_draft_sync(request, result);

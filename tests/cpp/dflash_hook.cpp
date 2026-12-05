@@ -200,10 +200,10 @@ protected:
         Strategy(std::shared_ptr<MainInstance> main,
                  std::shared_ptr<DraftInstance> draft,
                  ModelInputType input_type,
-                 bool target_has_linear_attention) {
+                 bool target_has_linear_attention)
+            : DFlashDecodingImpl(std::move(main), std::move(draft)) {
             m_model_input_type = input_type;
             m_target_has_linear_attention = target_has_linear_attention;
-            use_dflash_hook(std::move(main), std::move(draft));
         }
 
         DraftPipelineHook& hook() {

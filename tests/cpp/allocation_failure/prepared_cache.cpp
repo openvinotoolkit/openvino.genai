@@ -321,19 +321,24 @@ protected:
     public:
         FailurePropagationStrategy(std::shared_ptr<ContinuousBatchingImpl> main,
                                    std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
-                                   std::exception_ptr draft_failure) {
-            DraftPipelineHook::Callbacks callbacks;
-            // The draft fails while it holds the pulled copy, so the draft forward of this main step raises the error.
-            // The raw pointer is safe: the hook owns both the draft and this callback.
-            callbacks.after_draft_sync = [draft = draft.get(), draft_failure](const SequenceGroup::Ptr&,
-                                                                              const ov::genai::SpeculationStepResult&) {
-                draft->fail_pipeline(draft_failure);
-            };
-            use_draft_hook(std::move(main), std::move(draft), std::move(callbacks), false);
-        }
+                                   std::exception_ptr draft_failure)
+            : SpeculativeDecodingImpl({std::move(main), draft}, make_callbacks(draft.get(), draft_failure), false) {}
 
         bool has_draft(uint64_t request_id) {
             return m_draft_hook->has_draft_request(request_id);
+        }
+
+    private:
+        // The draft fails while it holds the pulled copy, so the draft forward of this main step raises the error.
+        // The raw pointer is safe: the hook owns both the draft and this callback.
+        static DraftPipelineHook::Callbacks make_callbacks(ContinuousBatchingForSpeculativeDecodingImpl* draft,
+                                                           std::exception_ptr draft_failure) {
+            DraftPipelineHook::Callbacks callbacks;
+            callbacks.after_draft_sync = [draft, draft_failure](const SequenceGroup::Ptr&,
+                                                                const ov::genai::SpeculationStepResult&) {
+                draft->fail_pipeline(draft_failure);
+            };
+            return callbacks;
         }
     };
 
@@ -454,10 +459,9 @@ protected:
     public:
         MtpAdmissionStrategy(const std::shared_ptr<MtpAdmissionMain>& main,
                              const std::shared_ptr<MtpAdmissionChild>& draft)
-            : main_child(main),
-              draft_child(draft) {
-            use_mtp_hook(main, draft);
-        }
+            : MtpDecodingImpl(main, draft),
+              main_child(main),
+              draft_child(draft) {}
 
         bool has_draft(uint64_t request_id) {
             return m_draft_hook->has_draft_request(request_id);
@@ -465,9 +469,9 @@ protected:
 
         // Ends the request as removal does: the hook finishes the draft copy, then the awaiting main is discarded.
         void release(uint64_t request_id) {
-            std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
+            std::lock_guard<std::mutex> lock{m_step_mutex};
             m_draft_hook->on_request_removed(request_id, ov::genai::GenerationStatus::FINISHED);
-            discard_awaiting_request(request_id);
+            discard_request(request_id);
         }
 
         bool failed_after_main_restore = false;
@@ -640,10 +644,9 @@ TEST_P(PreparedCacheAllocationFailure, MtpPrefixGuardRejectsOnlyLinearAttentionD
             config.enable_prefix_caching = prefix_enabled;
             auto scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(cache, config);
             MtpPipeline pipeline(scheduler, {});
-            EXPECT_NO_THROW(pipeline.validate_prefix_cache_support(config, true));
             if (has_linear_attention && prefix_enabled) {
                 try {
-                    pipeline.validate_prefix_cache_support(config, false);
+                    pipeline.validate_prefix_cache_support(config);
                     FAIL() << "Expected prefix-enabled linear-attention MTP draft rejection";
                 } catch (const ov::Exception& error) {
                     EXPECT_NE(std::string(error.what()).find(
@@ -651,7 +654,7 @@ TEST_P(PreparedCacheAllocationFailure, MtpPrefixGuardRejectsOnlyLinearAttentionD
                         std::string::npos);
                 }
             } else {
-                EXPECT_NO_THROW(pipeline.validate_prefix_cache_support(config, false));
+                EXPECT_NO_THROW(pipeline.validate_prefix_cache_support(config));
             }
         }
     }
@@ -1001,7 +1004,7 @@ TEST_P(PreparedCacheAllocationFailure, HybridDraftRejectionRestoresBeforeRecompu
         DraftPipeline pipeline(scheduler, group);
         const ov::genai::GeneratedSequences initial{{0, ov::genai::GeneratedSequence(
             {10, 11, 12, 13}, {0.1f, 0.1f, 0.1f, 0.1f})}};
-        EXPECT_EQ(pipeline.update_request(0, initial, true).inserted_tokens_cnt, 4u);
+        EXPECT_EQ(pipeline.update_request(0, initial).inserted_tokens_cnt, 4u);
         group->schedule_tokens(8);
         orchestrator->append_slots(group);
         group->finish_iteration();
@@ -1010,7 +1013,7 @@ TEST_P(PreparedCacheAllocationFailure, HybridDraftRejectionRestoresBeforeRecompu
         manager.advance_linear_attention_live_state(seq_id, 8);
         const ov::genai::GeneratedSequences accepted{{0, ov::genai::GeneratedSequence(
             {10, 99}, {0.1f, 0.1f})}};
-        const auto update = pipeline.update_request(0, accepted, true);
+        const auto update = pipeline.update_request(0, accepted);
         EXPECT_EQ(update.removed_tokens_cnt, 3u);
         EXPECT_EQ(update.inserted_tokens_cnt, 1u);
         EXPECT_EQ(group->get_num_processed_tokens(), prefix_caching ? 4u : 0u);

@@ -140,11 +140,12 @@ protected:
         }
 
         // Records what the main validated, independently of the hook's metrics.
-        void step() override {
-            ContinuousBatchingImpl::step();
-            for (const auto& [request_id, window] : m_validated_windows) {
+        void _commit_linear_attention_checkpoint_transactions(ContinuousBatchingScheduler::Output& scheduler_output,
+                                                              const SamplerOutput& sampler_output) override {
+            for (const auto& [request_id, window] : sampler_output.validated_windows) {
                 windows.emplace_back(window.num_candidates, window.num_accepted);
             }
+            ContinuousBatchingImpl::_commit_linear_attention_checkpoint_transactions(scheduler_output, sampler_output);
         }
 
         std::vector<Window> windows;
@@ -181,9 +182,8 @@ protected:
 
     class Strategy : public ContinuousBatchingPipeline::SpeculativeDecodingImpl {
     public:
-        Strategy(std::shared_ptr<MainInstance> main, std::shared_ptr<DraftInstance> draft) {
-            use_draft_hook(std::move(main), std::move(draft), {}, false);
-        }
+        Strategy(std::shared_ptr<MainInstance> main, std::shared_ptr<DraftInstance> draft)
+            : SpeculativeDecodingImpl({std::move(main), std::move(draft)}, {}, false) {}
 
         bool has_draft(uint64_t request_id) {
             return m_draft_hook->has_draft_request(request_id);
@@ -194,9 +194,9 @@ protected:
         }
 
         void discard(uint64_t request_id) {
-            // Production callers (the add_request rollback in generate_common) hold this mutex.
-            std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
-            discard_awaiting_request(request_id);
+            // Production callers (the add_request rollback in generate_requests) hold this mutex.
+            std::lock_guard<std::mutex> lock{m_step_mutex};
+            discard_request(request_id);
         }
     };
 
