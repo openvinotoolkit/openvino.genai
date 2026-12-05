@@ -114,6 +114,10 @@ if(NOT TARGET minja)
         minja
         GIT_REPOSITORY https://github.com/google/minja.git
         GIT_TAG 3e4c61c616eda133cfb1e440fc7a14bf1729bbee
+        # google/minja is archived. Strip the template's end-of-turn suffix from the
+        # tool call example, so the polyfill does not close the system turn early (#5148).
+        PATCH_COMMAND git apply --ignore-whitespace "${CMAKE_CURRENT_SOURCE_DIR}/patches/minja_tool_call_example_end_of_turn.patch"
+        UPDATE_DISCONNECTED TRUE
     )
 
     FetchContent_GetProperties(minja)
