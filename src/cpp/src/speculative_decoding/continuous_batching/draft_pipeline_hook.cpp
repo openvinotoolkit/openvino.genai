@@ -226,7 +226,12 @@ SpeculationProposal ContinuousBatchingPipeline::DraftPipelineHook::propose_candi
     if (drafted_request == m_drafted.end()) {
         return {};
     }
-    const auto drafted_sequence = drafted_request->second.find(sequence->get_grouped_id());
+    auto drafted_sequence = drafted_request->second.find(sequence->get_grouped_id());
+    // The draft tree search keeps a forked survivor, whose grouped id differs from the main sequence's.
+    if (drafted_sequence == drafted_request->second.end() && drafted_request->second.size() == 1 &&
+        request->get_running_sequences().size() == 1) {
+        drafted_sequence = drafted_request->second.begin();
+    }
     if (drafted_sequence == drafted_request->second.end()) {
         return {};
     }

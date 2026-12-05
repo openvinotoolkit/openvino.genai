@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "fast_draft_strategy.hpp"
 #include "openvino/op/constant.hpp"
 
@@ -76,37 +78,49 @@ public:
     GenerationHandle add_request(uint64_t request_id,
                                  const std::string& prompt,
                                  const ov::genai::GenerationConfig& sampling_params) override;
+
+    ~Eagle3DecodingImpl();
+
 protected:
+    /// @brief Moves the accepted rows of one tree window to their final positions in the main KV cache; it runs on
+    /// a worker thread, between the end of a main step and the next main forward.
+    using KVReorder =
+        std::function<void(const ov::Tensor& block_update_indices, const ov::Tensor& block_update_indices_begins)>;
+
     // Only for init_hook_mode() callers that bring their own pipelines.
     Eagle3DecodingImpl() = default;
-    /// @brief Runs linear windows on a core main with draft behind a DraftPipelineHook; call it once, instead of the
-    /// public constructor's pipelines.
+    /// @brief Runs on a core main with draft behind a DraftPipelineHook; call it once.
     void init_hook_mode(std::shared_ptr<ContinuousBatchingImpl> main,
                         std::shared_ptr<ContinuousBatchingForEagle3DecodingImpl> draft,
-                        const std::shared_ptr<ov::op::v0::Constant>& d2t);
+                        const std::shared_ptr<ov::op::v0::Constant>& d2t,
+                        KVReorder kv_reorder);
     // Restores and rewinds the awaiting draft copy to the processed prefix it shares with main_request; returns it.
     size_t align_restored_prefix(const SequenceGroup::Ptr& main_request);
-    void align_request_pair_processed_prefix(uint64_t request_id) override;
-    void validate_awaiting_requests(const std::vector<SequenceGroup::Ptr>& main_awaiting_requests,
-                                    const std::vector<SequenceGroup::Ptr>& draft_awaiting_requests) const override;
-    void update_eagle_pipeline_params(const std::shared_ptr<ov::op::v0::Constant>& d2t_tensor);
     void prepare_inputs_embedder(const GenerationConfig& sampling_params) const override;
     std::unordered_map<std::string, ov::Tensor> prepare_lm_extra_inputs(
         std::unordered_map<std::string, ov::Tensor> lm_extra_inputs) const override;
     ov::Tensor create_draft_input(const ov::Tensor& original_input);
     // Creates draft model input by removing the first token from the original input sequence.
     ov::Tensor create_draft_input_ids(const ov::Tensor& original_input_ids);
-    // the wrapper for executing kv cache update model in eagle3 pipeline
-    std::shared_ptr<KVUpdateWrapper> m_kv_update_wrapper;
     ov::Tensor create_draft_input_embeddings(const ov::Tensor& original_input_embeddings);
     static ov::Tensor trim_first_token_sequence_tensor(const ov::Tensor& tensor, const char* tensor_name);
+
+    // A linear-attention main with prefix caching may restore a shorter prefix than the aligned one, and the draft
+    // would then import fewer hidden rows than it schedules tokens.
+    bool m_main_may_restore_below_aligned_prefix = false;
 
 private:
     // The draft reads the main hidden rows on its first forward of a step and its own rows on the later ones.
     static void configure_draft(ContinuousBatchingForEagle3DecodingImpl& draft,
                                 const std::shared_ptr<ov::op::v0::Constant>& d2t);
-    // True when the request gets no draft copy; on the hook path it also rejects tree and duplicate draft requests.
+    // True when the request gets no draft copy. It rejects duplicate draft requests and drafting on a main that may
+    // restore below the aligned prefix.
     bool runs_main_only(uint64_t request_id, const GenerationConfig& sampling_params);
-    void keep_draft_handle(uint64_t request_id, GenerationHandle draft_handle);
+    // Starts the KV reorder of the tree window in result, if the accepted path moved any row.
+    void launch_kv_reorder(const SpeculationStepResult& result);
+    // Waits for the reorder in flight and rethrows its error.
+    void join_kv_reorder();
+
+    KVReorder m_kv_reorder;
 };
 }
