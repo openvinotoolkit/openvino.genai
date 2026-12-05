@@ -68,17 +68,30 @@ void InputsEmbedder::IInputsEmbedder::start_chat(const std::string& system_messa
     if (!m_cache_state.get_state().empty()) {
         m_cache_state.reset_state();
     }
+    m_prev_hist_length = 0;
     if (system_message.empty()) {
         return;
     }
 }
 
-void InputsEmbedder::IInputsEmbedder::update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status) {
+void InputsEmbedder::IInputsEmbedder::update_chat_history(const std::string& decoded_results,
+                                                          const ov::genai::GenerationStatus generation_finish_status) {
     m_cache_state.num_tokens_to_trim = 0;
+    if (!m_is_chat_conversation) {
+        m_cache_state.reset_state();
+        m_prev_hist_length = 0;
+        return;
+    }
     if (generation_finish_status == ov::genai::GenerationStatus::CANCEL) {
         // If chat generation process was cancelled by user, let's rollback to previous state of kv cache
         std::vector<int64_t>& state = m_cache_state.get_state();
 
+        if (state.size() < m_prev_hist_length) {
+            m_cache_state.reset_state();
+            m_prev_hist_length = 0;
+            m_cache_state.reset_mem_state = true;
+            return;
+        }
         m_cache_state.num_tokens_to_trim = state.size() - m_prev_hist_length;
         state.resize(m_prev_hist_length);
         // When cancelling the first generate (state becomes empty), partial trim would
@@ -93,6 +106,7 @@ void InputsEmbedder::IInputsEmbedder::finish_chat() {
     m_is_chat_conversation = false;
     m_cached_text_embeds = ov::Tensor();
     m_cache_state.reset_state();
+    m_prev_hist_length = 0;
 }
 
 InputsEmbedder::IInputsEmbedder::IInputsEmbedder(const VLMConfig& vlm_config,

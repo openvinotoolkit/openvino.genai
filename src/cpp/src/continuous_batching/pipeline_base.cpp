@@ -443,23 +443,24 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
 
         m_inputs_embedder->set_prompt_formatting(PromptFormatting::AlreadyTemplated);
 
-        size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[0]);
+        {
+            CacheStateResetGuard cache_state_guard(m_inputs_embedder->get_cache_state());
+            size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[0]);
 
-        prepare_inputs_embedder(sampling_params[0]);
-        input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
-            templated_history,
-            m_history_images,
-            m_history_videos,
-            m_history_audios,
-            vlm_perf_metrics[0],
-            recalculate_merged_embeddings,
-            m_history_image_ids,
-            m_history_video_ids,
-            m_history_audio_ids,
-            m_history_vision_count
-        ));
+            prepare_inputs_embedder(sampling_params[0]);
+            input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(templated_history,
+                                                                                m_history_images,
+                                                                                m_history_videos,
+                                                                                m_history_audios,
+                                                                                vlm_perf_metrics[0],
+                                                                                recalculate_merged_embeddings,
+                                                                                m_history_image_ids,
+                                                                                m_history_video_ids,
+                                                                                m_history_audio_ids,
+                                                                                m_history_vision_count));
 
-        extract_audio_prompt_ids(sampling_params[0], cache_size_before);
+            extract_audio_prompt_ids(sampling_params[0], cache_size_before);
+        }
 
         position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[0].get_shape()[1], 0));
 
@@ -498,23 +499,24 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
             m_inputs_embedder->set_prompt_formatting(
                 sampling_params[i].apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
 
-            size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[i]);
+            {
+                CacheStateResetGuard cache_state_guard(m_inputs_embedder->get_cache_state());
+                size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[i]);
 
-            prepare_inputs_embedder(sampling_params[i]);
-            input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
-                unified_prompt,
-                encoded_images,
-                encoded_videos,
-                encoded_audios,
-                vlm_perf_metrics[i],
-                recalculate_merged_embeddings,
-                image_sequence,
-                video_sequence,
-                audio_sequence,
-                {}
-            ));
+                prepare_inputs_embedder(sampling_params[i]);
+                input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(unified_prompt,
+                                                                                    encoded_images,
+                                                                                    encoded_videos,
+                                                                                    encoded_audios,
+                                                                                    vlm_perf_metrics[i],
+                                                                                    recalculate_merged_embeddings,
+                                                                                    image_sequence,
+                                                                                    video_sequence,
+                                                                                    audio_sequence,
+                                                                                    {}));
 
-            extract_audio_prompt_ids(sampling_params[i], cache_size_before);
+                extract_audio_prompt_ids(sampling_params[i], cache_size_before);
+            }
 
             position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[i].get_shape()[1], 0));
 
@@ -769,33 +771,34 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
 
         m_inputs_embedder->set_prompt_formatting(PromptFormatting::AlreadyTemplated);
 
-        // Snapshot the embedder's token cache so the newly added prompt slice can be recovered
-        // after tokenization (used by the Omni Talker via original_prompt_ids_list).
-        const size_t cache_size_before =
-            capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
+        {
+            CacheStateResetGuard cache_state_guard(m_inputs_embedder->get_cache_state());
+            // Snapshot the embedder's token cache so the newly added prompt slice can be recovered
+            // after tokenization (used by the Omni Talker via original_prompt_ids_list).
+            const size_t cache_size_before =
+                capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
 
-        prepare_inputs_embedder(sampling_params[i]);
-        input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
-            templated_history,
-            processed_chat_data.encoded_images,
-            processed_chat_data.encoded_videos,
-            processed_chat_data.encoded_audios,
-            vlm_perf_metrics[i],
-            recalculate_merged_embeddings,
-            processed_chat_data.image_sequence,
-            processed_chat_data.video_sequence,
-            processed_chat_data.audio_sequence,
-            processed_chat_data.vision_counts
-        ));
+            prepare_inputs_embedder(sampling_params[i]);
+            input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(templated_history,
+                                                                                processed_chat_data.encoded_images,
+                                                                                processed_chat_data.encoded_videos,
+                                                                                processed_chat_data.encoded_audios,
+                                                                                vlm_perf_metrics[i],
+                                                                                recalculate_merged_embeddings,
+                                                                                processed_chat_data.image_sequence,
+                                                                                processed_chat_data.video_sequence,
+                                                                                processed_chat_data.audio_sequence,
+                                                                                processed_chat_data.vision_counts));
 
-        if (capture_prompt_ids) {
-            const auto& cache_ids = m_inputs_embedder->get_cache_state().get_state();
-            OPENVINO_ASSERT(cache_ids.size() >= cache_size_before,
-                            "Inputs embedder token cache unexpectedly shrank while processing ChatHistory");
-            const size_t new_tokens = cache_ids.size() - cache_size_before;
-            ov::Tensor prompt_ids_tensor(ov::element::i64, {1, new_tokens});
-            std::copy(cache_ids.begin() + cache_size_before, cache_ids.end(), prompt_ids_tensor.data<int64_t>());
-            original_prompt_ids_list.push_back(std::move(prompt_ids_tensor));
+            if (capture_prompt_ids) {
+                const auto& cache_ids = m_inputs_embedder->get_cache_state().get_state();
+                OPENVINO_ASSERT(cache_ids.size() >= cache_size_before,
+                                "Inputs embedder token cache unexpectedly shrank while processing ChatHistory");
+                const size_t new_tokens = cache_ids.size() - cache_size_before;
+                ov::Tensor prompt_ids_tensor(ov::element::i64, {1, new_tokens});
+                std::copy(cache_ids.begin() + cache_size_before, cache_ids.end(), prompt_ids_tensor.data<int64_t>());
+                original_prompt_ids_list.push_back(std::move(prompt_ids_tensor));
+            }
         }
 
         position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[i].get_shape()[1], 0));
@@ -936,33 +939,35 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
 
         const auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
             m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
-        const bool capture_prompt_ids = sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation();
-        const size_t cache_size_before =
-            capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
+        {
+            CacheStateResetGuard cache_state_guard(m_inputs_embedder->get_cache_state());
+            const bool capture_prompt_ids =
+                sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation();
+            const size_t cache_size_before =
+                capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
 
-        prepare_inputs_embedder(sampling_params);
-        inputs = m_inputs_embedder->get_inputs_embeds(
-            unified_prompt,
-            encoded_images,
-            encoded_videos,
-            encoded_audios,
-            metrics,
-            true,
-            image_sequence,
-            video_sequence,
-            audio_sequence,
-            {}
-        );
+            prepare_inputs_embedder(sampling_params);
+            inputs = m_inputs_embedder->get_inputs_embeds(unified_prompt,
+                                                          encoded_images,
+                                                          encoded_videos,
+                                                          encoded_audios,
+                                                          metrics,
+                                                          true,
+                                                          image_sequence,
+                                                          video_sequence,
+                                                          audio_sequence,
+                                                          {});
 
-        if (capture_prompt_ids) {
-            const auto& cache_ids = m_inputs_embedder->get_cache_state().get_state();
-            OPENVINO_ASSERT(cache_ids.size() >= cache_size_before,
-                            "VLM prompt preparation cannot shrink token history");
-            const size_t prompt_length = cache_ids.size() - cache_size_before;
-            OPENVINO_ASSERT(prompt_length == inputs.get_shape()[1],
-                            "VLM prompt preparation requires one token ID per embedding");
-            prompt_ids.emplace(ov::element::i64, ov::Shape{1, prompt_length});
-            std::copy(cache_ids.begin() + cache_size_before, cache_ids.end(), prompt_ids->data<int64_t>());
+            if (capture_prompt_ids) {
+                const auto& cache_ids = m_inputs_embedder->get_cache_state().get_state();
+                OPENVINO_ASSERT(cache_ids.size() >= cache_size_before,
+                                "VLM prompt preparation cannot shrink token history");
+                const size_t prompt_length = cache_ids.size() - cache_size_before;
+                OPENVINO_ASSERT(prompt_length == inputs.get_shape()[1],
+                                "VLM prompt preparation requires one token ID per embedding");
+                prompt_ids.emplace(ov::element::i64, ov::Shape{1, prompt_length});
+                std::copy(cache_ids.begin() + cache_size_before, cache_ids.end(), prompt_ids->data<int64_t>());
+            }
         }
         PerfMetrics::emplace_duration(metrics.vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
         handle = add_request(

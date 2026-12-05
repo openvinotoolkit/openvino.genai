@@ -506,6 +506,22 @@ private:
     friend class InputsEmbedderMolmo2;
 };
 
+/// @brief RAII guard that clears an InputsEmbedder's token CacheState on scope exit,
+/// ensuring stateless/continuous-batching callers do not accumulate token history across
+/// repeated requests or leak partial state if an exception is thrown during prompt preparation.
+class CacheStateResetGuard {
+public:
+    explicit CacheStateResetGuard(utils::CacheState& cache_state) : m_cache_state(cache_state) {}
+    CacheStateResetGuard(const CacheStateResetGuard&) = delete;
+    CacheStateResetGuard& operator=(const CacheStateResetGuard&) = delete;
+    ~CacheStateResetGuard() {
+        m_cache_state.reset_state();
+    }
+
+private:
+    utils::CacheState& m_cache_state;
+};
+
 /// @brief Universal-tag pattern for a modality. A switch, not a ternary on IMAGE: a ternary would
 /// route every non-IMAGE modality to the video regex.
 inline const std::regex& universal_pattern_for(ModalityType modality_type) {
