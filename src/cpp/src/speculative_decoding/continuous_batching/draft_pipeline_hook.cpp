@@ -50,6 +50,44 @@ GeneratedSequences detail::make_generated_sequences(const SequenceGroup::Ptr& re
     return generated;
 }
 
+void detail::MainStepCounter::record(const SequenceGroup::Ptr& request,
+                                     const SamplerOutput::ValidatedWindow& window,
+                                     SDPerModelsPerfMetrics& perf_metrics,
+                                     SpeculativeDecodingMetrics& metrics) {
+    const uint64_t request_id = request->get_request_id();
+    const bool is_beam_search = request->get_sampling_parameters().is_beam_search();
+    size_t generated_len = 0;
+    for (const Sequence::Ptr& sequence : request->get_sequences()) {
+        generated_len = is_beam_search ? std::max(generated_len, sequence->get_generated_len())
+                                       : generated_len + sequence->get_generated_len();
+    }
+    // Candidates are appended after the step result, so the delta is what the sampler generated (accepted + 1).
+    size_t& recorded = m_generated_lens[request_id];
+    m_generated_tokens += generated_len > recorded ? generated_len - recorded : 0;
+    recorded = generated_len;
+
+    if (window.num_candidates > 0) {
+        perf_metrics.num_draft_tokens += window.num_candidates;
+        perf_metrics.num_accepted_tokens += window.num_accepted;
+        metrics.update_acceptance_rate(
+            static_cast<int64_t>(request_id),
+            100.f * static_cast<float>(window.num_accepted) / static_cast<float>(window.num_candidates));
+        metrics.update_draft_accepted_tokens(static_cast<int64_t>(request_id), window.num_accepted);
+    }
+}
+
+void detail::MainStepCounter::forget(uint64_t request_id) {
+    m_generated_lens.erase(request_id);
+}
+
+void detail::MainStepCounter::clear() {
+    m_generated_lens.clear();
+}
+
+size_t detail::MainStepCounter::generated_tokens() const {
+    return m_generated_tokens;
+}
+
 ContinuousBatchingPipeline::DraftPipelineHook::DraftPipelineHook(
     std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
     Callbacks callbacks,
@@ -122,13 +160,13 @@ size_t ContinuousBatchingPipeline::DraftPipelineHook::on_request_added(const Seq
 void ContinuousBatchingPipeline::DraftPipelineHook::on_request_removed(uint64_t request_id, GenerationStatus) {
     release_draft_request(request_id);
     m_metrics.remove_request(static_cast<int64_t>(request_id));
-    m_generated_lens.erase(request_id);
+    m_step_counter.forget(request_id);
 }
 
 void ContinuousBatchingPipeline::DraftPipelineHook::on_pipeline_failed(std::exception_ptr error) noexcept {
     m_draft->fail_pipeline(std::move(error));
     m_drafted.clear();
-    m_generated_lens.clear();
+    m_step_counter.clear();
     std::lock_guard<std::mutex> lock{m_draft_handles_mutex};
     m_draft_handles.clear();
 }
@@ -142,26 +180,7 @@ void ContinuousBatchingPipeline::DraftPipelineHook::before_forward() {
 void ContinuousBatchingPipeline::DraftPipelineHook::on_step_result(const SequenceGroup::Ptr& request,
                                                                    const SpeculationStepResult& result) {
     const uint64_t request_id = request->get_request_id();
-    const bool is_beam_search = request->get_sampling_parameters().is_beam_search();
-    size_t generated_len = 0;
-    for (const Sequence::Ptr& sequence : request->get_sequences()) {
-        generated_len = is_beam_search ? std::max(generated_len, sequence->get_generated_len())
-                                       : generated_len + sequence->get_generated_len();
-    }
-    // Candidates are appended after this call, so the delta is what the sampler generated (accepted + 1).
-    size_t& recorded = m_generated_lens[request_id];
-    m_generated_tokens += generated_len > recorded ? generated_len - recorded : 0;
-    recorded = generated_len;
-
-    const SamplerOutput::ValidatedWindow& window = result.window;
-    if (window.num_candidates > 0) {
-        m_perf_metrics.num_draft_tokens += window.num_candidates;
-        m_perf_metrics.num_accepted_tokens += window.num_accepted;
-        m_metrics.update_acceptance_rate(
-            static_cast<int64_t>(request_id),
-            100.f * static_cast<float>(window.num_accepted) / static_cast<float>(window.num_candidates));
-        m_metrics.update_draft_accepted_tokens(static_cast<int64_t>(request_id), window.num_accepted);
-    }
+    m_step_counter.record(request, result.window, m_perf_metrics, m_metrics);
 
     const GenerationHandle handle = find_draft_handle(request_id);
     if (!handle) {
@@ -295,7 +314,7 @@ double ContinuousBatchingPipeline::DraftPipelineHook::draft_microseconds() const
 }
 
 size_t ContinuousBatchingPipeline::DraftPipelineHook::generated_tokens() const {
-    return m_generated_tokens;
+    return m_step_counter.generated_tokens();
 }
 
 }  // namespace ov::genai
