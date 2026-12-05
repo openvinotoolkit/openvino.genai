@@ -22,12 +22,43 @@ namespace ov::genai {
 namespace detail {
 /// @brief The main-to-draft hand-off: the main tokens and rows of request, as the draft update_request() takes them.
 GeneratedSequences make_generated_sequences(const SequenceGroup::Ptr& request, const SpeculationStepResult& result);
+
+/// @brief Counts the tokens the main model generated and the windows it accepted; every draft-side hook needs both.
+class MainStepCounter {
+public:
+    void record(const SequenceGroup::Ptr& request,
+                const SamplerOutput::ValidatedWindow& window,
+                SDPerModelsPerfMetrics& perf_metrics,
+                SpeculativeDecodingMetrics& metrics);
+    void forget(uint64_t request_id);
+    void clear();
+    size_t generated_tokens() const;
+
+private:
+    size_t m_generated_tokens = 0;
+    // The generated length of each request at its last step result.
+    std::map<uint64_t, size_t> m_generated_lens;
+};
 }  // namespace detail
+
+/// @brief The draft-side metrics a speculative forwarder reads from the hook that proposes its candidates.
+/// All of them are read on the main step thread or after it stops.
+class IDraftMetrics {
+public:
+    virtual ~IDraftMetrics() = default;
+    virtual SDPerModelsPerfMetrics perf_metrics() const = 0;
+    virtual SpeculativeDecodingMetrics get_metrics() const = 0;
+    /// @brief Starts new per-generate draft metrics; the cumulative counters below keep running.
+    virtual void reset_perf_metrics() = 0;
+    // Cumulative since construction; the forwarder diffs them around one main step.
+    virtual double draft_microseconds() const = 0;
+    virtual size_t generated_tokens() const = 0;
+};
 
 /// @brief Runs a draft pipeline around the steps of a main pipeline in validation mode.
 /// register_draft_request(), discard_draft_request() and has_draft_request() may run on any thread, the rest on the
 /// main step thread.
-class ContinuousBatchingPipeline::DraftPipelineHook final : public ISpeculationHook {
+class ContinuousBatchingPipeline::DraftPipelineHook final : public ISpeculationHook, public IDraftMetrics {
 public:
     /// @brief Strategy work around the draft; an empty member keeps the fast-draft behavior.
     struct Callbacks {
@@ -66,14 +97,11 @@ public:
                                            const Sequence::Ptr& sequence,
                                            size_t max_candidates) override;
 
-    // Both getters are read on the main step thread or after it stops.
-    SDPerModelsPerfMetrics perf_metrics() const;
-    SpeculativeDecodingMetrics get_metrics() const;
-    /// @brief Starts new per-generate draft metrics; the cumulative counters below keep running.
-    void reset_perf_metrics();
-    // Cumulative since construction; the forwarder diffs them around one main step.
-    double draft_microseconds() const;
-    size_t generated_tokens() const;
+    SDPerModelsPerfMetrics perf_metrics() const override;
+    SpeculativeDecodingMetrics get_metrics() const override;
+    void reset_perf_metrics() override;
+    double draft_microseconds() const override;
+    size_t generated_tokens() const override;
 
 private:
     /// @brief Null for a request that runs on the main pipeline alone.
@@ -95,9 +123,8 @@ private:
     SDPerModelsPerfMetrics m_perf_metrics;
     SpeculativeDecodingMetrics m_metrics;
     double m_draft_microseconds = 0;
-    size_t m_generated_tokens = 0;
-    // The generated length of each request at its last step result; touched only on the main step thread.
-    std::map<uint64_t, size_t> m_generated_lens;
+    // Touched only on the main step thread.
+    detail::MainStepCounter m_step_counter;
 };
 
 }  // namespace ov::genai
