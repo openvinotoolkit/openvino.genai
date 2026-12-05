@@ -9,6 +9,7 @@
 #include "openvino/genai/speculative_decoding/perf_metrics.hpp"
 #include "speculative_decoding/continuous_batching/draft_pipeline_hook.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
+#include "speculative_decoding/continuous_batching/shared_kv_assistant_hook.hpp"
 #include "speculative_decoding/speculative_decoding_metrics.hpp"
 #include "utils.hpp"
 #include "model_desc.hpp"
@@ -27,6 +28,11 @@ inline std::mt19937::result_type proposal_rng_seed(size_t generation_seed) {
 class ContinuousBatchingPipeline::SpeculativeDecodingImpl : public ContinuousBatchingPipeline::IContinuousBatchingPipeline {
 public:
     SpeculativeDecodingImpl(const ov::genai::ModelDesc& main_model_desc, const ov::genai::ModelDesc& draft_model_desc);
+
+    /// @brief Drafts with an assistant that reads the main KV cache in place instead of running a draft pipeline.
+    static std::shared_ptr<SpeculativeDecodingImpl> create_with_shared_kv_assistant(
+        const ov::genai::ModelDesc& main_model_desc,
+        const ov::genai::ModelDesc& assistant_model_desc);
 
     GenerationHandle add_request(uint64_t request_id,
                                  const ov::Tensor& input_ids,
@@ -65,11 +71,19 @@ protected:
 
     /// @brief Runs pipelines.main in validation mode with pipelines.draft behind a DraftPipelineHook.
     SpeculativeDecodingImpl(Pipelines pipelines, DraftPipelineHook::Callbacks callbacks, bool needs_hidden_states);
+    /// @brief Runs main in validation mode with assistant_hook proposing its candidates.
+    SpeculativeDecodingImpl(std::shared_ptr<ContinuousBatchingImpl> main,
+                            std::shared_ptr<SharedKvAssistantHook> assistant_hook);
 
-    // The core main validates the candidates the draft proposes through m_draft_hook.
+    // The core main validates the candidates that m_draft_hook or m_assistant_hook proposes.
     std::shared_ptr<ContinuousBatchingImpl> m_main_pipeline;
+    // Both null with a shared-KV assistant.
     std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> m_draft_pipeline;
     std::shared_ptr<DraftPipelineHook> m_draft_hook;
+    // Null with a draft pipeline.
+    std::shared_ptr<SharedKvAssistantHook> m_assistant_hook;
+    // The draft side of the metrics, from whichever hook proposes.
+    std::shared_ptr<IDraftMetrics> m_draft_metrics;
     // Metrics
     SpeculativeDecodingMetrics m_sd_metrics;
     ov::genai::SDPerModelsPerfMetrics m_perf_metrics;
