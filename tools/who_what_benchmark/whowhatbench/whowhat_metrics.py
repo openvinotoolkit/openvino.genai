@@ -427,10 +427,11 @@ class VideoSimilarity:
 
     similarity  Cosine similarity of ViViT (google/vivit-b-16x2) embeddings, averaged over views. A view is what
                 ViViT takes: 32 consecutive frames of 224x224. The views are the fewest 32-frame clips that cover
-                all frames (spread evenly, so neighbouring clips share a few frames when the frame count is not a
-                multiple of 32), times the fewest 224x224 crops that cover the whole frame after its shorter side
-                is resized to 224, so the frame edges are scored too. Videos of fewer than 32 frames are
-                stretched to 32 by repeating frames.
+                all frames, times the fewest 224x224 crops that cover the whole frame after its shorter side is
+                resized to 224, so the frame edges are scored too. Clips and crops are spread evenly, so
+                neighbours overlap when the frame count or the resized longer side is not a multiple of 32 or
+                224. They tile without overlap on 32m (or 32m + 1, see window_starts) frames and at an aspect
+                ratio of 1:1, 2:1 or 3:1. Videos of fewer than 32 frames are stretched to 32 by repeating frames.
     SSIM        Of every frame pair, in grayscale, averaged over the frames.
     LPIPS       Of every frame pair (AlexNet), averaged over the frames.
     tLPIPS      LPIPS between the frame-to-frame differences of the two videos, i.e. of their motion, averaged
@@ -467,7 +468,16 @@ class VideoSimilarity:
 
     @staticmethod
     def window_starts(length: int, window: int) -> list[int]:
-        """Starts of the fewest windows of size `window` that cover `length`, spread evenly over it."""
+        """Starts of the fewest windows of size `window` that cover `length`, spread evenly over it.
+
+        A single last frame (or pixel) left over by whole windows is dropped rather than given a window of its own:
+        LTX videos have 8k + 1 frames, and 32m + 1 frames take m clips without overlap before the last frame,
+        while covering it too would need m + 1 clips that share 31 frames. For LTX, the last frame is one of the
+        8 frames of the last latent frame, and the other 7 stay in view; the first frame is the only one of the
+        first latent frame, which its causal VAE encodes on its own.
+        """
+        if length > window and length % window == 1:
+            length -= 1
         count = -(-length // window)
         return np.linspace(0, length - window, count).round().astype(int).tolist()
 

@@ -3,7 +3,9 @@
 
 """Offline tests for the text-to-video similarity metrics and generation options: no model download, tiny videos."""
 
+import json
 import logging
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -12,7 +14,13 @@ import torch
 from diffusers.utils import export_to_video
 from transformers import VivitImageProcessor
 from whowhatbench import text2video_evaluator
-from whowhatbench.text2video_evaluator import Text2VideoEvaluator, ltx2_distilled_gen_video_fn
+from whowhatbench.model_loaders import GenAIModelWrapper
+from whowhatbench.text2video_evaluator import (
+    LTX2_5_PROMPTS_FILE,
+    Text2VideoEvaluator,
+    is_ltx2_5_pipeline,
+    ltx2_distilled_gen_video_fn,
+)
 from whowhatbench.whowhat_metrics import VideoSimilarity
 
 SSIM_KEY = "SSIM (higher is better, 1.0 best)"
@@ -124,25 +132,31 @@ def test_window_starts_cover_the_whole_length():
     assert VideoSimilarity.window_starts(64, 32) == [0, 32]
     assert VideoSimilarity.window_starts(121, 32) == [0, 30, 59, 89]  # LTX-2: 121 frames
     assert VideoSimilarity.window_starts(395, 224) == [0, 171]  # 960x544 with the shorter side resized to 224
-    for length, window in [(33, 32), (121, 32), (257, 32), (395, 224), (700, 224)]:
+    assert VideoSimilarity.window_starts(448, 224) == [0, 224]  # 1024x512: 2 crops without overlap
+    # 32m + 1 frames (LTX: 8k + 1): m clips before the last frame, not m + 1 clips that share 31 frames
+    assert VideoSimilarity.window_starts(33, 32) == [0]
+    assert VideoSimilarity.window_starts(129, 32) == [0, 32, 64, 96]
+    for length, window in [(33, 32), (41, 32), (121, 32), (129, 32), (257, 32), (395, 224), (449, 224), (700, 224)]:
         starts = VideoSimilarity.window_starts(length, window)
         covered = np.zeros(length, dtype=bool)
         for start in starts:
             covered[start : start + window] = True
-        assert covered.all() and starts[-1] + window == length
-        assert len(starts) == -(-length // window)
+        end = length - int(length % window == 1)  # a single last frame left over is dropped
+        assert covered[:end].all() and starts[0] == 0 and starts[-1] + window == end
+        assert len(starts) == -(-end // window)
 
 
 @pytest.mark.parametrize(
-    ("frames", "height", "width", "num_views"),
+    ("frames", "height", "width", "num_views", "end_frame"),
     [
-        (41, 32, 56, 2 * 2),  # 2 clips x 2 crops: the frame is 224x392 after resizing
-        (9, 32, 56, 1 * 2),  # stretched to 32 frames: 1 clip
-        (32, 48, 48, 1 * 1),  # square: 1 crop
-        (32, 56, 32, 1 * 2),  # portrait: the crops run down the frame
+        (41, 32, 56, 2 * 2, 41),  # 2 clips x 2 crops: the frame is 224x392 after resizing
+        (33, 32, 64, 1 * 2, 32),  # 32 + 1 frames: 1 clip before the last frame; 2:1: 2 crops without overlap
+        (9, 32, 56, 1 * 2, 32),  # stretched to 32 frames: 1 clip
+        (32, 48, 48, 1 * 1, 32),  # square: 1 crop
+        (32, 56, 32, 1 * 2, 32),  # portrait: the crops run down the frame
     ],
 )
-def test_vivit_views_cover_all_frames_and_the_whole_frame(tmp_path, frames, height, width, num_views):
+def test_vivit_views_cover_all_frames_and_the_whole_frame(tmp_path, frames, height, width, num_views, end_frame):
     similarity = VideoSimilarity.__new__(VideoSimilarity)
     similarity.embeds_model_frame_num = 32
     similarity.processor = VivitImageProcessor()  # the defaults of google/vivit-b-16x2: 224x224 crops, no download
@@ -152,12 +166,13 @@ def test_vivit_views_cover_all_frames_and_the_whole_frame(tmp_path, frames, heig
 
     assert views.shape == (num_views, 32, 3, 224, 224)
     # the views start at the top left corner of the first frame and end at the bottom right corner of the last one
+    # (of the frame before it, when a single last frame is left over)
     full = similarity.processor(list(video), size={"shortest_edge": 224}, do_center_crop=False, return_tensors="pt")
     full = full["pixel_values"][0]
     if frames < 32:
         full = full[np.linspace(0, frames - 1, 32).astype(int)]
     assert torch.equal(views[0], full[:32, :, :224, :224])
-    assert torch.equal(views[-1], full[-32:, :, -224:, -224:])
+    assert torch.equal(views[-1], full[end_frame - 32 : end_frame, :, -224:, -224:])
 
 
 def test_temporal_lpips_normalizes_by_the_largest_difference_of_each_video():
@@ -186,30 +201,123 @@ def test_temporal_lpips_normalizes_by_the_largest_difference_of_each_video():
     assert all(not diff.any() for pair in pairs[4:] for diff in pair)  # no motion: zeros, not NaN
 
 
-def test_evaluator_resolution_replaces_prompt_sizes(tmp_path, monkeypatch):
-    monkeypatch.setattr(text2video_evaluator, "VideoSimilarity", lambda: None)  # no ViViT/LPIPS download
+class _Pipeline:
+    """A text-to-video pipeline stand-in with a transformer config: records its calls, returns black frames."""
+
+    def __init__(self, transformer_config):
+        self.transformer = SimpleNamespace(config=transformer_config)
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        frame = np.zeros((kwargs["height"], kwargs["width"], 3), dtype=np.uint8)
+        return SimpleNamespace(frames=[[frame] * kwargs["num_frames"]])
+
+
+@pytest.fixture
+def offline_evaluator(monkeypatch):
+    """Text2VideoEvaluator without ViViT/LPIPS downloads and without writing the videos."""
+    monkeypatch.setattr(text2video_evaluator, "VideoSimilarity", lambda: None)
+    monkeypatch.setattr(text2video_evaluator, "export_to_video", lambda frames, path, fps: None)
+
+
+def test_is_ltx2_5_pipeline(tmp_path):
+    assert is_ltx2_5_pipeline(_Pipeline({"use_keyframes_abs_pos_embedding": True}))
+    assert not is_ltx2_5_pipeline(_Pipeline({"use_keyframes_abs_pos_embedding": False}))
+    assert not is_ltx2_5_pipeline(_Pipeline({}))  # LTX-Video, LTX-2.0/2.3
+    assert not is_ltx2_5_pipeline(object())
+    # GenAI: the transformer config is read from the model directory
+    (tmp_path / "transformer").mkdir()
+    (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "LTX2Pipeline"}))
+    (tmp_path / "transformer" / "config.json").write_text(json.dumps({"use_keyframes_abs_pos_embedding": True}))
+    assert is_ltx2_5_pipeline(GenAIModelWrapper(object(), str(tmp_path), "text-to-video"))
+
+
+def test_ltx2_5_pipeline_is_sampled_with_the_distilled_recipe_and_its_prompts(tmp_path, offline_evaluator):
+    utils = pytest.importorskip("diffusers.pipelines.ltx2.utils")
+    model = _Pipeline({"use_keyframes_abs_pos_embedding": True})
+
+    evaluator = Text2VideoEvaluator(base_model=model, gt_data=str(tmp_path / "gt.csv"), num_samples=2)
+
+    prompts = evaluator.collect_default_data(LTX2_5_PROMPTS_FILE)[:2]
+    assert [call["prompt"] for call in model.calls] == [row["prompt"] for row in prompts]
+    for call in model.calls:
+        assert (call["width"], call["height"], call["num_frames"]) == (1024, 512, 129)
+        assert call["sigmas"] == list(utils.DISTILLED_SIGMA_VALUES) and call["guidance_scale"] == 1.0
+        assert "negative_prompt" not in call and "num_inference_steps" not in call
+    assert evaluator.gt_data.columns.tolist() == ["prompt", "width", "height", "num_frames", "videos"]
+    assert evaluator.gt_data["num_frames"].tolist() == [129, 129]
+
+
+@pytest.mark.parametrize("transformer_config", [{}, {"use_keyframes_abs_pos_embedding": False}])
+def test_other_pipelines_keep_the_default_recipe_and_prompts(tmp_path, offline_evaluator, transformer_config):
+    model = _Pipeline(transformer_config)
+
+    evaluator = Text2VideoEvaluator(base_model=model, gt_data=str(tmp_path / "gt.csv"), num_samples=3)
+
+    prompts = evaluator.collect_default_data()[:3]  # different sizes: 256x128, 256x256, 704x480
+    assert [
+        (call["prompt"], call["width"], call["height"], call["num_frames"], call["num_inference_steps"])
+        for call in model.calls
+    ] == [(row["prompt"], row["width"], row["height"], 33, 25) for row in prompts]
+    assert all(
+        "sigmas" not in call and call["negative_prompt"] == prompts[0]["negative_prompt"] for call in model.calls
+    )
+    assert evaluator.gt_data.columns.tolist() == [
+        "prompt",
+        "negative_prompt",
+        "width",
+        "height",
+        "guidance_scale",
+        "videos",
+    ]
+
+
+@pytest.mark.parametrize(("num_frames", "expected"), [(None, [9, 17]), (5, [5, 5])])
+def test_evaluator_reads_the_frame_count_of_each_prompt(tmp_path, offline_evaluator, num_frames, expected):
     calls = []
 
-    def gen_video_fn(model, prompt, negative_prompt, width, height, num_frames, guidance_scale, **kwargs):
-        calls.append((prompt, negative_prompt, width, height, guidance_scale))
-        return [np.zeros((height, width, 3), dtype=np.uint8)] * num_frames
+    def gen_video_fn(model, prompt, width, height, num_frames, **kwargs):
+        calls.append((prompt, width, height, num_frames))
+        return []
 
     evaluator = Text2VideoEvaluator(
         base_model=object(),
         gt_data=str(tmp_path / "gt.csv"),
-        num_samples=3,  # the built-in prompts have different sizes: 256x128, 256x256, 704x480
-        num_frames=3,
+        test_data={"prompt": ["a", "b"], "width": [64, 96], "height": [32, 32], "num_frames": [9, 17]},
+        num_frames=num_frames,  # an explicit frame count replaces the one of each prompt
         gen_video_fn=gen_video_fn,
-        resolution=(64, 96),  # (height, width)
     )
 
-    prompts = pd.DataFrame(evaluator.collect_default_data()).iloc[:3]
-    # only the size changes; the other columns are still read from the prompts
-    assert calls == [
-        (row.prompt, row.negative_prompt, 96, 64, row.guidance_scale) for row in prompts.itertuples(index=False)
-    ]
-    assert evaluator.gt_data["width"].tolist() == [96] * 3 and evaluator.gt_data["height"].tolist() == [64] * 3
-    assert VideoSimilarity.load_video_frames(evaluator.gt_data["videos"][0]).shape == (3, 64, 96, 3)
+    assert calls == [("a", 64, 32, expected[0]), ("b", 96, 32, expected[1])]
+    assert evaluator.gt_data["num_frames"].tolist() == expected
+
+
+def test_ltx2_5_is_rejected_with_genai(tmp_path, offline_evaluator):
+    with pytest.raises(ValueError, match="GenAI Text2VideoPipeline does not take"):
+        Text2VideoEvaluator(
+            base_model=_Pipeline({"use_keyframes_abs_pos_embedding": True}),
+            gt_data=str(tmp_path / "gt.csv"),
+            is_genai=True,
+            gen_video_fn=lambda *args, **kwargs: [],
+        )
+
+
+def test_ltx2_5_prompts_tile_the_vivit_views_without_overlap():
+    evaluator = Text2VideoEvaluator.__new__(Text2VideoEvaluator)
+    prompts = evaluator.collect_default_data(LTX2_5_PROMPTS_FILE)
+    assert [row["prompt"] for row in prompts] == [row["prompt"] for row in evaluator.collect_default_data()]
+    processor = VivitImageProcessor()
+    for row in prompts:
+        # sizes and frame counts that LTX generates as they are
+        assert row["width"] % 32 == 0 and row["height"] % 32 == 0 and (row["num_frames"] - 1) % 8 == 0
+        frame = np.zeros((row["height"], row["width"], 3), dtype=np.uint8)
+        pixels = processor([frame], size={"shortest_edge": 224}, do_center_crop=False, return_tensors="pt")
+        height, width = pixels["pixel_values"].shape[-2:]
+        for length, window in [(row["num_frames"], 32), (height, 224), (width, 224)]:
+            starts = VideoSimilarity.window_starts(length, window)
+            # back-to-back windows from the start, which leave out at most the single last frame
+            assert starts == list(range(0, len(starts) * window, window)) and length - len(starts) * window in (0, 1)
 
 
 def test_ltx2_distilled_gen_video_fn_passes_the_recipe_only():
@@ -227,9 +335,9 @@ def test_ltx2_distilled_gen_video_fn_passes_the_recipe_only():
         prompt="a cat",
         negative_prompt="worst quality",
         num_inference_steps=25,
-        width=960,
-        height=544,
-        num_frames=121,
+        width=1024,
+        height=512,
+        num_frames=129,
         frame_rate=25,
         guidance_scale=3,
         guidance_rescale=0,
@@ -241,9 +349,9 @@ def test_ltx2_distilled_gen_video_fn_passes_the_recipe_only():
     assert calls == [
         {
             "prompt": "a cat",
-            "width": 960,
-            "height": 544,
-            "num_frames": 121,
+            "width": 1024,
+            "height": 512,
+            "num_frames": 129,
             "frame_rate": 25.0,
             "generator": generator,
             "sigmas": list(utils.DISTILLED_SIGMA_VALUES),
