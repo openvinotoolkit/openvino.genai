@@ -16,8 +16,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
     const GenerationConfig& generation_config,
     const SchedulerConfig& scheduler_config,
     const std::string& device,
-    const ov::AnyMap& plugin_config,
-    bool is_validation_mode_enabled) {
+    const ov::AnyMap& plugin_config) {
     m_tokenizer = tokenizer;
     m_generation_config = generation_config;
     if (m_generation_config.assistant_confidence_threshold == 0.f) {
@@ -25,9 +24,8 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
             m_generation_config.num_assistant_tokens = default_num_assistant_tokens;
         }
     }
-    m_is_validation_mode_enabled = is_validation_mode_enabled;
     initialize_pipeline(model, scheduler_config, device, plugin_config);
-    m_sampler->set_collect_draft_proposals(!is_validation_mode_enabled);
+    m_sampler->set_collect_draft_proposals(true);
 }
 
 ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::ContinuousBatchingForSpeculativeDecodingImpl(
@@ -37,15 +35,13 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
     const GenerationConfig& generation_config,
     const SchedulerConfig& scheduler_config,
     const std::string& device,
-    const ov::AnyMap& plugin_config,
-    bool is_validation_mode_enabled)
+    const ov::AnyMap& plugin_config)
     : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                    tokenizer,
                                                    generation_config,
                                                    scheduler_config,
                                                    device,
-                                                   plugin_config,
-                                                   is_validation_mode_enabled) {
+                                                   plugin_config) {
     m_inputs_embedder = inputs_embedder;
     // Note: set_inputs_embedder also sets the embedding model internally.
     m_model_runner->set_inputs_embedder(inputs_embedder);
@@ -89,7 +85,6 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::get_ge
             result.insert({request_id, {{}} });
         }
         auto& generated_request = result[request_id];
-        auto num_processed_tokens = request->get_num_processed_tokens();
         const bool is_tree_search = request->get_sampling_parameters().is_tree_search();
         for (const auto& sequence : request->get_running_sequences()) {
             const auto& sequence_id = sequence->get_grouped_id();
@@ -98,16 +93,13 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::get_ge
             if (is_tree_search) {
                 tree_metadata_snapshot = std::make_shared<const TreeMetaData>(sequence->get_tree_metadata());
             }
-            // Only Eagle3 and DFlash main models (validation stage) report processed token count for draft alignment.
-            if (!((eagle_mode_enabled || dflash_mode_enabled) && m_is_validation_mode_enabled)) {
-                num_processed_tokens = 0;
-            }
+            // The processed token count is a main-model value; the draft publishes none.
             // Publish an initialized empty tensor for unscheduled sequences.
             const ov::Tensor hidden_state = sequence->get_hidden_state();
             generated_request.insert({{sequence_id,
                                        {sequence->get_generated_ids(),
                                         sequence->get_generated_log_probs(),
-                                        num_processed_tokens,
+                                        0,
                                         hidden_state ? hidden_state : ov::Tensor(ov::element::f32, ov::Shape{0, 1, 0}),
                                         std::move(tree_metadata_snapshot),
                                         sequence->get_draft_proposals()}}});
@@ -258,7 +250,6 @@ insert_tokens_to_sequence(Sequence::Ptr& sequence,
                           const std::vector<int64_t>& token_ids,
                           const std::vector<float>& token_log_probs,
                           LogitProcessor& logit_processor,
-                          bool is_update_sampler,
                           const std::vector<DraftProposalPtr>& draft_proposals) {
     size_t generated_len = sequence->get_generated_len(), candidate_len = token_ids.size();
     OPENVINO_ASSERT(generated_len <= candidate_len);
@@ -267,9 +258,7 @@ insert_tokens_to_sequence(Sequence::Ptr& sequence,
         if (!draft_proposals.empty()) {
             attach_draft_proposal(sequence, draft_proposals[i]);
         }
-        if (is_update_sampler) {
-            logit_processor.register_new_generated_token(token_ids[i]);
-        }
+        logit_processor.register_new_generated_token(token_ids[i]);
     }
     return (candidate_len - generated_len);
 }
@@ -283,7 +272,6 @@ init_request(
     SequenceGroup::Ptr request,
     const GeneratedSequences& candidates,
     LogitProcessor& logit_processor,
-    bool is_update_logit_processor,
     bool is_init_all_sequences_in_request) {
     OPENVINO_ASSERT(request->get_sampling_parameters().is_assisting_generation(),
                     "Speculative decoding should have initialized options `assistant_confidence_threshold` xor `num_assistant_tokens` in `GenerationConfig`.");
@@ -321,10 +309,8 @@ init_request(
             if (!candidate_sequence.second.draft_proposals.empty()) {
                 attach_draft_proposal(sequence, candidate_sequence.second.draft_proposals[i]);
             }
-            if (is_update_logit_processor) {
-                logit_processor.register_new_generated_token(token_ids[i]);
-                logit_processor.update_generated_len(sequence->get_generated_len());
-            }
+            logit_processor.register_new_generated_token(token_ids[i]);
+            logit_processor.update_generated_len(sequence->get_generated_len());
         }
 
         if (!is_init_all_sequences_in_request) {
@@ -348,7 +334,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::init_r
         UpdateRequestResult result;
         m_sampler->create_logit_processor(request_id, request->get_sampling_parameters(), request->get_prompt_ids());
         auto& logit_processor = m_sampler->get_logit_processor(request_id);
-        result.inserted_tokens_cnt = detail::init_request(request, candidates, logit_processor, true, true);
+        result.inserted_tokens_cnt = detail::init_request(request, candidates, logit_processor, true);
         request->set_num_validated_tokens(result.inserted_tokens_cnt);
         return result;
     }
@@ -357,30 +343,28 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::init_r
 
 UpdateRequestResult
 ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_request(uint64_t request_id,
-                                                                                         const GeneratedSequences& candidates,
-                                                                                         bool is_update_logit_processor) {
+                                                                                         const GeneratedSequences& candidates) {
     for (auto& request : m_requests) {
         if (request_id != request->get_request_id()) {
             continue;
         }
-        if (dflash_mode_enabled && !m_is_validation_mode_enabled) {
-            return update_dflash_draft_request(request, candidates, is_update_logit_processor);
+        if (dflash_mode_enabled) {
+            return update_dflash_draft_request(request, candidates);
         }
         if (eagle_mode_enabled) {
-            return update_eagle3_request(request, candidates, is_update_logit_processor);
+            return update_eagle3_request(request, candidates);
         }
         if (mtp_mode_enabled) {
-            return update_mtp_request(request, candidates, is_update_logit_processor);
+            return update_mtp_request(request, candidates);
         }
-        return update_fast_draft_request(request, candidates, is_update_logit_processor);
+        return update_fast_draft_request(request, candidates);
     }
     return {0, 0};
 }
 
 UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_fast_draft_request(
     const SequenceGroup::Ptr& request,
-    const GeneratedSequences& candidates,
-    bool is_update_logit_processor) {
+    const GeneratedSequences& candidates) {
     UpdateRequestResult result{0, 0};
     const uint64_t request_id = request->get_request_id();
     std::vector<Sequence::Ptr> running_sequences = request->get_running_sequences();
@@ -390,7 +374,7 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
         m_sampler->create_logit_processor(request_id, request->get_sampling_parameters(), request->get_prompt_ids());
         auto& logit_processor = m_sampler->get_logit_processor(request_id);
         result.inserted_tokens_cnt =
-            detail::init_request(request, candidates, logit_processor, is_update_logit_processor);
+            detail::init_request(request, candidates, logit_processor);
         min_generated_tokens = result.inserted_tokens_cnt;
         running_sequences = request->get_running_sequences();
         min_candidate_len = result.inserted_tokens_cnt;
@@ -398,10 +382,8 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
         // update existing sequences by the candidates
         auto& logit_processor = m_sampler->get_logit_processor(request_id);
         // in tree search case, we only consider the prefix with the same token ids and same positions as valid prefix
-        auto need_prefix_adjustment =
-            request->get_sampling_parameters().is_tree_search() && !m_is_validation_mode_enabled;
-        std::tie(min_generated_tokens, min_candidate_len) =
-            detail::get_prefix_len(running_sequences, candidates, need_prefix_adjustment);
+        std::tie(min_generated_tokens, min_candidate_len) = detail::get_prefix_len(
+            running_sequences, candidates, request->get_sampling_parameters().is_tree_search());
 
         for (auto& running_sequence : running_sequences) {
             const GeneratedSequence* candidate_ptr = detail::find_candidate_for(running_sequence, candidates);
@@ -421,24 +403,13 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
                                                                            candidate_token_ids,
                                                                            candidate_token_log_probs,
                                                                            logit_processor,
-                                                                           is_update_logit_processor,
                                                                            candidate_sequence.draft_proposals);
-            if (candidate_sequence.tree_metadata && m_is_validation_mode_enabled && result.inserted_tokens_cnt > 0) {
-                TreeMetaData merged = *candidate_sequence.tree_metadata;
-                merged.validated_indices = running_sequence->get_tree_metadata().validated_indices;
-                running_sequence->set_tree_metadata(std::move(merged));
-            }
-            if (is_update_logit_processor) {
-                // Main-model synchronization commits every retained draft
-                // token; proposal distributions are only needed until then.
-                running_sequence->clear_draft_proposals();
-            }
+            // Main-model synchronization commits every retained draft
+            // token; proposal distributions are only needed until then.
+            running_sequence->clear_draft_proposals();
         }
-        // we should update a logit processor just for draft model to generate the same tokens
-        // logit processors of main model will be updated in sampler while validation mode
-        if (is_update_logit_processor) {
-            logit_processor.update_generated_len(min_candidate_len);
-        }
+        // the draft logit processor follows the main model's tokens, so the draft generates the same tokens
+        logit_processor.update_generated_len(min_candidate_len);
     }
 
     // update request context information to provide correct scheduling phase
@@ -467,16 +438,11 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     // 2. When `main_model` does not generate a new token, which usually happens when processing a portion of prompt (we can
     //    slice prompt into chunks when dynamic_split_fuse is enabled),
     //    in this case, `draft_model` can also begin processing the same portion of prompt.
-    if (!m_is_validation_mode_enabled) {
-        bool pause_gen_status = false;
-        generated_len -= result.removed_tokens_cnt;
-        generated_len += result.inserted_tokens_cnt;
-        const bool has_generation_started = generated_len != 0 || min_candidate_len != 0;
-        if (generated_len >= max_new_tokens - 1 || (has_generation_started && result.inserted_tokens_cnt == 0)) {
-            pause_gen_status = true;
-        }
-        request->pause_generation(pause_gen_status);
-    }
+    generated_len -= result.removed_tokens_cnt;
+    generated_len += result.inserted_tokens_cnt;
+    const bool has_generation_started = generated_len != 0 || min_candidate_len != 0;
+    request->pause_generation(generated_len >= max_new_tokens - 1 ||
+                              (has_generation_started && result.inserted_tokens_cnt == 0));
     return result;
 }
 
@@ -487,22 +453,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::u
     if (num_tokens_needs_kv_update >= 0) {
         // Generation stage: use KV update count
         request->set_num_validated_tokens(num_tokens_needs_kv_update);
-    } else if (m_is_validation_mode_enabled) {
-        // Validation stage: the candidates of a window the main model has not run yet stay in the window
-        const uint64_t request_id = request->get_request_id();
-        const size_t num_pending_candidates = request->get_num_tokens_to_validate();
-        OPENVINO_ASSERT(result.removed_tokens_cnt <= num_pending_candidates,
-                        "Request ", request_id, ": the draft model dropped ", result.removed_tokens_cnt,
-                        " tokens, more than the ", num_pending_candidates,
-                        " candidates the main model has not validated");
-        OPENVINO_ASSERT(num_pending_candidates == 0 || result.inserted_tokens_cnt <= result.removed_tokens_cnt,
-                        "Request ",
-                        request_id,
-                        ": the draft model added ",
-                        result.inserted_tokens_cnt - result.removed_tokens_cnt,
-                        " candidates to a validation window the main model has not run");
-        request->set_num_validated_tokens(num_pending_candidates - result.removed_tokens_cnt +
-                                          result.inserted_tokens_cnt);
     } else if (result.inserted_tokens_cnt > 0 && result.removed_tokens_cnt == 0) {
         // All inserted tokens were accepted
         request->set_num_validated_tokens(result.inserted_tokens_cnt);
@@ -513,7 +463,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::r
     const SequenceGroup::Ptr& request,
     const std::vector<Sequence::Ptr>& running_sequences,
     size_t num_processed_tokens) {
-    if (!m_is_validation_mode_enabled && m_scheduler && m_scheduler->has_linear_attention_cache() &&
+    if (m_scheduler && m_scheduler->has_linear_attention_cache() &&
         request->get_num_processed_tokens() < num_processed_tokens) {
         const size_t accepted_endpoint = request->get_num_processed_tokens();
         for (const auto& sequence : running_sequences) {
@@ -570,47 +520,6 @@ size_t ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl:
     return m_batch_size;
 }
 
-bool ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::rewind_awaiting_request_prefix(
-    uint64_t request_id,
-    size_t processed_tokens) {
-    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-
-    for (auto& request : m_awaiting_requests) {
-        if (request->get_request_id() != request_id) {
-            continue;
-        }
-
-        const size_t current_processed_tokens = request->get_num_processed_tokens();
-        OPENVINO_ASSERT(processed_tokens <= current_processed_tokens,
-                        "Cannot rewind awaiting request forward, request_id=",
-                        request_id,
-                        ", current_processed_tokens=",
-                        current_processed_tokens,
-                        ", target_processed_tokens=",
-                        processed_tokens);
-        if (processed_tokens < current_processed_tokens) {
-            request->update_processed_tokens_num(processed_tokens);
-            std::vector<SequenceGroup::Ptr> requests_to_cleanup{request};
-            m_scheduler->clean_empty_blocks(requests_to_cleanup);
-        }
-        return true;
-    }
-
-    return false;
-}
-
-void
-ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::pull_awaiting_requests(bool is_pause_request) {
-    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-    if (is_pause_request) {
-        for (auto& awaiting_request : m_awaiting_requests) {
-            awaiting_request->pause_generation(true);
-        }
-    }
-    m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.end());
-    m_awaiting_requests.clear();
-}
-
 void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::pull_awaiting_request(
     uint64_t request_id) {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
@@ -629,7 +538,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::p
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::multistep() {
-    if (dflash_mode_enabled && !m_is_validation_mode_enabled) {
+    if (dflash_mode_enabled) {
         dflash_draft_multistep();
         return;
     }

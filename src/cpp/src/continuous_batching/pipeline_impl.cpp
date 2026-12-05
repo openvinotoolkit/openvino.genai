@@ -709,7 +709,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reserve_linear_attenti
     for (const auto& sequence_group : m_requests) {
         const auto& params = sequence_group->get_sampling_parameters();
         num_live_sequences += sequence_group->num_running_seqs();
-        if (m_speculation_hook || params.is_assisting_generation()) {
+        if (m_speculation_hook) {
             max_num_assistant_tokens = std::max(max_num_assistant_tokens, params.num_assistant_tokens.value_or(0));
             num_verifying_sequences += sequence_group->num_running_seqs();
         }
@@ -943,7 +943,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::step() {
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     static ManualTimer step_timer("step()");
     step_timer.start();
-    m_validated_windows.clear();
 
     _pull_awaiting_requests();
     _validate_linear_verifier_constraints();
@@ -1085,7 +1084,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         m_pipeline_metrics.sampling_duration =
             PerfMetrics::get_microsec(std::chrono::steady_clock::now() - sample_start);
         m_batch_size = sampler_output.num_generated_tokens;
-        m_validated_windows = sampler_output.validated_windows;
         timer.end();
     }
 
@@ -1137,7 +1135,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     if (m_speculation_hook) {
         static ManualTimer speculation_timer("speculation hook");
         speculation_timer.start();
-        _report_step_results(scheduler_output);
+        _report_step_results(scheduler_output, sampler_output.validated_windows);
         _append_proposed_candidates(scheduler_output);
         speculation_timer.end();
     }
@@ -1212,7 +1210,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(st
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_step_results(
-    const ContinuousBatchingScheduler::Output& scheduler_output) {
+    const ContinuousBatchingScheduler::Output& scheduler_output,
+    const std::unordered_map<uint64_t, SamplerOutput::ValidatedWindow>& validated_windows) {
     const auto& scheduled = scheduler_output.m_scheduled_sequence_groups_ids;
     for (size_t forward_index = 0; forward_index < scheduled.size(); ++forward_index) {
         const SequenceGroup::Ptr& request = m_requests.at(scheduled[forward_index]);
@@ -1222,8 +1221,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_step_results(
         }
         SpeculationStepResult result;
         result.forward_index = forward_index;
-        const auto window = m_validated_windows.find(request->get_request_id());
-        if (window != m_validated_windows.end()) {
+        const auto window = validated_windows.find(request->get_request_id());
+        if (window != validated_windows.end()) {
             result.window = window->second;
         }
         result.num_processed_tokens = request->get_num_processed_tokens();

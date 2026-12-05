@@ -643,9 +643,9 @@ protected:
 
     ov::genai::SequenceGroup::Ptr start_with_block(DraftInstance& draft, const ov::genai::GenerationConfig& config) {
         auto group = draft.add(0, {0, 1, 2, 3, 4, 5, 6, 7}, config);
-        draft.update_request(0, target_step({7}, 8, make_hidden_rows(8, 0.0f)), true);
+        draft.update_request(0, target_step({7}, 8, make_hidden_rows(8, 0.0f)));
         draft.finish_window(group, {});
-        draft.update_request(0, target_step({7, 17}, 9, make_hidden_rows(1, 50.0f)), true);
+        draft.update_request(0, target_step({7, 17}, 9, make_hidden_rows(1, 50.0f)));
         return group;
     }
 
@@ -690,7 +690,7 @@ TEST_F(DFlashCBPipelineTest, PrefillChunkOffersOnlyTheExportedRows) {
     DraftInstance draft;
     auto group = draft.add(0, {0, 1, 2, 3, 4, 5, 6, 7}, 3);
 
-    auto result = draft.update_request(0, target_step({}, 4, make_hidden_rows(4, 0.0f)), true);
+    auto result = draft.update_request(0, target_step({}, 4, make_hidden_rows(4, 0.0f)));
 
     ASSERT_EQ(result.inserted_tokens_cnt, 0);
     ASSERT_EQ(result.removed_tokens_cnt, 0);
@@ -707,7 +707,7 @@ TEST_F(DFlashCBPipelineTest, WindowStartingInThePromptHasNoBlock) {
     auto group = draft.add(0, {0, 1, 2, 3, 4, 5, 6, 7}, 3);
 
     // the target processed the whole prompt and sampled 7
-    draft.update_request(0, target_step({7}, 8, make_hidden_rows(8, 0.0f)), true);
+    draft.update_request(0, target_step({7}, 8, make_hidden_rows(8, 0.0f)));
 
     // the window carries only the prompt rows, so it is scheduled in the prompt phase like any prefill chunk
     ASSERT_EQ(generated(group), (std::vector<int64_t>{7}));
@@ -735,12 +735,12 @@ TEST_F(DFlashCBPipelineTest, DynamicSplitFuseDraftsTheFirstBlockWithTheLastPromp
     draft.use_dynamic_split_fuse();
     auto group = draft.add(0, {0, 1, 2, 3, 4, 5, 6, 7}, 3);
     // the target ran the first prompt chunk, which has no block
-    draft.update_request(0, target_step({}, 4, make_hidden_rows(4, 0.0f)), true);
+    draft.update_request(0, target_step({}, 4, make_hidden_rows(4, 0.0f)));
     ASSERT_EQ(draft.window(group).block_rows, 0);
     draft.finish_window(group, {});
 
     // the second chunk ended the prompt and the target sampled 7
-    draft.update_request(0, target_step({7}, 8, make_hidden_rows(4, 4.0f)), true);
+    draft.update_request(0, target_step({7}, 8, make_hidden_rows(4, 4.0f)));
 
     ASSERT_EQ(generated(group), (std::vector<int64_t>{7, MASK_TOKEN, MASK_TOKEN, MASK_TOKEN}));
     ASSERT_EQ(draft.window(group).committed_rows, 4);
@@ -767,7 +767,7 @@ TEST_F(DFlashCBPipelineTest, PartialRejectionKeepsAcceptedRowsAndRewindsTheBlock
     // the target accepted 20, rejected 21 and corrected it to 30; it exported rows for [17, 20, 21, 22]
     auto target = target_step({7, 17, 20, 30}, 11, make_hidden_rows(4, 100.0f));
     target.at(0).hidden_states_first_position = 9;
-    auto result = draft.update_request(0, target, true);
+    auto result = draft.update_request(0, target);
 
     ASSERT_EQ(result.removed_tokens_cnt, 2);
     ASSERT_EQ(result.inserted_tokens_cnt, 1);
@@ -785,7 +785,7 @@ TEST_F(DFlashCBPipelineTest, FullAcceptanceTakesAllValidatedRows) {
     draft.finish_window(group, {20, 21, 22});
 
     auto result =
-        draft.update_request(0, target_step({7, 17, 20, 21, 22, 23}, 13, make_hidden_rows(4, 100.0f)), true);
+        draft.update_request(0, target_step({7, 17, 20, 21, 22, 23}, 13, make_hidden_rows(4, 100.0f)));
 
     ASSERT_EQ(result.removed_tokens_cnt, 0);
     ASSERT_EQ(result.inserted_tokens_cnt, 1);
@@ -798,7 +798,7 @@ TEST_F(DFlashCBPipelineTest, FullRejectionTakesOnlyTheSeedRow) {
     auto group = start_with_block(draft);
     draft.finish_window(group, {20, 21, 22});
 
-    auto result = draft.update_request(0, target_step({7, 17, 30}, 10, make_hidden_rows(4, 100.0f)), true);
+    auto result = draft.update_request(0, target_step({7, 17, 30}, 10, make_hidden_rows(4, 100.0f)));
 
     ASSERT_EQ(result.removed_tokens_cnt, 3);
     ASSERT_EQ(generated(group), (std::vector<int64_t>{7, 17, 30, MASK_TOKEN, MASK_TOKEN, MASK_TOKEN}));
@@ -829,7 +829,7 @@ TEST_F(DFlashCBPipelineTest, DeferredTargetPublishesNoNewRows) {
     draft.finish_window(group, {20, 21, 22});
 
     // the target did not run the request: it still reports 9 processed positions and stale rows
-    auto result = draft.update_request(0, target_step({7, 17, 20, 21, 22}, 9, make_hidden_rows(8, 0.0f)), true);
+    auto result = draft.update_request(0, target_step({7, 17, 20, 21, 22}, 9, make_hidden_rows(8, 0.0f)));
 
     ASSERT_EQ(result.removed_tokens_cnt, 0);
     ASSERT_FALSE(draft.has_window(group));
@@ -842,12 +842,12 @@ TEST_F(DFlashCBPipelineTest, TargetRecomputeReusesTheCommittedRows) {
     draft.finish_window(group, {20, 21, 22});
 
     // the target was preempted and recomputed positions [0, 4) before validating the candidates
-    draft.update_request(0, target_step({7, 17, 20, 21, 22}, 4, make_hidden_rows(4, 0.0f)), true);
+    draft.update_request(0, target_step({7, 17, 20, 21, 22}, 4, make_hidden_rows(4, 0.0f)));
     ASSERT_FALSE(draft.has_window(group));
     ASSERT_EQ(group->get_num_processed_tokens(), 9);
 
     // it recomputed [4, 11) and validated the candidates: 20 accepted, 21 corrected to 30
-    draft.update_request(0, target_step({7, 17, 20, 30}, 11, make_hidden_rows(7, 100.0f)), true);
+    draft.update_request(0, target_step({7, 17, 20, 30}, 11, make_hidden_rows(7, 100.0f)));
     ASSERT_EQ(draft.window(group).committed_rows, 9);
     ASSERT_EQ(draft.window(group).context_rows, 2);
 }
@@ -858,7 +858,7 @@ TEST_F(DFlashCBPipelineTest, MissedWindowLeavesTheRequestToTheTarget) {
     draft.drop_window(group);
 
     // the target generated 30 alone and exported only the seed row; the row of 7 is gone
-    auto result = draft.update_request(0, target_step({7, 17, 30}, 10, make_hidden_rows(1, 100.0f)), true);
+    auto result = draft.update_request(0, target_step({7, 17, 30}, 10, make_hidden_rows(1, 100.0f)));
 
     ASSERT_EQ(result.inserted_tokens_cnt, 1);
     ASSERT_EQ(generated(group), (std::vector<int64_t>{7, 17, 30}));
@@ -873,7 +873,7 @@ TEST_F(DFlashCBPipelineTest, MissedWindowRunsWithTheRowsOfADeferredTarget) {
     draft.drop_window(group);
 
     // the target did not run the request either, and still publishes the rows of its last forward
-    draft.update_request(0, target_step({7, 17}, 9, make_hidden_rows(1, 50.0f)), true);
+    draft.update_request(0, target_step({7, 17}, 9, make_hidden_rows(1, 50.0f)));
 
     ASSERT_EQ(group->get_generation_stream()->get_status(), ov::genai::GenerationStatus::RUNNING);
     ASSERT_EQ(draft.window(group).committed_rows, 8);
@@ -887,7 +887,7 @@ TEST_F(DFlashCBPipelineTest, WindowCutAtTheSeedKeepsDrafting) {
     draft.drop_window(group, /*forwarded_rows=*/2);
 
     // the target generated 30 alone and exported the seed row, which the draft has not committed
-    draft.update_request(0, target_step({7, 17, 30}, 10, make_hidden_rows(1, 100.0f)), true);
+    draft.update_request(0, target_step({7, 17, 30}, 10, make_hidden_rows(1, 100.0f)));
 
     ASSERT_EQ(group->get_generation_stream()->get_status(), ov::genai::GenerationStatus::RUNNING);
     ASSERT_EQ(draft.window(group).committed_rows, 9);
@@ -902,7 +902,7 @@ TEST_F(DFlashCBPipelineTest, StaleExtraRowsAreReplaced) {
     // a request whose window was deferred keeps the extra rows of its last plan
     group->set_num_validated_tokens(7);
 
-    draft.update_request(0, target_step({7, 17, 20, 30}, 11, make_hidden_rows(4, 100.0f)), true);
+    draft.update_request(0, target_step({7, 17, 20, 30}, 11, make_hidden_rows(4, 100.0f)));
 
     ASSERT_EQ(group->get_num_available_tokens_for_batching(), 2 + 4);
 }
@@ -910,9 +910,9 @@ TEST_F(DFlashCBPipelineTest, StaleExtraRowsAreReplaced) {
 TEST_F(DFlashCBPipelineTest, NearMaxNewTokensForwardsOnlyTheContext) {
     DraftInstance draft;
     auto group = draft.add(0, {0, 1, 2, 3}, 3, /*max_new_tokens=*/3);
-    draft.update_request(0, target_step({3}, 4, make_hidden_rows(4, 0.0f)), true);
+    draft.update_request(0, target_step({3}, 4, make_hidden_rows(4, 0.0f)));
     draft.finish_window(group, {});
-    draft.update_request(0, target_step({3, 9}, 5, make_hidden_rows(1, 0.0f)), true);
+    draft.update_request(0, target_step({3, 9}, 5, make_hidden_rows(1, 0.0f)));
 
     // one token left for the target: no block, only the context rows are forwarded
     ASSERT_EQ(draft.window(group).block_rows, 0);
@@ -926,7 +926,7 @@ TEST_F(DFlashCBPipelineTest, RestoredPrefixIsAlreadyCommitted) {
     // prefix caching restored 4 positions of both models before the first step
     group->update_processed_tokens_num(4);
 
-    draft.update_request(0, target_step({}, 6, make_hidden_rows(2, 0.0f)), true);
+    draft.update_request(0, target_step({}, 6, make_hidden_rows(2, 0.0f)));
 
     ASSERT_EQ(draft.window(group).committed_rows, 4);
     ASSERT_EQ(draft.window(group).context_rows, 2);
@@ -939,7 +939,7 @@ TEST_F(DFlashCBPipelineTest, ReusedRequestIdStartsFromAFreshWindow) {
     draft.remove(0);
 
     auto second = draft.add(0, {5, 6, 7, 8}, 3);
-    draft.update_request(0, target_step({}, 2, make_hidden_rows(2, 0.0f)), true);
+    draft.update_request(0, target_step({}, 2, make_hidden_rows(2, 0.0f)));
 
     ASSERT_EQ(draft.window(second).committed_rows, 0);
     ASSERT_EQ(draft.window(second).context_rows, 2);
@@ -968,7 +968,7 @@ TEST_F(DFlashCBPipelineTest, SampledCandidatesCarryTheirProposals) {
     }
 
     // the target accepted the first candidate and corrected the second: the proposals are not sent again
-    draft.update_request(0, target_step({7, 17, tokens[2], 200}, 11, make_hidden_rows(4, 100.0f)), true);
+    draft.update_request(0, target_step({7, 17, tokens[2], 200}, 11, make_hidden_rows(4, 100.0f)));
     ASSERT_EQ(generated(group)[3], 200);
     ASSERT_TRUE(sequence->get_draft_proposals().empty());
 }
@@ -990,7 +990,7 @@ TEST_F(DFlashCBPipelineTest, RejectedCandidatesLeaveThePenaltyHistory) {
     ASSERT_EQ(generated(group), (std::vector<int64_t>{7, 17, 20, 21, 22}));
 
     // the target rejected all three candidates and sampled 30
-    draft.update_request(0, target_step({7, 17, 30}, 10, make_hidden_rows(4, 100.0f)), true);
+    draft.update_request(0, target_step({7, 17, 30}, 10, make_hidden_rows(4, 100.0f)));
     draft.draft_window(group,
                        make_scored_logits({{{20, 1.0f}, {23, 0.9f}}, {{21, 1.0f}, {24, 0.9f}}, {{30, 1.0f}, {25, 0.9f}}}));
 
@@ -1029,16 +1029,24 @@ protected:
     class StrategyInstance : public DFlashDecodingImpl {
     public:
         explicit StrategyInstance(ov::genai::ModelInputType input_type = ov::genai::ModelInputType::TOKENS)
-            : main(std::make_shared<HookMain>()),
-              draft(std::make_shared<ContinuousBatchingForDFlashDecodingImpl>()) {
-            m_model_input_type = input_type;
-            use_dflash_hook(main, draft);
-        }
+            : StrategyInstance(std::make_shared<HookMain>(),
+                               std::make_shared<ContinuousBatchingForDFlashDecodingImpl>(),
+                               input_type) {}
         using DFlashDecodingImpl::make_draft_generation_config;
         using DFlashDecodingImpl::validate_request_config;
 
         std::shared_ptr<HookMain> main;
         std::shared_ptr<ContinuousBatchingForDFlashDecodingImpl> draft;
+
+    private:
+        StrategyInstance(std::shared_ptr<HookMain> main_pipeline,
+                         std::shared_ptr<ContinuousBatchingForDFlashDecodingImpl> draft_pipeline,
+                         ov::genai::ModelInputType input_type)
+            : DFlashDecodingImpl(main_pipeline, draft_pipeline),
+              main(std::move(main_pipeline)),
+              draft(std::move(draft_pipeline)) {
+            m_model_input_type = input_type;
+        }
     };
 
     static void expect_rejected(const ov::genai::GenerationConfig& config,

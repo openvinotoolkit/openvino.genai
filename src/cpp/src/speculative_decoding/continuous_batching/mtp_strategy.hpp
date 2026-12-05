@@ -11,18 +11,6 @@ namespace ov::genai {
 // MTP strategy: draft consumes main last_hidden_state plus shifted token embeddings.
 class ContinuousBatchingPipeline::MtpDecodingImpl : public ContinuousBatchingPipeline::SpeculativeDecodingImpl {
 public:
-    template <class Impl>
-    friend std::vector<EncodedGenerationResult> generate_common(
-        Impl*,
-        const std::vector<ov::Tensor>&,
-        const std::vector<GenerationConfig>&,
-        const StreamerVariant&,
-        std::optional<std::vector<ov::Tensor>>,
-        std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>,
-        std::optional<std::vector<ov::Tensor>>,
-        const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>&,
-        GenerateStrategy&);
-
     MtpDecodingImpl(const ov::genai::ModelDesc& main_model_desc,
                     const ov::genai::ModelDesc& draft_model_desc,
                     const std::shared_ptr<InputsEmbedder>& inputs_embedder);
@@ -48,15 +36,25 @@ public:
     class MainPipeline;
 
 protected:
-    MtpDecodingImpl() = default;
+    /// @brief Runs main with draft behind a DraftPipelineHook that pairs their restored prefixes.
+    MtpDecodingImpl(std::shared_ptr<MainPipeline> main, std::shared_ptr<ContinuousBatchingForMtpDecodingImpl> draft);
     static GenerationConfig make_draft_generation_config(const GenerationConfig& config);
-    /// @brief Runs this instance on main with draft behind a DraftPipelineHook that pairs their restored prefixes.
-    void use_mtp_hook(std::shared_ptr<MainPipeline> main, std::shared_ptr<ContinuousBatchingForMtpDecodingImpl> draft);
     /// @brief Restores the awaiting main request and its draft copy to the longest prefix both hold.
-    void align_request_pair_processed_prefix(uint64_t request_id) override;
+    virtual void align_request_pair_processed_prefix(uint64_t request_id);
     /// @brief The prefix add_request() paired, which the main keeps when it pulls the request.
     size_t paired_prefix(const SequenceGroup::Ptr& main_request);
     MainPipeline& main_pipeline() const;
+
+private:
+    struct MtpPipelines {
+        std::shared_ptr<MainPipeline> main;
+        std::shared_ptr<ContinuousBatchingForMtpDecodingImpl> draft;
+    };
+
+    explicit MtpDecodingImpl(MtpPipelines pipelines);
+    static MtpPipelines create_pipelines(const ov::genai::ModelDesc& main_model_desc,
+                                         const ov::genai::ModelDesc& draft_model_desc,
+                                         const std::shared_ptr<InputsEmbedder>& inputs_embedder);
 };
 
 /// @brief The core main pipeline of MTP; it restores its prefix only when the draft copy can pair with it.

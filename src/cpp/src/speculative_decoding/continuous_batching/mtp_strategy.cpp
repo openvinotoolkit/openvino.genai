@@ -61,7 +61,31 @@ ov::Tensor create_draft_position_ids(const ov::Tensor& position_ids) {
 
 ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(const ov::genai::ModelDesc& main_model_desc,
                                                             const ov::genai::ModelDesc& draft_model_desc,
-                                                            const std::shared_ptr<InputsEmbedder>& inputs_embedder) {
+                                                            const std::shared_ptr<InputsEmbedder>& inputs_embedder)
+    : MtpDecodingImpl(create_pipelines(main_model_desc, draft_model_desc, inputs_embedder)) {
+    m_tokenizer = main_model_desc.tokenizer;
+    m_inputs_embedder = inputs_embedder;
+    m_model_input_type = ModelInputType::EMBEDDINGS;
+    m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
+}
+
+ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(MtpPipelines pipelines)
+    : MtpDecodingImpl(std::move(pipelines.main), std::move(pipelines.draft)) {}
+
+ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(
+    std::shared_ptr<MainPipeline> main,
+    std::shared_ptr<ContinuousBatchingForMtpDecodingImpl> draft)
+    // The hook is owned by this instance, so the callback never outlives it.
+    : SpeculativeDecodingImpl({std::move(main), std::move(draft)},
+                              DraftPipelineHook::Callbacks{[this](const SequenceGroup::Ptr& main_request) {
+                                  return paired_prefix(main_request);
+                              }},
+                              true) {}
+
+ContinuousBatchingPipeline::MtpDecodingImpl::MtpPipelines ContinuousBatchingPipeline::MtpDecodingImpl::create_pipelines(
+    const ov::genai::ModelDesc& main_model_desc,
+    const ov::genai::ModelDesc& draft_model_desc,
+    const std::shared_ptr<InputsEmbedder>& inputs_embedder) {
     auto main_model = main_model_desc.model;
     auto draft_model = draft_model_desc.model;
     OPENVINO_ASSERT(main_model && draft_model, "MTP requires both a main and a draft (MTP) model.");
@@ -74,10 +98,6 @@ ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(const ov::genai::Mo
 
     const Tokenizer& main_model_tokenizer = main_model_desc.tokenizer;
     const Tokenizer& draft_model_tokenizer = draft_model_desc.tokenizer;
-    m_tokenizer = main_model_tokenizer;
-    m_inputs_embedder = inputs_embedder;
-    m_model_input_type = ModelInputType::EMBEDDINGS;
-    m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
 
     // PA conversion must precede the MTP lm_head graft.
     bool allow_score_aggregation = true;
@@ -125,31 +145,19 @@ ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(const ov::genai::Mo
                                                                         draft_model_desc.generation_config,
                                                                         draft_scheduler_config,
                                                                         draft_device,
-                                                                        draft_properties,
-                                                                        false);
+                                                                        draft_properties);
     // The draft pairs main hidden[t] with embed(token[t+1]); the hook hands it the main rows of each step.
     draft->set_hidden_state_export_needed(true);
     draft->set_hidden_state_import_needed(true);
     draft->set_hidden_state_internal_needed(true);
     draft->set_mtp_draft_positions_needed(true);
-    use_mtp_hook(std::move(main), std::move(draft));
-}
-
-void ContinuousBatchingPipeline::MtpDecodingImpl::use_mtp_hook(
-    std::shared_ptr<MainPipeline> main,
-    std::shared_ptr<ContinuousBatchingForMtpDecodingImpl> draft) {
-    DraftPipelineHook::Callbacks callbacks;
-    // The hook is owned by this instance, so the callback never outlives it.
-    callbacks.align_restored_prefix = [this](const SequenceGroup::Ptr& main_request) {
-        return paired_prefix(main_request);
-    };
-    use_draft_hook(std::move(main), std::move(draft), std::move(callbacks), true);
+    return {std::move(main), std::move(draft)};
 }
 
 ContinuousBatchingPipeline::MtpDecodingImpl::MainPipeline&
 ContinuousBatchingPipeline::MtpDecodingImpl::main_pipeline() const {
-    // use_mtp_hook() is the only way this instance gets a main pipeline.
-    return static_cast<MainPipeline&>(main_impl());
+    // Every constructor gets a MainPipeline.
+    return static_cast<MainPipeline&>(*m_main_pipeline);
 }
 
 size_t ContinuousBatchingPipeline::MtpDecodingImpl::MainPipeline::restore_awaiting_prefix(
@@ -185,7 +193,7 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
     std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
     validate_mtp_generation_config(sampling_params);
 
-    std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
+    std::lock_guard<std::mutex> lock(m_step_mutex);
     GenerationConfig draft_sampling_params = make_draft_generation_config(sampling_params);
     // Draft gets shifted embeds only; VLM extras belong to the main model.
     ov::Tensor draft_input_embeds = create_draft_input_embeds(input_ids);
@@ -215,14 +223,14 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
         if (main_position_ids) {
             m_inputs_embedder->set_position_ids(main_position_ids);
         }
-        auto main_handle = m_hooked_main->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
+        auto main_handle = m_main_pipeline->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
         align_request_pair_processed_prefix(request_id);
         return main_handle;
     } catch (...) {
         if (main_position_ids) {
             m_inputs_embedder->set_position_ids(main_position_ids);
         }
-        discard_awaiting_request(request_id);
+        discard_request(request_id);
         throw;
     }
 }
@@ -313,32 +321,18 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::MtpDecodingImpl
     const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
     const std::optional<std::vector<ov::Tensor>>& prompt_ids,
     const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
-    GenerateStrategy strategy;
-    strategy.prepare_request = [](size_t,
-                                  const ov::Tensor& in_embeds,
-                                  GenerationConfig& main_cfg,
-                                  ov::Tensor& main_in) {
-        (void)main_cfg;
-        main_in = in_embeds;
-    };
-
-    strategy.check_streaming = [](const std::shared_ptr<ThreadedStreamerWrapper>& streamer_ptr,
-                                  const std::vector<ov::Tensor>& input_ids,
-                                  const std::vector<GenerationConfig>& sampling_params) {
-        OPENVINO_ASSERT(!streamer_ptr->has_callback() ||
-                            (input_ids.size() == 1 &&
-                             (sampling_params[0].is_greedy_decoding() || sampling_params[0].is_multinomial())),
-                        "MTP streaming only supports batch size=1 with greedy/multinomial decoding.");
-    };
-    strategy.start_timer = []() { return std::chrono::steady_clock::now(); };
-    strategy.stop_timer = [](const TimePoint& start) {
-        return PerfMetrics::get_microsec(std::chrono::steady_clock::now() - start);
-    };
-
-    // generate_common threads position_ids / lm_extra_inputs to the main pipeline
-    // (priming the shared embedder's M-RoPE positions) via self->add_request(); the MTP draft ignores
-    // them (sequential positions, no VLM inputs) inside MtpDecodingImpl::add_request.
-    return generate_common(this, input_ids, sampling_params, streamer, position_ids,
-                           prompt_ids, lm_extra_inputs_list, strategy);
+    OPENVINO_ASSERT(input_ids.size() == sampling_params.size(),
+                    "generate() needs one generation config per prompt, got ",
+                    sampling_params.size(),
+                    " for ",
+                    input_ids.size());
+    const auto streamer_ptr = std::make_shared<ThreadedStreamerWrapper>(streamer, m_tokenizer);
+    OPENVINO_ASSERT(!streamer_ptr->has_callback() ||
+                        (input_ids.size() == 1 &&
+                         (sampling_params[0].is_greedy_decoding() || sampling_params[0].is_multinomial())),
+                    "MTP streaming only supports batch size=1 with greedy/multinomial decoding.");
+    // position_ids / lm_extra_inputs reach the main pipeline through add_request() and prime the shared embedder's
+    // M-RoPE positions; the MTP draft ignores them (sequential positions, no VLM inputs).
+    return generate_requests(input_ids, sampling_params, streamer_ptr, position_ids, prompt_ids, lm_extra_inputs_list);
 }
 }  // namespace ov::genai
