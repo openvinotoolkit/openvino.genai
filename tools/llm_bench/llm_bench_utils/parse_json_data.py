@@ -64,6 +64,11 @@ def parse_image_json_data(json_data_list):
             if param in json_data:
                 image_param[param] = float(json_data[param])
 
+        if "num_frames" in json_data:
+            image_param["num_frames"] = int(json_data["num_frames"])
+        if "frame_labels" in json_data:
+            image_param["frame_labels"] = list(json_data["frame_labels"])
+
         image_param_list.append(image_param)
     return image_param_list
 

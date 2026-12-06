@@ -189,6 +189,7 @@ USE_CASES = {
             ["stable-diffusion-", "ssd-", "tiny-sd", "small-sd", "lcm-", "sdxl", "dreamlike", "flux", "z-image"]
         ),
         UseCaseImageGen(["qwenimage21"], tokenizer_cls=AutoProcessor),
+        UseCaseImageGen(["bagel"]),
     ],
     "video_gen": [UseCaseVideoGen(["ltx"])],
     "visual_text_gen": [
@@ -213,6 +214,7 @@ USE_CASES = {
                 "videochat-flash-qwen",
                 "gemma4",
                 "mistral3",
+                "bagel",
             ]
         ),
         UseCaseVLM(["qwen3-omni"], ov_cls=OVModelForMultimodalLM),
