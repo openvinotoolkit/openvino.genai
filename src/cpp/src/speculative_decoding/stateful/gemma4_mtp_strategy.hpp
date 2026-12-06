@@ -30,9 +30,6 @@ struct Gemma4MTPOutput {
     Gemma4MTPSharedKV shared_kv;
 };
 
-bool is_gemma4_mtp_model_pair(const std::shared_ptr<ov::Model>& target_model,
-                              const std::shared_ptr<ov::Model>& draft_model);
-
 class Gemma4MTPTargetWrapper {
 public:
     explicit Gemma4MTPTargetWrapper(const ov::genai::ModelDesc& model_desc);

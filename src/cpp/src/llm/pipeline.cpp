@@ -14,6 +14,7 @@
 #include "llm/pipeline_continuous_batching_adapter.hpp"
 #include "speculative_decoding/dflash_model_transforms.hpp"
 #include "speculative_decoding/eagle3_model_transforms.hpp"
+#include "speculative_decoding/gemma4_mtp_detection.hpp"
 #include "speculative_decoding/mtp_model_transforms.hpp"
 #include "speculative_decoding/stateful/eagle3_strategy.hpp"
 #include "speculative_decoding/stateful/fast_draft_strategy.hpp"
