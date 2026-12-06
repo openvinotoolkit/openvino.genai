@@ -45,7 +45,9 @@ public:
                                                          std::optional<ov::Tensor>& prompt_ids,
                                                          SamplingOverrides& sampling_overrides,
                                                          const std::shared_ptr<StepRequestPayload>& payload) override;
-    void after_remove_request(StepRequestState& state, GenerationStatus status) override;
+    void after_remove_request(StepRequestState& state,
+                              const SequenceGroup::Ptr& request,
+                              GenerationStatus status) override;
     std::vector<RequestOutcome> after_sampling(const std::vector<SequenceGroup::Ptr>& requests) override;
 
 private:

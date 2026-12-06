@@ -389,6 +389,23 @@ TEST(TestModelRunnerHiddenStateExport, hidden_states_output_is_found_by_alias) {
     EXPECT_NO_THROW(runner.use_hidden_states_output());
 }
 
+TEST(TestModelRunnerHiddenStateExport, last_hidden_state_output_is_accepted) {
+    ov::Core core;
+    ModelRunner runner(core.compile_model(create_dummy_hidden_state_export_model(), "CPU").create_infer_request(),
+                       /*block_size=*/4,
+                       /*num_decoder_layers=*/1);
+    EXPECT_NO_THROW(runner.use_hidden_states_output());
+}
+
+TEST(TestModelRunnerHiddenStateExport, model_without_hidden_state_output_is_rejected) {
+    auto model = create_dummy_hidden_state_export_model();
+    model->outputs()[1].get_tensor().set_names({"decoder_output"});
+    ov::Core core;
+    ModelRunner runner(core.compile_model(model, "CPU").create_infer_request(), /*block_size=*/4,
+                       /*num_decoder_layers=*/1);
+    EXPECT_THROW(runner.use_hidden_states_output(), ov::Exception);
+}
+
 TEST(TestModelRunnerHiddenStateExport, unscheduled_sequence_keeps_its_rows) {
     ov::Core core;
     ov::InferRequest request = core.compile_model(create_dummy_hidden_state_export_model(), "CPU").create_infer_request();

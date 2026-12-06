@@ -1595,7 +1595,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_step_state(const S
     OPENVINO_ASSERT(m_step_hook,
                     "Request ", request->get_request_id(), " has step state but the pipeline has no step hook");
     try {
-        m_step_hook->after_remove_request(*state, status);
+        m_step_hook->after_remove_request(*state, request, status);
     } catch (...) {
         if (status == GenerationStatus::FAILED) {
             throw;

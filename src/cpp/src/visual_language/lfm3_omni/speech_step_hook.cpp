@@ -116,7 +116,9 @@ std::unique_ptr<StepRequestState> LFM3SpeechStepHook::before_add_request(
     return state;
 }
 
-void LFM3SpeechStepHook::after_remove_request(StepRequestState& step_state, GenerationStatus status) {
+void LFM3SpeechStepHook::after_remove_request(StepRequestState& step_state,
+                                              const SequenceGroup::Ptr&,
+                                              GenerationStatus status) {
     auto& state = as_request_state(step_state);
     if (status == GenerationStatus::FAILED || status == GenerationStatus::IGNORED) {
         // No speech model or streamer may run for a dropped request, and its caller reads no result.

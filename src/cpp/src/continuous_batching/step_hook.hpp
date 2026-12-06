@@ -59,8 +59,11 @@ public:
 
     /// @brief Called once per removed request with state, on the step thread or under the queue lock; for FAILED no
     /// model or user callback may run. A throw fails this request, or the step for FAILED or a FINISHED/IGNORED handle.
+    /// @param request The removed request, for its id and finish reason.
     /// @param status FINISHED, IGNORED, STOP, CANCEL or FAILED.
-    virtual void after_remove_request(StepRequestState& state, GenerationStatus status) = 0;
+    virtual void after_remove_request(StepRequestState& state,
+                                      const SequenceGroup::Ptr& request,
+                                      GenerationStatus status) = 0;
 
     /// @brief After sampling, before handles are notified: one outcome per request, in order. requests have state,
     /// sampled in this step and have exactly one sequence, get_sequences().front(), which may have finished.
