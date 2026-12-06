@@ -159,6 +159,8 @@ size_t ContinuousBatchingPipeline::DraftPipelineHook::on_request_added(const Seq
 
 void ContinuousBatchingPipeline::DraftPipelineHook::on_request_removed(uint64_t request_id, GenerationStatus) {
     release_draft_request(request_id);
+    // A later request with the same id must not look ahead of its prefill.
+    m_drafted.erase(request_id);
     m_metrics.remove_request(static_cast<int64_t>(request_id));
     m_step_counter.forget(request_id);
 }
@@ -197,11 +199,30 @@ void ContinuousBatchingPipeline::DraftPipelineHook::on_step_result(const Sequenc
         release_draft_request(request_id);
         return;
     }
+    // The draft keeps its tokens until the main has its first one; the next sync checks them against it.
+    if (is_draft_ahead_of_prefill(request)) {
+        return;
+    }
     m_draft->update_request(request_id, detail::make_generated_sequences(request, result));
     m_draft->sync_generated_embeddings();
     if (m_callbacks.after_draft_sync) {
         m_callbacks.after_draft_sync(request, result);
     }
+}
+
+bool ContinuousBatchingPipeline::DraftPipelineHook::is_draft_ahead_of_prefill(const SequenceGroup::Ptr& request) const {
+    for (const Sequence::Ptr& sequence : request->get_running_sequences()) {
+        if (sequence->get_generated_len() > 0) {
+            return false;
+        }
+    }
+    const auto drafted = m_drafted.find(request->get_request_id());
+    if (drafted == m_drafted.end()) {
+        return false;
+    }
+    return std::any_of(drafted->second.begin(), drafted->second.end(), [](const auto& sequence) {
+        return !sequence.second.token_ids.empty();
+    });
 }
 
 void ContinuousBatchingPipeline::DraftPipelineHook::prepare_proposals(const std::vector<SequenceGroup::Ptr>&) {
