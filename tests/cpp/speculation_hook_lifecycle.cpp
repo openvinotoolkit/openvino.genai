@@ -249,6 +249,39 @@ TEST_F(TestSpeculationHookLifecycle, step_hook_rejects_installed_speculation_hoo
                     HasSubstr("A step hook cannot be installed on a pipeline with a speculation hook")));
 }
 
+class TestSpeculationHookInstallOnBusyPipeline : public TestSpeculationHookLifecycle,
+                                                 public testing::WithParamInterface<bool> {
+protected:
+    class BusyInstance : public BareInstance {
+    public:
+        explicit BusyInstance(bool running) : BareInstance(true) {
+            ov::Tensor input_ids(ov::element::i64, ov::Shape{1});
+            input_ids.data<int64_t>()[0] = 1;
+            const auto request = std::make_shared<SequenceGroup>(0, input_ids, make_config(8));
+            (running ? m_requests : m_awaiting_requests).push_back(request);
+        }
+    };
+};
+
+TEST_P(TestSpeculationHookInstallOnBusyPipeline, rejects_install) {
+    BusyInstance pipeline(GetParam());
+
+    const auto install = [&pipeline, this] {
+        pipeline.set_speculation_hook(hook);
+    };
+    EXPECT_THAT(install,
+                ThrowsMessage<ov::Exception>(
+                    HasSubstr("A speculation hook can be installed only while the pipeline has no requests")));
+    EXPECT_TRUE(hook->lifecycle.empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(RunningOrAwaiting,
+                         TestSpeculationHookInstallOnBusyPipeline,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "running" : "awaiting";
+                         });
+
 TEST_F(TestSpeculationHookLifecycle, short_proposal_stays_short_without_padding) {
     PipelineTestInstance pipeline(hook);
     hook->pads = false;

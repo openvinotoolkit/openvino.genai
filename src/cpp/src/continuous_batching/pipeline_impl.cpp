@@ -252,6 +252,7 @@ bool ContinuousBatchingPipeline::ContinuousBatchingImpl::_rewind_awaiting_reques
     }
     if (!m_scheduler->has_linear_attention_cache()) {
         request->update_processed_tokens_num(processed_tokens);
+        request->set_num_prefix_cache_hit_tokens(processed_tokens);
         std::vector<SequenceGroup::Ptr> requests_to_cleanup{request};
         m_scheduler->clean_empty_blocks(requests_to_cleanup);
         return true;
@@ -627,7 +628,8 @@ bool ContinuousBatchingPipeline::ContinuousBatchingImpl::has_non_finished_reques
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::discard_awaiting_request(uint64_t request_id) {
-    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    std::exception_ptr error;
+    std::unique_lock<std::mutex> lock{m_awaiting_requests_mutex};
     for (auto request = m_awaiting_requests.begin(); request != m_awaiting_requests.end(); ++request) {
         if ((*request)->get_request_id() != request_id) {
             continue;
@@ -635,9 +637,19 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::discard_awaiting_reques
         for (const auto& sequence : (*request)->get_sequences()) {
             m_scheduler->free_sequence(sequence->get_id());
         }
-        _end_step_state(*request, GenerationStatus::FAILED);
+        const SequenceGroup::Ptr discarded = *request;
         m_awaiting_requests.erase(request);
-        return;
+        try {
+            _end_step_state(discarded, GenerationStatus::FAILED);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        break;
+    }
+    // _fail_pipeline takes the lock itself. generate() discards requests in a loop, so the error must not escape.
+    lock.unlock();
+    if (error) {
+        _fail_pipeline(error);
     }
 }
 
@@ -1160,13 +1172,22 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(st
     OPENVINO_ASSERT(m_is_validation_mode_enabled,
                     "A speculation hook needs a pipeline in validation mode, which validates the candidates it "
                     "proposes");
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     OPENVINO_ASSERT(!m_speculation_hook, "A speculation hook is already installed");
     OPENVINO_ASSERT(!m_step_hook, "A speculation hook cannot be installed on a pipeline with a step hook");
+    // A request already in the pipeline would never get on_request_added().
+    OPENVINO_ASSERT(m_awaiting_requests.empty() && m_requests.empty(),
+                    "A speculation hook can be installed only while the pipeline has no requests, running=",
+                    m_requests.size(),
+                    ", awaiting=",
+                    m_awaiting_requests.size());
     const bool needs_hidden_states = hook->needs_hidden_states();
     if (needs_hidden_states) {
+        OPENVINO_ASSERT(m_model_runner, "A speculation hook that needs hidden states needs a model runner");
         m_model_runner->use_hidden_states_output();
         _install_hidden_state_export_policy();
     }
+    // Production pipelines always have a model runner here; tests install hooks on a pipeline without one.
     if (m_model_runner) {
         m_model_runner->enable_tree_verification();
     }
@@ -1863,16 +1884,38 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_speculation_reques
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_failed_requests(
     const std::vector<SequenceGroup::Ptr>& failed) {
+    std::exception_ptr first_error;
     for (const auto& request : failed) {
-        for (const auto& sequence : request->get_sequences()) {
-            if (m_scheduler->has_block_table(sequence->get_id())) {
-                m_scheduler->free_sequence(sequence->get_id());
+        // A throwing hook must not skip clear_request_info or the other requests; step() fails the pipeline after.
+        try {
+            for (const auto& sequence : request->get_sequences()) {
+                if (m_scheduler->has_block_table(sequence->get_id())) {
+                    m_scheduler->free_sequence(sequence->get_id());
+                }
             }
+            _end_speculation_request(request, GenerationStatus::FAILED);
+            _end_step_state(request, GenerationStatus::FAILED);
+        } catch (...) {
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+            std::string message;
+            try {
+                throw;
+            } catch (const std::exception& error) {
+                message = error.what();
+            } catch (...) {
+                message = "unknown exception";
+            }
+            GENAI_WARN("Request %lu failed while being released: %s",
+                       static_cast<unsigned long>(request->get_request_id()),
+                       message.c_str());
         }
-        _end_speculation_request(request, GenerationStatus::FAILED);
-        _end_step_state(request, GenerationStatus::FAILED);
         m_sampler->clear_request_info(request->get_request_id());
         m_requests.erase(std::remove(m_requests.begin(), m_requests.end(), request), m_requests.end());
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
     }
 }
 
