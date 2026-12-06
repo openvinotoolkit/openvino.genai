@@ -5,13 +5,18 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -20,18 +25,23 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/tanh.hpp"
+#include "openvino/opsets/opset13.hpp"
+#include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
 #include "speculative_decoding/continuous_batching/fast_draft_strategy.hpp"
 #include "speculative_decoding/continuous_batching/shared_kv_assistant_hook.hpp"
 #include "utils.hpp"
+#include "visual_language/inputs_embedder.hpp"
 
 using namespace ov::genai;
 
@@ -496,6 +506,52 @@ TEST_F(TestSharedKvAssistantHook, exposes_mtp_hidden_state_as_last_hidden_state)
 
 namespace {
 
+// A Gemma4 lm_head: final norm, MatMul, then soft-capping Divide -> Tanh -> Multiply above it.
+std::shared_ptr<ov::Model> make_main_model_with_logits_only(bool with_lm_head) {
+    ov::ParameterVector parameters;
+    const auto hidden = add_input(parameters, "hidden", ov::element::f32, ov::PartialShape{-1, -1, HIDDEN_SIZE});
+    const auto norm = std::make_shared<ov::op::v1::Multiply>(
+        hidden,
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{HIDDEN_SIZE}, {2.f, 3.f}));
+    ov::Output<ov::Node> projected = norm;
+    if (with_lm_head) {
+        projected = std::make_shared<ov::op::v0::MatMul>(
+            norm,
+            ov::op::v0::Constant::create(ov::element::f32, ov::Shape{HIDDEN_SIZE, VOCAB_SIZE}, {1.f}));
+    }
+    const auto cap = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {30.f});
+    const auto capped = std::make_shared<ov::op::v1::Multiply>(
+        std::make_shared<ov::op::v0::Tanh>(std::make_shared<ov::op::v1::Divide>(projected, cap)),
+        cap);
+    capped->output(0).get_tensor().set_names({"logits"});
+    return std::make_shared<ov::Model>(ov::OutputVector{capped}, parameters);
+}
+
+}  // namespace
+
+TEST_F(TestSharedKvAssistantHook, exposes_lm_head_input_as_last_hidden_state) {
+    const std::shared_ptr<ov::Model> model = make_main_model_with_logits_only(true);
+
+    SharedKvAssistantHook::expose_hidden_state_output(model);
+
+    ASSERT_EQ(model->outputs().size(), 2u);
+    // The new Result reads the final-norm Multiply, the activation input of the lm_head MatMul.
+    const std::shared_ptr<ov::Node> hidden =
+        model->output("last_hidden_state").get_node_shared_ptr()->get_input_node_shared_ptr(0);
+    EXPECT_TRUE(ov::is_type<ov::op::v1::Multiply>(hidden));
+    EXPECT_TRUE(ov::is_type<ov::op::v0::Parameter>(hidden->get_input_node_shared_ptr(0)));
+    EXPECT_EQ(model->output("logits").get_names(), (std::unordered_set<std::string>{"logits"}));
+}
+
+TEST_F(TestSharedKvAssistantHook, expose_hidden_state_rejects_logits_without_lm_head) {
+    const std::shared_ptr<ov::Model> model = make_main_model_with_logits_only(false);
+
+    EXPECT_THAT([&] { SharedKvAssistantHook::expose_hidden_state_output(model); },
+                testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("Cannot find the lm_head MatMul")));
+}
+
+namespace {
+
 // Every logits row of the main model is one-hot on this token.
 constexpr int64_t MAIN_TOKEN = 7;
 constexpr size_t MAIN_VOCAB_SIZE = 8;
@@ -638,4 +694,155 @@ TEST_F(TestSharedKvAssistantHookForwarder, add_request_rejects_sampling_before_m
     EXPECT_THAT([&] { strategy->add_request(REQUEST_ID, prompt_tensor(), config); },
                 testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("greedy decoding only")));
     EXPECT_FALSE(strategy->has_non_finished_requests());
+}
+
+namespace {
+
+constexpr size_t QUERY_HEADS = 2;
+
+std::pair<std::string, ov::Tensor> serialize_model(const std::shared_ptr<ov::Model>& model) {
+    std::ostringstream xml, weights;
+    ov::pass::Serialize(xml, weights).run_on_model(model);
+    const std::string weights_data = weights.str();
+    ov::Tensor weights_tensor(ov::element::u8, {weights_data.size()});
+    if (!weights_data.empty()) {
+        std::memcpy(weights_tensor.data(), weights_data.data(), weights_data.size());
+    }
+    return {xml.str(), std::move(weights_tensor)};
+}
+
+// The smallest VLM layout an InputsEmbedder accepts; the hook only needs its text embeddings model.
+ModelsMap make_embedder_models() {
+    namespace op = ov::opset13;
+    ov::ParameterVector vision_parameters;
+    const auto pixels = add_input(vision_parameters, "pixel_values", ov::element::f32, ov::PartialShape{1, 6});
+    add_input(vision_parameters, "image_grid_thw", ov::element::i64, ov::PartialShape{1, 3});
+    const auto vision = std::make_shared<ov::Model>(ov::OutputVector{pixels}, vision_parameters);
+
+    ov::ParameterVector text_parameters;
+    const auto input_ids = add_input(text_parameters, "input_ids", ov::element::i64, ov::PartialShape{1, -1});
+    const auto embeddings = std::make_shared<op::Unsqueeze>(std::make_shared<op::Convert>(input_ids, ov::element::f32),
+                                                            op::Constant::create(ov::element::i64, {1}, {2}));
+    const auto text = std::make_shared<ov::Model>(ov::OutputVector{embeddings}, text_parameters);
+    return {{"vision_embeddings", serialize_model(vision)}, {"text_embeddings", serialize_model(text)}};
+}
+
+// An exported SDPA assistant: grouped-query attention over full and sliding K/V inputs, the pattern
+// SDPAToPagedAttention converts in draft mode.
+std::shared_ptr<ov::Model> make_exported_assistant() {
+    namespace op = ov::opset13;
+    const auto i64 = [](const std::vector<int64_t>& values) {
+        return op::Constant::create(ov::element::i64, {values.size()}, values);
+    };
+    ov::ParameterVector parameters;
+    const auto embeds = add_input(parameters,
+                                  "inputs_embeds",
+                                  ov::element::f32,
+                                  ov::PartialShape{-1, -1, EMBEDDING_SIZE + HIDDEN_SIZE});
+    add_input(parameters, "position_ids", ov::element::i64, ov::PartialShape{-1, -1});
+    const auto attention_mask = add_input(parameters, "attention_mask", ov::element::i64, ov::PartialShape{-1, -1});
+
+    const auto query_rows = std::make_shared<op::MatMul>(
+        embeds,
+        op::Constant::create(ov::element::f32, {EMBEDDING_SIZE + HIDDEN_SIZE, QUERY_HEADS * NARROW_HEAD}, {1.f}));
+    const auto query = std::make_shared<op::Transpose>(
+        std::make_shared<op::Reshape>(query_rows, i64({0, 0, QUERY_HEADS, NARROW_HEAD}), true),
+        i64({0, 2, 1, 3}));
+    const auto mask = std::make_shared<op::Unsqueeze>(std::make_shared<op::Convert>(attention_mask, ov::element::f32),
+                                                      i64({1, 2}));
+    const auto repeat_kv = [&](const ov::Output<ov::Node>& kv) {
+        const auto shape = std::make_shared<op::ShapeOf>(kv);
+        const auto axis = op::Constant::create(ov::element::i64, {}, {0});
+        const auto target = std::make_shared<op::Concat>(
+            ov::OutputVector{std::make_shared<op::Gather>(shape, i64({0, 1}), axis),
+                             i64({QUERY_HEADS}),
+                             std::make_shared<op::Gather>(shape, i64({2, 3}), axis)},
+            0);
+        const auto expanded = std::make_shared<op::Broadcast>(
+            std::make_shared<op::Unsqueeze>(kv, op::Constant::create(ov::element::i64, {}, {2})),
+            target);
+        return std::make_shared<op::Reshape>(expanded, i64({0, QUERY_HEADS, -1, NARROW_HEAD}), true);
+    };
+    ov::OutputVector attentions;
+    for (const std::string kind : {"full", "sliding"}) {
+        const ov::PartialShape kv_shape{-1, 1, -1, NARROW_HEAD};
+        const auto key = add_input(parameters, kind + "_attention_key", ov::element::f32, kv_shape);
+        const auto value = add_input(parameters, kind + "_attention_value", ov::element::f32, kv_shape);
+        attentions.push_back(std::make_shared<op::ScaledDotProductAttention>(
+            query,
+            repeat_kv(key),
+            repeat_kv(value),
+            mask,
+            op::Constant::create(ov::element::f32, {}, {1.f}),
+            false));
+    }
+    const auto attention = std::make_shared<op::Reshape>(
+        std::make_shared<op::Transpose>(std::make_shared<op::Add>(attentions[0], attentions[1]), i64({0, 2, 1, 3})),
+        i64({0, 0, QUERY_HEADS * NARROW_HEAD}),
+        true);
+    const auto hidden = std::make_shared<op::MatMul>(
+        attention,
+        op::Constant::create(ov::element::f32, {QUERY_HEADS * NARROW_HEAD, HIDDEN_SIZE}, {1.f}));
+    hidden->output(0).get_tensor().set_names({"last_hidden_state"});
+    const auto logits =
+        std::make_shared<op::MatMul>(hidden, op::Constant::create(ov::element::f32, {HIDDEN_SIZE, VOCAB_SIZE}, {1.f}));
+    logits->output(0).get_tensor().set_names({"logits"});
+    // An exported model names each Parameter like its tensor, and the conversion finds inputs by friendly name.
+    for (const auto& parameter : parameters) {
+        parameter->set_friendly_name(parameter->get_output_tensor(0).get_any_name());
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{logits, hidden}, parameters);
+}
+
+}  // namespace
+
+class TestSharedKvAssistantHookCreate : public testing::Test, public ov::genai::ContinuousBatchingPipeline {
+protected:
+    using SharedKvAssistantHook = ContinuousBatchingPipeline::SharedKvAssistantHook;
+
+    class MainWithEmbedder : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
+    public:
+        explicit MainWithEmbedder(const std::filesystem::path& config_dir) {
+            m_inputs_embedder =
+                std::make_shared<InputsEmbedder>(make_embedder_models(), Tokenizer{}, config_dir, "CPU", ov::AnyMap{});
+        }
+    };
+
+    static void SetUpTestSuite() {
+        config_dir = std::filesystem::temp_directory_path() /
+                     ("genai-shared-kv-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ASSERT_TRUE(std::filesystem::create_directory(config_dir));
+        std::ofstream(config_dir / "config.json") << R"({"model_type":"muse_glimmer"})";
+        std::ofstream(config_dir / "processor_config.json")
+            << R"({"image_processor":{"patch_size":1,"merge_size":1,"temporal_patch_size":2},)"
+            << R"("video_processor":{"patch_size":1,"merge_size":1,"temporal_patch_size":2}})";
+    }
+
+    static void TearDownTestSuite() {
+        std::filesystem::remove_all(config_dir);
+    }
+
+    // The main model as the main pipeline leaves it: converted to paged attention, with one KV cache layer.
+    static std::shared_ptr<ov::Model> make_converted_main() {
+        ov::ParameterVector parameters;
+        const auto key_cache =
+            add_input(parameters, "key_cache.0", ov::element::f32, ov::PartialShape{-1, 1, BLOCK_SIZE, NARROW_HEAD});
+        return std::make_shared<ov::Model>(ov::OutputVector{key_cache}, parameters);
+    }
+
+    inline static std::filesystem::path config_dir;
+};
+
+TEST_F(TestSharedKvAssistantHookCreate, create_restores_exported_inputs_embeds_width) {
+    MainWithEmbedder main(config_dir);
+    const ModelDesc main_desc(make_converted_main(), Tokenizer{}, "CPU");
+    const ModelDesc assistant_desc(make_exported_assistant(), Tokenizer{}, "CPU");
+
+    std::shared_ptr<SharedKvAssistantHook> hook;
+    // The hook constructor asserts a static inputs_embeds width, which the conversion alone drops.
+    ASSERT_NO_THROW(hook = SharedKvAssistantHook::create(main, main_desc, assistant_desc));
+    EXPECT_NE(hook, nullptr);
+    // The conversion runs on a clone, so the caller's model keeps its exported shape.
+    EXPECT_EQ(assistant_desc.model->input("inputs_embeds").get_partial_shape(),
+              (ov::PartialShape{-1, -1, EMBEDDING_SIZE + HIDDEN_SIZE}));
 }

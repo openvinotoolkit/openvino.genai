@@ -7,10 +7,13 @@
 #include <chrono>
 #include <numeric>
 #include <optional>
+#include <tuple>
 
 #include "circular_buffer_queue.hpp"
 #include "logger.hpp"
 #include "lora/helper.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "utils.hpp"
@@ -112,6 +115,23 @@ ContinuousBatchingPipeline::SharedKvAssistantHook::create(ContinuousBatchingImpl
     // The last argument makes a draft model: it reads the main caches and never writes them.
     manager.register_pass<ov::pass::SDPAToPagedAttention>(false, false, true, false, false, false, false, true);
     manager.run_passes(assistant_model);
+    // The conversion flattens inputs_embeds to [?, ?]; restore the static width the exported model declares.
+    const ov::PartialShape exported_embeds_shape = assistant_desc.model->input("inputs_embeds").get_partial_shape();
+    OPENVINO_ASSERT(exported_embeds_shape.rank().is_static() && exported_embeds_shape.size() == 3,
+                    "The shared-KV assistant needs inputs_embeds [batch, tokens, width], got ",
+                    exported_embeds_shape);
+    const auto embeds =
+        ov::as_type_ptr<ov::op::v0::Parameter>(assistant_model->input("inputs_embeds").get_node_shared_ptr());
+    OPENVINO_ASSERT(embeds,
+                    "The shared-KV assistant inputs_embeds is not a Parameter after paged attention conversion");
+    ov::PartialShape converted_embeds_shape = embeds->get_output_partial_shape(0);
+    OPENVINO_ASSERT(converted_embeds_shape.rank().is_static() && converted_embeds_shape.size() == 2,
+                    "The shared-KV assistant needs inputs_embeds [tokens, width] after paged attention conversion, "
+                    "got ",
+                    converted_embeds_shape);
+    converted_embeds_shape[1] = exported_embeds_shape[2];
+    embeds->set_partial_shape(converted_embeds_shape);
+    assistant_model->validate_nodes_and_infer_types();
     const std::string device = assistant_desc.device.empty() ? main_desc.device : assistant_desc.device;
     // Resolved as the main language model's properties, so KV_CACHE_PRECISION matches, without GenAI-only keys.
     const ov::AnyMap model_properties =
@@ -181,6 +201,15 @@ void ContinuousBatchingPipeline::SharedKvAssistantHook::expose_hidden_state_outp
             return;
         }
     }
+    // Without mtp_last_hidden_state, export the activation input of the lm_head, which is the final-norm row.
+    // find_llm_matmul falls back to output(0) for a model without logits, so require the name first.
+    OPENVINO_ASSERT(has_output(main_model, "logits"),
+                    "The main model has no hidden-state output and no logits output to find the lm_head input from");
+    const std::shared_ptr<ov::Node> lm_head = std::get<0>(utils::find_llm_matmul(main_model));
+    OPENVINO_ASSERT(lm_head, "Cannot find the lm_head MatMul above the logits output");
+    ov::Output<ov::Node> hidden = lm_head->input_value(0);
+    hidden.add_names({"last_hidden_state"});
+    main_model->add_results({std::make_shared<ov::op::v0::Result>(hidden)});
 }
 
 void ContinuousBatchingPipeline::SharedKvAssistantHook::validate_request(const GenerationConfig& config) const {
