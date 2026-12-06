@@ -117,6 +117,8 @@ private:
     void reset_generate_metrics();
     /// @brief Copies the draft-side metrics into m_perf_metrics at the end of generate().
     void copy_draft_metrics();
+    /// @brief The hook's per-request metrics with this instance's totals. Callers hold m_step_mutex.
+    SpeculativeDecodingMetrics merged_sd_metrics() const;
 };
 
 }  // namespace ov::genai

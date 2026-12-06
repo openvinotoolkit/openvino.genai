@@ -231,6 +231,17 @@ TEST_F(TestLaPrefixRewind, kv_only_main_rewinds_to_the_hook_prefix) {
     EXPECT_EQ(outputs.front().generated_ids, uncached_tokens(false));
 }
 
+TEST_F(TestLaPrefixRewind, kv_only_main_counts_only_the_rewound_prefix_as_cache_hit) {
+    const auto pipeline = make_warm_main(false);
+    GenerationHandle handle = pipeline->add_request(1, prompt_tensor(), make_rewind_config());
+    const SequenceGroup::Ptr request = pipeline->request(1);
+    ASSERT_EQ(request->get_num_prefix_cache_hit_tokens(), 12u);
+
+    pipeline->pull();
+
+    EXPECT_EQ(request->get_num_prefix_cache_hit_tokens(), HOOK_PREFIX);
+}
+
 TEST_F(TestLaPrefixRewind, allocation_failure_in_the_restore_fails_only_that_request) {
     const auto pipeline = make_warm_main(true);
     hook->lifecycle.clear();

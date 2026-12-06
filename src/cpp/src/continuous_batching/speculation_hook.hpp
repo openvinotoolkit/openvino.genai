@@ -48,6 +48,8 @@ struct SpeculationStepResult {
 
 /// @brief Draft proposals of a pipeline in validation mode. The pipeline owns the upper bound of each window and
 /// the hook picks how many candidates to propose. A pipeline never has a speculation hook and a step hook together.
+/// Callbacks may run under the pipeline's awaiting-queue lock, which is not recursive, so a hook must never call back
+/// into the pipeline it is installed on.
 class ISpeculationHook {
 public:
     virtual ~ISpeculationHook() = default;
