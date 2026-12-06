@@ -18,6 +18,7 @@
 #include "speculative_decoding/continuous_batching/fast_draft_strategy.hpp"
 #include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
 #include "speculative_decoding/eagle3_model_transforms.hpp"
+#include "speculative_decoding/gemma4_mtp_detection.hpp"
 #include "speculative_decoding/dflash_model_transforms.hpp"
 #include "speculative_decoding/mtp_model_transforms.hpp"
 #include "utils.hpp"
@@ -130,6 +131,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
         } else {
             m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
         }
+    } else if (draft_model_descr.model != nullptr && is_gemma4_mtp_assistant(draft_model_descr.model)) {
+        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
+        m_impl = SpeculativeDecodingImpl::create_with_shared_kv_assistant(main_model_descr, draft_model_descr);
     } else if (draft_model_descr.model != nullptr) {
         OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
@@ -198,6 +202,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov:
         } else {
             m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
         }
+    } else if (draft_model_descr.model != nullptr && is_gemma4_mtp_assistant(draft_model_descr.model)) {
+        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
+        m_impl = SpeculativeDecodingImpl::create_with_shared_kv_assistant(main_model_descr, draft_model_descr);
     } else if (draft_model_descr.model != nullptr) {
         OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
@@ -262,6 +269,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         } else {
             m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
         }
+    } else if (draft_model_descr.model != nullptr && is_gemma4_mtp_assistant(draft_model_descr.model)) {
+        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
+        m_impl = SpeculativeDecodingImpl::create_with_shared_kv_assistant(main_model_descr, draft_model_descr);
     } else if (draft_model_descr.model != nullptr) {
         OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
@@ -318,6 +328,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         } else {
             m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
         }
+    } else if (draft_model_descr.model != nullptr && is_gemma4_mtp_assistant(draft_model_descr.model)) {
+        auto main_model_descr = ov::genai::ModelDesc(language_model, tokenizer, std::move(embedder), device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
+        m_impl = SpeculativeDecodingImpl::create_with_shared_kv_assistant(main_model_descr, draft_model_descr);
     } else if (draft_model_descr.model != nullptr) {
         auto main_model_descr = ov::genai::ModelDesc(language_model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
         m_impl = std::make_shared<SpeculativeDecodingImpl>(main_model_descr, draft_model_descr);
@@ -384,6 +397,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         } else {
             m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
         }
+    } else if (draft_model_descr.model != nullptr && is_gemma4_mtp_assistant(draft_model_descr.model)) {
+        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model, scheduler_config, generation_config);
+        m_impl = SpeculativeDecodingImpl::create_with_shared_kv_assistant(main_model_descr, draft_model_descr);
     } else if (draft_model_descr.model != nullptr) {
         OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
@@ -455,6 +471,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
         m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+    } else if (draft_model_descr.model != nullptr && is_gemma4_mtp_assistant(draft_model_descr.model)) {
+        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model, scheduler_config, generation_config);
+        m_impl = SpeculativeDecodingImpl::create_with_shared_kv_assistant(main_model_descr, draft_model_descr);
     } else if (draft_model_descr.model != nullptr) {
         OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
@@ -524,6 +543,9 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
         m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+    } else if (draft_model_descr.model != nullptr && is_gemma4_mtp_assistant(draft_model_descr.model)) {
+        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model, scheduler_config, generation_config);
+        m_impl = SpeculativeDecodingImpl::create_with_shared_kv_assistant(main_model_descr, draft_model_descr);
     } else if (draft_model_descr.model != nullptr) {
         OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
