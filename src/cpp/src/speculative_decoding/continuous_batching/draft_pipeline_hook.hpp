@@ -108,6 +108,9 @@ private:
     GenerationHandle find_draft_handle(uint64_t request_id);
     /// @brief Finishes the draft request before its handle drops, since dropping a live handle stops the request.
     void release_draft_request(uint64_t request_id);
+    /// @brief True when the draft finished the prompt and generated tokens while the main still prefills it.
+    /// Syncing then strips those tokens, and the unpaused draft forwards a position that holds no token.
+    bool is_draft_ahead_of_prefill(const SequenceGroup::Ptr& request) const;
 
     std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> m_draft;
     Callbacks m_callbacks;
