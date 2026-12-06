@@ -10,8 +10,10 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -22,8 +24,14 @@
 #include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/equal.hpp"
+#include "openvino/op/floor_mod.hpp"
+#include "openvino/op/one_hot.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/select.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
@@ -50,6 +58,7 @@ const std::vector<int64_t> MAIN_OUTPUT(MAX_NEW_TOKENS, MAIN_TOKEN);
 const std::string DRAFT_ERROR = "draft forward failed";
 // Far more steps than any test request needs.
 constexpr size_t MAX_STEPS = 50;
+constexpr int64_t POSITION_VOCAB_SIZE = 8;
 
 // (num_candidates, num_accepted) of one validated window.
 using Window = std::pair<size_t, size_t>;
@@ -76,8 +85,7 @@ SchedulerConfig make_scheduler_config() {
     return config;
 }
 
-// The model ignores its inputs. It has 8 rows, one per batched token, because the sampler slices rows unchecked.
-ov::InferRequest compile_one_hot_model(int64_t token) {
+ov::ParameterVector make_model_inputs() {
     ov::ParameterVector parameters;
     const auto add_input = [&parameters](const std::string& name,
                                          const ov::element::Type& type,
@@ -93,7 +101,12 @@ ov::InferRequest compile_one_hot_model(int64_t token) {
     add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
     add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
     add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+    return parameters;
+}
 
+// The model ignores its inputs. It has 8 rows, one per batched token, because the sampler slices rows unchecked.
+ov::InferRequest compile_one_hot_model(int64_t token) {
+    const ov::ParameterVector parameters = make_model_inputs();
     constexpr size_t num_rows = 8;
     constexpr size_t vocab_size = 8;
     std::vector<float> rows(num_rows * vocab_size, 0.0f);
@@ -101,6 +114,34 @@ ov::InferRequest compile_one_hot_model(int64_t token) {
         rows[row * vocab_size + static_cast<size_t>(token)] = 1.0f;
     }
     const auto logits = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{num_rows, 1, vocab_size}, rows);
+    logits->output(0).get_tensor().set_names({"logits"});
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
+    return ov::Core().compile_model(model, "CPU").create_infer_request();
+}
+
+// Row i is one-hot on (position_ids[i] + 1) % POSITION_VOCAB_SIZE, so a draft that drifts off the main positions
+// proposes tokens the main rejects. At wrong_position the row is one-hot on (position + 2) % POSITION_VOCAB_SIZE.
+ov::InferRequest compile_position_model(std::optional<int64_t> wrong_position = std::nullopt) {
+    const ov::ParameterVector parameters = make_model_inputs();
+    const auto& position_ids = parameters[1];
+    const auto vocab = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {POSITION_VOCAB_SIZE});
+    const auto shifted = [&](int64_t offset) {
+        const auto constant = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {offset});
+        const auto sum = std::make_shared<ov::op::v1::Add>(position_ids, constant);
+        return std::make_shared<ov::op::v1::FloorMod>(sum, vocab);
+    };
+    std::shared_ptr<ov::Node> token = shifted(1);
+    if (wrong_position) {
+        const auto wrong = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {*wrong_position});
+        token = std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::Equal>(position_ids, wrong),
+                                                     shifted(2),
+                                                     token);
+    }
+    const auto on = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
+    const auto off = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.0f});
+    const auto one_hot = std::make_shared<ov::op::v1::OneHot>(token, vocab, on, off, -1);
+    const auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    const auto logits = std::make_shared<ov::op::v0::Unsqueeze>(one_hot, axis);
     logits->output(0).get_tensor().set_names({"logits"});
     const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
     return ov::Core().compile_model(model, "CPU").create_infer_request();
@@ -129,14 +170,13 @@ protected:
     // A core main in validation mode; the strategy installs its hook.
     class MainInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
     public:
-        MainInstance() {
-            const SchedulerConfig config = make_scheduler_config();
+        MainInstance(ov::InferRequest request, const SchedulerConfig& config) {
             m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(config, 4, 1), config);
             m_sampler = std::make_shared<Sampler>();
             m_is_validation_mode_enabled = true;
             // add_request() copies the default stop tokens, and the default eos -1 is not a valid one.
             m_generation_config.set_eos_token_id(0);
-            m_model_runner = std::make_shared<ModelRunner>(compile_one_hot_model(MAIN_TOKEN), 4, 1);
+            m_model_runner = std::make_shared<ModelRunner>(std::move(request), 4, 1);
         }
 
         // Records what the main validated, independently of the hook's metrics.
@@ -144,17 +184,18 @@ protected:
                                                               const SamplerOutput& sampler_output) override {
             for (const auto& [request_id, window] : sampler_output.validated_windows) {
                 windows.emplace_back(window.num_candidates, window.num_accepted);
+                request_windows[request_id].emplace_back(window.num_candidates, window.num_accepted);
             }
             ContinuousBatchingImpl::_commit_linear_attention_checkpoint_transactions(scheduler_output, sampler_output);
         }
 
         std::vector<Window> windows;
+        std::map<uint64_t, std::vector<Window>> request_windows;
     };
 
     class DraftInstance : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
     public:
-        explicit DraftInstance(int64_t token) {
-            const SchedulerConfig config = make_scheduler_config();
+        DraftInstance(ov::InferRequest request, const SchedulerConfig& config) {
             m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(config, 4, 1),
                                                                         config,
                                                                         true,
@@ -164,7 +205,7 @@ protected:
             // As the SDPI constructor does for a draft: sampled candidates need their proposals.
             m_sampler->set_collect_draft_proposals(true);
             m_generation_config.set_eos_token_id(0);
-            m_model_runner = std::make_shared<ModelRunner>(compile_one_hot_model(token), 4, 1);
+            m_model_runner = std::make_shared<ModelRunner>(std::move(request), 4, 1);
         }
 
         void step() override {
@@ -205,8 +246,8 @@ protected:
     }
 
     void build(int64_t draft_token) {
-        main = std::make_shared<MainInstance>();
-        draft = std::make_shared<DraftInstance>(draft_token);
+        main = std::make_shared<MainInstance>(compile_one_hot_model(MAIN_TOKEN), make_scheduler_config());
+        draft = std::make_shared<DraftInstance>(compile_one_hot_model(draft_token), make_scheduler_config());
         strategy = std::make_shared<Strategy>(main, draft);
     }
 
@@ -523,3 +564,81 @@ INSTANTIATE_TEST_SUITE_P(Cases,
                          [](const testing::TestParamInfo<bool>& info) {
                              return std::string(info.param ? "on" : "off");
                          });
+
+class TestFastDraftHookChunkedBatch : public TestFastDraftHook {
+protected:
+    static constexpr size_t CHUNKED_ASSISTANT_TOKENS = 3;
+    static constexpr size_t CHUNKED_MAX_NEW_TOKENS = 12;
+    // Next to the short request, the main prefills this prompt over several steps of at most 8 tokens.
+    static constexpr size_t LONG_PROMPT_LEN = 24;
+
+    void SetUp() override {}
+
+    void build_chunked(ov::InferRequest draft_model) {
+        SchedulerConfig config = make_scheduler_config();
+        config.num_kv_blocks = 32;
+        config.dynamic_split_fuse = true;
+        main = std::make_shared<MainInstance>(compile_position_model(), config);
+        draft = std::make_shared<DraftInstance>(std::move(draft_model), config);
+        strategy = std::make_shared<Strategy>(main, draft);
+    }
+
+    static GenerationConfig chunked_config() {
+        GenerationConfig config = make_config(CHUNKED_ASSISTANT_TOKENS, CHUNKED_MAX_NEW_TOKENS);
+        config.ignore_eos = true;
+        return config;
+    }
+
+    GenerationHandle add_prompt(uint64_t request_id, size_t prompt_len) {
+        ov::Tensor input_ids(ov::element::i64, ov::Shape{prompt_len});
+        std::fill_n(input_ids.data<int64_t>(), prompt_len, 1);
+        return strategy->add_request(request_id, input_ids, chunked_config());
+    }
+
+    // Token j of a request follows position prompt_len + j - 1, which predicts (prompt_len + j) % vocab.
+    static std::vector<int64_t> position_output(size_t prompt_len) {
+        std::vector<int64_t> output;
+        for (size_t j = 0; j < CHUNKED_MAX_NEW_TOKENS; ++j) {
+            output.push_back(static_cast<int64_t>((prompt_len + j) % POSITION_VOCAB_SIZE));
+        }
+        return output;
+    }
+};
+
+// The draft prefills the long prompt over fewer steps than the main and generates first, so its first token must
+// survive the main prefill steps for the later windows to line up.
+TEST_F(TestFastDraftHookChunkedBatch, chunked_request_accepts_full_windows) {
+    // The draft is perfect: both models predict the next token from its position.
+    build_chunked(compile_position_model());
+    const GenerationHandle short_request = add_prompt(0, PROMPT.size());
+    const GenerationHandle long_request = add_prompt(1, LONG_PROMPT_LEN);
+
+    run_to_end();
+
+    EXPECT_EQ(ids(short_request), position_output(PROMPT.size()));
+    EXPECT_EQ(ids(long_request), position_output(LONG_PROMPT_LEN));
+    for (const Window& window : main->request_windows.at(0)) {
+        EXPECT_EQ(window.second, window.first);
+    }
+    // The last window is cut to the one token left before max_new_tokens.
+    EXPECT_EQ(main->request_windows.at(1), (std::vector<Window>{{3, 3}, {3, 3}, {1, 1}}));
+}
+
+TEST_F(TestFastDraftHookChunkedBatch, wrong_first_draft_token_is_replaced) {
+    // The draft's first token for the long request, predicted from the last prompt position, disagrees with the
+    // main's, so the sync after the prefill replaces it and the draft must line up again.
+    build_chunked(compile_position_model(static_cast<int64_t>(LONG_PROMPT_LEN) - 1));
+    const GenerationHandle short_request = add_prompt(0, PROMPT.size());
+    const GenerationHandle long_request = add_prompt(1, LONG_PROMPT_LEN);
+
+    run_to_end();
+
+    EXPECT_EQ(ids(short_request), position_output(PROMPT.size()));
+    EXPECT_EQ(ids(long_request), position_output(LONG_PROMPT_LEN));
+    const std::vector<Window>& windows = main->request_windows.at(1);
+    ASSERT_FALSE(windows.empty());
+    EXPECT_EQ(windows.front().first, CHUNKED_ASSISTANT_TOKENS);
+    for (const Window& window : windows) {
+        EXPECT_EQ(window.second, window.first);
+    }
+}
