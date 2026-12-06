@@ -253,6 +253,7 @@ bool ContinuousBatchingPipeline::ContinuousBatchingImpl::_rewind_awaiting_reques
     }
     if (!m_scheduler->has_linear_attention_cache()) {
         request->update_processed_tokens_num(processed_tokens);
+        request->set_num_prefix_cache_hit_tokens(processed_tokens);
         std::vector<SequenceGroup::Ptr> requests_to_cleanup{request};
         m_scheduler->clean_empty_blocks(requests_to_cleanup);
         return true;
@@ -1195,13 +1196,22 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(st
     OPENVINO_ASSERT(m_is_validation_mode_enabled,
                     "A speculation hook needs a pipeline in validation mode, which validates the candidates it "
                     "proposes");
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     OPENVINO_ASSERT(!m_speculation_hook, "A speculation hook is already installed");
     OPENVINO_ASSERT(!m_step_hook, "A speculation hook cannot be installed on a pipeline with a step hook");
+    // A request already in the pipeline would never get on_request_added().
+    OPENVINO_ASSERT(m_awaiting_requests.empty() && m_requests.empty(),
+                    "A speculation hook can be installed only while the pipeline has no requests, running=",
+                    m_requests.size(),
+                    ", awaiting=",
+                    m_awaiting_requests.size());
     const bool needs_hidden_states = hook->needs_hidden_states();
     if (needs_hidden_states) {
+        OPENVINO_ASSERT(m_model_runner, "A speculation hook that needs hidden states needs a model runner");
         m_model_runner->use_hidden_states_output();
         _install_hidden_state_export_policy();
     }
+    // Production pipelines always have a model runner here; tests install hooks on a pipeline without one.
     if (m_model_runner) {
         m_model_runner->enable_tree_verification();
     }
