@@ -684,6 +684,13 @@ def test_rejects_echo(omni_pipe: ov_genai.OmniPipeline) -> None:
         omni_pipe.generate(PROMPT, text_config=config, talker_speech_config=_speech_config(4))
 
 
+def test_rejects_reasoning_budget(omni_pipe: ov_genai.OmniPipeline) -> None:
+    config = _text_config(4)
+    config.reasoning_config = ov_genai.ReasoningConfig(budget=1, end_token_id=1)
+    with pytest.raises(RuntimeError, match="reasoning budget"):
+        omni_pipe.generate(PROMPT, text_config=config, talker_speech_config=_speech_config(4))
+
+
 class FailingStreamer(ov_genai.StreamerBase):
     def write(self, token: int | list[int]) -> ov_genai.StreamingStatus:
         raise ValueError("streamer failure")
@@ -1335,7 +1342,7 @@ def _remove_hidden_states(model: ov.Model) -> ov.Model:
 @SKIP_PA_ON_MACOS_ARM64
 def test_paged_attention_needs_hidden_states_output(lfm3_omni_model_path: Path, tmp_path: Path) -> None:
     _write_model(lfm3_omni_model_path, tmp_path, "language", _remove_hidden_states)
-    with pytest.raises(RuntimeError, match="no hidden_states output"):
+    with pytest.raises(RuntimeError, match="neither a hidden_states nor a last_hidden_state output"):
         ov_genai.OmniPipeline(tmp_path, "CPU", ATTENTION_BACKEND="PA")
     # Without an explicit backend the pipeline falls back to SDPA, which answers in text.
     collector = TokenCollector()

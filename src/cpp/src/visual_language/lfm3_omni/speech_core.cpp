@@ -150,9 +150,11 @@ LFM3SpeechRequest::LFM3SpeechRequest(const OmniTalkerSpeechConfig& speech_config
     OPENVINO_ASSERT(text_config.stop_strings.empty() && !text_config.ignore_eos && text_config.min_new_tokens == 0 &&
                         text_config.presence_penalty == 0.0f && text_config.frequency_penalty == 0.0f &&
                         text_config.no_repeat_ngram_size == std::numeric_limits<size_t>::max() &&
-                        text_config.logprobs == 0 && !text_config.structured_output_config && !text_config.echo,
+                        text_config.logprobs == 0 && !text_config.structured_output_config && !text_config.echo &&
+                        !text_config.is_reasoning_budget_enabled(),
                     "LFM3-Omni speech output does not implement stop_strings, ignore_eos, min_new_tokens, presence or "
-                    "frequency penalties, no_repeat_ngram_size, logprobs, structured output or echo");
+                    "frequency penalties, no_repeat_ngram_size, logprobs, structured output, echo or a reasoning "
+                    "budget");
 }
 
 LFM3SpeechModelConfig LFM3SpeechModelConfig::read(const std::filesystem::path& config_dir_path) {
