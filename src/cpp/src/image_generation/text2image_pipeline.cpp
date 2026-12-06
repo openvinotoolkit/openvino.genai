@@ -15,6 +15,7 @@
 #include "image_generation/qwen_image_pipeline.hpp"
 #include "image_generation/qwen_image21_pipeline.hpp"
 #include "image_generation/zimage_pipeline.hpp"
+#include "image_generation/bagel_pipeline.hpp"
 
 #include "utils.hpp"
 
@@ -22,7 +23,7 @@ namespace ov {
 namespace genai {
 
 Text2ImagePipeline::Text2ImagePipeline(const std::filesystem::path& root_dir) {
-    const std::string class_name = get_class_name(root_dir);
+    const std::string class_name = is_bagel_model_dir(root_dir) ? "BagelPipeline" : get_class_name(root_dir);
 
     auto start_time = std::chrono::steady_clock::now();
     if (class_name == "StableDiffusionPipeline" || 
@@ -42,6 +43,8 @@ Text2ImagePipeline::Text2ImagePipeline(const std::filesystem::path& root_dir) {
         m_impl = std::make_shared<QwenImage21Pipeline>(PipelineType::TEXT_2_IMAGE, root_dir);
     } else if (class_name == "ZImagePipeline") {
         m_impl = std::make_shared<ZImagePipeline>(PipelineType::TEXT_2_IMAGE, root_dir);
+    } else if (class_name == "BagelPipeline") {
+        m_impl = std::make_shared<BagelImagePipeline>(PipelineType::TEXT_2_IMAGE, root_dir);
     } else {
         OPENVINO_THROW("Unsupported text to image generation pipeline '", class_name, "'");
     }
@@ -49,7 +52,7 @@ Text2ImagePipeline::Text2ImagePipeline(const std::filesystem::path& root_dir) {
 }
 
 Text2ImagePipeline::Text2ImagePipeline(const std::filesystem::path& root_dir, const std::string& device, const ov::AnyMap& properties) {
-    const std::string class_name = get_class_name(root_dir);
+    const std::string class_name = is_bagel_model_dir(root_dir) ? "BagelPipeline" : get_class_name(root_dir);
 
     auto start_time = std::chrono::steady_clock::now();
     if (class_name == "StableDiffusionPipeline" ||
@@ -69,6 +72,8 @@ Text2ImagePipeline::Text2ImagePipeline(const std::filesystem::path& root_dir, co
         m_impl = std::make_shared<QwenImage21Pipeline>(PipelineType::TEXT_2_IMAGE, root_dir, device, properties);
     } else if (class_name == "ZImagePipeline") {
         m_impl = std::make_shared<ZImagePipeline>(PipelineType::TEXT_2_IMAGE, root_dir, device, properties);
+    } else if (class_name == "BagelPipeline") {
+        m_impl = std::make_shared<BagelImagePipeline>(PipelineType::TEXT_2_IMAGE, root_dir, device, properties);
     } else {
         OPENVINO_THROW("Unsupported text to image generation pipeline '", class_name, "'");
     }
@@ -89,6 +94,8 @@ Text2ImagePipeline::Text2ImagePipeline(const Image2ImagePipeline& pipe) {
         m_impl = std::make_shared<Flux2KleinPipeline>(PipelineType::TEXT_2_IMAGE, *flux2_klein);
     } else if (auto qwen_image = std::dynamic_pointer_cast<QwenImagePipeline>(pipe.m_impl); qwen_image != nullptr) {
         m_impl = std::make_shared<QwenImagePipeline>(PipelineType::TEXT_2_IMAGE, *qwen_image);
+    } else if (auto bagel = std::dynamic_pointer_cast<BagelImagePipeline>(pipe.m_impl); bagel != nullptr) {
+        m_impl = std::make_shared<BagelImagePipeline>(PipelineType::TEXT_2_IMAGE, *bagel);
     } else {
         OPENVINO_THROW("Cannot convert specified Image2ImagePipeline to Text2ImagePipeline");
     }

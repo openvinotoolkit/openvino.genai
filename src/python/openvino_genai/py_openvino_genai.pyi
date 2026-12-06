@@ -2428,6 +2428,10 @@ class Image2ImagePipeline:
             strength: strength for image to image generation. 1.0f means initial image is fully noised,
             max_sequence_length: int - length of t5_encoder_model input
         
+            BAGEL only: cfg_img_scale: float, cfg_interval: [float, float], timestep_shift: float, cfg_renorm_min: float,
+            cfg_renorm_type: str ('global', 'channel' or 'text_channel'); with several images, num_frames: int - number of
+            next frames to predict, frame_labels: list[str] - text before each input frame
+        
             :return: ov.Tensor with resulting images
             :rtype: ov.Tensor
         """
@@ -2440,7 +2444,7 @@ class Image2ImagePipeline:
             :param prompt: input prompt
             :type prompt: str
         
-            :param image: initial images. Only Qwen-Image 2.1 accepts more than one image
+            :param image: initial images. Only Qwen-Image 2.1 and BAGEL accept more than one image
             :type image: collections.abc.Sequence[ov.Tensor]
         
             :param kwargs: arbitrary keyword arguments with keys corresponding to generate params.
@@ -2462,6 +2466,10 @@ class Image2ImagePipeline:
             adapters: LoRA adapters,
             strength: strength for image to image generation. 1.0f means initial image is fully noised,
             max_sequence_length: int - length of t5_encoder_model input
+        
+            BAGEL only: cfg_img_scale: float, cfg_interval: [float, float], timestep_shift: float, cfg_renorm_min: float,
+            cfg_renorm_type: str ('global', 'channel' or 'text_channel'); with several images, num_frames: int - number of
+            next frames to predict, frame_labels: list[str] - text before each input frame
         
             :return: ov.Tensor with resulting images
             :rtype: ov.Tensor
@@ -5932,6 +5940,10 @@ class Text2ImagePipeline:
             adapters: LoRA adapters,
             strength: strength for image to image generation. 1.0f means initial image is fully noised,
             max_sequence_length: int - length of t5_encoder_model input
+        
+            BAGEL only: cfg_img_scale: float, cfg_interval: [float, float], timestep_shift: float, cfg_renorm_min: float,
+            cfg_renorm_type: str ('global', 'channel' or 'text_channel'); with several images, num_frames: int - number of
+            next frames to predict, frame_labels: list[str] - text before each input frame
         
             :return: ov.Tensor with resulting images
             :rtype: ov.Tensor

@@ -52,6 +52,13 @@ void update_npu_properties(const std::filesystem::path& models_dir, ov::AnyMap& 
         case VLMModelType::GEMMA3:
             properties.insert({"NPUW_LLM_PREFILL_HINT", "STATIC"});
             break;
+        case VLMModelType::BAGEL:
+            // an image block attends bidirectionally, so prefill chunks must not split it
+            properties.insert({"NPUW_LLM_PREFILL_HINT", "STATIC"});
+            // f16 RMSNorm overflows on the BAGEL residual stream (and the compiler fails without this)
+            properties.insert(
+                {"NPU_COMPILATION_MODE_PARAMS", "compute-layers-with-higher-precision=Power,ReduceMean"});
+            break;
         default:
             break;
     }
@@ -182,8 +189,10 @@ private:
         // Linear attention forces full KV cache reset, need to provide all image/video embeddings.
         // The Molmo2 chat template places the media of all turns in front of the conversation, so a new image or video
         // goes before the text of earlier turns and the KV cache cannot be reused past the first image.
+        // BAGEL position ids depend on the whole prompt
         m_use_full_chat_history =
-            m_is_npu || cache_state.has_linear() || m_vlm_config.model_type == VLMModelType::MOLMO2;
+            m_is_npu || cache_state.has_linear() || m_vlm_config.model_type == VLMModelType::MOLMO2 ||
+            m_vlm_config.model_type == VLMModelType::BAGEL;
     }
 
     void initialize_from_model_and_dir(

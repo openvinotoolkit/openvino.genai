@@ -46,6 +46,7 @@ VLMModelType to_vlm_model_type(const std::string& value) {
         {"lfm3_vl", VLMModelType::LFM3_VL},
         {"lfm3_omni", VLMModelType::LFM3_OMNI},
         {"molmo2", VLMModelType::MOLMO2},
+        {"bagel", VLMModelType::BAGEL},
     };
 
     auto it = model_types_map.find(value);
@@ -117,6 +118,19 @@ VLMConfig::VLMConfig(const std::filesystem::path& json_path) {
         read_json_param(parsed, "image_low_res_id", molmo2_image_low_res_id);
         read_json_param(parsed, "frame_start_token_id", molmo2_frame_start_token_id);
         read_json_param(parsed, "frame_end_token_id", molmo2_frame_end_token_id);
+    }
+
+    // BAGEL: image token ids at the top level, ViT grid in vision_config
+    if (model_type == VLMModelType::BAGEL) {
+        read_json_param(parsed, "text_config.hidden_size", hidden_size);
+        read_json_param(parsed, "start_of_image_token_id", bagel_start_of_image_token_id);
+        read_json_param(parsed, "end_of_image_token_id", bagel_end_of_image_token_id);
+        read_json_param(parsed, "image_token_id", bagel_image_token_id);
+        read_json_param(parsed, "vision_config.patch_size", bagel_vit_patch_size);
+        read_json_param(parsed, "vision_config.max_num_patches_per_side", bagel_max_num_patches_per_side);
+        OPENVINO_ASSERT(bagel_vit_patch_size > 0, "BAGEL: vision_config.patch_size must be positive");
+        OPENVINO_ASSERT(bagel_max_num_patches_per_side > 0,
+                        "BAGEL: vision_config.max_num_patches_per_side must be positive");
     }
 
     // For gemma3 `text_config.use_bidirectional_attention` can be absent or boolean

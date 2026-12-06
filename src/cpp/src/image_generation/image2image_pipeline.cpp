@@ -15,6 +15,7 @@
 #include "image_generation/qwen_image_pipeline.hpp"
 #include "image_generation/qwen_image21_pipeline.hpp"
 #include "image_generation/zimage_pipeline.hpp"
+#include "image_generation/bagel_pipeline.hpp"
 
 #include "utils.hpp"
 
@@ -22,7 +23,7 @@ namespace ov {
 namespace genai {
 
 Image2ImagePipeline::Image2ImagePipeline(const std::filesystem::path& root_dir) {
-    const std::string class_name = get_class_name(root_dir);
+    const std::string class_name = is_bagel_model_dir(root_dir) ? "BagelPipeline" : get_class_name(root_dir);
 
     auto start_time = std::chrono::steady_clock::now();
     if (class_name == "StableDiffusionPipeline" || class_name == "LatentConsistencyModelPipeline") {
@@ -41,6 +42,8 @@ Image2ImagePipeline::Image2ImagePipeline(const std::filesystem::path& root_dir) 
         m_impl = std::make_shared<QwenImage21Pipeline>(PipelineType::IMAGE_2_IMAGE, root_dir);
     } else if (class_name == "ZImagePipeline") {
         m_impl = std::make_shared<ZImagePipeline>(PipelineType::IMAGE_2_IMAGE, root_dir);
+    } else if (class_name == "BagelPipeline") {
+        m_impl = std::make_shared<BagelImagePipeline>(PipelineType::IMAGE_2_IMAGE, root_dir);
     } else {
         OPENVINO_THROW("Unsupported image to image generation pipeline '", class_name, "'");
     }
@@ -48,7 +51,7 @@ Image2ImagePipeline::Image2ImagePipeline(const std::filesystem::path& root_dir) 
 }
 
 Image2ImagePipeline::Image2ImagePipeline(const std::filesystem::path& root_dir, const std::string& device, const ov::AnyMap& properties) {
-    const std::string class_name = get_class_name(root_dir);
+    const std::string class_name = is_bagel_model_dir(root_dir) ? "BagelPipeline" : get_class_name(root_dir);
 
     auto start_time = std::chrono::steady_clock::now();
     if (class_name == "StableDiffusionPipeline" || class_name == "LatentConsistencyModelPipeline") {
@@ -67,6 +70,8 @@ Image2ImagePipeline::Image2ImagePipeline(const std::filesystem::path& root_dir, 
         m_impl = std::make_shared<QwenImage21Pipeline>(PipelineType::IMAGE_2_IMAGE, root_dir, device, properties);
     } else if (class_name == "ZImagePipeline") {
         m_impl = std::make_shared<ZImagePipeline>(PipelineType::IMAGE_2_IMAGE, root_dir, device, properties);
+    } else if (class_name == "BagelPipeline") {
+        m_impl = std::make_shared<BagelImagePipeline>(PipelineType::IMAGE_2_IMAGE, root_dir, device, properties);
     } else {
         OPENVINO_THROW("Unsupported image to image generation pipeline '", class_name, "'");
     }
