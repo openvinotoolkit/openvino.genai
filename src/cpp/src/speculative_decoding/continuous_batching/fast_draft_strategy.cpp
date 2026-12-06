@@ -329,6 +329,7 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
     const float main_duration =
         std::max(0.f, step_duration - static_cast<float>(m_draft_metrics->draft_microseconds() - draft_before));
     m_sd_metrics.main_duration += main_duration / 1e6;
+    m_sd_metrics.draft_duration += (m_draft_metrics->draft_microseconds() - draft_before) / 1e6;
 
     const size_t num_generated_tokens = m_draft_metrics->generated_tokens() - generated_before;
     if (num_generated_tokens > 0) {
@@ -343,6 +344,11 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
         main_raw_perf_counters.m_inference_durations[0] += MicroSeconds(m_pipeline_metrics.inference_duration);
         main_raw_perf_counters.m_batch_sizes.push_back(num_generated_tokens);
         m_sd_metrics.update_generated_len(num_generated_tokens);
+    }
+
+    if (utils::env_setup_for_print_debug_info() && !m_main_pipeline->has_non_finished_requests()) {
+        merged_sd_metrics().print(true);
+        m_sd_metrics.clean_up();
     }
 }
 
@@ -521,8 +527,13 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::discard_request(uint64
 SpeculativeDecodingMetrics
 ContinuousBatchingPipeline::SpeculativeDecodingImpl::get_speculative_decoding_metrics() {
     std::lock_guard<std::mutex> lock{m_step_mutex};
-    // The hook keeps the draft side; this instance times the main steps and counts their tokens.
+    return merged_sd_metrics();
+}
+
+SpeculativeDecodingMetrics ContinuousBatchingPipeline::SpeculativeDecodingImpl::merged_sd_metrics() const {
+    // The hook keeps the per-request draft metrics; this instance keeps the totals the debug summary cleans up.
     SpeculativeDecodingMetrics metrics = m_draft_metrics->get_metrics();
+    metrics.draft_duration = m_sd_metrics.draft_duration;
     metrics.main_duration = m_sd_metrics.main_duration;
     metrics.m_generated_len = m_sd_metrics.m_generated_len;
     return metrics;

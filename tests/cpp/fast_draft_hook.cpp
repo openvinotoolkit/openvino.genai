@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <map>
@@ -160,6 +161,44 @@ struct FailedCase {
     const char* name;
     FailedProbe probe;
 };
+
+// Sets OPENVINO_LOG_LEVEL for one test and restores the previous value, even when the test throws.
+class ScopedLogLevel {
+public:
+    explicit ScopedLogLevel(const char* value) {
+        if (const char* previous = std::getenv("OPENVINO_LOG_LEVEL")) {
+            m_previous = previous;
+        }
+        set(value);
+    }
+    ~ScopedLogLevel() {
+        set(m_previous ? m_previous->c_str() : nullptr);
+    }
+
+private:
+    static void set(const char* value) {
+#ifdef _WIN32
+        _putenv_s("OPENVINO_LOG_LEVEL", value ? value : "");
+#else
+        if (value) {
+            setenv("OPENVINO_LOG_LEVEL", value, 1);
+        } else {
+            unsetenv("OPENVINO_LOG_LEVEL");
+        }
+#endif
+    }
+
+    std::optional<std::string> m_previous;
+};
+
+size_t count_occurrences(const std::string& text, const std::string& pattern) {
+    size_t count = 0;
+    for (size_t position = text.find(pattern); position != std::string::npos;
+         position = text.find(pattern, position + pattern.size())) {
+        ++count;
+    }
+    return count;
+}
 
 }  // namespace
 
@@ -347,6 +386,25 @@ TEST_F(TestFastDraftHook, generate_resets_metrics_per_call) {
               first.draft_step_metrics.raw_metrics.m_durations.size());
     EXPECT_EQ(second.draft_model_metrics.raw_metrics.m_batch_sizes, first.draft_model_metrics.raw_metrics.m_batch_sizes);
     EXPECT_EQ(second.main_model_metrics.raw_metrics.m_batch_sizes, first.main_model_metrics.raw_metrics.m_batch_sizes);
+}
+
+TEST_F(TestFastDraftHook, debug_log_level_prints_metrics_summary_once_per_generate) {
+    // Above WARNING, which env_setup_for_print_debug_info() takes as the debug switch.
+    const ScopedLogLevel log_level("3");
+    const std::string summary_line = "Generated tokens: " + std::to_string(MAX_NEW_TOKENS) + "\n";
+
+    for (int call = 0; call < 2; ++call) {
+        SCOPED_TRACE(testing::Message() << "generate call " << call);
+        testing::internal::CaptureStdout();
+        generate_one();
+        const std::string output = testing::internal::GetCapturedStdout();
+
+        // The summary is cleaned after printing, so the second call does not add up both runs.
+        EXPECT_EQ(count_occurrences(output, "Generated tokens: "), 1u);
+        EXPECT_THAT(output, testing::HasSubstr(summary_line));
+        EXPECT_THAT(output, testing::HasSubstr("Main model duration, sec: "));
+        EXPECT_EQ(strategy->get_speculative_decoding_metrics().m_generated_len, 0u);
+    }
 }
 
 TEST_F(TestFastDraftHook, removal_drops_per_request_metrics) {
