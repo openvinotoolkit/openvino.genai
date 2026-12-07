@@ -71,12 +71,16 @@ void assert_supported_add_request_lora_modes(const std::optional<AdapterConfig>&
 std::shared_ptr<ContinuousBatchingPipeline::IContinuousBatchingPipeline>
 ContinuousBatchingPipeline::make_mtp_pipeline(const ModelDesc& main_model, const ModelDesc& draft_model,
                                               const std::shared_ptr<InputsEmbedder>& embedder) {
-    const auto draft_inputs = draft_model.model->inputs();
+    // MTP implementations transform the assistant graph in place, keep the caller's draft_model() descriptor intact.
+    ModelDesc local_draft_model = draft_model;
+    local_draft_model.model = draft_model.model->clone();
+    const auto draft_inputs = local_draft_model.model->inputs();
+
     if (std::any_of(draft_inputs.begin(), draft_inputs.end(),
                     [](const auto& input) { return input.get_names().count("full_attention_key") != 0; })) {
-        return std::make_shared<Gemma4MtpDecodingImpl>(main_model, draft_model, embedder);
+        return std::make_shared<Gemma4MtpDecodingImpl>(main_model, local_draft_model, embedder);
     }
-    return std::make_shared<MtpDecodingImpl>(main_model, draft_model, embedder);
+    return std::make_shared<MtpDecodingImpl>(main_model, local_draft_model, embedder);
 }
 
 ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::path& models_path,
