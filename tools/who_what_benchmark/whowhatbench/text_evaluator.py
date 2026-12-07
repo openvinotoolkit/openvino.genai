@@ -70,9 +70,14 @@ class TextEvaluator(BaseEvaluator):
         self.generation_config_extra = generation_config_extra or {}
         self.kld_ctx = kld_ctx
         self.kld_chunk = kld_chunk
-        if generation_config is not None and seqs_per_request is not None and batch_size == 1:
+        if (
+            generation_config is not None
+            and seqs_per_request is not None
+            and type(batch_size) is int
+            and batch_size == 1
+        ):
             batch_size = seqs_per_request
-        if batch_size < 1:
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer.")
         self.batch_size = batch_size
         self.empty_adapters = empty_adapters

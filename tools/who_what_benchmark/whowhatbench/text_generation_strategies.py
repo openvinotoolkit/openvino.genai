@@ -284,12 +284,11 @@ class OptimumHFGeneration(BaseGenerationStrategy):
         tokens = _first_sequence_per_prompt(tokens, len(prompts))
 
         eos_token_ids = None
-        if len(encoded) > 1:
-            eos_token_id = model.generation_config.eos_token_id
-            if isinstance(eos_token_id, int):
-                eos_token_id = [eos_token_id]
-            if eos_token_id:
-                eos_token_ids = torch.tensor(eos_token_id, device=tokens.device)
+        eos_token_id = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+        if isinstance(eos_token_id, int):
+            eos_token_id = [eos_token_id]
+        if eos_token_id:
+            eos_token_ids = torch.tensor(eos_token_id, device=tokens.device)
 
         results = []
         for row, inputs in enumerate(encoded):
