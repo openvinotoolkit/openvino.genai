@@ -47,11 +47,11 @@ reference, not the PA target.
    prefix; it does not copy or re-quantize KV. Each request retains only the
    selected target hidden state.
 3. For each draft position, the assistant receives the embedding of the last
-   token concatenated with the current hidden state and a sequential position
-   ID. The assistant's compiled cache layout and precision must match the
-   target's. The draft PA transformation reads the full accepted prefix from
-   the cache; its unused new-token KV inputs do not decode quantized cache
-   bytes or write a draft cache. The assistant
+   token concatenated with the current hidden state and the position ID of the
+   last accepted token, held fixed throughout the round. The assistant's compiled
+   cache layout and precision must match the target's. The draft PA transformation
+   reads the full accepted prefix from the cache; its unused new-token KV inputs
+   do not decode quantized cache bytes or write a draft cache. The assistant
    greedily selects the next token and feeds its output hidden state into the
    following draft call.
 4. Draft candidates are submitted to the target's validation-mode pipeline.

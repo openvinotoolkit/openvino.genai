@@ -125,6 +125,14 @@ MtpRTInfo extract_mtp_info_from_config(ov::AnyMap& config) {
 void apply_mtp_rt_info(const std::shared_ptr<ov::Model>& model, ov::AnyMap& properties) {
     if (model->has_rt_info("mtp_mode") && model->get_rt_info<bool>("mtp_mode")) {
         properties["mtp_mode"] = true;
+        return;
+    }
+    // Gemma4 MTP assistant exports carry no rt_info flag; detect them by the shared KV input.
+    for (const auto& input : model->inputs()) {
+        if (input.get_names().count("full_attention_key") != 0) {
+            properties["mtp_mode"] = true;
+            return;
+        }
     }
 }
 

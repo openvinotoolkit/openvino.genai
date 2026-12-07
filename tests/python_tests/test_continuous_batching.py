@@ -43,6 +43,7 @@ from utils.hugging_face import (
     download_and_convert_model,
     export_with_optimum_cli,
     generate_and_save_gemma4_mtp_assistant_model,
+    generate_and_save_gemma4_mtp_bigram_assistant_model,
     run_hugging_face,
     sanitize_model_id,
 )
@@ -1280,21 +1281,96 @@ def test_gemma4_mtp_pa_matches_main_only(gemma4_mtp_vlm_model_path: Path):
     assert all(r.extended_perf_metrics is not None for r in actual)
 
 
-def test_gemma4_mtp_pa_counts_final_round_acceptance(gemma4_mtp_vlm_model_path: Path):
+def test_gemma4_mtp_pa_counts_final_round_acceptance(gemma4_mtp_vlm_model_path: Path, tmp_path: Path):
+    prompt = "OpenVINO is"
+    config = GenerationConfig(
+        do_sample=False, max_new_tokens=16, num_assistant_tokens=3, ignore_eos=True, apply_chat_template=False
+    )
+
+    def generate_step_tokens(pipeline: ContinuousBatchingPipeline) -> list[list[int]]:
+        handle = pipeline.add_request(0, prompt, config)
+        step_tokens = []
+        while pipeline.has_non_finished_requests():
+            pipeline.step()
+            if handle.can_read():
+                step_tokens.extend(list(output.generated_ids) for output in handle.read().values())
+        return step_tokens
+
+    baseline = ContinuousBatchingPipeline(gemma4_mtp_vlm_model_path, SchedulerConfig(), "CPU")
+    reference = [token for tokens in generate_step_tokens(baseline) for token in tokens]
+    del baseline
+
+    # The assistant drafts the reference continuation, so the target accepts the drafts.
+    next_tokens = {}
+    for token, next_token in zip(reference, reference[1:]):
+        next_tokens.setdefault(token, next_token)
+    assistant_path = generate_and_save_gemma4_mtp_bigram_assistant_model(
+        gemma4_mtp_vlm_model_path, tmp_path / "assistant", next_tokens
+    )
+
+    def make_pipeline():
+        return ContinuousBatchingPipeline(
+            gemma4_mtp_vlm_model_path,
+            SchedulerConfig(),
+            "CPU",
+            {"draft_model": draft_model(assistant_path, "CPU")},
+        )
+
+    # Every step emits the accepted drafts followed by one target token.
+    step_tokens = generate_step_tokens(make_pipeline())
+
+    # The round that reaches max_new_tokens accepts drafts, and they are counted.
+    assert len(step_tokens[-1]) > 1
+    metrics = make_pipeline().generate([prompt], [config])[0].extended_perf_metrics
+    main_steps = len(metrics.main_model_metrics.raw_metrics.m_durations)
+    assert main_steps + metrics.get_num_accepted_tokens() == config.max_new_tokens
+
+    # Stop on an accepted draft token: the step that accepts it emits no target token after it.
+    seen = set()
+    stop_token = None
+    for step, tokens in enumerate(step_tokens):
+        for position, token in enumerate(tokens):
+            if stop_token is None and position < len(tokens) - 1 and token not in seen:
+                stop_token = token
+                expected_accepted = sum(len(t) - 1 for t in step_tokens[:step]) + position + 1
+            seen.add(token)
+    assert stop_token is not None
+
+    config.ignore_eos = False
+    config.stop_token_ids = {stop_token}
+    result = make_pipeline().generate([prompt], [config])[0]
+    assert result.extended_perf_metrics.get_num_accepted_tokens() == expected_accepted
+
+
+def test_gemma4_mtp_pa_recompute_preemption(gemma4_mtp_vlm_model_path: Path):
     assistant_path = generate_and_save_gemma4_mtp_assistant_model(gemma4_mtp_vlm_model_path)
-    config = GenerationConfig(do_sample=False, max_new_tokens=5, num_assistant_tokens=3, ignore_eos=True)
+    config = GenerationConfig(
+        do_sample=False, max_new_tokens=64, num_assistant_tokens=3, ignore_eos=True, apply_chat_template=False
+    )
+    prompts = ["OpenVINO is", "The sky is", "Hello world"]
+
+    def make_scheduler_config() -> SchedulerConfig:
+        scheduler_config = SchedulerConfig()
+        # Fewer KV blocks than the requests need together, so the scheduler preempts by recompute;
+        # the small batch budget splits the recompute over several steps.
+        scheduler_config.num_kv_blocks = 4
+        scheduler_config.dynamic_split_fuse = True
+        scheduler_config.max_num_batched_tokens = 16
+        scheduler_config.enable_prefix_caching = False
+        return scheduler_config
+
+    baseline = ContinuousBatchingPipeline(gemma4_mtp_vlm_model_path, make_scheduler_config(), "CPU")
+    expected = baseline.generate(prompts, [config] * len(prompts))
+    del baseline
 
     pipeline = ContinuousBatchingPipeline(
         gemma4_mtp_vlm_model_path,
-        SchedulerConfig(),
+        make_scheduler_config(),
         "CPU",
         {"draft_model": draft_model(assistant_path, "CPU")},
     )
-    result = pipeline.generate(["OpenVINO is"], [config])[0]
-    metrics = result.extended_perf_metrics
-    main_steps = len(metrics.main_model_metrics.raw_metrics.m_durations)
-    # Every target step emits one token plus the draft tokens it accepted, including the finishing step.
-    assert main_steps + metrics.get_num_accepted_tokens() == config.max_new_tokens
+    actual = pipeline.generate(prompts, [config] * len(prompts))
+    assert [r.m_generation_ids for r in actual] == [r.m_generation_ids for r in expected]
 
 
 @pytest.mark.parametrize("dynamic_split_fuse", [True, False])

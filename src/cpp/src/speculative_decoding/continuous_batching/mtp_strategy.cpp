@@ -500,7 +500,7 @@ GenerationHandle ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::add_request(
     const size_t previous_tokens = m_inputs_embedder->get_cache_state().get_state().size();
     const std::vector<ov::genai::EncodedImage> images;
     [[maybe_unused]] const auto [normalized, image_sequence, video_sequence, audio_sequence] =
-        m_inputs_embedder->normalize_prompt(prompt, 0, images);
+        m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, images, {}, {});
     (void)audio_sequence;
     ov::Tensor embeds = m_inputs_embedder->get_inputs_embeds(normalized, images, metrics, true, image_sequence);
     const auto& cached_ids = m_inputs_embedder->get_cache_state().get_state();
@@ -524,16 +524,31 @@ void ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::accept_verified_tokens(
         if (group.get_num_processed_tokens() <= processed_before.at(request_id)) {
             continue;
         }
-        OPENVINO_ASSERT(group.get_num_tokens_to_validate() == 0,
-                        "Gemma4 MTP requires the verification window of request ", request_id,
-                        " to be scheduled in a single step.");
-        const size_t generated_length = group.get_sequences().front()->get_generated_len();
-        // A prompt chunk without the last prompt token generates nothing.
-        if (generated_length == state.verified_length) {
+        // _fit_validation_window() runs a window whole or stops before its base token, so remaining
+        // candidates mean a recompute chunk ended before the window; keep pending_drafts for a later step.
+        if (group.get_num_tokens_to_validate() != 0) {
             continue;
         }
-        const size_t new_tokens = generated_length - state.verified_length;
-        const size_t accepted = std::min(state.pending_drafts, new_tokens - 1);
+        const size_t generated_length = group.get_sequences().front()->get_generated_len();
+        const auto& windows = m_main_pipeline->get_validated_windows();
+        const auto window = windows.find(request_id);
+        // A prompt chunk without the last prompt token generates nothing.
+        if (window == windows.end() && generated_length == state.verified_length) {
+            continue;
+        }
+        // A stop string excluded from the output can remove tokens verified in earlier steps,
+        // so generated_length can be below verified_length.
+        const size_t new_tokens =
+            generated_length > state.verified_length ? generated_length - state.verified_length : 0;
+        // An accepted stop token finishes the window without a bonus token, so the output length delta
+        // undercounts it; the sampler reports the accepted candidates of the window instead.
+        size_t accepted = 0;
+        if (state.pending_drafts) {
+            OPENVINO_ASSERT(window != windows.end() && window->second.num_candidates == state.pending_drafts,
+                            "Gemma4 MTP target did not validate the ", state.pending_drafts,
+                            " pending candidates of request ", request_id, ".");
+            accepted = window->second.num_accepted;
+        }
         m_perf_metrics.num_accepted_tokens += accepted;
         if (state.pending_drafts) {
             m_sd_metrics.update_acceptance_rate(request_id, 100.f * accepted / state.pending_drafts);
@@ -548,7 +563,12 @@ void ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::accept_verified_tokens(
             const ov::Tensor& hidden = request->second.begin()->second.hidden_states;
             OPENVINO_ASSERT(hidden && hidden.get_shape().size() == 3,
                             "Gemma4 MTP target did not provide hidden states.");
-            const size_t row = state.verified_length == 0 ? hidden.get_shape()[0] - 1 : accepted;
+            const size_t rows = hidden.get_shape()[0];
+            OPENVINO_ASSERT(rows > state.pending_drafts,
+                            "Gemma4 MTP target did not export the verification window: rows=", rows,
+                            ", pending drafts=", state.pending_drafts, ".");
+            // Rows of a recompute chunk may precede the verification window, so count from the last row.
+            const size_t row = rows - 1 - state.pending_drafts + accepted;
             OPENVINO_ASSERT(row < hidden.get_shape()[0],
                             "Gemma4 MTP target did not provide the accepted token's hidden state: row=",
                             row, ", hidden length=", hidden.get_shape()[0],
@@ -581,7 +601,9 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
     std::array<ov::Tensor, 4> shared_tensors;
     int32_t max_context_len = 0;
     auto main = std::static_pointer_cast<ContinuousBatchingForMtpDecodingImpl>(m_main_pipeline);
-    // The sampler cannot verify a partially scheduled window, so all decoding windows must fit one batch.
+    // Reserve the base token of every decoding request and give only the rest of the batch to drafts, so all
+    // verification windows fit one batch and every decoding request advances each step. Without the reservation,
+    // _fit_validation_window() could defer a window for as long as earlier requests fill the batch.
     size_t free_batch_tokens = m_max_num_batched_tokens;
     for (const auto& [request_id, generated] : requests) {
         if (!generated.empty() && !generated.begin()->second.token_ids.empty()) {
@@ -598,6 +620,12 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
         if (!state.hidden_state || state.pending_drafts) {
             continue;
         }
+        const size_t length = state.prompt_length + sequence.token_ids.size();
+        // Recompute preemption frees the KV blocks of the request; get_mtp_pa_cache() needs the accepted
+        // prefix to be resident again.
+        if (state.main_group->get_num_processed_tokens() + 1 < length) {
+            continue;
+        }
         const auto& config = m_request_configs.at(request_id);
         const size_t remaining = config.get_max_new_tokens(state.prompt_length) - sequence.token_ids.size();
         const size_t limit = std::min({config.num_assistant_tokens.value_or(m_default_num_assistant_tokens),
@@ -607,7 +635,6 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
             continue;
         }
         free_batch_tokens -= limit;
-        const size_t length = state.prompt_length + sequence.token_ids.size();
         OPENVINO_ASSERT(length + limit <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
                         "Gemma4 MTP draft requires an i32-compatible context length.");
         auto cache = main->get_mtp_pa_cache(request_id, m_main_cache_layers, length - 1);
@@ -645,7 +672,9 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
         for (size_t i = 0; i < active.size(); ++i) {
             const auto& sequence = *active[i];
             ids.data<int64_t>()[i] = sequence.token;
-            positions.data<int64_t>()[i] = static_cast<int64_t>(sequence.length - 1 + step);
+            // The drafter queries every candidate of the round at the position of the last accepted token,
+            // like StatefulGemma4MTPLLMPipeline::draft_tokens() and the HF Gemma4 assistant candidate generator.
+            positions.data<int64_t>()[i] = static_cast<int64_t>(sequence.length - 1);
             past_lens.data<int32_t>()[i] = static_cast<int32_t>(sequence.length - 1);
             subsequence_begins.data<int32_t>()[i] = static_cast<int32_t>(i);
             block_indices_begins.data<int32_t>()[i] = static_cast<int32_t>(block_offset);
@@ -707,9 +736,10 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
             sequence.token = std::max_element(scores, scores + logits.get_shape()[2]) - scores;
             sequence.tokens.push_back(sequence.token);
             const auto& config = *sequence.config;
-            sequence.stopped = (!config.ignore_eos && sequence.token == config.eos_token_id) ||
-                std::find(config.stop_token_ids.begin(), config.stop_token_ids.end(), sequence.token) !=
-                    config.stop_token_ids.end();
+            sequence.stopped = !config.ignore_eos &&
+                 (sequence.token == config.eos_token_id ||
+                  std::find(config.stop_token_ids.begin(), config.stop_token_ids.end(), sequence.token) !=
+                      config.stop_token_ids.end());
             if (!sequence.stopped && step + 1 < sequence.limit) {
                 ov::Tensor next_hidden(ov::element::f32, {1, 1, hidden_size});
                 std::copy_n(hidden.data<const float>() + i * hidden_size,
@@ -728,8 +758,8 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
 
 void ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::step() {
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
-    std::cout << "GEMMA4 STEP" << std::endl;
     try {
+        const auto step_start = std::chrono::steady_clock::now();
         m_main_pipeline->pull_awaiting_requests();
         const auto before = m_main_pipeline->get_generated_requests();
         const auto drafts = draft_tokens(before);
@@ -764,10 +794,14 @@ void ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::step() {
         m_pipeline_metrics = m_main_pipeline->get_metrics();
         const auto main_duration = PerfMetrics::get_microsec(main_end - main_start);
         const size_t processed = m_main_pipeline->get_processed_tokens_per_iteration();
+        const auto after = m_main_pipeline->get_generated_requests();
+        accept_verified_tokens(processed_before, after);
         if (processed) {
+            // The aggregate metrics cover the whole speculative step: drafting, candidate insertion and verification.
+            const auto step_duration = PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
             auto& raw = m_perf_metrics.raw_metrics;
-            raw.m_token_infer_durations.emplace_back(main_duration);
-            raw.m_inference_durations[0] += MicroSeconds(main_duration);
+            raw.m_token_infer_durations.emplace_back(step_duration);
+            raw.m_inference_durations[0] += MicroSeconds(step_duration);
             raw.m_new_token_times.emplace_back(main_end);
             raw.m_batch_sizes.push_back(processed);
             auto& main_raw = m_perf_metrics.main_model_metrics.raw_metrics;
@@ -775,8 +809,6 @@ void ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::step() {
             main_raw.m_inference_durations[0] += MicroSeconds(m_pipeline_metrics.inference_duration);
             main_raw.m_batch_sizes.push_back(processed);
         }
-        const auto after = m_main_pipeline->get_generated_requests();
-        accept_verified_tokens(processed_before, after);
         for (auto it = m_requests.begin(); it != m_requests.end();) {
             if (!after.count(it->first)) {
                 m_request_configs.erase(it->first);

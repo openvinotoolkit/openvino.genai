@@ -189,13 +189,7 @@ std::pair<std::string, Any> draft_model(
     if (is_mtp) {
         plugin_config["mtp_mode"] = true;
     } else {
-        // Gemma4 MTP detection
-        for (const auto& input : model->inputs()) {
-            if (input.get_names().count("full_attention_key") != 0) {
-                plugin_config["mtp_mode"] = true;
-                break;
-            }
-        }
+        utils::mtp::apply_mtp_rt_info(model, plugin_config);
     }
     utils::eagle3::apply_eagle3_rt_info(model, plugin_config);
     auto generation_config = utils::from_config_json_if_exists(models_path);
