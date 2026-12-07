@@ -4,16 +4,179 @@
 #include "visual_language/lfm3_vl/classes.hpp"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <locale>
 #include <sstream>
 
+#include "openvino/core/graph_util.hpp"
 #include "openvino/genai/visual_language/perf_metrics.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/transpose.hpp"
+#include "utils.hpp"
 #include "visual_language/clip.hpp"
 #include "visual_language/qwen2vl/classes.hpp"
 #include "visual_language/qwen3_vl/classes.hpp"
 
 namespace ov::genai {
+
+namespace {
+
+constexpr const char* RAW_FRAMES_INPUT = "raw_frames";
+
+bool use_ov_vision_preprocess() {
+    const char* env = std::getenv("VISION_PREPROCESS");
+    return !(env && std::string(env) == "CPP");
+}
+
+std::shared_ptr<ov::Node> i64_constant(const std::vector<int64_t>& values) {
+    return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{values.size()}, values);
+}
+
+bool same_preprocessing(const ProcessorConfig& a, const ProcessorConfig& b) {
+    return a.patch_size == b.patch_size && a.temporal_patch_size == b.temporal_patch_size &&
+           a.image_mean == b.image_mean && a.image_std == b.image_std;
+}
+
+// Replaces the f32 pixel_values input [groups, H / patch, W / patch, 3 * temporal * patch * patch] with u8 frames
+// [frames, H, W, 3] and builds pixel_values [1, H / patch, W / patch, ...] in the graph, in the element order of the
+// CPU loop in encode_frames_with_config: (x - mean) / std, then (channel, temporal, y, x) inside each patch. Each
+// infer takes one image (frames = 1, which fills every temporal slot) or one temporal group of a video
+// (frames = temporal). Ranks stay <= 6 because the GPU plugin has no 7D broadcast layout.
+//
+// Normalization gathers from a per-channel table of the f32 values that the CPU loop computes, instead of using
+// Subtract / Divide nodes. The plugin then rounds the same f32 numbers to its inference precision as it does for an
+// f32 pixel_values input, so the vision output equals VISION_PREPROCESS=CPP bit for bit. Subtract / Divide run in
+// f16 on GPU and change about 15% of the inputs by up to 4 ulps; the f16 vision encoder amplifies such changes
+// (WWB similarity 0.924 instead of 0.949 for LFM3-VL-2B).
+std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov::Model>& model,
+                                                       const ProcessorConfig& config) {
+    using namespace ov::op;
+    const auto patch = static_cast<int64_t>(config.patch_size);
+    const auto temporal = static_cast<int64_t>(config.temporal_patch_size);
+    const int64_t patch_dim = 3 * temporal * patch * patch;
+
+    OPENVINO_ASSERT(model->get_parameters().size() == 1, "LFM3-VL vision model is expected to have one input.");
+    const auto pixel_values = model->get_parameters().front();
+    const auto& pv_shape = pixel_values->get_partial_shape();
+    OPENVINO_ASSERT(pixel_values->get_element_type() == ov::element::f32 && pv_shape.rank().is_static() &&
+                        pv_shape.size() == 4 && pv_shape[3].compatible(ov::Dimension(patch_dim)),
+                    "Unexpected LFM3-VL pixel_values input: ",
+                    pv_shape);
+
+    auto frames_u8 = std::make_shared<v0::Parameter>(ov::element::u8, ov::PartialShape{-1, -1, -1, 3});
+    frames_u8->set_friendly_name(RAW_FRAMES_INPUT);
+    frames_u8->output(0).get_tensor().set_names({RAW_FRAMES_INPUT});
+
+    constexpr int32_t levels = 256;
+    std::vector<float> table(3 * levels);
+    for (size_t channel = 0; channel < 3; ++channel) {
+        // Same expression as the CPU loop in encode_frames_with_config.
+        const float mean = config.image_mean[channel] * 255.0f;
+        const float stddev = config.image_std[channel] * 255.0f;
+        for (int32_t value = 0; value < levels; ++value) {
+            table[channel * levels + value] = (static_cast<float>(value) - mean) / stddev;
+        }
+    }
+    // Index of u8 value v of channel c: c * levels + v.
+    const auto index = std::make_shared<v1::Add>(
+        std::make_shared<v0::Convert>(frames_u8, ov::element::i32),
+        v0::Constant::create(ov::element::i32, ov::Shape{1, 1, 1, 3}, std::vector<int32_t>{0, levels, 2 * levels}));
+    ov::Output<ov::Node> x =
+        std::make_shared<v8::Gather>(v0::Constant::create(ov::element::f32, ov::Shape{table.size()}, table),
+                                     index,
+                                     i64_constant({0}));
+
+    const auto shape = std::make_shared<v3::ShapeOf>(frames_u8, ov::element::i64);
+    const auto axis0 = i64_constant({0});
+    const auto num_frames = std::make_shared<v8::Gather>(shape, i64_constant({0}), axis0);
+    const auto height = std::make_shared<v8::Gather>(shape, i64_constant({1}), axis0);
+    const auto width = std::make_shared<v8::Gather>(shape, i64_constant({2}), axis0);
+    const auto grid_h = std::make_shared<v1::Divide>(height, i64_constant({patch}));
+    const auto grid_w = std::make_shared<v1::Divide>(width, i64_constant({patch}));
+    const auto concat = [](const ov::OutputVector& parts) {
+        return std::make_shared<v0::Concat>(parts, 0);
+    };
+
+    // [1, frames, grid_h, y, W * 3] -> [1, grid_h, frames, y, W * 3]
+    x = std::make_shared<v1::Reshape>(
+        x,
+        concat({i64_constant({1}), num_frames, grid_h, i64_constant({patch}), i64_constant({-1})}),
+        false);
+    x = std::make_shared<v1::Transpose>(x, i64_constant({0, 2, 1, 3, 4}));
+    // [grid_h, frames, y, grid_w, x, c] -> [grid_h, grid_w, c, frames, y, x]
+    x = std::make_shared<v1::Reshape>(
+        x,
+        concat({grid_h, num_frames, i64_constant({patch}), grid_w, i64_constant({patch}), i64_constant({3})}),
+        false);
+    x = std::make_shared<v1::Transpose>(x, i64_constant({0, 3, 5, 1, 2, 4}));
+    // One image fills every temporal slot; a video group already has them.
+    x = std::make_shared<v3::Broadcast>(x,
+                                        i64_constant({1, 1, 1, temporal, 1, 1}),
+                                        ov::op::BroadcastType::BIDIRECTIONAL);
+    // The batch is the constant 1, so the vision model sees a static batch. With the dynamic batch of the exported
+    // model, the GPU vision infer takes 1-7 ms longer for the same image (512x512 to 1536x1536).
+    x = std::make_shared<v1::Reshape>(x, concat({i64_constant({1}), grid_h, grid_w, i64_constant({patch_dim})}), false);
+
+    ov::replace_node(pixel_values, x.get_node_shared_ptr());
+    model->remove_parameter(pixel_values);
+    model->add_parameters({frames_u8});
+    model->validate_nodes_and_infer_types();
+    return model;
+}
+
+}  // namespace
+
+VisionEncoderLFM3VL::VisionEncoderLFM3VL(const std::filesystem::path& model_dir,
+                                         const std::string& device,
+                                         const ov::AnyMap properties)
+    : VisionEncoder(model_dir, ConfigOnlyTag{}),
+      m_use_ov_vision_preprocess(use_ov_vision_preprocess()) {
+    compile_vision_encoder(utils::singleton_core().read_model(model_dir / "openvino_vision_embeddings_model.xml"),
+                           device,
+                           properties);
+}
+
+VisionEncoderLFM3VL::VisionEncoderLFM3VL(const ModelsMap& models_map,
+                                         const std::filesystem::path& config_dir_path,
+                                         const std::string& device,
+                                         const ov::AnyMap device_config)
+    : VisionEncoder(models_map, config_dir_path, ConfigOnlyTag{}),
+      m_use_ov_vision_preprocess(use_ov_vision_preprocess()) {
+    const auto& [model, weights] = utils::get_model_weights_pair(models_map, "vision_embeddings");
+    compile_vision_encoder(utils::singleton_core().read_model(model, weights), device, device_config);
+}
+
+void VisionEncoderLFM3VL::compile_vision_encoder(const std::shared_ptr<ov::Model>& model,
+                                                 const std::string& device,
+                                                 const ov::AnyMap& properties) {
+    std::shared_ptr<ov::Model> vision_model = model;
+    if (m_use_ov_vision_preprocess) {
+        OPENVINO_ASSERT(same_preprocessing(m_processor_config, m_video_processor_config),
+                        "LFM3-VL image and video normalize / patch options differ; set VISION_PREPROCESS=CPP.");
+        vision_model = patch_preprocess_into_model(vision_model, m_processor_config);
+    }
+    auto compiled_model =
+        utils::singleton_core().compile_model(vision_model,
+                                              device,
+                                              utils::get_model_properties(properties, "vision_embeddings", device));
+    ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM vision embeddings model");
+    m_ireq_queue_vision_encoder = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+        compiled_model.get_property(ov::optimal_number_of_infer_requests),
+        [&compiled_model]() -> ov::InferRequest {
+            return compiled_model.create_infer_request();
+        });
+}
 
 EncodedImage VisionEncoderLFM3VL::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
     const ProcessorConfig config = ProcessorConfig::from_any_map(config_map, m_processor_config);
@@ -68,20 +231,90 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
         target.height = static_cast<size_t>(std::ceil(height * beta / factor)) * factor;
         target.width = static_cast<size_t>(std::ceil(width * beta / factor)) * factor;
     }
-    std::vector<clip_image_u8> resized_frames;
-    resized_frames.reserve(frames.size());
     for (const auto& frame : frames) {
         OPENVINO_ASSERT(frame.get_shape() == shape && frame.get_element_type() == ov::element::u8,
                         "LFM3-VL frames must have the same shape and uint8 element type.");
-        clip_image_u8 resized;
-        bicubic_resize(tensor_to_clip_image_u8(frame), resized, target.width, target.height);
-        resized_frames.emplace_back(std::move(resized));
     }
+    const bool needs_resize = target.height != shape[1] || target.width != shape[2];
 
     const size_t grid_h = target.height / config.patch_size;
     const size_t grid_w = target.width / config.patch_size;
-    const size_t patch_dim = 3 * config.temporal_patch_size * config.patch_size * config.patch_size;
     const size_t num_groups = (frames.size() + config.temporal_patch_size - 1) / config.temporal_patch_size;
+    const size_t num_tokens = grid_h * grid_w / (config.merge_size * config.merge_size);
+    EncodedVideo result;
+    result.frame_num = num_groups;
+    result.num_video_tokens = num_groups * num_tokens;
+    result.resized_source_size = {grid_h, grid_w};
+
+    if (m_use_ov_vision_preprocess) {
+        OPENVINO_ASSERT(same_preprocessing(config, m_processor_config),
+                        "LFM3-VL processor options that change normalize / patchify need VISION_PREPROCESS=CPP.");
+        // One infer per image or per temporal group keeps the vision model batch at 1 (see
+        // patch_preprocess_into_model); the outputs equal those of one batched infer.
+        const size_t group_frames = frames.size() == 1 ? 1 : config.temporal_patch_size;
+        const size_t frame_bytes = target.height * target.width * 3;
+        // Must outlive infer(): the input of a resized image points into it.
+        clip_image_u8 resized;
+        ov::Tensor group_input;
+        CircularBufferQueueElementGuard<ov::InferRequest> guard(m_ireq_queue_vision_encoder.get());
+        ov::InferRequest& encoder = guard.get();
+        for (size_t group = 0; group < num_groups; ++group) {
+            ov::Tensor input;
+            if (frames.size() == 1 && !needs_resize) {
+                input = frames.front();
+            } else if (frames.size() == 1) {
+                bicubic_resize(frames.front(),
+                               resized,
+                               static_cast<int>(target.width),
+                               static_cast<int>(target.height));
+                input = ov::Tensor(ov::element::u8, {1, target.height, target.width, 3}, resized.buf.data());
+            } else {
+                if (!group_input) {
+                    group_input = ov::Tensor(ov::element::u8, {group_frames, target.height, target.width, 3});
+                }
+                uint8_t* dst = group_input.data<uint8_t>();
+                for (size_t t = 0; t < group_frames; ++t) {
+                    const size_t index = group * group_frames + t;
+                    if (index >= frames.size()) {
+                        // The last group repeats its last frame, as the CPU loop does (t > 0 here).
+                        std::memcpy(dst + t * frame_bytes, dst + (t - 1) * frame_bytes, frame_bytes);
+                    } else if (needs_resize) {
+                        bicubic_resize(frames[index],
+                                       resized,
+                                       static_cast<int>(target.width),
+                                       static_cast<int>(target.height));
+                        std::memcpy(dst + t * frame_bytes, resized.buf.data(), frame_bytes);
+                    } else {
+                        std::memcpy(dst + t * frame_bytes, frames[index].data<const uint8_t>(), frame_bytes);
+                    }
+                }
+                input = group_input;
+            }
+            encoder.set_tensor(RAW_FRAMES_INPUT, input);
+            encoder.infer();
+            const ov::Tensor output = encoder.get_output_tensor();
+            OPENVINO_ASSERT(
+                output.get_shape().size() == 3 && output.get_shape()[0] == 1 && output.get_shape()[1] == num_tokens,
+                "LFM3-VL vision output shape does not match the spatial patch grid.");
+            if (group == 0) {
+                result.video_features =
+                    ov::Tensor(output.get_element_type(), {1, result.num_video_tokens, output.get_shape()[2]});
+            }
+            std::memcpy(static_cast<uint8_t*>(result.video_features.data()) + group * output.get_byte_size(),
+                        output.data(),
+                        output.get_byte_size());
+        }
+        return result;
+    }
+
+    std::vector<clip_image_u8> resized_frames;
+    resized_frames.reserve(frames.size());
+    for (const auto& frame : frames) {
+        clip_image_u8 resized;
+        bicubic_resize(frame, resized, static_cast<int>(target.width), static_cast<int>(target.height));
+        resized_frames.emplace_back(std::move(resized));
+    }
+    const size_t patch_dim = 3 * config.temporal_patch_size * config.patch_size * config.patch_size;
     ov::Tensor pixel_values(ov::element::f32, {num_groups, grid_h, grid_w, patch_dim});
     float* dst = pixel_values.data<float>();
     // Optimum undoes Qwen's merge-block ordering before invoking the exported vision model.
@@ -112,14 +345,9 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
     encoder.set_tensor("pixel_values", pixel_values);
     encoder.infer();
     const ov::Tensor output = encoder.get_output_tensor();
-    const size_t num_tokens = grid_h * grid_w / (config.merge_size * config.merge_size);
     OPENVINO_ASSERT(output.get_shape().size() == 3 && output.get_shape()[0] == num_groups &&
                         output.get_shape()[1] == num_tokens,
                     "LFM3-VL vision output shape does not match the temporal and spatial patch grid.");
-    EncodedVideo result;
-    result.frame_num = num_groups;
-    result.num_video_tokens = num_groups * num_tokens;
-    result.resized_source_size = {grid_h, grid_w};
     result.video_features = ov::Tensor(output.get_element_type(), output.get_shape());
     output.copy_to(result.video_features);
     result.video_features.set_shape({1, result.num_video_tokens, output.get_shape()[2]});
