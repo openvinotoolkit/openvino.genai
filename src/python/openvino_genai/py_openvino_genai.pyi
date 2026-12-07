@@ -5,7 +5,7 @@ from __future__ import annotations
 import collections.abc
 import openvino._pyopenvino
 import typing
-__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniTalkerSpeechConfig', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
+__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
 class ASRDecodedResultChunk:
     """
     
@@ -325,6 +325,9 @@ class ASRPipeline:
                     forced_aligner (ASRForcedAligner): Pre-constructed forced aligner instance.
                         Only supported for Qwen3-ASR. Required when requesting
                         generate(..., word_timestamps=True).
+                    chunk_length_s (int): Maximum length in seconds of an audio chunk processed by one inference.
+                        Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
+                        By default CPU and GPU do not split audio and NPU uses 30 seconds.
         """
     def generate(self, audio_inputs: collections.abc.Sequence[typing.SupportsFloat] | collections.abc.Sequence[collections.abc.Sequence[typing.SupportsFloat]], generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> ASRDecodedResults:
         """
@@ -1876,6 +1879,14 @@ class GenerationConfig:
         logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
                         Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
         apply_chat_template: whether to apply chat_template for non-chat scenarios
+        stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
+                            produced instead of handing over the whole sequence once text generation has finished, so speech starts
+                            before the text is complete. Requires talker_speech_config.return_audio and the continuous-batching backend.
+                            The generated text is unchanged, and with the same OmniTalkerSpeechConfig.rng_seed so is the waveform,
+                            unless the thinker generates an <|im_start|> token. With stop_strings, a token reaches the talker only
+                            once no stop string can remove it, which delays speech by the token length of the longest stop string.
+                            Has no effect on LFM3-Omni: it has no talker and decodes speech together with the text.
+                            (default: false)
     
         repetition_penalty: the parameter for repetition penalty. 1.0 means no penalty.
         presence_penalty: reduces absolute log prob if the token was generated at least once.
@@ -1916,8 +1927,10 @@ class GenerationConfig:
     echo: bool
     ignore_eos: bool
     include_stop_str_in_output: bool
+    reasoning_config: openvino_genai.py_openvino_genai.ReasoningConfig | None
     return_omni_outputs: bool
     stop_criteria: StopCriteria
+    stream_text2speech: bool
     structured_output_config: openvino_genai.py_openvino_genai.StructuredOutputConfig | None
     @typing.overload
     def __init__(self, json_path: os.PathLike | str | bytes) -> None:
@@ -2847,6 +2860,27 @@ class KVCrushConfig:
     @rng_seed.setter
     def rng_seed(self, arg0: typing.SupportsInt) -> None:
         ...
+class LESPredictor:
+    """
+    
+            Expert predictor for lookahead expert scheduling (LES) of Mixture-of-Experts models.
+    
+            One small head per MoE layer predicts, one layer ahead, which routed experts the router of that layer
+            selects, from the current and the previous token; it predicts as many experts as the router selects.
+            GenAI builds the heads in a separate model and passes it to the device plugin (GPU), which runs them with
+            MoE offloading to prefetch the offloaded experts the next MoE layer is likely to use.
+            The model results do not change. Pass it to the pipeline as the `les_predictor` property, e.g.
+            LLMPipeline(models_path, "GPU", les_predictor=LESPredictor(path)); the property also accepts the path
+            to the predictor file (str or pathlib.Path): LLMPipeline(models_path, "GPU", les_predictor=path).
+        
+    """
+    def __bool__(self) -> bool:
+        ...
+    def __init__(self, path: os.PathLike | str | bytes) -> None:
+        """
+                        path (os.PathLike): Path to the predictor file in safetensors format, with the tensors
+                        expert_predictors.<i>.{weight, previous_weight, selection_bias, input_mode_code}.
+        """
 class LLMPipeline:
     """
     This class is used for generation with LLMs
@@ -2889,6 +2923,14 @@ class LLMPipeline:
             logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
                             Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
             apply_chat_template: whether to apply chat_template for non-chat scenarios
+            stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
+                                produced instead of handing over the whole sequence once text generation has finished, so speech starts
+                                before the text is complete. Requires talker_speech_config.return_audio and the continuous-batching backend.
+                                The generated text is unchanged, and with the same OmniTalkerSpeechConfig.rng_seed so is the waveform,
+                                unless the thinker generates an <|im_start|> token. With stop_strings, a token reaches the talker only
+                                once no stop string can remove it, which delays speech by the token length of the longest stop string.
+                                Has no effect on LFM3-Omni: it has no talker and decodes speech together with the text.
+                                (default: false)
         
             repetition_penalty: the parameter for repetition penalty. 1.0 means no penalty.
             presence_penalty: reduces absolute log prob if the token was generated at least once.
@@ -2993,6 +3035,14 @@ class LLMPipeline:
             logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
                             Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
             apply_chat_template: whether to apply chat_template for non-chat scenarios
+            stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
+                                produced instead of handing over the whole sequence once text generation has finished, so speech starts
+                                before the text is complete. Requires talker_speech_config.return_audio and the continuous-batching backend.
+                                The generated text is unchanged, and with the same OmniTalkerSpeechConfig.rng_seed so is the waveform,
+                                unless the thinker generates an <|im_start|> token. With stop_strings, a token reaches the talker only
+                                once no stop string can remove it, which delays speech by the token length of the longest stop string.
+                                Has no effect on LFM3-Omni: it has no talker and decodes speech together with the text.
+                                (default: false)
         
             repetition_penalty: the parameter for repetition penalty. 1.0 means no penalty.
             presence_penalty: reduces absolute log prob if the token was generated at least once.
@@ -3468,6 +3518,67 @@ class OmniSpeechStreamerBase:
         """
         Called with each audio chunk tensor [1, 1, N_samples]. Return StreamingStatus.
         """
+class OmniStreamerBase:
+    """
+    
+        Write end of the thinker -> talker bridge. VLMPipeline.generate(..., omni_streamer=...) calls
+        write() once per decode step with that step's tokens and thinker hidden states, so a talker
+        reading the other end can start speaking before text generation finishes.
+    
+        Inherit and implement write(), end() and abandon(). A typical custom bridge is a queue
+        implementing both OmniStreamerBase and OmniTextSourceBase. OmniPipeline creates its own bridge
+        and does not accept a caller-provided one. To drive custom stages yourself, pass your bridge to
+        VLMPipeline.generate(..., omni_streamer=...) and to Talker.generate(...) as the text source.
+    
+        write(step: dict) -> StreamingStatus:
+            Called once per VLM decode step. Ignore unknown keys. Known keys:
+              "tokens": list[int] -- token ids released by this step: prompt tokens first, then
+                  generated ones. Continuous batching may split a long prefill across writes when the
+                  prompt exceeds batch capacity. A decode step usually releases one generated token,
+                  but GenerationConfig.stop_strings holds tokens back until no stop string can remove
+                  them, so a step may carry none or several. A token on the bridge is never cut from
+                  the result.
+              "hidden_states": list[ov.Tensor] -- f32 [1, 1, hidden_size] thinker hidden states,
+                  co-indexed with the token stream by absolute position across the whole stream, not
+                  within one payload; the token stream ends one entry longer. A hidden state is written
+                  in the same step as, or before, the token it predicted, so once a step carries the
+                  first generated token, every prompt hidden state the producer will provide has
+                  arrived. Continuous batching keeps hidden states for a bounded number of leading
+                  positions only, so this stream can end short of the prompt. Present only when the
+                  backend collects hidden states (continuous batching with
+                  GenerationConfig.return_omni_outputs).
+              "prompt_length": int -- total number of prompt tokens, repeated in each step. Because
+                  continuous batching may split prefill when the prompt exceeds batch capacity, an early
+                  step may not contain the assistant header; wait until this many tokens have arrived
+                  before locating the assistant segment.
+            Return StreamingStatus.RUNNING to continue, STOP or TOOL_CALL_STOP to stop, CANCEL to
+            cancel the VLM.
+    
+        end():
+            Called exactly once when the VLM stage ends, including on an early stop.
+            Must release any reader blocked in OmniTextSourceBase.read().
+    
+        abandon():
+            Called instead of end() when the VLM stage was cancelled or raised: what was written is a
+            prefix of a response that will never be completed. Same obligation to release readers.
+    
+        write() and end()/abandon() are called sequentially from the thread running the VLM decode
+        loop. This is a preview API and is subject to change.
+    """
+    def __init__(self) -> None:
+        ...
+    def abandon(self) -> None:
+        """
+        Called instead of end() when the VLM stage was cancelled or raised.
+        """
+    def end(self) -> None:
+        """
+        Called exactly once when the VLM stage ends, including on an early stop.
+        """
+    def write(self, step: dict) -> StreamingStatus:
+        """
+        Called once per VLM decode step with that step's payload. Return StreamingStatus.
+        """
 class OmniTalkerSpeechConfig:
     """
     
@@ -3638,6 +3749,40 @@ class OmniTalkerSpeechConfig:
     @talker_top_k.setter
     def talker_top_k(self, arg0: typing.SupportsInt | None) -> None:
         ...
+class OmniTextSourceBase:
+    """
+    
+        Read end of the thinker -> talker bridge. Talker.generate(text_source, ...) calls read() in a
+        loop to pull the VLM's decode steps as they are produced instead of waiting for a finished
+        VLMDecodedResults.
+    
+        Inherit and implement read() and truncated(). What a producer passed to OmniStreamerBase.write()
+        is what read() returns, with the same keys and in the same order. In streaming mode,
+        OmniPipeline passes one bridge object implementing both interfaces to the VLM as a sink and to
+        the talker as a source.
+    
+        read() -> dict | None:
+            Take the next VLM step, blocking until one arrives or the stream ends. Return None once the
+            write end has called end() and every queued step has been read; None is final. Must not
+            block forever on a VLM that stopped early, was cancelled or raised: end() or abandon() is
+            always called on the write end and must release the reader.
+    
+        truncated() -> bool:
+            Whether the producer called abandon() instead of end(). Only meaningful once read() has
+            returned None.
+    
+        This is a preview API and is subject to change.
+    """
+    def __init__(self) -> None:
+        ...
+    def read(self) -> dict | None:
+        """
+        Take the next VLM step, blocking until one arrives or the stream ends. None once the stream ended.
+        """
+    def truncated(self) -> bool:
+        """
+        Whether the producer called abandon() instead of end(). Meaningful once read() returned None.
+        """
 class Parser:
     def __init__(self) -> None:
         ...
@@ -4229,6 +4374,59 @@ class RawPerfMetrics:
     @property
     def tokenization_durations(self) -> list[float]:
         ...
+class ReasoningConfig:
+    """
+    
+        Structure to configure the reasoning (thinking) budget.
+    
+        The budget counts every token generated by the model from the start of generation,
+        NOT from the moment a reasoning-opening tag is detected: models exist that reason
+        without emitting the opening tag (abliterated weights), and a prefilled closed
+        reasoning block in the prompt does not stop such models from rambling. Counting
+        from the start keeps the budget effective in all these cases.
+    
+        Semantics:
+         - While the count of generated tokens is below `budget`, generation is untouched.
+         - If the model emits `end_token_id` on its own (reasoning closed naturally),
+           the transformer deactivates itself and never intervenes again.
+         - When the count reaches `budget` and `end_token_id` has not been generated,
+           all logits are suppressed except `end_token_id`: the reasoning section is
+           force-closed and the model continues generating the visible answer normally.
+    
+        Parameters:
+        budget:        maximum number of generated tokens allowed before the reasoning
+                       section is force-closed. Must be > 0 and <= max_new_tokens.
+        end_token_id:  token id that closes the reasoning section (e.g. the id of the
+                       closing think tag). Must be >= 0.
+    
+        Example:
+            config = ov_genai.GenerationConfig(max_new_tokens=8192)
+            config.reasoning_config = ov_genai.ReasoningConfig(budget=4096, end_token_id=151658)
+        
+    """
+    __hash__: typing.ClassVar[None] = None
+    def __eq__(self, arg0: ReasoningConfig) -> bool:
+        ...
+    @typing.overload
+    def __init__(self) -> None:
+        ...
+    @typing.overload
+    def __init__(self, budget: typing.SupportsInt, end_token_id: typing.SupportsInt) -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+    @property
+    def budget(self) -> int:
+        ...
+    @budget.setter
+    def budget(self, arg0: typing.SupportsInt) -> None:
+        ...
+    @property
+    def end_token_id(self) -> int:
+        ...
+    @end_token_id.setter
+    def end_token_id(self, arg0: typing.SupportsInt) -> None:
+        ...
 class ReasoningIncrementalParser(IncrementalParser):
     def __init__(self, expect_open_tag: bool = True, keep_original_content: bool = True, open_tag: str = '<think>', close_tag: str = '</think>') -> None:
         ...
@@ -4332,8 +4530,20 @@ class SDPerModelsPerfMetrics(SDPerfMetrics):
         :param main_model_metrics: performance metrics for main model
         :type main_model_metrics: SDPerfMetrics
     
-        :param draft_model_metrics: performance metrics for draft model
+        :param draft_model_metrics: performance metrics for draft model; for a DFlash draft, the backbone forward of each draft step
+                                    with the rows it ran, context rows included, as its batch size
         :type draft_model_metrics: SDPerfMetrics
+    
+        :param draft_step_metrics: wall-clock metrics of complete draft steps, from the draft's step until its candidates
+                                   are submitted for target validation; filled by the Continuous Batching backend only
+        :type draft_step_metrics: SDPerfMetrics
+    
+        :param draft_markov_head_metrics: Markov head inferences of each draft step of a DFlash draft with a Markov head
+        :type draft_markov_head_metrics: SDPerfMetrics
+    
+        :param draft_sampling_metrics: candidate sampling of each draft step of a DFlash draft: its draft sampler calls and
+                                       its walk of the candidate lattice
+        :type draft_sampling_metrics: SDPerfMetrics
     
         :param get_num_accepted_tokens: total number of tokens, which was generated by draft model and accepted by main model
         :type get_num_accepted_tokens: int
@@ -4353,7 +4563,7 @@ class SDPerModelsPerfMetrics(SDPerfMetrics):
         :param get_draft_processed_to_candidate_ratio: draft-model execution tokens divided by draft candidate tokens
         :type get_draft_processed_to_candidate_ratio: float
     
-        :param get_draft_to_main_inference_duration_ratio: draft-model inference duration divided by main-model inference duration
+        :param get_draft_to_main_inference_duration_ratio: draft-model inference duration, with the Markov head of a DFlash draft, divided by main-model inference duration
         :type get_draft_to_main_inference_duration_ratio: float
     """
     def __add__(self, metrics: SDPerModelsPerfMetrics) -> SDPerModelsPerfMetrics:
@@ -4375,7 +4585,16 @@ class SDPerModelsPerfMetrics(SDPerfMetrics):
     def get_num_rejected_tokens(self) -> int:
         ...
     @property
+    def draft_markov_head_metrics(self) -> SDPerfMetrics:
+        ...
+    @property
     def draft_model_metrics(self) -> SDPerfMetrics:
+        ...
+    @property
+    def draft_sampling_metrics(self) -> SDPerfMetrics:
+        ...
+    @property
+    def draft_step_metrics(self) -> SDPerfMetrics:
         ...
     @property
     def main_model_metrics(self) -> SDPerfMetrics:
@@ -5484,6 +5703,12 @@ class TalkerBase:
             OmniPipeline; the default implementation is Talker. Subclasses must override
             generate(), get_speech_config(), set_speech_config(), list_speakers(), and
             get_speaker_embedding().
+    
+            generate() has two forms that share one Python name: the first argument is a
+            VLMDecodedResults on the batch path, and an OmniTextSourceBase when
+            GenerationConfig.stream_text2speech is set. An override receives both forms and tells
+            them apart by the type of that argument. To refuse the OmniTextSourceBase form, pass
+            the call on to TalkerBase.generate(), which raises.
     """
     def __init__(self) -> None:
         ...
@@ -5491,6 +5716,23 @@ class TalkerBase:
     def generate(self, vlm_result: VLMDecodedResults, talker_speech_config: OmniTalkerSpeechConfig, speech_streamer: collections.abc.Callable[[openvino._pyopenvino.Tensor], StreamingStatus] | openvino_genai.py_openvino_genai.OmniSpeechStreamerBase | None = None) -> TalkerResults:
         """
         Run speech generation against a VLM result. Override in a subclass. Returns TalkerResults.
+        """
+    @typing.overload
+    def generate(self, text_source: OmniTextSourceBase, talker_speech_config: OmniTalkerSpeechConfig, speech_streamer: collections.abc.Callable[[openvino._pyopenvino.Tensor], int | None] | openvino_genai.py_openvino_genai.OmniSpeechStreamerBase | None = None) -> TalkerResults:
+        """
+                                Run speech generation against the read end of a thinker -> talker bridge,
+                                consuming the thinker's steps as they arrive so speech starts before text
+                                generation finishes. Talker is prefilled as soon as the prompt and the thinker's
+                                first token have arrived, then pulls one token per codec step.
+        
+                                With a fixed rng_seed the waveform matches the VLMDecodedResults form for the
+                                same thinker output, as long as the thinker did not generate an <|im_start|>
+                                token. Optional to override; the default raises NotImplemented.
+        
+                                :param text_source: Read end of the bridge whose write end is passed to
+                                    VLMPipeline.generate(..., omni_streamer=...) on another thread.
+                                :type text_source: OmniTextSourceBase
+                                :return: TalkerResults
         """
     @typing.overload
     def generate(self, vlm_result: VLMDecodedResults, **kwargs) -> TalkerResults:
@@ -6628,7 +6870,10 @@ class VLMPipeline(VLMPipelineBase):
                 Ignored when speech_streamer is not provided.
             :type audio_chunk_frames: int
         
-            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields.
+            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields,
+                plus omni_streamer: OmniStreamerBase - sink for every decode step's tokens and thinker hidden
+                states, so a Talker reading the other end can speak while text is still being generated.
+                Requires the continuous batching backend and batch size 1.
             :type kwargs: dict
         
             :return: return results in decoded form
@@ -6672,7 +6917,10 @@ class VLMPipeline(VLMPipelineBase):
                 Ignored when speech_streamer is not provided.
             :type audio_chunk_frames: int
         
-            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields.
+            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields,
+                plus omni_streamer: OmniStreamerBase - sink for every decode step's tokens and thinker hidden
+                states, so a Talker reading the other end can speak while text is still being generated.
+                Requires the continuous batching backend and batch size 1.
             :type kwargs: dict
         
             :return: return results in decoded form
@@ -6716,7 +6964,10 @@ class VLMPipeline(VLMPipelineBase):
                 Ignored when speech_streamer is not provided.
             :type audio_chunk_frames: int
         
-            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields.
+            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields,
+                plus omni_streamer: OmniStreamerBase - sink for every decode step's tokens and thinker hidden
+                states, so a Talker reading the other end can speak while text is still being generated.
+                Requires the continuous batching backend and batch size 1.
             :type kwargs: dict
         
             :return: return results in decoded form
@@ -6760,7 +7011,10 @@ class VLMPipeline(VLMPipelineBase):
                 Ignored when speech_streamer is not provided.
             :type audio_chunk_frames: int
         
-            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields.
+            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields,
+                plus omni_streamer: OmniStreamerBase - sink for every decode step's tokens and thinker hidden
+                states, so a Talker reading the other end can speak while text is still being generated.
+                Requires the continuous batching backend and batch size 1.
             :type kwargs: dict
         
             :return: return results in decoded form
@@ -6788,6 +7042,7 @@ class VLMPipeline(VLMPipelineBase):
             streamer: Callable[[str], bool], ov.genai.StreamerBase - streamer either as a lambda with a boolean returning flag whether generation should be stopped,
             speech_streamer: Callable[[ov.Tensor], StreamingStatus | bool | None] or OmniSpeechStreamerBase - callback to receive audio chunks during speech generation,
             audio_chunk_frames: int - number of codec frames per streaming chunk (default 4, must be >= 1). Ignored when speech_streamer is not provided.
+            omni_streamer: OmniStreamerBase - sink for every decode step's tokens and thinker hidden states. Requires the continuous batching backend and batch size 1.
         
             :return: return results in decoded form
             :rtype: VLMDecodedResults
@@ -6830,7 +7085,10 @@ class VLMPipeline(VLMPipelineBase):
                 Ignored when speech_streamer is not provided.
             :type audio_chunk_frames: int
         
-            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields.
+            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields,
+                plus omni_streamer: OmniStreamerBase - sink for every decode step's tokens and thinker hidden
+                states, so a Talker reading the other end can speak while text is still being generated.
+                Requires the continuous batching backend and batch size 1.
             :type kwargs: dict
         
             :return: return results in decoded form
@@ -6874,7 +7132,10 @@ class VLMPipeline(VLMPipelineBase):
                 Ignored when speech_streamer is not provided.
             :type audio_chunk_frames: int
         
-            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields.
+            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields,
+                plus omni_streamer: OmniStreamerBase - sink for every decode step's tokens and thinker hidden
+                states, so a Talker reading the other end can speak while text is still being generated.
+                Requires the continuous batching backend and batch size 1.
             :type kwargs: dict
         
             :return: return results in decoded form
@@ -6918,7 +7179,10 @@ class VLMPipeline(VLMPipelineBase):
                 Ignored when speech_streamer is not provided.
             :type audio_chunk_frames: int
         
-            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields.
+            :param kwargs: arbitrary keyword arguments with keys corresponding to GenerationConfig fields,
+                plus omni_streamer: OmniStreamerBase - sink for every decode step's tokens and thinker hidden
+                states, so a Talker reading the other end can speak while text is still being generated.
+                Requires the continuous batching backend and batch size 1.
             :type kwargs: dict
         
             :return: return results in decoded form
@@ -6946,6 +7210,7 @@ class VLMPipeline(VLMPipelineBase):
             streamer: Callable[[str], bool], ov.genai.StreamerBase - streamer either as a lambda with a boolean returning flag whether generation should be stopped,
             speech_streamer: Callable[[ov.Tensor], StreamingStatus | bool | None] or OmniSpeechStreamerBase - callback to receive audio chunks during speech generation,
             audio_chunk_frames: int - number of codec frames per streaming chunk (default 4, must be >= 1). Ignored when speech_streamer is not provided.
+            omni_streamer: OmniStreamerBase - sink for every decode step's tokens and thinker hidden states. Requires the continuous batching backend and batch size 1.
         
             :return: return results in decoded form
             :rtype: VLMDecodedResults
@@ -6968,28 +7233,34 @@ class VLMPipelineBase:
             constructor. A subclass must override generate(), get_tokenizer(), get_generation_config(),
             set_generation_config(), set_chat_template(), and the Qwen3-Omni capability queries
             supports_hidden_states_collection() and is_audio_output_enabled().
+    
+            When GenerationConfig.stream_text2speech is set, OmniPipeline calls generate() with an
+            extra `omni_streamer` keyword argument (an OmniStreamerBase) that the subclass must feed
+            with every decode step's tokens and hidden states and close with end() or abandon().
+            Accept `omni_streamer=None` in the override to support it; a subclass without that
+            parameter cannot be used with stream_text2speech.
     """
     def __init__(self) -> None:
         ...
     @typing.overload
-    def generate(self, prompt: str, images: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], videos: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], audios: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], videos_metadata: collections.abc.Sequence[VideoMetadata] = [], generation_config: GenerationConfig = ..., streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None) -> VLMDecodedResults:
+    def generate(self, prompt: str, images: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], videos: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], audios: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], videos_metadata: collections.abc.Sequence[VideoMetadata] = [], generation_config: GenerationConfig = ..., streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, omni_streamer: OmniStreamerBase = None) -> VLMDecodedResults:
         """
-        Generate a VLM response from a prompt. Override in a subclass.
+        Generate a VLM response from a prompt. Override in a subclass. With omni_streamer set, additionally push every decode step's tokens and thinker hidden states into it.
         """
     @typing.overload
-    def generate(self, history: ChatHistory, images: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], videos: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], audios: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], videos_metadata: collections.abc.Sequence[VideoMetadata] = [], generation_config: GenerationConfig = ..., streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None) -> VLMDecodedResults:
+    def generate(self, history: ChatHistory, images: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], videos: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], audios: collections.abc.Sequence[openvino._pyopenvino.Tensor] = [], videos_metadata: collections.abc.Sequence[VideoMetadata] = [], generation_config: GenerationConfig = ..., streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, omni_streamer: OmniStreamerBase = None) -> VLMDecodedResults:
         """
-        Generate a VLM response from a chat history. Override in a subclass.
+        Generate a VLM response from a chat history. Override in a subclass. With omni_streamer set, additionally push every decode step's tokens and thinker hidden states into it.
         """
     @typing.overload
     def generate(self, prompt: str, **kwargs) -> VLMDecodedResults:
         """
-        Generate a VLM response from a prompt plus a property bag: images, videos, audios, videos_metadata, generation_config, streamer, or any GenerationConfig field as a keyword argument. Reduces to the typed generate() the subclass overrides.
+        Generate a VLM response from a prompt plus a property bag: images, videos, audios, videos_metadata, generation_config, streamer, omni_streamer, or any GenerationConfig field as a keyword argument. Reduces to the typed generate() the subclass overrides.
         """
     @typing.overload
     def generate(self, history: ChatHistory, **kwargs) -> VLMDecodedResults:
         """
-        Generate a VLM response from a chat history plus a property bag: images, videos, audios, videos_metadata, generation_config, streamer, or any GenerationConfig field as a keyword argument. Reduces to the typed generate() the subclass overrides.
+        Generate a VLM response from a chat history plus a property bag: images, videos, audios, videos_metadata, generation_config, streamer, omni_streamer, or any GenerationConfig field as a keyword argument. Reduces to the typed generate() the subclass overrides.
         """
     def get_generation_config(self) -> GenerationConfig:
         ...

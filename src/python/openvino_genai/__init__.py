@@ -53,7 +53,9 @@ from .py_openvino_genai import (
 from .py_openvino_genai import (
     OmniDecodedResults,
     OmniPipeline,
+    OmniStreamerBase,
     OmniTalkerSpeechConfig,
+    OmniTextSourceBase,
     SpeechOutputMode,
     Talker,
     TalkerBase,
@@ -70,9 +72,13 @@ from .py_openvino_genai import (
 # LoRA
 from .py_openvino_genai import Adapter, AdapterConfig
 
+# Lookahead expert scheduling for MoE models
+from .py_openvino_genai import LESPredictor
+
 # Generation config
 from .py_openvino_genai import (
     GenerationConfig,
+    ReasoningConfig,
     StructuralTagItem,
     StructuralTagsConfig,
     StructuredOutputConfig,
