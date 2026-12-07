@@ -78,6 +78,7 @@ from .py_openvino_genai import LESPredictor
 # Generation config
 from .py_openvino_genai import (
     GenerationConfig,
+    ReasoningConfig,
     StructuralTagItem,
     StructuralTagsConfig,
     StructuredOutputConfig,
