@@ -6,7 +6,7 @@ import pytest
 import shutil
 import ast
 import json
-import subprocess
+import subprocess  # nosec B404
 import pandas as pd
 import logging
 from pathlib import Path
@@ -179,7 +179,9 @@ def test_reranking_custom_dataset(tmp_path):
 
 def test_reranking_custom_dataset_invalid_passages(tmp_path):
     dataset_file = tmp_path / "reranking.csv"
-    pd.DataFrame({"query": ["How do I bake sourdough bread?"], "passages": ["not json"]}).to_csv(dataset_file, index=False)
+    pd.DataFrame({"query": ["How do I bake sourdough bread?"], "passages": ["not json"]}).to_csv(
+        dataset_file, index=False
+    )
 
     with pytest.raises(subprocess.CalledProcessError) as error:
         run_wwb(
