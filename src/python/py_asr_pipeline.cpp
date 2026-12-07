@@ -107,8 +107,13 @@ auto asr_streaming_config_docstring = R"(
     :type unfixed_chunk_num: int
 
     :param window_chunk_num: Re-decode models: audio window bound in chunks. 0 = unbounded.
-                             Must be 0 or greater than unfixed_chunk_num.
+                             Must be 0 or greater than both unfixed_chunk_num and warmup_passes.
     :type window_chunk_num: int
+
+    :param warmup_passes: Re-decode models: the first warmup_passes decode passes never commit text; the pass
+                          right after also runs prefix-free. Must be less than window_chunk_num when the
+                          latter is nonzero.
+    :type warmup_passes: int
 )";
 
 auto asr_streaming_result_docstring = R"(
@@ -429,7 +434,8 @@ void init_asr_pipeline(py::module_& m) {
         .def_readwrite("chunk_size_sec", &ASRStreamingConfig::chunk_size_sec)
         .def_readwrite("unfixed_token_num", &ASRStreamingConfig::unfixed_token_num)
         .def_readwrite("unfixed_chunk_num", &ASRStreamingConfig::unfixed_chunk_num)
-        .def_readwrite("window_chunk_num", &ASRStreamingConfig::window_chunk_num);
+        .def_readwrite("window_chunk_num", &ASRStreamingConfig::window_chunk_num)
+        .def_readwrite("warmup_passes", &ASRStreamingConfig::warmup_passes);
 
     py::class_<ASRStreamingResult>(m, "ASRStreamingResult", asr_streaming_result_docstring)
         .def(py::init<>())
