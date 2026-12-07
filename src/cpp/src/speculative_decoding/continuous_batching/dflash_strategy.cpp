@@ -285,9 +285,10 @@ GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
         main_sampling_params.num_assistant_tokens = m_main_pipeline->default_num_assistant_tokens;
     }
     OPENVINO_ASSERT(!has_draft_request(main_sampling_params) || main_sampling_params.is_greedy_decoding() ||
-                        !m_main_pipeline->is_prefix_caching_enabled() || !m_main_pipeline->has_linear_attention_cache(),
-                    "DFlash speculative decoding of models with linear-attention state supports greedy decoding only "
-                    "when prefix caching is enabled; set enable_prefix_caching to false to use multinomial sampling.");
+                        !m_main_pipeline->is_prefix_caching_enabled() ||
+                        !m_main_pipeline->has_linear_attention_cache() || main_sampling_params.is_multinomial(),
+                    "DFlash speculative decoding of models with linear-attention state supports greedy decoding or "
+                    "multinomial sampling when prefix caching is enabled.");
 
     // The draft prompt is the target prompt: draft position t pairs with target hidden state t.
     // insert_or_assign drops a stale handle a finished request may leave under the same request_id.
