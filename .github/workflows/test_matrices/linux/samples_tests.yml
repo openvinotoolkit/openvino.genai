@@ -62,7 +62,7 @@
 - name: Speech generation
   extra_cmd: python -m pip install kokoro==0.9.4
   marker: speech_generation and not qwen3_tts
-  cmd: tests/python_tests/samples
+  cmd: tests/python_tests/samples/test_text2speech.py
   runner: aks-linux-4-cores-16gb
   components:
     - Speech_generation_samples
@@ -74,7 +74,7 @@
     # TODO(CVS-198293): Drop manual dependencies and the commit pin when Qwen supports a Gradio release with Pillow 13.
     python -m pip install --no-deps qwen-tts==0.1.1 "gradio @ git+https://github.com/gradio-app/gradio.git@d6972ed9d1185634cea083e0263839543d5ceb8d"
   marker: speech_generation and qwen3_tts
-  cmd: tests/python_tests/samples
+  cmd: tests/python_tests/samples/test_text2speech.py
   runner: aks-linux-4-cores-16gb
   components:
     - Speech_generation_samples
