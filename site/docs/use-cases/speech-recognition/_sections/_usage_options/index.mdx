@@ -382,6 +382,28 @@ NPU requires static shapes, so the model is reshaped to accept one chunk of `chu
 :::
 
 :::note
+On NPU, the `mask_padding` pipeline property selects how the padding of a chunk shorter than `chunk_length_s` is handled. With `True` (default), the real length of each chunk is passed to the model and the padding is masked out. With `False`, the model has no length input and its attention mask is constant folded, which lowers latency. The audio is padded with silence and the model attends to the padding, so the transcription of a chunk much shorter than `chunk_length_s`, such as a one-second command with a 30-second chunk, can be less accurate. Set `chunk_length_s` close to the typical audio length when disabling the mask.
+:::
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = ov_genai.ASRPipeline(model_path, "NPU", chunk_length_s=5, mask_padding=False)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::genai::ASRPipeline pipe(model_path, "NPU", ov::genai::chunk_length_s(5), ov::genai::mask_padding(false));
+        ```
+    </TabItemCpp>
+    <TabItemJS>
+        ```javascript
+        const pipeline = await ASRPipeline(modelPath, "NPU", { chunk_length_s: 5, mask_padding: false });
+        ```
+    </TabItemJS>
+</LanguageTabs>
+
+:::note
 When streaming audio that is split into chunks, tokens of consecutive chunks are written without a separator. For space-delimited languages the streamed text can miss the space between chunks that is present in `texts`. A streamer that requests to stop skips the remaining chunks.
 :::
 

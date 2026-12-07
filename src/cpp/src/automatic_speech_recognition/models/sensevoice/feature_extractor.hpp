@@ -31,6 +31,16 @@ public:
 
     ov::Tensor extract(const std::vector<float>& audio) const;
 
+    /** Features of silence (zero samples) that fill exactly `frames` frames. */
+    ov::Tensor extract_silence(size_t frames) const;
+
+    /**
+     * Features of `audio` followed by silence, as extract() returns for the audio zero padded to the number of frames
+     * of `silence`, the result of extract_silence(). Only the audio and a short tail are processed, the rows that see
+     * only silence are copied from `silence`.
+     */
+    ov::Tensor extract_padded(const std::vector<float>& audio, const ov::Tensor& silence) const;
+
 private:
     FunASRFeatureExtractor m_fbank_lfr;
     audio_processing::CMVN m_cmvn;

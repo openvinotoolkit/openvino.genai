@@ -795,6 +795,23 @@ def test_chunk_length_s_rejected_for_non_sensevoice(tmp_path, model_type):
         ov_genai.ASRPipeline(tmp_path, "CPU", chunk_length_s=10)
 
 
+@pytest.mark.parametrize("model_type", ["whisper", "qwen3_asr", "fun_asr"])
+def test_mask_padding_rejected_for_non_sensevoice(tmp_path, model_type):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    with pytest.raises(RuntimeError, match="only supported for SenseVoiceSmall"):
+        ov_genai.ASRPipeline(tmp_path, "CPU", mask_padding=False)
+
+
+@pytest.mark.sensevoice
+def test_sensevoice_unmasked_padding_rejected_on_cpu():
+    model_id = SENSEVOICE_SMALL_TINY_MODEL_ID
+    path = get_ov_cache_converted_models_dir() / model_id.split("/")[-1]
+    read_asr_model((model_id, path), pipeline_type=PipelineType.ASR)
+    ov_genai.ASRPipeline(path, "CPU", mask_padding=True, INFERENCE_PRECISION_HINT="f32", ENABLE_MMAP=False)
+    with pytest.raises(RuntimeError, match="only supported on NPU"):
+        ov_genai.ASRPipeline(path, "CPU", mask_padding=False)
+
+
 @pytest.mark.sensevoice
 def test_sensevoice_chunk_length_s():
     model_id = SENSEVOICE_SMALL_TINY_MODEL_ID
@@ -889,6 +906,33 @@ def test_sensevoice_npu_matches_cpu():
     actual = npu_pipe.generate(audios)
     assert actual.texts == expected.texts
     assert actual.metadata == expected.metadata
+
+
+@pytest.mark.sensevoice
+@pytest.mark.skipif(**should_skip_npuw_tests())
+def test_sensevoice_npu_unmasked_padding():
+    model_id = SENSEVOICE_SMALL_TINY_MODEL_ID
+    path = get_ov_cache_converted_models_dir() / model_id.split("/")[-1]
+    read_asr_model((model_id, path), pipeline_type=PipelineType.ASR)
+    pipe = ov_genai.ASRPipeline(path, "NPU", chunk_length_s=10, mask_padding=False, **NPUW_CPU_PROPERTIES)
+
+    samples = get_audio_dataset(long_form=False)
+    short_audio = samples[0]
+    long_audio = np.concatenate(samples[:10])
+    assert len(short_audio) < 10 * 16000 < len(long_audio)
+
+    short_result = pipe.generate(short_audio)
+    assert len(short_result.texts) == 1
+    assert len(short_result.languages) == 1
+    assert len(short_result.metadata) == 1
+
+    # Audio longer than the window is split, and each window is padded independently.
+    long_result = pipe.generate(long_audio)
+    assert len(long_result.texts) == 1
+    assert len(long_result.perf_metrics.asr_raw_metrics.encode_inference_durations) > 1
+
+    batch = pipe.generate([short_audio, long_audio])
+    assert batch.texts == [short_result.texts[0], long_result.texts[0]]
 
 
 @pytest.mark.sensevoice

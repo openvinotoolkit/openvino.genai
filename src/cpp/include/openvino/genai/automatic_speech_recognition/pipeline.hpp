@@ -140,4 +140,15 @@ static constexpr ov::Property<std::shared_ptr<ASRForcedAligner>> forced_aligner{
  */
 static constexpr ov::Property<size_t> chunk_length_s{"chunk_length_s"};
 
+/**
+ * @brief Whether the padding of an audio chunk shorter than the static model input is masked.
+ *
+ * Constructor-only property, `true` by default. Supported only for SenseVoiceSmall on NPU, which pads shorter audio
+ * with silence.
+ * - `true`: the real length of each chunk is passed to the model and the padding is masked out.
+ * - `false`: the model has no length input and its attention mask is constant folded, which lowers latency. The model
+ *   attends to the padding, so the transcription of a chunk much shorter than `chunk_length_s` can be less accurate.
+ */
+static constexpr ov::Property<bool> mask_padding{"mask_padding"};
+
 }  // namespace ov::genai

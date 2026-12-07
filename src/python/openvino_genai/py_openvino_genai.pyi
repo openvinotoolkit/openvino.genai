@@ -328,6 +328,10 @@ class ASRPipeline:
                     chunk_length_s (int): Maximum length in seconds of an audio chunk processed by one inference.
                         Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
                         By default CPU and GPU do not split audio and NPU uses 30 seconds.
+                    mask_padding (bool): Whether the padding of an audio chunk shorter than the static model input is
+                        masked. Defaults to True. Only supported for SenseVoiceSmall on NPU. If False, the attention mask
+                        is constant folded, which lowers latency, but the padding is not masked and the transcription of
+                        a chunk much shorter than chunk_length_s can be less accurate.
         """
     def generate(self, audio_inputs: collections.abc.Sequence[typing.SupportsFloat] | collections.abc.Sequence[collections.abc.Sequence[typing.SupportsFloat]], generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> ASRDecodedResults:
         """
