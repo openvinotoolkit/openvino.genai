@@ -110,13 +110,10 @@ void WhisperGenerationConfig::validate() const {
     OPENVINO_ASSERT(!word_timestamps || !alignment_heads.empty(),
                     "'word_timestamps' can be true only when 'alignment_heads' is set and not empty.");
 
-    OPENVINO_ASSERT(!return_avg_logprob || !is_beam_search(),
-                    "'return_avg_logprob' is not supported with beam search.");
-
-    OPENVINO_ASSERT(!return_avg_logprob || stop_strings.empty(),
-                    "'return_avg_logprob' is not supported with 'stop_strings'.");
-
-    OPENVINO_ASSERT(!return_avg_logprob || !ignore_eos, "'return_avg_logprob' is not supported with 'ignore_eos'.");
+    if (return_avg_logprob.value_or(false)) {
+        const auto unsupported_mode = utils::avg_logprob_unsupported_mode(*this);
+        OPENVINO_ASSERT(!unsupported_mode, "'return_avg_logprob' is not supported with ", *unsupported_mode, ".");
+    }
 }
 }  // namespace genai
 }  // namespace ov

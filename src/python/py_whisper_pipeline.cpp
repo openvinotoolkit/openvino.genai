@@ -66,8 +66,10 @@ auto whisper_decoded_results_docstring = R"(
     language:           detected language for the input audio, e.g. "en".
     perf_metrics:       performance metrics with tpot, ttft, etc. of type ov::genai::WhisperPerfMetrics.
     chunks:             optional chunks of resulting sequences with timestamps
-    avg_logprobs:       average log-probability of generated tokens, one entry per processing window in decoding order.
-                        Set when return_avg_logprob is enabled. Entries do not map directly to chunks.
+    avg_logprobs:       average log-probability of generated tokens. avg_logprobs[i] corresponds to texts[i] and holds
+                        one entry per processing window in decoding order. Unset when return_avg_logprob is
+                        disabled or not supported.
+                        Entries do not map directly to chunks.
 )";
 
 auto whisper_decoded_result_chunk = R"(
@@ -134,10 +136,12 @@ auto whisper_generation_config_docstring = R"(
                             WhisperPipeline("model_path", "CPU", word_timestamps=True);
     :type word_timestamps: bool
 
-    :param return_avg_logprob: If true, fills WhisperDecodedResults.avg_logprobs with OpenAI Whisper's avg_logprob
-                               for each processing window. Beam search, stop_strings and ignore_eos are not
-                               supported.
-    :type return_avg_logprob: bool
+    :param return_avg_logprob: Report OpenAI Whisper's avg_logprob for each processing window in
+                               WhisperDecodedResults.avg_logprobs[i]. None (default) enables reporting where supported;
+                               False disables it. True requires reporting and raises an error with beam search,
+                               stop_strings, ignore_eos, or NPU. Assign None to this generation-config property to
+                               restore automatic reporting.
+    :type return_avg_logprob: bool | None
 
     :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
     :type alignment_heads: list[tuple[int, int]]

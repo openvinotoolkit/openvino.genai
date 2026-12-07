@@ -72,9 +72,9 @@ public:
     // WhisperPipeline("model_path", "CPU", ov::genai::word_timestamps(true));
     bool word_timestamps = false;
 
-    // If true, fills WhisperDecodedResults::avg_logprobs with OpenAI Whisper's avg_logprob for each processing window.
-    // Beam search, stop_strings and ignore_eos are not supported.
-    bool return_avg_logprob = false;
+    // Unset reports average log-probabilities where supported.
+    // Set true to require support, or false to disable reporting.
+    std::optional<bool> return_avg_logprob = std::nullopt;
 
     /**
      * @brief Encoder attention alignment heads used for word-level timestamps prediction.

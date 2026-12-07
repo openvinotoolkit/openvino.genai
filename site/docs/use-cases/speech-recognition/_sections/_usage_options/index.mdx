@@ -649,31 +649,41 @@ This happens automatically when you input longer audio files.
 
 #### Average Log-Probability
 
-Set `return_avg_logprob` to get OpenAI Whisper's `avg_logprob` for each processing window: the average model log-probability of the tokens generated in that window.
+Whisper models report OpenAI Whisper's `avg_logprob` for each processing window by default where supported: the average model log-probability of the tokens generated in that window.
 The end-of-transcript (EOT) token's log-probability is included when EOT is generated. If generation stops before EOT, for example at `max_new_tokens`, the denominator still counts one additional token.
-`WhisperPipeline` returns the values in `avg_logprobs`; `ASRPipeline` returns them in `metadata[0]["avg_logprobs"]`.
+`WhisperPipeline` returns the values for transcription `i` in `avg_logprobs[i]`; `ASRPipeline` returns them in `metadata[i]["avg_logprobs"]`.
 
 - The values are average model log-probabilities, not calibrated confidence scores. Thresholds such as OpenAI Whisper's `-1.0` are heuristics and need calibration on your own data.
 - Audio up to 30 seconds with `return_timestamps` disabled is decoded in a single processing window. Long-form audio and timestamp prediction can use several windows. The values follow decoding order but can't currently be mapped to individual timestamped `chunks`.
-- Greedy decoding and random sampling are supported. Log-probabilities are computed after Whisper's token-suppression and timestamp rules, but before temperature scaling, top-k, top-p, min-p and sampler penalties. Beam search, `stop_strings` and `ignore_eos` are rejected.
-- Validated on CPU. NPU is not supported: both the default NPU pipeline and the deprecated static pipeline (`STATIC_PIPELINE=True`) reject the option, as do non-Whisper `ASRPipeline` models.
+- Greedy decoding and random sampling are supported. Log-probabilities are computed after Whisper's token-suppression and timestamp rules, but before temperature scaling, top-k, top-p, min-p and sampler penalties.
+- Reporting is not supported with beam search, `stop_strings` or `ignore_eos`, on NPU (both the default NPU pipeline and the deprecated static pipeline, `STATIC_PIPELINE=True`), or for non-Whisper `ASRPipeline` models.
+- `return_avg_logprob` controls reporting:
+  - Unset (the default): the values are reported where supported and omitted without an error otherwise.
+  - `True`: report scores, or raise an error if reporting is unsupported.
+  - `False`: the values are not computed or reported.
+- In Python, assigning `None` to the `return_avg_logprob` property of a generation config restores the default.
+- Validated on CPU. GPU is supported but not yet validated.
 
 <LanguageTabs>
     <TabItemPython>
         ```python
         pipe = ov_genai.ASRPipeline(model_path, "CPU")
 
-        result = pipe.generate(raw_speech, return_avg_logprob=True)
-        print(result.metadata[0]["avg_logprobs"])
+        result = pipe.generate(raw_speech)
+        for text, metadata in zip(result.texts, result.metadata):
+            print(text, metadata["avg_logprobs"])
         ```
     </TabItemPython>
     <TabItemCpp>
         ```cpp
         ov::genai::ASRPipeline pipe(model_path, "CPU");
 
-        auto result = pipe.generate(raw_speech, ov::genai::return_avg_logprob(true));
-        for (float avg_logprob : result.metadata->front().at("avg_logprobs").as<std::vector<float>>()) {
-            std::cout << avg_logprob << '\n';
+        auto result = pipe.generate(raw_speech);
+        for (size_t i = 0; i < result.texts.size(); ++i) {
+            std::cout << result.texts[i] << '\n';
+            for (float avg_logprob : result.metadata->at(i).at("avg_logprobs").as<std::vector<float>>()) {
+                std::cout << avg_logprob << '\n';
+            }
         }
         ```
     </TabItemCpp>

@@ -90,9 +90,9 @@ struct WhisperDecodedResults {
     std::optional<std::vector<WhisperDecodedResultChunk>> chunks = std::nullopt;
     std::optional<std::vector<WhisperWordTiming>> words = std::nullopt;
     WhisperPerfMetrics perf_metrics;
-    // Average log-probability of generated tokens, one entry per processing window in decoding order.
-    // Set when WhisperGenerationConfig::return_avg_logprob is enabled. Entries do not map directly to chunks.
-    std::optional<std::vector<float>> avg_logprobs = std::nullopt;
+    // Average token log-probabilities indexed by [audio][processing window].
+    // Unset when reporting is disabled or unsupported.
+    std::optional<std::vector<std::vector<float>>> avg_logprobs = std::nullopt;
 
     operator std::string() const {
         std::stringstream ss;

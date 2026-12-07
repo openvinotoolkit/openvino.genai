@@ -54,10 +54,9 @@ public:
     // Each pair represents (layer_index, head_index).
     std::vector<std::pair<size_t, size_t>> alignment_heads;
 
-    // If true, ASRDecodedResults::metadata[i]["avg_logprobs"] contains a std::vector<float> with one OpenAI Whisper
-    // avg_logprob per processing window of transcription i.
-    // Whisper only; beam search, stop_strings and ignore_eos are not supported.
-    bool return_avg_logprob = false;
+    // Unset reports average log-probabilities where supported.
+    // Set true to require support, or false to disable reporting.
+    std::optional<bool> return_avg_logprob = std::nullopt;
 
     /*
      * Initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing

@@ -127,9 +127,14 @@ public:
                                    const std::shared_ptr<StreamerBase> streamer) override {
         auto start_time = std::chrono::steady_clock::now();
         WhisperGenerationConfig config = utils::prepare_per_generate_config(m_generation_config, generation_config);
-        OPENVINO_ASSERT(!m_is_npu || !config.return_avg_logprob,
-                        "'return_avg_logprob' is not supported on NPU device. Use CPU or disable "
-                        "'return_avg_logprob'.");
+        OPENVINO_ASSERT(!m_is_npu || !config.return_avg_logprob.value_or(false),
+                        "'return_avg_logprob' is not supported on NPU.");
+        config.return_avg_logprob =
+            config.return_avg_logprob.value_or(!m_is_npu && !utils::avg_logprob_unsupported_mode(config));
+        if (*config.return_avg_logprob) {
+            // Enable full-vocabulary normalization for average log-probabilities.
+            config.logprobs = std::max<size_t>(config.logprobs, 1);
+        }
 
         auto [context_tokens, tokenization_duration_microseconds] = prepare_context_tokens(config, m_tokenizer);
 
@@ -150,7 +155,9 @@ public:
 
         result.language = generate_result.language;
         result.words = generate_result.words;
-        result.avg_logprobs = std::move(generate_result.avg_logprobs);
+        if (generate_result.avg_logprobs.has_value()) {
+            result.avg_logprobs.emplace().push_back(std::move(*generate_result.avg_logprobs));
+        }
 
         result.perf_metrics = generate_result.perf_metrics;
         result.perf_metrics.raw_metrics.tokenization_durations.emplace_back(tokenization_duration_microseconds);

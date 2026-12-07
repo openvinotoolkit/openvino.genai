@@ -111,10 +111,26 @@ private:
         }
 
         if (whisper_result.avg_logprobs.has_value()) {
+            auto& avg_logprobs = *whisper_result.avg_logprobs;
+            const size_t num_texts = result.texts.size();
+            OPENVINO_ASSERT(avg_logprobs.size() == num_texts,
+                            "Whisper avg_logprobs has ",
+                            avg_logprobs.size(),
+                            " rows, but there are ",
+                            num_texts,
+                            " transcriptions.");
             if (!result.metadata.has_value()) {
-                result.metadata = std::vector<ov::AnyMap>(1);
+                result.metadata = std::vector<ov::AnyMap>(num_texts);
             }
-            result.metadata->front()["avg_logprobs"] = std::move(*whisper_result.avg_logprobs);
+            OPENVINO_ASSERT(result.metadata->size() == num_texts,
+                            "ASR metadata has ",
+                            result.metadata->size(),
+                            " entries, but there are ",
+                            num_texts,
+                            " transcriptions.");
+            for (size_t i = 0; i < num_texts; ++i) {
+                (*result.metadata)[i]["avg_logprobs"] = std::move(avg_logprobs[i]);
+            }
         }
 
         return result;

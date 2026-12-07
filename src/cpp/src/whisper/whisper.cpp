@@ -96,14 +96,8 @@ std::pair<ov::genai::EncodedResults, bool> decode(const std::shared_ptr<ov::gena
                                                   const ov::genai::WhisperGenerationConfig& config,
                                                   ov::genai::RawPerfMetrics& raw_metrics,
                                                   ov::genai::WhisperRawPerfMetrics& whisper_raw_metrics) {
-    ov::genai::GenerationConfig sampling_config = config;
-    if (config.return_avg_logprob) {
-        // avg_logprob requires the full-vocabulary log-sum-exp,
-        // which the sampler computes when logprobs > 0.
-        sampling_config.logprobs = std::max<size_t>(sampling_config.logprobs, 1);
-    }
     ov::genai::SequenceGroup::Ptr sequence_group =
-        std::make_shared<ov::genai::SequenceGroup>(decode_request_id, input_ids, sampling_config);
+        std::make_shared<ov::genai::SequenceGroup>(decode_request_id, input_ids, config);
 
     // Keep the sampler's score representation consistent with process_whisper_logits().
     if (config.is_beam_search()) {
@@ -474,7 +468,7 @@ void process_audio_window(const GenerationContext& ctx, AudioState& state) {
                                        perf_metrics.raw_metrics,
                                        perf_metrics.whisper_raw_metrics);
     ctx.decoder->reset_state();
-    if (ctx.config.return_avg_logprob) {
+    if (ctx.config.return_avg_logprob.value_or(false)) {
         state.avg_logprobs.push_back(get_avg_logprob(decoded.scores[0], decoded.tokens[0], ctx.config.eos_token_id));
     }
     finalize_audio_window(ctx, state, decoded.tokens[0], cancelled, encoder_hidden_state);
@@ -549,7 +543,7 @@ WhisperGenerateResult whisper_generate(const ov::genai::WhisperGenerationConfig&
         result.language = state.sot->language;
     }
     result.words = std::move(state.words);
-    if (config.return_avg_logprob) {
+    if (config.return_avg_logprob.value_or(false)) {
         result.avg_logprobs = std::move(state.avg_logprobs);
     }
 

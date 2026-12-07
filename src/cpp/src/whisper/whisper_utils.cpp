@@ -68,6 +68,19 @@ ov::genai::WhisperGenerationConfig prepare_per_generate_config(
     return result_config;
 }
 
+std::optional<std::string_view> avg_logprob_unsupported_mode(const ov::genai::WhisperGenerationConfig& config) {
+    if (config.is_beam_search()) {
+        return "beam search";
+    }
+    if (!config.stop_strings.empty()) {
+        return "'stop_strings'";
+    }
+    if (config.ignore_eos) {
+        return "'ignore_eos'";
+    }
+    return std::nullopt;
+}
+
 std::string find_language_by_token_id(const std::map<std::string, int64_t>& lang_to_id, int64_t token_id) {
     for (const auto& [language, id] : lang_to_id) {
         if (id == token_id) {

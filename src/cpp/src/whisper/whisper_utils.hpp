@@ -4,7 +4,9 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include <openvino/openvino.hpp>
 
@@ -24,6 +26,8 @@ int64_t argmax(const ov::Tensor& logits, const size_t batch_idx);
 ov::genai::WhisperGenerationConfig prepare_per_generate_config(
     const ov::genai::WhisperGenerationConfig& base_config,
     const ov::genai::OptionalWhisperGenerationConfig& per_generate_config);
+
+std::optional<std::string_view> avg_logprob_unsupported_mode(const ov::genai::WhisperGenerationConfig& config);
 
 std::string find_language_by_token_id(const std::map<std::string, int64_t>& lang_to_id, int64_t token_id);
 
