@@ -201,8 +201,10 @@ def parse_args():
         help="Dataset source. For non-agent model types, this is passed to datasets.load_dataset "
         "as path,name (for example wikitext,wikitext-2-v1) and must follow Hugging Face datasets semantics. "
         "Image-to-image model types also accept a local .json/.jsonl manifest. "
-        "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
-        "messages/tools records. If not provided, built-in defaults are used.",
+        "For text-agent, pass a Hugging Face dataset ID (optionally followed by ,config) or a local "
+        ".json/.jsonl file with messages/tools records. "
+        "For visual-text-agent, pass a local .json/.jsonl file with messages/tools records. "
+        "If not provided, built-in defaults are used.",
     )
     parser.add_argument(
         "--dataset-field",
@@ -211,15 +213,16 @@ def parse_args():
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
         "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
         "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
-        "Ignored for text-agent/visual-text-agent JSON datasets.",
+        "Ignored for text-agent/visual-text-agent datasets.",
     )
     parser.add_argument(
         "--split",
         type=str,
         default=None,
-        help="Dataset split for non-agent datasets (for example train, validation, train[:32]). "
-        "Will be used only if dataset is defined. "
-        "Ignored for text-agent/visual-text-agent local JSON/JSONL datasets.",
+        help="Dataset split for non-agent datasets and text-agent Hugging Face datasets "
+        "(for example train, validation, train[:32]). "
+        "Defaults to validation for text-agent Hub datasets. "
+        "Ignored for local text-agent/visual-text-agent JSON/JSONL datasets.",
     )
     parser.add_argument(
         "--output",
@@ -756,8 +759,24 @@ def prepare_image_to_image_prompts(data, args):
     return prompts
 
 
-def load_agent_dataset(args):
+def load_agent_dataset(args, model_type):
     if args.dataset is not None:
+        is_hub_dataset = model_type == "text-agent" and not args.dataset.lower().endswith((".json", ".jsonl"))
+
+        if is_hub_dataset:
+            path, separator, name = args.dataset.partition(",")
+            if not separator:
+                name = None
+
+            split = args.split or "validation"
+            logger.info(
+                "Text-agent dataset selected from Hugging Face Hub: %s (split: %s)",
+                args.dataset,
+                split,
+            )
+            data = load_dataset(path=path, name=name, split=split)
+            return list(data)
+
         resolved_path = resolve_json_dataset_path(args.dataset)
         logger.info("Text-agent dataset selected from --dataset: %s", resolved_path)
     else:
@@ -769,8 +788,7 @@ def load_agent_dataset(args):
             resolved_path,
         )
 
-    data = read_json_dataset(resolved_path)
-    return data
+    return read_json_dataset(resolved_path)
 
 
 def load_tokenizer(args):
@@ -1386,7 +1404,7 @@ def create_evaluator(base_model, args):
             )
         elif task == "text-agent" or task == "visual-text-agent":
             tokenizer = load_tokenizer(args)
-            dataset_records = load_agent_dataset(args)
+            dataset_records = load_agent_dataset(args, task)
 
             return EvaluatorCLS(
                 base_model=base_model,

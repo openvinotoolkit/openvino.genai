@@ -3,15 +3,15 @@
 
 import json
 from argparse import Namespace
-import sys
 from pathlib import Path
+import sys
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
-
 from conftest import convert_model, run_wwb
 from test_cli_image import get_similarity
-
+from whowhatbench import wwb
 
 real_messages_path = Path(__file__).resolve().parents[1] / "whowhatbench" / "prompts" / "agent_short.jsonl"
 
@@ -66,6 +66,60 @@ def test_resolve_json_dataset_path_supports_relative_paths(tmp_path, monkeypatch
     resolved = resolve_json_dataset_path(relative_path)
 
     assert resolved == str(dataset_file.resolve())
+
+
+@pytest.mark.parametrize(
+    ("dataset", "expected_path", "expected_name", "split", "expected_split"),
+    [
+        ("org/agent-dataset", "org/agent-dataset", None, None, "validation"),
+        ("org/agent-dataset", "org/agent-dataset", None, "test", "test"),
+        (
+            "org/agent-dataset,agent-config",
+            "org/agent-dataset",
+            "agent-config",
+            None,
+            "validation",
+        ),
+    ],
+)
+def test_load_agent_dataset_from_hub(
+    monkeypatch, dataset, expected_path, expected_name, split, expected_split
+):
+    records = [
+        {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [{"type": "function", "function": {"name": "test_tool"}}],
+        }
+    ]
+    load_dataset = Mock(return_value=records)
+    monkeypatch.setattr(wwb, "load_dataset", load_dataset)
+
+    args = Namespace(dataset=dataset, split=split, short_prompt=False)
+
+    result = wwb.load_agent_dataset(args, "text-agent")
+
+    assert result == records
+    load_dataset.assert_called_once_with(
+        path=expected_path,
+        name=expected_name,
+        split=expected_split,
+    )
+
+
+def test_visual_text_agent_does_not_load_hub_dataset(monkeypatch):
+    load_dataset = Mock()
+    monkeypatch.setattr(wwb, "load_dataset", load_dataset)
+
+    args = Namespace(
+        dataset="org/agent-dataset",
+        split=None,
+        short_prompt=False,
+    )
+
+    with pytest.raises(ValueError, match="must be a .json or .jsonl file"):
+        wwb.load_agent_dataset(args, "visual-text-agent")
+
+    load_dataset.assert_not_called()
 
 
 def _create_messages_dataset(path, as_jsonl=False, use_real_prompt=False):
