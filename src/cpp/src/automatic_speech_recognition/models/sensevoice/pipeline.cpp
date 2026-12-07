@@ -77,10 +77,6 @@ std::vector<int64_t> ctc_greedy_decode(const ov::Tensor& logits,
                                        size_t batch_index,
                                        int64_t blank_id) {
     const ov::Shape shape = logits.get_shape();
-    OPENVINO_ASSERT(shape.size() == 3,
-                    "SenseVoiceSmall expects rank-3 [batch, time, vocab] 'logits', but got shape ",
-                    shape,
-                    ".");
     const size_t length = shape[1];
     const size_t vocab_size = shape[2];
     const size_t valid = std::min(valid_frames, length);
@@ -288,6 +284,11 @@ ASRDecodedResults SenseVoiceSmall::generate(const AudiosView& audios,
         results.perf_metrics.asr_raw_metrics.encode_inference_durations.emplace_back(infer_ms);
 
         const ov::Tensor logits = m_request.get_tensor("logits");
+        const ov::Shape logits_shape = logits.get_shape();
+        OPENVINO_ASSERT(logits_shape.size() == 3,
+                        "SenseVoiceSmall expects rank-3 [batch, time, vocab] 'logits', but got shape ",
+                        logits_shape,
+                        ".");
         const ov::Tensor encoder_out_lens = m_request.get_tensor("encoder_out_lens");
 
         for (size_t b = 0; b < count; ++b) {
@@ -295,7 +296,7 @@ ASRDecodedResults SenseVoiceSmall::generate(const AudiosView& audios,
             // Without a mask, `encoder_out_lens` is constant, so the valid frames come from the audio length.
             const size_t valid_frames =
                 m_mask_padding
-                    ? encoder_output_length(encoder_out_lens, logits.get_shape()[0], b)
+                    ? encoder_output_length(encoder_out_lens, logits_shape[0], b)
                     : FunASRFeatureExtractor::output_frames(window.samples().size()) + sensevoice_prefix_query_tokens;
             const std::vector<int64_t> token_ids = ctc_greedy_decode(logits, valid_frames, b, m_config.blank_id);
 

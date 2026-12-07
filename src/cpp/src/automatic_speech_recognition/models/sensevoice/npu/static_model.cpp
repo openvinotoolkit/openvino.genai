@@ -42,9 +42,10 @@ ov::CompiledModel compile_sensevoice_for_npu(const std::filesystem::path& model_
         const auto speech_lengths =
             ov::as_type_ptr<ov::op::v0::Parameter>(model->input("speech_lengths").get_node_shared_ptr());
         OPENVINO_ASSERT(speech_lengths, "SenseVoiceSmall 'speech_lengths' input is not a Parameter.");
-        const auto full_length = ov::op::v0::Constant::create(speech_lengths->get_element_type(),
-                                                              ov::Shape{1},
-                                                              std::vector<int64_t>{static_cast<int64_t>(padded_frames)});
+        const auto full_length =
+            ov::op::v0::Constant::create(speech_lengths->get_element_type(),
+                                         ov::Shape{1},
+                                         std::vector<int64_t>{static_cast<int64_t>(padded_frames)});
         speech_lengths->output(0).replace(full_length->output(0));
         model->remove_parameter(speech_lengths);
         model->validate_nodes_and_infer_types();

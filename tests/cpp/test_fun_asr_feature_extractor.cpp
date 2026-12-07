@@ -183,3 +183,14 @@ TEST(SenseVoiceSmallFeatureExtractor, PaddedFeaturesMatchExtractionOfSilencePadd
         }
     }
 }
+
+TEST(SenseVoiceSmallFeatureExtractor, PaddedFeaturesRejectAudioShorterThanTwoSamples) {
+    const auto mvn =
+        write_mvn("short.mvn", std::vector<float>(kFeatureSize, 0.0f), std::vector<float>(kFeatureSize, 1.0f));
+    const SenseVoiceSmallFeatureExtractor extractor{mvn, 0.0f};
+    const ov::Tensor silence = extractor.extract_silence(40);
+
+    EXPECT_THROW(extractor.extract_padded(std::vector<float>{}, silence), ov::Exception);
+    EXPECT_THROW(extractor.extract_padded(std::vector<float>{0.5f}, silence), ov::Exception);
+    EXPECT_NO_THROW(extractor.extract_padded(std::vector<float>{0.5f, -0.5f}, silence));
+}

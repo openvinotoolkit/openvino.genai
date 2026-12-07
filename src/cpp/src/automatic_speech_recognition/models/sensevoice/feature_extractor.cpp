@@ -27,6 +27,7 @@ ov::Tensor SenseVoiceSmallFeatureExtractor::extract_silence(size_t frames) const
 ov::Tensor SenseVoiceSmallFeatureExtractor::extract_padded(const std::vector<float>& audio,
                                                            const ov::Tensor& silence) const {
     using Fbank = FunASRFeatureExtractor;
+    OPENVINO_ASSERT(audio.size() >= 2, "Fun-ASR input audio must contain at least 2 samples");
     const size_t frames = silence.get_shape()[1];
     const size_t padded_samples = Fbank::max_samples_for_frames(frames);
     OPENVINO_ASSERT(audio.size() <= padded_samples, "SenseVoiceSmall audio does not fit into ", frames, " frames.");

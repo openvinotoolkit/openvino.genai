@@ -36,13 +36,13 @@ protected:
         auto textnorm = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
         textnorm->output(0).get_tensor().set_names({"textnorm"});
 
-        auto sum = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Add>(speech_lengths, language),
-                                                     textnorm);
+        auto sum =
+            std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Add>(speech_lengths, language), textnorm);
         sum->output(0).get_tensor().set_names({"sum"});
         auto result = std::make_shared<ov::op::v0::Result>(sum);
-        auto model = std::make_shared<ov::Model>(
-            ov::ResultVector{result},
-            ov::ParameterVector{input_features, speech_lengths, language, textnorm});
+        auto model =
+            std::make_shared<ov::Model>(ov::ResultVector{result},
+                                        ov::ParameterVector{input_features, speech_lengths, language, textnorm});
         ov::save_model(model, m_model_path.string());
     }
 
