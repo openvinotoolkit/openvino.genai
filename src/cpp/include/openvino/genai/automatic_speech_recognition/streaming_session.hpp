@@ -25,8 +25,12 @@ struct OPENVINO_GENAI_EXPORTS ASRStreamingConfig {
     size_t unfixed_token_num = 5;
     /// Re-decode models: chunks of already decoded audio kept in the window for re-decoding.
     size_t unfixed_chunk_num = 2;
-    /// Re-decode models: audio window bound in chunks. 0 = unbounded. Must be 0 or greater than unfixed_chunk_num.
+    /// Re-decode models: audio window bound in chunks. 0 = unbounded. Must be 0 or greater than both
+    /// unfixed_chunk_num and warmup_passes.
     size_t window_chunk_num = 8;
+    /// Re-decode models: the first warmup_passes decode passes never commit text; the pass right after also runs
+    /// prefix-free. Must be less than window_chunk_num when the latter is nonzero.
+    size_t warmup_passes = 1;
 };
 
 /// Result of one decode pass of an ASRStreamingSession.

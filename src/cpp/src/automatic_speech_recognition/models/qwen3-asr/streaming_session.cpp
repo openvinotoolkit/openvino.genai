@@ -21,9 +21,6 @@ static constexpr const char* REPLACEMENT_CHAR_UTF8 = "\xef\xbf\xbd";
 // auto-detect mode. Rollback must never trim back into it -- see trim_rollback().
 static const std::string ASR_TEXT_TAG = "<asr_text>";
 
-// Number of initial decode passes whose output is never committed and never used as a prefix.
-constexpr size_t WARMUP_PASSES = 2;
-
 }  // namespace
 
 Qwen3ASRStreamingSessionImpl::Qwen3ASRStreamingSessionImpl(Qwen3ASRPipelineBase* pipeline,
@@ -36,22 +33,23 @@ Qwen3ASRStreamingSessionImpl::Qwen3ASRStreamingSessionImpl(Qwen3ASRPipelineBase*
       m_generation_config{generation_config},
       m_chunk_size_samples{static_cast<size_t>(streaming_config.chunk_size_sec *
                                                pipeline->m_feature_extractor.sampling_rate)} {
-    // The first WARMUP_PASSES decode passes never commit (see trim_rollback()), so their audio must still be in the
-    // window the first time a pass is eligible to commit -- otherwise that audio is evicted with nothing having ever
-    // committed it, permanently losing it. A window of at least WARMUP_PASSES chunks guarantees the sliding window
-    // cannot evict any audio until chunk count already exceeds WARMUP_PASSES, by which point the pass straddling the
-    // warmup/post-warmup boundary has already decoded (and had the chance to commit) that audio as one contiguous
-    // window.
-    OPENVINO_ASSERT(streaming_config.window_chunk_num == 0 || streaming_config.window_chunk_num >= WARMUP_PASSES,
+    // The first warmup_passes decode passes never commit (see trim_rollback()), so the pass right after them is the
+    // first with a chance to commit that whole warmup span -- its audio must still be fully in the window when that
+    // pass runs, otherwise part of it is evicted (by apply_sliding_window_drop(), which runs before this pass's own
+    // decode) before ever being committed, permanently losing it. Eviction first becomes possible at chunk count
+    // window_chunk_num + 1 (see apply_sliding_window_drop()), so window_chunk_num must be strictly greater than
+    // warmup_passes -- equal would let eviction first hit exactly the pass that needs the full span.
+    OPENVINO_ASSERT(streaming_config.window_chunk_num == 0 ||
+                        streaming_config.window_chunk_num > streaming_config.warmup_passes,
                     "ASRStreamingConfig: window_chunk_num (",
                     streaming_config.window_chunk_num,
-                    ") must be 0 (unbounded) or at least ",
-                    WARMUP_PASSES,
-                    " for Qwen3-ASR streaming, so warmup audio cannot be evicted before it is ever committed.");
+                    ") must be 0 (unbounded) or greater than warmup_passes (",
+                    streaming_config.warmup_passes,
+                    ") for Qwen3-ASR streaming, so warmup audio cannot be evicted before it is ever committed.");
 }
 
 std::string Qwen3ASRStreamingSessionImpl::trim_rollback(const std::string& raw) const {
-    if (m_chunk_count < WARMUP_PASSES || raw.empty()) {
+    if (m_chunk_count < m_streaming_config.warmup_passes || raw.empty()) {
         return "";
     }
 
@@ -167,12 +165,15 @@ void Qwen3ASRStreamingSessionImpl::decode_current_accum(ASRPerfMetrics& perf_met
     m_current_language = std::move(language);
     m_current_text = std::move(text);
     const size_t this_chunk_index = m_chunk_count;
-    ++m_chunk_count;
 
     // candidate_full_text = tokens from THIS pass stable enough to survive into the next decode
     // pass, still including the (tag-free) prefix_text this pass started from -- trim_rollback()
     // only removes trailing tokens, so candidate_full_text always begins with prefix_text verbatim.
+    // trim_rollback() gates on m_chunk_count (the number of passes completed before this one), so it
+    // must run before the increment below -- incrementing first would make this pass's own warmup
+    // check see itself as already completed, off by one.
     const std::string next_prefix_raw = trim_rollback(full_raw);
+    ++m_chunk_count;
     std::string candidate_full_text;
     if (!next_prefix_raw.empty()) {
         auto [next_lang, next_text] = m_pipeline->parse_asr_output(next_prefix_raw, m_generation_config.language);
