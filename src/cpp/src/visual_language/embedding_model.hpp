@@ -13,6 +13,7 @@
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/remote_context.hpp"
 
 #include "visual_language/vlm_config.hpp"
 
@@ -65,10 +66,28 @@ public:
     // Tensor produced by infer is stored in the request and used further in the pipeline, so we can't free it right after infer call
     std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>>& get_request_queue();
     ov::Tensor infer(EmbeddingsRequest& req, const ov::Tensor& input_idx, bool return_remote_tensor=false);
+    void infer_into(EmbeddingsRequest& req, const ov::Tensor& input_idx, ov::Tensor& dst_output);
+
+    const ov::RemoteContext& get_remote_context() const {
+        return m_remote_context;
+    }
+
+    size_t get_hidden_size() const {
+        return m_hidden_size;
+    }
+
+    ov::element::Type get_output_element_type() const {
+        return m_output_type;
+    }
+
 private:
+    void init_requests_queue(ov::CompiledModel& compiled, const std::string& device);
     void merge_postprocess(std::shared_ptr<ov::Model> model, float scale_emb) const;
 
     std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>> m_embeddings_requests_queue;
+    ov::RemoteContext m_remote_context;
+    size_t m_hidden_size = 0;
+    ov::element::Type m_output_type = ov::element::f32;
 };
 
 } // namespace genai

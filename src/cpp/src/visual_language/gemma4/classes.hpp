@@ -103,8 +103,25 @@ public:
         }
 
         return [this](const ov::Tensor& input_ids) {
+            release_prompt_per_layer_extra_input();
             return get_per_layer_embeddings(input_ids);
         };
+    }
+
+    std::function<void(const ov::Tensor& new_input_ids, ov::Tensor& dst_output)>
+    get_per_layer_embeddings_into_callback() override {
+        if (!has_per_layer_embeddings()) {
+            return nullptr;
+        }
+
+        return [this](const ov::Tensor& input_ids, ov::Tensor& dst_output) {
+            release_prompt_per_layer_extra_input();
+            infer_per_layer_embeddings_into(input_ids, dst_output);
+        };
+    }
+
+    ov::RemoteContext get_per_layer_embeddings_remote_context() const override {
+        return m_ple_remote_context;
     }
 
 private:
@@ -112,9 +129,16 @@ private:
 
     // Per-layer text embeddings model (Gemma4-specific)
     std::unique_ptr<CircularBufferQueue<ov::InferRequest>> m_per_layer_embeddings_requests = nullptr;
+    ov::RemoteContext m_ple_remote_context;
+    size_t m_ple_num_layers = 0;
+    size_t m_ple_hidden_size = 0;
 
     // Extra inputs to pass to the language model
     std::unordered_map<std::string, ov::Tensor> m_lm_extra_inputs;
+
+    void init_per_layer_embeddings_model(ov::CompiledModel& compiled, const std::string& device);
+    void infer_per_layer_embeddings_into(const ov::Tensor& input_ids, ov::Tensor& dst_output);
+    void release_prompt_per_layer_extra_input();
 
     void expand_video_tags_in_prompt(std::string& unified_prompt,
                                      const std::vector<EncodedVideo>& encoded_videos,

@@ -522,6 +522,15 @@ std::function<ov::Tensor(const ov::Tensor& new_input_ids)> InputsEmbedder::get_p
     return m_impl->get_per_layer_embeddings_callback();
 }
 
+std::function<void(const ov::Tensor& new_input_ids, ov::Tensor& dst_output)>
+InputsEmbedder::get_per_layer_embeddings_into_callback() {
+    return m_impl->get_per_layer_embeddings_into_callback();
+}
+
+ov::RemoteContext InputsEmbedder::get_per_layer_embeddings_remote_context() const {
+    return m_impl->get_per_layer_embeddings_remote_context();
+}
+
 std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
 InputsEmbedder::get_ngram_embeddings_callback() {
     return m_impl->get_ngram_embeddings_callback();

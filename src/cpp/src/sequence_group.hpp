@@ -3,9 +3,12 @@
 
 #pragma once
 
+#include <array>
 #include <vector>
 #include <cassert>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <set>
@@ -85,8 +88,14 @@ class Sequence {
     std::vector<std::vector<float>> m_generated_ids_embeds;
     SequenceGroupType m_type;
     size_t m_hidden_size;
-    std::vector<ov::Tensor> m_position_ids_list;
-    int64_t m_rope_delta;
+    std::vector<int64_t> m_flat_position_ids;
+    ov::Shape m_position_ids_elem_shape{1, 1};
+    size_t m_position_ids_dims = 1;
+    size_t m_position_ids_offset = 0;
+    bool m_has_prompt_position_ids = false;
+    std::array<int64_t, 4> m_gen_pos_base{0, 0, 0, 0};
+    bool m_has_gen_pos_base = false;
+    int64_t m_rope_delta = 0;
     TreeMetaData m_tree_metadata;
 
     // Embeddings hash calculation params
@@ -96,6 +105,7 @@ class Sequence {
     size_t _make_hash(size_t content_length, size_t block_size);
     void truncate_prefix_hashes();
 
+    static std::vector<int64_t> _reduce_embedding(const float* embedding, size_t embedding_size);
     static std::vector<int64_t> _reduce_embedding(const std::vector<float>& embedding);
 
     explicit Sequence(const uint64_t id, const SequenceGroupType type, const size_t hidden_size) : m_grouped_id(id), m_type(type), m_hidden_size(hidden_size) {}
@@ -119,7 +129,13 @@ class Sequence {
         m_generated_ids_embeds(seq.m_generated_ids_embeds),
         m_type(seq.m_type),
         m_hidden_size(seq.m_hidden_size),
-        m_position_ids_list(seq.m_position_ids_list),
+        m_flat_position_ids(seq.m_flat_position_ids),
+        m_position_ids_elem_shape(seq.m_position_ids_elem_shape),
+        m_position_ids_dims(seq.m_position_ids_dims),
+        m_position_ids_offset(seq.m_position_ids_offset),
+        m_has_prompt_position_ids(seq.m_has_prompt_position_ids),
+        m_gen_pos_base(seq.m_gen_pos_base),
+        m_has_gen_pos_base(seq.m_has_gen_pos_base),
         m_rope_delta(seq.m_rope_delta),
         m_tree_metadata(seq.m_tree_metadata)
          {
@@ -273,13 +289,22 @@ public:
         }
         if (m_type == SequenceGroupType::EMBEDDINGS) {
             const size_t tokens_to_remove = static_cast<size_t>(n);
-            const size_t embeds_to_remove = tokens_to_remove;
-            const size_t position_ids_to_remove = tokens_to_remove;
-            OPENVINO_ASSERT(embeds_to_remove <= m_generated_ids_embeds.size(), "Cannot remove more embeds than has been generated in embeddings");
-            OPENVINO_ASSERT(position_ids_to_remove <= m_position_ids_list.size(), "Cannot remove more position ids than has been generated in position_ids");
-
-            truncate_generated_ids_embeds(embeds_to_remove);
-            truncate_position_ids(position_ids_to_remove);
+            if (m_generated_ids_embeds.size() > m_generated_ids.size()) {
+                truncate_generated_ids_embeds(m_generated_ids_embeds.size() - m_generated_ids.size());
+            }
+            if (!m_flat_position_ids.empty()) {
+                const size_t stored_tokens = m_flat_position_ids.size() / m_position_ids_dims;
+                if (m_has_prompt_position_ids) {
+                    const size_t prompt_len = get_prompt_position_ids_len();
+                    const size_t total_stored = m_position_ids_offset + stored_tokens;
+                    const size_t target_total = prompt_len + m_generated_ids.size();
+                    if (total_stored > target_total) {
+                        truncate_position_ids(std::min(total_stored - target_total, stored_tokens));
+                    }
+                } else if (!m_has_gen_pos_base) {
+                    truncate_position_ids(std::min(tokens_to_remove, stored_tokens));
+                }
+            }
         }
         truncate_prefix_hashes();
     }
@@ -410,46 +435,129 @@ public:
 
     void truncate_position_ids(size_t num_tokens) {
         OPENVINO_ASSERT(m_type == ov::genai::SequenceGroupType::EMBEDDINGS);
-        OPENVINO_ASSERT(num_tokens <= m_position_ids_list.size());
+        const size_t stored_tokens = m_flat_position_ids.size() / m_position_ids_dims;
+        OPENVINO_ASSERT(num_tokens <= stored_tokens);
         // remove the last num_tokens position ids
-        if (num_tokens > 0)
-            m_position_ids_list.resize(m_position_ids_list.size() - num_tokens);
+        if (num_tokens > 0) {
+            m_flat_position_ids.resize((stored_tokens - num_tokens) * m_position_ids_dims);
+        }
     }
 
-    void append_position_ids(const ov::Tensor& position_ids) {
-        size_t seq_len_shape_idx = position_ids.get_shape().size() == 3 ? 2 : 1;
-        size_t position_ids_len = position_ids.get_shape()[seq_len_shape_idx];
-        if (position_ids_len == 1) {
-            m_position_ids_list.push_back(position_ids);
+    void append_position_ids(const ov::Tensor& position_ids, bool is_prompt = false) {
+        const auto& shape = position_ids.get_shape();
+        OPENVINO_ASSERT(shape.size() == 2 || shape.size() == 3,
+                        "Unexpected rank of position_ids: expected 2 or 3, got ", shape.size());
+        const size_t seq_len_shape_idx = shape.size() == 3 ? 2 : 1;
+        const size_t position_ids_len = shape[seq_len_shape_idx];
+        const size_t dims = shape.size() == 3 ? shape[0] : 1;
+
+        if (m_flat_position_ids.empty() && m_position_ids_offset == 0) {
+            m_position_ids_dims = dims;
+            m_position_ids_elem_shape = shape;
+            m_position_ids_elem_shape[seq_len_shape_idx] = 1;
+        } else {
+            OPENVINO_ASSERT(m_position_ids_dims == dims,
+                            "Inconsistent position_ids dims: expected ", m_position_ids_dims, ", got ", dims);
+        }
+
+        if (is_prompt) {
+            m_has_prompt_position_ids = true;
+        }
+
+        if (position_ids_len == 0) {
             return;
         }
-        ov::Shape position_ids_elem_shape = position_ids.get_shape();
-        position_ids_elem_shape[seq_len_shape_idx] = 1;
 
-        for (size_t idx = 0; idx < position_ids_len; idx ++) {
-
-            ov::Tensor position_ids_elem(position_ids.get_element_type(), position_ids_elem_shape);
-            const auto [begin, end] = get_position_ids_elem_coordinates(position_ids_elem.get_shape(), idx, true);
-
-            ov::Tensor src_roi(position_ids, begin, end);
-            src_roi.copy_to(position_ids_elem);
-            m_position_ids_list.push_back(position_ids_elem);
+        const int64_t* src = position_ids.data<const int64_t>();
+        if (dims == 1) {
+            m_flat_position_ids.insert(m_flat_position_ids.end(), src, src + position_ids_len);
+        } else {
+            const size_t old_size = m_flat_position_ids.size();
+            m_flat_position_ids.resize(old_size + position_ids_len * dims);
+            int64_t* dst = m_flat_position_ids.data() + old_size;
+            for (size_t idx = 0; idx < position_ids_len; ++idx) {
+                for (size_t d = 0; d < dims; ++d) {
+                    dst[idx * dims + d] = src[d * position_ids_len + idx];
+                }
+            }
         }
+    }
+
+    void init_generation_pos_base(const ov::Tensor& probe_pos_ids) {
+        const auto& shape = probe_pos_ids.get_shape();
+        const size_t dims = shape.size() == 3 ? shape[0] : 1;
+        OPENVINO_ASSERT(dims >= 1 && dims <= m_gen_pos_base.size(),
+                        "Unsupported generation position_ids dimension count: ", dims);
+        if (m_flat_position_ids.empty() && m_position_ids_offset == 0) {
+            m_position_ids_dims = dims;
+            m_position_ids_elem_shape = shape;
+            m_position_ids_elem_shape[shape.size() == 3 ? 2 : 1] = 1;
+        }
+        const int64_t* ptr = probe_pos_ids.data<const int64_t>();
+        for (size_t d = 0; d < dims; ++d) {
+            m_gen_pos_base[d] = ptr[d];
+        }
+        m_has_gen_pos_base = true;
+    }
+
+    bool has_generation_pos_base() const {
+        return m_has_gen_pos_base;
+    }
+
+    size_t get_position_ids_dims() const {
+        return m_position_ids_dims;
+    }
+
+    const ov::Shape& get_position_ids_elem_shape() const {
+        return m_position_ids_elem_shape;
+    }
+
+    const int64_t* get_stored_position_ids_ptr(size_t position_id) const {
+        if (position_id >= m_position_ids_offset) {
+            const size_t local_idx = position_id - m_position_ids_offset;
+            if ((local_idx + 1) * m_position_ids_dims <= m_flat_position_ids.size()) {
+                return m_flat_position_ids.data() + local_idx * m_position_ids_dims;
+            }
+        }
+        return nullptr;
+    }
+
+    void write_position_id_values(size_t position_id, size_t prompt_len, int64_t* dst) const {
+        if (const int64_t* stored = get_stored_position_ids_ptr(position_id)) {
+            for (size_t d = 0; d < m_position_ids_dims; ++d) {
+                dst[d] = stored[d];
+            }
+            return;
+        }
+        OPENVINO_ASSERT(m_has_gen_pos_base && position_id >= prompt_len,
+                        "Position ID ", position_id, " is not available (prompt_len=", prompt_len, ")");
+        const int64_t delta = static_cast<int64_t>(position_id - prompt_len);
+        for (size_t d = 0; d < m_position_ids_dims; ++d) {
+            dst[d] = m_gen_pos_base[d] + delta;
+        }
+    }
+
+    void release_prompt_position_ids(size_t prompt_len) {
+        if (m_position_ids_offset == 0 && m_flat_position_ids.size() == prompt_len * m_position_ids_dims) {
+            std::vector<int64_t>().swap(m_flat_position_ids);
+            m_position_ids_offset = prompt_len;
+        }
+    }
+
+    static std::vector<int64_t> reduce_embedding(const float* embedding, size_t embedding_size) {
+        return _reduce_embedding(embedding, embedding_size);
     }
 
     void set_rope_delta(int64_t rope_delta) {
         m_rope_delta = rope_delta;
     }
 
-    const std::vector<ov::Tensor>& get_position_ids_list() const {
-        OPENVINO_ASSERT(m_type == ov::genai::SequenceGroupType::EMBEDDINGS);
-        return m_position_ids_list;
-    }
-
-    const int64_t get_rope_delta() const {
+    int64_t get_rope_delta() const {
         OPENVINO_ASSERT(m_type == ov::genai::SequenceGroupType::EMBEDDINGS);
         return m_rope_delta;
     }
+
+    size_t get_prompt_position_ids_len() const;
 
     std::shared_ptr<SequenceGroup> get_sequence_group_ptr() const;
 
@@ -508,16 +616,31 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     std::vector<Sequence::Ptr> m_sequences;
     ov::genai::GenerationConfig m_sampling_params;
     TokenIds m_prompt_ids;
-    std::vector<std::vector<float>> m_input_embeds;
+    std::vector<float> m_input_embeds_flat;
+    size_t m_prompt_len = 0;
+    size_t m_hidden_size = 0;
+    size_t m_tail_digest_start_idx = 0;
+    std::vector<std::vector<int64_t>> m_tail_prompt_embed_digests;
+    std::function<void(const TokenIds&, std::vector<std::vector<float>>&, size_t)> m_lazy_embed_fn;
+
     std::optional<std::vector<int64_t>> m_token_type_ids;
+    bool m_has_token_type_ids = false;
 
     ov::Tensor m_deepstack_visual_embeds;
     std::optional<std::vector<bool>> m_visual_pos_masks;
+    bool m_has_deepstack_visual_inputs = false;
+    size_t m_deepstack_layers_num = 0;
     
     ov::Tensor m_per_layer_inputs;
+    bool m_has_per_layer_inputs = false;
+    size_t m_per_layer_inputs_num_layers = 0;
+    size_t m_per_layer_inputs_hidden_size = 0;
 
     ov::Tensor m_ngram_embeddings;
     ov::Tensor m_ngram_history;
+    bool m_has_ngram_embeddings = false;
+    size_t m_ngram_num_layers = 0;
+    size_t m_ngram_embed_dim = 0;
 
     std::vector<float> m_prompt_log_probs;
     GenerationStream::Ptr m_generation_stream;
@@ -591,6 +714,7 @@ public:
             prompt_len = input_ids.get_size();
         }
         OPENVINO_ASSERT(prompt_len > 0, "Prompt length cannot be 0");
+        m_prompt_len = prompt_len;
 
         if (input_ids.get_element_type() == ov::element::i64) {
             m_prompt_ids.resize(prompt_len);
@@ -598,11 +722,11 @@ public:
             m_sequence_group_type = SequenceGroupType::TOKENS;
         } else if (input_ids.get_element_type() == ov::element::f32) {
             hidden_size = input_ids.get_shape()[2];
-            m_input_embeds.resize(prompt_len);
-            for (size_t i = 0; i < prompt_len; i++) {
-                m_input_embeds[i].resize(hidden_size);
-                std::copy_n(input_ids.data<const float>() + i * hidden_size, hidden_size, m_input_embeds[i].begin());
-            }
+            m_hidden_size = hidden_size;
+            m_input_embeds_flat.resize(prompt_len * hidden_size);
+            std::memcpy(m_input_embeds_flat.data(),
+                        input_ids.data<const float>(),
+                        prompt_len * hidden_size * sizeof(float));
             if (prompt_ids.has_value()) {
                 const ov::Tensor& tokens = prompt_ids.value();
                 OPENVINO_ASSERT(tokens.get_element_type() == ov::element::i64);
@@ -615,6 +739,7 @@ public:
                     if (input_name == "deepstack_visual_embeds") {
                         m_deepstack_visual_embeds = ov::Tensor(tensor.get_element_type(), tensor.get_shape());
                         tensor.copy_to(m_deepstack_visual_embeds);
+                        m_deepstack_layers_num = tensor.get_shape().at(0);
                     } else if (input_name == "visual_pos_masks") {
                         m_visual_pos_masks = std::vector<bool>(tensor.data<const bool>(), tensor.data<const bool>() + tensor.get_size());
                     } else if (input_name == "per_layer_inputs") {
@@ -624,11 +749,15 @@ public:
                             "per_layer_inputs must have shape [1, tokens, num_hidden_layers, hidden_size]");
                         m_per_layer_inputs = ov::Tensor(tensor.get_element_type(), shape);
                         tensor.copy_to(m_per_layer_inputs);
+                        m_has_per_layer_inputs = true;
+                        m_per_layer_inputs_num_layers = shape.at(2);
+                        m_per_layer_inputs_hidden_size = shape.at(3);
                     } else if (input_name == "token_type_ids") {
                         m_token_type_ids = std::vector<int64_t>(
                             tensor.data<const int64_t>(),
                             tensor.data<const int64_t>() + tensor.get_size()
                         );
+                        m_has_token_type_ids = true;
                     } else if (input_name == "ngram_embeddings") {
                         OPENVINO_ASSERT(tensor.get_element_type() == ov::element::f32, "ngram_embeddings must have element type f32");
                         const auto& shape = tensor.get_shape();
@@ -636,6 +765,9 @@ public:
                             "ngram_embeddings must have shape [1, tokens, num_ple_layers, ple_embed_dim], got ", shape);
                         m_ngram_embeddings = ov::Tensor(tensor.get_element_type(), shape);
                         tensor.copy_to(m_ngram_embeddings);
+                        m_has_ngram_embeddings = true;
+                        m_ngram_num_layers = shape.at(2);
+                        m_ngram_embed_dim = shape.at(3);
                     } else if (input_name == "ngram_history") {
                         m_ngram_history = ov::Tensor(tensor.get_element_type(), tensor.get_shape());
                         tensor.copy_to(m_ngram_history);
@@ -643,6 +775,7 @@ public:
                         OPENVINO_THROW("Unsupported extra input for LLM: " + input_name);
                     }
                 }
+                m_has_deepstack_visual_inputs = static_cast<bool>(m_deepstack_visual_embeds) && m_visual_pos_masks.has_value();
             }
             
             m_sequence_group_type = SequenceGroupType::EMBEDDINGS;
@@ -655,7 +788,7 @@ public:
         auto sequence = Sequence::create(m_next_sequence_id++, m_sequence_group_type, hidden_size);
 
         if (position_ids.has_value()) {
-            sequence->append_position_ids(*position_ids);
+            sequence->append_position_ids(*position_ids, /*is_prompt=*/true);
         }
         if (rope_delta.has_value()) {
             sequence->set_rope_delta(*rope_delta);
@@ -679,11 +812,8 @@ public:
     }
 
     size_t get_prompt_len() const {
-        if (m_sequence_group_type == SequenceGroupType::EMBEDDINGS) {
-            return m_input_embeds.size();
-        }
-        else if (m_sequence_group_type == SequenceGroupType::TOKENS) {
-            return m_prompt_ids.size();
+        if (m_sequence_group_type == SequenceGroupType::EMBEDDINGS || m_sequence_group_type == SequenceGroupType::TOKENS) {
+            return m_prompt_len;
         }
         else {
             OPENVINO_THROW("Not implemented.");
@@ -965,13 +1095,79 @@ public:
         return m_prompt_ids;
     }
 
-    const std::vector<std::vector<float>>& get_input_embeds() const {
+    const float* get_input_embeds_data() const {
         OPENVINO_ASSERT(m_sequence_group_type == SequenceGroupType::EMBEDDINGS);
-        return m_input_embeds;
+        return m_input_embeds_flat.data();
     }
 
-    std::optional<std::vector<int64_t>> get_token_type_ids() const {
+    bool has_input_embeds_data() const {
+        return !m_input_embeds_flat.empty();
+    }
+
+    size_t get_tail_digest_start_idx() const {
+        return m_tail_digest_start_idx;
+    }
+
+    const std::vector<int64_t>& get_tail_prompt_embed_digest(size_t prompt_idx) const {
+        OPENVINO_ASSERT(prompt_idx >= m_tail_digest_start_idx &&
+                        prompt_idx - m_tail_digest_start_idx < m_tail_prompt_embed_digests.size());
+        return m_tail_prompt_embed_digests[prompt_idx - m_tail_digest_start_idx];
+    }
+
+    void set_lazy_embedder(
+        std::function<void(const TokenIds&, std::vector<std::vector<float>>&, size_t)> lazy_embed_fn) {
+        m_lazy_embed_fn = std::move(lazy_embed_fn);
+    }
+
+    bool has_lazy_embedder() const {
+        return static_cast<bool>(m_lazy_embed_fn);
+    }
+
+    void materialize_generated_embeds(const TokenIds& generated_ids,
+                                      std::vector<std::vector<float>>& generated_embeds,
+                                      size_t target_count) const {
+        OPENVINO_ASSERT(m_lazy_embed_fn, "Lazy embedder is not set");
+        m_lazy_embed_fn(generated_ids, generated_embeds, target_count);
+    }
+
+    // Reclaims multi-hundred-MB / multi-GB prompt-only buffers once prompt prefill completes on a
+    // non-preemptible group while preserving all shape/feature metadata and tail prefix-hash digests.
+    void release_prompt_memory() {
+        if (m_sequence_group_type != SequenceGroupType::EMBEDDINGS) {
+            return;
+        }
+        m_per_layer_inputs = ov::Tensor();
+        m_deepstack_visual_embeds = ov::Tensor();
+        m_visual_pos_masks.reset();
+        m_token_type_ids.reset();
+        m_ngram_embeddings = ov::Tensor();
+
+        if (!m_input_embeds_flat.empty() && m_prompt_len > 256) {
+            constexpr size_t kMaxTailDigestTokens = 256;
+            const size_t keep_count = std::min(m_prompt_len, kMaxTailDigestTokens);
+            m_tail_digest_start_idx = m_prompt_len - keep_count;
+            m_tail_prompt_embed_digests.resize(keep_count);
+            for (size_t i = 0; i < keep_count; ++i) {
+                const size_t prompt_idx = m_tail_digest_start_idx + i;
+                m_tail_prompt_embed_digests[i] =
+                    Sequence::reduce_embedding(m_input_embeds_flat.data() + prompt_idx * m_hidden_size, m_hidden_size);
+            }
+            std::vector<float>().swap(m_input_embeds_flat);
+        }
+
+        for (auto& seq : m_sequences) {
+            if (seq->has_generation_pos_base()) {
+                seq->release_prompt_position_ids(m_prompt_len);
+            }
+        }
+    }
+
+    const std::optional<std::vector<int64_t>>& get_token_type_ids() const {
         return m_token_type_ids;
+    }
+
+    bool has_token_type_ids() const {
+        return m_has_token_type_ids;
     }
 
     const ov::Tensor& get_deepstack_visual_embeds() const {
@@ -984,14 +1180,46 @@ public:
         return m_visual_pos_masks;
     }
 
+    bool has_deepstack_visual_inputs() const {
+        return m_has_deepstack_visual_inputs;
+    }
+
+    size_t get_deepstack_layers_num() const {
+        return m_deepstack_layers_num;
+    }
+
     const ov::Tensor& get_per_layer_inputs() const {
         OPENVINO_ASSERT(m_sequence_group_type == ov::genai::SequenceGroupType::EMBEDDINGS);
         return m_per_layer_inputs;
     }
 
+    bool has_per_layer_inputs() const {
+        return m_has_per_layer_inputs;
+    }
+
+    size_t get_per_layer_inputs_num_layers() const {
+        return m_per_layer_inputs_num_layers;
+    }
+
+    size_t get_per_layer_inputs_hidden_size() const {
+        return m_per_layer_inputs_hidden_size;
+    }
+
     const ov::Tensor& get_ngram_embeddings() const {
         OPENVINO_ASSERT(m_sequence_group_type == ov::genai::SequenceGroupType::EMBEDDINGS);
         return m_ngram_embeddings;
+    }
+
+    bool has_ngram_embeddings() const {
+        return m_has_ngram_embeddings;
+    }
+
+    size_t get_ngram_num_layers() const {
+        return m_ngram_num_layers;
+    }
+
+    size_t get_ngram_embed_dim() const {
+        return m_ngram_embed_dim;
     }
 
     const ov::Tensor& get_ngram_history() const {
@@ -1001,8 +1229,8 @@ public:
 
     size_t get_hidden_size() const {
         OPENVINO_ASSERT(m_sequence_group_type == SequenceGroupType::EMBEDDINGS);
-        OPENVINO_ASSERT(m_input_embeds.size() > 0, "Embeddings should be set to get hidden size.");
-        return m_input_embeds[0].size();
+        OPENVINO_ASSERT(m_hidden_size > 0, "Embeddings should be set to get hidden size.");
+        return m_hidden_size;
     }
 
     void append_prompt_log_prob(float log_prob) {
@@ -1347,6 +1575,10 @@ public:
 inline std::shared_ptr<SequenceGroup> Sequence::get_sequence_group_ptr() const {
     assert(m_sequence_group != nullptr);
     return m_sequence_group->shared_from_this();
+}
+
+inline size_t Sequence::get_prompt_position_ids_len() const {
+    return m_sequence_group ? m_sequence_group->get_prompt_len() : 0;
 }
 
 }
