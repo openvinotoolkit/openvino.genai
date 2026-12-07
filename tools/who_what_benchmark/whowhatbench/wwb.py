@@ -229,7 +229,7 @@ def parse_args():
     )
     parser.add_argument(
         "--num-samples",
-        type=int,
+        type=positive_integer,
         default=None,
         help="Maximum number of prompts to use from dataset",
     )

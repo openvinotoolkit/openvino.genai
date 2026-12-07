@@ -10,6 +10,7 @@ from typing import Any, Union
 from importlib.resources import files
 
 from .registry import register_evaluator, BaseEvaluator
+from .utils import SDMetricsCollector
 from .whowhat_metrics import TextDivergency, TextSimilarity, KLDivergency
 from .text_generation_strategies import GenerationStrategy, TextGenerationFn, TextGenerationContext
 from .artifacts_manager import Metrics, ArtifactsSchema, ArtifactsManager
@@ -236,6 +237,7 @@ class TextEvaluator(BaseEvaluator):
 
         prompts = data["prompts"].values[: self.num_samples]
 
+        sd_metrics = SDMetricsCollector()
         artifacts_collector = ArtifactsManager(self.requisted_artifacts, output_dir)
         reference_ids = artifacts_collector.collect_metadata_for_generation(reference_token_ids_path)
 
@@ -263,6 +265,12 @@ class TextEvaluator(BaseEvaluator):
                 outputs = [output] if single_prompt else output
                 for idx, (prompt, result) in enumerate(zip(batch, outputs, strict=True), start):
                     artifacts_collector.collect(idx, prompt, result)
+                if single_prompt and generation_config is None:
+                    sd_metrics.collect(output)
+                else:
+                    sd_metrics.collect_batch(outputs)
                 progress_bar.update(len(batch))
 
-        return artifacts_collector.build_csv(self.language, self.long_prompt, self.metrics_list)
+        df = artifacts_collector.build_csv(self.language, self.long_prompt, self.metrics_list)
+        sd_metrics.add_columns(df)
+        return df

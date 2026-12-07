@@ -148,10 +148,16 @@ class GenAIGeneration(BaseGenerationStrategy):
         context: TextGenerationContext | None = None,
     ) -> GenerationResults | list[GenerationResults]:
         single_prompt = isinstance(question, str)
+        prompts = [question] if single_prompt else question
         if context is not None and context.generation_config is not None:
-            prompts = [question] if single_prompt else question
             output = model.generate(prompts, [context.generation_config] * len(prompts))
-            results = [GenerationResults(answer_text=result.m_generation_ids[0]) for result in output]
+            results = [
+                GenerationResults(
+                    answer_text=result.m_generation_ids[0],
+                    extended_perf_metrics=getattr(result, "extended_perf_metrics", None),
+                )
+                for result in output
+            ]
         else:
             generate_kwargs = dict(
                 do_sample=False,
@@ -170,10 +176,14 @@ class GenAIGeneration(BaseGenerationStrategy):
             if self.metrics_list and Metrics.TOKEN_SIMILARITY.value in self.metrics_list:
                 results = self._generate_encoded(model, question, generate_kwargs)
             else:
-                output = model.generate(question, **generate_kwargs)
+                # A batch of one preserves DecodedResults and its per-model metrics.
+                output = model.generate(prompts, **generate_kwargs)
                 texts = [output] if isinstance(output, str) else output.texts
-                texts = _first_sequence_per_prompt(texts, 1 if single_prompt else len(question))
-                results = [GenerationResults(answer_text=text) for text in texts]
+                texts = _first_sequence_per_prompt(texts, len(prompts))
+                extended_perf_metrics = getattr(output, "extended_perf_metrics", None)
+                results = [
+                    GenerationResults(answer_text=text, extended_perf_metrics=extended_perf_metrics) for text in texts
+                ]
         return results[0] if single_prompt else results
 
     @staticmethod
@@ -195,16 +205,22 @@ class GenAIGeneration(BaseGenerationStrategy):
 
         tokenized_input = tokenizer.encode(question, add_special_tokens=not use_chat_template, padding_side="left")
         output = model.generate(tokenized_input, **generate_kwargs)
-        generated_tokens = _first_sequence_per_prompt(output.tokens, tokenized_input.input_ids.shape[0])
+        input_ids_data = tokenized_input.input_ids.data
+        generated_tokens = _first_sequence_per_prompt(output.tokens, input_ids_data.shape[0])
+        attention_masks = (
+            tokenized_input.attention_mask.data if len(input_ids_data) > 1 else [None] * len(input_ids_data)
+        )
+        extended_perf_metrics = getattr(output, "extended_perf_metrics", None)
         return [
             GenerationResults(
                 answer_text=tokenizer.decode(tokens),
-                prompt_input_ids=torch.from_numpy(input_ids[attention_mask == 1][None]),
+                prompt_input_ids=torch.from_numpy(
+                    (input_ids[attention_mask == 1] if attention_mask is not None else input_ids)[None]
+                ),
                 generated_token_ids=torch.Tensor(tokens),
+                extended_perf_metrics=extended_perf_metrics,
             )
-            for input_ids, attention_mask, tokens in zip(
-                tokenized_input.input_ids.data, tokenized_input.attention_mask.data, generated_tokens, strict=True
-            )
+            for input_ids, attention_mask, tokens in zip(input_ids_data, attention_masks, generated_tokens, strict=True)
         ]
 
 
