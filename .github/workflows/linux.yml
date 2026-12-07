@@ -925,8 +925,10 @@ jobs:
           source ${{ env.INSTALL_DIR }}/setupvars.sh
           # Transformers 5.5 is failing, pin 5.0 for now; tracking issue CVS-194062.
           python -m pip install transformers==5.0.0
+          # Needed for kokoro tts llm_bench tests
+          python -m pip install kokoro==0.9.4
           python -m pip install --no-deps "git+https://github.com/huggingface/optimum-intel.git@afc4d9709dea2ace2e7b74faa9b434b917ce189b#egg=optimum-intel"
-          python -m pytest -vs ${{ env.SRC_DIR }}/tests/python_tests/samples/test_tools_llm_benchmark.py -m "samples and not transformers_lower_v5 and not transformers_higher_v5_1 and not llm_bench_qwen3_tts and not sensevoice" -k "not image2video and not gemma4_speech_to_text and not kokoro"
+          python -m pytest -vs ${{ env.SRC_DIR }}/tests/python_tests/samples/test_tools_llm_benchmark.py -m "samples and not transformers_lower_v5 and not transformers_higher_v5_1 and not llm_bench_qwen3_tts and not sensevoice" -k "not image2video and not gemma4_speech_to_text"
         env:
           SAMPLES_PY_DIR: "${{ env.SRC_DIR }}/tools"
       - name: Test LLM Benchmark Tools transformers under 5.0
@@ -935,15 +937,6 @@ jobs:
           source ${{ env.INSTALL_DIR }}/setupvars.sh
           python -m pip install transformers==4.57.6
           python -m pytest -vs ${{ env.SRC_DIR }}/tests/python_tests/samples/test_tools_llm_benchmark.py -m "samples and transformers_lower_v5"
-        env:
-          SAMPLES_PY_DIR: "${{ env.SRC_DIR }}/tools"
-      - name: Test LLM Benchmark Tools with Kokoro TTS
-        if: ${{ fromJSON(needs.smart_ci.outputs.affected_components).llm_bench }}
-        run: |
-          source ${{ env.INSTALL_DIR }}/setupvars.sh
-          python -m pip install kokoro==0.9.4 spacy==3.8.18 transformers==4.57.6
-          python -m pip install --no-deps "git+https://github.com/huggingface/optimum-intel.git@a8c4734741e766ef95d7f1a7d1e29a1d4ba2ab8f#egg=optimum-intel"
-          python -m pytest -vs ${{ env.SRC_DIR }}/tests/python_tests/samples/test_tools_llm_benchmark.py -m "samples" -k "kokoro"
         env:
           SAMPLES_PY_DIR: "${{ env.SRC_DIR }}/tools"
       - name: Test LLM Benchmark Tools with Qwen3-Omni model
