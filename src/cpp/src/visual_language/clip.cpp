@@ -4,7 +4,10 @@
 // Based on clip.cpp
 
 #include "clip.hpp"
+
 #include <cmath>
+
+#include "openvino/core/parallel.hpp"
 
 clip_image_u8 tensor_to_clip_image_u8(const ov::Tensor& image_tensor) {
     clip_image_u8 image{
@@ -160,15 +163,17 @@ static Coeffs1D precompute_pillow_coeffs_1d(int inSize, int outSize, double base
 // For bicubic, it is set to 2.0.
 // ref:
 // https://github.com/python-pillow/Pillow/blob/12.1.0/src/libImaging/Resample.c#L82C1-L86C54
+// src points to inH rows of inW RGB pixels. Rows are independent in both passes, so they are split across
+// threads; every output pixel is computed exactly as in the sequential loop.
 template <typename FilterFn>
-static void resize_pillow_like(const clip_image_u8& img,
+static void resize_pillow_like(const uint8_t* src,
+                               int inW,
+                               int inH,
                                clip_image_u8& dst,
                                int target_width,
                                int target_height,
                                double base_support,
                                FilterFn filter_fn) {
-    const int inW = img.nx;
-    const int inH = img.ny;
     const int outW = target_width;
     const int outH = target_height;
 
@@ -179,13 +184,13 @@ static void resize_pillow_like(const clip_image_u8& img,
 
     dst.nx = outW;
     dst.ny = outH;
-    dst.buf.resize(static_cast<size_t>(outW) * outH * 3);
 
     // Trivial copy
     if (outW == inW && outH == inH) {
-        dst.buf = img.buf;
+        dst.buf.assign(src, src + static_cast<size_t>(inW) * inH * 3);
         return;
     }
+    dst.buf.resize(static_cast<size_t>(outW) * outH * 3);
 
     const bool do_h = (outW != inW);
     const bool do_v = (outH != inH);
@@ -207,7 +212,8 @@ static void resize_pillow_like(const clip_image_u8& img,
         // In that case, it writes directly to the dst.
         uint8_t* dst_h = do_v ? tmp.buf.data() : dst.buf.data();
 
-        for (int y = 0; y < inH; ++y) {
+        ov::parallel_for(static_cast<size_t>(inH), [&](size_t row) {
+            const int y = static_cast<int>(row);
             for (int xx = 0; xx < outW; ++xx) {
                 const int xmin = cx.bounds_xmin[xx];
                 const int count = cx.bounds_count[xx];
@@ -220,17 +226,17 @@ static void resize_pillow_like(const clip_image_u8& img,
 
                 for (int i = 0; i < count; ++i) {
                     const int x = xmin + i;
-                    const uint8_t* p = &img.buf[(y * inW + x) * 3];
+                    const uint8_t* p = &src[(static_cast<size_t>(y) * inW + x) * 3];
                     ss0 += int(p[0]) * k[i];
                     ss1 += int(p[1]) * k[i];
                     ss2 += int(p[2]) * k[i];
                 }
-                uint8_t* outp = &dst_h[(y * outW + xx) * 3];
+                uint8_t* outp = &dst_h[(static_cast<size_t>(y) * outW + xx) * 3];
                 outp[0] = clip8_from_fixed(ss0);
                 outp[1] = clip8_from_fixed(ss1);
                 outp[2] = clip8_from_fixed(ss2);
             }
-        }
+        });
     }
 
     // 2) Vertical pass from tmp (or src if do_h is false) -> dst.
@@ -239,10 +245,11 @@ static void resize_pillow_like(const clip_image_u8& img,
         const Coeffs1D cy = precompute_pillow_coeffs_1d(inH, outH, base_support, filter_fn);
 
         // This pass reads from the tmp buffer unless we didn't do horizontal pass.
-        // In that case, it reads directly from the source img.
-        const clip_image_u8& src_h_img = do_h ? tmp : img;
+        // In that case, it reads directly from the source image (then outW == inW).
+        const uint8_t* src_v = do_h ? tmp.buf.data() : src;
 
-        for (int yy = 0; yy < outH; ++yy) {
+        ov::parallel_for(static_cast<size_t>(outH), [&](size_t row) {
+            const int yy = static_cast<int>(row);
             const int ymin = cy.bounds_xmin[yy];
             const int count = cy.bounds_count[yy];
             const int32_t* k = &cy.kk[static_cast<size_t>(yy) * cy.ksize];
@@ -254,31 +261,45 @@ static void resize_pillow_like(const clip_image_u8& img,
 
                 for (int i = 0; i < count; ++i) {
                     const int y = ymin + i;
-                    const uint8_t* p = &src_h_img.buf[(y * outW + x) * 3];
+                    const uint8_t* p = &src_v[(static_cast<size_t>(y) * outW + x) * 3];
                     ss0 += int(p[0]) * k[i];
                     ss1 += int(p[1]) * k[i];
                     ss2 += int(p[2]) * k[i];
                 }
 
-                uint8_t* outp = &dst.buf[(yy * outW + x) * 3];
+                uint8_t* outp = &dst.buf[(static_cast<size_t>(yy) * outW + x) * 3];
                 outp[0] = clip8_from_fixed(ss0);
                 outp[1] = clip8_from_fixed(ss1);
                 outp[2] = clip8_from_fixed(ss2);
             }
-        }
+        });
     }
 }
 
 void bicubic_resize(const clip_image_u8& img, clip_image_u8& dst, int target_width, int target_height) {
-    resize_pillow_like(img, dst, target_width, target_height, 2.0, pillow_bicubic_filter);
+    resize_pillow_like(img.buf.data(), img.nx, img.ny, dst, target_width, target_height, 2.0, pillow_bicubic_filter);
+}
+
+void bicubic_resize(const ov::Tensor& image, clip_image_u8& dst, int target_width, int target_height) {
+    const ov::Shape& shape = image.get_shape();
+    OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1 && shape[3] == 3 && image.get_element_type() == ov::element::u8,
+                    "bicubic_resize expects a u8 [1, height, width, 3] image tensor.");
+    resize_pillow_like(image.data<const uint8_t>(),
+                       static_cast<int>(shape[2]),
+                       static_cast<int>(shape[1]),
+                       dst,
+                       target_width,
+                       target_height,
+                       2.0,
+                       pillow_bicubic_filter);
 }
 
 void bilinear_resize(const clip_image_u8& img, clip_image_u8& dst, int target_width, int target_height) {
-    resize_pillow_like(img, dst, target_width, target_height, 1.0, pillow_bilinear_filter);
+    resize_pillow_like(img.buf.data(), img.nx, img.ny, dst, target_width, target_height, 1.0, pillow_bilinear_filter);
 }
 
 void lanczos_resize(const clip_image_u8& img, clip_image_u8& dst, int target_width, int target_height) {
-    resize_pillow_like(img, dst, target_width, target_height, 3.0, pillow_lanczos_filter);
+    resize_pillow_like(img.buf.data(), img.nx, img.ny, dst, target_width, target_height, 3.0, pillow_lanczos_filter);
 }
 
 // llava-1.6 type of resize_and_pad (black by default)
