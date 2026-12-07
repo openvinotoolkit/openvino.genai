@@ -574,6 +574,9 @@ public:
             for (size_t i = 0; i < logits.m_size; ++i) {
                 logits.m_data[i] = minus_inf;
             }
+            OPENVINO_ASSERT(m_end_token_id >= 0 && m_end_token_id < static_cast<int64_t>(logits.m_size),
+                            "ThinkingBudgetTransform end_token_id is out of vocabulary range: ",
+                            m_end_token_id);
             logits.m_data[m_end_token_id] = 1.0f;
         }
     }

@@ -20,6 +20,17 @@ TEST(ThinkingBudgetTransformTest, ConstructorRejectsNegativeEndTokenId) {
     EXPECT_THROW(ThinkingBudgetTransform(4, -1), ov::Exception);
 }
 
+// The forced end-of-reasoning token must be a valid vocabulary index; an end_token_id
+// equal to or above the logits vocabulary size must be rejected instead of indexing out of
+// bounds when the budget is exhausted (openvinotoolkit/openvino.genai#5174).
+TEST(ThinkingBudgetTransformTest, EndTokenOutOfVocabularyIsRejected) {
+    float input[]{1.0f, 3.0f, 2.0f};
+    Logits logits(input, 3);
+    ThinkingBudgetTransform transform(3, 3);  // end_token_id == vocab size (3) -> out of range
+    transform.is_applicable(3);
+    EXPECT_THROW(transform.apply(logits), ov::Exception);
+}
+
 TEST(ThinkingBudgetTransformTest, WithinBudgetLeavesLogitsUntouched) {
     float input[]{1.0f, 3.0f, 2.0f};
     const std::vector<float> expected(input, input + 3);
