@@ -177,19 +177,14 @@ later.
 
 ### What the host expects from your plugin's stores
 
-The host opens **one store instance per group** and passes the group as the `OvKVCacheNamespace`
-(`kv` for KV blocks and `la` for linear-attention blocks) unless the provider advertises
-`OV_KVCACHE_CAP_MULTI_GROUP` (ABI 1.3, see below). The group string is an opaque byte string: when a plugin is
-configured the host appends a digest of the model and cache layout (for example `kv:<32 hex digits>`),
-so that stores shared by different models never serve each other's blocks. Treat the namespace as a
-key, do not parse it. `OvKVCacheGroupInfo` (ABI 1.1) tells you each group's `block_bytes` and
-`block_tokens` (for `la`: the checkpoint interval). It sizes each store against its own
-capacity and checks that the store's `stats()` stays within it. Your plugin must therefore keep
-the namespaces apart: if it puts KV and linear-attention blocks in one store, `stats()` reports
-more blocks than the smaller store's capacity and the run fails with `Check 'stats.blocks <=
-m_capacity_blocks' failed ... ABI store reported more used blocks than its capacity`. Also make
-sure the budget (`ssd_cache_capacity_gb`) is large enough for your plugin's real per-block storage overhead, for the
-same reason.
+The host opens **one store instance for all cache groups** (`OV_KVCACHE_CAP_MULTI_GROUP`, ABI 1.3, required: a
+provider without it is rejected). `OvKVCacheStoreOpenOptions.groups` lists the groups, `kv` for KV blocks and, for a
+hybrid model, `la` for linear-attention blocks, and `OvKVCacheBlockKey::group` tells them apart. The namespace is an
+opaque byte string: when a plugin is configured the host builds it from a digest of the model and the cache layout
+(for example `kv+la:<32 hex digits>`), so that stores shared by different models never serve each other's blocks.
+Treat the namespace as a key, do not parse it. `OvKVCacheGroupInfo` (ABI 1.1) tells you each group's `block_bytes` and
+`block_tokens` (for `la`: the checkpoint interval). Make sure the budget (`ssd_cache_capacity_gb`) is large enough for
+your plugin's real per-block storage overhead.
 
 #### Plugin settings and plugin-side eviction
 
@@ -227,7 +222,11 @@ same reason.
   **once** for the whole pipeline: `OvKVCacheStoreOpenOptions.groups` lists `kv` and, for a hybrid model, `la` with
   their block sizes, `OvKVCacheBlockKey::group` tells them apart, the namespace identifies the model and cache layout
   only, and `capacity_bytes` is the budget of both groups together (`ssd_cache_capacity_gb`). This lets a plugin keep the linear-attention checkpoints and the KV blocks of a
-  request aligned itself. Without the bit the host opens one instance per group, as before.
+  request aligned itself. From ABI 1.4 `OvKVCacheStoreOpenOptions.group_budgets` gives the share of `capacity_bytes` of each
+  group (and of `dram_capacity_bytes`). The host splits the budget so that both groups reach the same number of tokens,
+  which is not an even split by size, and the built-in store holds each group to its share; a plugin that evicts by group can do the
+  same. A provider without the bit is rejected when the pipeline is created, with an error that names
+  the capability.
 - A provider that advertises `OV_KVCACHE_CAP_PREFIX_TOKENS` (ABI 1.3) gets `announce_prefix_tokens` before the host
   probes or writes linear-attention checkpoints: for each checkpoint whose tokens the host still knows, the whole
   prompt prefix `[0, token_count)` as token ids, so the plugin can place a checkpoint at `token_count` among the KV
@@ -287,7 +286,7 @@ restart - that depends on your own storage backend.
 
 The second provider, `sample-persistent-file`, keeps every block as a file under `CacheOffloadConfig.kv_cache_dir` and is
 what the real multi-process check uses, see the three `verify_chunk_store.py` phases above. The store then holds one
-`ns_*` directory per group, `kv` and `la`. With your own plugin, run the same commands against your storage.
+`ns_*` directory, which holds the blocks of both groups, `kv` and `la`. With your own plugin, run the same commands against your storage.
 
 The host uses the optional capabilities your provider advertises:
 

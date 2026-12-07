@@ -60,8 +60,8 @@ public:
      * @brief Opens the store of the KV cache and, for a hybrid model, of the linear attention cache together, creates
      * their offload tiers and attaches each to its block manager.
      *
-     * The stores are opened as one set (see open_grouped_kv_cache_store), so a plugin that serves all groups from one
-     * instance sees the KV blocks and the linear attention checkpoints of a request in one place. The slot sizes
+     * The stores are opened as one set (see open_grouped_kv_cache_store), so the plugin serves the KV blocks and the
+     * linear attention checkpoints of a request from one instance. The slot sizes
      * differ, so each group keeps its own layout and capacity.
      *
      * @param la_manager Linear attention cache manager, or null when that cache is not offloaded.
@@ -102,9 +102,6 @@ public:
         if (m_run_private && !settings.store_library_path.empty()) {
             // The purge runs after the stores are gone, since m_run_private_purge is declared before them.
             m_run_private_purge.settings = settings;
-            for (const StoreGroupSpec& spec : specs) {
-                m_run_private_purge.namespaces.push_back(spec.own_namespace);
-            }
             m_run_private_purge.namespaces.push_back(shared_namespace(specs));
         }
         auto stores = open_grouped_kv_cache_store(specs, settings, device, shared_namespace(specs));
@@ -138,14 +135,14 @@ public:
         }
     }
 
-    /// Namespace of a store instance that serves all groups of @p specs: the namespaces the groups would have apart.
+    /// Namespace of the store instance that serves all groups of @p specs: made of the identities of the groups.
     std::string shared_namespace(const std::vector<StoreGroupSpec>& specs) const {
         if (m_model_identity.empty()) {
             return "kv+la";
         }
         std::string key;
         for (const StoreGroupSpec& spec : specs) {
-            key += spec.own_namespace;
+            key += spec.identity;
             key += '|';
         }
         const ContentHash digest = compute_content_hash(key.data(), key.size());

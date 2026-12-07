@@ -20,7 +20,7 @@ namespace ov::genai {
  * directly - no ABI marshaling in the hot path. When config.store_library_path is non-empty the plugin
  * is mandatory: any failure (library not found, missing entry symbol, ABI version/fingerprint
  * mismatch, named provider not found, open() failure, incomplete vtable) throws instead of silently
- * degrading to the file store.
+ * degrading to the file store. A plugin must advertise OV_KVCACHE_CAP_MULTI_GROUP, see open_grouped_kv_cache_store().
  *
  * @param group Namespaces this store's keys from any other store opened against the same plugin
  * (e.g. "kv" vs "la") - plugins route purely on
@@ -55,7 +55,7 @@ void purge_plugin_namespaces(const OffloadSettings& config, const std::vector<st
 /// One cache group of a pipeline whose store is opened together with the others.
 struct StoreGroupSpec {
     std::string name;           ///< group in the block keys of a store instance shared by all groups ("kv" / "la")
-    std::string own_namespace;  ///< namespace (and group) when the group has an instance of its own
+    std::string identity;       ///< model, device and cache layout of the group; the namespace of a store of all groups is made of it
     KVCacheDiskLayout layout;
     size_t block_tokens = 0;    ///< see open_kv_cache_store()
     uint64_t capacity_bytes = 0;
@@ -65,9 +65,10 @@ struct StoreGroupSpec {
 /**
  * @brief Opens the stores of all cache groups of a pipeline together.
  *
- * A plugin that advertises OV_KVCACHE_CAP_MULTI_GROUP is opened once, under
- * @p shared_namespace, with every group in its open options, and the groups are views of that one instance. Any other
- * backend gets a store per group, as open_kv_cache_store() would open it.
+ * A plugin is opened once, under @p shared_namespace, with every group in its open options, and the groups are views
+ * of that one instance, so that it sees the KV blocks and the linear attention checkpoints of a request in one place.
+ * It must advertise OV_KVCACHE_CAP_MULTI_GROUP; a plugin that does not is rejected, since the host cannot tell it which
+ * budget belongs to which group.
  */
 std::unique_ptr<IGroupedKVCacheStore> open_grouped_kv_cache_store(const std::vector<StoreGroupSpec>& groups,
                                                                   const OffloadSettings& config,

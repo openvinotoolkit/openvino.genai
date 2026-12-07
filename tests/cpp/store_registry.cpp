@@ -17,6 +17,7 @@
 #include "continuous_batching/cache/default_file_store.hpp"
 #include "continuous_batching/cache/kv_cache_disk_layout.hpp"
 #include "continuous_batching/cache/store_registry.hpp"
+#include "logger.hpp"
 #include "store_plugin_locator.hpp"
 
 using namespace ov::genai;
@@ -226,25 +227,78 @@ TEST(TestStoreRegistry, GroupedStoreOfTheDefaultBackendHasAnIndependentStorePerG
     EXPECT_FALSE(kv->wants_prefix_tokens());
 }
 
-// A provider without OV_KVCACHE_CAP_MULTI_GROUP is opened once per group, under the namespace of the group.
-TEST(TestStoreRegistry, GroupedStoreOpensAPluginWithoutTheMultiGroupCapabilityOncePerGroup) {
+// A provider without OV_KVCACHE_CAP_MULTI_GROUP is rejected, for the grouped and for the single-group open alike.
+TEST(TestStoreRegistry, PluginWithoutTheMultiGroupCapabilityIsRejected) {
     const std::optional<std::string> library_path = find_sample_plugin_library();
     if (!library_path.has_value()) {
         GTEST_SKIP() << "samples/c/kv_cache_store_plugin was not built (requires -DENABLE_SAMPLES=ON)";
     }
 
-    const auto specs = make_group_specs("per_group", NUM_BLOCKS * BLOCK_SIZE, NUM_BLOCKS * 2 * BLOCK_SIZE);
-    auto stores = open_grouped_kv_cache_store(specs, make_plugin_config(*library_path, "sample-in-memory"), "CPU", "kv+la:per_group");
-    ASSERT_EQ(stores->group_count(), 2u);
-    auto kv = stores->group(0);
-    auto la = stores->group(1);
-    ASSERT_TRUE(is_plugin(*kv));
-    ASSERT_TRUE(is_plugin(*la));
+    const OffloadSettings config = make_plugin_config(*library_path, "sample-single-group-memory");
+    const auto specs = make_group_specs("single_group", NUM_BLOCKS * BLOCK_SIZE, NUM_BLOCKS * 2 * BLOCK_SIZE);
+    try {
+        open_grouped_kv_cache_store(specs, config, "CPU", "kv+la:single_group");
+        FAIL() << "the plugin without OV_KVCACHE_CAP_MULTI_GROUP was opened";
+    } catch (const ov::Exception& error) {
+        EXPECT_NE(std::string(error.what()).find("OV_KVCACHE_CAP_MULTI_GROUP"), std::string::npos) << error.what();
+    }
+    EXPECT_THROW(open_kv_cache_store(make_layout(), config, "CPU", "kv"), ov::Exception);
+}
 
-    ASSERT_TRUE(write_hash(*kv, 1, make_block(/*seed=*/3)));
-    EXPECT_EQ(free_blocks(*kv), NUM_BLOCKS - 1);
-    EXPECT_EQ(free_blocks(*la), NUM_BLOCKS);
-    EXPECT_FALSE(kv->wants_prefix_tokens());
+// The host splits the budget over the groups, and the plugin is told the share of each, which the sum alone would hide.
+TEST(TestStoreRegistry, PluginIsToldTheBudgetOfEachGroup) {
+    const std::optional<std::string> library_path = find_sample_plugin_library();
+    if (!library_path.has_value()) {
+        GTEST_SKIP() << "samples/c/kv_cache_store_plugin was not built (requires -DENABLE_SAMPLES=ON)";
+    }
+
+    // The groups have budgets of 3 and 5 blocks of their sizes; the plugin gets both and not only their sum.
+    const auto specs = make_group_specs("budgets", 3 * BLOCK_SIZE, 5 * 2 * BLOCK_SIZE);
+    Logger::get_instance().set_log_level(ov::log::Level::INFO);
+    testing::internal::CaptureStdout();
+    auto stores = open_grouped_kv_cache_store(specs,
+                                              make_plugin_config(*library_path, "sample-in-memory"),
+                                              "CPU",
+                                              "kv+la:budgets");
+    const std::string output = testing::internal::GetCapturedStdout();
+    Logger::get_instance().set_log_level(get_cur_log_level());
+
+    EXPECT_NE(output.find("sample: group kv block_bytes=32 capacity_bytes=96"), std::string::npos) << output;
+    EXPECT_NE(output.find("sample: group la block_bytes=64 capacity_bytes=320"), std::string::npos) << output;
+    EXPECT_NE(output.find("group='kv' capacity_blocks=3"), std::string::npos) << output;
+    EXPECT_NE(output.find("group='la' capacity_blocks=5"), std::string::npos) << output;
+}
+
+// A provider that advertises the capability serves the groups kv and la from one instance, also the persistent one.
+TEST(TestStoreRegistry, SampleProvidersOfBothKindsServeAllGroupsFromOneInstance) {
+    const std::optional<std::string> library_path = find_sample_plugin_library();
+    if (!library_path.has_value()) {
+        GTEST_SKIP() << "samples/c/kv_cache_store_plugin was not built (requires -DENABLE_SAMPLES=ON)";
+    }
+
+    const auto directory = std::filesystem::temp_directory_path() / "openvino_genai_multi_group_store_test";
+    for (const char* provider : {"sample-in-memory", "sample-persistent-file"}) {
+        std::filesystem::remove_all(directory);
+        OffloadSettings config = make_plugin_config(*library_path, provider);
+        config.kv_cache_dir = directory.string();
+        const auto specs = make_group_specs("shared", NUM_BLOCKS * BLOCK_SIZE, NUM_BLOCKS * 2 * BLOCK_SIZE);
+        auto stores = open_grouped_kv_cache_store(specs, config, "CPU", std::string("kv+la:shared_") + provider);
+        ASSERT_EQ(stores->group_count(), 2u) << provider;
+        auto kv = stores->group(0);
+        auto la = stores->group(1);
+        ASSERT_TRUE(is_plugin(*kv)) << provider;
+
+        ASSERT_TRUE(write_hash(*kv, 1, make_block(/*seed=*/3))) << provider;
+        ASSERT_TRUE(write_hash(*la, 1, make_la_block(/*seed=*/4))) << provider;
+        std::vector<uint8_t> kv_data;
+        std::vector<uint8_t> la_data;
+        ASSERT_TRUE(read_hash(*kv, 1, kv_data)) << provider;
+        ASSERT_TRUE(read_hash(*la, 1, la_data)) << provider;
+        EXPECT_EQ(kv_data, make_block(/*seed=*/3)) << provider;
+        EXPECT_EQ(la_data, make_la_block(/*seed=*/4)) << provider;
+        EXPECT_FALSE(kv->wants_prefix_tokens()) << provider;
+    }
+    std::filesystem::remove_all(directory);
 }
 
 // All groups share one instance and its byte budget, so a block of one group can push out a block of the other.

@@ -3,13 +3,17 @@
 //
 // Minimal, illustrative third-party KV cache store plugin.
 //
-// Implements the full ABI surface declared in kv_cache_store_provider_abi.h. It exports three providers:
+// Implements the full ABI surface declared in kv_cache_store_provider_abi.h. It exports these providers:
 //   - "sample-in-memory": a process-local, in-memory linked list - NOT meant for production use (no
 //     persistence, no real I/O, naive O(n) key lookup, unbounded memory growth) but enough to show exactly what
 //     a vendor plugin needs to implement and how the host drives it.
 //   - "sample-persistent-file": keeps every block in its own file under `CacheOffloadConfig::kv_cache_dir`, so blocks
 //     survive the process. This is what reuse of the blocks in another process needs. It is still a
 //     reference (one file per block, no eviction, no locking across processes), not a production store.
+//   - "sample-self-evict-memory": the in-memory store with its own eviction and the other ABI 1.3 capabilities.
+//   - "sample-single-group-memory": the in-memory store without OV_KVCACHE_CAP_MULTI_GROUP, which the host rejects.
+// The host opens a provider once for all cache groups (OV_KVCACHE_CAP_MULTI_GROUP), so every provider has to serve the
+// groups "kv" and "la" from one instance.
 // A real plugin would replace the storage in store_read_blocks/store_write_blocks/store_drop_blocks with its own
 // I/O and would track its own capacity/eviction instead of growing forever.
 //
@@ -487,9 +491,8 @@ static const char* provider_name(void* self) {
  * Directory registry: shares one SampleStore per (`directory`, namespace) across open() calls, so
  * a caller that closes its handle and later reopens the same directory still finds what was
  * written - what any real on-disk backend would do. A NULL/empty directory shares one
- * process-wide default instance. The namespace is part of the key because the host sizes each
- * store against its own capacity and checks stats() against it: KV blocks and linear-attention
- * blocks (different namespaces) must not be counted in one store. Entries are never removed (same
+ * process-wide default instance. The namespace is part of the key because one host process can open stores of
+ * several models (each with its own namespace) against the same directory. Entries are never removed (same
  * "nothing is ever deleted behind the host's back" spirit as store_destroy being a no-op); this is
  * a reference sample, not a long-running service.
  * ----------------------------------------------------------------------- */
@@ -535,6 +538,22 @@ static void log_user_properties(const OvKVCacheStoreOpenOptions* opts) {
     }
 }
 
+/* ABI 1.4: the host says how it split `capacity_bytes` over the groups; a plugin that evicts by group keeps each one to its
+ * share. This sample only logs them. */
+static void log_group_budgets(const OvKVCacheStoreOpenOptions* opts) {
+    uint64_t i;
+    if (opts == NULL || opts->log == NULL || opts->groups == NULL || opts->group_budgets == NULL) {
+        return;
+    }
+    for (i = 0; i < opts->group_count; ++i) {
+        char message[256];
+        snprintf(message, sizeof(message), "sample: group %.*s block_bytes=%llu capacity_bytes=%llu",
+                 (int)opts->groups[i].group_len, opts->groups[i].group, (unsigned long long)opts->groups[i].block_bytes,
+                 (unsigned long long)opts->group_budgets[i].capacity_bytes);
+        opts->log(OV_KVCACHE_LOG_INFO, message);
+    }
+}
+
 /* Drops every block of the store. */
 static void empty_sample_store(SampleStore* store) {
     sample_mutex_lock(&store->mutex);
@@ -573,6 +592,7 @@ static OvKVCacheStatus provider_open(void* self,
         opts->log(OV_KVCACHE_LOG_INFO, "sample-in-memory: opening store");
     }
     log_user_properties(opts);
+    log_group_budgets(opts);
 
     ensure_registry_mutex();
     sample_mutex_lock(&g_registry_mutex);
@@ -678,8 +698,37 @@ static const OvKVCacheStoreProviderDescriptor g_provider_descriptor = {
     &g_provider_vtable,
     NULL,
     OV_KVCACHE_CAP_KEY_IO | OV_KVCACHE_CAP_EXISTS | OV_KVCACHE_CAP_SEMANTICS_FINGERPRINT | OV_KVCACHE_CAP_ASYNC_IO |
-        OV_KVCACHE_CAP_RESTORE_STATS,
+        OV_KVCACHE_CAP_RESTORE_STATS | OV_KVCACHE_CAP_MULTI_GROUP,
     "sample-in-memory",
+};
+
+/* --------------------------------------------------------------------------
+ * "sample-single-group-memory" provider: the in-memory store above without OV_KVCACHE_CAP_MULTI_GROUP. The host
+ * rejects a provider like this, since it opens one instance for all cache groups; the provider exists for the test
+ * of that rejection and shows what a plugin of ABI 1.2 looks like to the host.
+ * ----------------------------------------------------------------------- */
+static const char* single_group_provider_name(void* self) {
+    (void)self;
+    return "sample-single-group-memory";
+}
+
+static const OvKVCacheStoreProviderVTable g_single_group_provider_vtable = {
+    sizeof(OvKVCacheStoreProviderVTable),
+    0,
+    &provider_destroy,
+    &single_group_provider_name,
+    &provider_open,
+    &provider_purge,
+    &provider_list,
+    NULL,
+};
+
+static const OvKVCacheStoreProviderDescriptor g_single_group_provider_descriptor = {
+    &g_single_group_provider_vtable,
+    NULL,
+    OV_KVCACHE_CAP_KEY_IO | OV_KVCACHE_CAP_EXISTS | OV_KVCACHE_CAP_SEMANTICS_FINGERPRINT | OV_KVCACHE_CAP_ASYNC_IO |
+        OV_KVCACHE_CAP_RESTORE_STATS,
+    "sample-single-group-memory",
 };
 
 /* --------------------------------------------------------------------------
@@ -807,11 +856,13 @@ static int make_dirs(const char* path) {
 }
 
 static char* block_path(const PersistentStore* store, const OvKVCacheBlockKey* key, const char* suffix) {
-    size_t length = strlen(store->dir) + 1 + 32 + strlen(suffix) + 1;
+    /* The group is part of the name: a KV block and a linear-attention checkpoint can have the same hash. */
+    size_t length = strlen(store->dir) + 1 + 32 + 1 + 16 + strlen(suffix) + 1;
     char* path = (char*)malloc(length);
     if (path != NULL) {
-        snprintf(path, length, "%s/%016llx%016llx%s", store->dir, (unsigned long long)key->hash.hi,
-                 (unsigned long long)key->hash.lo, suffix);
+        snprintf(path, length, "%s/%016llx%016llx_%016llx%s", store->dir, (unsigned long long)key->hash.hi,
+                 (unsigned long long)key->hash.lo,
+                 (unsigned long long)fnv1a64((const uint8_t*)key->group, key->group_len), suffix);
     }
     return path;
 }
@@ -1260,6 +1311,7 @@ static OvKVCacheStatus persistent_provider_open(void* self,
         opts->log(OV_KVCACHE_LOG_INFO, "sample-persistent-file: opening store");
     }
     log_user_properties(opts);
+    log_group_budgets(opts);
     out->store = store;
     out->vtable = &g_persistent_store_vtable;
     out->store_semantics_fingerprint.lo = 1;
@@ -1310,7 +1362,7 @@ static const OvKVCacheStoreProviderDescriptor g_persistent_provider_descriptor =
     &g_persistent_provider_vtable,
     NULL,
     OV_KVCACHE_CAP_KEY_IO | OV_KVCACHE_CAP_EXISTS | OV_KVCACHE_CAP_SEMANTICS_FINGERPRINT | OV_KVCACHE_CAP_ASYNC_IO |
-        OV_KVCACHE_CAP_RESTORE_STATS,
+        OV_KVCACHE_CAP_RESTORE_STATS | OV_KVCACHE_CAP_MULTI_GROUP,
     "sample-persistent-file",
 };
 
@@ -1321,7 +1373,7 @@ static const OvKVCacheStoreProviderDescriptor* get_provider(uint32_t index) {
     if (index == 1) {
         return &g_persistent_provider_descriptor;
     }
-    return index == 2 ? &g_self_evict_provider_descriptor : NULL;
+    return index == 2 ? &g_self_evict_provider_descriptor : (index == 3 ? &g_single_group_provider_descriptor : NULL);
 }
 
 /* --------------------------------------------------------------------------
@@ -1334,7 +1386,7 @@ static const OvKVCacheStoreModuleInfo g_module_info = {
     OV_KVCACHE_STORE_SDK_FINGERPRINT,
     "sample-kv-cache-store-plugin",
     "1.0",
-    3,
+    4,
     0,
     &get_provider,
 };

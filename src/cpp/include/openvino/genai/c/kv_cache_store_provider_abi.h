@@ -139,7 +139,7 @@
 /// a renamed entry symbol); the host rejects a major mismatch loudly instead of
 /// loading a stale plugin and failing later on symbol lookup.
 #define OV_KVCACHE_STORE_ABI_MAJOR 1
-#define OV_KVCACHE_STORE_ABI_MINOR 3
+#define OV_KVCACHE_STORE_ABI_MINOR 4
 
 /// The value a plugin reports in OvKVCacheStoreModuleInfo::sdk_build_fingerprint. The host compares it byte-wise, so a
 /// plugin built against this header just uses the macro.
@@ -210,12 +210,13 @@ typedef uint64_t OvKVCacheCapabilities;
 #define OV_KVCACHE_CAP_RESERVED_5 (1ull << 5)
 /// `on_restore_finish` implemented (ABI 1.2): the host reports the reuse metrics of every prefix restore, and prints none itself.
 #define OV_KVCACHE_CAP_RESTORE_STATS (1ull << 6)
-/// One instance for all cache groups (ABI 1.3). The host calls `open` once per pipeline with every group in
+/// One instance for all cache groups (ABI 1.3), required: the host rejects a provider without this bit. The host calls
+/// `open` once per pipeline with every group in
 /// `OvKVCacheStoreOpenOptions::groups`, so the KV blocks and the linear-attention checkpoints of a request reach the
 /// same instance and the plugin can keep them aligned. `OvKVCacheBlockKey::group` tells the groups apart,
 /// `OvKVCacheNamespace` identifies the model and cache layout only, and `capacity_bytes` is the budget of all groups
-/// together, which the plugin keeps within by its own eviction. Without this bit the host opens one instance per
-/// group, as in ABI 1.0.
+/// together, which the plugin keeps within by its own eviction. `OvKVCacheStoreOpenOptions::group_budgets` (ABI 1.4)
+/// says how the host split that budget over the groups.
 #define OV_KVCACHE_CAP_MULTI_GROUP (1ull << 7)
 /// `announce_prefix_tokens` implemented (ABI 1.3): before the host probes or writes blocks of a state group
 /// (linear attention) it tells the plugin which tokens each checkpoint covers. Token ids are user content, so they are
@@ -412,6 +413,14 @@ typedef struct OvKVCacheGroupInfo {
     uint64_t block_bytes;    ///< exact byte size of every read and write of this group
 } OvKVCacheGroupInfo;
 
+/// The budget of one cache group (ABI 1.4). The host splits the budget of the store so that every group reaches the
+/// same number of tokens, which is not the split by size: a group of small blocks that covers many tokens takes less
+/// than one of large blocks. The default store holds each group to its budget; a plugin that evicts by group does the same.
+typedef struct OvKVCacheGroupBudget {
+    uint64_t capacity_bytes;       ///< share of `OvKVCacheStoreOpenOptions::capacity_bytes` of the group; the shares add up to it
+    uint64_t dram_capacity_bytes;  ///< share of `OvKVCacheStoreOpenOptions::dram_capacity_bytes`; 0 without `OV_KVCACHE_CAP_DRAM_TIER`
+} OvKVCacheGroupBudget;
+
 /// Host log severity: ERROR 1, WARNING 2, INFO 3, DEBUG 4.
 typedef uint32_t OvKVCacheLogLevel;
 #define OV_KVCACHE_LOG_ERROR 1
@@ -448,6 +457,8 @@ typedef struct OvKVCacheStoreOpenOptions {
     /// A plugin that cannot honor a flag it was given MUST fail the open.
     uint32_t open_flags;
     uint32_t reserved1;                ///< zero
+    // ---- appended in 1.4 (read only when built against 1.4 or newer) ----
+    const OvKVCacheGroupBudget* group_budgets;  ///< `group_count` entries, one per entry of `groups` in the same order
 } OvKVCacheStoreOpenOptions;
 
 // Forward declaration: the store instance vtable is produced by `open` and is

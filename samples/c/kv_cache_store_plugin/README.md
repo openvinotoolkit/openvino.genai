@@ -15,7 +15,8 @@ evicted blocks to a file under `kv_cache_dir` (the built-in default store). This
 default with its own storage backend - without linking against `openvino::genai` or any C++ code
 at all - by shipping a shared library that exports one C entry symbol.
 
-This sample implements the **full** ABI surface and exports two providers:
+This sample implements the **full** ABI surface and exports these providers (every provider but the last advertises
+`OV_KVCACHE_CAP_MULTI_GROUP`, which the host requires):
 
 - `sample-in-memory`: a process-local, in-memory linked list protected by a mutex. Deliberately **not production
   quality** (no persistence, no real I/O, O(n) key lookup, unbounded memory growth) - its only job is to show
@@ -28,6 +29,8 @@ This sample implements the **full** ABI surface and exports two providers:
 - `sample-self-evict-memory`: the in-memory store, bounded by its byte budget and evicting its own oldest blocks when
   full. It also shows the ABI 1.3 capabilities: one instance for all cache groups and the tokens of linear attention
   checkpoints.
+- `sample-single-group-memory`: the in-memory store without `OV_KVCACHE_CAP_MULTI_GROUP`. The host rejects a provider
+  without that bit, so this one only exists to test the rejection.
 
 Key properties demonstrated by this sample:
 - **Zero dependency on genai.** The `.c` file only includes the one ABI header; the CMake target
