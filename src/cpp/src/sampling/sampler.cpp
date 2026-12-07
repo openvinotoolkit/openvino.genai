@@ -312,7 +312,10 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
         }
     }
 
-    auto try_to_finish_candidate = [&] (Group& group, Beam& candidate, bool include_candidate_token = true) -> void {
+    auto try_to_finish_candidate = [&](Group& group,
+                                       Beam& candidate,
+                                       bool include_candidate_token = true,
+                                       size_t num_tokens_to_remove = 0) -> void {
         uint64_t seq_id = candidate.m_sequence->get_id();
         // try to finish candidate
         int64_t preempted_seq_id = group.finish(candidate, m_parameters);
@@ -342,6 +345,14 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
                     }
                 }
             }
+
+            if (!include_candidate_token) {
+                const float cumulative_log_prob = forked_sequence->get_cumulative_log_prob() + candidate.m_log_prob;
+                const float current_length = forked_sequence->get_generated_len() + 1;
+                forked_sequence->set_beam_search_score(cumulative_log_prob /
+                                                       std::pow(current_length, m_parameters.length_penalty));
+            }
+            forked_sequence->remove_last_tokens(num_tokens_to_remove);
 
             // append token from candidate to actual sequence
             if (include_candidate_token)
@@ -437,11 +448,11 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
                     if (cand_idx >= group_size)
                         continue;
 
-                    // remove tokens that match stop_string from output (last token is not included in candidate.m_sequence at this point)
-                    candidate.m_sequence->remove_last_tokens(match_result.to_remove);
-
-                    // try to finish candidate
-                    try_to_finish_candidate(group, candidate);
+                    if (match_result.to_remove > 0) {
+                        try_to_finish_candidate(group, candidate, false, match_result.to_remove - 1);
+                    } else {
+                        try_to_finish_candidate(group, candidate);
+                    }
                     continue;
                 }
             }

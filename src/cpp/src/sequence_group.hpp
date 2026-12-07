@@ -77,6 +77,7 @@ class Sequence {
     SequenceStatus m_status = SequenceStatus::RUNNING;
     GenerationFinishReason m_finish_reason = GenerationFinishReason::NONE;
     float m_cumulative_log_prob = 0.0f;
+    std::optional<float> m_beam_search_score;
     std::unordered_map<size_t, std::vector<int64_t>> m_prefix_hashes;
     size_t m_prefix_publication_limit = std::numeric_limits<size_t>::max();
     std::function<size_t(size_t, size_t)> m_prefix_hash_provider;
@@ -112,6 +113,7 @@ class Sequence {
         m_all_intermediate_hidden_states(seq.m_all_intermediate_hidden_states),
         m_status(seq.m_status),
         m_cumulative_log_prob(seq.m_cumulative_log_prob),
+        m_beam_search_score(seq.m_beam_search_score),
         m_prefix_hashes(seq.m_prefix_hashes),
         m_prefix_publication_limit(seq.m_prefix_publication_limit),
         m_prefix_hash_provider(seq.m_prefix_hash_provider),
@@ -369,7 +371,14 @@ public:
         m_draft_proposals.clear();
     }
 
+    void set_beam_search_score(float score) {
+        m_beam_search_score = score;
+    }
+
     float get_beam_search_score(const ov::genai::GenerationConfig& sampling_params) const {
+        if (m_beam_search_score.has_value()) {
+            return *m_beam_search_score;
+        }
         float cumulative_log_prob = get_cumulative_log_prob(), current_length = get_generated_len();
         float score = cumulative_log_prob / std::pow(current_length, sampling_params.length_penalty);
         return score;
