@@ -17,6 +17,8 @@ TALKER_MAX_NEW_TOKENS = 12
 DEFAULT_LEFT_CONTEXT_FRAMES = OmniTalkerSpeechConfig().audio_chunk_left_context_frames
 # Chunks are decoded from different frame windows than the full decode, so samples match up to float noise only.
 MATCH_TOLERANCE = 1e-4
+# On GPU, code2wav runs at bucketed frame counts; every default streamed chunk uses the smallest bucket.
+CODE2WAV_SMALLEST_BUCKET = 32
 
 
 @pytest.fixture(scope="module")
@@ -114,3 +116,36 @@ def test_more_left_context_brings_streamed_audio_closer_to_full_decode(
 
     assert errors == sorted(errors, reverse=True) and len(set(errors)) == len(errors), errors
     assert errors[0] > MATCH_TOLERANCE, errors
+
+
+def random_codes(omni_model_path: Path, frames: int, rng: np.random.Generator) -> np.ndarray:
+    config = json.loads((omni_model_path / "config.json").read_text(encoding="utf-8"))
+    groups = config["talker_config"]["num_code_groups"]
+    codebook_size = config["code2wav_config"]["codebook_size"]
+    return rng.integers(0, codebook_size, size=(1, groups, frames), dtype=np.int64)
+
+
+@pytest.fixture(scope="module")
+def code2wav(omni_model_path: Path) -> openvino.CompiledModel:
+    return openvino.Core().compile_model(omni_model_path / "openvino_code2wav_model.xml", "CPU")
+
+
+@pytest.mark.vlm
+@pytest.mark.parametrize("frames", [1, 4, CODE2WAV_SMALLEST_BUCKET - 3])
+def test_code2wav_padding_keeps_samples_of_real_frames(
+    code2wav: openvino.CompiledModel, omni_model_path: Path, samples_per_frame: int, frames: int
+) -> None:
+    # On GPU, Qwen3OmniSpeechPipeline::codes_to_wav() pads the codes to a bucketed frame count by
+    # repeating the last frame and drops the samples of the padded frames. That needs code2wav to be causal.
+    rng = np.random.default_rng(frames)
+    codes = random_codes(omni_model_path, frames, rng)
+    pad = CODE2WAV_SMALLEST_BUCKET - frames
+    repeated = np.concatenate([codes, np.repeat(codes[:, :, -1:], pad, axis=2)], axis=2)
+    other = np.concatenate([codes, random_codes(omni_model_path, pad, rng)], axis=2)
+
+    unpadded = code2wav(codes)[0].reshape(-1)
+    padded = code2wav(repeated)[0].reshape(-1)
+    assert padded.size == unpadded.size + pad * samples_per_frame
+    # Same input length, so what the padded frames hold must not change the earlier samples at all.
+    np.testing.assert_array_equal(padded[: unpadded.size], code2wav(other)[0].reshape(-1)[: unpadded.size])
+    assert max_error(padded[: unpadded.size], unpadded) < MATCH_TOLERANCE

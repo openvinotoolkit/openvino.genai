@@ -65,6 +65,61 @@ TalkerResults abandon_speech(SpeechStreamerGuard& streamer_guard,
 
 }  // namespace
 
+// --- code2wav frame buckets ---
+
+bool code2wav_uses_frame_buckets(const std::vector<std::string>& execution_devices) {
+    return std::any_of(execution_devices.begin(), execution_devices.end(), [](const std::string& device) {
+        return device.find("GPU") != std::string::npos;
+    });
+}
+
+size_t code2wav_bucket_frames(size_t frames) {
+    size_t bucket = 32;
+    while (bucket < frames) {
+        bucket *= 2;
+    }
+    return bucket;
+}
+
+void pad_code2wav_codes(const ov::Tensor& codes, size_t bucket, ov::Tensor& padded) {
+    const auto shape = codes.get_shape();
+    OPENVINO_ASSERT(shape.size() == 3 && shape[0] == 1, "code2wav codes must be [1, groups, frames], got ", shape);
+    const size_t groups = shape[1];
+    const size_t frames = shape[2];
+    OPENVINO_ASSERT(frames > 0 && frames <= bucket, "Cannot pad ", frames, " code2wav frames to ", bucket);
+    if (padded && padded.get_element_type() == ov::element::i64) {
+        padded.set_shape({1, groups, bucket});  // reallocates only when it grows
+    } else {
+        padded = ov::Tensor(ov::element::i64, {1, groups, bucket});
+    }
+    const auto* src = codes.data<const int64_t>();
+    auto* dst = padded.data<int64_t>();
+    for (size_t group = 0; group < groups; group++) {
+        const int64_t* row = src + group * frames;
+        int64_t* out = dst + group * bucket;
+        std::copy_n(row, frames, out);
+        std::fill(out + frames, out + bucket, row[frames - 1]);
+    }
+}
+
+ov::Tensor trim_code2wav_waveform(const ov::Tensor& waveform, size_t padded_samples) {
+    const auto shape = waveform.get_shape();
+    if (padded_samples == 0) {
+        ov::Tensor result(waveform.get_element_type(), shape);
+        waveform.copy_to(result);
+        return result;
+    }
+    OPENVINO_ASSERT(shape.size() == 3 && shape[0] == 1 && shape[1] == 1 && shape[2] > padded_samples,
+                    "code2wav returned a waveform of shape ",
+                    shape,
+                    ", which does not hold more than the ",
+                    padded_samples,
+                    " samples of the padded frames");
+    ov::Tensor result(waveform.get_element_type(), {1, 1, shape[2] - padded_samples});
+    std::memcpy(result.data(), waveform.data(), result.get_byte_size());
+    return result;
+}
+
 // --- Qwen3OmniSpeechConfig ---
 
 Qwen3OmniSpeechConfig Qwen3OmniSpeechConfig::from_vlm_config(const VLMConfig& config) {
@@ -289,6 +344,18 @@ void Qwen3OmniSpeechPipeline::initialize(const std::filesystem::path& config_dir
                 return std::tolower(c);
             });
             m_lower_speaker_ids.emplace(std::move(lower_name), id);
+        }
+
+        // On GPU, run the smallest code2wav bucket once now, so that its one-time primitive creation
+        // happens at load and not when the first audio chunk is due. With the default chunk settings,
+        // every streamed chunk runs at this bucket.
+        m_code2wav_frame_buckets =
+            code2wav_uses_frame_buckets(m_code2wav.get_compiled_model().get_property(ov::execution_devices));
+        if (m_code2wav_frame_buckets) {
+            ov::Tensor warmup_codes(ov::element::i64, {1, m_config.num_code_groups, code2wav_bucket_frames(1)});
+            std::fill_n(warmup_codes.data<int64_t>(), warmup_codes.get_size(), int64_t{0});
+            m_code2wav.set_tensor("codes", warmup_codes);
+            m_code2wav.infer();
         }
     }
 }
@@ -785,7 +852,14 @@ ov::Tensor Qwen3OmniSpeechPipeline::codes_to_wav(const ov::Tensor& codes) {
     GENAI_DEBUG("Speech: code2wav input codes shape=[%zu, %zu, %zu]",
                 codes_shape[0], codes_shape[1], codes_shape[2]);
 
-    m_code2wav.set_tensor("codes", codes);
+    const size_t frames = codes_shape[2];
+    const size_t bucket = m_code2wav_frame_buckets && frames > 0 ? code2wav_bucket_frames(frames) : frames;
+    if (bucket == frames) {
+        m_code2wav.set_tensor("codes", codes);
+    } else {
+        pad_code2wav_codes(codes, bucket, m_code2wav_padded_codes);
+        m_code2wav.set_tensor("codes", m_code2wav_padded_codes);
+    }
     m_code2wav.infer();
     auto waveform = m_code2wav.get_tensor("waveform");
     auto wav_shape = waveform.get_shape();
@@ -793,9 +867,8 @@ ov::Tensor Qwen3OmniSpeechPipeline::codes_to_wav(const ov::Tensor& codes) {
     GENAI_INFO("Speech: code2wav output waveform shape=[%zu, %zu, %zu], total_samples=%zu",
                wav_shape[0], wav_shape[1], wav_shape[2], waveform.get_size());
 
-    ov::Tensor result(waveform.get_element_type(), waveform.get_shape());
-    waveform.copy_to(result);
-    return result;
+    // The output tensor is reused by the next inference, so the result is always a copy.
+    return trim_code2wav_waveform(waveform, (bucket - frames) * m_config.code2wav_samples_per_frame);
 }
 
 /// @brief Pulls the thinker -> talker bridge into absolutely-indexed arrays, blocking only when
