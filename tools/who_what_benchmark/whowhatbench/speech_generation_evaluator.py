@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 import logging
 import os
@@ -19,8 +19,9 @@ import yaml
 from importlib.resources import files
 from tqdm import tqdm
 
+from .kokoro_phonemes import default_voice, is_phoneme_language, normalize_language, phonemize
 from .registry import register_evaluator, BaseEvaluator
-from .utils import normalize_text
+from .utils import normalize_text, read_model_json
 from .tts_similarity import (
     ScoringConfig,
     TTSSimilarityEvaluator,
@@ -47,6 +48,17 @@ QWEN3_VOICE_DESIGN_DEFAULT_INSTRUCT = (
     "though vowels still tighten when nervous"
 )
 LOGGER = logging.getLogger(__name__)
+
+
+def _prompt_language_key(language: str, prompt_data: dict) -> str:
+    """Pick the prompt set that matches the speech language, falling back to English."""
+    tag = normalize_language(language)
+    if tag in prompt_data:
+        return tag
+    primary_subtag = tag.split("-")[0]
+    if primary_subtag in prompt_data:
+        return primary_subtag
+    return "en"
 
 
 class _Speech:
@@ -310,7 +322,7 @@ class KokoroModelWrapper:
         if not isinstance(language, str) or language.strip() == "":
             return "a"
 
-        normalized = language.strip().lower()
+        normalized = normalize_language(language)
         lang_map = {
             "en-us": "a",
             "en-gb": "b",
@@ -333,6 +345,10 @@ class KokoroModelWrapper:
 
     def get_speaker_embedding_shape(self):
         return KOKORO_SPEAKER_EMB_SHAPE
+
+    @staticmethod
+    def default_speech_voice(language):
+        return default_voice(language)
 
     def generate(self, prompt, speaker_embedding=None, language="", voice="", **_kwargs):
         requested_lang_code = self._normalize_kokoro_lang_code(language)
@@ -391,6 +407,79 @@ def _seed_deterministic_generation():
     torch.manual_seed(42)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
+
+
+def is_kokoro_genai_model(model) -> bool:
+    """Is this a Kokoro text-to-speech model, judged from its metadata rather than from a voices/ directory?
+
+    A Kokoro export does not have to ship voice packs, and a voices/ directory is not Kokoro-specific, so
+    `voices/` alone cannot decide. The checks mirror the C++ `Text2SpeechPipeline` backend resolution, which
+    accepts the Kokoro architecture name or a Kokoro-style `vocab` next to an `openvino_model.xml`.
+    """
+    config = getattr(model, "config", None)
+    if isinstance(config, dict):
+        model_type = str(config.get("model_type", ""))
+        export_model_type = str(config.get("export_model_type", ""))
+    elif config is not None:
+        model_type = str(getattr(config, "model_type", ""))
+        export_model_type = str(getattr(config, "export_model_type", ""))
+    else:
+        model_type = export_model_type = ""
+
+    if model_type.strip().lower() == "kokoro" or export_model_type.strip().lower() == "kokoro":
+        return True
+
+    if not hasattr(model, "model_dir"):
+        return False
+
+    config = read_model_json(model.model_dir, "config.json")
+    if not isinstance(config, dict):
+        return False
+
+    if str(config.get("model_type", "")).strip().lower() == "kokoro":
+        return True
+    if str(config.get("export_model_type", "")).strip().lower() == "kokoro":
+        return True
+    architectures = config.get("architectures") or []
+    if isinstance(architectures, str):
+        architectures = [architectures]
+    for architecture in architectures:
+        if "kokoro" in str(architecture).lower():
+            return True
+    # Kokoro exports carry a phoneme `vocab` in config.json plus the compiled graph next to it.
+    if isinstance(config.get("vocab"), dict) and (Path(str(model.model_dir)) / "openvino_model.xml").is_file():
+        return True
+    return False
+
+
+class GenAIKokoroSpeechWrapper:
+    """Adds the caller-side G2P that OpenVINO GenAI expects for the Kokoro languages it has no text front end for.
+
+    GenAI serves zh and ja only with `input_type="phonemes"`, so for those languages the prompt is phonemized with
+    misaki and sent as phonemes. Every other language and every attribute is passed through to the wrapped model.
+    """
+
+    def __init__(self, model):
+        self._model = model
+
+    def __getattr__(self, attr):
+        if attr == "_model":  # not set yet (copy/unpickle): do not recurse
+            raise AttributeError(attr)
+        return getattr(self._model, attr)
+
+    @staticmethod
+    def default_speech_voice(language):
+        return default_voice(language)
+
+    def generate(self, prompt, speaker_embedding=None, **generation_properties):
+        language = generation_properties.get("language", "")
+        if is_phoneme_language(language):
+            # The tag is normalized because a regional/script alias (zh-tw, ja-jp) is not a valid Kokoro language.
+            phoneme_language = normalize_language(language)
+            prompt = phonemize(prompt, phoneme_language)
+            generation_properties["language"] = phoneme_language
+            generation_properties["input_type"] = "phonemes"
+        return self._model.generate(prompt, speaker_embedding, **generation_properties)
 
 
 class Qwen3OmniSpeechWrapper(_Qwen3OmniSpeakerMixin):
@@ -878,7 +967,7 @@ class SpeechGenerationEvaluator(BaseEvaluator):
         num_samples: int = None,
         gen_speech_fn=None,
         speaker_embedding_file_path: str = None,
-        whisper_model: str = "base.en",
+        whisper_model: Optional[str] = None,
         vocoder_path: str = None,
         speech_language: str = "",
         speech_voice: str = "",
@@ -893,13 +982,13 @@ class SpeechGenerationEvaluator(BaseEvaluator):
         self.test_data = test_data
         self.num_samples = num_samples
         self.generation_fn = gen_speech_fn
-        self.whisper_model = whisper_model
         self.vocoder_path = vocoder_path
         self.last_cmp = None
         self.speaker_embedding_file_path = speaker_embedding_file_path
         self.speaker_embedding = None
         self.speech_language = speech_language.strip() if isinstance(speech_language, str) else ""
         self.speech_voice = speech_voice.strip() if isinstance(speech_voice, str) else ""
+        self.whisper_model = whisper_model
         self.speech_instruct = speech_instruct.strip() if isinstance(speech_instruct, str) else ""
         self.speech_ref_audio = speech_ref_audio.strip() if isinstance(speech_ref_audio, str) else ""
         self.speech_ref_text = speech_ref_text.strip() if isinstance(speech_ref_text, str) else ""
@@ -912,9 +1001,8 @@ class SpeechGenerationEvaluator(BaseEvaluator):
 
         self.gt_dir = os.path.dirname(gt_data) if gt_data else os.getcwd()
 
-        self._evaluator = TTSSimilarityEvaluator(
-            whisper_model=self.whisper_model,
-        )
+        # No language here: rows may override it, so score() checks the model against the scored row languages.
+        self._evaluator = TTSSimilarityEvaluator(whisper_model=self.whisper_model)
 
         if base_model:
             self.gt_data = self._generate_data(base_model, gen_speech_fn, os.path.join(self.gt_dir, "reference"))
@@ -956,14 +1044,26 @@ class SpeechGenerationEvaluator(BaseEvaluator):
             )
         }
 
+        # Choose the whisper model from all rows first, so scores do not depend on row order.
+        row_languages = [
+            self._row_language(self.gt_data.iloc[idx], predictions.iloc[idx], self.speech_language)
+            for idx in range(max_samples)
+        ]
+        self._evaluator.prepare(row_languages)
+
         for idx in tqdm(range(max_samples), desc="TTS similarity evaluation"):
             gt_row = self.gt_data.iloc[idx]
             prediction_row = predictions.iloc[idx]
+
+            # A dataset can mix languages row by row, and the language decides the whisper hint and WER vs CER,
+            # so it is taken from the row that was generated, falling back to the evaluator-level default.
+            row_language = row_languages[idx]
 
             scores = self._evaluator.evaluate(
                 target_path=str(prediction_row["audio"]),
                 reference_path=str(gt_row["audio"]),
                 verbose=verbose,
+                language=row_language,
             )
             per_prompt[SPEAKER_SCORE_COL].append(scores.speaker)
             per_prompt[CONTENT_SCORE_COL].append(scores.content)
@@ -1005,6 +1105,20 @@ class SpeechGenerationEvaluator(BaseEvaluator):
         )
 
         return pd.DataFrame(per_prompt), pd.DataFrame([aggregated])
+
+    @staticmethod
+    def _row_language(gt_row, prediction_row, default: str = "") -> str:
+        """Language a row was generated with: prediction override, then ground truth override, then default.
+
+        CSVs saved before the per-row language existed have no `speech_language` column, so the evaluator-level
+        default still applies to them.
+        """
+        for row in (prediction_row, gt_row):
+            if "speech_language" in row.index:
+                value = row["speech_language"]
+                if pd.notna(value) and str(value).strip():
+                    return str(value).strip()
+        return default
 
     @staticmethod
     def _score_text_pair(reference: str, target: str):
@@ -1139,7 +1253,7 @@ class SpeechGenerationEvaluator(BaseEvaluator):
             prompts_file = getattr(model, "prompts_file", None) or PROMPTS_FILE
             data_path = files("whowhatbench.prompts").joinpath(prompts_file)
             prompt_data = yaml.safe_load(data_path.read_text(encoding="utf-8"))
-            data = pd.DataFrame.from_dict(prompt_data["en"])
+            data = pd.DataFrame.from_dict(prompt_data[_prompt_language_key(self.speech_language, prompt_data)])
 
         self._validate_required_columns(data, ["prompts"], "input prompt data")
         if self.num_samples is not None:
@@ -1150,6 +1264,7 @@ class SpeechGenerationEvaluator(BaseEvaluator):
 
         audios = []
         texts = []
+        languages = []
         prompt_values = data["prompts"].values
         expected_shape = self._get_expected_speaker_embedding_shape(model)
 
@@ -1167,11 +1282,19 @@ class SpeechGenerationEvaluator(BaseEvaluator):
 
             speech_language = self.speech_language
             if "speech_language" in data.columns and pd.notna(data.iloc[idx]["speech_language"]):
-                speech_language = str(data.iloc[idx]["speech_language"]).strip()
+                row_language = str(data.iloc[idx]["speech_language"]).strip()
+                if row_language:
+                    # A blank cell is not an override: the row then uses the evaluator-level language, which is
+                    # also what is saved to the CSV and what score() scores the row with.
+                    speech_language = row_language
 
             speech_voice = self.speech_voice
             if "speech_voice" in data.columns and pd.notna(data.iloc[idx]["speech_voice"]):
                 speech_voice = str(data.iloc[idx]["speech_voice"]).strip()
+            if not speech_voice:
+                # Kokoro wrappers know a default voice per language; other models return nothing here.
+                get_default_voice = getattr(model, "default_speech_voice", None)
+                speech_voice = (get_default_voice(speech_language) if callable(get_default_voice) else "") or ""
 
             speech_instruct = self.speech_instruct
             if "speech_instruct" in data.columns and pd.notna(data.iloc[idx]["speech_instruct"]):
@@ -1207,11 +1330,15 @@ class SpeechGenerationEvaluator(BaseEvaluator):
             sf.write(audio_path, generated_audio, samplerate=generated_sr)
             audios.append(audio_path)
             texts.append(generated_text or "")
+            # Persist the language the row was actually generated with, so score() can pick the right whisper
+            # language and WER/CER metric per row instead of relying on the evaluator-level default.
+            languages.append(speech_language)
 
         return pd.DataFrame(
             {
                 "prompts": list(prompt_values),
                 "audio": audios,
+                "speech_language": languages,
                 TEXT_COL: texts,
             }
         )

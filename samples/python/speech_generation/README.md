@@ -143,7 +143,7 @@ sample connects [misaki](https://github.com/hexgrad/misaki)'s G2P output, after 
 
 ```sh
 pip install "misaki[zh]"      # Chinese front end
-pip install "misaki[ja]" pyopenjtalk-plus   # Japanese front end (needs a dictionary back end)
+pip install misaki pyopenjtalk-plus   # Japanese front end (pyopenjtalk back end, no dictionary download)
 
 python text2speech_misaki.py ov_Kokoro-82M "你好，世界。" ov_Kokoro-82M/voices/zf_xiaobei.bin
 python text2speech_misaki.py ov_Kokoro-82M "こんにちは、世界。" ov_Kokoro-82M/voices/jf_alpha.bin --language ja

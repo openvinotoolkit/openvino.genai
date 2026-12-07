@@ -1119,6 +1119,7 @@ def load_image2video_model(model_id, device="CPU", ov_config=None, use_hf=False,
 
 def load_speech_generation_genai_pipeline(model_dir, device="CPU", ov_config=None, **kwargs):
     import openvino_genai
+    from .speech_generation_evaluator import GenAIKokoroSpeechWrapper, is_kokoro_genai_model
 
     try:
         config = AutoConfig.from_pretrained(model_dir, trust_remote_code=False)
@@ -1136,11 +1137,14 @@ def load_speech_generation_genai_pipeline(model_dir, device="CPU", ov_config=Non
             model_dir,
         )
 
-    return GenAIModelWrapper(
+    model = GenAIModelWrapper(
         openvino_genai.Text2SpeechPipeline(model_dir, device=device, **(ov_config or {})),
         model_dir,
         "speech-generation",
     )
+    if is_kokoro_genai_model(model):
+        return GenAIKokoroSpeechWrapper(model)
+    return model
 
 
 def _load_qwen3_tts_hf_pipeline(model_id, device, wrapper_cls, **kwargs):

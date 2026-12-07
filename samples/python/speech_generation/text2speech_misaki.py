@@ -57,8 +57,8 @@ def phonemize(text: str, language: str) -> str:
             from misaki import ja
         except ImportError as error:
             raise SystemExit(
-                "This sample needs the ja front end of misaki and a dictionary back end: "
-                "pip install 'misaki[ja]' pyopenjtalk-plus"
+                "This sample needs the ja front end of misaki and its pyopenjtalk back end: "
+                "pip install misaki pyopenjtalk-plus"
             ) from error
         # misaki returns the phonemes followed by a same-length pitch-contour trace (characters `_`, `-`, `^` and `j`),
         # so the payload is the first half. Keeping misaki's own string matters: it carries the phrase-boundary spaces
