@@ -46,6 +46,7 @@
     - RAG_samples
 
 - name: Speech generation
+  extra_cmd: python -m pip install kokoro==0.9.4
   marker: speech_generation and not qwen3_tts
   cmd: tests/python_tests/samples
   runner: aks-win-4-cores-8gb-test
