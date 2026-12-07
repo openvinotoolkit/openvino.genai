@@ -289,7 +289,8 @@ def write_result(
     out_file = Path(report_file)
 
     if len(iter_data_list) > 0:
-        with open(out_file, 'w+', newline='') as f:
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_file, "w+", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, header)
             writer.writeheader()
             result = {}

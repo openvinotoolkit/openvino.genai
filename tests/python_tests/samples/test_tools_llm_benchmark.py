@@ -6,7 +6,9 @@ import csv
 import json
 import pytest
 import shutil
+import subprocess
 import sys
+import textwrap
 import wave
 import numpy as np
 from pathlib import Path
@@ -1895,3 +1897,148 @@ class TestBenchmarkLLM:
         benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
         benchmark_py_command = [sys.executable, benchmark_script, "-m", convert_model, *prompt_args] + sample_args
         run_sample(benchmark_py_command)
+
+    @pytest.mark.samples
+    def test_python_tool_llm_benchmark_report_nested_dir(self, monkeypatch, tmp_path):
+        monkeypatch.syspath_prepend(str(SAMPLES_PY_DIR / "llm_bench"))
+        from types import SimpleNamespace
+
+        from llm_bench_utils import output_csv, output_json
+
+        class Memory:
+            mth = None
+
+            @staticmethod
+            def get_initial_mem_data(print_unit):
+                return {}
+
+            @staticmethod
+            def get_compilation_mem_data(print_unit):
+                return {}
+
+        iter_data = {
+            "iteration": 0,
+            "generation_time": 1.0,
+            "latency": 1.0,
+            "first_token_latency": 1.0,
+            "other_tokens_avg_latency": 1.0,
+            "first_token_infer_latency": 1.0,
+            "other_tokens_infer_avg_latency": 1.0,
+            "max_rss_mem_consumption": 1.0,
+            "max_sys_mem_consumption": 1.0,
+            "max_rss_mem_increase": 1.0,
+            "max_sys_mem_increase": 1.0,
+            "tokenization_time": 1.0,
+            "detokenization_time": 1.0,
+            "input_size": 10,
+            "infer_count": 10,
+            "output_size": 10,
+            "result_md5": "abc",
+            "prompt_idx": 0,
+        }
+        model_args = {"use_case": SimpleNamespace(task="text_gen"), "num_beams": 1, "batch_size": 1}
+        csv_report = tmp_path / "run1" / "nested" / "report.csv"
+        json_report = tmp_path / "run2" / "nested" / "report.json"
+
+        output_csv.write_result(
+            str(csv_report),
+            "tiny-model",
+            "openvino",
+            "CPU",
+            model_args,
+            [iter_data],
+            1.0,
+            "FP16",
+            {},
+            Memory(),
+        )
+        output_json.write_result(
+            str(json_report),
+            "tiny-model",
+            "openvino",
+            "CPU",
+            model_args,
+            [iter_data],
+            1.0,
+            "FP16",
+            {},
+            Memory(),
+        )
+
+        assert "tiny-model" in csv_report.read_text(encoding="utf-8")
+        assert json.loads(json_report.read_text(encoding="utf-8"))["metadata"]["model"] == "tiny-model"
+
+    @pytest.mark.samples
+    def test_python_tool_llm_benchmark_report_utf8_model_name(self, tmp_path):
+        # A Windows user profile or model directory can contain non-ASCII characters. The
+        # report writer must not depend on the platform default encoding, so run it with a
+        # non-UTF-8 default encoding: cp1252 on Windows, ASCII under the C locale on POSIX.
+        script = textwrap.dedent(
+            r"""
+            import sys
+            from types import SimpleNamespace
+
+            sys.path.insert(0, sys.argv[1])
+
+            from llm_bench_utils.output_csv import write_result
+
+            class Memory:
+                mth = None
+
+                @staticmethod
+                def get_initial_mem_data(print_unit):
+                    return {}
+
+                @staticmethod
+                def get_compilation_mem_data(print_unit):
+                    return {}
+
+            iter_data = {
+                "iteration": 0,
+                "generation_time": 1.0,
+                "latency": 1.0,
+                "first_token_latency": 1.0,
+                "other_tokens_avg_latency": 1.0,
+                "first_token_infer_latency": 1.0,
+                "other_tokens_infer_avg_latency": 1.0,
+                "max_rss_mem_consumption": 1.0,
+                "max_sys_mem_consumption": 1.0,
+                "max_rss_mem_increase": 1.0,
+                "max_sys_mem_increase": 1.0,
+                "tokenization_time": 1.0,
+                "detokenization_time": 1.0,
+                "input_size": 10,
+                "infer_count": 10,
+                "output_size": 10,
+                "result_md5": "abc",
+                "prompt_idx": 0,
+            }
+
+            write_result(
+                "report.csv",
+                "C:/Users/\u7528\u6237/\u6a21\u578b",
+                "openvino",
+                "CPU",
+                {"use_case": SimpleNamespace(task="text_gen"), "num_beams": 1, "batch_size": 1},
+                [iter_data],
+                1.0,
+                "FP16",
+                {},
+                Memory(),
+            )
+            """
+        )
+        env = os.environ.copy()
+        env.update({"PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "LC_ALL": "C", "LANG": "C"})
+
+        completed = subprocess.run(
+            [sys.executable, "-X", "utf8=0", "-c", script, str(SAMPLES_PY_DIR / "llm_bench")],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+        assert completed.returncode == 0, completed.stderr
+        assert "C:/Users/\u7528\u6237/\u6a21\u578b" in (tmp_path / "report.csv").read_text(encoding="utf-8")
