@@ -60,6 +60,7 @@ import json
 import openvino_genai as ov_genai
 
 
+model_path = "/path/to/model/dir"
 pipe = ov_genai.LLMPipeline(model_path, "CPU")
 
 # Structured output configuration: simple JSON schema
