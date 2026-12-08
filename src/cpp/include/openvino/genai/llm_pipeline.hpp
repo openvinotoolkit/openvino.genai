@@ -45,6 +45,9 @@ using StringInputs = std::variant<std::string, std::vector<std::string>>;
 *        Applicable for pipelines with implemented extended metrics: SpeculativeDecoding Pipeline.
 *        To get metrics, it should be cast to corresponding class for extended perf metrics from pipeline.
 *        Cast to SDPerModelsPerfMetrics for SpeculativeDecoding.
+* @param top_logprobs GenerationConfig::top_logprobs results: top_logprobs[i][j] belongs to tokens[i][j].
+* @param token_id_logprobs GenerationConfig::logprob_token_ids results: token_id_logprobs[i][j][k] is the
+*        log-probability of logprob_token_ids[k] at the position of tokens[i][j].
 */
 class EncodedResults {
 public:
@@ -53,11 +56,8 @@ public:
     std::vector<GenerationFinishReason> finish_reasons;
     PerfMetrics perf_metrics;
     std::shared_ptr<ExtendedPerfMetrics> extended_perf_metrics;
-    // Per-sequence, per-generated-position log-probabilities (normalized over the full vocabulary) of
-    // GenerationConfig::logprob_token_ids — the one-shot-pipeline mirror of
-    // GenerationOutput::requested_token_logprobs. Each entry is parallel to tokens[i] and empty when
-    // the sampling path does not collect requested-token logprobs.
-    std::vector<std::vector<std::vector<std::pair<int64_t, float>>>> requested_token_logprobs;
+    std::vector<std::vector<TokenLogprobs>> top_logprobs;
+    std::vector<std::vector<std::vector<float>>> token_id_logprobs;
 };
 
 /**

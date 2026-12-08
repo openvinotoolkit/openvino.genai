@@ -98,6 +98,7 @@ std::vector<GenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPip
     const std::vector<std::string>& prompts,
     std::vector<ov::genai::GenerationConfig> sampling_params,
     const StreamerVariant& streamer) {
+    std::for_each(sampling_params.begin(), sampling_params.end(), utils::assert_no_token_logprobs_for_text);
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         // TODO: remove this code and within model runner add check: if sequence group type is tokens,
         // but embedding model is available => compute embeddings first, then pass to LLM
@@ -221,6 +222,7 @@ std::vector<GenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPip
     const std::vector<ov::genai::GenerationConfig>& sampling_params,
     const StreamerVariant& streamer) {
     OPENVINO_ASSERT(histories.size() == sampling_params.size(), "Number of histories must match sampling params");
+    std::for_each(sampling_params.begin(), sampling_params.end(), utils::assert_no_token_logprobs_for_text);
     OPENVINO_ASSERT(!m_tokenizer.get_chat_template().empty(),
                     "Chat template must not be empty when using ChatHistory in generate method.");
 
@@ -355,6 +357,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
 
     OPENVINO_ASSERT(prompts.size() == sampling_params.size(),
         "Number of prompts should be equal to the number of generation configs.");
+    std::for_each(sampling_params.begin(), sampling_params.end(), utils::assert_no_token_logprobs_for_text);
     OPENVINO_ASSERT(prompts.size() == images_vector.size() && prompts.size() == videos_vector.size(),
         "Number of prompts should be equal to the number of images and videos vectors.");
     OPENVINO_ASSERT(prompts.size() == videos_metadata_vector.size(),
@@ -701,6 +704,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     OPENVINO_ASSERT(m_model_input_type == ModelInputType::EMBEDDINGS);
     OPENVINO_ASSERT(histories.size() == sampling_params.size(),
         "Number of chat histories should be equal to the number of generation configs.");
+    std::for_each(sampling_params.begin(), sampling_params.end(), utils::assert_no_token_logprobs_for_text);
     OPENVINO_ASSERT(histories.size() == images_vector.size() && histories.size() == videos_vector.size(),
         "Number of chat histories should be equal to the number of images and videos vectors."
     );

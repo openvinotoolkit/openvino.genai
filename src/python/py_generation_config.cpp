@@ -164,14 +164,15 @@ char generation_config_docstring[] = R"(
     include_stop_str_in_output: if set to true stop string that matched generation will be included in generation output (default: false)
     stop_token_ids: a set of tokens that will cause pipeline to stop generating further tokens.
     echo:           if set to true, the model will echo the prompt in the output.
-    logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
-                    Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
-    logprob_token_ids: token IDs whose raw full-vocabulary log-probabilities (read before any sampling transform) are
-                    reported for each generated position in GenerationOutput.requested_token_logprobs.
-                    Greedy or multinomial sampling only, num_return_sequences must be 1; validate() rejects other combinations.
-                    Exposed by ContinuousBatchingPipeline (read/read_all) and by the one-shot LLMPipeline encoded generate()
-                    overloads that return EncodedResults (stateful and paged-attention backends). VLMPipeline generate()
-                    returns VLMDecodedResults (text) and does not carry it; VLM callers should use ContinuousBatchingPipeline.
+    logprobs:       if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
+                    Any logprobs > 1 is treated as logprobs == 1. The log-probabilities of other tokens are requested with top_logprobs and logprob_token_ids. (default: 0).
+    top_logprobs:   the number of most likely tokens whose log-probabilities are returned for each generated token in the top_logprobs result field.
+                    A value greater than or equal to the vocabulary size returns the whole vocabulary. (default: 0).
+    logprob_token_ids: token ids whose log-probabilities are returned for each generated token in the token_id_logprobs result field. (default: empty).
+                    top_logprobs and logprob_token_ids values are computed from the model output over the whole vocabulary, before penalties, temperature,
+                    top_k, top_p and structured output constraints are applied. They don't depend on logprobs and can be set together.
+                    Only generate() calls that return token ids and GenerationHandle return them, calls that return text raise an error.
+                    They are supported for greedy and multinomial decoding, without echo and assisting generation.
     apply_chat_template: whether to apply chat_template for non-chat scenarios
     stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                         produced instead of handing over the whole sequence once text generation has finished, so speech starts
@@ -502,6 +503,7 @@ void init_generation_config(py::module_& m) {
         .def_readwrite("stop_strings", &GenerationConfig::stop_strings)
         .def_readwrite("echo", &GenerationConfig::echo)
         .def_readwrite("logprobs", &GenerationConfig::logprobs)
+        .def_readwrite("top_logprobs", &GenerationConfig::top_logprobs)
         .def_readwrite("logprob_token_ids", &GenerationConfig::logprob_token_ids)
         .def_readwrite("assistant_confidence_threshold", &GenerationConfig::assistant_confidence_threshold)
         .def_readwrite("num_assistant_tokens", &GenerationConfig::num_assistant_tokens)

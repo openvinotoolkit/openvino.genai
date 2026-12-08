@@ -62,9 +62,9 @@ class Sequence {
 
     TokenIds m_generated_ids;
     LogProbs m_generated_log_probs;
-    // Per-position logprobs of GenerationConfig::logprob_token_ids; parallel to m_generated_log_probs
-    // when the sampling path supports them (greedy/multinomial, no speculative decoding).
-    std::vector<std::vector<std::pair<int64_t, float>>> m_requested_token_logprobs;
+    // Each is empty or has a row per generated token.
+    std::vector<TokenLogprobs> m_top_logprobs;
+    std::vector<std::vector<float>> m_token_id_logprobs;
     // Empty until a proposal is recorded, then aligned with m_generated_ids.
     std::vector<DraftProposalPtr> m_draft_proposals;
     uint64_t m_grouped_id;
@@ -106,7 +106,8 @@ class Sequence {
     Sequence(const Sequence& seq, const uint64_t id) :
         m_generated_ids(seq.m_generated_ids),
         m_generated_log_probs(seq.m_generated_log_probs),
-        m_requested_token_logprobs(seq.m_requested_token_logprobs),
+        m_top_logprobs(seq.m_top_logprobs),
+        m_token_id_logprobs(seq.m_token_id_logprobs),
         m_draft_proposals(seq.m_draft_proposals),
         m_grouped_id(id),
         m_hidden_state(seq.m_hidden_state),
@@ -191,8 +192,13 @@ public:
         }
     }
 
-    void append_requested_token_logprobs(std::vector<std::pair<int64_t, float>>&& requested_token_logprobs) {
-        m_requested_token_logprobs.push_back(std::move(requested_token_logprobs));
+    // Rows of the last appended token.
+    void append_top_logprobs(TokenLogprobs&& top_logprobs) {
+        m_top_logprobs.push_back(std::move(top_logprobs));
+    }
+
+    void append_token_id_logprobs(std::vector<float>&& token_id_logprobs) {
+        m_token_id_logprobs.push_back(std::move(token_id_logprobs));
     }
 
     // first_position is the token position of the first row.
@@ -275,8 +281,11 @@ public:
             m_cumulative_log_prob -= m_generated_log_probs.back();
             m_generated_log_probs.pop_back();
             m_generated_ids.pop_back();
-            if (!m_requested_token_logprobs.empty()) {
-                m_requested_token_logprobs.pop_back();
+            if (!m_top_logprobs.empty()) {
+                m_top_logprobs.pop_back();
+            }
+            if (!m_token_id_logprobs.empty()) {
+                m_token_id_logprobs.pop_back();
             }
             if (!m_draft_proposals.empty()) {
                 m_draft_proposals.pop_back();
@@ -315,11 +324,12 @@ public:
                 output.generated_ids = std::move(token_id);
                 output.generated_log_probs = std::move(log_probs);
                 output.finish_reason = get_finish_reason();
-                // The entry is only populated when the sampling path supports requested-token logprobs
-                // and the window aligns with the generated positions.
-                if (offset_back <= m_requested_token_logprobs.size()) {
-                    output.requested_token_logprobs.assign(m_requested_token_logprobs.begin() + offset,
-                                                           m_requested_token_logprobs.begin() + offset_back);
+                if (!m_top_logprobs.empty()) {
+                    output.top_logprobs.assign(m_top_logprobs.begin() + offset, m_top_logprobs.begin() + offset_back);
+                }
+                if (!m_token_id_logprobs.empty()) {
+                    output.token_id_logprobs.assign(m_token_id_logprobs.begin() + offset,
+                                                    m_token_id_logprobs.begin() + offset_back);
                 }
             }
         }
@@ -334,8 +344,12 @@ public:
         return m_generated_ids;
     }
 
-    const std::vector<std::vector<std::pair<int64_t, float>>> & get_requested_token_logprobs() const {
-        return m_requested_token_logprobs;
+    const std::vector<TokenLogprobs>& get_top_logprobs() const {
+        return m_top_logprobs;
+    }
+
+    const std::vector<std::vector<float>>& get_token_id_logprobs() const {
+        return m_token_id_logprobs;
     }
 
     const LogProbs & get_generated_log_probs() const {
@@ -1185,6 +1199,8 @@ public:
             GenerationOutput output;
             output.generated_ids = sequence->get_generated_ids();
             output.generated_log_probs = sequence->get_generated_log_probs();
+            output.top_logprobs = sequence->get_top_logprobs();
+            output.token_id_logprobs = sequence->get_token_id_logprobs();
             if (m_sampling_params.echo) {
                 output.generated_ids.insert(output.generated_ids.begin(), m_prompt_ids.begin(), m_prompt_ids.end());
                 output.generated_log_probs.insert(output.generated_log_probs.begin(), m_prompt_log_probs.begin(), m_prompt_log_probs.end());

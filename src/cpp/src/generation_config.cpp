@@ -60,6 +60,7 @@ GenerationConfig::GenerationConfig(const std::filesystem::path& json_path) {
     read_json_param(data, "echo", echo);
     // note that logprobs is not present in HF GenerationConfig
     read_json_param(data, "logprobs", logprobs);
+    read_json_param(data, "top_logprobs", top_logprobs);
     read_json_param(data, "logprob_token_ids", logprob_token_ids);
 
     // penalties
@@ -145,6 +146,7 @@ void GenerationConfig::update_generation_config(const ov::AnyMap& properties) {
     // generic
     read_anymap_param(properties, "echo", echo);
     read_anymap_param(properties, "logprobs", logprobs);
+    read_anymap_param(properties, "top_logprobs", top_logprobs);
     read_anymap_param(properties, "logprob_token_ids", logprob_token_ids);
     read_anymap_param(properties, "num_return_sequences", num_return_sequences);
     read_anymap_param(properties, "adapters", adapters);
@@ -338,14 +340,12 @@ void GenerationConfig::validate() const {
     OPENVINO_ASSERT(num_return_sequences == 1 || (is_multinomial() || is_beam_search()), 
         "'num_return_sequences' can be more than 1 only in case of beam search or multinomial sampling, but got ", num_return_sequences);
 
-    // logprob_token_ids is collected only on the greedy/multinomial single-sequence path.
-    if (!logprob_token_ids.empty()) {
+    if (top_logprobs > 0 || !logprob_token_ids.empty()) {
+        OPENVINO_ASSERT(is_greedy_decoding() || is_multinomial(),
+            "'top_logprobs' and 'logprob_token_ids' are supported for greedy and multinomial decoding only");
         OPENVINO_ASSERT(!is_assisting_generation(),
-            "logprob_token_ids is not supported with speculative decoding or prompt lookup decoding");
-        OPENVINO_ASSERT(!is_beam_search() && !is_tree_search(),
-            "logprob_token_ids is not supported with beam search or tree search; use greedy or multinomial sampling");
-        OPENVINO_ASSERT(num_return_sequences == 1,
-            "logprob_token_ids is not supported with num_return_sequences > 1 (parallel sampling), got ", num_return_sequences);
+            "'top_logprobs' and 'logprob_token_ids' are not supported with assisting generation");
+        OPENVINO_ASSERT(!echo, "'top_logprobs' and 'logprob_token_ids' are not supported with 'echo'");
     }
 
     // generic penalties, but not supported by beam search currently

@@ -83,6 +83,9 @@ void ASRGenerationConfig::validate() const {
                     ".");
 
     OPENVINO_ASSERT(!is_assisting_generation(), "Assisted generation is not supported.");
+
+    OPENVINO_ASSERT(top_logprobs == 0 && logprob_token_ids.empty(),
+                    "'top_logprobs' and 'logprob_token_ids' are not supported.");
 }
 
 std::pair<std::string, ov::Any> generation_config(const ASRGenerationConfig& config) {

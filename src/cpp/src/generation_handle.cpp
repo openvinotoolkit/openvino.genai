@@ -53,10 +53,13 @@ void add_partial_result(std::unordered_map<uint64_t, GenerationOutput>& partial_
             for (size_t i = 0; i < generated_len; ++i) {
                 partial_result_iter->second.generated_ids.push_back(iteration_result.second.generated_ids[i]);
                 partial_result_iter->second.generated_log_probs.push_back(iteration_result.second.generated_log_probs[i]);
-                if (i < iteration_result.second.requested_token_logprobs.size()) {
-                    partial_result_iter->second.requested_token_logprobs.push_back(iteration_result.second.requested_token_logprobs[i]);
-                }
             }
+            std::move(iteration_result.second.top_logprobs.begin(),
+                      iteration_result.second.top_logprobs.end(),
+                      std::back_inserter(partial_result_iter->second.top_logprobs));
+            std::move(iteration_result.second.token_id_logprobs.begin(),
+                      iteration_result.second.token_id_logprobs.end(),
+                      std::back_inserter(partial_result_iter->second.token_id_logprobs));
             partial_result_iter->second.score = iteration_result.second.score;
             partial_result_iter->second.finish_reason = iteration_result.second.finish_reason;
             // Hidden states are emitted only on the terminal push, so the last iteration that

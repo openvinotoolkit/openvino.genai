@@ -2,33 +2,40 @@
 sidebar_position: 10
 ---
 
-# Log-Probabilities for Requested Tokens
+# Token Log-Probabilities
 
-`GenerationConfig.logprob_token_ids` reports the log-probability of a fixed set of token IDs at every generated position. It complements `logprobs`, which reports only the log-probability of each generated token (`generated_log_probs`): `logprob_token_ids` reads raw values for arbitrary token IDs from the **full vocabulary** distribution before any sampling transform (the equivalent of vLLM's `logprob_token_ids` with `--logprobs-mode raw_logprobs`), so you can score tokens that are not among the most likely ones.
+`GenerationConfig` has three parameters that return log-probabilities. They are independent and can be set together.
 
-Typical use case is single-token classification: generate one token greedily (`max_new_tokens=1`), then softmax over the reported log-probabilities of the candidate token IDs to obtain per-class probabilities. The sum of `exp(log_prob)` over the candidate IDs is the probability mass of the candidate set (vLLM's `label_mass`); multiplying the softmax over the candidates by this mass rescales the answer probabilities to the full vocabulary (vLLM's `confidence`).
+| Parameter           | What is returned for each generated token                         | Result field          |
+| ------------------- | ----------------------------------------------------------------- | --------------------- |
+| `logprobs`          | The log-probability of the generated token                        | `generated_log_probs` |
+| `top_logprobs`      | The given number of most likely tokens and their log-probabilities | `top_logprobs`        |
+| `logprob_token_ids` | The log-probabilities of the given token ids                      | `token_id_logprobs`   |
+
+`top_logprobs` and `logprob_token_ids` values are computed from the model output over the whole vocabulary, before penalties, temperature, `top_k`, `top_p` and structured output constraints are applied. `exp(logprob)` is therefore the probability the model itself gives to the token, including tokens that sampling would filter out.
+
+A typical use of `logprob_token_ids` is single-token classification: generate one token (`max_new_tokens=1`) and compare the log-probabilities of the token ids that stand for the classes.
+
+## How the results are returned
+
+The results are returned together with token ids:
+
+- `GenerationHandle` `read()` and `read_all()`, in `GenerationOutput`.
+- `ContinuousBatchingPipeline` `generate()` called with token ids, in `EncodedGenerationResult`.
+- `LLMPipeline` `generate()` called with token ids, in `EncodedResults`.
+
+`generate()` calls that return text, including `VLMPipeline`, raise an error if `top_logprobs` or `logprob_token_ids` is set. Use `ContinuousBatchingPipeline` `add_request()` for visual language models.
+
+Both fields have one entry per generated token:
+
+- `top_logprobs[i]` holds `token_ids`, the most likely first, and their `logprobs` at the position of generated token `i`. If `top_logprobs` is greater than or equal to the vocabulary size, the whole vocabulary is returned: `token_ids` is empty and `logprobs[t]` belongs to token id `t`.
+- `token_id_logprobs[i][k]` is the log-probability of `logprob_token_ids[k]` at the position of generated token `i`.
 
 :::info
-`logprob_token_ids` is supported with **greedy or multinomial sampling only**, and only for a single sequence (`num_return_sequences == 1`). Beam search, tree search and `num_return_sequences > 1` are rejected by `GenerationConfig.validate()`; speculative-decoding and prompt-lookup pipelines reject the request in `add_request()`.
+`top_logprobs` and `logprob_token_ids` are supported with greedy and multinomial decoding. They are not supported with `echo`, beam search, speculative decoding and prompt lookup decoding.
 
-The values are exposed by `ContinuousBatchingPipeline` (through `add_request` / `read` / `read_all`) and by the one-shot `LLMPipeline` encoded `generate()` overloads that return `EncodedResults` (stateful and paged-attention backends). `VLMPipeline.generate()` returns `VLMDecodedResults` (text) and does not carry the field; VLM callers should use the `ContinuousBatchingPipeline` handle API.
+The whole vocabulary takes `vocabulary size * 4` bytes for every generated token.
 :::
-
-## How the results are exposed
-
-The values are not a separate accessor: they are a field of the `ContinuousBatchingPipeline` generation output, returned by `GenerationHandle::read()` / `read_all()`.
-
-```
-GenerationOutput.requested_token_logprobs:
-    row per generated position (indexed by generated position only)
-      -> one (token_id, log_prob) pair per requested token ID
-```
-
-Notes:
-
-- `log_prob` is normalized over the full vocabulary, so `exp(log_prob)` is the probability of that token at that position. Only the requested IDs are reported; the full distribution sums to 1.
-- With `echo=True` the rows align with the **generated** tokens, not the echoed prompt tokens (the prompt is prepended to `generated_log_probs` but has no rows here).
-- The field is empty when `logprob_token_ids` is empty.
 
 ## Examples
 
@@ -48,9 +55,10 @@ Notes:
 
         generation_config = ov_genai.GenerationConfig()
         generation_config.max_new_tokens = 1
-        generation_config.temperature = 0.0
         generation_config.do_sample = False
-        # Candidate token IDs to score (from the model's tokenizer)
+        # The 3 most likely tokens
+        generation_config.top_logprobs = 3
+        # Token ids to score, taken from the model's tokenizer
         generation_config.logprob_token_ids = [128, 1494, 374]
 
         handle = pipe.add_request(request_id=0, prompt="The Sun is", generation_config=generation_config)
@@ -58,10 +66,13 @@ Notes:
             pipe.step()
 
         for output in handle.read_all():
-            for position, logprobs in enumerate(output.requested_token_logprobs):
-                print(f"position {position}:")
-                for token_id, log_prob in logprobs:
-                    print(f"    token {token_id}: logprob={log_prob:.4f}  prob={math.exp(log_prob):.4f}")
+            for position, generated_id in enumerate(output.generated_ids):
+                print(f"generated token {generated_id}:")
+                top = output.top_logprobs[position]
+                for token_id, logprob in zip(top.token_ids, top.logprobs):
+                    print(f"    top token {token_id}: logprob={logprob:.4f} prob={math.exp(logprob):.4f}")
+                for token_id, logprob in zip(generation_config.logprob_token_ids, output.token_id_logprobs[position]):
+                    print(f"    requested token {token_id}: logprob={logprob:.4f} prob={math.exp(logprob):.4f}")
         ```
     </TabItemPython>
     <TabItemCpp>
@@ -85,9 +96,10 @@ Notes:
 
             ov::genai::GenerationConfig generation_config;
             generation_config.max_new_tokens = 1;
-            generation_config.temperature = 0.0f;
             generation_config.do_sample = false;
-            // Candidate token IDs to score (from the model's tokenizer)
+            // The 3 most likely tokens
+            generation_config.top_logprobs = 3;
+            // Token ids to score, taken from the model's tokenizer
             generation_config.logprob_token_ids = {128, 1494, 374};
 
             auto handle = pipe.add_request(0, "The Sun is", generation_config);
@@ -96,11 +108,17 @@ Notes:
             }
 
             for (const auto& output : handle->read_all()) {
-                for (size_t position = 0; position < output.requested_token_logprobs.size(); ++position) {
-                    for (const auto& [token_id, log_prob] : output.requested_token_logprobs[position]) {
-                        std::cout << "position " << position << ": token " << token_id
-                                  << " logprob=" << log_prob
-                                  << " prob=" << std::exp(log_prob) << "\n";
+                for (size_t position = 0; position < output.generated_ids.size(); ++position) {
+                    std::cout << "generated token " << output.generated_ids[position] << ":\n";
+                    const ov::genai::TokenLogprobs& top = output.top_logprobs[position];
+                    for (size_t i = 0; i < top.token_ids.size(); ++i) {
+                        std::cout << "    top token " << top.token_ids[i] << ": logprob=" << top.logprobs[i]
+                                  << " prob=" << std::exp(top.logprobs[i]) << "\n";
+                    }
+                    for (size_t i = 0; i < generation_config.logprob_token_ids.size(); ++i) {
+                        const float logprob = output.token_id_logprobs[position][i];
+                        std::cout << "    requested token " << generation_config.logprob_token_ids[i]
+                                  << ": logprob=" << logprob << " prob=" << std::exp(logprob) << "\n";
                     }
                 }
             }

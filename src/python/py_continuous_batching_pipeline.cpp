@@ -312,12 +312,14 @@ void init_continuous_batching_pipeline(py::module_& m) {
         .def_readonly("finish_reasons", &EncodedGenerationResult::m_finish_reasons)
         .def_readonly("perf_metrics", &EncodedGenerationResult::perf_metrics)
         .def_readonly("extended_perf_metrics", &EncodedGenerationResult::extended_perf_metrics)
-        .def_readonly("requested_token_logprobs", &EncodedGenerationResult::m_requested_token_logprobs);
+        .def_readonly("top_logprobs", &EncodedGenerationResult::m_top_logprobs)
+        .def_readonly("token_id_logprobs", &EncodedGenerationResult::m_token_id_logprobs);
 
     py::class_<GenerationOutput, std::shared_ptr<GenerationOutput>>(m, "GenerationOutput")
         .def_readwrite("generated_ids", &GenerationOutput::generated_ids)
         .def_readwrite("generated_log_probs", &GenerationOutput::generated_log_probs)
-        .def_readwrite("requested_token_logprobs", &GenerationOutput::requested_token_logprobs)
+        .def_readonly("top_logprobs", &GenerationOutput::top_logprobs)
+        .def_readonly("token_id_logprobs", &GenerationOutput::token_id_logprobs)
         .def_readwrite("score", &GenerationOutput::score)
         .def_readwrite("finish_reason", &GenerationOutput::finish_reason);
 
