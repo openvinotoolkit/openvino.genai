@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <numeric>
 #include <optional>
 #include <tuple>
 
@@ -52,6 +51,18 @@ ov::Tensor make_i32_tensor(const std::vector<int32_t>& values) {
     return tensor;
 }
 
+// GPU and GPU.0 name one device: compare the plugin names, then the device ids the plugin resolves.
+bool is_same_device(const std::string& lhs, const std::string& rhs) {
+    if (lhs == rhs) {
+        return true;
+    }
+    if (lhs.substr(0, lhs.find('.')) != rhs.substr(0, rhs.find('.'))) {
+        return false;
+    }
+    const ov::Core& core = utils::singleton_core();
+    return core.get_property(lhs, ov::device::id) == core.get_property(rhs, ov::device::id);
+}
+
 bool is_stop_token(int64_t token_id, const GenerationConfig& config) {
     return (!config.ignore_eos && token_id == config.eos_token_id) || config.stop_token_ids.count(token_id) > 0;
 }
@@ -63,7 +74,8 @@ ContinuousBatchingPipeline::SharedKvAssistantHook::SharedKvAssistantHook(ov::Inf
       m_main(std::move(main)) {
     OPENVINO_ASSERT(m_main.kv_view && m_main.embed_token,
                     "The shared-KV assistant needs a main K/V view and a main token embedding");
-    OPENVINO_ASSERT(m_main.num_kv_layers > 0, "The shared-KV assistant needs a main model with KV cache layers, got 0");
+    OPENVINO_ASSERT(!m_main.kv_layers.empty(),
+                    "The shared-KV assistant needs a main model with KV cache layers, got 0");
     const ov::CompiledModel compiled = m_assistant.get_compiled_model();
     const ov::PartialShape embeds_shape = compiled.input("inputs_embeds").get_partial_shape();
     const ov::PartialShape hidden_shape = compiled.output("last_hidden_state").get_partial_shape();
@@ -96,6 +108,7 @@ ContinuousBatchingPipeline::SharedKvAssistantHook::SharedKvAssistantHook(ov::Inf
     }
     OPENVINO_ASSERT(!m_bindings.empty(),
                     "The shared-KV assistant has no key_cache inputs; convert it to paged attention as a draft model");
+    match_source_layers();
     m_assistant.set_tensor("subsequence_begins", make_i32_tensor({0, 1}));
 }
 
@@ -138,7 +151,13 @@ ContinuousBatchingPipeline::SharedKvAssistantHook::create(ContinuousBatchingImpl
         utils::get_model_properties(assistant_desc.properties.empty() ? main_desc.properties : assistant_desc.properties,
                                     "language_model",
                                     device);
-    auto properties = extract_adapters_from_properties(model_properties);
+    std::optional<AdapterConfig> adapters;
+    auto properties = extract_adapters_from_properties(model_properties, &adapters);
+    // Adapters inherited from the main properties belong to the main model, which applies them itself.
+    OPENVINO_ASSERT(assistant_desc.properties.empty() || !adapters,
+                    "The shared-KV assistant does not support LoRA adapters, got ",
+                    adapters ? adapters->get_adapters().size() : 0,
+                    " adapters in the assistant properties");
     if (properties->count("sampler_num_threads") > 0) {
         properties.fork().erase("sampler_num_threads");
     }
@@ -155,6 +174,18 @@ ContinuousBatchingPipeline::SharedKvAssistantHook::create(ContinuousBatchingImpl
     }
 
     MainAccess access;
+    // Empty copies, so the hook keeps no cache buffer alive after a reallocation.
+    const auto cache_layout = [&main](const std::string& name) {
+        const ov::Tensor cache = main.get_tensor_by_name(name);
+        ov::Shape shape = cache.get_shape();
+        shape.at(0) = 0;
+        return ov::Tensor(cache.get_element_type(), shape);
+    };
+    for (size_t layer_id = 0; layer_id < num_kv_layers; ++layer_id) {
+        const std::string suffix = std::to_string(layer_id);
+        access.kv_layers.push_back(
+            {layer_id, cache_layout(KEY_CACHE_PREFIX + suffix), cache_layout(VALUE_CACHE_PREFIX + suffix)});
+    }
     ContinuousBatchingImpl* main_pipeline = &main;
     access.kv_view = [main_pipeline](uint64_t request_id, const std::vector<size_t>& layer_ids) {
         return main_pipeline->get_paged_kv_view(request_id, layer_ids);
@@ -169,7 +200,6 @@ ContinuousBatchingPipeline::SharedKvAssistantHook::create(ContinuousBatchingImpl
         embeds.copy_to(owned);
         return owned;
     };
-    access.num_kv_layers = num_kv_layers;
     access.max_num_batched_tokens = main_desc.scheduler_config.max_num_batched_tokens;
     GENAI_INFO("Shared-KV assistant compiled on %s over %zu main KV cache layers", device.c_str(), num_kv_layers);
     return std::make_shared<SharedKvAssistantHook>(std::move(assistant), std::move(access));
@@ -183,7 +213,7 @@ void ContinuousBatchingPipeline::SharedKvAssistantHook::validate_pipeline(const 
                     "The shared-KV assistant does not support prefix caching, got enable_prefix_caching=true");
     OPENVINO_ASSERT(!main_scheduler_config.use_cache_eviction,
                     "The shared-KV assistant does not support cache eviction, got use_cache_eviction=true");
-    OPENVINO_ASSERT(assistant_device.empty() || assistant_device == main_device,
+    OPENVINO_ASSERT(assistant_device.empty() || is_same_device(assistant_device, main_device),
                     "The shared-KV assistant reads the main KV cache in place, so it must run on the main device ",
                     main_device,
                     ", got ",
@@ -309,9 +339,6 @@ SpeculationProposal ContinuousBatchingPipeline::SharedKvAssistantHook::propose_c
         return {};
     }
     const auto start = std::chrono::steady_clock::now();
-    if (m_source_layers.empty()) {
-        match_source_layers(request_id);
-    }
     const PagedKvView view = m_main.kv_view(request_id, m_source_layers);
     const size_t cur_len = request->get_prompt_len() + sequence->get_generated_len();
     // The last token has no K/V yet, so the assistant reads cur_len - 1 entries at a position held for the round.
@@ -367,10 +394,7 @@ SpeculationProposal ContinuousBatchingPipeline::SharedKvAssistantHook::propose_c
     return proposal;
 }
 
-void ContinuousBatchingPipeline::SharedKvAssistantHook::match_source_layers(uint64_t request_id) {
-    std::vector<size_t> all_layers(m_main.num_kv_layers);
-    std::iota(all_layers.begin(), all_layers.end(), 0);
-    const PagedKvView view = m_main.kv_view(request_id, all_layers);
+void ContinuousBatchingPipeline::SharedKvAssistantHook::match_source_layers() {
     const ov::CompiledModel compiled = m_assistant.get_compiled_model();
     std::vector<size_t> source_layers;
     for (CacheBinding& binding : m_bindings) {
@@ -378,33 +402,23 @@ void ContinuousBatchingPipeline::SharedKvAssistantHook::match_source_layers(uint
         const ov::PartialShape value_shape = compiled.input(binding.value_port).get_partial_shape();
         // The assistant attends to the last main layer of each attention type, and the cache width tells the types
         // apart.
-        std::optional<size_t> source;
-        for (size_t index = view.layers.size(); index-- > 0;) {
-            const PagedKvLayer& layer = view.layers[index];
+        std::optional<size_t> source_index;
+        for (size_t index = m_main.kv_layers.size(); index-- > 0;) {
+            const PagedKvLayer& layer = m_main.kv_layers[index];
             if (is_same_cache_layout(key_shape, layer.key_cache.get_shape()) &&
                 is_same_cache_layout(value_shape, layer.value_cache.get_shape())) {
-                source = layer.layer_id;
+                source_index = index;
                 break;
             }
         }
-        OPENVINO_ASSERT(source.has_value(),
+        OPENVINO_ASSERT(source_index.has_value(),
                         "No main KV cache layer has the layout of assistant port ",
                         binding.key_port,
                         " ",
                         key_shape,
                         " / ",
                         value_shape);
-        binding.view_index = source_layers.size();
-        source_layers.push_back(*source);
-        GENAI_DEBUG("Shared-KV assistant port %s reads main KV layer %zu", binding.key_port.c_str(), *source);
-    }
-    m_source_layers = std::move(source_layers);
-}
-
-void ContinuousBatchingPipeline::SharedKvAssistantHook::bind_caches(const PagedKvView& view) {
-    const ov::CompiledModel compiled = m_assistant.get_compiled_model();
-    for (const CacheBinding& binding : m_bindings) {
-        const PagedKvLayer& layer = view.layers.at(binding.view_index);
+        const PagedKvLayer& layer = m_main.kv_layers[*source_index];
         const ov::element::Type key_type = compiled.input(binding.key_port).get_element_type();
         const ov::element::Type value_type = compiled.input(binding.value_port).get_element_type();
         OPENVINO_ASSERT(layer.key_cache.get_element_type() == key_type &&
@@ -424,6 +438,16 @@ void ContinuousBatchingPipeline::SharedKvAssistantHook::bind_caches(const PagedK
                         " / ",
                         layer.value_cache.get_element_type(),
                         "; compile both models with the same KV_CACHE_PRECISION");
+        binding.view_index = source_layers.size();
+        source_layers.push_back(layer.layer_id);
+        GENAI_DEBUG("Shared-KV assistant port %s reads main KV layer %zu", binding.key_port.c_str(), layer.layer_id);
+    }
+    m_source_layers = std::move(source_layers);
+}
+
+void ContinuousBatchingPipeline::SharedKvAssistantHook::bind_caches(const PagedKvView& view) {
+    for (const CacheBinding& binding : m_bindings) {
+        const PagedKvLayer& layer = view.layers.at(binding.view_index);
         m_assistant.set_tensor(binding.key_port, layer.key_cache);
         m_assistant.set_tensor(binding.value_port, layer.value_cache);
     }
