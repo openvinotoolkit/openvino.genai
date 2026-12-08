@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "continuous_batching/pipeline_impl.hpp"
+#include "helper.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/add.hpp"
@@ -160,35 +161,6 @@ enum class FailedProbe { STEP, HAS_NON_FINISHED_REQUESTS, ADD_REQUEST, READ };
 struct FailedCase {
     const char* name;
     FailedProbe probe;
-};
-
-// Sets OPENVINO_LOG_LEVEL for one test and restores the previous value, even when the test throws.
-class ScopedLogLevel {
-public:
-    explicit ScopedLogLevel(const char* value) {
-        if (const char* previous = std::getenv("OPENVINO_LOG_LEVEL")) {
-            m_previous = previous;
-        }
-        set(value);
-    }
-    ~ScopedLogLevel() {
-        set(m_previous ? m_previous->c_str() : nullptr);
-    }
-
-private:
-    static void set(const char* value) {
-#ifdef _WIN32
-        _putenv_s("OPENVINO_LOG_LEVEL", value ? value : "");
-#else
-        if (value) {
-            setenv("OPENVINO_LOG_LEVEL", value, 1);
-        } else {
-            unsetenv("OPENVINO_LOG_LEVEL");
-        }
-#endif
-    }
-
-    std::optional<std::string> m_previous;
 };
 
 size_t count_occurrences(const std::string& text, const std::string& pattern) {

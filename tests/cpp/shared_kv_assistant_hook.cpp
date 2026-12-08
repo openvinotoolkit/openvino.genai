@@ -22,6 +22,7 @@
 
 #include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/scheduler.hpp"
+#include "helper.hpp"
 #include "openvino/genai/lora_adapter.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -402,6 +403,19 @@ TEST_F(TestSharedKvAssistantHook, counts_windows_and_draft_steps) {
 
     hook->reset_perf_metrics();
     EXPECT_EQ(hook->perf_metrics().num_draft_tokens, 0u);
+}
+
+TEST_F(TestSharedKvAssistantHook, debug_output_keeps_removed_request_metrics_until_reset) {
+    const ScopedLogLevel log_level("3");
+    const auto hook = make_hook();
+    const SequenceGroup::Ptr request = make_request({5});
+    hook->on_step_result(request, step_result(make_rows({0.f, 0.f, 1.f}), 0));
+    propose(*hook, request, 3);
+    hook->on_request_removed(REQUEST_ID, GenerationStatus::FINISHED);
+
+    EXPECT_EQ(hook->get_metrics().get_requests_id(), std::vector<int64_t>{static_cast<int64_t>(REQUEST_ID)});
+    hook->reset_perf_metrics();
+    EXPECT_TRUE(hook->get_metrics().get_requests_id().empty());
 }
 
 TEST_F(TestSharedKvAssistantHook, rejects_main_kv_length_other_than_cur_len_minus_one) {
