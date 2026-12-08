@@ -407,7 +407,9 @@ TEST_F(TestFastDraftHook, debug_log_level_prints_metrics_summary_once_per_genera
     }
 }
 
-TEST_F(TestFastDraftHook, removal_drops_per_request_metrics) {
+TEST_F(TestFastDraftHook, removal_drops_per_request_metrics_without_debug_output) {
+    // Only the debug summary reads per-request metrics, so without it removal drops them.
+    const ScopedLogLevel log_level(nullptr);
     const GenerationHandle short_request = add(0, make_config(NUM_ASSISTANT_TOKENS, SHORT_MAX_NEW_TOKENS));
     const GenerationHandle long_request = add(1);
 
@@ -432,6 +434,56 @@ TEST_F(TestFastDraftHook, removal_drops_per_request_metrics) {
     EXPECT_TRUE(std::isnan(finished.get_avg_acceptance_rate(1)));
     EXPECT_EQ(finished.m_generated_len, SHORT_MAX_NEW_TOKENS + MAX_NEW_TOKENS);
     EXPECT_GT(finished.main_duration, 0.f);
+}
+
+TEST_F(TestFastDraftHook, debug_output_keeps_per_request_metrics_until_next_generate) {
+    const ScopedLogLevel log_level("3");
+    const GenerationHandle short_request = add(0, make_config(NUM_ASSISTANT_TOKENS, SHORT_MAX_NEW_TOKENS));
+    const GenerationHandle long_request = add(1);
+
+    step_until([&] {
+        return short_request->get_status() != GenerationStatus::RUNNING;
+    });
+    ASSERT_EQ(long_request->get_status(), GenerationStatus::RUNNING);
+    SpeculativeDecodingMetrics running = strategy->get_speculative_decoding_metrics();
+    EXPECT_EQ(running.get_requests_id(), (std::vector<int64_t>{0, 1}));
+    const float short_request_rate = running.get_avg_acceptance_rate(0);
+    EXPECT_FALSE(std::isnan(short_request_rate));
+
+    // The summary prints when the last request ends; the finished requests keep their rows through it.
+    testing::internal::CaptureStdout();
+    run_to_end();
+    const std::string output = testing::internal::GetCapturedStdout();
+    EXPECT_THAT(output, testing::HasSubstr("REQUEST_ID: 0\n"));
+    EXPECT_THAT(output, testing::HasSubstr("REQUEST_ID: 1\n"));
+    SpeculativeDecodingMetrics finished = strategy->get_speculative_decoding_metrics();
+    EXPECT_EQ(finished.get_requests_id(), (std::vector<int64_t>{0, 1}));
+    EXPECT_EQ(finished.get_avg_acceptance_rate(0), short_request_rate);
+
+    // The next generate() drops them; its request 0 starts with no rows of the old one.
+    const size_t first_request_windows = main->request_windows.at(0).size();
+    testing::internal::CaptureStdout();
+    generate_one(make_config(NUM_ASSISTANT_TOKENS, SHORT_MAX_NEW_TOKENS));
+    testing::internal::GetCapturedStdout();
+    SpeculativeDecodingMetrics next = strategy->get_speculative_decoding_metrics();
+    EXPECT_EQ(next.get_requests_id(), std::vector<int64_t>{0});
+    EXPECT_EQ(next.get_iteration_number(0), main->request_windows.at(0).size() - first_request_windows);
+}
+
+TEST_F(TestFastDraftHook, debug_summary_shows_acceptance_per_request) {
+    build(MAIN_TOKEN);
+    const ScopedLogLevel log_level("3");
+
+    testing::internal::CaptureStdout();
+    generate_one();
+    const std::string output = testing::internal::GetCapturedStdout();
+
+    // The one window {2, 2} is fully accepted.
+    EXPECT_EQ(main->windows, (std::vector<Window>{{2, 2}}));
+    EXPECT_EQ(count_occurrences(output, "AVG acceptance rate, %: 100\n"), 2u);
+    EXPECT_THAT(output, testing::HasSubstr("REQUEST_ID: 0\nMain model iterations: 1\n"));
+    EXPECT_THAT(output, testing::HasSubstr("Generated tokens by draft model: 2\nAccepted token rate, %: 100\n"));
+    EXPECT_THAT(output, testing::Not(testing::HasSubstr("nan")));
 }
 
 TEST_F(TestFastDraftHook, discard_awaiting_request_releases_draft_copy) {
@@ -675,12 +727,38 @@ TEST_F(TestFastDraftHookChunkedBatch, chunked_request_accepts_full_windows) {
 
     EXPECT_EQ(ids(short_request), position_output(PROMPT.size()));
     EXPECT_EQ(ids(long_request), position_output(LONG_PROMPT_LEN));
+    ASSERT_FALSE(main->request_windows.at(0).empty());
     for (const Window& window : main->request_windows.at(0)) {
         EXPECT_EQ(window.second, window.first);
     }
-    // The last window is cut to the one token left before max_new_tokens.
-    EXPECT_EQ(main->request_windows.at(1), (std::vector<Window>{{3, 3}, {3, 3}, {1, 1}}));
+    // The first window follows the first token, and the last one is cut to the two tokens left before
+    // max_new_tokens.
+    EXPECT_EQ(main->request_windows.at(1), (std::vector<Window>{{3, 3}, {3, 3}, {2, 2}}));
 }
+
+class TestFastDraftHookChunkBehind : public TestFastDraftHookChunkedBatch, public testing::WithParamInterface<bool> {};
+
+// Alone, the draft prefills in step with the main, so it is one full chunk behind when the main gets its first
+// token. The rest of the prompt and that token do not fit in one draft forward, so the draft samples its own first
+// token and the main runs one step without candidates.
+TEST_P(TestFastDraftHookChunkBehind, accepts_full_windows) {
+    const bool is_first_draft_token_wrong = GetParam();
+    build_chunked(is_first_draft_token_wrong ? compile_position_model(static_cast<int64_t>(LONG_PROMPT_LEN) - 1)
+                                             : compile_position_model());
+    const GenerationHandle request = add_prompt(0, LONG_PROMPT_LEN);
+
+    run_to_end();
+
+    EXPECT_EQ(ids(request), position_output(LONG_PROMPT_LEN));
+    EXPECT_EQ(main->request_windows.at(0), (std::vector<Window>{{3, 3}, {3, 3}, {1, 1}}));
+}
+
+INSTANTIATE_TEST_SUITE_P(Cases,
+                         TestFastDraftHookChunkBehind,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return std::string(info.param ? "wrong_first_draft_token" : "right_first_draft_token");
+                         });
 
 TEST_F(TestFastDraftHookChunkedBatch, wrong_first_draft_token_is_replaced) {
     // The draft's first token for the long request, predicted from the last prompt position, disagrees with the
