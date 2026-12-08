@@ -278,6 +278,9 @@ def load_text_genai_pipeline(model_dir, device="CPU", ov_config=None, **kwargs):
 
     ov_config = {} if ov_config is None else ov_config
     _add_genai_draft_model_config(ov_config, device, "text", **kwargs)
+    if kwargs.get("les_predictor"):
+        logger.info(f"LES predictor: {kwargs['les_predictor']}")
+        ov_config = {**ov_config, "les_predictor": kwargs["les_predictor"]}
 
     is_continuous_batching = kwargs.get("cb_config", None) is not None
 
@@ -1399,7 +1402,7 @@ def load_model(
     ):
         sanitized_kwargs["model_type"] = model_type
         return load_visual_text_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
-    elif model_type == "image-to-image":
+    elif model_type in ("image-to-image", "multi-image-to-image"):
         return load_imagetext2image_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
     elif model_type == "image-inpainting":
         return load_inpainting_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
