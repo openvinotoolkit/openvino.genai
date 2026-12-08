@@ -22,6 +22,7 @@
 
 #include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/scheduler.hpp"
+#include "openvino/genai/lora_adapter.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -34,6 +35,8 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/opsets/opset13.hpp"
+#include "openvino/pass/manager.hpp"
+#include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
@@ -232,7 +235,7 @@ protected:
             return view;
         };
         access.embed_token = make_embedding;
-        access.num_kv_layers = main_layers.size();
+        access.kv_layers = main_layers;
         access.max_num_batched_tokens = MAX_NUM_BATCHED_TOKENS;
         return std::make_shared<SharedKvAssistantHook>(compile_assistant(weights), std::move(access));
     }
@@ -411,14 +414,18 @@ TEST_F(TestSharedKvAssistantHook, rejects_main_kv_length_other_than_cur_len_minu
                 testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("but the main model wrote 4")));
 }
 
-TEST_F(TestSharedKvAssistantHook, rejects_main_kv_precision_other_than_assistant) {
+TEST_F(TestSharedKvAssistantHook, rejects_main_kv_precision_other_than_assistant_at_construction) {
     main_layers[2] = make_layer(2, NARROW_HEAD, 0.f, ov::element::f16);
-    const auto hook = make_hook();
-    const SequenceGroup::Ptr request = make_request({5});
-    hook->on_step_result(request, step_result(make_rows({0.f, 0.f, 1.f}), 0));
 
-    EXPECT_THAT([&] { propose(*hook, request, 1); },
+    EXPECT_THAT([&] { make_hook(); },
                 testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("main KV layer 2 holds f16")));
+}
+
+// A layer the assistant does not read may hold another precision.
+TEST_F(TestSharedKvAssistantHook, accepts_other_precision_in_unread_main_layer) {
+    main_layers[0] = make_layer(0, NARROW_HEAD, 0.f, ov::element::f16);
+
+    EXPECT_NO_THROW(make_hook());
 }
 
 class TestSharedKvAssistantHookRejectedRequest : public TestSharedKvAssistantHook,
@@ -490,6 +497,15 @@ TEST_F(TestSharedKvAssistantHook, validate_pipeline_accepts_main_device_or_none)
 
     EXPECT_NO_THROW(SharedKvAssistantHook::validate_pipeline(scheduler_config, "CPU", ""));
     EXPECT_NO_THROW(SharedKvAssistantHook::validate_pipeline(scheduler_config, "CPU", "CPU"));
+}
+
+// The plugin resolves CPU and CPU.0 to one device, as it does GPU and GPU.0.
+TEST_F(TestSharedKvAssistantHook, validate_pipeline_accepts_device_with_explicit_id) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.enable_prefix_caching = false;
+
+    EXPECT_NO_THROW(SharedKvAssistantHook::validate_pipeline(scheduler_config, "CPU", "CPU.0"));
+    EXPECT_NO_THROW(SharedKvAssistantHook::validate_pipeline(scheduler_config, "CPU.0", "CPU"));
 }
 
 TEST_F(TestSharedKvAssistantHook, exposes_mtp_hidden_state_as_last_hidden_state) {
@@ -590,6 +606,41 @@ ov::InferRequest compile_main_model() {
     return ov::Core().compile_model(model, "CPU").create_infer_request();
 }
 
+// A main model with only logits: x = min(token + 4, 7) per row, the final-norm row [x / 4, 1], then an lm_head
+// whose logits v * x - v^2 / 2 peak at token x. The prompt rows hold 5 / 4, 6 / 4 and 7 / 4.
+std::shared_ptr<ov::Model> make_main_model_with_lm_head() {
+    namespace op = ov::opset13;
+    ov::ParameterVector parameters;
+    const auto input_ids = add_input(parameters, "input_ids", ov::element::i64, ov::PartialShape{-1});
+    add_input(parameters, "position_ids", ov::element::i64, ov::PartialShape{-1});
+    for (const char* name : {"past_lens", "subsequence_begins", "block_indices", "block_indices_begins"}) {
+        add_input(parameters, name, ov::element::i32, ov::PartialShape{-1});
+    }
+    add_input(parameters, "max_context_len", ov::element::i32, ov::PartialShape{});
+
+    const auto scalar = [](float value) {
+        return op::Constant::create(ov::element::f32, ov::Shape{}, {value});
+    };
+    const auto tokens = std::make_shared<op::Reshape>(std::make_shared<op::Convert>(input_ids, ov::element::f32),
+                                                      op::Constant::create(ov::element::i64, {3}, {-1, 1, 1}),
+                                                      false);
+    const auto x = std::make_shared<op::Minimum>(std::make_shared<op::Add>(tokens, scalar(4.f)),
+                                                 scalar(static_cast<float>(MAIN_TOKEN)));
+    const auto ones = std::make_shared<op::Add>(std::make_shared<op::Multiply>(x, scalar(0.f)), scalar(1.f));
+    const auto norm =
+        std::make_shared<op::Concat>(ov::OutputVector{std::make_shared<op::Multiply>(x, scalar(0.25f)), ones}, 2);
+    std::vector<float> lm_head(HIDDEN_SIZE * MAIN_VOCAB_SIZE);
+    for (size_t token = 0; token < MAIN_VOCAB_SIZE; ++token) {
+        lm_head[token] = 4.f * static_cast<float>(token);
+        lm_head[MAIN_VOCAB_SIZE + token] = -0.5f * static_cast<float>(token * token);
+    }
+    const auto logits = std::make_shared<op::MatMul>(
+        norm,
+        op::Constant::create(ov::element::f32, ov::Shape{HIDDEN_SIZE, MAIN_VOCAB_SIZE}, lm_head));
+    logits->output(0).get_tensor().set_names({"logits"});
+    return std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
+}
+
 }  // namespace
 
 class TestSharedKvAssistantHookForwarder : public testing::Test, public ov::genai::ContinuousBatchingPipeline {
@@ -599,7 +650,7 @@ protected:
     // A core main in validation mode whose model exports hidden rows.
     class MainInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
     public:
-        MainInstance() {
+        explicit MainInstance(ov::InferRequest request = compile_main_model()) {
             SchedulerConfig config;
             config.num_kv_blocks = 8;
             config.max_num_batched_tokens = MAX_NUM_BATCHED_TOKENS;
@@ -610,7 +661,7 @@ protected:
             // add_request() copies the default stop tokens, and the default eos -1 is not a valid one.
             m_generation_config.set_eos_token_id(0);
             m_generation_config.num_assistant_tokens = NUM_ASSISTANT_TOKENS;
-            m_model_runner = std::make_shared<ModelRunner>(compile_main_model(), 4, 1);
+            m_model_runner = std::make_shared<ModelRunner>(std::move(request), 4, 1);
         }
 
         size_t processed_tokens(uint64_t request_id) const {
@@ -629,7 +680,12 @@ protected:
     };
 
     void SetUp() override {
-        main = std::make_shared<MainInstance>();
+        // Only the embedding counts, so the assistant drafts the last token again, as the main model generates.
+        make_strategy(std::make_shared<MainInstance>(), {1.f, 0.f, 0.f, 0.f});
+    }
+
+    void make_strategy(std::shared_ptr<MainInstance> main_instance, const AssistantWeights& weights) {
+        main = std::move(main_instance);
         SharedKvAssistantHook::MainAccess access;
         access.kv_view = [this](uint64_t request_id, const std::vector<size_t>& layer_ids) {
             const std::vector<PagedKvLayer> layers = {make_layer(0, NARROW_HEAD, 0.f), make_layer(1, WIDE_HEAD, 0.f)};
@@ -647,10 +703,9 @@ protected:
             embedding.data<float>()[0] = static_cast<float>(token_id);
             return embedding;
         };
-        access.num_kv_layers = 2;
+        access.kv_layers = {make_layer(0, NARROW_HEAD, 0.f), make_layer(1, WIDE_HEAD, 0.f)};
         access.max_num_batched_tokens = MAX_NUM_BATCHED_TOKENS;
-        // Only the embedding counts, so the assistant drafts the last token again, as the main model generates.
-        auto hook = std::make_shared<SharedKvAssistantHook>(compile_assistant({1.f, 0.f, 0.f, 0.f}), std::move(access));
+        auto hook = std::make_shared<SharedKvAssistantHook>(compile_assistant(weights), std::move(access));
         strategy = std::make_shared<Strategy>(main, std::move(hook));
     }
 
@@ -673,6 +728,26 @@ TEST_F(TestSharedKvAssistantHookForwarder, generate_matches_main_model_and_accep
     EXPECT_EQ(results[0].m_generation_ids,
               (std::vector<std::vector<int64_t>>{std::vector<int64_t>(MAX_NEW_TOKENS, MAIN_TOKEN)}));
     // One window after the first token; the two tokens left after it leave no room for candidates.
+    EXPECT_EQ(strategy->perf_metrics().num_draft_tokens, NUM_ASSISTANT_TOKENS);
+    EXPECT_EQ(strategy->perf_metrics().num_accepted_tokens, NUM_ASSISTANT_TOKENS);
+}
+
+// Only the hidden row counts: the assistant drafts round(4 * row[0]) and keeps that value through its own hidden
+// state. The row the core exports for the last token, 7 / 4, gives drafts of 7; prompt rows 0 and 1 give 5 and 6.
+TEST_F(TestSharedKvAssistantHookForwarder, drafts_from_lm_head_input_row_the_main_model_exports) {
+    const std::shared_ptr<ov::Model> main_model = make_main_model_with_lm_head();
+    SharedKvAssistantHook::expose_hidden_state_output(main_model);
+    make_strategy(std::make_shared<MainInstance>(ov::Core().compile_model(main_model, "CPU").create_infer_request()),
+                  {0.f, 4.f, 0.f, 0.f});
+    GenerationConfig config = utils::get_greedy_config();
+    config.max_new_tokens = MAX_NEW_TOKENS;
+    config.num_assistant_tokens = NUM_ASSISTANT_TOKENS;
+
+    const std::vector<EncodedGenerationResult> results = generate_one(config);
+
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].m_generation_ids,
+              (std::vector<std::vector<int64_t>>{std::vector<int64_t>(MAX_NEW_TOKENS, MAIN_TOKEN)}));
     EXPECT_EQ(strategy->perf_metrics().num_draft_tokens, NUM_ASSISTANT_TOKENS);
     EXPECT_EQ(strategy->perf_metrics().num_accepted_tokens, NUM_ASSISTANT_TOKENS);
 }
@@ -802,9 +877,13 @@ protected:
 
     class MainWithEmbedder : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
     public:
-        explicit MainWithEmbedder(const std::filesystem::path& config_dir) {
+        MainWithEmbedder(const std::filesystem::path& config_dir, const std::shared_ptr<ov::Model>& converted_main) {
             m_inputs_embedder =
                 std::make_shared<InputsEmbedder>(make_embedder_models(), Tokenizer{}, config_dir, "CPU", ov::AnyMap{});
+            m_model_runner = std::make_shared<ModelRunner>(
+                ov::Core().compile_model(converted_main, "CPU").create_infer_request(),
+                BLOCK_SIZE,
+                1);
         }
     };
 
@@ -822,27 +901,51 @@ protected:
         std::filesystem::remove_all(config_dir);
     }
 
-    // The main model as the main pipeline leaves it: converted to paged attention, with one KV cache layer.
+    // The main model as the main pipeline leaves it: converted to paged attention. The same conversion as the
+    // assistant's gives main caches of the layout and precision the assistant ports take.
     static std::shared_ptr<ov::Model> make_converted_main() {
-        ov::ParameterVector parameters;
-        const auto key_cache =
-            add_input(parameters, "key_cache.0", ov::element::f32, ov::PartialShape{-1, 1, BLOCK_SIZE, NARROW_HEAD});
-        return std::make_shared<ov::Model>(ov::OutputVector{key_cache}, parameters);
+        const std::shared_ptr<ov::Model> model = make_exported_assistant();
+        ov::pass::Manager manager;
+        manager.register_pass<ov::pass::SDPAToPagedAttention>(false, false, true, false, false, false, false, true);
+        manager.run_passes(model);
+        return model;
+    }
+
+    void SetUp() override {
+        main_model = make_converted_main();
+        main = std::make_unique<MainWithEmbedder>(config_dir, main_model);
     }
 
     inline static std::filesystem::path config_dir;
+    std::shared_ptr<ov::Model> main_model;
+    std::unique_ptr<MainWithEmbedder> main;
 };
 
 TEST_F(TestSharedKvAssistantHookCreate, create_restores_exported_inputs_embeds_width) {
-    MainWithEmbedder main(config_dir);
-    const ModelDesc main_desc(make_converted_main(), Tokenizer{}, "CPU");
+    const ModelDesc main_desc(main_model, Tokenizer{}, "CPU");
     const ModelDesc assistant_desc(make_exported_assistant(), Tokenizer{}, "CPU");
 
     std::shared_ptr<SharedKvAssistantHook> hook;
     // The hook constructor asserts a static inputs_embeds width, which the conversion alone drops.
-    ASSERT_NO_THROW(hook = SharedKvAssistantHook::create(main, main_desc, assistant_desc));
+    ASSERT_NO_THROW(hook = SharedKvAssistantHook::create(*main, main_desc, assistant_desc));
     EXPECT_NE(hook, nullptr);
     // The conversion runs on a clone, so the caller's model keeps its exported shape.
     EXPECT_EQ(assistant_desc.model->input("inputs_embeds").get_partial_shape(),
               (ov::PartialShape{-1, -1, EMBEDDING_SIZE + HIDDEN_SIZE}));
+}
+
+TEST_F(TestSharedKvAssistantHookCreate, create_rejects_adapters_in_assistant_properties) {
+    const ModelDesc main_desc(main_model, Tokenizer{}, "CPU");
+    const ModelDesc assistant_desc(make_exported_assistant(), Tokenizer{}, "CPU", ov::AnyMap{ov::genai::adapters()});
+
+    EXPECT_THAT([&] { SharedKvAssistantHook::create(*main, main_desc, assistant_desc); },
+                testing::ThrowsMessage<ov::Exception>(testing::HasSubstr("does not support LoRA adapters, got 0")));
+}
+
+// The main applies its own adapters; the assistant compiles without them.
+TEST_F(TestSharedKvAssistantHookCreate, create_accepts_adapters_inherited_from_main_properties) {
+    const ModelDesc main_desc(main_model, Tokenizer{}, "CPU", ov::AnyMap{ov::genai::adapters()});
+    const ModelDesc assistant_desc(make_exported_assistant(), Tokenizer{}, "CPU");
+
+    EXPECT_NO_THROW(SharedKvAssistantHook::create(*main, main_desc, assistant_desc));
 }
