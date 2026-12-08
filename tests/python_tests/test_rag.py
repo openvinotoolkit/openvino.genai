@@ -516,6 +516,29 @@ def test_text_embedding_matryoshka_size_validation(emb_model):
         TextEmbeddingPipeline(emb_model.models_path, "CPU", TextEmbeddingPipeline.Config(matryoshka_size=100000))
 
 
+@pytest.mark.parametrize("multimodal_emb_model", MULTIMODAL_EMBEDDINGS_TEST_MODELS, indirect=True)
+def test_qwen3_vl_embedding_matryoshka_size(multimodal_emb_model):
+    texts = ["What is OpenVINO?", "How does deep learning work?"]
+    pooling_type = TextEmbeddingPipeline.PoolingType.LAST_TOKEN
+
+    def embed(config):
+        pipeline = EmbeddingPipeline(multimodal_emb_model.models_path, "CPU", text_embedding_config=config)
+        result = pipeline.embed(texts)
+        return np.array(result.embeddings.data).reshape(result.embeddings.shape)
+
+    full_result = embed(TextEmbeddingPipeline.Config(pooling_type=pooling_type, normalize=False))
+    matryoshka_size = full_result.shape[-1] // 2
+    truncated_result = embed(
+        TextEmbeddingPipeline.Config(pooling_type=pooling_type, normalize=True, matryoshka_size=matryoshka_size)
+    )
+
+    reference = full_result[..., :matryoshka_size]
+    reference = reference / np.linalg.norm(reference, axis=-1, keepdims=True)
+
+    assert truncated_result.shape == (len(texts), matryoshka_size)
+    assert np.allclose(truncated_result, reference, rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.parametrize("emb_model", ["BAAI/bge-small-en-v1.5"], indirect=True)
 def test_embedding_pipeline_prompt_matches_embed_instruction(emb_model):
     text = "What is OpenVINO?"

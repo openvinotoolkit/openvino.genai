@@ -98,9 +98,9 @@ std::shared_ptr<op::Op> get_last_token_pooling_op(const ov::Output<ov::Node>& la
     return std::make_shared<op::v8::Gather>(last_hidden_state_node, subtract, axis_1, 1);
 }
 
-std::shared_ptr<op::Op> create_post_ops(const ov::Output<ov::Node>& input,
-                                        const ov::Output<ov::Node>& attention_mask,
-                                        const TextEmbeddingPipeline::Config& config) {
+std::shared_ptr<op::Op> create_pooling_op(const ov::Output<ov::Node>& input,
+                                          const ov::Output<ov::Node>& attention_mask,
+                                          const TextEmbeddingPipeline::Config& config) {
     if (config.pooling_type == TextEmbeddingPipeline::PoolingType::CLS) {
         return get_cls_pooling_op(input);
     } else if (config.pooling_type == TextEmbeddingPipeline::PoolingType::MEAN) {
@@ -150,6 +150,21 @@ void validate_matryoshka_size(const ov::PartialShape& hidden_state_shape, const 
                         hidden_size.get_length(),
                         ")");
     }
+}
+
+/**
+ * Pooling, then Matryoshka truncation if config.matryoshka_size is set.
+ * [batch_size, seq_len, hidden_size] -> [batch_size, hidden_size or matryoshka_size]
+ */
+std::shared_ptr<op::Op> create_post_ops(const ov::Output<ov::Node>& input,
+                                        const ov::Output<ov::Node>& attention_mask,
+                                        const TextEmbeddingPipeline::Config& config) {
+    auto pooled = create_pooling_op(input, attention_mask, config);
+    if (!config.matryoshka_size.has_value()) {
+        return pooled;
+    }
+    validate_matryoshka_size(input.get_partial_shape(), config);
+    return get_matryoshka_slice_op(pooled, *config.matryoshka_size);
 }
 
 }  // namespace
@@ -207,13 +222,6 @@ std::shared_ptr<Model> apply_postprocessing(std::shared_ptr<Model> model, const 
         return create_post_ops(node, attention_mask, config);
     });
 
-    if (config.matryoshka_size.has_value()) {
-        validate_matryoshka_size(model->outputs()[0].get_partial_shape(), config);
-        processor.output().postprocess().custom([&config](const ov::Output<ov::Node>& node) {
-            return get_matryoshka_slice_op(node, *config.matryoshka_size);
-        });
-    }
-
     if (config.normalize) {
         processor.output().postprocess().custom([&config](const ov::Output<ov::Node>& node) {
             return create_normalize_ops(node, config);
@@ -234,11 +242,7 @@ std::shared_ptr<ov::Model> create_post_model(std::shared_ptr<ov::Model> model,
     auto attention_mask = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
     set_node_name(attention_mask, "attention_mask");
 
-    std::shared_ptr<op::Op> post_output = create_post_ops(input_param, attention_mask, config);
-    if (config.matryoshka_size.has_value()) {
-        validate_matryoshka_size(output_shape, config);
-        post_output = get_matryoshka_slice_op(post_output, *config.matryoshka_size);
-    }
+    auto post_output = create_post_ops(input_param, attention_mask, config);
     auto post_normalize_output = create_normalize_ops(post_output, config);
     OPENVINO_ASSERT(post_normalize_output != nullptr);
 
