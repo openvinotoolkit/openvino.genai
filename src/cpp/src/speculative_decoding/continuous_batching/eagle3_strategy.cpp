@@ -8,6 +8,7 @@
 #include "continuous_batching/pipeline_base.hpp"
 #include "eagle3_strategy.hpp"
 #include "openvino/pass/pa_kv_reorder_fusion.hpp"
+#include "speculative_decoding/continuous_batching/eagle3_draft_pipeline.hpp"
 #include "speculative_decoding/eagle3_model_transforms.hpp"
 
 namespace ov::genai {
