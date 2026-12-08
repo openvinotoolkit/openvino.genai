@@ -320,7 +320,6 @@ def test_dynamic_whisper_stateful_generation_compare_with_cpu(model_descr, sampl
 @pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
 def test_dynamic_whisper_stateful_pipeline_from_blob(model_descr, sample_from_dataset, tmp_path):
-
     model_id, model_path = load_and_save_whisper_model(model_descr, stateful=True)
 
     cpu_pipe = ov_genai.WhisperPipeline(model_path, "CPU")
