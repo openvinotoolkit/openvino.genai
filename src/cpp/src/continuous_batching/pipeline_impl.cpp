@@ -243,6 +243,15 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
             ", got use_cache_eviction=", normalized_config.use_cache_eviction,
             ", use_sparse_attention=", normalized_config.use_sparse_attention);
     }
+    // The last dimension of the "logits" output is the vocabulary size the sampler indexes into.
+    // Keep it to validate requested logprob token ids before enqueueing.
+    const auto logits_pshape = model->output("logits").get_partial_shape();
+    if (logits_pshape.rank().is_static()) {
+        const auto& vocab_dim = logits_pshape[logits_pshape.rank().get_length() - 1];
+        if (vocab_dim.is_static()) {
+            m_vocab_size = static_cast<size_t>(vocab_dim.get_length());
+        }
+    }
 
     bool can_use_partial_preemption = true;
     if (execution_device.find("GPU") != std::string::npos && !normalized_config.dynamic_split_fuse) {
@@ -360,6 +369,21 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
                     "Beam search is not supported for this model because it has suppressed token ids");
+    if (!sampling_params_copy.logprob_token_ids.empty()) {
+        // A per-request config does not carry the pipeline's assistant settings, so validate() cannot
+        // reject speculative decoding here; enqueueing would fail in the step() error handler for every
+        // running request.
+        OPENVINO_ASSERT(supports_requested_token_logprobs(sampling_params_copy),
+                        "logprob_token_ids is not supported with speculative decoding");
+        // Reject out-of-range requested logprob token ids before enqueueing: an id that fails only in the
+        // sampler during step() would be treated as a pipeline failure and poison every running request.
+        OPENVINO_ASSERT(m_vocab_size > 0,
+                        "logprob_token_ids requires a model with a static vocabulary dimension");
+        for (const auto token_id : sampling_params_copy.logprob_token_ids) {
+            OPENVINO_ASSERT(token_id >= 0 && static_cast<size_t>(token_id) < m_vocab_size,
+                            "logprob_token_id is out of vocabulary range: ", token_id);
+        }
+    }
     size_t prompt_len;
     if (input_ids.get_shape().size() > 1) {
         prompt_len = input_ids.get_shape()[1];
@@ -1307,6 +1331,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         result.m_generation_ids.resize(num_outputs);
         result.m_scores.resize(num_outputs);
         result.m_finish_reasons.resize(num_outputs, GenerationFinishReason::NONE);
+        result.m_requested_token_logprobs.resize(num_outputs);
         result.m_status = request->get_generation_stream()->get_status();
 
         // Always collect intermediate hidden states when model outputs them.
@@ -1325,6 +1350,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
             std::copy(generated_ids.begin(), generated_ids.end(), std::back_inserter(result.m_generation_ids[i]));
             result.m_scores[i] = score;
             result.m_finish_reasons[i] = sequence->get_finish_reason();
+            result.m_requested_token_logprobs[i] = sequence->get_requested_token_logprobs();
             if (result.m_finish_reasons[i] == GenerationFinishReason::NONE && request->handle_stopped()) {
                 result.m_finish_reasons[i] = request->get_generation_stream()->get_finish_reason();
             }
@@ -1431,6 +1457,19 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
         m_sampler->clear_request_info(request->get_request_id());
     }
     m_requests.clear();
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::rollback_awaiting_requests() {
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    for (const auto& sequence_group : m_awaiting_requests) {
+        for (const auto& sequence : sequence_group->get_sequences()) {
+            if (m_scheduler->has_block_table(sequence->get_id())) {
+                m_scheduler->free_sequence(sequence->get_id());
+            }
+        }
+        m_sampler->clear_request_info(sequence_group->get_request_id());
+    }
+    m_awaiting_requests.clear();
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_throw_if_failed() const {
