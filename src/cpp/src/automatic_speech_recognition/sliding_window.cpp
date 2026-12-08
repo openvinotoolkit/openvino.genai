@@ -28,13 +28,13 @@ size_t saturating_add(size_t a, size_t b) {
 size_t apply_sliding_window_drop(std::vector<float>& audio_accum,
                                   size_t already_inferred_samples,
                                   size_t chunk_size_samples,
-                                  size_t window_chunk_num,
+                                  size_t window_max_chunk_num,
                                   size_t window_rollback_chunk_num) {
-    if (window_chunk_num == 0) {
+    if (window_max_chunk_num == 0) {
         return 0;
     }
 
-    const size_t window_samples = saturating_mul(window_chunk_num, chunk_size_samples);
+    const size_t window_samples = saturating_mul(window_max_chunk_num, chunk_size_samples);
     if (audio_accum.size() <= window_samples) {
         return 0;
     }

@@ -19,18 +19,20 @@ class ASRStreamingSessionImpl;
 
 /// Parameters of an ASRStreamingSession. Invalid values throw in the ASRStreamingSession constructor.
 struct OPENVINO_GENAI_EXPORTS ASRStreamingConfig {
-    /// Audio duration between two decode passes. Must be > 0.
+    /// Duration of new audio required before read() runs a decode pass, and the unit of the chunk counts below.
+    /// Must be > 0.
     float chunk_size_sec = 2.0f;
+    /// Re-decode models: maximum audio window decoded per pass, in chunks. 0 = unbounded. Must be 0 or greater than
+    /// both window_rollback_chunk_num and warmup_pass_num.
+    size_t window_max_chunk_num = 8;
+    /// Re-decode models: chunks of already decoded audio the window is trimmed back to when it exceeds
+    /// window_max_chunk_num.
+    size_t window_rollback_chunk_num = 2;
+    /// Re-decode models: the first warmup_pass_num decode passes never commit text; the pass right after also runs
+    /// prefix-free. Must be less than window_max_chunk_num when the latter is nonzero.
+    size_t warmup_pass_num = 1;
     /// Re-decode models: tokens at the tail of each pass treated as unstable and excluded from committed text.
-    size_t unfixed_token_num = 5;
-    /// Re-decode models: chunks of already decoded audio kept in the window for re-decoding.
-    size_t unfixed_chunk_num = 2;
-    /// Re-decode models: audio window bound in chunks. 0 = unbounded. Must be 0 or greater than both
-    /// unfixed_chunk_num and warmup_passes.
-    size_t window_chunk_num = 8;
-    /// Re-decode models: the first warmup_passes decode passes never commit text; the pass right after also runs
-    /// prefix-free. Must be less than window_chunk_num when the latter is nonzero.
-    size_t warmup_passes = 1;
+    size_t context_rollback_token_num = 5;
 };
 
 /// Result of one decode pass of an ASRStreamingSession.

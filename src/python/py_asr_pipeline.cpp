@@ -96,24 +96,27 @@ auto asr_streaming_config_docstring = R"(
 
     Parameters of an ASRStreamingSession.
 
-    :param chunk_size_sec: Audio duration between two decode passes. Must be > 0.
+    :param chunk_size_sec: Duration of new audio required before read() runs a decode pass, and the unit of the
+                           chunk counts below. Must be > 0.
     :type chunk_size_sec: float
 
-    :param unfixed_token_num: Re-decode models: tokens at the tail of each pass treated as unstable and excluded
-                              from committed text.
-    :type unfixed_token_num: int
+    :param window_max_chunk_num: Re-decode models: maximum audio window decoded per pass, in chunks.
+                                 0 = unbounded. Must be 0 or greater than both window_rollback_chunk_num and
+                                 warmup_pass_num.
+    :type window_max_chunk_num: int
 
-    :param unfixed_chunk_num: Re-decode models: chunks of already decoded audio kept in the window for re-decoding.
-    :type unfixed_chunk_num: int
+    :param window_rollback_chunk_num: Re-decode models: chunks of already decoded audio the window is trimmed back
+                                      to when it exceeds window_max_chunk_num.
+    :type window_rollback_chunk_num: int
 
-    :param window_chunk_num: Re-decode models: audio window bound in chunks. 0 = unbounded.
-                             Must be 0 or greater than both unfixed_chunk_num and warmup_passes.
-    :type window_chunk_num: int
+    :param warmup_pass_num: Re-decode models: the first warmup_pass_num decode passes never commit text; the pass
+                            right after also runs prefix-free. Must be less than window_max_chunk_num when the
+                            latter is nonzero.
+    :type warmup_pass_num: int
 
-    :param warmup_passes: Re-decode models: the first warmup_passes decode passes never commit text; the pass
-                          right after also runs prefix-free. Must be less than window_chunk_num when the
-                          latter is nonzero.
-    :type warmup_passes: int
+    :param context_rollback_token_num: Re-decode models: tokens at the tail of each pass treated as unstable and
+                                       excluded from committed text.
+    :type context_rollback_token_num: int
 )";
 
 auto asr_streaming_result_docstring = R"(
@@ -432,10 +435,10 @@ void init_asr_pipeline(py::module_& m) {
     py::class_<ASRStreamingConfig>(m, "ASRStreamingConfig", asr_streaming_config_docstring)
         .def(py::init<>())
         .def_readwrite("chunk_size_sec", &ASRStreamingConfig::chunk_size_sec)
-        .def_readwrite("unfixed_token_num", &ASRStreamingConfig::unfixed_token_num)
-        .def_readwrite("unfixed_chunk_num", &ASRStreamingConfig::unfixed_chunk_num)
-        .def_readwrite("window_chunk_num", &ASRStreamingConfig::window_chunk_num)
-        .def_readwrite("warmup_passes", &ASRStreamingConfig::warmup_passes);
+        .def_readwrite("window_max_chunk_num", &ASRStreamingConfig::window_max_chunk_num)
+        .def_readwrite("window_rollback_chunk_num", &ASRStreamingConfig::window_rollback_chunk_num)
+        .def_readwrite("warmup_pass_num", &ASRStreamingConfig::warmup_pass_num)
+        .def_readwrite("context_rollback_token_num", &ASRStreamingConfig::context_rollback_token_num);
 
     py::class_<ASRStreamingResult>(m, "ASRStreamingResult", asr_streaming_result_docstring)
         .def(py::init<>())

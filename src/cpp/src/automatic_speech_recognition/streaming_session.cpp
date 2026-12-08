@@ -18,11 +18,12 @@ namespace {
 constexpr size_t SAMPLE_RATE = 16000;
 
 void validate_streaming_config(const ASRStreamingConfig& config) {
-    OPENVINO_ASSERT(config.window_chunk_num == 0 || config.window_chunk_num > config.unfixed_chunk_num,
-                    "ASRStreamingConfig: window_chunk_num (",
-                    config.window_chunk_num,
-                    ") must be 0 (unbounded) or greater than unfixed_chunk_num (",
-                    config.unfixed_chunk_num,
+    OPENVINO_ASSERT(config.window_max_chunk_num == 0 ||
+                        config.window_max_chunk_num > config.window_rollback_chunk_num,
+                    "ASRStreamingConfig: window_max_chunk_num (",
+                    config.window_max_chunk_num,
+                    ") must be 0 (unbounded) or greater than window_rollback_chunk_num (",
+                    config.window_rollback_chunk_num,
                     ")");
 }
 

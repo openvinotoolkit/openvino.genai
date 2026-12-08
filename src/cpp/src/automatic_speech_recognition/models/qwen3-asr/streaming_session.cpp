@@ -33,23 +33,23 @@ Qwen3ASRStreamingSessionImpl::Qwen3ASRStreamingSessionImpl(Qwen3ASRPipelineBase*
       m_generation_config{generation_config},
       m_chunk_size_samples{static_cast<size_t>(streaming_config.chunk_size_sec *
                                                pipeline->m_feature_extractor.sampling_rate)} {
-    // The first warmup_passes decode passes never commit (see trim_rollback()), so the pass right after them is the
+    // The first warmup_pass_num decode passes never commit (see trim_rollback()), so the pass right after them is the
     // first with a chance to commit that whole warmup span -- its audio must still be fully in the window when that
     // pass runs, otherwise part of it is evicted (by apply_sliding_window_drop(), which runs before this pass's own
     // decode) before ever being committed, permanently losing it. Eviction first becomes possible at chunk count
-    // window_chunk_num + 1 (see apply_sliding_window_drop()), so window_chunk_num must be strictly greater than
-    // warmup_passes -- equal would let eviction first hit exactly the pass that needs the full span.
-    OPENVINO_ASSERT(streaming_config.window_chunk_num == 0 ||
-                        streaming_config.window_chunk_num > streaming_config.warmup_passes,
-                    "ASRStreamingConfig: window_chunk_num (",
-                    streaming_config.window_chunk_num,
-                    ") must be 0 (unbounded) or greater than warmup_passes (",
-                    streaming_config.warmup_passes,
+    // window_max_chunk_num + 1 (see apply_sliding_window_drop()), so window_max_chunk_num must be strictly
+    // greater than warmup_pass_num -- equal would let eviction first hit exactly the pass that needs the full span.
+    OPENVINO_ASSERT(streaming_config.window_max_chunk_num == 0 ||
+                        streaming_config.window_max_chunk_num > streaming_config.warmup_pass_num,
+                    "ASRStreamingConfig: window_max_chunk_num (",
+                    streaming_config.window_max_chunk_num,
+                    ") must be 0 (unbounded) or greater than warmup_pass_num (",
+                    streaming_config.warmup_pass_num,
                     ") for Qwen3-ASR streaming, so warmup audio cannot be evicted before it is ever committed.");
 }
 
 std::string Qwen3ASRStreamingSessionImpl::trim_rollback(const std::string& raw) const {
-    if (m_chunk_count < m_streaming_config.warmup_passes || raw.empty()) {
+    if (m_chunk_count < m_streaming_config.warmup_pass_num || raw.empty()) {
         return "";
     }
 
@@ -84,7 +84,7 @@ std::string Qwen3ASRStreamingSessionImpl::trim_rollback(const std::string& raw) 
         }
     }
 
-    size_t rollback = m_streaming_config.unfixed_token_num;
+    size_t rollback = m_streaming_config.context_rollback_token_num;
 
     // Increase rollback until the decoded prefix is free of replacement characters, but never trim
     // past min_keep_tokens (the end of the "<asr_text>" header, when present).
@@ -140,7 +140,7 @@ void Qwen3ASRStreamingSessionImpl::decode_current_accum(ASRPerfMetrics& perf_met
     // Once m_total_dropped_samples has advanced past that chunk's end, its audio is entirely gone
     // from the window, and the model can no longer be expected to reconcile a prefix built from it.
     //
-    // window_chunk_num == 0 means the audio window is itself unbounded, so nothing is ever dropped
+    // window_max_chunk_num == 0 means the audio window is itself unbounded, so nothing is ever dropped
     // (m_total_dropped_samples stays 0) and nothing is evicted here either -- matches the audio
     // window's own semantics.
     while (!m_commit_history.empty() &&
@@ -227,8 +227,8 @@ ASRStreamingResult Qwen3ASRStreamingSessionImpl::process(const std::vector<float
             m_total_dropped_samples += apply_sliding_window_drop(m_audio_accum,
                                                                  already_inferred_samples,
                                                                  m_chunk_size_samples,
-                                                                 m_streaming_config.window_chunk_num,
-                                                                 m_streaming_config.unfixed_chunk_num);
+                                                                 m_streaming_config.window_max_chunk_num,
+                                                                 m_streaming_config.window_rollback_chunk_num);
             decode_current_accum(perf_metrics);
         } catch (...) {
             m_audio_accum = std::move(saved_audio_accum);
