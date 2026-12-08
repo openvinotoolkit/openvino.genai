@@ -157,6 +157,27 @@ def test_stop_string_at_start_of_generation(model_facebook_opt_125m: OVConverted
 
 
 @pytest.mark.parametrize(
+    "include_stop_str_in_output,expected_text",
+    [(True, " is"), (False, "")],
+    ids=["include_to_output", "exclude_from_output"],
+)
+@pytest.mark.parametrize("pipeline_type", MAIN_PIPELINE_TYPES)
+def test_stop_string_before_longest_stop_string_length(
+    model_facebook_opt_125m: OVConvertedModelSchema, include_stop_str_in_output: bool, expected_text: str, pipeline_type
+):
+    # The generation starts with " is", and max_new_tokens ends it before it is as long as the encoded long stop string.
+    prompts = ["OpenVINO is a toolkit. OpenVINO is a toolkit. OpenVINO is a toolkit. OpenVINO"]
+    generation_config = GenerationConfig(
+        max_new_tokens=3,
+        stop_strings={"is", "software toolkit developed by"},
+        include_stop_str_in_output=include_stop_str_in_output,
+    )
+    results = run_ov_pipeline(model_facebook_opt_125m.models_path, prompts, generation_config, pipeline_type)
+
+    assert results[0].m_generation_ids == [expected_text]
+
+
+@pytest.mark.parametrize(
     "generation_config",
     [
         {
