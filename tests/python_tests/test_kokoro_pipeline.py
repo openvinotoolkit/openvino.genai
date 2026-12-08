@@ -335,7 +335,7 @@ class TestKokoroPipeline:
             "Waveforms should match when kwargs produce the same effective request config "
             "as an explicitly pre-updated generation_config"
         )
-        
+
     def test_set_generation_config_rejects_invalid_config(self, tiny_kokoro_ov_path: Path):
         pipe = ov_genai.Text2SpeechPipeline(str(tiny_kokoro_ov_path), "CPU")
         config = pipe.get_generation_config()
