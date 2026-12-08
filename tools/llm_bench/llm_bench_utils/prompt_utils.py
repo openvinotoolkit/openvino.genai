@@ -83,7 +83,7 @@ def get_text_prompt(args):
     if args.get("dataset"):
         return [sample["prompt"] for sample in get_dataset_samples(args)]
     text_list = []
-    output_data_list, is_json_data, sources = get_param_from_file(args, 'prompt', with_sources=True)
+    output_data_list, is_json_data, sources = get_param_from_file(args, "prompt", with_sources=True)
     if is_json_data is True:
         if args.get("task") == "text_to_speech":
             text_list.extend(_get_text_to_speech_prompts_from_json(output_data_list, sources))
