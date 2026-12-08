@@ -19,6 +19,7 @@
 #include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
+#include "speculative_decoding/continuous_batching/mtp_draft_pipeline.hpp"
 #include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
 #include "utils.hpp"
 

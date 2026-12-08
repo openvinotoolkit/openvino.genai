@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <optional>
@@ -281,6 +282,26 @@ TEST_P(TestSpeculationHookStoppedRequest, stopped_in_window_step_gets_no_report_
     EXPECT_EQ(hook->events, Events({"propose 0 2"}));
     EXPECT_EQ(generated_ids(request), TokenIds({PREDICTED_TOKEN, PREDICTED_TOKEN}));
     EXPECT_EQ(pipeline.handle(0)->get_status(), expected_status());
+}
+
+TEST_P(TestSpeculationHookStoppedRequest, skipped_request_keeps_forward_index_of_the_next) {
+    StoppingInstance pipeline(hook);
+    pipeline.add_test_request(0, {1}, make_config(8));
+    pipeline.add_test_request(1, {2}, make_config(8));
+    pipeline.end_at_checkpoint_commit(0, GetParam());
+
+    pipeline.step();
+
+    // Request 0 still ran first in the forward, so request 1 keeps index 1 into block_indices_begins.
+    ASSERT_EQ(hook->step_results.size(), 1);
+    EXPECT_EQ(hook->step_results.front().forward_index, 1);
+    const auto reports_request = [this](const std::string& prefix) {
+        return std::count_if(hook->lifecycle.begin(), hook->lifecycle.end(), [&prefix](const std::string& event) {
+            return event.rfind(prefix, 0) == 0;
+        });
+    };
+    EXPECT_EQ(reports_request("step_result 0 "), 0);
+    EXPECT_EQ(reports_request("step_result 1 "), 1);
 }
 
 INSTANTIATE_TEST_SUITE_P(StopOrCancel,

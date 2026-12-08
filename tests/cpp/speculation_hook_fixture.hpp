@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "continuous_batching/cache/cache_orchestrator.hpp"
@@ -193,9 +194,8 @@ protected:
             scheduler_config.max_num_batched_tokens = max_num_batched_tokens;
             scheduler_config.max_num_seqs = 4;
             scheduler_config.enable_prefix_caching = enable_prefix_caching;
-            m_scheduler =
-                std::make_shared<ov::genai::ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, 4, 1),
-                                                                         scheduler_config);
+            m_orchestrator = init_cache_orchestrator(scheduler_config, 4, 1);
+            m_scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(m_orchestrator, scheduler_config);
             m_sampler = std::make_shared<ov::genai::Sampler>();
             m_is_validation_mode_enabled = true;
             // add_request() copies the default stop tokens, and the default eos -1 is not a valid one.
@@ -278,9 +278,23 @@ protected:
             return m_requests;
         }
 
+        using ContinuousBatchingImpl::_release_failed_requests;
         using ContinuousBatchingImpl::drop_requests;
 
+        // An active scratch lease makes free_sequence() throw, which a test cannot cause otherwise.
+        void lease_scratch_block(uint64_t sequence_id) {
+            auto& block_manager = m_orchestrator->get_block_manager(ov::genai::CacheType::KV_CACHE);
+            std::ignore = block_manager.reserve_temporary_blocks(sequence_id, 1);
+        }
+
+        // Frees a sequence whose free failed under a lease, so the block manager does not report a leak.
+        void release_leased_sequence(uint64_t sequence_id) {
+            m_orchestrator->get_block_manager(ov::genai::CacheType::KV_CACHE).release_temporary_blocks(sequence_id);
+            m_scheduler->free_sequence(sequence_id);
+        }
+
     private:
+        std::shared_ptr<ov::genai::CacheOrchestrator> m_orchestrator;
         std::map<uint64_t, GenerationHandle> m_handles;
     };
 

@@ -160,6 +160,51 @@ INSTANTIATE_TEST_SUITE_P(StopOrCancel,
                              return info.param == HandleEnding::STOP ? "stop" : "cancel";
                          });
 
+enum class FailedRequestPath { DROP, RELEASE };
+
+class TestSpeculationHookLifecycleFailedFree : public TestSpeculationHookLifecycle,
+                                               public testing::WithParamInterface<FailedRequestPath> {};
+
+TEST_P(TestSpeculationHookLifecycleFailedFree, failed_free_still_removes_every_request_once) {
+    {
+        PipelineTestInstance pipeline(hook);
+        pipeline.queue_request(0, {1}, make_config(8));
+        pipeline.queue_request(1, {2}, make_config(8));
+        pipeline.step();
+        const std::vector<SequenceGroup::Ptr> requests = pipeline.running();
+        ASSERT_EQ(requests.size(), 2);
+        const uint64_t leased_sequence = requests.front()->get_sequences().front()->get_id();
+        pipeline.lease_scratch_block(leased_sequence);
+
+        if (GetParam() == FailedRequestPath::DROP) {
+            // drop_requests() fails the pipeline with the free error after every request is ended.
+            EXPECT_NO_THROW(pipeline.drop_requests());
+            EXPECT_THAT([&pipeline] { pipeline.step(); },
+                        ThrowsMessage<ov::Exception>(HasSubstr("while a cache scratch lease is active")));
+        } else {
+            const auto release = [&pipeline, &requests] {
+                pipeline._release_failed_requests(requests);
+            };
+            EXPECT_THAT(release,
+                        ThrowsMessage<ov::Exception>(HasSubstr("while a cache scratch lease is active")));
+        }
+
+        EXPECT_EQ(count_prefix(hook->lifecycle, removed(0, GenerationStatus::FAILED)), 1);
+        EXPECT_EQ(count_prefix(hook->lifecycle, removed(1, GenerationStatus::FAILED)), 1);
+        EXPECT_TRUE(pipeline.running().empty());
+        pipeline.release_leased_sequence(leased_sequence);
+    }
+    EXPECT_EQ(count_prefix(hook->lifecycle, "removed 0 "), 1);
+    EXPECT_EQ(count_prefix(hook->lifecycle, "removed 1 "), 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(DropOrRelease,
+                         TestSpeculationHookLifecycleFailedFree,
+                         testing::Values(FailedRequestPath::DROP, FailedRequestPath::RELEASE),
+                         [](const testing::TestParamInfo<FailedRequestPath>& info) {
+                             return info.param == FailedRequestPath::DROP ? "drop" : "release";
+                         });
+
 TEST_F(TestSpeculationHookLifecycle, added_request_rewinds_restored_prefix_to_hook_answer) {
     const std::vector<int64_t> rows(8, PREDICTED_TOKEN);
     PipelineTestInstance pipeline(hook, rows, 8, true);

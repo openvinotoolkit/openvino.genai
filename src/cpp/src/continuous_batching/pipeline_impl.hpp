@@ -197,7 +197,7 @@ protected:
                                                             std::vector<IStepHook::RequestOutcome> outcomes,
                                                             SamplerOutput& sampler_output);
 
-    /// Frees the blocks of a failed request and ends its step state. Keeps the first error and logs each one.
+    /// Frees the blocks of a failed request and ends it in both hooks. Keeps the first error and logs each one.
     void _end_failed_request(const SequenceGroup::Ptr& request, const char* action, std::exception_ptr& first_error);
 
     /// Frees and removes the requests a step hook failed in this step, then rethrows the first cleanup error.

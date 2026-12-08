@@ -9,6 +9,7 @@
 
 #include "continuous_batching/paged_attention_transformations.hpp"
 #include "logger.hpp"
+#include "speculative_decoding/continuous_batching/mtp_draft_pipeline.hpp"
 #include "speculative_decoding/mtp_model_transforms.hpp"
 #include "utils.hpp"
 
