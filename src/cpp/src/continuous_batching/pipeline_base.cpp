@@ -425,8 +425,22 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
             PerfMetrics::emplace_duration(vlm_perf_metrics[0].vlm_raw_metrics.audio_encoding_durations, audio_encoding_start);
         }
 
-        auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-            m_inputs_embedder->normalize_prompt(prompt, m_image_id, m_video_id, m_audio_id, encoded_images, encoded_videos, encoded_audios);
+        NormalizedPrompt normalized_prompt;
+        if (encoded_images.empty() && encoded_videos.empty() && encoded_audios.empty()) {
+            normalized_prompt = normalize_text_only_prompt(prompt);
+        } else {
+            normalized_prompt = m_inputs_embedder->normalize_prompt(prompt,
+                                                                    m_image_id,
+                                                                    m_video_id,
+                                                                    m_audio_id,
+                                                                    encoded_images,
+                                                                    encoded_videos,
+                                                                    encoded_audios);
+        }
+        const auto& unified_prompt = normalized_prompt.unified_prompt;
+        const auto& image_sequence = normalized_prompt.images_sequence;
+        const auto& video_sequence = normalized_prompt.videos_sequence;
+        const auto& audio_sequence = normalized_prompt.audios_sequence;
 
         m_history.push_back({{"role", "user"}, {"content", unified_prompt}});
         m_history_image_ids.insert(m_history_image_ids.end(), image_sequence.begin(), image_sequence.end());
@@ -492,8 +506,22 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
                 PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.audio_encoding_durations, audio_encoding_start);
             }
 
-            auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-                m_inputs_embedder->normalize_prompt(prompt, m_image_id, m_video_id, m_audio_id, encoded_images, encoded_videos, encoded_audios);
+            NormalizedPrompt normalized_prompt;
+            if (encoded_images.empty() && encoded_videos.empty() && encoded_audios.empty()) {
+                normalized_prompt = normalize_text_only_prompt(prompt);
+            } else {
+                normalized_prompt = m_inputs_embedder->normalize_prompt(prompt,
+                                                                        m_image_id,
+                                                                        m_video_id,
+                                                                        m_audio_id,
+                                                                        encoded_images,
+                                                                        encoded_videos,
+                                                                        encoded_audios);
+            }
+            const auto& unified_prompt = normalized_prompt.unified_prompt;
+            const auto& image_sequence = normalized_prompt.images_sequence;
+            const auto& video_sequence = normalized_prompt.videos_sequence;
+            const auto& audio_sequence = normalized_prompt.audios_sequence;
 
             m_inputs_embedder->set_prompt_formatting(
                 sampling_params[i].apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
@@ -934,8 +962,22 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
             PerfMetrics::emplace_duration(metrics.vlm_raw_metrics.audio_encoding_durations, audio_encoding_start);
         }
 
-        const auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-            m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
+        NormalizedPrompt normalized_prompt;
+        if (encoded_images.empty() && encoded_videos.empty() && encoded_audios.empty()) {
+            normalized_prompt = normalize_text_only_prompt(prompt);
+        } else {
+            normalized_prompt = m_inputs_embedder->normalize_prompt(prompt,
+                                                                    0,
+                                                                    0,
+                                                                    0,
+                                                                    encoded_images,
+                                                                    encoded_videos,
+                                                                    encoded_audios);
+        }
+        const auto& unified_prompt = normalized_prompt.unified_prompt;
+        const auto& image_sequence = normalized_prompt.images_sequence;
+        const auto& video_sequence = normalized_prompt.videos_sequence;
+        const auto& audio_sequence = normalized_prompt.audios_sequence;
         const bool capture_prompt_ids = sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation();
         const size_t cache_size_before =
             capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;

@@ -1545,6 +1545,24 @@ std::pair<ov::Tensor, int64_t> InputsEmbedderQwen2VL::create_position_ids(
     size_t batch_size = input_ids_tensor.get_shape().at(0);
     size_t seq_len = input_ids_tensor.get_shape().at(1);
 
+    if (reordered_vision_grid_thw.empty()) {
+        // Text-only prompt: media markers in it are literal user text. Sequential positions on all
+        // three axes and no rope delta match the all-text layout below, without scanning for
+        // vision_start tokens that have no vision grid to consume.
+        ov::Tensor position_ids{ov::element::i64, {3, batch_size, seq_len}};
+        int64_t* pos_data = position_ids.data<int64_t>();
+        const size_t axis_stride = batch_size * seq_len;
+        for (size_t batch = 0; batch < batch_size; ++batch) {
+            for (size_t pos = 0; pos < seq_len; ++pos) {
+                const int64_t position = static_cast<int64_t>(pos);
+                pos_data[batch * seq_len + pos] = position;
+                pos_data[axis_stride + batch * seq_len + pos] = position;
+                pos_data[2 * axis_stride + batch * seq_len + pos] = position;
+            }
+        }
+        return {position_ids, 0};
+    }
+
     std::vector<size_t> vision_start_indices;
     for (size_t i = 0; i < seq_len; ++i) {
         if (input_ids[i] == vision_start_token_id) {
