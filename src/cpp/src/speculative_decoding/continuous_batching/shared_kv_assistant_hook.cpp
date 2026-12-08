@@ -511,6 +511,7 @@ SpeculativeDecodingMetrics ContinuousBatchingPipeline::SharedKvAssistantHook::ge
 
 void ContinuousBatchingPipeline::SharedKvAssistantHook::reset_perf_metrics() {
     m_perf_metrics = SDPerModelsPerfMetrics();
+    m_metrics.drop_finished_requests();
 }
 
 double ContinuousBatchingPipeline::SharedKvAssistantHook::draft_microseconds() const {

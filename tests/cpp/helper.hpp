@@ -6,8 +6,10 @@
 #include <gtest/gtest.h>
 
 #include <exception>
+#include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <typeinfo>
 #include <vector>
@@ -58,3 +60,32 @@ inline void expect_ov_failure_mentioning(const std::exception_ptr& failure, cons
         FAIL() << "Expected an ov::Exception";
     }
 }
+
+// Sets OPENVINO_LOG_LEVEL for one test and restores the previous value, even when the test throws.
+class ScopedLogLevel {
+public:
+    explicit ScopedLogLevel(const char* value) {
+        if (const char* previous = std::getenv("OPENVINO_LOG_LEVEL")) {
+            m_previous = previous;
+        }
+        set(value);
+    }
+    ~ScopedLogLevel() {
+        set(m_previous ? m_previous->c_str() : nullptr);
+    }
+
+private:
+    static void set(const char* value) {
+#ifdef _WIN32
+        _putenv_s("OPENVINO_LOG_LEVEL", value ? value : "");
+#else
+        if (value) {
+            setenv("OPENVINO_LOG_LEVEL", value, 1);
+        } else {
+            unsetenv("OPENVINO_LOG_LEVEL");
+        }
+#endif
+    }
+
+    std::optional<std::string> m_previous;
+};
