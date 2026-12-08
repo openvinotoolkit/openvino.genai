@@ -11,6 +11,7 @@
 
 #include "sequence_group.hpp"
 #include "speculative_decoding/continuous_batching/dflash_candidate_selector.hpp"
+#include "speculative_decoding/continuous_batching/dflash_draft_pipeline.hpp"
 #include "utils.hpp"
 #include "visual_language/inputs_embedder.hpp"
 

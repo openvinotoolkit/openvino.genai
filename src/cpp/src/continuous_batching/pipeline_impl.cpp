@@ -1793,30 +1793,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
     // A throwing after_remove_request must not skip clear_request_info, or a sampler context keeps a reference
     // to the destroyed step state. The error fails the pipeline after cleanup instead.
     const auto end_request = [this, &first_error](const SequenceGroup::Ptr& request) {
-        try {
-            for (const auto& sequence : request->get_sequences()) {
-                if (m_scheduler->has_block_table(sequence->get_id())) {
-                    m_scheduler->free_sequence(sequence->get_id());
-                }
-            }
-            _end_speculation_request(request, GenerationStatus::FAILED);
-            _end_step_state(request, GenerationStatus::FAILED);
-        } catch (...) {
-            if (!first_error) {
-                first_error = std::current_exception();
-            }
-            std::string message;
-            try {
-                throw;
-            } catch (const std::exception& error) {
-                message = error.what();
-            } catch (...) {
-                message = "unknown exception";
-            }
-            GENAI_WARN("Request %lu failed while being dropped: %s",
-                       static_cast<unsigned long>(request->get_request_id()),
-                       message.c_str());
-        }
+        _end_failed_request(request, "dropped", first_error);
     };
     for (const std::shared_ptr<ov::genai::SequenceGroup> request : m_requests) {
         end_request(request);
@@ -1882,19 +1859,12 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_speculation_reques
     }
 }
 
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_failed_requests(
-    const std::vector<SequenceGroup::Ptr>& failed) {
-    std::exception_ptr first_error;
-    for (const auto& request : failed) {
-        // A throwing hook must not skip clear_request_info or the other requests; step() fails the pipeline after.
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_failed_request(const SequenceGroup::Ptr& request,
+                                                                             const char* action,
+                                                                             std::exception_ptr& first_error) {
+    const auto guarded = [&request, action, &first_error](const auto& stage) {
         try {
-            for (const auto& sequence : request->get_sequences()) {
-                if (m_scheduler->has_block_table(sequence->get_id())) {
-                    m_scheduler->free_sequence(sequence->get_id());
-                }
-            }
-            _end_speculation_request(request, GenerationStatus::FAILED);
-            _end_step_state(request, GenerationStatus::FAILED);
+            stage();
         } catch (...) {
             if (!first_error) {
                 first_error = std::current_exception();
@@ -1907,10 +1877,34 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_failed_request
             } catch (...) {
                 message = "unknown exception";
             }
-            GENAI_WARN("Request %lu failed while being released: %s",
+            GENAI_WARN("Request %lu failed while being %s: %s",
                        static_cast<unsigned long>(request->get_request_id()),
+                       action,
                        message.c_str());
         }
+    };
+    // Separate stages, so a failed free_sequence still ends the request in both hooks.
+    guarded([this, &request] {
+        for (const auto& sequence : request->get_sequences()) {
+            if (m_scheduler->has_block_table(sequence->get_id())) {
+                m_scheduler->free_sequence(sequence->get_id());
+            }
+        }
+    });
+    guarded([this, &request] {
+        _end_speculation_request(request, GenerationStatus::FAILED);
+    });
+    guarded([this, &request] {
+        _end_step_state(request, GenerationStatus::FAILED);
+    });
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_failed_requests(
+    const std::vector<SequenceGroup::Ptr>& failed) {
+    std::exception_ptr first_error;
+    for (const auto& request : failed) {
+        // A throwing hook must not skip clear_request_info or the other requests; step() fails the pipeline after.
+        _end_failed_request(request, "released", first_error);
         m_sampler->clear_request_info(request->get_request_id());
         m_requests.erase(std::remove(m_requests.begin(), m_requests.end(), request), m_requests.end());
     }

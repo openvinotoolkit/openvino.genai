@@ -46,6 +46,7 @@
 #include "sequence_group.hpp"
 #include "speculative_decoding/continuous_batching/dflash_candidate_lattice.hpp"
 #include "speculative_decoding/continuous_batching/dflash_candidate_selector.hpp"
+#include "speculative_decoding/continuous_batching/dflash_draft_pipeline.hpp"
 #include "speculative_decoding/continuous_batching/dflash_strategy.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 #include "speculative_decoding/dflash_model_transforms.hpp"

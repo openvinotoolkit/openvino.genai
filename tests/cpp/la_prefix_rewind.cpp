@@ -11,10 +11,13 @@
 #include <vector>
 
 #include "continuous_batching/cache/cache_orchestrator.hpp"
+#include "continuous_batching/cache/hidden_state_cache.hpp"
 #include "helper.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/floor_mod.hpp"
 #include "openvino/op/one_hot.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "speculation_hook_fixture.hpp"
 
@@ -56,6 +59,24 @@ std::shared_ptr<ov::Node> make_position_logits(const std::shared_ptr<ov::op::v0:
     return logits;
 }
 
+// Hidden row i holds position_ids[i], so a test can tell which position each accumulated row came from.
+std::shared_ptr<ov::Node> make_position_rows(const std::shared_ptr<ov::op::v0::Parameter>& position_ids,
+                                             const std::string& name) {
+    const auto positions = std::make_shared<ov::op::v0::Convert>(position_ids, ov::element::f32);
+    auto rows = std::make_shared<ov::op::v1::Reshape>(
+        positions, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {-1, 1, 1}), false);
+    rows->output(0).get_tensor().set_names({name});
+    return rows;
+}
+
+std::vector<float> accumulated_rows(const SequenceGroup::Ptr& request) {
+    std::vector<float> values;
+    for (const ov::Tensor& row : request->get_sequences().front()->get_all_intermediate_hidden_states()) {
+        values.push_back(row.data<const float>()[0]);
+    }
+    return values;
+}
+
 }  // namespace
 
 class TestLaPrefixRewind : public testing::Test, public ContinuousBatchingPipeline {
@@ -63,7 +84,11 @@ protected:
     // A core main in validation mode with prefix caching, on a hybrid KV and linear-attention cache or on KV alone.
     class MainInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
     public:
-        MainInstance(const std::shared_ptr<ISpeculationHook>& hook, bool linear_attention, bool prefix_caching) {
+        // omni_outputs adds the hidden-state outputs and prefix cache that a return_omni_outputs request reads.
+        MainInstance(const std::shared_ptr<ISpeculationHook>& hook,
+                     bool linear_attention,
+                     bool prefix_caching,
+                     bool omni_outputs = false) {
             SchedulerConfig config;
             config.num_kv_blocks = 32;
             config.num_linear_attention_blocks = 32;
@@ -114,8 +139,18 @@ protected:
                 add_input("linear_attention_cache_interval", ov::element::i32, ov::PartialShape::dynamic(1));
             }
             outputs.push_back(make_position_logits(position_ids));
+            if (omni_outputs) {
+                outputs.push_back(make_position_rows(position_ids, "hidden_states"));
+                outputs.push_back(make_position_rows(position_ids, "intermediate_hidden_states"));
+            }
             const auto model = std::make_shared<ov::Model>(outputs, parameters);
             m_model_runner = std::make_shared<ModelRunner>(core.compile_model(model, "CPU").create_infer_request(), 4, 1);
+            if (omni_outputs) {
+                _install_hidden_state_export_policy();
+                m_hidden_state_cache = std::make_unique<HiddenStateCache>([] {
+                    return size_t{128};
+                });
+            }
             set_speculation_hook(hook);
         }
 
@@ -262,3 +297,58 @@ TEST_F(TestLaPrefixRewind, allocation_failure_in_the_restore_fails_only_that_req
     // The pipeline still runs new requests.
     EXPECT_EQ(generate(*pipeline, 3), cold_tokens);
 }
+
+class TestLaPrefixRewindOmniOutputs : public TestLaPrefixRewind, public testing::WithParamInterface<bool> {
+protected:
+    static GenerationConfig omni_config() {
+        GenerationConfig config = make_rewind_config();
+        config.return_omni_outputs = true;
+        return config;
+    }
+
+    // The accumulated rows of PROMPT on a main without prefix caching.
+    std::vector<float> uncached_rows() {
+        const auto plain_hook = std::make_shared<FakeSpeculationHook>();
+        plain_hook->pads = false;
+        MainInstance pipeline(plain_hook, GetParam(), false, true);
+        GenerationHandle handle = pipeline.add_request(0, prompt_tensor(), omni_config());
+        const SequenceGroup::Ptr request = pipeline.request(0);
+        pipeline.run_to_end();
+        EXPECT_EQ(handle->get_status(), GenerationStatus::FINISHED);
+        return accumulated_rows(request);
+    }
+};
+
+TEST_P(TestLaPrefixRewindOmniOutputs, rewound_request_recomputes_every_row_past_the_new_prefix) {
+    hook->pads = false;
+    MainInstance pipeline(hook, GetParam(), true, true);
+    GenerationHandle warm = pipeline.add_request(0, prompt_tensor(), omni_config());
+    pipeline.run_to_end();
+    ASSERT_EQ(warm->get_status(), GenerationStatus::FINISHED);
+    hook->rewind_to = HOOK_PREFIX;
+    GenerationHandle handle = pipeline.add_request(1, prompt_tensor(), omni_config());
+    const SequenceGroup::Ptr request = pipeline.request(1);
+    const size_t restored = request->get_num_processed_tokens();
+    ASSERT_GT(restored, HOOK_PREFIX);
+    ASSERT_EQ(accumulated_rows(request).size(), restored);
+
+    pipeline.pull();
+
+    // The rewind keeps the restored rows past the new prefix, and the prefill overwrites them by absolute position.
+    ASSERT_LE(request->get_num_processed_tokens(), HOOK_PREFIX);
+    EXPECT_EQ(accumulated_rows(request).size(), restored);
+    pipeline.run_to_end();
+    EXPECT_EQ(handle->get_status(), GenerationStatus::FINISHED);
+    const std::vector<float> rows = accumulated_rows(request);
+    for (size_t position = 0; position < rows.size(); ++position) {
+        EXPECT_EQ(rows[position], static_cast<float>(position)) << position;
+    }
+    EXPECT_EQ(rows, uncached_rows());
+}
+
+INSTANTIATE_TEST_SUITE_P(KvOnlyOrLinearAttention,
+                         TestLaPrefixRewindOmniOutputs,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "linear_attention" : "kv_only";
+                         });

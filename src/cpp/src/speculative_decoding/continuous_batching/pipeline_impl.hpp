@@ -235,8 +235,3 @@ private:
 };
 
 }  // namespace ov::genai
-
-// The strategy subclasses live in their own headers; including them here keeps every includer of this header working.
-#include "speculative_decoding/continuous_batching/dflash_draft_pipeline.hpp"
-#include "speculative_decoding/continuous_batching/eagle3_draft_pipeline.hpp"
-#include "speculative_decoding/continuous_batching/mtp_draft_pipeline.hpp"

@@ -227,8 +227,8 @@ protected:
             scheduler_config.max_num_batched_tokens = max_num_batched_tokens;
             scheduler_config.max_num_seqs = 4;
             scheduler_config.enable_prefix_caching = enable_prefix_caching;
-            m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, 4, 1),
-                                                                        scheduler_config);
+            m_orchestrator = init_cache_orchestrator(scheduler_config, 4, 1);
+            m_scheduler = std::make_shared<ContinuousBatchingScheduler>(m_orchestrator, scheduler_config);
             m_sampler = std::make_shared<Sampler>();
             const auto request = ov::Core().compile_model(make_model(), "CPU").create_infer_request();
             m_model_runner = std::make_shared<ModelRunner>(request, 4, 1);
@@ -288,6 +288,18 @@ protected:
 
         bool has_block_table(uint64_t sequence_id) const {
             return m_scheduler->has_block_table(sequence_id);
+        }
+
+        // An active scratch lease makes free_sequence() throw, which a test cannot cause otherwise.
+        void lease_scratch_block(uint64_t sequence_id) {
+            auto& block_manager = m_orchestrator->get_block_manager(CacheType::KV_CACHE);
+            std::ignore = block_manager.reserve_temporary_blocks(sequence_id, 1);
+        }
+
+        // Frees a sequence whose free failed under a lease, so the block manager does not report a leak.
+        void release_leased_sequence(uint64_t sequence_id) {
+            m_orchestrator->get_block_manager(CacheType::KV_CACHE).release_temporary_blocks(sequence_id);
+            m_scheduler->free_sequence(sequence_id);
         }
 
         Sampler& sampler() {
@@ -351,6 +363,7 @@ protected:
             return std::make_shared<ov::Model>(ov::OutputVector{logits, column}, parameters);
         }
 
+        std::shared_ptr<CacheOrchestrator> m_orchestrator;
         std::exception_ptr m_pull_failure;
         std::vector<GenerationHandle> m_handles;
     };
@@ -771,6 +784,50 @@ TEST_F(CBStepHookRemoveRequestTest, failing_release_ends_every_failed_request) {
     }
     hook->remove_failures_by_tag.clear();
 }
+
+class CBStepHookFailedFreeTest : public CBStepHookTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(CBStepHookFailedFreeTest, failed_free_still_ends_every_step_state_once) {
+    const bool drop = GetParam();
+    PipelineTestInstance pipeline(hook);
+    pipeline.add(0, {1}, make_config(4), payload(1));
+    pipeline.add(1, {2}, make_config(4), payload(2));
+    pipeline.step();
+    const std::vector<SequenceGroup::Ptr> requests = pipeline.requests();
+    ASSERT_EQ(requests.size(), 2);
+    const uint64_t leased_sequence = requests.front()->get_sequences().front()->get_id();
+    pipeline.lease_scratch_block(leased_sequence);
+
+    if (drop) {
+        // drop_requests() fails the pipeline with the free error after every request is ended.
+        EXPECT_NO_THROW(pipeline.drop_requests());
+        expect_ov_failure_mentioning(capture_failure([&pipeline] {
+                                         pipeline.step();
+                                     }),
+                                     "while a cache scratch lease is active");
+    } else {
+        expect_ov_failure_mentioning(capture_failure([&pipeline, &requests] {
+                                         pipeline._release_failed_requests(requests);
+                                     }),
+                                     "while a cache scratch lease is active");
+    }
+
+    EXPECT_EQ(hook->remove_count(1), 1);
+    EXPECT_EQ(hook->remove_count(2), 1);
+    EXPECT_EQ(*hook->destroyed, 2);
+    EXPECT_TRUE(pipeline.requests().empty());
+    for (const uint64_t request_id : {0, 1}) {
+        EXPECT_THROW(pipeline.sampler().get_logit_processor(request_id), ov::Exception) << request_id;
+    }
+    pipeline.release_leased_sequence(leased_sequence);
+}
+
+INSTANTIATE_TEST_SUITE_P(DropOrRelease,
+                         CBStepHookFailedFreeTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "drop" : "release";
+                         });
 
 TEST_F(CBStepHookRemoveRequestTest, failing_discard_removes_request_and_fails_pipeline) {
     PipelineTestInstance pipeline(hook);
