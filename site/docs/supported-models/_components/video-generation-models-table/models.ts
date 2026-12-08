@@ -28,4 +28,11 @@ export const VIDEO_GENERATION_MODELS: VideoGenerationModelType[] = [
     loraSupport: false,
     links: ['https://huggingface.co/diffusers/LTX-2.3-Diffusers'],
   },
+  {
+    architecture: 'Wan2.2',
+    textToVideo: true,
+    imageToVideo: false,
+    loraSupport: false,
+    links: ['https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers'],
+  },
 ];

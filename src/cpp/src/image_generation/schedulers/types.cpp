@@ -61,6 +61,8 @@ void read_json_param(const nlohmann::json& data, const std::string& name, Schedu
             param = Scheduler::PNDM;
         else if (scheduler_type_str == "EulerAncestralDiscreteScheduler")
             param = Scheduler::EULER_ANCESTRAL_DISCRETE;
+        else if (scheduler_type_str == "UniPCMultistepScheduler")
+            param = Scheduler::UNIPC_MULTISTEP;
         else if (!scheduler_type_str.empty()) {
             OPENVINO_THROW("Unsupported value for 'scheduler' ", scheduler_type_str);
         }
@@ -141,6 +143,8 @@ std::ostream& operator<<(std::ostream& os, const ov::genai::Scheduler::Type& sch
         return os << "EulerAncestralScheduler";
     case ov::genai::Scheduler::Type::FLOW_MATCH_EULER_DISCRETE:
         return os << "FlowMatchEulerDiscreteScheduler";
+    case ov::genai::Scheduler::Type::UNIPC_MULTISTEP:
+        return os << "UniPCMultistepScheduler";
     case ov::genai::Scheduler::Type::AUTO:
         return os << "AutoScheduler";
     default:
