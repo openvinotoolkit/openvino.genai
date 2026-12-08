@@ -109,7 +109,7 @@ class Text2VideoEvaluator(BaseEvaluator):
         from importlib.resources import files
 
         data_path = files("whowhatbench.prompts").joinpath("text_to_video_prompts.json")
-        with open(data_path) as input_file:
+        with open(data_path, encoding="utf-8") as input_file:
             data = json.load(input_file)
 
         return data

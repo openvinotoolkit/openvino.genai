@@ -297,7 +297,7 @@ class ChatVisualTextEvaluator(TextEvaluator):
 
         data_path = custom_path or files("whowhatbench.prompts").joinpath(self.CHAT_PROMPTS_FILE)
         data = []
-        with open(data_path) as input_file:
+        with open(data_path, encoding="utf-8") as input_file:
             data = json.load(input_file)
 
         def_chat_inputs = []
