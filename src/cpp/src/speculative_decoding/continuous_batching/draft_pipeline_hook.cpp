@@ -161,7 +161,7 @@ void ContinuousBatchingPipeline::DraftPipelineHook::on_request_removed(uint64_t 
     release_draft_request(request_id);
     // A later request with the same id must not look ahead of its prefill.
     m_drafted.erase(request_id);
-    m_metrics.remove_request(static_cast<int64_t>(request_id));
+    m_metrics.finish_request(static_cast<int64_t>(request_id));
     m_step_counter.forget(request_id);
 }
 
@@ -327,6 +327,7 @@ SpeculativeDecodingMetrics ContinuousBatchingPipeline::DraftPipelineHook::get_me
 
 void ContinuousBatchingPipeline::DraftPipelineHook::reset_perf_metrics() {
     m_perf_metrics = SDPerModelsPerfMetrics();
+    m_metrics.drop_finished_requests();
     m_draft->reset_draft_perf_metrics();
 }
 

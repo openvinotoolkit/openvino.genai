@@ -242,7 +242,7 @@ bool ContinuousBatchingPipeline::SharedKvAssistantHook::needs_hidden_states() co
 void ContinuousBatchingPipeline::SharedKvAssistantHook::on_request_removed(uint64_t request_id, GenerationStatus) {
     m_hidden_rows.erase(request_id);
     m_step_counter.forget(request_id);
-    m_metrics.remove_request(static_cast<int64_t>(request_id));
+    m_metrics.finish_request(static_cast<int64_t>(request_id));
 }
 
 void ContinuousBatchingPipeline::SharedKvAssistantHook::on_pipeline_failed(std::exception_ptr) noexcept {

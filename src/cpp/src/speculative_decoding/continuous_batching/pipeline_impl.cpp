@@ -362,6 +362,29 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
     return {0, 0};
 }
 
+namespace {
+
+// A forward cut before the main tokens would sample from a prompt row, so they must fit in one forward with the rest
+// of the prompt.
+bool can_take_main_tokens_with_prompt(const SequenceGroup::Ptr& request,
+                                      const GeneratedSequences& candidates,
+                                      size_t max_num_batched_tokens) {
+    const size_t num_main_tokens = candidates.empty() ? 0 : candidates.begin()->second.token_ids.size();
+    const size_t prompt_len = request->get_prompt_len();
+    const size_t processed = std::min(request->get_num_processed_tokens(), prompt_len);
+    return prompt_len - processed + num_main_tokens <= max_num_batched_tokens;
+}
+
+// The last main token is not processed yet, as it is the input of the next main forward.
+bool has_main_pending_tokens(const SequenceGroup::Ptr& request, const GeneratedSequences& candidates) {
+    return std::any_of(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+        return request->get_prompt_len() + candidate.second.token_ids.size() >
+               candidate.second.num_processed_tokens + 1;
+    });
+}
+
+}  // namespace
+
 UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_fast_draft_request(
     const SequenceGroup::Ptr& request,
     const GeneratedSequences& candidates) {
@@ -370,7 +393,15 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     std::vector<Sequence::Ptr> running_sequences = request->get_running_sequences();
     OPENVINO_ASSERT(running_sequences.size() > 0);
     size_t min_generated_tokens, min_candidate_len;
-    if (running_sequences.front()->get_generated_len() == 0 && !request->get_num_tokens_to_validate()) {
+    const bool is_initial_sync =
+        running_sequences.front()->get_generated_len() == 0 && !request->get_num_tokens_to_validate();
+    // As in restore_hybrid_draft_prefix(), a pipeline without a scheduler has no batch limit to check.
+    if (is_initial_sync && m_scheduler &&
+        !can_take_main_tokens_with_prompt(request, candidates, m_scheduler->get_config().max_num_batched_tokens)) {
+        // The draft finishes the prompt alone and samples its own first token; the next sync checks it.
+        min_generated_tokens = 0;
+        min_candidate_len = 0;
+    } else if (is_initial_sync) {
         m_sampler->create_logit_processor(request_id, request->get_sampling_parameters(), request->get_prompt_ids());
         auto& logit_processor = m_sampler->get_logit_processor(request_id);
         result.inserted_tokens_cnt =
@@ -425,6 +456,10 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     }
 
     update_num_validated_tokens(request, result, -1);
+    if (result.removed_tokens_cnt > 0 && result.inserted_tokens_cnt > 1) {
+        // The last removed token was never processed, so the first inserted token takes its place in the next forward.
+        request->set_num_validated_tokens(result.inserted_tokens_cnt - 1);
+    }
     restore_hybrid_draft_prefix(request, running_sequences, num_processed_tokens);
 
     // Pause `draft_model` generation in two cases:
@@ -432,7 +467,7 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     // 2. `result.inserted_tokens_cnt == 0` when generation has already started but `main_model` does not insert a
     //    new token in the current step, so the candidates of `main_model` wait for validation. A recompute
     //    preemption rewinds the processed tokens of the draft request, so `main_model` tells whether generation
-    //    has started.
+    //    has started. When `main_model` has processed all its tokens, a kept draft token has nothing to wait for.
     // Start `draft_model` generation after the first `main_model` generation is finished. There are two scenarios:
     // 1. When `main_model` generates a new token, in which case `draft_model` naturally starts its generation.
     // 2. When `main_model` does not generate a new token, which usually happens when processing a portion of prompt (we can
@@ -442,7 +477,8 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     generated_len += result.inserted_tokens_cnt;
     const bool has_generation_started = generated_len != 0 || min_candidate_len != 0;
     request->pause_generation(generated_len >= max_new_tokens - 1 ||
-                              (has_generation_started && result.inserted_tokens_cnt == 0));
+                              (has_generation_started && result.inserted_tokens_cnt == 0 &&
+                               has_main_pending_tokens(request, candidates)));
     return result;
 }
 
