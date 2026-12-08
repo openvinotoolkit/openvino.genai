@@ -2232,7 +2232,9 @@ def test_qwen3_asr_generate_and_streaming_session_are_mutually_exclusive_on_pa(p
     indirect=True,
 )
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-def test_qwen3_asr_generate_and_streaming_session_are_mutually_exclusive_on_sdpa(pipelines_fixture, sample_from_dataset):
+def test_qwen3_asr_generate_and_streaming_session_are_mutually_exclusive_on_sdpa(
+    pipelines_fixture, sample_from_dataset
+):
     # Qwen3ASRVLMPipelineAdapter runs every decode (streaming or generate()) through one shared VLMPipeline, whose
     # request state is reset at the start of each call, so overlapping decodes must be rejected rather than run.
     _, genai_pipe, _, _ = pipelines_fixture
