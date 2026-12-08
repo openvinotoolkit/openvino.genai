@@ -56,7 +56,9 @@ bool is_same_device(const std::string& lhs, const std::string& rhs) {
     if (lhs == rhs) {
         return true;
     }
-    if (lhs.substr(0, lhs.find('.')) != rhs.substr(0, rhs.find('.'))) {
+    // Virtual devices such as MULTI:GPU.0 may not report ov::device::id, so only plain names are resolved.
+    const bool is_plain = lhs.find(':') == std::string::npos && rhs.find(':') == std::string::npos;
+    if (!is_plain || lhs.substr(0, lhs.find('.')) != rhs.substr(0, rhs.find('.'))) {
         return false;
     }
     const ov::Core& core = utils::singleton_core();
@@ -511,6 +513,10 @@ SpeculativeDecodingMetrics ContinuousBatchingPipeline::SharedKvAssistantHook::ge
 
 void ContinuousBatchingPipeline::SharedKvAssistantHook::reset_perf_metrics() {
     m_perf_metrics = SDPerModelsPerfMetrics();
+    m_metrics.drop_finished_requests();
+}
+
+void ContinuousBatchingPipeline::SharedKvAssistantHook::drop_finished_requests() {
     m_metrics.drop_finished_requests();
 }
 

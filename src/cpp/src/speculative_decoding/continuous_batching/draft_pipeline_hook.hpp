@@ -50,6 +50,8 @@ public:
     virtual SpeculativeDecodingMetrics get_metrics() const = 0;
     /// @brief Starts new per-generate draft metrics; the cumulative counters below keep running.
     virtual void reset_perf_metrics() = 0;
+    /// @brief Drops the per-request rows kept for the debug summary once it has printed.
+    virtual void drop_finished_requests() = 0;
     // Cumulative since construction; the forwarder diffs them around one main step.
     virtual double draft_microseconds() const = 0;
     virtual size_t generated_tokens() const = 0;
@@ -100,6 +102,7 @@ public:
     SDPerModelsPerfMetrics perf_metrics() const override;
     SpeculativeDecodingMetrics get_metrics() const override;
     void reset_perf_metrics() override;
+    void drop_finished_requests() override;
     double draft_microseconds() const override;
     size_t generated_tokens() const override;
 

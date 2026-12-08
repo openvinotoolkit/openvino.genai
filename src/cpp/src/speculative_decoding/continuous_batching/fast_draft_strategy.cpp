@@ -349,6 +349,7 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
     if (utils::env_setup_for_print_debug_info() && !m_main_pipeline->has_non_finished_requests()) {
         merged_sd_metrics().print(true);
         m_sd_metrics.clean_up();
+        m_draft_metrics->drop_finished_requests();
     }
 }
 
