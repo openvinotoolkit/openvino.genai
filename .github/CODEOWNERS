@@ -41,18 +41,18 @@
 
 
 /src/cpp/src/automatic_speech_recognition/ @as-suvorov
-/src/cpp/src/continuous_batching/ @apaniukov
-/src/cpp/src/gguf_utils/ @apaniukov
+/src/cpp/src/continuous_batching/ @as-suvorov
+/src/cpp/src/gguf_utils/ @as-suvorov
 /src/cpp/src/image_generation/ @likholat
 /src/cpp/src/llm/ @pavel-esir
 /src/cpp/src/lora/ @likholat
 /src/cpp/src/omni/ @sgonorov
 /src/cpp/src/prompt_lookup/ @sgonorov
 /src/cpp/src/rag/ @as-suvorov
-/src/cpp/src/sampling/ @apaniukov
+/src/cpp/src/sampling/ @as-suvorov
 /src/cpp/src/speculative_decoding/ @sbalandi
 /src/cpp/src/speech_generation/ @RyanMetcalfeInt8
-/src/cpp/src/tokenizer/ @apaniukov
+/src/cpp/src/tokenizer/ @pavel-esir
 /src/cpp/src/video_generation/ @likholat
 /src/cpp/src/visual_language/ @yatarkan
 /src/cpp/src/whisper/ @as-suvorov
