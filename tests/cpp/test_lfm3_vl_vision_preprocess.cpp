@@ -117,29 +117,36 @@ protected:
             std::filesystem::temp_directory_path() /
             ("genai-lfm3-vl-preprocess-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         ASSERT_TRUE(std::filesystem::create_directory(config_dir));
-        // CLIP mean / std, so that the normalization does not reduce to a power-of-two scale.
-        std::ofstream(config_dir / "preprocessor_config.json") << R"({
-            "patch_size": 2,
-            "temporal_patch_size": 2,
-            "merge_size": 2,
-            "min_pixels": 16,
-            "max_pixels": 1048576,
-            "image_mean": [0.48145466, 0.4578275, 0.40821073],
-            "image_std": [0.26862954, 0.26130258, 0.27577711]
-        })";
+        write_preprocessor_config(config_dir);
     }
 
     static void TearDownTestSuite() {
         std::filesystem::remove_all(config_dir);
     }
 
-    static std::unique_ptr<ov::genai::VisionEncoderLFM3VL> make_encoder(const char* vision_preprocess) {
+    // CLIP mean / std by default, so that the normalization does not reduce to a power-of-two scale.
+    static void write_preprocessor_config(const std::filesystem::path& dir,
+                                          const std::string& patch_size = "2",
+                                          const std::string& image_std = "[0.26862954, 0.26130258, 0.27577711]") {
+        std::ofstream(dir / "preprocessor_config.json") << R"({
+            "patch_size": )" << patch_size << R"(,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "min_pixels": 16,
+            "max_pixels": 1048576,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": )" << image_std << R"(
+        })";
+    }
+
+    static std::unique_ptr<ov::genai::VisionEncoderLFM3VL> make_encoder(const char* vision_preprocess,
+                                                                        const std::filesystem::path& dir = config_dir) {
         ScopedVisionPreprocessEnv env(vision_preprocess);
         const ov::genai::ModelsMap models{{"vision_embeddings", serialize_model(make_vision_model())}};
         // f32 keeps CPUs that default to bf16 from rounding the preprocessed values.
         return std::make_unique<ov::genai::VisionEncoderLFM3VL>(
             models,
-            config_dir,
+            dir,
             "CPU",
             ov::AnyMap{ov::hint::inference_precision(ov::element::f32)});
     }
@@ -244,6 +251,33 @@ TEST_F(LFM3VLVisionPreprocess, ImageMeanOverrideNeedsCppPath) {
     const ov::Tensor reference = cpp_encoder->encode(frame, {}).resized_source;
     ASSERT_EQ(overridden.get_byte_size(), reference.get_byte_size());
     EXPECT_NE(std::memcmp(overridden.data(), reference.data(), reference.get_byte_size()), 0);
+}
+
+TEST_F(LFM3VLVisionPreprocess, OvPathRejectsInvalidPatchSizeOrImageStd) {
+    struct ConfigCase {
+        std::string patch_size;
+        std::string image_std;
+        std::string expected_error;
+    };
+    // The in-graph path checks the config when the model is compiled: 3 * 2 * patch_size^2 exceeds INT64_MAX in the
+    // first case, and a zero image_std would put infinities into the graph in the second.
+    const std::vector<ConfigCase> config_cases{
+        {"2147483648", "[0.26862954, 0.26130258, 0.27577711]", "got patch_size 2147483648"},
+        {"2", "[0.26862954, 0.0, 0.27577711]", "image_std finite and positive"},
+    };
+    for (size_t i = 0; i < config_cases.size(); ++i) {
+        const ConfigCase& config_case = config_cases[i];
+        SCOPED_TRACE("patch_size " + config_case.patch_size + ", image_std " + config_case.image_std);
+        const std::filesystem::path dir = config_dir / ("invalid_config_" + std::to_string(i));
+        std::filesystem::create_directories(dir);
+        write_preprocessor_config(dir, config_case.patch_size, config_case.image_std);
+        try {
+            make_encoder(nullptr, dir);
+            ADD_FAILURE() << "the encoder was created";
+        } catch (const ov::Exception& error) {
+            EXPECT_NE(std::string(error.what()).find(config_case.expected_error), std::string::npos) << error.what();
+        }
+    }
 }
 
 TEST(ClipBicubicResize, TensorOverloadMatchesImageOverload) {
