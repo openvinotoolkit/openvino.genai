@@ -272,6 +272,17 @@ TEST_F(TestPagedKvViewPipeline, throws_for_request_without_blocks) {
                                  "holds no KV blocks");
 }
 
+TEST_F(TestPagedKvViewPipeline, throws_for_request_with_two_running_sequences) {
+    const auto group = pipeline.add_running_request(0, 10);
+    pipeline.run_prompt_step();
+    group->fork_sequence(group->get_running_sequences()[0]);
+
+    expect_ov_failure_mentioning(capture_failure([&] {
+                                     pipeline.get_paged_kv_view(0, {0});
+                                 }),
+                                 "needs one running sequence, request 0 has 2");
+}
+
 TEST_F(TestPagedKvViewPipeline, drops_block_reserved_for_next_token) {
     const auto group = pipeline.add_running_request(0, CPU_BLOCK_SIZE);
     pipeline.run_prompt_step();

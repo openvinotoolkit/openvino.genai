@@ -157,8 +157,13 @@ def test_gemma4_mtp_cb_reports_speculative_metrics(gemma4_mtp_cb_pipe: ov_genai.
         ({"do_sample": True}, "greedy decoding only"),
         ({"num_beams": 2, "num_return_sequences": 2}, "greedy decoding only"),
         ({"num_assistant_tokens": 0}, "num_assistant_tokens > 0"),
+        # The last token and its candidates must fit in one forward.
+        (
+            {"num_assistant_tokens": ov_genai.SchedulerConfig().max_num_batched_tokens},
+            "max_num_batched_tokens > num_assistant_tokens",
+        ),
     ],
-    ids=["sampling", "beam_search", "zero_assistant_tokens"],
+    ids=["sampling", "beam_search", "zero_assistant_tokens", "window_over_batch"],
 )
 def test_gemma4_mtp_cb_rejects_generation_config(
     gemma4_mtp_cb_pipe: ov_genai.ContinuousBatchingPipeline, overrides: dict[str, object], message: str
@@ -192,6 +197,19 @@ def test_gemma4_mtp_cb_rejects_cache_eviction(
 
     with pytest.raises(RuntimeError, match="does not support cache eviction"):
         ov_genai.ContinuousBatchingPipeline(gemma4_mtp_vlm_target.models_path, config, "CPU", properties)
+
+
+# The assistant reads the main KV cache in place, so it cannot run on another device.
+def test_gemma4_mtp_cb_rejects_other_assistant_device(
+    gemma4_mtp_vlm_target: OVConvertedModelSchema, gemma4_mtp_draft_path: Path
+) -> None:
+    properties = get_default_llm_properties()
+    properties["draft_model"] = ov_genai.draft_model(gemma4_mtp_draft_path, "GPU")
+
+    with pytest.raises(RuntimeError, match="must run on the main device CPU, got GPU"):
+        ov_genai.ContinuousBatchingPipeline(
+            gemma4_mtp_vlm_target.models_path, scheduler_config(enable_prefix_caching=False), "CPU", properties
+        )
 
 
 # ATTENTION_BACKEND="PA" must select the CB assistant, not the stateful one; the text-only export has no embedder.

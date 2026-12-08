@@ -30,7 +30,8 @@ public:
         std::function<PagedKvView(uint64_t request_id, const std::vector<size_t>& layer_ids)> kv_view;
         /// @brief The f32 token embedding the main model gives token_id.
         std::function<ov::Tensor(int64_t token_id)> embed_token;
-        size_t num_kv_layers = 0;
+        /// @brief The main cache layers by layer id; only element types and shapes past axis 0 count.
+        std::vector<PagedKvLayer> kv_layers;
         size_t max_num_batched_tokens = 0;
     };
 
@@ -44,7 +45,8 @@ public:
     static void validate_pipeline(const SchedulerConfig& main_scheduler_config,
                                   const std::string& main_device,
                                   const std::string& assistant_device);
-    /// @brief Gives a main model that only has mtp_last_hidden_state the last_hidden_state name the core exports.
+    /// @brief Keeps an existing last_hidden_state or hidden_states output, else names mtp_last_hidden_state
+    /// last_hidden_state, else exports the lm_head input as last_hidden_state.
     static void expose_hidden_state_output(const std::shared_ptr<ov::Model>& main_model);
 
     /// @brief Throws for a request the assistant cannot draft for.
@@ -73,8 +75,8 @@ private:
         size_t view_index = 0;
     };
 
-    /// @brief Binds each assistant cache port to the last main layer with the same cache shape.
-    void match_source_layers(uint64_t request_id);
+    /// @brief Binds each assistant cache port to the last main layer of the same cache shape; asserts equal precision.
+    void match_source_layers();
     void bind_caches(const PagedKvView& view);
     /// @brief One assistant step after token_id; returns its greedy token and moves hidden_row to the assistant's.
     int64_t infer_step(int64_t token_id, std::vector<float>& hidden_row);
