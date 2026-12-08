@@ -8,13 +8,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -23,8 +24,8 @@
 #include <vector>
 
 #include "continuous_batching/pipeline_impl.hpp"
-#include "helper.hpp"
 #include "continuous_batching/scheduler.hpp"
+#include "helper.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -408,7 +409,7 @@ TEST_F(TestFastDraftHook, removal_drops_per_request_metrics_without_debug_output
     EXPECT_GT(finished.main_duration, 0.f);
 }
 
-TEST_F(TestFastDraftHook, debug_output_keeps_per_request_metrics_until_next_generate) {
+TEST_F(TestFastDraftHook, debug_output_keeps_per_request_metrics_until_summary) {
     const ScopedLogLevel log_level("3");
     const GenerationHandle short_request = add(0, make_config(NUM_ASSISTANT_TOKENS, SHORT_MAX_NEW_TOKENS));
     const GenerationHandle long_request = add(1);
@@ -428,18 +429,48 @@ TEST_F(TestFastDraftHook, debug_output_keeps_per_request_metrics_until_next_gene
     const std::string output = testing::internal::GetCapturedStdout();
     EXPECT_THAT(output, testing::HasSubstr("REQUEST_ID: 0\n"));
     EXPECT_THAT(output, testing::HasSubstr("REQUEST_ID: 1\n"));
-    SpeculativeDecodingMetrics finished = strategy->get_speculative_decoding_metrics();
-    EXPECT_EQ(finished.get_requests_id(), (std::vector<int64_t>{0, 1}));
-    EXPECT_EQ(finished.get_avg_acceptance_rate(0), short_request_rate);
+    std::ostringstream short_request_line;
+    short_request_line << "AVG acceptance rate, %: " << short_request_rate << "\n";
+    EXPECT_THAT(output, testing::HasSubstr(short_request_line.str()));
+    // Once printed, the rows are dropped so a step()-only loop does not grow them.
+    EXPECT_TRUE(strategy->get_speculative_decoding_metrics().get_requests_id().empty());
 
-    // The next generate() drops them; its request 0 starts with no rows of the old one.
+    // A later generate() request 0 starts with no rows of the old one.
     const size_t first_request_windows = main->request_windows.at(0).size();
     testing::internal::CaptureStdout();
     generate_one(make_config(NUM_ASSISTANT_TOKENS, SHORT_MAX_NEW_TOKENS));
-    testing::internal::GetCapturedStdout();
-    SpeculativeDecodingMetrics next = strategy->get_speculative_decoding_metrics();
-    EXPECT_EQ(next.get_requests_id(), std::vector<int64_t>{0});
-    EXPECT_EQ(next.get_iteration_number(0), main->request_windows.at(0).size() - first_request_windows);
+    const std::string next_output = testing::internal::GetCapturedStdout();
+    EXPECT_THAT(next_output, testing::HasSubstr("REQUEST_ID: 0\n"));
+    EXPECT_THAT(next_output, testing::Not(testing::HasSubstr("REQUEST_ID: 1\n")));
+    const std::string rates_prefix = "Request_id: 0 ||| ";
+    const size_t rates_begin = next_output.find(rates_prefix);
+    ASSERT_NE(rates_begin, std::string::npos);
+    std::istringstream rates(next_output.substr(rates_begin + rates_prefix.size(),
+                                                next_output.find('\n', rates_begin) - rates_begin - rates_prefix.size()));
+    const auto num_rates = std::distance(std::istream_iterator<float>(rates), std::istream_iterator<float>());
+    EXPECT_EQ(static_cast<size_t>(num_rates), main->request_windows.at(0).size() - first_request_windows);
+    EXPECT_TRUE(strategy->get_speculative_decoding_metrics().get_requests_id().empty());
+}
+
+TEST(SpeculativeDecodingMetricsTest, reused_request_id_restarts_kept_rows) {
+    const ScopedLogLevel log_level("3");
+    SpeculativeDecodingMetrics metrics;
+    metrics.update_acceptance_rate(0, 50.f);
+    metrics.update_draft_accepted_tokens(0, 1);
+    metrics.update_draft_generated_len(0, 2);
+    metrics.finish_request(0);
+    EXPECT_EQ(metrics.get_requests_id(), std::vector<int64_t>{0});
+
+    metrics.update_acceptance_rate(0, 100.f);
+    metrics.update_draft_accepted_tokens(0, 3);
+    metrics.update_draft_generated_len(0, 3);
+    EXPECT_EQ(metrics.get_iteration_number(0), 1u);
+    EXPECT_EQ(metrics.get_avg_acceptance_rate(0), 100.f);
+    EXPECT_EQ(metrics.get_draft_accepted_tokens_counter(0), 3u);
+    EXPECT_EQ(metrics.get_draft_generated_len(0), 3u);
+    // The restarted request is running again, so dropping finished rows keeps it.
+    metrics.drop_finished_requests();
+    EXPECT_EQ(metrics.get_requests_id(), std::vector<int64_t>{0});
 }
 
 TEST_F(TestFastDraftHook, debug_summary_shows_acceptance_per_request) {

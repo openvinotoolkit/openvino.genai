@@ -467,7 +467,7 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     // 2. `result.inserted_tokens_cnt == 0` when generation has already started but `main_model` does not insert a
     //    new token in the current step, so the candidates of `main_model` wait for validation. A recompute
     //    preemption rewinds the processed tokens of the draft request, so `main_model` tells whether generation
-    //    has started. When `main_model` has processed all its tokens, a kept draft token has nothing to wait for.
+    //    has started. When nothing was removed and `main_model` has processed all its tokens, a kept draft token has nothing to wait for.
     // Start `draft_model` generation after the first `main_model` generation is finished. There are two scenarios:
     // 1. When `main_model` generates a new token, in which case `draft_model` naturally starts its generation.
     // 2. When `main_model` does not generate a new token, which usually happens when processing a portion of prompt (we can
@@ -478,7 +478,7 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     const bool has_generation_started = generated_len != 0 || min_candidate_len != 0;
     request->pause_generation(generated_len >= max_new_tokens - 1 ||
                               (has_generation_started && result.inserted_tokens_cnt == 0 &&
-                               has_main_pending_tokens(request, candidates)));
+                               (result.removed_tokens_cnt > 0 || has_main_pending_tokens(request, candidates))));
     return result;
 }
 

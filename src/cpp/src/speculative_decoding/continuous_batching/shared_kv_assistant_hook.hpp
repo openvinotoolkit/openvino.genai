@@ -64,6 +64,7 @@ public:
     SDPerModelsPerfMetrics perf_metrics() const override;
     SpeculativeDecodingMetrics get_metrics() const override;
     void reset_perf_metrics() override;
+    void drop_finished_requests() override;
     double draft_microseconds() const override;
     size_t generated_tokens() const override;
 

@@ -5,8 +5,8 @@
 
 #include <gtest/gtest.h>
 
-#include <exception>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>

@@ -331,6 +331,10 @@ void ContinuousBatchingPipeline::DraftPipelineHook::reset_perf_metrics() {
     m_draft->reset_draft_perf_metrics();
 }
 
+void ContinuousBatchingPipeline::DraftPipelineHook::drop_finished_requests() {
+    m_metrics.drop_finished_requests();
+}
+
 double ContinuousBatchingPipeline::DraftPipelineHook::draft_microseconds() const {
     return m_draft_microseconds;
 }
