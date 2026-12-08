@@ -424,8 +424,7 @@ void finalize_audio_window(const GenerationContext& ctx,
     }
 }
 
-// OpenAI Whisper avg_logprob. sum_logprob already includes EOT's log-probability when EOT is generated;
-// the denominator is the number of tokens before EOT plus one.
+// The denominator always counts one EOT token, even when generation stops before EOT.
 float get_avg_logprob(float sum_logprob, const std::vector<int64_t>& generated_tokens, int64_t eos_token_id) {
     OPENVINO_ASSERT(!generated_tokens.empty(), "Whisper processing window has no generated tokens");
     const bool ends_with_eot = generated_tokens.back() == eos_token_id;
@@ -468,7 +467,7 @@ void process_audio_window(const GenerationContext& ctx, AudioState& state) {
                                        perf_metrics.raw_metrics,
                                        perf_metrics.whisper_raw_metrics);
     ctx.decoder->reset_state();
-    if (ctx.config.return_avg_logprob.value_or(false)) {
+    if (ctx.config.return_avg_logprob) {
         state.avg_logprobs.push_back(get_avg_logprob(decoded.scores[0], decoded.tokens[0], ctx.config.eos_token_id));
     }
     finalize_audio_window(ctx, state, decoded.tokens[0], cancelled, encoder_hidden_state);
@@ -543,7 +542,7 @@ WhisperGenerateResult whisper_generate(const ov::genai::WhisperGenerationConfig&
         result.language = state.sot->language;
     }
     result.words = std::move(state.words);
-    if (config.return_avg_logprob.value_or(false)) {
+    if (config.return_avg_logprob) {
         result.avg_logprobs = std::move(state.avg_logprobs);
     }
 

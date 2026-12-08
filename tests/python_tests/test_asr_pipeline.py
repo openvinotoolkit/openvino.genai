@@ -1294,7 +1294,9 @@ def test_avg_logprob_matches_teacher_forced_reference(
     disabled_result = genai_pipe.generate(
         sample_from_dataset, language="en", return_avg_logprob=False, **generate_kwargs
     )
-    result = genai_pipe.generate(sample_from_dataset, language="en", streamer=streamer, **generate_kwargs)
+    result = genai_pipe.generate(
+        sample_from_dataset, language="en", return_avg_logprob=True, streamer=streamer, **generate_kwargs
+    )
 
     assert disabled_result.avg_logprobs is None
     assert result.texts == disabled_result.texts
@@ -1337,10 +1339,8 @@ def test_avg_logprob_with_timestamps_matches_hf(model_descr, sample_from_dataset
     _, _, hf_pipe, genai_pipe = read_asr_model(model_descr, pipeline_type=PipelineType.ASR)
     eos_token_id = genai_pipe.get_generation_config().eos_token_id
 
-    result = genai_pipe.generate(sample_from_dataset, language="en", return_timestamps=True)
-    disabled_result = genai_pipe.generate(
-        sample_from_dataset, language="en", return_timestamps=True, return_avg_logprob=False
-    )
+    result = genai_pipe.generate(sample_from_dataset, language="en", return_timestamps=True, return_avg_logprob=True)
+    disabled_result = genai_pipe.generate(sample_from_dataset, language="en", return_timestamps=True)
 
     input_features = hf_pipe.feature_extractor(sample_from_dataset, sampling_rate=16000, return_tensors="pt")
     recorder = ScoreRecorder()
@@ -1366,7 +1366,7 @@ def test_avg_logprob_with_timestamps_matches_hf(model_descr, sample_from_dataset
 def test_avg_logprob_longform_has_one_entry_per_window(model_descr, sample_from_dataset, pipeline_type):
     _, _, _, genai_pipe = read_asr_model(model_descr, pipeline_type=pipeline_type)
 
-    result = genai_pipe.generate(sample_from_dataset, language="en")
+    result = genai_pipe.generate(sample_from_dataset, language="en", return_avg_logprob=True)
 
     if pipeline_type == PipelineType.ASR:
         assert len(result.metadata) == len(result.texts) == 1

@@ -147,11 +147,11 @@ auto asr_generation_config_docstring = R"(
                             pre-configured ASRForcedAligner.
     :type word_timestamps: bool
 
-    :param return_avg_logprob: Report Whisper's per-window avg_logprob values in metadata[i]["avg_logprobs"]. None
-                               (default) enables reporting where supported; False disables it. True requires reporting
-                               and raises an error for non-Whisper models, beam search, stop_strings, ignore_eos, or
-                               NPU. Assign None to this generation-config property to restore automatic reporting.
-    :type return_avg_logprob: bool | None
+    :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                               metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                               divided by the number of generated tokens plus one. Not supported for non-Whisper
+                               models, beam search, stop_strings, ignore_eos, or NPU.
+    :type return_avg_logprob: bool
 
     :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                             Each pair represents (layer_index, head_index).

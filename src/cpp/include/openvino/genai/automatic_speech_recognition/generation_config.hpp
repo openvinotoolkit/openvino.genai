@@ -54,9 +54,8 @@ public:
     // Each pair represents (layer_index, head_index).
     std::vector<std::pair<size_t, size_t>> alignment_heads;
 
-    // Unset reports average log-probabilities where supported.
-    // Set true to require support, or false to disable reporting.
-    std::optional<bool> return_avg_logprob = std::nullopt;
+    // If `true`, reports Whisper's average token log-probability for each processing window.
+    bool return_avg_logprob = false;
 
     /*
      * Initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing

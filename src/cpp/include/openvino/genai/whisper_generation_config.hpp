@@ -72,9 +72,8 @@ public:
     // WhisperPipeline("model_path", "CPU", ov::genai::word_timestamps(true));
     bool word_timestamps = false;
 
-    // Unset reports average log-probabilities where supported.
-    // Set true to require support, or false to disable reporting.
-    std::optional<bool> return_avg_logprob = std::nullopt;
+    // If `true`, reports the average token log-probability for each processing window.
+    bool return_avg_logprob = false;
 
     /**
      * @brief Encoder attention alignment heads used for word-level timestamps prediction.
