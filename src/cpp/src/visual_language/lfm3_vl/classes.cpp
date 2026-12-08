@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <sstream>
 
@@ -62,6 +63,16 @@ bool same_preprocessing(const ProcessorConfig& a, const ProcessorConfig& b) {
 std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov::Model>& model,
                                                        const ProcessorConfig& config) {
     using namespace ov::op;
+    // This runs when the model is compiled, before encode_frames_with_config checks the config: the patch sizes must
+    // be positive, and patch_dim = 3 * temporal * patch * patch must fit in int64_t.
+    constexpr auto max_dim = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+    OPENVINO_ASSERT(config.patch_size > 0 && config.temporal_patch_size > 0 &&
+                        config.patch_size <= max_dim / 3 / config.temporal_patch_size / config.patch_size,
+                    "LFM3-VL patch_size and temporal_patch_size must be positive, with 3 * temporal_patch_size * "
+                    "patch_size^2 within int64, got patch_size ",
+                    config.patch_size,
+                    " and temporal_patch_size ",
+                    config.temporal_patch_size);
     const auto patch = static_cast<int64_t>(config.patch_size);
     const auto temporal = static_cast<int64_t>(config.temporal_patch_size);
     const int64_t patch_dim = 3 * temporal * patch * patch;
@@ -84,6 +95,22 @@ std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov:
         // Same expression as the CPU loop in encode_frames_with_config.
         const float mean = config.image_mean[channel] * 255.0f;
         const float stddev = config.image_std[channel] * 255.0f;
+        // The table becomes a constant of the compiled model: a zero, negative or non-finite image_std would put
+        // invalid values into every vision input.
+        OPENVINO_ASSERT(std::isfinite(mean) && std::isfinite(stddev) && stddev > 0.0f,
+                        "LFM3-VL image_mean must be finite and image_std finite and positive, got image_mean [",
+                        config.image_mean[0],
+                        ", ",
+                        config.image_mean[1],
+                        ", ",
+                        config.image_mean[2],
+                        "] and image_std [",
+                        config.image_std[0],
+                        ", ",
+                        config.image_std[1],
+                        ", ",
+                        config.image_std[2],
+                        "]");
         for (int32_t value = 0; value < levels; ++value) {
             table[channel * levels + value] = (static_cast<float>(value) - mean) / stddev;
         }
