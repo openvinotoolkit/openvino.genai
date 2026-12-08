@@ -211,7 +211,7 @@ def parse_args():
         default=None,
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
         "(for example question or context in squad), or column name in a local CSV/JSON dataset. "
-        "Defaults to 'text' for prompt-based tasks ('prompts' for a local CSV) "
+        "Defaults to 'text' for prompt-based tasks (a local file falls back to 'prompts') "
         "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
         "Ignored for text-agent/visual-text-agent JSON datasets.",
     )
@@ -637,9 +637,6 @@ def check_args(args):
     if args.llamacpp_chat and not args.llamacpp:
         raise ValueError("--llamacpp-chat requires --llamacpp")
 
-    # Remember whether --dataset-field was passed explicitly: local CSV datasets
-    # fall back to the "prompts" column only when it was not.
-    args.dataset_field_is_default = args.dataset_field is None
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 
@@ -647,59 +644,17 @@ def check_args(args):
         raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
 
 
-# Pipelines whose prompts are a single text field. For these, --dataset also
-# accepts a local .csv/.json/.jsonl file and --dataset-field selects the column.
-LOCAL_TEXT_DATASET_MODEL_TYPES = ("text", "text-to-image")
-
-
-def load_local_text_prompts(dataset_path: Path, args):
-    """Load prompts for single-text-field pipelines from a local CSV or JSON/JSONL file.
-
-    CSV files use the --dataset-field column when it is passed explicitly and the
-    "prompts" column otherwise. JSON/JSONL files use --dataset-field (default "text").
-    """
-    suffix = dataset_path.suffix.lower()
-    field_is_default = getattr(args, "dataset_field_is_default", False)
-    if suffix == ".csv":
-        columns = pd.read_csv(dataset_path, nrows=0).columns
-        field = "prompts" if field_is_default or not args.dataset_field else args.dataset_field
-        if field not in columns:
-            raise ValueError(
-                f"Local dataset CSV '{dataset_path}' must contain a '{field}' column, got columns: {list(columns)}. "
-                "Use --dataset-field to choose the prompt column."
-            )
-        res = pd.read_csv(dataset_path, usecols=[field])[field].tolist()
-    else:
-        dataset_split = args.split if args.split is not None else "train"
-        data = load_dataset("json", data_files=str(dataset_path), split=dataset_split)
-        field = args.dataset_field or "text"
-        if field not in data.column_names:
-            raise ValueError(
-                f"Local dataset '{dataset_path}' must contain a '{field}' field, got fields: {data.column_names}. "
-                "Use --dataset-field to choose the prompt field."
-            )
-        res = data[field]
-    logger.info("Prompts source local file %s, field %s: count=%d", dataset_path, field, len(res))
-    return {"prompts": list(res)}
-
-
 def load_prompts(args):
     if args.dataset is None:
         return None
-    local_path = Path(args.dataset).expanduser()
-    if (
-        getattr(args, "model_type", None) in LOCAL_TEXT_DATASET_MODEL_TYPES
-        and local_path.suffix.lower() in (".csv", ".json", ".jsonl")
-        and local_path.is_file()
-    ):
-        return load_local_text_prompts(local_path, args)
     # Allow passing a local CSV file through the same --dataset interface.
     # This keeps VLM evaluation deterministic and independent of remote dataset
     # availability. The CSV must contain a "prompts" column and may optionally
     # contain "images" and "videos" columns (paths or None). Image paths are
     # resolved relative to the CSV file location when not absolute.
     dataset_path = Path(args.dataset)
-    if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
+    is_text_model = getattr(args, "model_type", None) in ("text", "text-to-image")
+    if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file() and not is_text_model:
         from transformers.image_utils import load_image
 
         base_dir = dataset_path.resolve().parent
@@ -744,19 +699,22 @@ def load_prompts(args):
     path, separator, name = args.dataset.partition(",")
     candidate_path = Path(path).expanduser()
     is_json_dataset_file = path.lower().endswith((".json", ".jsonl"))
+    is_csv_dataset_file = path.lower().endswith(".csv")
     looks_like_local_path = (
         candidate_path.is_absolute() or path.startswith(("./", "../", "~/")) or candidate_path.exists()
     )
+    is_local_dataset_file = (is_json_dataset_file or is_csv_dataset_file) and looks_like_local_path
     is_image_to_image = getattr(args, "model_type", None) in ("image-to-image", "multi-image-to-image")
-    if is_json_dataset_file and looks_like_local_path:
-        if not is_image_to_image:
+    if is_local_dataset_file:
+        if not (is_image_to_image or is_text_model):
             raise ValueError(
                 "--dataset points to a local .json/.jsonl file, which is supported only for "
                 "--model-type text-agent or --model-type visual-text-agent. "
                 "For non-agent model types, pass a Hugging Face dataset id/path[,name] instead."
             )
         dataset_split = args.split if args.split is not None else "train"
-        data = load_dataset("json", data_files=str(candidate_path), split=dataset_split)
+        data_format = "csv" if is_csv_dataset_file else "json"
+        data = load_dataset(data_format, data_files=str(candidate_path), split=dataset_split)
     else:
         if not separator:
             name = None
@@ -765,7 +723,17 @@ def load_prompts(args):
     if is_image_to_image:
         return prepare_image_to_image_prompts(data, args)
 
-    res = data[args.dataset_field]
+    dataset_field = args.dataset_field
+    if is_local_dataset_file:
+        # Local files use --dataset-field when present, otherwise the "prompts" column.
+        if dataset_field not in data.column_names:
+            dataset_field = "prompts"
+        if dataset_field not in data.column_names:
+            raise ValueError(
+                f"Local dataset '{candidate_path}' must contain the '{args.dataset_field}' or 'prompts' field, "
+                f"got: {data.column_names}. Use --dataset-field to choose the prompt field."
+            )
+    res = data[dataset_field]
     prompts = {"prompts": list(res)}
     logger.info("Prompts source path %s name %s split %s: count=%d", path, name, dataset_split, len(res))
     return prompts

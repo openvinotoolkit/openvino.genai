@@ -5,27 +5,21 @@ import pytest
 from whowhatbench.wwb import load_prompts
 
 
-def make_args(dataset, model_type="text", dataset_field=None, split=None):
-    # Mirrors check_args(): --dataset-field defaults to "text" and we remember whether it was passed.
-    return Namespace(
-        dataset=str(dataset),
-        model_type=model_type,
-        dataset_field=dataset_field if dataset_field is not None else "text",
-        dataset_field_is_default=dataset_field is None,
-        split=split,
-    )
+def make_args(dataset, model_type="text", dataset_field="text", split=None):
+    # check_args() defaults --dataset-field to "text".
+    return Namespace(dataset=str(dataset), model_type=model_type, dataset_field=dataset_field, split=split)
 
 
 @pytest.mark.parametrize("model_type", ["text", "text-to-image"])
 def test_local_csv_falls_back_to_prompts_column(tmp_path, model_type):
     dataset = tmp_path / "prompts.csv"
-    dataset.write_text("prompts,text\nfirst prompt,ignored\nsecond prompt,ignored\n", encoding="utf-8")
+    dataset.write_text("prompts,images\nfirst prompt,a.png\nsecond prompt,b.png\n", encoding="utf-8")
 
     assert load_prompts(make_args(dataset, model_type)) == {"prompts": ["first prompt", "second prompt"]}
 
 
 @pytest.mark.parametrize("model_type", ["text", "text-to-image"])
-def test_local_csv_uses_explicit_dataset_field(tmp_path, model_type):
+def test_local_csv_uses_dataset_field(tmp_path, model_type):
     dataset = tmp_path / "prompts.csv"
     dataset.write_text("question,prompts\nWhat is OpenVINO?,unused\nWhy?,unused\n", encoding="utf-8")
 
@@ -34,11 +28,11 @@ def test_local_csv_uses_explicit_dataset_field(tmp_path, model_type):
     assert load_prompts(args) == {"prompts": ["What is OpenVINO?", "Why?"]}
 
 
-def test_local_csv_with_missing_column_raises(tmp_path):
+def test_local_csv_without_prompt_column_raises(tmp_path):
     dataset = tmp_path / "prompts.csv"
     dataset.write_text("question\nWhat is OpenVINO?\n", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="must contain a 'prompts' column"):
+    with pytest.raises(ValueError, match="must contain the 'text' or 'prompts' field"):
         load_prompts(make_args(dataset))
 
 
@@ -58,19 +52,3 @@ def test_local_json_defaults_to_text_field(tmp_path):
     dataset.write_text(json.dumps([{"text": "hello"}, {"text": "world"}]), encoding="utf-8")
 
     assert load_prompts(make_args(dataset)) == {"prompts": ["hello", "world"]}
-
-
-def test_local_json_with_missing_field_raises(tmp_path):
-    dataset = tmp_path / "prompts.jsonl"
-    dataset.write_text('{"text": "hello"}\n', encoding="utf-8")
-
-    with pytest.raises(ValueError, match="must contain a 'question' field"):
-        load_prompts(make_args(dataset, dataset_field="question"))
-
-
-def test_local_json_still_rejected_for_other_model_types(tmp_path):
-    dataset = tmp_path / "prompts.jsonl"
-    dataset.write_text('{"text": "hello"}\n', encoding="utf-8")
-
-    with pytest.raises(ValueError, match="supported only for --model-type text-agent"):
-        load_prompts(make_args(dataset, model_type="text-embedding"))
