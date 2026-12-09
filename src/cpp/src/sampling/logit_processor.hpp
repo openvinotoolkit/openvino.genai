@@ -114,6 +114,17 @@ public:
             if (sampling_params.assistant_confidence_threshold > 0) {
                 m_assistant_confidence_threshold = sampling_params.assistant_confidence_threshold;
             }
+
+            // Reasoning budget must run last: upstream filters (top_k/top_p/min_p) have already
+            // truncated the candidate set, and force-closing replaces the whole set with the
+            // end-of-reasoning token so it is drawable even if the filters would drop it.
+            if (sampling_params.is_reasoning_budget_enabled()) {
+                auto transformer = std::make_shared<LogitTransformers::ThinkingBudgetTransform>(
+                    sampling_params.reasoning_config->budget,
+                    sampling_params.reasoning_config->end_token_id);
+                m_logit_transformers.push_back(transformer);
+                m_stateful_logit_transformers.emplace_back(transformer);
+            }
         }
     }
 
@@ -151,7 +162,7 @@ public:
         }
     }
 
-    void decrease_generated_token_occurance(int64_t token_id) {
+    void decrease_generated_token_occurrence(int64_t token_id) {
         auto it = m_unique_generated_token_ids->find(token_id);
         OPENVINO_ASSERT(it != m_unique_generated_token_ids->end() && it->second > 0);
         // Repetition and presence penalties apply to every token in the map, whatever its count.

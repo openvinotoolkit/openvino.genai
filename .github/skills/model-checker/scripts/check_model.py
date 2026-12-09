@@ -428,6 +428,12 @@ def _get_arguments() -> argparse.Namespace:
             "Expected: HuggingFace model ID (org/model) or path to existing OpenVINO IR directory"
         )
 
+    def positive_integer(value: str) -> int:
+        ivalue = int(value)
+        if ivalue < 1:
+            raise argparse.ArgumentTypeError("Minimum input value is 1")
+        return ivalue
+
     class _HelpFormatter(argparse.RawDescriptionHelpFormatter, argparse.ArgumentDefaultsHelpFormatter):
         pass
 
@@ -491,7 +497,7 @@ def _get_arguments() -> argparse.Namespace:
         action="store_true",
         help="Skip WWB ground-truth generation and reuse <work-dir>/wwb/gt.csv",
     )
-    parser.add_argument("--num-samples", type=int, default=4, help="Number of WWB samples")
+    parser.add_argument("--num-samples", type=positive_integer, default=4, help="Number of WWB samples")
     return parser.parse_args()
 
 
