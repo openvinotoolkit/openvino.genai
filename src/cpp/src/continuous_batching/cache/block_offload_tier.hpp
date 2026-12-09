@@ -158,6 +158,10 @@ public:
         m_store_completed_blocks = enabled;
     }
 
+    void on_blocks_retained(std::size_t hash, const BlocksPerLayer& blocks) override {
+        queue_store(hash, blocks, "retained");
+    }
+
     void on_prefix_link(std::size_t hash, std::size_t parent_hash, bool has_parent) override {
         if (!m_track_chains) {
             return;

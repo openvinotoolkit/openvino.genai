@@ -2355,3 +2355,97 @@ TEST(TestBlockManager, OffloadObserverReceivesTheTailOfTheLeastRecentlyReleasedC
     EXPECT_EQ(observer.hashes.front(), b_sequence->get_hash(2 * block_size, block_size));
     block_manager.free_sequence(next->get_running_sequences().front()->get_id());
 }
+
+namespace {
+
+struct OffloadHookRecorder : ov::genai::IOverwrittenBlockObserver {
+    std::vector<size_t> overwritten;
+    std::vector<size_t> published;
+    std::vector<size_t> retained;
+    void on_blocks_overwritten(size_t hash, const ov::genai::BlocksPerLayer&) override {
+        overwritten.push_back(hash);
+    }
+    void on_blocks_published(size_t hash, const ov::genai::BlocksPerLayer&) override {
+        published.push_back(hash);
+    }
+    void on_blocks_retained(size_t hash, const ov::genai::BlocksPerLayer&) override {
+        retained.push_back(hash);
+    }
+};
+
+ov::genai::SequenceGroup::Ptr prefill_with_retention(ov::genai::BlockManager& block_manager,
+                                                     const std::vector<int64_t>& tokens,
+                                                     uint64_t request_id,
+                                                     const std::optional<ov::genai::CacheRetentionConfig>& retention) {
+    ov::genai::GenerationConfig config = ov::genai::utils::get_greedy_config();
+    config.cache_retention = retention;
+    auto group = std::make_shared<ov::genai::SequenceGroup>(
+        request_id, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()), config);
+    group->schedule_tokens(tokens.size());
+    block_manager.append_slots(group);
+    group->finish_iteration();
+    return group;
+}
+
+}  // namespace
+
+TEST(TestBlockManager, OffloadObserverDoesNotGetOverwrittenBlocksThatAreEvictedFirst) {
+    OffloadHookRecorder recorder;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(4, true, block_size);
+    block_manager.set_overwritten_block_observer(&recorder);
+
+    const auto evicted_first = prefill_with_retention(block_manager, token_range(0, 8), 90, std::nullopt);
+    const auto unhinted = prefill_with_retention(block_manager, token_range(100, 8), 91, std::nullopt);
+    const auto unhinted_sequence = unhinted->get_running_sequences().front();
+    block_manager.free_sequence(evicted_first->get_running_sequences().front()->get_id(),
+                                ov::genai::CacheRetentionConfig{-1});
+    block_manager.free_sequence(unhinted_sequence->get_id(), ov::genai::CacheRetentionConfig{});
+
+    // Takes all four cached blocks.
+    const auto next = prefill_with_retention(block_manager, token_range(200, 16), 92, std::nullopt);
+
+    std::sort(recorder.overwritten.begin(), recorder.overwritten.end());
+    std::vector<size_t> expected{unhinted_sequence->get_hash(block_size, block_size),
+                                 unhinted_sequence->get_hash(2 * block_size, block_size)};
+    std::sort(expected.begin(), expected.end());
+    EXPECT_EQ(recorder.overwritten, expected);
+    block_manager.free_sequence(next->get_running_sequences().front()->get_id());
+}
+
+TEST(TestBlockManager, OffloadObserverStoresTheWholeBlocksOfARequestKeptWithPositiveRetention) {
+    OffloadHookRecorder recorder;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(8, true, block_size);
+    block_manager.set_overwritten_block_observer(&recorder);
+
+    // Two whole blocks and a partly filled third one.
+    const auto kept = prefill_with_retention(block_manager, token_range(0, 10), 93, std::nullopt);
+    const auto kept_sequence = kept->get_running_sequences().front();
+    const auto unhinted = prefill_with_retention(block_manager, token_range(100, 8), 94, std::nullopt);
+    block_manager.free_sequence(kept_sequence->get_id(), ov::genai::CacheRetentionConfig{10});
+    block_manager.free_sequence(unhinted->get_running_sequences().front()->get_id(), ov::genai::CacheRetentionConfig{});
+
+    const std::vector<size_t> expected{kept_sequence->get_hash(block_size, block_size),
+                                       kept_sequence->get_hash(2 * block_size, block_size)};
+    EXPECT_EQ(recorder.retained, expected);
+}
+
+TEST(TestBlockManager, OffloadObserverDoesNotGetPublishedBlocksOfARequestEvictedFirst) {
+    OffloadHookRecorder recorder;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(8, true, block_size);
+    block_manager.set_overwritten_block_observer(&recorder);
+
+    const auto evicted_first =
+        prefill_with_retention(block_manager, token_range(0, 8), 95, ov::genai::CacheRetentionConfig{-1});
+    block_manager.publish_completed_blocks(evicted_first->get_running_sequences().front(), 0, 8);
+    EXPECT_TRUE(recorder.published.empty());
+
+    const auto unhinted = prefill_with_retention(block_manager, token_range(100, 8), 96, std::nullopt);
+    block_manager.publish_completed_blocks(unhinted->get_running_sequences().front(), 0, 8);
+    EXPECT_EQ(recorder.published.size(), 2);
+
+    block_manager.free_sequence(evicted_first->get_running_sequences().front()->get_id());
+    block_manager.free_sequence(unhinted->get_running_sequences().front()->get_id());
+}

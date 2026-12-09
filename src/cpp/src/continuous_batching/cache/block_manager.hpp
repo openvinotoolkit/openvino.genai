@@ -1131,19 +1131,24 @@ private:
     IOverwrittenBlockObserver* m_link_observer = nullptr;
 
     /**
-     * Passes overwritten blocks to the offload observer only when their tokens are all computed. A block is registered
-     * in the prefix cache when it is allocated, so a request released or cancelled before the forward pass completed it
-     * leaves an incomplete block in the cache; stored, it would come back as valid KV. A partly filled last block of a
-     * prompt is not passed either: a warm-up reads back whole blocks only.
+     * Decides which overwritten blocks the offload observer gets:
+     * - only blocks whose tokens are all computed. A block is registered in the prefix cache when it is allocated, so
+     *   a request released or cancelled before the forward pass completed it leaves an incomplete block in the cache;
+     *   stored, it would come back as valid KV. A partly filled last block of a prompt is not passed either: a warm-up
+     *   reads back whole blocks only.
+     * - no block whose retention priority is negative (GenerationConfig::cache_retention): its requests marked it to
+     *   be evicted first, so no later request is expected to read it back.
      */
-    class CompleteBlockFilter final : public IOverwrittenBlockObserver {
+    class OffloadWriteFilter final : public IOverwrittenBlockObserver {
     public:
-        CompleteBlockFilter(IOverwrittenBlockObserver& target, size_t block_size)
+        OffloadWriteFilter(IOverwrittenBlockObserver& target, size_t block_size)
             : m_target{target},
               m_block_size{block_size} {}
 
         void on_blocks_overwritten(size_t hash, const BlocksPerLayer& blocks) override {
-            if (blocks.front()->get_num_computed_tokens() >= m_block_size) {
+            const CacheBlock& block = *blocks.front();
+            if (block.get_num_computed_tokens() >= m_block_size &&
+                block.get_retention().get_priority(std::chrono::steady_clock::now()) >= 0) {
                 m_target.on_blocks_overwritten(hash, blocks);
             }
         }
@@ -1153,7 +1158,7 @@ private:
         const size_t m_block_size;
     };
     // Set together with m_link_observer; the allocator reports overwritten blocks through it.
-    std::unique_ptr<CompleteBlockFilter> m_complete_block_filter;
+    std::unique_ptr<OffloadWriteFilter> m_offload_write_filter;
 public:
     struct PrefixRestorePlan {
         std::vector<size_t> block_content_lengths;
@@ -1555,9 +1560,9 @@ public:
      */
     void set_overwritten_block_observer(IOverwrittenBlockObserver* observer) {
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
-        auto filter = observer != nullptr ? std::make_unique<CompleteBlockFilter>(*observer, m_block_size) : nullptr;
+        auto filter = observer != nullptr ? std::make_unique<OffloadWriteFilter>(*observer, m_block_size) : nullptr;
         m_allocator.set_overwritten_block_observer(filter.get());
-        m_complete_block_filter = std::move(filter);
+        m_offload_write_filter = std::move(filter);
         m_link_observer = observer;
     }
 
@@ -2629,6 +2634,9 @@ public:
         size_t num_allocated_blocks = block_table[0].size();
         if (retention) {
             add_retention_hold(block_table, *retention);
+            if (retention->priority > 0 && m_link_observer != nullptr) {
+                report_retained_blocks(block_table);
+            }
         }
         const auto restored = m_prefix_restore_releases.find(seq_id);
         if (restored != m_prefix_restore_releases.end()) {
@@ -3112,6 +3120,9 @@ public:
         }
 
         const size_t logical_start = get_block_table_logical_start_unlocked(seq_id);
+        // Blocks of a request that asked to be evicted first don't go to the offload store when they are published.
+        IOverwrittenBlockObserver* const publish_observer =
+            m_link_observer != nullptr && !is_evicted_first(sequence) ? m_link_observer : nullptr;
         std::map<uint64_t, BlocksPerLayer> prepared_blocks;
         std::map<uint64_t, size_t> prepared_hash_lengths;
         std::map<size_t, size_t> prepared_length_counts;
@@ -3176,8 +3187,8 @@ public:
                 block->set_hash(hash);
                 block->set_num_computed_tokens(CacheBlock::ALL_TOKENS_COMPUTED);
             }
-            if (m_link_observer != nullptr) {
-                m_link_observer->on_blocks_published(hash, blocks);
+            if (publish_observer != nullptr) {
+                publish_observer->on_blocks_published(hash, blocks);
             }
         }
         m_prefix_hash_to_cached_blocks.merge(prepared_blocks);
@@ -3189,9 +3200,9 @@ public:
         }
         m_cached_content_length_ref_counts.merge(prepared_length_counts);
         m_cached_hash_to_content_length.merge(prepared_hash_lengths);
-        if (m_link_observer != nullptr) {
+        if (publish_observer != nullptr) {
             for (const auto& [hash, blocks] : completed_published_blocks) {
-                m_link_observer->on_blocks_published(hash, blocks);
+                publish_observer->on_blocks_published(hash, blocks);
             }
         }
     }
@@ -4058,6 +4069,34 @@ private:
                 }
             }
         }
+    }
+
+    /// Reports the complete blocks of a finished request with a positive retention hint to the offload observer, which
+    /// stores them now. A partly filled last block is skipped: a warm-up reads back whole blocks only. Called under the
+    /// cache lock.
+    void report_retained_blocks(const std::vector<BlocksPerLayer>& block_table) {
+        for (size_t position = 0; position < block_table.front().size(); ++position) {
+            BlocksPerLayer blocks;
+            blocks.reserve(block_table.size());
+            for (const BlocksPerLayer& layer_blocks : block_table) {
+                blocks.push_back(layer_blocks[position]);
+            }
+            if (!blocks.front()->has_published_hash() || blocks.front()->get_num_computed_tokens() < m_block_size) {
+                continue;
+            }
+            const size_t hash = blocks.front()->get_hash();
+            const auto content_length = m_cached_hash_to_content_length.find(hash);
+            if (content_length != m_cached_hash_to_content_length.end() && content_length->second % m_block_size == 0) {
+                m_link_observer->on_blocks_retained(hash, blocks);
+            }
+        }
+    }
+
+    /// @return Whether the request of @p sequence marked its blocks to be evicted first (a negative
+    /// GenerationConfig::cache_retention): the offload store doesn't get them when they are published.
+    static bool is_evicted_first(const Sequence::Ptr& sequence) {
+        const auto& retention = sequence->get_sequence_group_ptr()->get_sampling_parameters().cache_retention;
+        return retention && retention->priority < 0;
     }
 
     void free_cached_blocks(const BlocksPerLayer& blocks_for_all_layers) {

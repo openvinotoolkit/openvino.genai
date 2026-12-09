@@ -47,6 +47,19 @@ public:
     }
 
     /**
+     * @brief Notified when a finished request keeps a block with a positive retention hint
+     * (GenerationConfig::cache_retention).
+     * @param hash The prefix hash of the block.
+     * @param blocks The block holding the finished contents, one per block-table layer.
+     * The observer stores the block now, whatever its write policy, so the kept context survives an eviction from
+     * device memory. The default does nothing.
+     */
+    virtual void on_blocks_retained(size_t hash, const BlocksPerLayer& blocks) {
+        (void)hash;
+        (void)blocks;
+    }
+
+    /**
      * @brief Tells where a published block sits in its prompt's chain.
      * @param hash The prefix hash of the block.
      * @param parent_hash The prefix hash of the preceding block of the same chain; meaningful when @p has_parent.
