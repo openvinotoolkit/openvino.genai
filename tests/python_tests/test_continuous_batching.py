@@ -319,16 +319,6 @@ def test_cache_offload_rejects_invalid_scheduler_config(
         ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, scheduler_config, "CPU")
 
 
-def test_cache_offload_rejects_share_in_flight_prefix(model_facebook_opt_125m: OVConvertedModelSchema, tmp_path: Path):
-    scheduler_config = SchedulerConfig()
-    scheduler_config.enable_prefix_caching = True
-    scheduler_config.share_in_flight_prefix = True
-    scheduler_config.cache_offload = CacheOffloadConfig(ssd_cache_capacity_gb=0.25, kv_cache_dir=str(tmp_path))
-
-    with pytest.raises(RuntimeError, match="cache_offload is not supported together with share_in_flight_prefix"):
-        ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, scheduler_config, "CPU")
-
-
 def test_cache_offload_with_speculative_decoding_rejects_cache_retention(tmp_path: Path):
     target_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3").models_path
     properties = {hints.inference_precision: ov.Type.f32, hints.kv_cache_precision: ov.Type.f32}
@@ -1089,7 +1079,11 @@ def test_hybrid_cached_prefix_with_new_input(llm_model: OVConvertedModelSchema):
 
 
 def _generate_with_shared_prefix(
-    models_path: Path, share_in_flight_prefix: bool, dynamic_split_fuse: bool, prompts: list[ov.Tensor]
+    models_path: Path,
+    share_in_flight_prefix: bool,
+    dynamic_split_fuse: bool,
+    prompts: list[ov.Tensor],
+    offload_dir: Path | None = None,
 ):
     scheduler_config = SchedulerConfig()
     scheduler_config.enable_prefix_caching = True
@@ -1097,13 +1091,18 @@ def _generate_with_shared_prefix(
     scheduler_config.dynamic_split_fuse = dynamic_split_fuse
     scheduler_config.max_num_batched_tokens = 64 if dynamic_split_fuse else 256
     scheduler_config.num_kv_blocks = 64
+    if offload_dir is not None:
+        scheduler_config.cache_offload = CacheOffloadConfig(ssd_cache_capacity_gb=0.25, kv_cache_dir=str(offload_dir))
     pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
     generation_config = GenerationConfig(max_new_tokens=8, ignore_eos=True, do_sample=False)
     return pipe.generate(prompts, [generation_config] * len(prompts))
 
 
+@pytest.mark.parametrize("cache_offload", [False, True], ids=["no_offload", "offload"])
 @pytest.mark.parametrize("dynamic_split_fuse", [True, False])
-def test_share_in_flight_prefix(model_facebook_opt_125m: OVConvertedModelSchema, dynamic_split_fuse: bool):
+def test_share_in_flight_prefix(
+    model_facebook_opt_125m: OVConvertedModelSchema, dynamic_split_fuse: bool, cache_offload: bool, tmp_path: Path
+):
     tokenizer = model_facebook_opt_125m.hf_tokenizer
     prefix = tokenizer("You are a support assistant. Answer briefly and list the next steps. " * 20).input_ids[:200]
     prompts = [
@@ -1112,7 +1111,13 @@ def test_share_in_flight_prefix(model_facebook_opt_125m: OVConvertedModelSchema,
     ]
 
     reference = _generate_with_shared_prefix(model_facebook_opt_125m.models_path, False, dynamic_split_fuse, prompts)
-    shared = _generate_with_shared_prefix(model_facebook_opt_125m.models_path, True, dynamic_split_fuse, prompts)
+    shared = _generate_with_shared_prefix(
+        model_facebook_opt_125m.models_path,
+        True,
+        dynamic_split_fuse,
+        prompts,
+        offload_dir=tmp_path if cache_offload else None,
+    )
 
     for ref, res in zip(reference, shared):
         assert res.m_generation_ids == ref.m_generation_ids
