@@ -547,6 +547,10 @@ public:
         return m_directory->persistent();
     }
 
+    bool wants_chain_context() const override {
+        return false;
+    }
+
 private:
     using Recency = std::list<ContentHash>;  // least recently used first
     struct Entry {

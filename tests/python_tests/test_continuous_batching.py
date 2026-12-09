@@ -19,6 +19,7 @@ import openvino.properties.hint as hints
 from openvino_genai import (
     CacheOffloadConfig,
     CacheOffloadWritePolicy,
+    CacheStorePluginConfig,
     ContinuousBatchingPipeline,
     LLMPipeline,
     GenerationConfig,
@@ -197,9 +198,18 @@ def test_cache_offload_config_defaults():
     config = CacheOffloadConfig()
 
     assert config.write_policy == CacheOffloadWritePolicy.ON_EVICT
+    assert config.dram_cache_capacity_gb == 0
     assert config.ssd_cache_capacity_gb == 0
     assert config.kv_cache_dir == ""
     assert config.reuse_ssd_cache is True
+    assert config.plugin is None
+
+    plugin = CacheStorePluginConfig()
+    assert plugin.library_path == ""
+    assert plugin.provider_name == ""
+    assert plugin.debug_log_path == ""
+    assert plugin.timeout_ms == 10000
+    assert plugin.properties == {}
 
     assert SchedulerConfig().cache_offload is None
 
@@ -207,15 +217,29 @@ def test_cache_offload_config_defaults():
 def test_cache_offload_config_keyword_construction_and_assignment(tmp_path: Path):
     config = CacheOffloadConfig(
         write_policy=CacheOffloadWritePolicy.WRITE_THROUGH,
+        dram_cache_capacity_gb=2,
         ssd_cache_capacity_gb=0.5,
         kv_cache_dir=str(tmp_path),
         reuse_ssd_cache=False,
+        plugin=CacheStorePluginConfig(
+            library_path="plugin.dll",
+            provider_name="provider",
+            debug_log_path=str(tmp_path / "logs"),
+            timeout_ms=2500,
+            properties={"tier": "ssd"},
+        ),
     )
 
     assert config.write_policy == CacheOffloadWritePolicy.WRITE_THROUGH
+    assert config.dram_cache_capacity_gb == 2
     assert config.ssd_cache_capacity_gb == 0.5
     assert config.kv_cache_dir == str(tmp_path)
     assert config.reuse_ssd_cache is False
+    assert config.plugin.library_path == "plugin.dll"
+    assert config.plugin.provider_name == "provider"
+    assert config.plugin.debug_log_path == str(tmp_path / "logs")
+    assert config.plugin.timeout_ms == 2500
+    assert config.plugin.properties == {"tier": "ssd"}
     config.validate()
     assert "ssd_cache_capacity_gb: 0.5" in config.to_string()
     assert "WRITE_THROUGH" in config.to_string()
@@ -223,6 +247,7 @@ def test_cache_offload_config_keyword_construction_and_assignment(tmp_path: Path
     scheduler_config = SchedulerConfig()
     scheduler_config.cache_offload = config
     assert scheduler_config.cache_offload.ssd_cache_capacity_gb == 0.5
+    assert scheduler_config.cache_offload.plugin.library_path == "plugin.dll"
 
     scheduler_config.cache_offload = None
     assert scheduler_config.cache_offload is None
@@ -238,8 +263,28 @@ def test_cache_offload_members_are_copies_that_are_assigned_back(tmp_path: Path)
 
     edited = scheduler_config.cache_offload
     edited.ssd_cache_capacity_gb = 8
+    edited.plugin = CacheStorePluginConfig(library_path="plugin.dll")
     scheduler_config.cache_offload = edited
     assert scheduler_config.cache_offload.ssd_cache_capacity_gb == 8
+    assert scheduler_config.cache_offload.plugin.library_path == "plugin.dll"
+
+    scheduler_config.cache_offload.plugin = None
+    assert scheduler_config.cache_offload.plugin is not None
+
+
+def test_cache_offload_member_outlives_the_reset_of_its_parent_member(tmp_path: Path):
+    config = CacheOffloadConfig(
+        ssd_cache_capacity_gb=1, kv_cache_dir=str(tmp_path), plugin=CacheStorePluginConfig(library_path="plugin.dll")
+    )
+    scheduler_config = SchedulerConfig()
+    scheduler_config.cache_offload = config
+
+    plugin = config.plugin
+    offload = scheduler_config.cache_offload
+    config.plugin = None
+    scheduler_config.cache_offload = None
+    assert plugin.library_path == "plugin.dll"
+    assert offload.ssd_cache_capacity_gb == 1
 
 
 @pytest.mark.parametrize(

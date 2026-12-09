@@ -26,17 +26,39 @@ struct PrefixKey {
 };
 
 /**
+ * @brief What one prefix restore of one request found for one cache group, in tokens.
+ *
+ * For a group of state checkpoints (linear attention) a count is the position of the checkpoint, not the length of a
+ * contiguous run of blocks.
+ */
+struct RestoreStats {
+    size_t prompt_tokens = 0;      ///< length of the request's prompt
+    size_t device_hit_tokens = 0;  ///< already in the device cache when the restore began
+    size_t store_hit_tokens = 0;   ///< read from the store and written to the device cache, all rounds together
+    size_t reused_tokens = 0;      ///< prefix length the request finally uses
+};
+
+/// The tokens a state checkpoint (linear attention) covers: the whole prompt prefix from position 0 up to it.
+struct PrefixTokens {
+    PrefixKey key;
+    std::shared_ptr<const std::vector<int64_t>> token_ids;
+};
+
+/**
  * @brief Host-internal, key-addressed interface to a KV/linear-attention cache block store.
  *
  * The calls that move blocks never throw: a failure is reported per block (false), and a store that fails is simply
- * a store that does not have the block.
+ * a store that does not have the block. The one place that turns a plugin's status codes and exceptions into that is
+ * the store itself.
  *
  * A block is identified purely by its PrefixKey; implementations own whatever indexing, placement and eviction scheme
  * they like internally, and callers never see or manage a physical storage location. Every store evicts by its own
  * policy when it is full: a write never fails for lack of capacity, and any block written earlier may be gone by the
  * time it is asked for again, in which case the caller recomputes it.
  *
- * This is the in-tree C++ seam behind KVCacheOffloadCache / LinearAttentionOffloadCache.
+ * This is the in-tree C++ seam behind KVCacheOffloadCache / LinearAttentionOffloadCache. It mirrors the addressing
+ * model of the stable third-party plugin ABI in kv_cache_store_provider_abi.h but is a plain C++ interface, not a
+ * frozen binary contract.
  */
 class IKVCacheStore {
 public:
@@ -81,15 +103,39 @@ public:
     /// Whether blocks stay in the store after this pipeline, so that they are keyed by the 128-bit digest.
     virtual bool is_persistent() const = 0;
 
+    /// Whether the store wants a block written only after the chain of blocks before it was probed (see has_blocks()).
+    virtual bool wants_chain_context() const = 0;
+
     /// Makes everything written so far durable. A synchronous write does not imply persistence for a buffering
     /// backend, so callers that report data as saved must flush first. A failure is logged by the store.
     virtual void flush() noexcept {}
+
+    /**
+     * @brief Tells the store what a prefix restore found, once per request after the restore is decided.
+     * @return Whether the store took the report and so reports the reuse metrics itself; when false the caller
+     * reports them.
+     */
+    virtual bool report_restore_stats(const RestoreStats& /*stats*/) noexcept {
+        return false;
+    }
+
+    /// Whether the store wants to know which tokens each linear-attention checkpoint covers. The caller then calls
+    /// announce_prefix_tokens() before it probes or writes checkpoints.
+    virtual bool wants_prefix_tokens() const {
+        return false;
+    }
+
+    /// Tells the store the tokens of the checkpoints of the call that follows. A checkpoint whose tokens are no longer
+    /// known is left out, and the store has to cope with that.
+    virtual void announce_prefix_tokens(const std::vector<PrefixTokens>& /*prefixes*/) noexcept {}
 };
 
 /**
  * @brief The stores of all cache groups of one pipeline (KV, and linear attention for a hybrid model), opened together.
  *
- * Each group is used through an IKVCacheStore view.
+ * Each group is used through an IKVCacheStore view. The views of a store that serves all groups from one instance
+ * (a plugin with OV_KVCACHE_CAP_MULTI_GROUP) share that instance, so everything the pipeline writes reaches it in one
+ * place; other backends hand out independent stores.
  */
 class IGroupedKVCacheStore {
 public:
@@ -99,6 +145,23 @@ public:
 
     /// Hands out the view of group @p index; each view can be taken once.
     virtual std::unique_ptr<IKVCacheStore> group(size_t index) = 0;
+};
+
+/// A set of ready views, one per group.
+class ViewSetKVCacheStore final : public IGroupedKVCacheStore {
+public:
+    explicit ViewSetKVCacheStore(std::vector<std::unique_ptr<IKVCacheStore>> views) : m_views(std::move(views)) {}
+
+    size_t group_count() const override {
+        return m_views.size();
+    }
+
+    std::unique_ptr<IKVCacheStore> group(size_t index) override {
+        return std::move(m_views.at(index));
+    }
+
+private:
+    std::vector<std::unique_ptr<IKVCacheStore>> m_views;
 };
 
 }  // namespace ov::genai

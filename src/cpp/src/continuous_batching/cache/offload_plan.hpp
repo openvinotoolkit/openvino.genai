@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "continuous_batching/cache/offload_settings.hpp"
+#include "logger.hpp"
 #include "openvino/genai/cache_offload.hpp"
 
 namespace ov::genai {
@@ -97,22 +98,53 @@ inline GroupBudgets split_budget(const std::vector<GroupCost>& groups, std::uint
  * @brief Resolves what the user configured and the model's cache groups into what the offload internals use.
  *
  * @param groups The cache groups of the model: the KV cache first, then linear attention if the model has it.
- * @return Settings with the SSD budget split over the groups so that all of them reach the same number of tokens.
- * Throws when the budget cannot hold one block of every group.
+ * @param plugin_caps What the configured plugin can do; ignored without a plugin.
+ * @return Settings with the SSD budget, and the DRAM budget of a plugin with a DRAM tier, split over the groups so that
+ * all of them reach the same number of tokens. Throws when a budget cannot hold one block of every group, or when
+ * the DRAM tier is the only one and nothing serves it.
  */
-inline OffloadSettings resolve_offload_settings(const CacheOffloadConfig& config, const std::vector<GroupCost>& groups) {
+inline OffloadSettings resolve_offload_settings(const CacheOffloadConfig& config,
+                                                const std::vector<GroupCost>& groups,
+                                                const StorePluginCaps& plugin_caps = {}) {
     config.validate();
     OPENVINO_ASSERT(!groups.empty() && groups.size() <= 2, "Cache offload serves the KV cache and at most one linear attention cache");
+
+    // The built-in DRAM tier does not exist yet; only a plugin that advertises one serves it.
+    const bool dram_requested = config.dram_cache_capacity_gb > 0.0;
+    const bool dram_served = dram_requested && config.plugin.has_value() && plugin_caps.dram_tier;
+    if (dram_requested && !dram_served) {
+        OPENVINO_ASSERT(config.ssd_cache_capacity_gb > 0.0,
+                        "CacheOffloadConfig dram_cache_capacity_gb alone needs a store plugin that advertises a DRAM tier "
+                        "(OV_KVCACHE_CAP_DRAM_TIER); the built-in DRAM tier is not implemented, set ssd_cache_capacity_gb as well");
+        GENAI_WARN("CacheOffloadConfig dram_cache_capacity_gb=%g is ignored: %s, so offload runs on the SSD tier only",
+                   config.dram_cache_capacity_gb,
+                   config.plugin.has_value() ? "the store plugin has no DRAM tier" : "the built-in DRAM tier is not implemented yet");
+    }
 
     OffloadSettings settings;
     settings.kv_cache_dir = config.kv_cache_dir;
     settings.reuse_ssd_cache = config.reuse_ssd_cache;
     settings.store_completed_blocks = config.write_policy == CacheOffloadWritePolicy::WRITE_THROUGH;
+    if (config.plugin.has_value()) {
+        settings.store_library_path = config.plugin->library_path;
+        settings.store_provider_name = config.plugin->provider_name;
+        settings.debug_log_path = config.plugin->debug_log_path;
+        settings.store_properties = config.plugin->properties;
+        settings.store_timeout_ms = config.plugin->timeout_ms;
+    }
 
-    const auto ssd_bytes = static_cast<std::uint64_t>(std::llround(config.ssd_cache_capacity_gb * (1ull << 30)));
-    const GroupBudgets ssd = split_budget(groups, ssd_bytes, "ssd_cache_capacity_gb");
-    settings.capacity_bytes = ssd.first;
-    settings.linear_attention_capacity_bytes = ssd.second;
+    if (config.ssd_cache_capacity_gb > 0.0) {
+        const auto ssd_bytes = static_cast<std::uint64_t>(std::llround(config.ssd_cache_capacity_gb * (1ull << 30)));
+        const GroupBudgets ssd = split_budget(groups, ssd_bytes, "ssd_cache_capacity_gb");
+        settings.capacity_bytes = ssd.first;
+        settings.linear_attention_capacity_bytes = ssd.second;
+    }
+    if (dram_served) {
+        const auto dram_bytes = static_cast<std::uint64_t>(std::llround(config.dram_cache_capacity_gb * (1ull << 30)));
+        const GroupBudgets dram = split_budget(groups, dram_bytes, "dram_cache_capacity_gb");
+        settings.dram_capacity_bytes = dram.first;
+        settings.linear_attention_dram_capacity_bytes = dram.second;
+    }
     return settings;
 }
 

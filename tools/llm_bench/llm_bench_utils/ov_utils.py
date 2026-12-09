@@ -243,6 +243,8 @@ def get_scheduler_config_genai(config_data, config_name="CB config"):
             offload_kwargs["write_policy"] = getattr(
                 openvino_genai.CacheOffloadWritePolicy, offload_kwargs["write_policy"]
             )
+        if isinstance(offload_kwargs.get("plugin"), dict):
+            offload_kwargs["plugin"] = openvino_genai.CacheStorePluginConfig(**offload_kwargs["plugin"])
         scheduler_config.cache_offload = openvino_genai.CacheOffloadConfig(**offload_kwargs)
 
     return scheduler_config
@@ -965,8 +967,21 @@ def create_image_text_gen_model(model_path, device, memory_data_collector, **kwa
         try:
             model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=False)
         except Exception:
-            model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
-            remote_code = True
+            try:
+                model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+                remote_code = True
+            except Exception as exp:
+                if not kwargs.get("genai", True):
+                    raise
+                # OpenVINO GenAI pipelines (VLMPipeline) don't need a Transformers AutoConfig to run;
+                # fall back to a minimal shim built from config.json so newly released architectures that
+                # Transformers doesn't recognize yet (e.g. qwen3_5) can still be benchmarked via GenAI.
+                log.warning(
+                    f"AutoConfig.from_pretrained failed for `{model_path}`: {exp}. Falling back to a minimal "
+                    "config shim read from config.json since the GenAI pipeline does not require a Transformers AutoConfig."
+                )
+                config_json = json.loads((Path(model_path) / "config.json").read_text(encoding="utf-8"))
+                model_config = types.SimpleNamespace(model_type=config_json.get("model_type", "unknown"))
         if kwargs.get("genai", True):
             if not is_genai_available(log_msg=True):
                 raise RuntimeError("OpenVINO GenAI based benchmarking is required, but not available.")

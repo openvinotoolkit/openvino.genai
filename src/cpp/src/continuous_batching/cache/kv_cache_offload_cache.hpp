@@ -8,8 +8,8 @@
 
 namespace ov::genai {
 
-/// Second-level prefix cache holding KV block contents in a key-addressed store. See BlockOffloadTier for the
-/// implementation, shared with
+/// Second-level prefix cache holding KV block contents in a key-addressed store (disk file or
+/// third-party plugin). See BlockOffloadTier for the implementation, shared with
 /// LinearAttentionOffloadCache.
 using KVCacheOffloadCache = BlockOffloadTier<KVCacheManager>;
 

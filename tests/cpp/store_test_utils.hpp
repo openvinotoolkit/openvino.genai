@@ -80,6 +80,9 @@ public:
     bool is_persistent() const override {
         return is_plugin_backed();
     }
+    bool wants_chain_context() const override {
+        return is_plugin_backed();
+    }
 
 protected:
     static std::vector<size_t> hashes_of(const std::vector<PrefixKey>& keys) {

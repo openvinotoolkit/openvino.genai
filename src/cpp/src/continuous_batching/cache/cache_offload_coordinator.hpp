@@ -33,7 +33,11 @@ namespace ov::genai {
  */
 class CacheOffloadCoordinator {
 public:
-    explicit CacheOffloadCoordinator(std::string model_identity = {}) : m_model_identity(std::move(model_identity)) {}
+    /// @param run_private The identity is one that no later run will have (the model could not be identified); a plugin
+    /// is asked to purge the namespaces of this run when the stores are closed.
+    explicit CacheOffloadCoordinator(std::string model_identity = {}, bool run_private = false)
+        : m_model_identity(std::move(model_identity)),
+          m_run_private(run_private) {}
 
     CacheOffloadCoordinator(const CacheOffloadCoordinator&) = delete;
     CacheOffloadCoordinator& operator=(const CacheOffloadCoordinator&) = delete;
@@ -56,8 +60,9 @@ public:
      * @brief Opens the store of the KV cache and, for a hybrid model, of the linear attention cache together, creates
      * their offload tiers and attaches each to its block manager.
      *
-     * The stores are opened as one set (see open_grouped_kv_cache_store). The slot sizes differ, so each group keeps
-     * its own layout and capacity.
+     * The stores are opened as one set (see open_grouped_kv_cache_store), so the plugin serves the KV blocks and the
+     * linear attention checkpoints of a request from one instance. The slot sizes
+     * differ, so each group keeps its own layout and capacity.
      *
      * @param la_manager Linear attention cache manager, or null when that cache is not offloaded.
      */
@@ -75,7 +80,9 @@ public:
             "kv",
             group_name("kv", kv_manager.get_block_layout(), kv_block_tokens, device, kv_manager.get_layout_signature()),
             kv_manager.get_block_layout(),
-            offload_config.capacity_bytes});
+            kv_block_tokens,
+            offload_config.capacity_bytes,
+            offload_config.dram_capacity_bytes});
         if (la_manager != nullptr) {
             // The LA block manager's block size is the checkpoint interval in tokens.
             const size_t la_interval = la_block_manager->get_block_size();
@@ -83,13 +90,20 @@ public:
                 "la",
                 group_name("la", la_manager->get_block_layout(), la_interval, device, la_manager->get_layout_signature()),
                 la_manager->get_block_layout(),
-                offload_config.linear_attention_capacity_bytes});
+                la_interval,
+                offload_config.linear_attention_capacity_bytes,
+                offload_config.linear_attention_dram_capacity_bytes});
         }
 
         // Only the blocks of an identified model are of use to a later run.
         OffloadSettings settings = offload_config;
         settings.persistent = !m_model_identity.empty();
         GENAI_INFO("KV cache offload plan: %s", settings.to_string().c_str());
+        if (m_run_private && !settings.store_library_path.empty()) {
+            // The purge runs after the stores are gone, since m_run_private_purge is declared before them.
+            m_run_private_purge.settings = settings;
+            m_run_private_purge.namespaces.push_back(shared_namespace(specs));
+        }
         auto stores = open_grouped_kv_cache_store(specs, settings, device, shared_namespace(specs));
         auto kv_store = stores->group(0);
         GENAI_INFO("[KV_TRACE] kv_cache_offload slot_bytes=%zu capacity_blocks=%zu",
@@ -116,6 +130,8 @@ public:
             la_block_manager->set_overwritten_block_observer(m_la.get());
             m_la_block_manager = la_block_manager;
             m_la->set_store_completed_blocks(offload_config.store_completed_blocks);
+            // The LA block manager's block size is the checkpoint interval in tokens.
+            m_la->enable_prefix_tokens(la_block_manager->get_block_size());
         }
     }
 
@@ -209,23 +225,27 @@ public:
     }
 
     /**
-     * @brief Logs what the restore of one request found, once the restore is decided.
+     * @brief Tells each tier's store what the restore of one request found, once the restore is decided. A store that
+     * takes the report reports the reuse metrics itself; for any other the host logs one summary line.
      *
      * @param reused_tokens Prefix length the request finally uses, the same for both caches of a hybrid model.
      */
     void report_restore(const SequenceGroup::Ptr& sequence_group, const WarmupReport& found, size_t reused_tokens) {
         const size_t prompt_tokens = sequence_group->get_prompt_len();
-        const auto report_tier = [&](const auto& tier, const WarmupStats& stats, const char* cache_name) {
+        const auto report_tier = [&](auto& tier, const WarmupStats& stats, const char* cache_name) {
             if (tier == nullptr) {
                 return;
             }
-            GENAI_INFO("%s prefix restore: request=%llu prompt=%zu device_hit=%zu store_hit=%zu reused=%zu",
-                       cache_name,
-                       static_cast<unsigned long long>(sequence_group->get_request_id()),
-                       prompt_tokens,
-                       stats.device_hit_tokens,
-                       stats.store_hit_tokens,
-                       reused_tokens);
+            const RestoreStats restore_stats{prompt_tokens, stats.device_hit_tokens, stats.store_hit_tokens, reused_tokens};
+            if (!tier->report_restore_stats(restore_stats)) {
+                GENAI_INFO("%s prefix restore: request=%llu prompt=%zu device_hit=%zu store_hit=%zu reused=%zu",
+                           cache_name,
+                           static_cast<unsigned long long>(sequence_group->get_request_id()),
+                           restore_stats.prompt_tokens,
+                           restore_stats.device_hit_tokens,
+                           restore_stats.store_hit_tokens,
+                           restore_stats.reused_tokens);
+            }
         };
         report_tier(m_kv, found.kv, "KV cache");
         report_tier(m_la, found.la, "Linear attention cache");
@@ -234,6 +254,19 @@ public:
 private:
     std::mutex m_warm_mutex;
     std::string m_model_identity;
+    bool m_run_private = false;
+
+    /// Purges what a plugin kept for a namespace that only this run could use, once the stores are closed: it is
+    /// declared before them, so it is destroyed after them.
+    struct RunPrivatePurge {
+        OffloadSettings settings;
+        std::vector<std::string> namespaces;
+        ~RunPrivatePurge() {
+            if (!namespaces.empty()) {
+                purge_plugin_namespaces(settings, namespaces);
+            }
+        }
+    } m_run_private_purge;
 
     std::unique_ptr<KVCacheOffloadCache> m_kv;
     std::unique_ptr<LinearAttentionOffloadCache> m_la;

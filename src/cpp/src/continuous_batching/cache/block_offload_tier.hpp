@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -24,6 +26,7 @@
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
 #include "logger.hpp"
 #include "prefix_digest_registry.hpp"
+#include "prefix_token_registry.hpp"
 
 namespace ov::genai {
 
@@ -35,7 +38,7 @@ struct BlockOffloadTierTraits;
 
 /**
  * @brief Second-level prefix cache holding block contents of one physical cache type (KV or linear
- * attention) in a key-addressed store (an in-tree file, see IKVCacheStore).
+ * attention) in a key-addressed store (an in-tree file or a third-party plugin, see IKVCacheStore).
  *
  * Blocks are written when the in-memory prefix cache is about to overwrite them, which is the last
  * point where their contents are still intact (or, with store_completed_blocks, as soon as the
@@ -103,11 +106,12 @@ public:
         OPENVINO_ASSERT(m_max_queued_stores > 0, Traits::kKind, " needs at least one staging buffer");
         OPENVINO_ASSERT(m_store->block_bytes() == m_cache_manager.get_block_layout().get_slot_size(),
                         Traits::kKind, " store block size does not match the cache block layout");
+        m_track_chains = m_store->wants_chain_context();
         if (m_store->is_persistent()) {
             // A store that outlives this process is keyed by the 128-bit digest, which Sequence records on request.
             m_digest_lease.emplace();
         }
-        m_max_store_hits = std::max<std::size_t>(65536, 8 * m_store->capacity_blocks_hint());
+        m_max_links = std::max<std::size_t>(65536, 8 * m_store->capacity_blocks_hint());
         m_writer = std::thread(&BlockOffloadTier::run_writer, this);
     }
 
@@ -125,6 +129,19 @@ public:
     BlockOffloadTier(const BlockOffloadTier&) = delete;
     BlockOffloadTier& operator=(const BlockOffloadTier&) = delete;
 
+    /**
+     * @brief Starts telling a store that wants it which tokens each of its blocks covers.
+     * @param block_size Tokens between two blocks of this tier: the checkpoint interval of linear attention.
+     *
+     * Sequence records the tokens of the prefixes it hashes with @p block_size while this tier lives. Only a store of
+     * state checkpoints asks for them, so a KV tier never calls this.
+     */
+    void enable_prefix_tokens(std::size_t block_size) {
+        if (m_store->wants_prefix_tokens()) {
+            m_token_lease.emplace(block_size);
+        }
+    }
+
     void on_blocks_overwritten(std::size_t hash, const BlocksPerLayer& blocks) override {
         queue_store(hash, blocks, "overwritten");
     }
@@ -141,6 +158,15 @@ public:
         m_store_completed_blocks = enabled;
     }
 
+    void on_prefix_link(std::size_t hash, std::size_t parent_hash, bool has_parent) override {
+        if (!m_track_chains) {
+            return;
+        }
+        const std::optional<ContentHash> digest = PrefixDigestRegistry::instance().find(hash);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        record_link_locked(hash, parent_hash, has_parent, digest);
+    }
+
     bool contains(std::size_t hash) const override {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (find_queued(hash) != nullptr) {
@@ -155,7 +181,7 @@ public:
      * @brief Asks the store about a whole prefix chain in one call, from block 0 in order, and remembers the answer.
      *
      * This is the only way the store is asked whether it holds a block: contains() and load_into() rely on
-     * what the latest probes found.
+     * what the latest probes found. Probe a chain before writing blocks of it so the store learns their place.
      */
     std::vector<bool> probe(const std::vector<std::size_t>& chain) override {
         std::vector<bool> present(chain.size(), false);
@@ -163,7 +189,8 @@ public:
             return present;
         }
         std::vector<bool> in_store;
-        // The digests are resolved here, once, so that the keys of this probe name every block by one digest.
+        // The digests are resolved here, once, and pinned with the chain links below, so later requests for these
+        // blocks name them by the same key even if the registry has moved on.
         std::vector<std::optional<ContentHash>> digests(chain.size());
         if (m_digest_lease) {
             digests = PrefixDigestRegistry::instance().find_many(chain);
@@ -173,6 +200,7 @@ public:
         for (std::size_t i = 0; i < chain.size(); ++i) {
             keys.push_back(PrefixKey{chain[i], digests[i]});
         }
+        announce_prefix_tokens(keys);
         // A store reports a failed probe as blocks it does not have.
         in_store = m_store->has_blocks(keys);
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -185,6 +213,9 @@ public:
                 m_store_hits.erase(chain[i]);
             }
             present[i] = stored || find_queued(chain[i]) != nullptr;
+            if (m_track_chains) {
+                record_link_locked(chain[i], i > 0 ? chain[i - 1] : 0, i > 0, digests[i]);
+            }
         }
         return present;
     }
@@ -332,6 +363,12 @@ public:
         return true;
     }
 
+    /// Hands what a prefix restore found to the store, with no lock held, as a plugin store may be slow.
+    /// @return Whether the store reports the reuse metrics itself.
+    bool report_restore_stats(const RestoreStats& stats) {
+        return m_store->report_restore_stats(stats);
+    }
+
     Statistics get_statistics() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_statistics;
@@ -341,10 +378,39 @@ private:
     /// A block whose contents are already copied out but not yet on disk.
     struct QueuedStore {
         std::size_t hash = 0;
-        // The 128-bit digest behind hash, when known; a persistent store addresses the block by it.
+        // The 128-bit digest behind hash, when known; a plugin store addresses the block by it.
         std::optional<ContentHash> digest;
         std::vector<uint8_t> data;
     };
+
+    /// Where a block sits in its chain.
+    struct ChainLink {
+        std::size_t parent = 0;
+        bool has_parent = false;
+        std::optional<ContentHash> digest;
+        std::list<std::size_t>::iterator order;  ///< where the link sits in m_link_order
+    };
+
+    void record_link_locked(std::size_t hash,
+                            std::size_t parent,
+                            bool has_parent,
+                            const std::optional<ContentHash>& digest) {
+        if (const auto found = m_links.find(hash); found != m_links.end()) {
+            ChainLink& link = found->second;
+            link.parent = parent;
+            link.has_parent = has_parent;
+            link.digest = digest ? digest : link.digest;
+            // A link that is used again is the newest, so the blocks every prompt starts with outlive the ring.
+            m_link_order.splice(m_link_order.end(), m_link_order, link.order);
+            return;
+        }
+        m_link_order.push_back(hash);
+        m_links.emplace(hash, ChainLink{parent, has_parent, digest, std::prev(m_link_order.end())});
+        if (m_links.size() > m_max_links) {
+            m_links.erase(m_link_order.front());
+            m_link_order.pop_front();
+        }
+    }
 
     /// Copies the block out and queues it for the writer thread unless it is already stored or queued.
     void queue_store(std::size_t hash, const BlocksPerLayer& blocks, const char* reason) {
@@ -421,22 +487,50 @@ private:
             for (const QueuedStore& queued : m_queued_stores) {
                 batch.push_back(&queued);
             }
+            std::vector<bool> already_present(batch.size(), false);
             std::vector<bool> stored(batch.size(), false);
+            // The chains of the blocks of one batch overlap, so only the chains no other chain of the batch extends are
+            // probed, once each. They are built here and not when a block is queued, off the block manager's lock.
+            std::vector<std::vector<PrefixKey>> chains_to_probe;
+            if (m_track_chains) {
+                chains_to_probe = maximal_chains_locked(batch);
+            }
 
             lock.unlock();
             {
+                std::unordered_map<std::size_t, bool> in_store;
+                for (const std::vector<PrefixKey>& chain : chains_to_probe) {
+                    announce_prefix_tokens(chain);
+                    // Every write is preceded by a probe of its chain from block 0, so the store can place the block.
+                    const std::vector<bool> present = m_store->has_blocks(chain);
+                    for (std::size_t i = 0; i < chain.size(); ++i) {
+                        in_store[chain[i].hash] = i < present.size() && present[i];
+                    }
+                }
                 std::vector<PrefixKey> keys;
                 std::vector<const std::vector<uint8_t>*> data;
-                for (const QueuedStore* queued : batch) {
-                    keys.push_back(PrefixKey{queued->hash, queued->digest});
-                    data.push_back(&queued->data);
-                }
-                // A store reports a block it failed to write as false, so a failed write only costs a recompute.
-                const std::vector<bool> written = m_store->write_blocks(keys, data);
+                std::vector<std::size_t> to_write;
                 for (std::size_t i = 0; i < batch.size(); ++i) {
-                    stored[i] = i < written.size() && written[i];
-                    if (!stored[i]) {
-                        GENAI_INFO("%s store did not take the block with hash %zu", Traits::kKind, keys[i].hash);
+                    if (m_track_chains) {
+                        // No index here knows what the store holds, so the probe also tells whether to skip.
+                        const auto probed = in_store.find(batch[i]->hash);
+                        already_present[i] = probed != in_store.end() && probed->second;
+                    }
+                    if (!already_present[i]) {
+                        to_write.push_back(i);
+                        keys.push_back(PrefixKey{batch[i]->hash, batch[i]->digest});
+                        data.push_back(&batch[i]->data);
+                    }
+                }
+                if (!to_write.empty()) {
+                    announce_prefix_tokens(keys);
+                    // A store reports a block it failed to write as false, so a failed write only costs a recompute.
+                    const std::vector<bool> written = m_store->write_blocks(keys, data);
+                    for (std::size_t i = 0; i < to_write.size(); ++i) {
+                        stored[to_write[i]] = i < written.size() && written[i];
+                        if (!stored[to_write[i]]) {
+                            GENAI_INFO("%s store did not take the block with hash %zu", Traits::kKind, keys[i].hash);
+                        }
                     }
                 }
             }
@@ -445,7 +539,10 @@ private:
             for (std::size_t i = 0; i < batch.size(); ++i) {
                 const std::size_t hash = m_queued_stores.front().hash;
                 m_queued_stores.pop_front();
-                if (stored[i]) {
+                if (already_present[i]) {
+                    ++m_statistics.num_already_present;
+                    remember_store_hit_locked(hash);
+                } else if (stored[i]) {
                     ++m_statistics.num_stored;
                     remember_store_hit_locked(hash);
                 } else {
@@ -456,19 +553,76 @@ private:
         }
     }
 
-    /// @return The digest of @p hash that Sequence recorded last, when this store is keyed by digests.
+    /// @return The chains of the blocks of @p batch that no other block of the batch lies behind, so that probing them
+    /// covers every block of the batch.
+    std::vector<std::vector<PrefixKey>> maximal_chains_locked(const std::vector<const QueuedStore*>& batch) const {
+        std::unordered_set<std::size_t> ancestors;
+        for (const QueuedStore* queued : batch) {
+            std::size_t current = queued->hash;
+            for (auto link = m_links.find(current); link != m_links.end() && link->second.has_parent; link = m_links.find(current)) {
+                current = link->second.parent;
+                // Whoever is behind this ancestor was walked before, so its own ancestors are known.
+                if (!ancestors.insert(current).second) {
+                    break;
+                }
+            }
+        }
+        std::vector<std::vector<PrefixKey>> chains;
+        for (const QueuedStore* queued : batch) {
+            if (ancestors.find(queued->hash) == ancestors.end()) {
+                chains.push_back(chain_to_locked(queued->hash));
+            }
+        }
+        return chains;
+    }
+
+    /// @return The chain from block 0 up to @p hash as far as it is known, in order.
+    std::vector<PrefixKey> chain_to_locked(std::size_t hash) const {
+        std::vector<PrefixKey> reversed;
+        std::size_t current = hash;
+        for (std::size_t steps = 0; steps <= m_links.size(); ++steps) {
+            reversed.push_back(PrefixKey{current, digest_locked(current)});
+            const auto it = m_links.find(current);
+            if (it == m_links.end() || !it->second.has_parent) {
+                break;
+            }
+            current = it->second.parent;
+        }
+        return std::vector<PrefixKey>(reversed.rbegin(), reversed.rend());
+    }
+
+    /// @return The digest of @p hash as pinned by a probe or a link, else what Sequence recorded last.
     std::optional<ContentHash> digest_locked(std::size_t hash) const {
         if (!m_digest_lease) {
             return std::nullopt;
+        }
+        if (const auto link = m_links.find(hash); link != m_links.end() && link->second.digest) {
+            return link->second.digest;
         }
         return PrefixDigestRegistry::instance().find(hash);
     }
 
     void remember_store_hit_locked(std::size_t hash) {
-        if (m_store_hits.size() >= m_max_store_hits) {
+        if (m_store_hits.size() >= m_max_links) {
             m_store_hits.clear();
         }
         m_store_hits.insert(hash);
+    }
+
+    /// Tells the store the tokens of the checkpoints in @p keys, when it asked for them. Called with no lock held.
+    void announce_prefix_tokens(const std::vector<PrefixKey>& keys) {
+        if (!m_token_lease) {
+            return;
+        }
+        std::vector<PrefixTokens> prefixes;
+        for (const PrefixKey& key : keys) {
+            if (auto token_ids = PrefixTokenRegistry::instance().find(key.hash)) {
+                prefixes.push_back(PrefixTokens{key, std::move(token_ids)});
+            }
+        }
+        if (!prefixes.empty()) {
+            m_store->announce_prefix_tokens(prefixes);
+        }
     }
 
     const QueuedStore* find_queued(std::size_t hash) const {
@@ -484,11 +638,17 @@ private:
     std::unique_ptr<IKVCacheStore> m_store;
     // Hashes the latest probes and writes found in the store; a hint, since the store evicts by its own policy.
     std::unordered_set<std::size_t> m_store_hits;
-    std::size_t m_max_store_hits = 0;
+    // Chain positions of published blocks, kept only for a plugin store, which wants the chain before a write.
+    std::unordered_map<std::size_t, ChainLink> m_links;
+    std::list<std::size_t> m_link_order;
+    std::size_t m_max_links = 0;
     std::size_t m_max_prefetch_bytes = 256ull * 1024 * 1024;
     std::size_t m_max_staging_bytes = kDefaultMaxStagingBytes;
-    // Held for a persistent store, so that Sequence records the digests it is keyed by.
+    bool m_track_chains = false;
+    // Held for a plugin store, so that Sequence records the digests it is keyed by.
     std::optional<PrefixDigestRegistry::Lease> m_digest_lease;
+    // Held for a store of state checkpoints that wants their tokens, so that Sequence records them.
+    std::optional<PrefixTokenRegistry::Lease> m_token_lease;
     bool m_store_completed_blocks = false;
     // A store stays queued until it is published, so readers never lose sight of it.
     std::deque<QueuedStore> m_queued_stores;

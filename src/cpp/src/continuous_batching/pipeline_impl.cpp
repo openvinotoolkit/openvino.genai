@@ -5,6 +5,7 @@
 #include <atomic>
 #include <future>
 #include <optional>
+#include <random>
 #include <thread>
 #include <utility>
 
@@ -189,9 +190,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     SchedulerConfig normalized_config = scheduler_config;
     normalized_config.validate();
 
-    // Offloaded blocks stay in the SSD tier after this pipeline, so the namespaces
+    // Offloaded blocks stay in the SSD tier after this pipeline (a plugin or the in-tree store), so the namespaces
     // they are stored under need to tell models apart.
     std::string model_identity;
+    bool model_identity_is_run_private = false;
     const bool offload_requested = normalized_config.cache_offload.has_value();
 
     // Resolve per-role MODEL_PROPERTIES overlay for the language model and
@@ -200,7 +202,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
 
     // apply LoRA
     auto filtered_properties = extract_adapters_from_properties(language_model_properties, &m_generation_config.adapters);
-    // The namespace the store opens under is derived from the base model's weights alone (see
+    // The namespace a plugin-backed store opens under is derived from the base model's weights alone (see
     // compute_model_identity), computed before any adapter is applied below. A pipeline configured with a static
     // LoRA adapter would therefore share that namespace with the same base model under a different adapter (or
     // none), silently reusing KV blocks computed under the wrong weights. Until adapters are folded into cache
@@ -211,7 +213,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
 
     // The weights are digested while the device compiles the model. The graph is walked and the constants are collected
     // here, before compile_model(): only the constants are read on the other thread, since a model must not be used by
-    // two threads at once. The store opens under the identity only after the compile, so it
+    // two threads at once. A store, the in-tree one or a plugin, opens under the identity only after the compile, so it
     // never runs under a provisional name; the wait is a memo lookup of milliseconds or the rest of the hashing.
     struct ModelIdentityTask {
         std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
@@ -301,9 +303,14 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
             model_identity = combine_model_identity(*identity_task.structure_digest, identity_task.weights_digest.get()) + '|' +
                              compute_numerics_fingerprint(compiled_model, utils::singleton_core());
         } catch (const std::exception& error) {
-            // A model that cannot be told apart from another gets a store of its own for this run: the store
-            // deletes it on exit.
+            // A model that cannot be told apart from another gets a store of its own for this run: the default store
+            // deletes it on exit, and a plugin gets a namespace that no later run will open.
             GENAI_WARN("KV cache offload cannot identify the model, so its blocks are not reused by a later run: %s", error.what());
+            if (normalized_config.cache_offload->plugin.has_value()) {
+                std::random_device random_device;
+                model_identity = "run_private_" + std::to_string(random_device()) + "_" + std::to_string(random_device());
+                model_identity_is_run_private = true;
+            }
         }
     }
 
@@ -323,7 +330,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                                                         normalized_config,
                                                         get_available_memory,
                                                         hidden_state_bytes_per_token,
-                                                        model_identity);
+                                                        model_identity,
+                                                        model_identity_is_run_private);
     cache_orchestrator->set_execution_mutex(&m_execution_mutex);
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 

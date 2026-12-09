@@ -977,7 +977,7 @@ private:
     std::map<uint64_t, LinearAttentionLiveState> m_linear_attention_live_states;
 
     std::mutex m_cached_blocks_map_mutex;
-    IOverwrittenBlockObserver* m_prefix_observer = nullptr;
+    IOverwrittenBlockObserver* m_link_observer = nullptr;
 public:
     struct PrefixRestorePlan {
         std::vector<size_t> block_content_lengths;
@@ -1319,7 +1319,7 @@ public:
     void set_overwritten_block_observer(IOverwrittenBlockObserver* observer) {
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         m_allocator.set_overwritten_block_observer(observer);
-        m_prefix_observer = observer;
+        m_link_observer = observer;
     }
 
     /**
@@ -2700,6 +2700,7 @@ public:
                         m_prefix_hash_to_cached_blocks[hash] = last_blocks;
                         unregister_cached_hash(prev_hash);
                         register_cached_content_length(hash, content_length);
+                        note_prefix_link(sequence, content_length, hash);
                     }
                 }
             }
@@ -2762,7 +2763,7 @@ public:
             if (completed_blocks[0]->has_published_hash()) {
                 // Only an offload observer wants these, and a stop-string trim can leave a block past the positions
                 // that get_hash() can identify.
-                if (m_prefix_observer != nullptr && content_length <= sequence->get_prefix_identity_length()) {
+                if (m_link_observer != nullptr && content_length <= sequence->get_prefix_identity_length()) {
                     const uint64_t published_hash = completed_blocks[0]->get_hash();
                     if (published_hash == sequence->get_hash(content_length, m_block_size)) {
                         completed_published_blocks.emplace_back(published_hash, std::move(completed_blocks));
@@ -2787,6 +2788,7 @@ public:
             }
             const auto [prepared_it, inserted] = prepared_blocks.emplace(hash, std::move(completed_blocks));
             OPENVINO_ASSERT(inserted, "Crossed cache boundaries must have distinct prefix identities");
+            note_prefix_link(sequence, content_length, hash);
             if (content_length_it == m_cached_hash_to_content_length.end()) {
                 prepared_hash_lengths.emplace(prepared_it->first, content_length);
                 ++prepared_length_counts[content_length];
@@ -2797,8 +2799,8 @@ public:
             for (const CacheBlock::Ptr& block : blocks) {
                 block->set_hash(hash);
             }
-            if (m_prefix_observer != nullptr) {
-                m_prefix_observer->on_blocks_published(hash, blocks);
+            if (m_link_observer != nullptr) {
+                m_link_observer->on_blocks_published(hash, blocks);
             }
         }
         m_prefix_hash_to_cached_blocks.merge(prepared_blocks);
@@ -2810,9 +2812,9 @@ public:
         }
         m_cached_content_length_ref_counts.merge(prepared_length_counts);
         m_cached_hash_to_content_length.merge(prepared_hash_lengths);
-        if (m_prefix_observer != nullptr) {
+        if (m_link_observer != nullptr) {
             for (const auto& [hash, blocks] : completed_published_blocks) {
-                m_prefix_observer->on_blocks_published(hash, blocks);
+                m_link_observer->on_blocks_published(hash, blocks);
             }
         }
     }
@@ -3256,6 +3258,18 @@ private:
         ++m_cached_content_length_ref_counts[content_length];
     }
 
+    /// Reports where the block ending at `content_length` sits in the sequence's chain (see on_prefix_link).
+    void note_prefix_link(const Sequence::Ptr& sequence, size_t content_length, uint64_t hash) {
+        if (m_link_observer == nullptr) {
+            return;
+        }
+        const size_t parent_length = (content_length - 1) / m_block_size * m_block_size;
+        const bool has_parent = parent_length > 0;
+        m_link_observer->on_prefix_link(hash,
+                                        has_parent ? sequence->get_hash(parent_length, m_block_size) : 0,
+                                        has_parent);
+    }
+
     void unregister_cached_hash(uint64_t hash) {
         auto hash_it = m_cached_hash_to_content_length.find(hash);
         if (hash_it == m_cached_hash_to_content_length.end()) {
@@ -3689,6 +3703,7 @@ private:
                     m_prefix_hash_to_cached_blocks[hash] = last_blocks_vec;
                     unregister_cached_hash(prev_hash);
                     register_cached_content_length(hash, content_length);
+                    note_prefix_link(sequence, content_length, hash);
                 }
             }
             for (size_t i = 0; i < num_blocks; ++i) {
@@ -3698,6 +3713,7 @@ private:
                 }
                 auto hash = sequence->get_hash(num_hashed_tokens, m_block_size);
                 auto blocks_for_all_layers = allocate_cached_block(hash, num_hashed_tokens);
+                note_prefix_link(sequence, num_hashed_tokens, hash);
                 for (size_t layer_idx = 0; layer_idx < blocks_for_all_layers.size(); layer_idx++) {
                     m_block_table[sequence_id][layer_idx].push_back(blocks_for_all_layers[layer_idx]);
                 }
