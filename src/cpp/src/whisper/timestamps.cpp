@@ -50,7 +50,6 @@ ov::genai::ExtractedSegments extract_segments(const std::vector<int64_t>& tokens
             extracted_segments.non_timestamp_tokens.insert(extracted_segments.non_timestamp_tokens.end(),
                                                            tokens.begin() + idx_start + 1,
                                                            tokens.begin() + i);
-            extracted_segments.segment_ranges.emplace_back(idx_start + 1, i);
             token_start = std::nullopt;
         }
     }
@@ -72,14 +71,12 @@ ov::genai::ExtractedSegments extract_segments(const std::vector<int64_t>& tokens
         extracted_segments.non_timestamp_tokens.insert(extracted_segments.non_timestamp_tokens.end(),
                                                        tokens.begin() + idx_start + 1,
                                                        tokens.end());
-
-        extracted_segments.segment_ranges.emplace_back(idx_start + 1, tokens.size());
     }
 
     // last timestamps generated in pairs <ts><ts><eos> -> speech segment continuation to the next chunk -> token_start
     // will have value single ending timestamp <ts><eos> -> no more speech till the end of current chunk -> set offset
     // to the end of frame
-    if (!token_start.has_value()) {
+    if (!token_start.has_value() || extracted_segments.last_offset == 0) {
         extracted_segments.last_offset = nb_max_frames;
     }
 

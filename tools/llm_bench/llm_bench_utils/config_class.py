@@ -93,6 +93,11 @@ class UseCaseVLMChat(UseCaseVLM):
 
 
 @dataclass
+class UseCaseVLMSpeech2Text(UseCaseVLM):
+    task = "speech_to_text"
+
+
+@dataclass
 class UseCaseSpeech2Text(UseCase):
     task = "speech_to_text"
     ov_cls: type | None = OVModelForSpeechSeq2Seq
@@ -213,8 +218,9 @@ USE_CASES = {
         UseCaseVLM(["qwen3-omni"], ov_cls=OVModelForMultimodalLM),
     ],
     "speech_to_text": [
-        UseCaseSpeech2Text(["whisper", "qwen3-asr", "fun-asr"]),
-        UseCaseSpeech2Text(["qwen3-omni"], ov_cls=OVModelForMultimodalLM),
+        UseCaseSpeech2Text(["whisper", "qwen3-asr", "fun-asr", "sense-voice"]),
+        UseCaseVLMSpeech2Text(["gemma4"]),
+        UseCaseVLMSpeech2Text(["qwen3-omni"], ov_cls=OVModelForMultimodalLM),
     ],
     "image_cls": [UseCaseImageCls(["vit"])],
     "code_gen": [

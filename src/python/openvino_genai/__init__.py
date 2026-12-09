@@ -48,12 +48,15 @@ from .py_openvino_genai import (
     VideoMetadata,
 )
 
-# Omni pipeline (Qwen3-Omni text + speech)
+# Omni pipeline (Qwen3-Omni, LFM3-Omni text + speech)
 
 from .py_openvino_genai import (
     OmniDecodedResults,
     OmniPipeline,
+    OmniStreamerBase,
     OmniTalkerSpeechConfig,
+    OmniTextSourceBase,
+    SpeechOutputMode,
     Talker,
     TalkerBase,
     TalkerPerfMetrics,
@@ -69,9 +72,13 @@ from .py_openvino_genai import (
 # LoRA
 from .py_openvino_genai import Adapter, AdapterConfig
 
+# Lookahead expert scheduling for MoE models
+from .py_openvino_genai import LESPredictor
+
 # Generation config
 from .py_openvino_genai import (
     GenerationConfig,
+    ReasoningConfig,
     StructuralTagItem,
     StructuralTagsConfig,
     StructuredOutputConfig,

@@ -24,7 +24,7 @@ from transformers import pipeline
 import queue
 from transformers.generation.streamers import BaseStreamer
 from openvino_genai import StreamingStatus
-from wrappers.speech_to_text import FunASROptimumPipeline, Qwen3ASROptimumPipeline
+from wrappers.speech_to_text import FunASROptimumPipeline, Qwen3ASROptimumPipeline, SenseVoiceOptimumPipeline
 
 
 def build_ov_tokenizer(hf_tokenizer):
@@ -294,6 +294,14 @@ def create_genai_text_gen_model(model_path, device, ov_config, memory_data_colle
     adapter_config = get_lora_config(kwargs.get("lora", None), kwargs.get("lora_alphas", []), kwargs.get("lora_mode", None))
     if adapter_config:
         config['adapters'] = adapter_config
+
+    les_predictor_path = kwargs.get("les_predictor")
+    if les_predictor_path:
+        if not Path(les_predictor_path).is_file():
+            raise RuntimeError(f"==Failure ==: LES predictor file {les_predictor_path} does not exist")
+        log.info(f"LES predictor: {les_predictor_path}")
+        # a pipeline property, passed with the properties of both LLMPipeline and ContinuousBatchingPipeline
+        ov_config = {**ov_config, "les_predictor": str(les_predictor_path)}
 
     if kwargs.get("mem_consumption"):
         memory_data_collector.start()
@@ -647,6 +655,8 @@ def create_speech_2_txt_model(model_path, device, memory_data_collector, **kwarg
     if use_case.model_type == "fun-asr":
         processor = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         trust_remote_code = True
+    elif use_case.model_type == "sense-voice":
+        processor = None
     else:
         try:
             processor = AutoProcessor.from_pretrained(model_path)
@@ -694,6 +704,8 @@ def create_speech_2_txt_model(model_path, device, memory_data_collector, **kwarg
         pipe = Qwen3ASROptimumPipeline(model=ov_model, processor=processor)
     elif use_case.model_type == "fun-asr":
         pipe = FunASROptimumPipeline(model=ov_model, tokenizer=processor)
+    elif use_case.model_type == "sense-voice":
+        pipe = SenseVoiceOptimumPipeline(model=ov_model)
     elif use_case.model_type == "whisper":
         pipe = pipeline(
             "automatic-speech-recognition",
