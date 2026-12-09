@@ -670,6 +670,34 @@ class TestBenchmarkLLM:
         run_sample(benchmark_py_command)
 
     @pytest.mark.samples
+    @pytest.mark.qwen3_forced_aligner
+    @pytest.mark.parametrize("sample_args", [["-d", "cpu", "-n", "1"], ["-d", "cpu", "-n", "1", "--optimum"]])
+    @pytest.mark.parametrize("convert_model", ["tiny-random-qwen3-forced-aligner"], indirect=True)
+    @pytest.mark.parametrize("download_test_content", ["how_are_you_doing_today.wav"], indirect=True)
+    def test_python_tool_llm_benchmark_qwen3_forced_aligner(
+        self, convert_model, download_test_content, sample_args, tmp_path
+    ):
+        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
+        report_json = tmp_path / "report.json"
+        benchmark_py_command = [
+            sys.executable,
+            benchmark_script,
+            "-m",
+            convert_model,
+            "--media",
+            download_test_content,
+            "--prompt",
+            "how are you doing today",
+            "--report_json",
+            report_json,
+        ] + sample_args
+        result = run_sample(benchmark_py_command)
+        assert "use_case: forced_alignment" in result.stdout
+        assert "Output size: 5 words" in result.stdout
+        assert any("[Average]" in line and "RTF: " in line for line in result.stdout.splitlines())
+        assert report_json.exists()
+
+    @pytest.mark.samples
     @pytest.mark.sensevoice
     @pytest.mark.parametrize("sample_args", [["-d", "cpu", "-n", "1"], ["-d", "cpu", "-n", "1", "--optimum"]])
     @pytest.mark.parametrize("media_file", ["3283_1447_000000.flac"])

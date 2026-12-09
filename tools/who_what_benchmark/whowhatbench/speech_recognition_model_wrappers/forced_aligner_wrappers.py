@@ -1,0 +1,126 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+import logging
+
+import numpy as np
+
+from ..utils import AUDIO_SAMPLING_RATE, read_model_json
+
+logger = logging.getLogger(__name__)
+
+
+def is_qwen3_forced_aligner(model_id) -> bool:
+    config = read_model_json(model_id, "config.json")
+    return isinstance(config, dict) and config.get("model_type") == "qwen3_asr" and "timestamp_token_id" in config
+
+
+def _import_qwen_asr_aligner():
+    try:
+        # Importing qwen_asr registers the qwen3_asr config, model and processor with the Auto classes.
+        from qwen_asr.inference.qwen3_forced_aligner import Qwen3ForcedAligner, Qwen3ForceAlignProcessor
+    except ImportError as error:
+        raise ModuleNotFoundError(
+            "The `qwen-asr` package is required to evaluate Qwen3-ForcedAligner models. "
+            "Please install it with `pip install qwen-asr`."
+        ) from error
+    return Qwen3ForcedAligner, Qwen3ForceAlignProcessor
+
+
+def _check_model(model_id) -> None:
+    if not is_qwen3_forced_aligner(model_id):
+        raise ValueError(
+            f"'{model_id}' is not a Qwen3-ForcedAligner model: --model-type forced-alignment supports "
+            "Qwen/Qwen3-ForcedAligner-0.6B and its OpenVINO exports."
+        )
+
+
+def _to_words(items):
+    return [(item.text, item.start_time, item.end_time) for item in items]
+
+
+class Qwen3ForcedAlignerHF:
+    """Reference PyTorch forced aligner from the qwen-asr package."""
+
+    def __init__(self, model_id, torch_dtype=None) -> None:
+        import torch
+
+        Qwen3ForcedAligner, _ = _import_qwen_asr_aligner()
+        self.aligner = Qwen3ForcedAligner.from_pretrained(str(model_id), dtype=torch_dtype or torch.float32)
+
+    def align(self, audio, transcript: str, language: str):
+        audio = np.asarray(audio, dtype=np.float32)
+        return _to_words(self.aligner.align((audio, AUDIO_SAMPLING_RATE), transcript, language)[0])
+
+
+class _OptimumThinker:
+    """Single prefill pass of the Optimum split export (audio encoder, text embeddings, language model)."""
+
+    def __init__(self, model) -> None:
+        self.model = model
+
+    def __call__(self, input_ids, attention_mask, input_features, feature_attention_mask, **kwargs):
+        import torch
+
+        model = self.model
+        inputs_embeds = torch.as_tensor(model.language_model.embed_tokens(input_ids))
+        audio_features, audio_feature_lens = model._process_audio_inputs(input_features, feature_attention_mask)
+        inputs_embeds = model._merge_audio_embeddings(input_ids, inputs_embeds, audio_features, audio_feature_lens)
+        position_ids, _ = model._get_prefill_positions(attention_mask)
+        return model.forward(inputs_embeds=inputs_embeds, attention_mask=attention_mask, position_ids=position_ids)
+
+
+class _OptimumAlignerModel:
+    """Exposes the attributes Qwen3ForcedAligner reads from the PyTorch model."""
+
+    def __init__(self, model) -> None:
+        import torch
+
+        self.thinker = _OptimumThinker(model)
+        self.config = model.config
+        self.device = torch.device("cpu")
+        self.dtype = torch.float32
+
+
+class Qwen3ForcedAlignerOptimum:
+    def __init__(self, model_id, device="CPU", ov_config=None) -> None:
+        from optimum.intel.openvino import OVModelForSpeechSeq2Seq
+        from transformers import AutoProcessor
+
+        Qwen3ForcedAligner, Qwen3ForceAlignProcessor = _import_qwen_asr_aligner()
+        model = OVModelForSpeechSeq2Seq.from_pretrained(model_id, device=device, ov_config=ov_config)
+        if not hasattr(model, "audio_encoder"):
+            raise ValueError(
+                "Qwen3-ForcedAligner evaluation with Optimum Intel requires the split export "
+                "(openvino_audio_encoder_model.xml, openvino_text_embeddings_model.xml, openvino_language_model.xml)."
+            )
+        processor = AutoProcessor.from_pretrained(str(model_id), fix_mistral_regex=True)
+        # Reuse the qwen-asr pre- and post-processing so only the inference backend differs from the reference.
+        self.aligner = Qwen3ForcedAligner(_OptimumAlignerModel(model), processor, Qwen3ForceAlignProcessor())
+
+    def align(self, audio, transcript: str, language: str):
+        audio = np.asarray(audio, dtype=np.float32)
+        return _to_words(self.aligner.align((audio, AUDIO_SAMPLING_RATE), transcript, language)[0])
+
+
+class Qwen3ForcedAlignerGenAI:
+    def __init__(self, model_id, device="CPU", ov_config=None) -> None:
+        import openvino_genai
+
+        self.aligner = openvino_genai.ASRForcedAligner(str(model_id), device.upper(), **(ov_config or {}))
+
+    def align(self, audio, transcript: str, language: str):
+        words = self.aligner.align(np.asarray(audio, dtype=np.float32).tolist(), transcript, language=language)
+        return [(word.text, word.start_ts, word.end_ts) for word in words]
+
+
+def load_forced_aligner(model_id, device="CPU", ov_config=None, use_hf=False, use_genai=False, torch_dtype=None):
+    _check_model(model_id)
+    if use_hf:
+        logger.info("Using qwen-asr Qwen3ForcedAligner API")
+        return Qwen3ForcedAlignerHF(model_id, torch_dtype)
+    if use_genai:
+        logger.info("Using OpenVINO GenAI ASRForcedAligner API")
+        return Qwen3ForcedAlignerGenAI(model_id, device, ov_config)
+    logger.info("Using Optimum Intel API")
+    return Qwen3ForcedAlignerOptimum(model_id, device, ov_config)

@@ -369,6 +369,23 @@ Gemma 4 supports 16 kHz mono audio up to 30 seconds. For OpenVINO GenAI, `llm_be
 
 > **Supported Speech to Text model types:** whisper, qwen3-asr, fun-asr, sense-voice, qwen3-omni, gemma4
 
+### Forced Alignment models
+Forced aligners predict word-level timestamps for a known transcript of the audio. `llm_bench` reports the alignment
+time and its real-time factor (RTF, alignment time divided by audio duration).
+```sh
+# The qwen-asr package is required for the --optimum and PyTorch (-f pt) backends and for the export
+pip install qwen-asr
+optimum-cli export openvino --model Qwen/Qwen3-ForcedAligner-0.6B --task automatic-speech-recognition-with-past \
+    --trust-remote-code --weight-format int8 models/qwen3-forced-aligner
+# The transcript is passed with --prompt and its language with --speech_language (default: English)
+python benchmark.py -m models/qwen3-forced-aligner/ --media ./how_are_you_doing_today.wav -p "how are you doing today" -n 2
+# Or use a JSONL file with "media", "text" and optional "language" fields
+python benchmark.py -m models/qwen3-forced-aligner/ -pf prompts/forced_alignment_default.jsonl -n 2
+```
+Without `--media`, `--prompt` and `--prompt_file`, [prompts/forced_alignment_default.jsonl](./prompts/forced_alignment_default.jsonl) is used.
+
+> **Supported Forced Alignment model types:** qwen3-forced-aligner
+
 
 ### Text Rerank models
 ```sh

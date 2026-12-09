@@ -64,6 +64,10 @@ MODELS: Dict[str, Dict[str, Any]] = {
         "name": "optimum-intel-internal-testing/tiny-random-qwen3-asr",
         "convert_args": ["--task", "automatic-speech-recognition"],
     },
+    "tiny-random-qwen3-forced-aligner": {
+        "name": "optimum-intel-internal-testing/tiny-random-qwen3-forced-aligner",
+        "convert_args": ["--trust-remote-code", "--task", "automatic-speech-recognition-with-past"],
+    },
     "whisper-tiny": {
         "name": "openai/whisper-tiny",
         "convert_args": ["--weight-format", "fp32"],

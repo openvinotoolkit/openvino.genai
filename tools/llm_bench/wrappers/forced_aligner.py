@@ -1,0 +1,101 @@
+# -*- coding: utf-8 -*-
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+SAMPLE_RATE = 16000
+
+
+def is_qwen3_forced_aligner_config(config: dict) -> bool:
+    return isinstance(config, dict) and config.get("model_type") == "qwen3_asr" and "timestamp_token_id" in config
+
+
+def check_qwen3_forced_aligner(model_path) -> None:
+    config_path = Path(model_path) / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else None
+    if not is_qwen3_forced_aligner_config(config):
+        raise RuntimeError(f"==Failure ==: {model_path} is not a Qwen3-ForcedAligner model")
+
+
+def import_qwen_asr_aligner():
+    try:
+        # Importing qwen_asr registers the qwen3_asr config, model and processor with the Auto classes.
+        from qwen_asr.inference.qwen3_forced_aligner import Qwen3ForcedAligner, Qwen3ForceAlignProcessor
+    except ImportError as exc:
+        raise ImportError(
+            "The 'qwen-asr' package is required for Qwen3-ForcedAligner inference. "
+            "Please install it using 'pip install qwen-asr'."
+        ) from exc
+    return Qwen3ForcedAligner, Qwen3ForceAlignProcessor
+
+
+class _OptimumThinker:
+    """Single prefill pass of the Optimum split export (audio encoder, text embeddings, language model)."""
+
+    def __init__(self, model):
+        self.model = model
+
+    def __call__(self, input_ids, attention_mask, input_features, feature_attention_mask, **kwargs):
+        import torch
+
+        model = self.model
+        inputs_embeds = torch.as_tensor(model.language_model.embed_tokens(input_ids))
+        audio_features, audio_feature_lens = model._process_audio_inputs(input_features, feature_attention_mask)
+        inputs_embeds = model._merge_audio_embeddings(input_ids, inputs_embeds, audio_features, audio_feature_lens)
+        position_ids, _ = model._get_prefill_positions(attention_mask)
+        return model.forward(inputs_embeds=inputs_embeds, attention_mask=attention_mask, position_ids=position_ids)
+
+
+class _OptimumAlignerModel:
+    """Exposes the attributes Qwen3ForcedAligner reads from the PyTorch model."""
+
+    def __init__(self, model):
+        import torch
+
+        self.thinker = _OptimumThinker(model)
+        self.config = model.config
+        self.device = torch.device("cpu")
+        self.dtype = torch.float32
+
+
+class Qwen3ForcedAlignerQwenASR:
+    """Runs qwen-asr Qwen3ForcedAligner pre- and post-processing around a PyTorch or Optimum Intel model."""
+
+    def __init__(self, aligner):
+        self.aligner = aligner
+
+    @classmethod
+    def from_optimum(cls, ov_model, model_path):
+        from transformers import AutoProcessor
+
+        if not hasattr(ov_model, "audio_encoder"):
+            raise RuntimeError(
+                "Qwen3-ForcedAligner benchmarking with Optimum Intel requires the split export "
+                "(openvino_audio_encoder_model.xml, openvino_text_embeddings_model.xml, openvino_language_model.xml)."
+            )
+        Qwen3ForcedAligner, Qwen3ForceAlignProcessor = import_qwen_asr_aligner()
+        processor = AutoProcessor.from_pretrained(str(model_path), fix_mistral_regex=True)
+        return cls(Qwen3ForcedAligner(_OptimumAlignerModel(ov_model), processor, Qwen3ForceAlignProcessor()))
+
+    @classmethod
+    def from_pretrained(cls, model_path, **kwargs):
+        Qwen3ForcedAligner, _ = import_qwen_asr_aligner()
+        return cls(Qwen3ForcedAligner.from_pretrained(str(model_path), **kwargs))
+
+    def align(self, audio, transcript, language):
+        audio = np.asarray(audio, dtype=np.float32)
+        items = self.aligner.align((audio, SAMPLE_RATE), transcript, language)[0]
+        return [(item.text, item.start_time, item.end_time) for item in items]
+
+
+class Qwen3ForcedAlignerGenAI:
+    def __init__(self, aligner):
+        self.aligner = aligner
+
+    def align(self, audio, transcript, language):
+        words = self.aligner.align(np.asarray(audio, dtype=np.float32).tolist(), transcript, language=language)
+        return [(word.text, round(word.start_ts, 3), round(word.end_ts, 3)) for word in words]

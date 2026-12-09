@@ -501,8 +501,21 @@ def to_mono_16k(audio, sampling_rate):
     return np.asarray(audio, dtype=np.float32)
 
 
-def load_audio_dataset(args):
-    """Stream an ASR dataset as columns: id and 16 kHz mono float32 waveform."""
+# Reference transcript columns of common ASR datasets (FLEURS, LibriSpeech, Common Voice, AMI), in priority order.
+TRANSCRIPT_FIELDS = ("raw_transcription", "transcription", "text", "sentence", "normalized_text")
+
+
+def _find_transcript_field(row):
+    for field in TRANSCRIPT_FIELDS:
+        if field in row:
+            return field
+    raise ValueError(
+        f"The dataset has no transcript column; expected one of {', '.join(TRANSCRIPT_FIELDS)}, got {', '.join(row)}"
+    )
+
+
+def load_audio_dataset(args, with_transcripts=False):
+    """Stream an ASR dataset as columns: id and 16 kHz mono float32 waveform, plus reference transcripts if requested."""
     import io
     import soundfile as sf
     from datasets import Audio, load_dataset
@@ -521,8 +534,12 @@ def load_audio_dataset(args):
     data = data.cast_column(audio_field, Audio(decode=False))
     data = data.take(num_samples)
 
-    audios, ids = [], []
+    audios, ids, transcripts = [], [], []
+    transcript_field = None
     for idx, row in enumerate(data):
+        if with_transcripts:
+            transcript_field = transcript_field or _find_transcript_field(row)
+            transcripts.append(str(row[transcript_field]))
         raw = row[audio_field]
         if raw.get("bytes"):
             audio, sampling_rate = sf.read(io.BytesIO(raw["bytes"]), dtype="float32")
@@ -531,6 +548,8 @@ def load_audio_dataset(args):
         audios.append(to_mono_16k(audio, sampling_rate))
         ids.append(os.path.basename(raw["path"]) if raw.get("path") else str(idx))
 
+    if with_transcripts:
+        return {"prompts": ids, "audio": audios, "transcripts": transcripts}
     return {"prompts": ids, "audio": audios}
 
 

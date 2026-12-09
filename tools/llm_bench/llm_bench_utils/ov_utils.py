@@ -25,6 +25,12 @@ import queue
 from transformers.generation.streamers import BaseStreamer
 from openvino_genai import StreamingStatus
 from wrappers.speech_to_text import FunASROptimumPipeline, Qwen3ASROptimumPipeline, SenseVoiceOptimumPipeline
+from wrappers.forced_aligner import (
+    Qwen3ForcedAlignerGenAI,
+    Qwen3ForcedAlignerQwenASR,
+    check_qwen3_forced_aligner,
+    import_qwen_asr_aligner,
+)
 
 
 def build_ov_tokenizer(hf_tokenizer):
@@ -719,6 +725,35 @@ def create_speech_2_txt_model(model_path, device, memory_data_collector, **kwarg
         )
 
     return pipe, processor, from_pretrained_time, False
+
+
+def create_forced_alignment_model(model_path, device, memory_data_collector, **kwargs):
+    """Create a forced aligner exposing align(audio, transcript, language) -> [(text, start_s, end_s), ...]."""
+    model_path = Path(model_path)
+    check_qwen3_forced_aligner(model_path)
+    use_genai = kwargs.get("genai", True)
+    if use_genai and not is_genai_available(log_msg=True):
+        raise RuntimeError("OpenVINO GenAI based benchmarking is required, but not available.")
+
+    if kwargs.get("mem_consumption"):
+        memory_data_collector.start()
+    start = time.perf_counter()
+    if use_genai:
+        import openvino_genai as ov_genai
+
+        log.info("Selected OpenVINO GenAI for benchmarking")
+        aligner = Qwen3ForcedAlignerGenAI(ov_genai.ASRForcedAligner(model_path, device.upper(), **kwargs["config"]))
+    else:
+        log.info("Selected Optimum Intel for benchmarking")
+        import_qwen_asr_aligner()
+        ov_model = kwargs["use_case"].ov_cls.from_pretrained(model_path, device=device, ov_config=kwargs["config"])
+        aligner = Qwen3ForcedAlignerQwenASR.from_optimum(ov_model, model_path)
+    end = time.perf_counter()
+    if kwargs.get("mem_consumption"):
+        memory_data_collector.stop_and_collect_data("compilation")
+        memory_data_collector.log_data(compilation=True)
+    log.info(f"{'Pipeline initialization' if use_genai else 'From pretrained'} time: {end - start:.2f}s")
+    return aligner, end - start, use_genai
 
 
 def get_vlm_processor(model_path):

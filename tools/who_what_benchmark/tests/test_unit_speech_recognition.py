@@ -10,7 +10,8 @@ import pandas as pd
 import pytest
 import torch
 
-from whowhatbench.whowhat_metrics import TranscriptSimilarity
+from whowhatbench.whowhat_metrics import AlignmentSimilarity, TranscriptSimilarity
+from whowhatbench.forced_alignment_evaluator import ForcedAlignmentEvaluator, format_alignment
 from whowhatbench.utils import to_mono_16k
 from whowhatbench.speech_recognition_evaluator import SpeechRecognitionEvaluator
 from whowhatbench.speech_recognition_model_wrappers.model_wrappers import (
@@ -345,3 +346,46 @@ def test_to_mono_16k(audio, peak):
     assert resampled.shape == (1600,)
     assert resampled.dtype == np.float32
     assert math.isclose(np.abs(resampled).max(), peak, abs_tol=1e-3)
+
+
+def _alignment_frame(alignments):
+    return pd.DataFrame(
+        {"prompts": [str(i) for i in range(len(alignments))], "answers": [format_alignment(a) for a in alignments]}
+    )
+
+
+@pytest.mark.parametrize(
+    "reference, hypothesis, similarity, mean_error_ms, max_error_ms",
+    [
+        ([("hi", 0.0, 0.08), ("there", 0.08, 0.4)], [("hi", 0.0, 0.08), ("there", 0.08, 0.4)], 1.0, 0.0, 0.0),
+        # One boundary moved by one 80 ms timestamp bin.
+        ([("hi", 0.0, 0.08), ("there", 0.08, 0.4)], [("hi", 0.0, 0.16), ("there", 0.08, 0.4)], 3 / 4, 20.0, 80.0),
+        # A different word contributes no boundary errors but both its boundaries are unmatched.
+        ([("hi", 0.0, 0.08), ("there", 0.08, 0.4)], [("hi", 0.0, 0.08), ("here", 0.08, 0.4)], 2 / 4, 0.0, 0.0),
+        # A missing word counts as two unmatched boundaries.
+        ([("hi", 0.0, 0.08), ("there", 0.08, 0.4)], [("hi", 0.0, 0.08)], 2 / 4, 0.0, 0.0),
+    ],
+)
+def test_alignment_similarity(reference, hypothesis, similarity, mean_error_ms, max_error_ms):
+    aggregate, per_sample = AlignmentSimilarity().evaluate(
+        _alignment_frame([reference]), _alignment_frame([hypothesis])
+    )
+    assert per_sample["similarity"] == [similarity]
+    assert math.isclose(aggregate["similarity"], similarity)
+    assert math.isclose(aggregate["mean_boundary_error_ms"], mean_error_ms, abs_tol=1e-9)
+    assert math.isclose(aggregate["max_boundary_error_ms"], max_error_ms, abs_tol=1e-9)
+
+
+def test_forced_alignment_evaluator_passes_transcript_and_language(tmp_path):
+    aligner = Mock()
+    aligner.align.side_effect = [[("hello", 0.0, 0.4)], [("world", 0.4, 0.8)]]
+    test_data = {"prompts": ["a", "b"], "audio": [np.zeros(16), np.ones(16)], "transcripts": ["hello", "world"]}
+
+    evaluator = ForcedAlignmentEvaluator(base_model=aligner, test_data=test_data, speech_language="Chinese")
+
+    assert [c.args[1:] for c in aligner.align.call_args_list] == [("hello", "Chinese"), ("world", "Chinese")]
+    gt_path = tmp_path / "gt.csv"
+    evaluator.dump_gt(str(gt_path))
+    per_prompt, aggregate = ForcedAlignmentEvaluator(gt_data=str(gt_path)).score(str(gt_path))
+    assert per_prompt["similarity"].tolist() == [1.0, 1.0]
+    assert aggregate["similarity"][0] == 1.0

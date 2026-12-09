@@ -51,6 +51,10 @@ MODELS: Dict[str, Dict[str, Any]] = {
     },
     "SmolLM2-360M": {"name": "HuggingFaceTB/SmolLM2-360M", "convert_args": ["--trust-remote-code"]},
     "WhisperTiny": {"name": "openai/whisper-tiny", "convert_args": ["--trust-remote-code", "--weight-format", "fp16"]},
+    "tiny-random-qwen3-forced-aligner": {
+        "name": "optimum-intel-internal-testing/tiny-random-qwen3-forced-aligner",
+        "convert_args": ["--trust-remote-code", "--task", "automatic-speech-recognition-with-past"],
+    },
     "tiny-random-sense-voice-small": {
         "name": "optimum-intel-internal-testing/tiny-random-sense-voice-small",
         "convert_args": ["--trust-remote-code"],
