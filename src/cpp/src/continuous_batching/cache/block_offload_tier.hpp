@@ -162,6 +162,20 @@ public:
         queue_store(hash, blocks, "retained");
     }
 
+    void on_checkpoint_stored(std::size_t hash,
+                              const std::optional<ContentHash>& digest,
+                              const BlocksPerLayer& blocks) override {
+        queue_store(hash, blocks, "checkpoint", digest);
+    }
+
+    void on_checkpoint_published(std::size_t hash,
+                                 const std::optional<ContentHash>& digest,
+                                 const BlocksPerLayer& blocks) override {
+        if (m_store_completed_blocks) {
+            queue_store(hash, blocks, "published", digest);
+        }
+    }
+
     void on_prefix_link(std::size_t hash, std::size_t parent_hash, bool has_parent) override {
         if (!m_track_chains) {
             return;
@@ -417,7 +431,11 @@ private:
     }
 
     /// Copies the block out and queues it for the writer thread unless it is already stored or queued.
-    void queue_store(std::size_t hash, const BlocksPerLayer& blocks, const char* reason) {
+    /// @param digest The digest of @p hash when the caller knows it; otherwise the block's own, then the registry's.
+    void queue_store(std::size_t hash,
+                     const BlocksPerLayer& blocks,
+                     const char* reason,
+                     const std::optional<ContentHash>& digest = std::nullopt) {
         // Offload is only enabled without cache eviction, where one block table is shared by all decoder
         // layers and a single physical block index therefore addresses the whole block set.
         OPENVINO_ASSERT(blocks.size() == 1,
@@ -446,7 +464,7 @@ private:
         QueuedStore queued;
         queued.hash = hash;
         // The block carries its own digest; the lookups by hash only serve a block that was published without one.
-        queued.digest = blocks.front()->get_digest();
+        queued.digest = digest ? digest : blocks.front()->get_digest();
         if (!queued.digest) {
             queued.digest = digest_locked(hash);
         }

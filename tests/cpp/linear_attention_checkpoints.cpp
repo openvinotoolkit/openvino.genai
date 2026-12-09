@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <numeric>
+#include <set>
 #include <thread>
 
 #include "continuous_batching/cache/linear_attention_checkpoints.hpp"
@@ -332,4 +333,140 @@ TEST(LinearAttentionCheckpointCache, expired_retention_falls_back_to_least_recen
     EXPECT_EQ(find_saved(cache, 0, 3), 0);
     EXPECT_EQ(find_saved(cache, 100, 4), 4);
     EXPECT_EQ(find_saved(cache, 200, 5), 4);
+}
+
+namespace {
+
+/// Records what LinearAttentionCheckpointCache hands to the KV cache offload tier.
+struct RecordingOffloadObserver final : public IOverwrittenBlockObserver {
+    std::vector<uint64_t> stored;
+    std::vector<uint64_t> published;
+
+    void on_blocks_overwritten(size_t, const BlocksPerLayer&) override {}
+    void on_checkpoint_stored(size_t hash, const std::optional<ContentHash>&, const BlocksPerLayer&) override {
+        stored.push_back(hash);
+    }
+    void on_checkpoint_published(size_t hash, const std::optional<ContentHash>&, const BlocksPerLayer&) override {
+        published.push_back(hash);
+    }
+};
+
+/// An offload store holding the checkpoints of @p held hashes.
+struct FakeCheckpointStore final : public IExternalPrefixSource {
+    std::set<size_t> held;
+    std::vector<size_t> probed;
+    std::vector<std::pair<size_t, size_t>> loaded;
+
+    bool contains(size_t hash) const override {
+        return held.count(hash) != 0;
+    }
+    std::vector<bool> probe(const std::vector<size_t>& chain) override {
+        probed = chain;
+        return IExternalPrefixSource::probe(chain);
+    }
+    bool load_into(size_t hash, size_t block_index) override {
+        loaded.emplace_back(hash, block_index);
+        return contains(hash);
+    }
+};
+
+uint64_t hash_at(int64_t first, size_t length, size_t position) {
+    return make_group(make_tokens(length, first), 99)->get_sequences().front()->get_hash(position, BLOCK_SIZE);
+}
+
+}  // namespace
+
+TEST(LinearAttentionCheckpointCache, offload_observer_stores_an_evicted_state_and_gets_finished_ones_offered) {
+    BlockManager rows(8, false, 1, 1, 1);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 1, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    RecordingOffloadObserver observer;
+    cache.set_offload_observer(&observer);
+
+    save_and_finish(rows, cache, 0, 0, std::nullopt);
+    EXPECT_TRUE(observer.stored.empty());
+    EXPECT_EQ(observer.published, std::vector<uint64_t>{hash_at(0, 6, 4)});
+
+    // At capacity, the first state leaves device memory through the store.
+    save_and_finish(rows, cache, 100, 1, std::nullopt);
+    EXPECT_EQ(observer.stored, std::vector<uint64_t>{hash_at(0, 6, 4)});
+
+    // clear() drops the states without storing them.
+    cache.clear();
+    EXPECT_EQ(observer.stored.size(), 1u);
+    cache.set_offload_observer(nullptr);
+}
+
+TEST(LinearAttentionCheckpointCache, offload_follows_the_retention_hint_of_the_request) {
+    BlockManager rows(8, false, 1, 1, 1);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 2, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    RecordingOffloadObserver observer;
+    cache.set_offload_observer(&observer);
+
+    // A kept state is stored as soon as its request finishes.
+    save_and_finish(rows, cache, 0, 0, CacheRetentionConfig{10});
+    EXPECT_EQ(observer.stored, std::vector<uint64_t>{hash_at(0, 6, 4)});
+    EXPECT_TRUE(observer.published.empty());
+
+    // A state marked to be evicted first is neither offered nor stored when the next state takes its place.
+    save_and_finish(rows, cache, 100, 1, CacheRetentionConfig{-1});
+    save_and_finish(rows, cache, 200, 2, std::nullopt);
+    EXPECT_EQ(find_saved(cache, 100, 3), 0u);
+    EXPECT_EQ(observer.stored, std::vector<uint64_t>{hash_at(0, 6, 4)});
+    EXPECT_EQ(observer.published, std::vector<uint64_t>{hash_at(200, 6, 4)});
+    cache.set_offload_observer(nullptr);
+}
+
+TEST(LinearAttentionCheckpointCache, warm_from_store_reads_the_latest_stored_checkpoint_into_a_free_row) {
+    BlockManager rows(4, false, 1, 1, 1, false, /*max_total_blocks=*/4);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 4, std::make_unique<FixedPlacement>(std::vector<size_t>{}));
+    FakeCheckpointStore store;
+    store.held = {hash_at(500, 10, 4), hash_at(500, 10, 8)};
+    const auto reader_group = make_group(make_tokens(10, 500), 1);
+    const auto reader = reader_group->get_sequences().front();
+
+    WarmupStats stats;
+    EXPECT_EQ(cache.warm_from_store(reader, /*max_position=*/9, store, {}, &stats), 8u);
+
+    // The whole chain is asked in order, as a store numbers the entries by their place in the query.
+    EXPECT_EQ(store.probed, (std::vector<size_t>{hash_at(500, 10, 4), hash_at(500, 10, 8)}));
+    ASSERT_EQ(store.loaded.size(), 1u);
+    EXPECT_EQ(store.loaded.front().first, hash_at(500, 10, 8));
+    EXPECT_EQ(cache.find(reader, 9), 8u);
+    EXPECT_EQ(stats.store_hit_tokens, 8u);
+    EXPECT_EQ(stats.device_hit_tokens, 0u);
+    EXPECT_EQ(rows.get_total_block_count(), 4u);
+
+    // Now in device memory, so the next warm-up reads nothing.
+    store.loaded.clear();
+    EXPECT_EQ(cache.warm_from_store(reader, 9, store, {}, &stats), 8u);
+    EXPECT_TRUE(store.loaded.empty());
+    EXPECT_EQ(stats.device_hit_tokens, 8u);
+}
+
+TEST(LinearAttentionCheckpointCache, warm_from_store_takes_the_row_of_a_saved_state_without_growing_the_pool) {
+    BlockManager rows(1, false, 1, 1, 1, false, /*max_total_blocks=*/2);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 4, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    RecordingOffloadObserver observer;
+    cache.set_offload_observer(&observer);
+    save_and_finish(rows, cache, 0, 0, std::nullopt);
+    // Another sequence holds the only other row.
+    const auto live = make_group(make_tokens(6, 300), 1);
+    allocate_live_row(rows, live);
+    ASSERT_EQ(rows.num_free_blocks(), 0u);
+    ASSERT_EQ(rows.get_total_block_count(), 2u);
+
+    FakeCheckpointStore store;
+    store.held = {hash_at(500, 10, 8)};
+    const auto reader_group = make_group(make_tokens(10, 500), 2);
+    const auto reader = reader_group->get_sequences().front();
+    EXPECT_EQ(cache.warm_from_store(reader, 9, store, {}, nullptr), 8u);
+
+    // The saved state went to the store before its row took the checkpoint read back.
+    EXPECT_EQ(observer.stored, std::vector<uint64_t>{hash_at(0, 6, 4)});
+    EXPECT_EQ(find_saved(cache, 0, 3), 0u);
+    EXPECT_EQ(cache.find(reader, 9), 8u);
+    EXPECT_EQ(rows.get_total_block_count(), 2u);
+
+    cache.set_offload_observer(nullptr);
+    rows.free_sequence(live->get_sequences().front()->get_id());
 }

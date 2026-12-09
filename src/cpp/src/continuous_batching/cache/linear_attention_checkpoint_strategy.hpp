@@ -92,6 +92,11 @@ public:
     virtual void complete_step(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) = 0;
     /// @param retention The retention hint of a request that finished (GenerationConfig::cache_retention), or nothing.
     virtual void free_sequence(uint64_t, const std::optional<CacheRetentionConfig>&) {}
+    /// @return The cache of saved states that live outside the block manager's prefix cache (MESSAGE_BOUNDARY), or
+    /// nullptr when checkpoints are prefix-cache blocks.
+    virtual LinearAttentionCheckpointCache* get_checkpoint_cache() {
+        return nullptr;
+    }
     virtual void abort_sequence(uint64_t) {}
     virtual void clear() {}
 
@@ -330,6 +335,10 @@ public:
 
     void free_sequence(uint64_t seq_id, const std::optional<CacheRetentionConfig>& retention) override {
         m_cache.free_sequence(seq_id, /*publish_end=*/true, retention);
+    }
+
+    LinearAttentionCheckpointCache* get_checkpoint_cache() override {
+        return &m_cache;
     }
 
     void abort_sequence(uint64_t seq_id) override {

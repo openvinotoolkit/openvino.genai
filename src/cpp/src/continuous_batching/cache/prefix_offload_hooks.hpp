@@ -8,7 +8,10 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
+
+#include "content_hash.hpp"
 
 namespace ov::genai {
 
@@ -56,6 +59,32 @@ public:
      */
     virtual void on_blocks_retained(size_t hash, const BlocksPerLayer& blocks) {
         (void)hash;
+        (void)blocks;
+    }
+
+    /**
+     * @brief Stores a linear-attention checkpoint that lives outside the block manager's prefix cache
+     * (LinearAttentionCheckpointMode::MESSAGE_BOUNDARY) before its row is reused, or when a request keeps it with a
+     * positive retention hint.
+     * @param hash The prefix hash at the checkpoint position, the same as the KV block that ends there.
+     * @param digest The digest of @p hash taken when the checkpoint was saved, or nothing; a checkpoint can outlive the
+     * digests the registry keeps.
+     * @param blocks The row holding the checkpoint. The default does nothing.
+     */
+    virtual void on_checkpoint_stored(size_t hash, const std::optional<ContentHash>& digest, const BlocksPerLayer& blocks) {
+        (void)hash;
+        (void)digest;
+        (void)blocks;
+    }
+
+    /**
+     * @brief Offers a linear-attention checkpoint outside the block manager's prefix cache when the request that saved
+     * or restored it finishes, the counterpart of on_blocks_published for those checkpoints: a write-through tier
+     * stores it. Parameters as on_checkpoint_stored; the default does nothing.
+     */
+    virtual void on_checkpoint_published(size_t hash, const std::optional<ContentHash>& digest, const BlocksPerLayer& blocks) {
+        (void)hash;
+        (void)digest;
         (void)blocks;
     }
 

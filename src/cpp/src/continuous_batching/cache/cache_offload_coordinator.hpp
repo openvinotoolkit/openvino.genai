@@ -16,6 +16,7 @@
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/kv_cache_offload_cache.hpp"
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
+#include "continuous_batching/cache/linear_attention_checkpoints.hpp"
 #include "continuous_batching/cache/linear_attention_offload_cache.hpp"
 #include "continuous_batching/cache/store_registry.hpp"
 #include "logger.hpp"
@@ -65,16 +66,22 @@ public:
      * differ, so each group keeps its own layout and capacity.
      *
      * @param la_manager Linear attention cache manager, or null when that cache is not offloaded.
+     * @param la_block_tokens Tokens between two linear-attention checkpoints the store keys by prefix hash, or 0 for
+     * the LA block manager's block size (the INTERVAL checkpoint interval). Checkpoints at message boundaries are keyed
+     * by the hash of the KV block that ends there, so they pass the KV block size.
      */
     void enable(KVCacheManager& kv_manager,
                 BlockManager& kv_block_manager,
                 LinearAttentionCacheManager* la_manager,
                 BlockManager* la_block_manager,
                 const OffloadSettings& offload_config,
-                const std::string& device) {
+                const std::string& device,
+                size_t la_block_tokens = 0) {
         OPENVINO_ASSERT((la_manager == nullptr) == (la_block_manager == nullptr),
                         "The linear attention cache manager and its block manager go together");
         const size_t kv_block_tokens = kv_block_manager.get_block_size();
+        const size_t la_interval =
+            la_block_manager == nullptr ? 0 : (la_block_tokens > 0 ? la_block_tokens : la_block_manager->get_block_size());
         std::vector<StoreGroupSpec> specs;
         specs.push_back(StoreGroupSpec{
             "kv",
@@ -84,8 +91,6 @@ public:
             offload_config.capacity_bytes,
             offload_config.dram_capacity_bytes});
         if (la_manager != nullptr) {
-            // The LA block manager's block size is the checkpoint interval in tokens.
-            const size_t la_interval = la_block_manager->get_block_size();
             specs.push_back(StoreGroupSpec{
                 "la",
                 group_name("la", la_manager->get_block_layout(), la_interval, device, la_manager->get_layout_signature()),
@@ -130,8 +135,7 @@ public:
             la_block_manager->set_overwritten_block_observer(m_la.get());
             m_la_block_manager = la_block_manager;
             m_la->set_store_completed_blocks(offload_config.store_completed_blocks);
-            // The LA block manager's block size is the checkpoint interval in tokens.
-            m_la->enable_prefix_tokens(la_block_manager->get_block_size());
+            m_la->enable_prefix_tokens(la_interval);
         }
     }
 
@@ -208,13 +212,16 @@ public:
      * @param kv_block_manager Block manager of the KV cache, or null when the model has none.
      * @param la_block_manager Block manager of the linear attention cache, or null when the model has none.
      * @param begin_device_phase Called before a warm-up writes into the device cache; see DevicePhaseGuard.
+     * @param la_checkpoints The cache of linear-attention checkpoints kept outside @p la_block_manager
+     * (MESSAGE_BOUNDARY), which then takes the checkpoint read back; null when checkpoints are prefix-cache blocks.
      * @return How many tokens of each cache were already in memory and how many the warm-up brought back.
      */
     WarmupReport warm(BlockManager* kv_block_manager,
                       BlockManager* la_block_manager,
                       const SequenceGroup::Ptr& sequence_group,
                       size_t max_processed_tokens,
-                      const DevicePhaseGuard& begin_device_phase) {
+                      const DevicePhaseGuard& begin_device_phase,
+                      LinearAttentionCheckpointCache* la_checkpoints = nullptr) {
         WarmupReport report;
         // The reclamation pause and the prefetched blocks of a tier belong to one warm-up at a time.
         const std::lock_guard<std::mutex> warm_lock(m_warm_mutex);
@@ -234,11 +241,25 @@ public:
             }
             if (la_warm_ceiling > 0) {
                 LinearAttentionOffloadCache::ScopedReclamationPause keep_entries(*m_la);
-                la_block_manager->warm_prefix_cache(sequence_group, *m_la, la_warm_ceiling, begin_device_phase,
-                                                    &report.la);
+                if (la_checkpoints != nullptr) {
+                    const auto sequences = sequence_group->get_not_finished_sequences();
+                    if (sequences.size() == 1) {
+                        la_checkpoints->warm_from_store(sequences[0], la_warm_ceiling, *m_la, begin_device_phase,
+                                                        &report.la);
+                    }
+                } else {
+                    la_block_manager->warm_prefix_cache(sequence_group, *m_la, la_warm_ceiling, begin_device_phase,
+                                                        &report.la);
+                }
             }
         }
         return report;
+    }
+
+    /// @return The offload tier of the linear-attention cache, as the observer its checkpoints are stored through, or
+    /// null without one.
+    IOverwrittenBlockObserver* get_linear_attention_observer() const {
+        return m_la.get();
     }
 
     /**

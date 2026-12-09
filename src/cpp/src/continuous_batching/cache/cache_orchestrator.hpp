@@ -199,6 +199,15 @@ public:
         return m_execution_waiters.load() > 0;
     }
 
+    ~CacheOrchestrator() {
+        // The checkpoint cache points at the offload tier, which m_offload destroys first.
+        if (m_linear_attention_checkpoints) {
+            if (auto* checkpoints = m_linear_attention_checkpoints->get_checkpoint_cache()) {
+                checkpoints->set_offload_observer(nullptr);
+            }
+        }
+    }
+
     /**
      * @brief Detect model cache types, create managers and block managers, normalize config,
      *        and return a fully populated CacheOrchestrator.
@@ -274,13 +283,6 @@ public:
         OPENVINO_ASSERT(orchestrator->has_registered_types(), "No supported cache types detected in the model");
 
         if (config.cache_offload.has_value()) {
-            // MESSAGE_BOUNDARY keeps its saved states outside the linear-attention block manager, where the offload
-            // hooks don't see them.
-            OPENVINO_ASSERT(!orchestrator->m_block_managers.count(CacheType::LINEAR_ATTENTION_CACHE) ||
-                                config.linear_attention_checkpoint_mode == LinearAttentionCheckpointMode::INTERVAL,
-                            "SchedulerConfig cache_offload supports only linear_attention_checkpoint_mode INTERVAL "
-                            "for models with linear attention, got ",
-                            ov::genai::to_string(config.linear_attention_checkpoint_mode));
             orchestrator->enable_cache_offload(*config.cache_offload, allocation_device);
         }
 
@@ -305,12 +307,17 @@ public:
 
         LinearAttentionCacheManager* la_manager = nullptr;
         BlockManager* la_block_manager = nullptr;
+        LinearAttentionCheckpointCache* la_checkpoints =
+            m_linear_attention_checkpoints ? m_linear_attention_checkpoints->get_checkpoint_cache() : nullptr;
+        // Tokens between two stored checkpoints: the INTERVAL block size, or the KV block size at whose ends
+        // MESSAGE_BOUNDARY saves its states.
+        size_t la_block_tokens = 0;
         if (const auto la_mgr_it = m_cache_managers.find(CacheType::LINEAR_ATTENTION_CACHE);
             la_mgr_it != m_cache_managers.end()) {
             la_manager = &static_cast<LinearAttentionCacheManager&>(*la_mgr_it->second);
             la_block_manager = m_block_managers.at(CacheType::LINEAR_ATTENTION_CACHE).get();
-            // The LA block manager's block size is the checkpoint interval in tokens.
-            groups.push_back({la_manager->get_block_layout().get_slot_size(), la_block_manager->get_block_size()});
+            la_block_tokens = la_checkpoints != nullptr ? kv_block_manager.get_block_size() : la_block_manager->get_block_size();
+            groups.push_back({la_manager->get_block_layout().get_slot_size(), la_block_tokens});
         }
 
         // What the plugin can do decides how the budgets are resolved, so it is inspected first.
@@ -325,7 +332,11 @@ public:
                           la_manager,
                           la_block_manager,
                           resolve_offload_settings(offload_config, groups, plugin_caps),
-                          device);
+                          device,
+                          la_block_tokens);
+        if (la_checkpoints != nullptr) {
+            la_checkpoints->set_offload_observer(m_offload->get_linear_attention_observer());
+        }
     }
 
     /**
@@ -632,7 +643,9 @@ public:
                                la_it != m_block_managers.end() ? la_it->second.get() : nullptr,
                                sequence_group,
                                max_processed_tokens,
-                               begin_device_phase);
+                               begin_device_phase,
+                               m_linear_attention_checkpoints ? m_linear_attention_checkpoints->get_checkpoint_cache()
+                                                              : nullptr);
     }
 
 private:

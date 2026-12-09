@@ -331,7 +331,8 @@ public:
     /**
      * Saves the end checkpoint of @p seq_id and drops its rows; called when the sequence is freed. With @p retention
      * (GenerationConfig::cache_retention of a finished request), the saved states the sequence restored from or saved
-     * get a hold, as its KV blocks do.
+     * get a hold, as its KV blocks do. The offload tier then gets each of those states: a kept one to store now, any
+     * other to store as its write policy says, except one its request marked to be evicted first.
      */
     void free_sequence(uint64_t seq_id,
                        bool publish_end = true,
@@ -346,36 +347,127 @@ public:
             save(state.end_hash, state.end_position, state.end_row);
             state.saved_hashes.push_back(state.end_hash);
         }
-        if (retention) {
-            const auto now = std::chrono::steady_clock::now();
-            std::optional<BlockRetention::TimePoint> expiry;
-            if (retention->ttl) {
-                expiry = now + *retention->ttl;
+        const auto now = std::chrono::steady_clock::now();
+        std::optional<BlockRetention::TimePoint> expiry;
+        if (retention && retention->ttl) {
+            expiry = now + *retention->ttl;
+        }
+        // The end checkpoint can be a prompt checkpoint too; each state gets its hold and goes to the tier once.
+        std::vector<uint64_t> hashes = state.saved_hashes;
+        std::sort(hashes.begin(), hashes.end());
+        hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
+        for (const uint64_t hash : hashes) {
+            const auto saved = m_saved.find(hash);
+            if (saved == m_saved.end()) {
+                continue;
             }
-            for (const uint64_t hash : state.saved_hashes) {
-                if (const auto saved = m_saved.find(hash); saved != m_saved.end()) {
-                    saved->second.retention.add(retention->priority, expiry, now);
-                }
+            if (retention) {
+                saved->second.retention.add(retention->priority, expiry, now);
+            }
+            if (retention && retention->priority > 0) {
+                store(saved->second, hash);
+            } else if (publish_end) {
+                publish(saved->second, hash);
             }
         }
         release_sequence_state(state);
         m_sequences.erase(it);
     }
 
-    /// Drops every saved state and sequence row.
+    /// Drops every saved state and sequence row, without storing them.
     void clear() {
         std::lock_guard<std::mutex> lock(m_rows.m_cached_blocks_map_mutex);
         for (auto& [seq_id, state] : m_sequences) {
             release_sequence_state(state);
         }
         m_sequences.clear();
-        while (evict_one()) {
+        while (evict_one(/*store_evicted=*/false)) {
         }
     }
 
     size_t num_saved_states() const {
         std::lock_guard<std::mutex> lock(m_rows.m_cached_blocks_map_mutex);
         return m_saved.size();
+    }
+
+    /// Sets the KV cache offload tier that stores saved states before their rows are reused; nullptr detaches it.
+    void set_offload_observer(IOverwrittenBlockObserver* observer) {
+        std::lock_guard<std::mutex> lock(m_rows.m_cached_blocks_map_mutex);
+        m_offload_observer = observer;
+    }
+
+    /**
+     * Reads back from the offload store the latest checkpoint of @p sequence up to @p max_position that is not in
+     * device memory, at a KV block boundary, and keeps it as a saved state, so the restore that follows takes it.
+     * Asks @p source with no lock held and writes the row under the execution lock that @p begin_device_phase takes.
+     * The row is a free one or the one of the least valuable saved state; the pool doesn't grow for it.
+     * @return The position of the latest checkpoint now in device memory, or 0.
+     */
+    size_t warm_from_store(const Sequence::Ptr& sequence,
+                           size_t max_position,
+                           IExternalPrefixSource& source,
+                           const DevicePhaseGuard& begin_device_phase,
+                           WarmupStats* stats) {
+        const size_t limit = max_position / m_block_size * m_block_size;
+        const size_t on_device = find(sequence, limit);
+        if (stats != nullptr) {
+            stats->device_hit_tokens = on_device;
+        }
+        if (limit <= on_device) {
+            return on_device;
+        }
+        // The whole chain from the first boundary in order, as BlockManager::warm_prefix_cache asks: a store numbers
+        // the entries by their place in the query. Only the latest present checkpoint past the device one is read.
+        std::vector<size_t> positions;
+        std::vector<size_t> hashes;
+        for (size_t position = m_block_size; position <= limit; position += m_block_size) {
+            positions.push_back(position);
+            hashes.push_back(sequence->get_hash(position, m_block_size));
+        }
+        const std::vector<bool> present = source.probe(hashes);
+        const auto found = std::find(present.rbegin(), present.rend(), true);
+        if (found == present.rend()) {
+            return on_device;
+        }
+        const size_t index = static_cast<size_t>(present.rend() - found) - 1;
+        if (positions[index] <= on_device) {
+            return on_device;
+        }
+        struct PrefetchRelease {
+            IExternalPrefixSource& source;
+            ~PrefetchRelease() {
+                source.release_prefetched();
+            }
+        } prefetch_release{source};
+        source.prefetch({hashes[index]});
+
+        std::unique_lock<std::recursive_mutex> device_phase;
+        if (begin_device_phase) {
+            device_phase = begin_device_phase();
+        }
+        std::lock_guard<std::mutex> lock(m_rows.m_cached_blocks_map_mutex);
+        if (m_saved.count(hashes[index]) != 0 || m_capacity == 0) {
+            return on_device;
+        }
+        // A free row, or the row of the least valuable saved state that no sequence reads; never a new row, which the
+        // device cache tensors don't have yet.
+        CacheBlock::Ptr row =
+            m_rows.num_free_blocks() > 0 ? m_rows.allocate_detached_block_unlocked() : take_reclaimable_block();
+        if (!row) {
+            return on_device;
+        }
+        const bool loaded = source.load_into(hashes[index], static_cast<size_t>(row->get_index()));
+        if (loaded) {
+            save(hashes[index], positions[index], row);
+        }
+        release(row);
+        if (!loaded) {
+            return on_device;
+        }
+        if (stats != nullptr) {
+            stats->store_hit_tokens = positions[index];
+        }
+        return positions[index];
     }
 
 private:
@@ -393,6 +485,7 @@ private:
         if (saved == m_saved.end()) {
             return nullptr;
         }
+        store(saved->second, saved->first);
         CacheBlock::Ptr row = saved->second.row;
         forget(saved);
         return row;
@@ -403,7 +496,26 @@ private:
         size_t position = 0;
         uint64_t last_use = 0;
         BlockRetention retention;
+        // Taken when the state is saved; the registry keeps digests only for a while (PrefixDigestRegistry).
+        std::optional<ContentHash> digest;
     };
+
+    /// Stores @p saved through the offload observer, unless its requests marked it to be evicted first. Called with
+    /// m_cached_blocks_map_mutex held; the observer copies the row out and doesn't call back.
+    void store(const SavedState& saved, uint64_t hash) {
+        if (m_offload_observer != nullptr &&
+            saved.retention.get_priority(std::chrono::steady_clock::now()) >= 0) {
+            m_offload_observer->on_checkpoint_stored(hash, saved.digest, {saved.row});
+        }
+    }
+
+    /// Offers @p saved to the offload observer, which stores it under a write-through policy; same conditions as store().
+    void publish(const SavedState& saved, uint64_t hash) {
+        if (m_offload_observer != nullptr &&
+            saved.retention.get_priority(std::chrono::steady_clock::now()) >= 0) {
+            m_offload_observer->on_checkpoint_published(hash, saved.digest, {saved.row});
+        }
+    }
 
     /// @return Among the saved states @p eligible accepts, the one eviction takes first: the lowest retention priority,
     /// then the least recently used, the order is_evicted_before() gives KV blocks. m_saved.end() when there is none.
@@ -463,6 +575,9 @@ private:
         const uint64_t use = m_use_counter + 1;
         // Stage the index entries before changing block ownership.
         std::map<uint64_t, SavedState> saved{{hash, SavedState{row, position, use}}};
+        if (PrefixDigestRegistry::enabled()) {
+            saved.at(hash).digest = PrefixDigestRegistry::instance().find(hash);
+        }
         std::map<uint64_t, uint64_t> lru{{use, hash}};
         std::map<size_t, size_t> positions{{position, 0}};
         while (m_saved.size() >= m_capacity && evict_one()) {
@@ -485,13 +600,16 @@ private:
         m_saved.erase(saved);
     }
 
-    /// Evicts the saved state next_victim() picks. @return Whether there was one.
-    bool evict_one() {
+    /// Evicts the saved state next_victim() picks, storing it first with @p store_evicted. @return Whether there was one.
+    bool evict_one(bool store_evicted = true) {
         const auto saved = next_victim([](const SavedState&) {
             return true;
         });
         if (saved == m_saved.end()) {
             return false;
+        }
+        if (store_evicted) {
+            store(saved->second, saved->first);
         }
         CacheBlock::Ptr row = saved->second.row;
         release(row);
@@ -509,6 +627,8 @@ private:
     std::map<size_t, size_t> m_position_counts;
     uint64_t m_use_counter = 0;
     std::map<uint64_t, SequenceState> m_sequences;
+    // The KV cache offload tier of the linear-attention cache, or nullptr without offload.
+    IOverwrittenBlockObserver* m_offload_observer = nullptr;
 };
 
 }  // namespace ov::genai

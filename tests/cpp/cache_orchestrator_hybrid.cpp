@@ -347,7 +347,12 @@ TEST(TestCacheOrchestratorHybrid, CreateAcceptsCacheIntervalMultiplierForHybridM
                                               }));
 }
 
-TEST(TestCacheOrchestratorHybrid, MessageCheckpointsRejectCacheOffload) {
+// Checkpoints at message boundaries live outside the LA block manager, so the offload tier gets them from
+// LinearAttentionCheckpointCache: a new orchestrator on the same store restores the prefix from it.
+TEST(TestCacheOrchestratorHybrid, MessageCheckpointsComeBackFromTheOffloadStoreAfterARestart) {
+    const auto store_dir = std::filesystem::temp_directory_path() / "ov_genai_message_checkpoint_offload_test";
+    std::filesystem::remove_all(store_dir);
+    std::filesystem::create_directories(store_dir);
     ov::Core core;
     auto request = core.compile_model(get_dummy_hybrid_model(core, 1, 1), "CPU").create_infer_request();
     SchedulerConfig config;
@@ -357,22 +362,48 @@ TEST(TestCacheOrchestratorHybrid, MessageCheckpointsRejectCacheOffload) {
     config.linear_attention_checkpoint_mode = LinearAttentionCheckpointMode::MESSAGE_BOUNDARY;
     config.cache_offload = CacheOffloadConfig{};
     config.cache_offload->ssd_cache_capacity_gb = 1.0 / 1024;
-    config.cache_offload->kv_cache_dir = std::filesystem::temp_directory_path().string();
+    config.cache_offload->kv_cache_dir = store_dir.string();
+    config.cache_offload->write_policy = CacheOffloadWritePolicy::WRITE_THROUGH;
+    const auto unlimited_memory = [](const std::string&, size_t) {
+        return std::numeric_limits<size_t>::max();
+    };
+    const auto make_group = [](uint64_t id, size_t length) {
+        std::vector<int64_t> tokens(length, 10);
+        return std::make_shared<SequenceGroup>(
+            id, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()), utils::get_greedy_config());
+    };
 
-    EXPECT_THROW(
-        {
-            try {
-                CacheOrchestrator::create(request, config, [](const std::string&, size_t) {
-                    return std::numeric_limits<size_t>::max();
-                });
-            } catch (const ov::Exception& error) {
-                EXPECT_NE(std::string(error.what()).find("supports only linear_attention_checkpoint_mode INTERVAL"),
-                          std::string::npos)
-                    << error.what();
-                throw;
-            }
-        },
-        ov::Exception);
+    size_t block_size = 0;
+    {
+        SchedulerConfig writer_config = config;
+        auto orchestrator = CacheOrchestrator::create(request, writer_config, unlimited_memory, 0, "test-model");
+        block_size = orchestrator->get_block_size(CacheType::KV_CACHE);
+        const auto writer = make_group(1, block_size * 2);
+        const auto sequence = writer->get_running_sequences().front();
+        writer->schedule_tokens(block_size);
+        orchestrator->allocate_tokens(sequence, writer, block_size, writer->get_prompt_len());
+        // A pipeline step allocates the device cache the offload tiers copy from.
+        orchestrator->allocate_cache_if_needed();
+        orchestrator->make_linear_attention_step_paging(writer,
+                                                        sequence->get_id(),
+                                                        orchestrator->get_linear_attention_block_table(sequence->get_id()),
+                                                        0);
+        orchestrator->mark_computed_tokens(sequence, 0, block_size);
+        orchestrator->publish_completed_blocks(sequence, 0, block_size);
+        orchestrator->free_sequence(sequence->get_id());
+        // Destroying the orchestrator writes out what its offload tiers queued.
+    }
+
+    SchedulerConfig reader_config = config;
+    auto orchestrator = CacheOrchestrator::create(request, reader_config, unlimited_memory, 0, "test-model");
+    const auto reader = make_group(2, block_size * 2);
+    orchestrator->restore_cached_blocks(reader);
+    EXPECT_EQ(reader->get_num_processed_tokens(), block_size);
+    const auto statistics = orchestrator->get_offload_coordinator().get_statistics();
+    EXPECT_EQ(statistics.la.num_loaded, 1u);
+    orchestrator->free_sequence(reader->get_running_sequences().front()->get_id());
+    orchestrator.reset();
+    std::filesystem::remove_all(store_dir);
 }
 
 TEST(TestCacheOrchestratorHybrid, MessageCheckpointRestoreDoesNotCommitKVWithoutLACapacity) {
