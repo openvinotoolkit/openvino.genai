@@ -923,6 +923,10 @@ jobs:
         if: ${{ fromJSON(needs.smart_ci.outputs.affected_components).llm_bench }}
         run: |
           source ${{ env.INSTALL_DIR }}/setupvars.sh
+          # Kokoro TTS with --optimum: optimum-intel preprocesses the text with the kokoro (and misaki) packages,
+          # not in this job's requirements -- the version of tests/python_tests/requirements.txt; before the
+          # transformers pin, so that the pin wins.
+          python -m pip install kokoro==0.9.4
           # Transformers 5.5 is failing, pin 5.0 for now; tracking issue CVS-194062.
           python -m pip install transformers==5.0.0
           python -m pip install --no-deps "git+https://github.com/huggingface/optimum-intel.git@afc4d9709dea2ace2e7b74faa9b434b917ce189b#egg=optimum-intel"
