@@ -137,6 +137,10 @@ public:
             config.logprobs = std::max<size_t>(config.logprobs, 1);
         }
 
+        OPENVINO_ASSERT(!config.return_no_speech_prob || m_decoder->supports_extra_logits_position(),
+                        "'return_no_speech_prob' is not currently supported by this Whisper decoder, including the NPU "
+                        "integration.");
+
         auto [context_tokens, tokenization_duration_microseconds] = prepare_context_tokens(config, m_tokenizer);
 
         auto generate_result = ov::genai::whisper_generate(config,
@@ -159,7 +163,9 @@ public:
         if (generate_result.avg_logprobs.has_value()) {
             result.avg_logprobs.emplace().push_back(std::move(*generate_result.avg_logprobs));
         }
-        result.no_speech_probs = std::move(generate_result.no_speech_probs);
+        if (generate_result.no_speech_probs.has_value()) {
+            result.no_speech_probs.emplace().push_back(std::move(*generate_result.no_speech_probs));
+        }
 
         result.perf_metrics = generate_result.perf_metrics;
         result.perf_metrics.raw_metrics.tokenization_durations.emplace_back(tokenization_duration_microseconds);

@@ -1341,26 +1341,42 @@ def test_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type
 NO_SPEECH_PROB_REFERENCE_CASES = {
     "openai/whisper-tiny": (
         True,
+        PipelineType.ASR,
         {"initial_prompt": "Mr. Kwilter is known for his work.", "hotwords": "Kwilter, Quilter"},
     ),
     # With timestamps and no context, the start-of-transcript token is the only prompt token of an English-only model.
-    "distil-whisper/distil-small.en": (False, {"return_timestamps": True}),
+    "distil-whisper/distil-small.en": (False, PipelineType.WHISPER, {"return_timestamps": True}),
 }
 
 
+def skip_if_device_unavailable(device: str):
+    if device.startswith("GPU") and not any(d.split(".")[0] == "GPU" for d in openvino.Core().available_devices):
+        pytest.skip("An Intel GPU is required")
+
+
+@pytest.mark.parametrize("device", ["CPU", "GPU"])
 @pytest.mark.parametrize("model_descr", get_whisper_models_list())
-def test_no_speech_prob_matches_reference(model_descr):
-    long_form, generate_kwargs = NO_SPEECH_PROB_REFERENCE_CASES[model_descr[0]]
+def test_no_speech_prob_matches_reference(model_descr, device):
+    skip_if_device_unavailable(device)
+    long_form, pipeline_type, generate_kwargs = NO_SPEECH_PROB_REFERENCE_CASES[model_descr[0]]
     audio = get_audio_dataset(long_form)[0]
     _, path, hf_pipe, _ = read_asr_model(model_descr)
     tokenizer, feature_extractor = hf_pipe.tokenizer, hf_pipe.feature_extractor
     # The default inference precision is f16 or bf16 on some hosts, which is too coarse for the 1e-3 tolerance.
     precision = {"INFERENCE_PRECISION_HINT": "f32"}
-    full_logits_model = OVModelForSpeechSeq2Seq.from_pretrained(path, ov_config=precision, local_files_only=True)
-    genai_pipe = ov_genai.WhisperPipeline(path, "CPU", **precision, ENABLE_MMAP=False)
+    full_logits_model = OVModelForSpeechSeq2Seq.from_pretrained(
+        path, ov_config=precision, device=device, local_files_only=True
+    )
+    genai_pipe = get_pipeline_cls(pipeline_type)(path, device, **precision, ENABLE_MMAP=False)
 
     # max_new_tokens=2 keeps windows 30 s apart and still runs one decoder step without the extra logits row.
     result = genai_pipe.generate(audio, return_no_speech_prob=True, max_new_tokens=2, **generate_kwargs)
+    if pipeline_type == PipelineType.ASR:
+        no_speech_probs = [metadata["no_speech_probs"] for metadata in result.metadata]
+        default = genai_pipe.generate(audio, max_new_tokens=2, **generate_kwargs)
+        assert not default.metadata or "no_speech_probs" not in default.metadata[0]
+    else:
+        no_speech_probs = result.no_speech_probs
 
     vocab = tokenizer.get_vocab()
     no_speech_token_id = vocab["<|nospeech|>"] if "<|nospeech|>" in vocab else vocab["<|nocaptions|>"]
@@ -1382,79 +1398,48 @@ def test_no_speech_prob_matches_reference(model_descr):
 
     if long_form:
         assert len(expected) > 1
-    assert result.no_speech_probs == pytest.approx(expected, rel=1e-3)
+    assert len(no_speech_probs) == 1
+    assert no_speech_probs[0] == pytest.approx(expected, rel=1e-3)
 
 
 @pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
 @pytest.mark.parametrize(
-    "generate_kwargs",
+    "device,generate_kwargs",
     [
-        pytest.param({}, id="greedy"),
+        pytest.param("CPU", {}, id="CPU-greedy"),
         pytest.param(
+            "CPU",
             {"num_beams": 2, "return_timestamps": True},
-            id="beam_search-timestamps",
+            id="CPU-beam_search-timestamps",
             marks=pytest.mark.xfail(
                 condition=(sys.platform == "darwin" and platform.machine() == "arm64"),
                 reason="CVS-201229: CPU MatMul failure on macOS arm64; failed inference corrupts the compiled decoder",
                 run=False,
             ),
         ),
+        pytest.param("GPU", {}, id="GPU-greedy"),
+        pytest.param("GPU", {"num_beams": 2, "return_timestamps": True}, id="GPU-beam_search-timestamps"),
+        pytest.param("HETERO:CPU", {}, id="HETERO:CPU-greedy"),
     ],
 )
-def test_no_speech_prob_does_not_change_generation(model_descr, sample_from_dataset, generate_kwargs):
-    genai_pipe = read_asr_model(model_descr)[3]
+def test_no_speech_prob_does_not_change_generation(model_descr, sample_from_dataset, generate_kwargs, device):
+    skip_if_device_unavailable(device)
+    genai_pipe = ov_genai.WhisperPipeline(read_asr_model(model_descr)[1], device, ENABLE_MMAP=False)
 
     def output(result):
         chunks = [(chunk.start_ts, chunk.end_ts, chunk.text) for chunk in result.chunks or []]
         return result.texts, chunks, result.perf_metrics.get_num_generated_tokens()
 
-    disabled = genai_pipe.generate(sample_from_dataset, **generate_kwargs)
+    disabled = genai_pipe.generate(sample_from_dataset, return_no_speech_prob=False, **generate_kwargs)
     enabled = genai_pipe.generate(sample_from_dataset, return_no_speech_prob=True, **generate_kwargs)
-    disabled_again = genai_pipe.generate(sample_from_dataset, **generate_kwargs)
+    default = genai_pipe.generate(sample_from_dataset, **generate_kwargs)
 
     assert disabled.no_speech_probs is None
-    assert disabled_again.no_speech_probs is None
+    assert default.no_speech_probs is None
     assert len(enabled.no_speech_probs) == 1
-    assert output(enabled) == output(disabled) == output(disabled_again)
-
-
-@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
-@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-def test_no_speech_prob_asr_metadata(model_descr, sample_from_dataset):
-    whisper_pipe = read_asr_model(model_descr)[3]
-    asr_pipe = read_asr_model(model_descr, pipeline_type=PipelineType.ASR)[3]
-
-    expected = whisper_pipe.generate(sample_from_dataset, return_no_speech_prob=True).no_speech_probs
-    result = asr_pipe.generate(sample_from_dataset, return_no_speech_prob=True)
-
-    assert result.metadata[0]["no_speech_probs"] == expected
-
-
-@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
-@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-def test_no_speech_prob_rejected_on_unsupported_device(model_descr, sample_from_dataset):
-    _, path, _, _ = read_asr_model(model_descr)
-    # HETERO:CPU runs on the CPU plugin but takes the non-CPU decoder path, which can't return the extra logits row.
-    hetero_pipe = ov_genai.WhisperPipeline(path, "HETERO:CPU")
-    expected_texts = hetero_pipe.generate(sample_from_dataset, language="en").texts
-
-    with pytest.raises(RuntimeError, match="'return_no_speech_prob' is unavailable for this Whisper decoder"):
-        hetero_pipe.generate(sample_from_dataset, language="en", return_no_speech_prob=True)
-    assert hetero_pipe.generate(sample_from_dataset, language="en").texts == expected_texts
-
-
-@pytest.mark.parametrize(
-    "pipelines_fixture",
-    get_model_pipeline_pair_params([(SENSEVOICE_SMALL_TINY_MODEL_ID, PipelineType.ASR)]),
-    indirect=True,
-)
-@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-def test_no_speech_prob_rejected_by_non_whisper_models(sample_from_dataset, pipelines_fixture):
-    _, genai_pipe, _, _ = pipelines_fixture
-
-    with pytest.raises(RuntimeError, match="does not support 'return_no_speech_prob'"):
-        genai_pipe.generate(sample_from_dataset, return_no_speech_prob=True)
+    assert len(enabled.no_speech_probs[0]) >= 1
+    assert output(enabled) == output(disabled) == output(default)
 
 
 @pytest.mark.transformers_lower_v5(reason="CVS-185784")

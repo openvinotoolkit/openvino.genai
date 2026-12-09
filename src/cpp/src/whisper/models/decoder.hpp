@@ -31,6 +31,10 @@ public:
 
     virtual Tensor wait() = 0;
 
+    virtual bool supports_extra_logits_position() const {
+        return false;
+    }
+
     virtual void reset_state() = 0;
 
     virtual ov::Tensor create_host_tensor(const element::Type element_type, const Shape& shape);

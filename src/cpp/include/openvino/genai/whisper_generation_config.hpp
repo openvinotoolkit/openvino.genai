@@ -75,8 +75,7 @@ public:
     // If `true`, reports the average token log-probability for each processing window.
     bool return_avg_logprob = false;
 
-    // If `true` the pipeline will return `no_speech_probs`: one OpenAI Whisper `no_speech_prob` per processing
-    // window. Supported on CPU only.
+    // If true, report Whisper's no-speech probability for each processing window.
     bool return_no_speech_prob = false;
 
     /**

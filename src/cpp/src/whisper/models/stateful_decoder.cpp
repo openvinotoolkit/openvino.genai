@@ -48,13 +48,8 @@ WhisperStatefulDecoder::WhisperStatefulDecoder(const std::filesystem::path& mode
             ov::genai::add_cross_attention_qk_scaled_scores_outputs_for_whisper(model);
         }
 
-        if (device == "CPU") {
-            utils::apply_gather_before_matmul_transformation(model);
-            m_has_sampled_tokens_indices = utils::has_input(model, "sampled_tokens_indices");
-        }
-        if (!m_has_sampled_tokens_indices) {
-            utils::apply_slice_before_matmul_transformation(model);
-        }
+        utils::apply_gather_before_matmul_transformation(model);
+        m_has_sampled_tokens_indices = utils::has_input(model, "sampled_tokens_indices");
 
         compiled_model = core.compile_model(model, device, properties);
     }
@@ -78,8 +73,8 @@ void WhisperStatefulDecoder::start_async(const Tensor& encoder_hidden_state,
         set_sampled_tokens_indices(seq_len, extra_logits_position);
     } else {
         OPENVINO_ASSERT(!extra_logits_position.has_value(),
-                        "'return_no_speech_prob' is unavailable for this Whisper decoder: "
-                        "it requires device \"CPU\" and a decoder model whose logits can be gathered.");
+                        "'return_no_speech_prob' is not currently supported by this Whisper decoder, including the NPU "
+                        "integration.");
     }
 
     m_request.set_tensor("encoder_hidden_states", encoder_hidden_state);
