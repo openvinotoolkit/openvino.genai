@@ -294,7 +294,7 @@ def get_speech_files(args):
         speech_args["prompt_file"] = [str(default_prompt_file)]
         log.info(f"Default speech prompt file is used: {default_prompt_file}")
 
-    output_data_list, is_json_data, sources = model_utils.get_param_from_file(speech_args, "media", with_sources=True)
+    output_data_list, is_json_data, sources = model_utils.get_param_from_file(speech_args, "media")
     if is_json_data is True:
         speech_param_list = parse_json_data.parse_speech_json_data(output_data_list)
         if len(speech_param_list) > 0:

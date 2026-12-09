@@ -110,7 +110,7 @@ def run_ldm_super_resolution_benchmark(model_path, framework, device, args, num_
 
 def get_ldm_image_prompt(args):
     images = []
-    output_data_list, is_json_data, sources = model_utils.get_param_from_file(args, "prompt", with_sources=True)
+    output_data_list, is_json_data, sources = model_utils.get_param_from_file(args, "prompt")
     if is_json_data is True:
         image_param_list = parse_json_data.parse_image_json_data(output_data_list)
         if len(image_param_list) > 0:

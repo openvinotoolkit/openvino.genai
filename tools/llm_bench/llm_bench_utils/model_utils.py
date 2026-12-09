@@ -30,10 +30,10 @@ KNOWN_PRECISIONS = [
     'OV_FP32-4BIT_DEFAULT', 'OV_FP16-4BIT_DEFAULT', 'OV_FP32-4BIT_MAXIMUM', 'OV_FP16-4BIT_MAXIMUM']
 
 
-def get_param_from_file(args, input_key, with_sources=False):
+def get_param_from_file(args, input_key):
     """Read the input data from args or from the --prompt_file(s).
 
-    With with_sources=True a third value is returned: for each entry of the data list the prompt file
+    A third value is returned too: for each entry of the data list the prompt file
     it was read from (None when it comes from the command line). Media paths in a prompt file are
     relative to that file, so they must be resolved against it, not against the first prompt file.
     """
@@ -129,16 +129,14 @@ def get_param_from_file(args, input_key, with_sources=False):
                     raise RuntimeError(f'== The prompt file:{input_prompt} does not exist ==')
             else:
                 raise RuntimeError(f'== The prompt file:{input_prompt} should be ended with .jsonl ==')
-    if with_sources:
-        return data_list, is_json_data, sources or [None] * len(data_list)
-    return data_list, is_json_data
+    return data_list, is_json_data, sources or [None] * len(data_list)
 
 
 def with_prompt_files(items, sources):
     """Pair parsed prompt entries with the prompt file each was read from.
 
     The parse_*_json_data helpers return one entry per prompt file line, in order, so *items*
-    and *sources* (get_param_from_file(..., with_sources=True)) match one to one.
+    and *sources* (get_param_from_file's third value) match one to one.
     """
     if len(items) != len(sources):
         raise RuntimeError(f"== {len(items)} parsed prompts for {len(sources)} prompt file lines ==")

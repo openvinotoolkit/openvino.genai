@@ -83,7 +83,7 @@ def get_text_prompt(args):
     if args.get("dataset"):
         return [sample["prompt"] for sample in get_dataset_samples(args)]
     text_list = []
-    output_data_list, is_json_data, sources = get_param_from_file(args, "prompt", with_sources=True)
+    output_data_list, is_json_data, sources = get_param_from_file(args, "prompt")
     if is_json_data is True:
         if args.get("task") == "text_to_speech":
             text_list.extend(_get_text_to_speech_prompts_from_json(output_data_list, sources))
@@ -237,7 +237,7 @@ def get_vlm_prompt(args):
                 elif vlm_input_item[media_key] is not None:
                     vlm_input_item[media_key] = resolve_media_file_path(vlm_input_item[media_key], prompt_file_path)
 
-    output_data_list, is_json_data, sources = get_param_from_file(args, ["video", "media", "prompt"], with_sources=True)
+    output_data_list, is_json_data, sources = get_param_from_file(args, ["video", "media", "prompt"])
     if is_json_data:
         vlm_param_list = parse_vlm_json_data(output_data_list)
         if len(vlm_param_list) > 0:
@@ -255,7 +255,7 @@ def get_vlm_prompt(args):
 
 
 def get_text_embed_prompt(args):
-    output_data_list, is_json_data, sources = get_param_from_file(args, ["video", "media", "prompt"], with_sources=True)
+    output_data_list, is_json_data, sources = get_param_from_file(args, ["video", "media", "prompt"])
     if not is_json_data:
         return [output_data_list[0]]
 
@@ -280,7 +280,7 @@ def get_image_prompt(args):
     elif args.get("task") == args["use_case"].TASK["img2img"]["name"] or args.get("media") or args.get("images"):
         input_key = ["media", "prompt"]
 
-    output_data_list, is_json_data, sources = get_param_from_file(args, input_key, with_sources=True)
+    output_data_list, is_json_data, sources = get_param_from_file(args, input_key)
     if is_json_data is True:
         image_param_list = parse_image_json_data(output_data_list)
         if len(image_param_list) > 0:
@@ -302,7 +302,7 @@ def get_video_gen_prompt(args):
     input_key = ["prompt", "negative_prompt"]
     if args.get("task") == "image-to-video":
         input_key = ["media", "prompt", "negative_prompt"]
-    output_data_list, is_json_data, sources = get_param_from_file(args, input_key, with_sources=True)
+    output_data_list, is_json_data, sources = get_param_from_file(args, input_key)
     if is_json_data is True:
         media_param_list = parse_video_json_data(output_data_list)
         if len(media_param_list) > 0:
