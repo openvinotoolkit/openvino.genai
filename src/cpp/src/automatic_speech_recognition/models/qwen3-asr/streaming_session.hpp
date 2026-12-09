@@ -67,6 +67,14 @@ private:
     std::string m_current_new_committed_text;
     std::string m_current_partial_text;
 
+    // Consecutive decode passes whose decoded text equalled the previous pass's, and the index of the latest pass
+    // whose text differed from its predecessor's.
+    size_t m_repeat_pass_count = 0;
+    size_t m_last_text_change_pass = 0;
+
+    // True while the next committed text follows existing committed text but was decoded without a prefix, because
+    // every history entry was evicted with its audio.
+    bool m_join_pending = false;
 };
 
 }  // namespace ov::genai
