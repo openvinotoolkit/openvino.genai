@@ -1950,8 +1950,22 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
 }
 
 std::vector<SequenceGroup::Ptr> ContinuousBatchingPipeline::ContinuousBatchingImpl::get_awaiting_requests() {
+    // With offload the fetch worker restores the added requests and then queues them; wait for that. The caller holds
+    // no lock the worker needs.
+    if (m_prefix_fetch_worker) {
+        while (m_prefix_fetch_worker->num_pending() > 0) {
+            m_prefix_fetch_worker->wait_for_progress(std::chrono::milliseconds(10));
+        }
+    }
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     _throw_if_failed();
-    return m_awaiting_requests;
+    std::vector<SequenceGroup::Ptr> requests = m_awaiting_requests;
+    // The worker queues higher priorities first; callers index the requests by request id, in the order they added them.
+    if (m_prefix_fetch_worker) {
+        std::stable_sort(requests.begin(), requests.end(), [](const SequenceGroup::Ptr& lhs, const SequenceGroup::Ptr& rhs) {
+            return lhs->get_request_id() < rhs->get_request_id();
+        });
+    }
+    return requests;
 }
 }  // namespace ov::genai
