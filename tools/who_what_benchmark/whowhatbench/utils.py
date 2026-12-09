@@ -501,19 +501,73 @@ def to_mono_16k(audio, sampling_rate):
     return np.asarray(audio, dtype=np.float32)
 
 
+LOCAL_AUDIO_DATASET_BUILDERS = {
+    ".csv": "csv",
+    ".json": "json",
+    ".jsonl": "json",
+}
+
+
+def _extract_local_audio_path(raw, idx, dataset_path):
+    """Extract and validate an audio file path string from a local dataset record."""
+    if isinstance(raw, dict):
+        raw = raw.get("path")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Invalid audio path at row {idx} in '{dataset_path}': {raw!r}")
+    return raw.strip()
+
+
 def load_audio_dataset(args):
-    """Stream an ASR dataset as columns: id and 16 kHz mono float32 waveform."""
+    """Load an ASR dataset from Hugging Face Hub or a local CSV/JSON/JSONL file.
+
+    Returns a dict with ``prompts`` (sample IDs) and ``audio`` (16 kHz mono float32 waveforms).
+    """
     import io
     import soundfile as sf
     from datasets import Audio, load_dataset
 
     dataset = args.dataset or "google/fleurs,en_us"
+    audio_field = args.dataset_field if args.dataset_field not in (None, "text") else "audio"
+
+    dataset_path = Path(dataset).expanduser()
+    local_builder = LOCAL_AUDIO_DATASET_BUILDERS.get(dataset_path.suffix.lower())
+    if local_builder is not None:
+        if not dataset_path.is_file():
+            raise FileNotFoundError(f"Local dataset file not found: '{dataset_path}'")
+        resolved_path = dataset_path.resolve()
+        base_dir = resolved_path.parent
+        local_split = args.split if args.split is not None else "train"
+        data = load_dataset(local_builder, data_files=str(resolved_path), split=local_split)
+        if audio_field not in data.column_names:
+            raise ValueError(
+                f"Field '{audio_field}' not found in local dataset '{resolved_path}'. "
+                f"Available fields: {data.column_names}. Use --dataset-field to specify the audio path column."
+            )
+        if args.num_samples is not None:
+            data = data.select(range(min(args.num_samples, len(data))))
+
+        audios, ids = [], []
+        for idx, row in enumerate(data):
+            raw_path = _extract_local_audio_path(row[audio_field], idx, resolved_path)
+            entry_path = Path(raw_path).expanduser()
+            audio_path = entry_path if entry_path.is_absolute() else base_dir / entry_path
+            if not audio_path.is_file():
+                raise FileNotFoundError(
+                    f"Audio file '{audio_path}' referenced at row {idx} of '{resolved_path}' does not exist"
+                )
+            audio, sampling_rate = sf.read(str(audio_path), dtype="float32")
+            audios.append(to_mono_16k(audio, sampling_rate))
+            sample_id = audio_path.name if entry_path.is_absolute() else entry_path.as_posix()
+            ids.append(sample_id)
+
+        logger.info("Loaded %d local audio samples from %s (field=%s)", len(audios), resolved_path, audio_field)
+        return {"prompts": ids, "audio": audios}
+
     split = args.split if args.split is not None else "validation"
     if "," in dataset:
         path, name = dataset.split(",", 1)
     else:
         path, name = dataset, None
-    audio_field = args.dataset_field if args.dataset_field not in (None, "text") else "audio"
     num_samples = args.num_samples if args.num_samples is not None else DEFAULT_NUM_SAMPLES
 
     data = load_dataset(path=path, name=name, split=split, streaming=True)

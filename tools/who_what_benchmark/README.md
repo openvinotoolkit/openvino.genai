@@ -496,6 +496,14 @@ wwb --target-model fun-asr-openvino --gt-data gt.csv --model-type speech-recogni
 `--speech-language` forces the transcription language as a code (Fun-ASR-Nano-2512 supports `en`, `zh`,
 and `ja`). WWB defaults to `en`.
 
+To evaluate on local audio clips, pass a `.csv`, `.json`, or `.jsonl` file to `--dataset` (relative audio paths
+are resolved against the dataset file directory) and optionally select the audio path column/field with
+`--dataset-field` (defaults to `audio`):
+
+```sh
+wwb --base-model openai/whisper-tiny --gt-data gt.csv --model-type speech-recognition --dataset samples.csv --dataset-field clip_path --hf
+```
+
 > **NOTE**: when overriding the default, pass the same `--speech-language` to the baseline and to the targets.
 
 ### API

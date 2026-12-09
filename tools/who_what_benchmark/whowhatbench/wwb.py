@@ -201,6 +201,7 @@ def parse_args():
         help="Dataset source. For non-agent model types, this is passed to datasets.load_dataset "
         "as path,name (for example wikitext,wikitext-2-v1) and must follow Hugging Face datasets semantics. "
         "Image-to-image model types also accept a local .json/.jsonl manifest. "
+        "Speech-recognition also accepts a local .csv, .json, or .jsonl file with audio file paths. "
         "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
         "messages/tools records. If not provided, built-in defaults are used.",
     )
@@ -210,7 +211,8 @@ def parse_args():
         default=None,
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
         "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
-        "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
+        "and to 'audio' for speech-recognition (both Hub and local CSV/JSON/JSONL datasets). "
+        "Will be used only if dataset is defined. "
         "Ignored for text-agent/visual-text-agent JSON datasets.",
     )
     parser.add_argument(
