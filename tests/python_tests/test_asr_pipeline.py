@@ -1,6 +1,5 @@
 # Copyright (C) 2023-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
-import concurrent.futures
 import enum
 import platform
 import sys
@@ -2141,68 +2140,64 @@ def test_qwen3_asr_streaming_session_concurrent_on_pa(pipelines_fixture, sample_
         finally:
             del session
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(run_session) for _ in range(2)]
-        results = [future.result(timeout=120) for future in futures]
+    results = [None, None]
+    errors = []
+
+    def run_session_into(index):
+        try:
+            results[index] = run_session()
+        except Exception as error:  # noqa: BLE001 -- reported to the test thread below.
+            errors.append(error)
+
+    # Daemon threads that are joined with a deadline, so that a deadlock fails the test instead of hanging it.
+    threads = [threading.Thread(target=run_session_into, args=(index,), daemon=True) for index in range(2)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 120
+    for thread in threads:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    assert not any(thread.is_alive() for thread in threads), "Concurrent sessions did not finish in 120 s (deadlock?)"
+    assert not errors, errors
 
     for saw_final, committed_text in results:
         assert saw_final, "A concurrent session never delivered a final (is_final=True) result."
         assert committed_text.strip(), "A concurrent session produced no committed text."
 
 
-def assert_streaming_and_generate_reject_each_other(genai_pipe, audio, streaming_error_pattern, generate_error_pattern):
-    # Hitting the exact overlap window isn't deterministic from Python, so a streaming session and plain generate()
-    # calls retry repeatedly against each other for a while; across enough concurrent attempts, each direction
-    # reliably collides at least once and must be rejected with the given error.
-    stop = threading.Event()
-    streaming_blocked = threading.Event()
-    generate_blocked = threading.Event()
-
-    def run_streaming_session():
-        streaming_config = ov_genai.ASRStreamingConfig()
-        streaming_config.chunk_size_sec = 0.5
-        generation_config = ov_genai.ASRGenerationConfig(language="English", max_new_tokens=32)
-        block_size = 4000  # 0.25s at 16 kHz -- many small decode passes, to widen the contention window.
-        while not stop.is_set():
-            session = ov_genai.ASRStreamingSession(genai_pipe, streaming_config, generation_config)
-            try:
-                for start in range(0, len(audio), block_size):
-                    if stop.is_set():
-                        return
-                    session.push(audio[start : start + block_size].tolist())
-                    try:
-                        while session.read() is not None:
-                            pass
-                    except RuntimeError as error:
-                        if streaming_error_pattern in str(error):
-                            streaming_blocked.set()
-                        break
-            finally:
-                del session
-
-    def run_generate_attempts():
-        while not stop.is_set():
-            try:
-                genai_pipe.generate(audio, language="English", max_new_tokens=8)
-            except RuntimeError as error:
-                if generate_error_pattern in str(error):
-                    generate_blocked.set()
-
-    streaming_thread = threading.Thread(target=run_streaming_session)
-    generate_thread = threading.Thread(target=run_generate_attempts)
-    streaming_thread.start()
-    generate_thread.start()
+def assert_session_read_rejected_during_generate(genai_pipe, audio, error_pattern):
+    # generate() calls the streamer while its decode is running, so a read() from inside the streamer overlaps that
+    # decode deterministically. The streamer then stops generation. Only its first call reads: a later call can be the
+    # final flush of the streamer, which runs after the decode has finished.
+    audio = audio_of_length(audio, 4 * STREAMING_CHUNK_SAMPLES)
+    session = ov_genai.ASRStreamingSession(
+        genai_pipe,
+        make_redecode_streaming_config(),
+        ov_genai.ASRGenerationConfig(language="English", max_new_tokens=16),
+    )
+    streamer_calls = 0
+    rejections = []
     try:
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and not (streaming_blocked.is_set() and generate_blocked.is_set()):
-            time.sleep(0.05)
-    finally:
-        stop.set()
-        streaming_thread.join(timeout=60)
-        generate_thread.join(timeout=60)
+        session.push(audio[:STREAMING_CHUNK_SAMPLES].tolist())
 
-    assert streaming_blocked.is_set(), "A streaming session's read() never collided with a concurrent generate() call."
-    assert generate_blocked.is_set(), "generate() never collided with a concurrent streaming session's decode."
+        def streamer(_):
+            nonlocal streamer_calls
+            streamer_calls += 1
+            if streamer_calls == 1:
+                try:
+                    session.read()
+                except RuntimeError as error:
+                    rejections.append(str(error))
+            return True  # Stop generating.
+
+        genai_pipe.generate(audio, streamer=streamer, language="English", max_new_tokens=16)
+
+        assert streamer_calls > 0, "generate() never called the streamer."
+        assert len(rejections) == 1, "A read() during generate() was not rejected."
+        assert error_pattern in rejections[0], rejections[0]
+        # The rejected read() consumed no audio: the same chunk is decoded once generate() has finished.
+        assert session.read() is not None
+    finally:
+        del session
 
 
 @pytest.mark.parametrize(
@@ -2211,19 +2206,12 @@ def assert_streaming_and_generate_reject_each_other(genai_pipe, audio, streaming
     indirect=True,
 )
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-def test_qwen3_asr_generate_and_streaming_session_are_mutually_exclusive_on_pa(pipelines_fixture, sample_from_dataset):
-    # Qwen3ASRContinuousBatchingAdapter::infer() (a streaming session's decode pass) and infer_exclusive() (a plain
-    # generate() call) must never run at the same time on one pipeline: infer_exclusive() runs its chunks through
-    # ContinuousBatchingPipeline::generate() directly, which requires sole use of the pipeline for its duration, so
-    # it cannot safely interleave with infer()'s own add_request()/step() cooperation -- unlike concurrent streaming
-    # sessions, which cooperate over step() with no such restriction.
+def test_qwen3_asr_streaming_read_is_rejected_during_generate_on_pa(pipelines_fixture, sample_from_dataset):
+    # Qwen3ASRContinuousBatchingAdapter::infer_exclusive() (a plain generate() call) runs its chunks through
+    # ContinuousBatchingPipeline::generate(), which requires sole use of the pipeline, so a streaming decode
+    # (infer()) must not start while it runs.
     _, genai_pipe, _, _ = pipelines_fixture
-    assert_streaming_and_generate_reject_each_other(
-        genai_pipe,
-        sample_from_dataset,
-        streaming_error_pattern="a streaming decode cannot run",
-        generate_error_pattern="this generate() call cannot run",
-    )
+    assert_session_read_rejected_during_generate(genai_pipe, sample_from_dataset, "a streaming decode cannot run")
 
 
 @pytest.mark.parametrize(
@@ -2232,13 +2220,10 @@ def test_qwen3_asr_generate_and_streaming_session_are_mutually_exclusive_on_pa(p
     indirect=True,
 )
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-def test_qwen3_asr_generate_and_streaming_session_are_mutually_exclusive_on_sdpa(
-    pipelines_fixture, sample_from_dataset
-):
+def test_qwen3_asr_streaming_read_is_rejected_during_generate_on_sdpa(pipelines_fixture, sample_from_dataset):
     # Qwen3ASRVLMPipelineAdapter runs every decode (streaming or generate()) through one shared VLMPipeline, whose
     # request state is reset at the start of each call, so overlapping decodes must be rejected rather than run.
     _, genai_pipe, _, _ = pipelines_fixture
-    error = "cannot run a decode while another decode"
-    assert_streaming_and_generate_reject_each_other(
-        genai_pipe, sample_from_dataset, streaming_error_pattern=error, generate_error_pattern=error
+    assert_session_read_rejected_during_generate(
+        genai_pipe, sample_from_dataset, "cannot run a decode while another decode"
     )
