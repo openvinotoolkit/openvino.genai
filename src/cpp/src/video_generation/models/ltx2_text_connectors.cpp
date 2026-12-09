@@ -64,10 +64,12 @@ LTX2TextConnectors& LTX2TextConnectors::reshape(const int batch_size, const int6
     for (auto&& input : m_model->inputs()) {
         std::string input_name = input.get_any_name();
         name_to_shape[input_name] = input.get_partial_shape();
-        name_to_shape[input_name][0] = batch_size;
-        // text_encoder_hidden_states [B, S, F] and attention_mask [B, S]
-        if (seq_len > 0 && name_to_shape[input_name].rank().is_static() && name_to_shape[input_name].size() >= 2)
-            name_to_shape[input_name][1] = seq_len;
+        auto& shape = name_to_shape[input_name];
+        shape[0] = batch_size;
+        // The text length is axis 1 of text_encoder_hidden_states [B, S, F], attention_mask [B, S] and interleaved
+        // RoPE [B, S, D], and axis 2 of split RoPE [B, H, S, D]
+        if (seq_len > 0 && shape.rank().is_static() && shape.size() >= 2)
+            shape[shape.size() == 4 ? 2 : 1] = seq_len;
     }
 
     m_model->reshape(name_to_shape);

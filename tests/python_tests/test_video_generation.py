@@ -1229,20 +1229,19 @@ def _infer_transformer(transformer, model_dir, text_len, wrong_text_input=None):
         if name.endswith("hidden_states"):
             shape += (ir[name].get_partial_shape()[2].get_length(),)
         transformer.set_hidden_states(name, _tensor(np.ones(shape), ir[name].get_element_type().to_dtype()))
-    transformer.set_hidden_states("video_coords", _tensor(np.zeros((1, 3, video_len, 2))))
-    transformer.set_hidden_states("audio_coords", _tensor(np.zeros((1, 1, audio_len, 2))))
+    # Works for both exports: coords inputs, or external RoPE cos/sin computed from the coords.
+    # Legacy scalar inputs are bound only when the export has them; infer() sets the gate and the STG mask itself.
+    transformer.set_rope_coords(_tensor(np.zeros((1, 3, video_len, 2))), _tensor(np.zeros((1, 1, audio_len, 2))))
     for name, value in (
         ("num_frames", latent_frames),
         ("height", latent_height),
         ("width", latent_width),
         ("audio_num_frames", audio_len),
     ):
-        transformer.set_hidden_states(name, _tensor(value, np.int64))
-    transformer.set_hidden_states("fps", _tensor(24.0))
-    if "cross_modality_gate" in ir:
-        transformer.set_hidden_states("cross_modality_gate", _tensor(1.0))
-    if "stg_perturbation_mask" in ir:
-        transformer.set_hidden_states("stg_perturbation_mask", _tensor(np.ones(1)))
+        if name in ir:
+            transformer.set_hidden_states(name, _tensor(value, np.int64))
+    if "fps" in ir:
+        transformer.set_hidden_states("fps", _tensor(24.0))
     video = _tensor(np.zeros((1, video_len, ir["hidden_states"].get_partial_shape()[2].get_length())))
     audio = _tensor(np.zeros((1, audio_len, ir["audio_hidden_states"].get_partial_shape()[2].get_length())))
     return transformer.infer(video, audio, 500.0)
