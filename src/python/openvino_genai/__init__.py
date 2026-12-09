@@ -77,6 +77,7 @@ from .py_openvino_genai import LESPredictor
 
 # Generation config
 from .py_openvino_genai import (
+    CacheRetentionConfig,
     GenerationConfig,
     ReasoningConfig,
     StructuralTagItem,
@@ -160,6 +161,7 @@ from .py_openvino_genai import (
     GenerationHandle,
     GenerationResult,
     GenerationStatus,
+    LinearAttentionCheckpointMode,
     SchedulerConfig,
     CacheEvictionConfig,
     AggregationMode,

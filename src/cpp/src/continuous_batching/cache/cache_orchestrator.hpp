@@ -23,6 +23,7 @@
 #include "continuous_batching/cache/block_manager.hpp"
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
+#include "continuous_batching/cache/linear_attention_checkpoint_strategy.hpp"
 #include "logger.hpp"
 
 namespace ov::genai {
@@ -188,11 +189,17 @@ public:
                                                   : get_available_memory(allocation_device, num_cache_tensors);
         const size_t cache_interval = get_linear_attention_cache_interval(kv_mgr.get(), la_mgr.get(), config);
 
-        // Only an explicitly requested count is a hard ceiling.
         const size_t requested_num_la_blocks = config.num_linear_attention_blocks;
+        const bool bounded_message_checkpoints = la_mgr && config.enable_prefix_caching &&
+            config.linear_attention_checkpoint_mode == LinearAttentionCheckpointMode::MESSAGE_BOUNDARY &&
+            (config.num_kv_blocks > 0 || config.cache_size > 0);
 
         auto [num_kv_blocks, num_la_blocks] = normalize_block_counts(
             kv_mgr.get(), la_mgr.get(), config, cache_interval, total_available_memory, hidden_state_bytes_per_token);
+        OPENVINO_ASSERT(!bounded_message_checkpoints || num_la_blocks > 0,
+                        "The configured cache budget leaves no linear-attention blocks for MESSAGE_BOUNDARY; "
+                        "increase the cache budget");
+        const size_t max_la_blocks = bounded_message_checkpoints ? num_la_blocks : requested_num_la_blocks;
         config.num_kv_blocks = num_kv_blocks;
         config.num_linear_attention_blocks = num_la_blocks;
 
@@ -200,8 +207,7 @@ public:
             orchestrator->register_kv_cache(std::move(kv_mgr), config);
         }
         if (la_mgr) {
-            orchestrator->register_linear_attention_cache(std::move(la_mgr), config, cache_interval,
-                                                          requested_num_la_blocks);
+            orchestrator->register_linear_attention_cache(std::move(la_mgr), config, cache_interval, max_la_blocks);
         }
 
         OPENVINO_ASSERT(orchestrator->has_registered_types(), "No supported cache types detected in the model");
@@ -235,6 +241,8 @@ public:
         m_block_managers[type] = std::move(block_mgr);
         if (type == CacheType::KV_CACHE) {
             m_use_per_layer_kv_block_indices = per_layer_control;
+        } else if (type == CacheType::LINEAR_ATTENTION_CACHE && m_block_managers.at(type)->is_prefix_caching_enabled()) {
+            m_linear_attention_checkpoints = std::make_unique<IntervalCheckpointStrategy>(*m_block_managers.at(type));
         }
     }
 
@@ -259,6 +267,9 @@ public:
     }
 
     void clear() {
+        if (m_linear_attention_checkpoints) {
+            m_linear_attention_checkpoints->clear();
+        }
         for (auto& [type, cache_mgr] : m_cache_managers) {
             cache_mgr->clear();
         }
@@ -380,16 +391,28 @@ public:
         return false;
     }
 
-    void free_sequence(uint64_t seq_id) {
+    /// Frees the sequence's blocks in every cache type. @p retention is the hold a finished request adds to its blocks
+    /// in the prefix cache (GenerationConfig::cache_retention); nothing for preempted or dropped sequences.
+    void free_sequence(uint64_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
         for (const auto& [type, block_mgr] : m_block_managers) {
             OPENVINO_ASSERT(!block_mgr->has_temporary_blocks(seq_id),
                             "Cannot free sequence ", seq_id, " while a cache scratch lease is active");
         }
         for (auto& [type, block_mgr] : m_block_managers) {
             if (block_mgr->has_block_table(seq_id)) {
-                block_mgr->free_sequence(seq_id);
+                block_mgr->free_sequence(seq_id, retention);
             }
         }
+        if (m_linear_attention_checkpoints) {
+            m_linear_attention_checkpoints->free_sequence(seq_id);
+        }
+    }
+
+    void abort_sequence(uint64_t seq_id) {
+        if (m_linear_attention_checkpoints) {
+            m_linear_attention_checkpoints->abort_sequence(seq_id);
+        }
+        free_sequence(seq_id);
     }
 
     void fork_sequence(uint64_t parent_id, uint64_t child_id) {
@@ -404,6 +427,47 @@ public:
         }
     }
 
+    // Restores a fully preempted group up to the tokens it had processed. Hybrid models restore the prompt only.
+    void restore_preempted_group(const SequenceGroup::Ptr& sequence_group, size_t max_processed_tokens) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end() && m_block_managers.size() == 1) {
+            kv_it->second->restore_cached_blocks_with_generated(sequence_group, max_processed_tokens);
+        } else {
+            restore_cached_blocks(sequence_group, max_processed_tokens);
+        }
+    }
+
+    /**
+     * @return Whether @p sequence_group can be restored from the prefix cache again after its first restore: it
+     * has one sequence, its blocks use the regular prefix identities (not a speculative publication policy) and it
+     * does not replay intermediate hidden states, which a repeated restore would drop.
+     */
+    static bool supports_repeated_restore(const SequenceGroup::Ptr& sequence_group) {
+        return sequence_group->num_total_seqs() == 1 &&
+               !sequence_group->get_sampling_parameters().return_omni_outputs &&
+               sequence_group->get_sequences().front()->get_prefix_publication_limit() ==
+                   std::numeric_limits<size_t>::max();
+    }
+
+    /**
+     * Restores the prefix blocks @p sequence_group gained in the prefix cache since its last restore. The group
+     * must not have computed tokens itself (see supports_repeated_restore()). KV-only caches append the new
+     * blocks; otherwise the group's blocks are freed and its prefix is restored again.
+     */
+    void restore_more_cached_blocks(const SequenceGroup::Ptr& sequence_group) {
+        if (m_block_managers.size() == 1 && m_block_managers.count(CacheType::KV_CACHE) &&
+            m_block_managers.at(CacheType::KV_CACHE)->extend_restored_prefix(sequence_group)) {
+            return;
+        }
+        for (const Sequence::Ptr& sequence : sequence_group->get_sequences()) {
+            if (has_block_table(sequence->get_id())) {
+                free_sequence(sequence->get_id());
+            }
+        }
+        sequence_group->preempt_tokens(sequence_group->get_num_processed_tokens());
+        restore_cached_blocks(sequence_group);
+    }
+
     void restore_cached_blocks(const SequenceGroup::Ptr& sequence_group,
                                size_t max_processed_tokens = std::numeric_limits<size_t>::max()) {
         if (m_block_managers.empty()) {
@@ -416,44 +480,9 @@ public:
                               (la_it != m_block_managers.end()),
                 "Prefix restore supports only KV and linear-attention caches");
         if (kv_it != m_block_managers.end() && la_it != m_block_managers.end()) {
-            auto& kv_block_mgr = *kv_it->second;
-            auto& la_block_mgr = *la_it->second;
-
-            auto kv_plan = kv_block_mgr.get_prefix_restore_plan(sequence_group, max_processed_tokens);
-            if (kv_plan.empty()) {
-                return;
+            if (m_linear_attention_checkpoints) {
+                m_linear_attention_checkpoints->restore_prefix(sequence_group, max_processed_tokens, *kv_it->second);
             }
-
-            const size_t restore_ceiling = std::min(max_processed_tokens,
-                sequence_group->get_prompt_len() > 0 ? sequence_group->get_prompt_len() - 1 : 0);
-            auto la_plan = la_block_mgr.get_prefix_restore_plan(
-                sequence_group, std::min(kv_plan.cache_token_position, restore_ceiling));
-            if (la_plan.empty()) {
-                return;
-            }
-
-            while (kv_plan.cache_token_position != la_plan.cache_token_position) {
-                const size_t ceiling = std::min(kv_plan.cache_token_position, la_plan.cache_token_position);
-                kv_plan = kv_block_mgr.get_prefix_restore_plan(sequence_group, ceiling);
-                la_plan = la_block_mgr.get_prefix_restore_plan(sequence_group, ceiling);
-                if (kv_plan.empty() || la_plan.empty()) {
-                    return;
-                }
-            }
-
-            auto prepared_kv = kv_block_mgr.prepare_prefix_restore(sequence_group, kv_plan);
-            if (!prepared_kv) {
-                return;
-            }
-            auto prepared_la = la_block_mgr.prepare_prefix_restore(sequence_group, la_plan);
-            if (!prepared_la) {
-                return;
-            }
-            prepared_kv->apply();
-            prepared_la->apply();
-            sequence_group->update_processed_tokens_num(std::min(kv_plan.processed_tokens, la_plan.processed_tokens));
-            GENAI_DEBUG("Hybrid prefix restore: request=%llu endpoint=%zu",
-                        static_cast<unsigned long long>(sequence_group->get_request_id()), la_plan.cache_token_position);
             return;
         }
 
@@ -574,7 +603,7 @@ public:
      */
     size_t free_group_partially_for_target(SequenceGroup::Ptr victim, SequenceGroup::CPtr target) {
         assert_no_active_scratch_leases(victim);
-        if (has_checkpointed_linear_attention_cache()) {
+        if (requires_checkpoint_for_partial_preemption()) {
             const auto resume_position = plan_checkpointed_partial_preemption(victim, target);
             OPENVINO_ASSERT(resume_position.has_value(),
                             "Internal error: partial preemption of request ", victim->get_request_id(),
@@ -630,7 +659,7 @@ public:
      */
     size_t free_partially_beam_search_group_for_target(SequenceGroup::Ptr victim, SequenceGroup::CPtr target) {
         assert_no_active_scratch_leases(victim);
-        OPENVINO_ASSERT(!has_checkpointed_linear_attention_cache(),
+        OPENVINO_ASSERT(!requires_checkpoint_for_partial_preemption(),
                         "Internal error: beam-search request ", victim->get_request_id(),
                         " must be fully preempted when linear attention state is checkpointed");
         size_t tokens_to_release = 0;
@@ -679,7 +708,7 @@ public:
      * @return Whether partial preemption of victim is sufficient for target in all cache types.
      */
     bool can_partially_preempt(SequenceGroup::Ptr victim, SequenceGroup::CPtr target) {
-        if (has_checkpointed_linear_attention_cache()) {
+        if (requires_checkpoint_for_partial_preemption()) {
             return plan_checkpointed_partial_preemption(victim, target).has_value();
         }
         return std::all_of(m_block_managers.begin(), m_block_managers.end(),
@@ -863,21 +892,97 @@ public:
             *this, seq_id, prepared.endpoint, prepared.generation, std::move(prepared.block_indices)};
     }
 
+    /// Makes the KV prefix cache restore only computed blocks; every forward pass must then call mark_computed_tokens().
+    void enable_computed_token_tracking() {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end() && kv_it->second->is_prefix_caching_enabled()) {
+            kv_it->second->enable_computed_token_tracking();
+        }
+    }
+
+    /// @return The running sequence that writes the KV block that ends at @p content_length tokens of @p sequence.
+    std::optional<uint64_t> get_kv_block_writer(const Sequence::Ptr& sequence, size_t content_length) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it == m_block_managers.end() || !kv_it->second->is_prefix_caching_enabled()) {
+            return std::nullopt;
+        }
+        return kv_it->second->get_block_writer(sequence, content_length);
+    }
+
+    /// @return Whether the KV prefix cache holds the computed block that ends at @p content_length tokens of @p sequence.
+    bool has_computed_kv_block(const Sequence::Ptr& sequence, size_t content_length) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        return kv_it != m_block_managers.end() && kv_it->second->is_prefix_caching_enabled() &&
+               kv_it->second->has_computed_cached_block(sequence, content_length);
+    }
+
+    /// Records the KV tokens a forward pass computed, so the prefix cache restores only computed blocks.
+    void mark_computed_tokens(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end()) {
+            kv_it->second->mark_computed_tokens(sequence, processed_before, processed_after);
+        }
+    }
+
     void publish_completed_blocks(const Sequence::Ptr& sequence,
                                   size_t processed_before,
                                   size_t processed_after) {
         OPENVINO_ASSERT(processed_after >= processed_before,
                         "Cache block publication cannot precede the scheduled forward pass");
         for (const auto& [cache_type, block_manager] : m_block_managers) {
-            if (!block_manager->is_prefix_caching_enabled()) {
+            if (cache_type == CacheType::LINEAR_ATTENTION_CACHE || !block_manager->is_prefix_caching_enabled()) {
                 continue;
             }
             block_manager->publish_completed_blocks(sequence, processed_before, processed_after);
         }
-        if (has_linear_attention_cache()) {
+        if (m_linear_attention_checkpoints) {
+            m_linear_attention_checkpoints->complete_step(sequence, processed_before, processed_after);
+        } else if (has_linear_attention_cache()) {
             m_block_managers.at(CacheType::LINEAR_ATTENTION_CACHE)
                 ->advance_linear_attention_live_state(sequence->get_id(), processed_after);
         }
+    }
+
+    bool linear_attention_checkpoints_need_prompt_ids() const {
+        return m_linear_attention_checkpoints && m_linear_attention_checkpoints->needs_prompt_ids();
+    }
+
+    bool supports_linear_attention_verification() const {
+        return !m_linear_attention_checkpoints || m_linear_attention_checkpoints->supports_verification();
+    }
+
+    bool requires_static_greedy_linear_attention_verification() const {
+        return m_linear_attention_checkpoints && m_linear_attention_checkpoints->requires_static_greedy_verification();
+    }
+
+    /// Sets the tokens the chat template appends to start a reply, which mark message boundaries in prompts.
+    void set_linear_attention_generation_prompt(std::vector<int64_t> generation_prompt) {
+        OPENVINO_ASSERT(m_linear_attention_checkpoints, "Linear-attention message-boundary checkpoints are disabled");
+        m_linear_attention_checkpoints->set_generation_prompt(std::move(generation_prompt));
+    }
+
+    /// @return The number of prompt tokens @p group schedules out of @p num_tokens so the step ends at its next
+    /// linear-attention checkpoint.
+    size_t limit_linear_attention_scheduled_tokens(const SequenceGroup::CPtr& group, size_t num_tokens) const {
+        return m_linear_attention_checkpoints ? m_linear_attention_checkpoints->limit_scheduled_tokens(group, num_tokens)
+                                              : num_tokens;
+    }
+
+    LinearAttentionCheckpointPaging make_linear_attention_step_paging(const SequenceGroup::CPtr& group,
+                                                                      uint64_t seq_id,
+                                                                      const BlocksPerLayer& rows,
+                                                                      size_t logical_start) {
+        if (m_linear_attention_checkpoints) {
+            return m_linear_attention_checkpoints->make_step_paging(group, seq_id, rows, logical_start);
+        }
+
+        auto& block_manager = *m_block_managers.at(CacheType::LINEAR_ATTENTION_CACHE);
+        OPENVINO_ASSERT(!block_manager.has_temporary_blocks(seq_id),
+                        "Non-speculative linear-attention sequence ", seq_id, " still owns temporary rows");
+        detail::assert_linear_attention_row_is_exclusive(seq_id, rows.back());
+        const int32_t live_row = detail::checked_linear_attention_block_index(
+            block_manager.get_latest_represented_block(seq_id, 0)->get_index(), seq_id);
+        return {{live_row, live_row}};
     }
 
     void release_linear_attention_temporary_blocks(uint64_t seq_id) noexcept {
@@ -981,95 +1086,15 @@ private:
         return !m_cache_managers.empty();
     }
 
-    /// @return Whether linear-attention state is kept as prefix-cache checkpoints (one block per cache interval).
-    bool has_checkpointed_linear_attention_cache() const {
-        const auto la_it = m_block_managers.find(CacheType::LINEAR_ATTENTION_CACHE);
-        return la_it != m_block_managers.end() && !la_it->second->is_fixed_size_per_sequence();
+    bool requires_checkpoint_for_partial_preemption() const {
+        return m_linear_attention_checkpoints &&
+               m_linear_attention_checkpoints->requires_checkpoint_for_partial_preemption();
     }
 
-    /**
-     * @brief Plans partial preemption of a victim when linear-attention state is checkpointed.
-     *
-     * Logical LA block L holds the recurrent state at token (L + 1) * cache_interval, so the victim can only
-     * resume from a checkpoint boundary whose block it keeps. The plan picks the latest such boundary that
-     * releases enough KV and LA blocks to cover the target's deficit in each pool.
-     * @return Token position the victim resumes from, or std::nullopt if only full preemption is possible.
-     */
     std::optional<size_t> plan_checkpointed_partial_preemption(SequenceGroup::Ptr victim, SequenceGroup::CPtr target) {
-        if (victim->get_sampling_parameters().is_beam_search() || victim->get_num_scheduled_tokens() != 0) {
-            return std::nullopt;
-        }
-        const size_t processed_tokens = victim->get_num_processed_tokens();
-        const auto sequences = victim->get_not_finished_sequences();
-        if (processed_tokens == 0 || sequences.empty()) {
-            return std::nullopt;
-        }
-
-        auto& la_mgr = *m_block_managers.at(CacheType::LINEAR_ATTENTION_CACHE);
         const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
-        BlockManager* kv_mgr = kv_it == m_block_managers.end() ? nullptr : kv_it->second.get();
-
-        auto block_deficit = [&](BlockManager& block_mgr) {
-            const size_t required = block_mgr.required_blocks_count(target);
-            const size_t free_blocks = block_mgr.num_free_blocks();
-            return required > free_blocks ? required - free_blocks : 0;
-        };
-
-        const size_t cache_interval = la_mgr.get_block_size();
-        const size_t la_deficit = block_deficit(la_mgr);
-        size_t kv_deficit = 0;
-        if (kv_mgr) {
-            OPENVINO_ASSERT(cache_interval % kv_mgr->get_block_size() == 0,
-                            "Linear attention cache interval ", cache_interval,
-                            " must be a multiple of the KV cache block size ", kv_mgr->get_block_size());
-            kv_deficit = block_deficit(*kv_mgr);
-        }
-
-        if (la_deficit == 0 && kv_deficit == 0) {
-            return std::nullopt;
-        }
-
-        size_t latest_resume_position = processed_tokens - 1;
-        size_t min_resume_position = 0;
-        for (const auto& sequence : sequences) {
-            const uint64_t seq_id = sequence->get_id();
-            const size_t la_start = la_mgr.get_block_table_logical_start(seq_id);
-            const size_t la_stored = la_mgr.get_num_stored_blocks(seq_id);
-            if (la_stored == 0) {
-                return std::nullopt;
-            }
-            latest_resume_position = std::min(latest_resume_position, (la_start + la_stored) * cache_interval);
-            min_resume_position = std::max(min_resume_position, la_mgr.get_earliest_complete_checkpoint(seq_id));
-
-            if (kv_mgr) {
-                const size_t kv_block_size = kv_mgr->get_block_size();
-                const size_t kv_start = kv_mgr->get_block_table_logical_start(seq_id);
-                const size_t kv_stored = kv_mgr->get_num_stored_blocks(seq_id);
-                if (kv_stored == 0) {
-                    return std::nullopt;
-                }
-                latest_resume_position = std::min(latest_resume_position, (kv_start + kv_stored) * kv_block_size);
-                min_resume_position = std::max(min_resume_position, (kv_start + 1) * kv_block_size);
-            }
-        }
-
-        size_t resume_position = latest_resume_position / cache_interval * cache_interval;
-        const auto la_positions = la_mgr.get_releasable_block_positions(victim);
-        const auto kv_positions = kv_mgr ? kv_mgr->get_releasable_block_positions(victim) : std::vector<size_t>{};
-        while (resume_position >= min_resume_position) {
-            const size_t la_released = static_cast<size_t>(la_positions.end() -
-                std::lower_bound(la_positions.begin(), la_positions.end(), resume_position));
-            const size_t kv_released = static_cast<size_t>(kv_positions.end() -
-                std::lower_bound(kv_positions.begin(), kv_positions.end(), resume_position));
-            if (la_released >= la_deficit && kv_released >= kv_deficit) {
-                return resume_position;
-            }
-            if (resume_position < cache_interval) {
-                break;
-            }
-            resume_position -= cache_interval;
-        }
-        return std::nullopt;
+        return m_linear_attention_checkpoints->plan_partial_preemption(
+            victim, target, kv_it == m_block_managers.end() ? nullptr : kv_it->second.get());
     }
 
     /**
@@ -1077,11 +1102,10 @@ private:
      * @return Number of processed tokens to preempt from the victim.
      */
     size_t apply_checkpointed_partial_preemption(SequenceGroup::Ptr victim, size_t resume_position) {
-        auto& la_mgr = *m_block_managers.at(CacheType::LINEAR_ATTENTION_CACHE);
         const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
         for (const auto& sequence : victim->get_not_finished_sequences()) {
             const uint64_t seq_id = sequence->get_id();
-            la_mgr.rewind_linear_attention_to_checkpoint(seq_id, resume_position);
+            m_linear_attention_checkpoints->rewind_to_checkpoint(seq_id, resume_position);
             if (kv_it != m_block_managers.end()) {
                 auto& kv_mgr = *kv_it->second;
                 kv_mgr.trim_sequence(seq_id, resume_position / kv_mgr.get_block_size() - kv_mgr.get_block_table_logical_start(seq_id));
@@ -1270,14 +1294,16 @@ private:
     /**
      * @brief Create a BlockManager for linear attention cache and register it with this orchestrator.
      *
-     * @param requested_num_la_blocks Explicit pool ceiling before normalization, or 0 if unspecified.
+     * @param max_la_blocks Physical pool ceiling, or 0 for dynamic sizing without a ceiling.
      */
     void register_linear_attention_cache(std::unique_ptr<LinearAttentionCacheManager> la_manager,
                                          const SchedulerConfig& config,
                                          size_t cache_interval,
-                                         size_t requested_num_la_blocks = 0) {
+                                         size_t max_la_blocks) {
         std::unique_ptr<BlockManager> la_block_manager;
-        if (config.enable_prefix_caching) {
+        const bool message_boundary = config.enable_prefix_caching &&
+            config.linear_attention_checkpoint_mode == LinearAttentionCheckpointMode::MESSAGE_BOUNDARY;
+        if (config.enable_prefix_caching && !message_boundary) {
             OPENVINO_ASSERT(cache_interval > 0,
                             "Internal error: linear attention cache interval must be greater than 0 when prefix caching is enabled");
             la_block_manager = std::make_unique<BlockManager>(
@@ -1287,9 +1313,9 @@ private:
                 1,
                 0,
                 true,
-                requested_num_la_blocks);
+                max_la_blocks);
         } else {
-            // One committed row per sequence; speculative scratch is borrowed per step.
+            // One committed row per sequence; saved message checkpoints or speculative scratch are outside it.
             la_block_manager = std::make_unique<BlockManager>(
                 config.num_linear_attention_blocks,
                 false,
@@ -1297,15 +1323,28 @@ private:
                 1,
                 /*fixed_blocks_per_sequence=*/1,
                 /*restore_latest_prefix_block_only=*/false,
-                requested_num_la_blocks);
+                max_la_blocks);
         }
 
         // Linear-attention state tensors are per physical layer/group, but share one logical block table.
         register_cache_type(CacheType::LINEAR_ATTENTION_CACHE, std::move(la_manager), std::move(la_block_manager));
+        if (message_boundary) {
+            const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+            OPENVINO_ASSERT(kv_it != m_block_managers.end(),
+                            "Linear-attention message-boundary checkpoints require a KV cache");
+            m_linear_attention_checkpoints = std::make_unique<MessageBoundaryCheckpointStrategy>(
+                *m_block_managers.at(CacheType::LINEAR_ATTENTION_CACHE),
+                kv_it->second->get_block_size(),
+                config.num_linear_attention_blocks);
+            GENAI_INFO("Linear-attention prefix cache saves states at message boundaries, up to %zu states",
+                       config.num_linear_attention_blocks);
+        }
     }
 
     std::map<CacheType, std::unique_ptr<ICacheManager>> m_cache_managers;
     std::map<CacheType, std::unique_ptr<BlockManager>> m_block_managers;
+    // Destroy the strategy before the block managers it uses.
+    std::unique_ptr<ILinearAttentionCheckpointStrategy> m_linear_attention_checkpoints;
     bool m_use_per_layer_kv_block_indices = false;
     std::map<CacheType, std::set<size_t>> m_pending_zero_blocks;
 

@@ -19,21 +19,82 @@
 
 namespace ov::genai {
 
+/**
+ * Retention holds on a prefix-cache block (GenerationConfig::cache_retention). Each request that finishes while
+ * holding the block adds a hold; the block's retention priority is the highest unexpired hold, 0 without any.
+ */
+class BlockRetention {
+public:
+    using TimePoint = std::chrono::time_point<std::chrono::steady_clock>;
+
+    void add(int64_t priority, std::optional<TimePoint> expiry, TimePoint now) {
+        remove_holds([&](const Hold& hold) {
+            return hold.expiry && *hold.expiry <= now;
+        });
+        const auto covers = [](const std::optional<TimePoint>& longer, const std::optional<TimePoint>& shorter) {
+            return !longer || (shorter && *longer >= *shorter);
+        };
+        if (std::any_of(m_holds.begin(), m_holds.end(), [&](const Hold& hold) {
+                return hold.priority >= priority && covers(hold.expiry, expiry);
+            })) {
+            return;
+        }
+        remove_holds([&](const Hold& hold) {
+            return priority >= hold.priority && covers(expiry, hold.expiry);
+        });
+        m_holds.push_back({priority, expiry});
+    }
+
+    int64_t get_priority(TimePoint now) const {
+        std::optional<int64_t> priority;
+        for (const Hold& hold : m_holds) {
+            if (!hold.expiry || *hold.expiry > now) {
+                priority = std::max(priority.value_or(hold.priority), hold.priority);
+            }
+        }
+        return priority.value_or(0);
+    }
+
+    void clear() {
+        m_holds.clear();
+    }
+
+private:
+    struct Hold {
+        int64_t priority;
+        // Unset: the hold doesn't expire.
+        std::optional<TimePoint> expiry;
+    };
+    template <typename Predicate>
+    void remove_holds(Predicate predicate) {
+        m_holds.erase(std::remove_if(m_holds.begin(), m_holds.end(), predicate), m_holds.end());
+    }
+
+    // Holds that no other hold dominates (higher or equal priority and no earlier expiry); usually 0 or 1 entries.
+    std::vector<Hold> m_holds;
+};
+
 class CacheBlock {
     int m_ref_count;
     int m_live_ref_count;
     int m_index;
     size_t m_hash;
     bool m_has_published_hash;
+    size_t m_num_computed_tokens;
     std::chrono::time_point<std::chrono::steady_clock> m_timestamp;
+    BlockRetention m_retention;
 public:
     using Ptr = std::shared_ptr<CacheBlock>;
+    // Value of get_num_computed_tokens() for blocks whose content is complete.
+    static constexpr size_t ALL_TOKENS_COMPUTED = std::numeric_limits<size_t>::max();
+
     explicit CacheBlock(int index)
         : m_ref_count(0),
           m_live_ref_count(0),
           m_index(index),
           m_hash(0),
           m_has_published_hash(false),
+          m_num_computed_tokens(ALL_TOKENS_COMPUTED),
           m_timestamp(std::chrono::steady_clock::now()) { }
 
     int get_index() const {
@@ -81,6 +142,9 @@ public:
     }
 
     void set_hash(size_t hash) {
+        if (!m_has_published_hash || m_hash != hash) {
+            m_retention.clear();
+        }
         m_hash = hash;
         m_has_published_hash = true;
     }
@@ -91,18 +155,53 @@ public:
 
     void clear_published_hash() {
         m_has_published_hash = false;
+        m_retention.clear();
+    }
+
+    /// Retention holds of the block's current content; cleared when the block gets new content.
+    BlockRetention& get_retention() {
+        return m_retention;
+    }
+
+    const BlockRetention& get_retention() const {
+        return m_retention;
+    }
+
+    /// @return Number of the block's leading tokens whose KV is computed. A block registered in the prefix cache
+    /// when it is allocated starts at 0 and grows after each forward pass; other blocks are complete.
+    size_t get_num_computed_tokens() const {
+        return m_num_computed_tokens;
+    }
+
+    void set_num_computed_tokens(size_t num_computed_tokens) {
+        m_num_computed_tokens = num_computed_tokens;
     }
 
     void set_timestamp(const std::chrono::time_point<std::chrono::steady_clock>& timestamp) {
         m_timestamp = timestamp;
     }
 
-    std::chrono::time_point<std::chrono::steady_clock> get_timestamp() {
+    /// @return When the block was last released to the prefix cache (BlockAllocator::free), or when it was last used.
+    std::chrono::time_point<std::chrono::steady_clock> get_timestamp() const {
         return m_timestamp;
     }
 };
 
+
 using BlocksPerLayer = std::vector<CacheBlock::Ptr>;
+
+/// @return Whether the prefix cache overwrites @p lhs before @p rhs: lower retention priority first, then the block
+/// released earlier. A request's blocks are released last block first, so a chain is evicted from its end.
+inline bool is_evicted_before(const CacheBlock& lhs,
+                              const CacheBlock& rhs,
+                              std::chrono::time_point<std::chrono::steady_clock> now) {
+    const int64_t lhs_priority = lhs.get_retention().get_priority(now);
+    const int64_t rhs_priority = rhs.get_retention().get_priority(now);
+    if (lhs_priority != rhs_priority) {
+        return lhs_priority < rhs_priority;
+    }
+    return lhs.get_timestamp() < rhs.get_timestamp();
+}
 
 /**
  * @brief Allows to store and retrieve KV-cache blocks based on their content- and position-based hash.
@@ -173,7 +272,11 @@ class OverwritableBlocksHashStore {
         if (m_blocks.empty()) {
             return {};
         }
-        auto hash_and_blocks_for_all_layers = std::min_element(std::begin(m_blocks), std::end(m_blocks), [](const auto& lhs, const auto& rhs) -> bool { return lhs.second[0]->get_timestamp() < rhs.second[0]->get_timestamp(); });
+        const auto now = std::chrono::steady_clock::now();
+        auto hash_and_blocks_for_all_layers =
+            std::min_element(std::begin(m_blocks), std::end(m_blocks), [now](const auto& lhs, const auto& rhs) {
+                return is_evicted_before(*lhs.second[0], *rhs.second[0], now);
+            });
         auto blocks_for_all_layers = hash_and_blocks_for_all_layers->second;
         for (auto& block_ptr : blocks_for_all_layers) {
             block_ptr->increment();
@@ -221,6 +324,19 @@ class OverwritableBlocksHashStore {
 class CacheStateDumper;
 
 /**
+ * Holds blocks of a BlockManager pool outside any sequence and gives them back when sequences need them.
+ * BlockManager calls it with its own lock held, so implementations must not call back into the BlockManager.
+ */
+class IBlockReclaimer {
+public:
+    virtual ~IBlockReclaimer() = default;
+    /// @return Number of blocks take_reclaimable_block() can give back.
+    virtual size_t num_reclaimable_blocks() const = 0;
+    /// @return A block whose only holder was the reclaimer, which the caller returns to the pool, or nullptr.
+    virtual CacheBlock::Ptr take_reclaimable_block() = 0;
+};
+
+/**
  * @brief Maintains a layered pool of cache block descriptors, freeing or allocating them as requested.
  */
 class BlockAllocator {
@@ -233,6 +349,7 @@ class BlockAllocator {
     size_t m_num_layers;
     bool m_enable_prefix_caching;
     ov::genai::OverwritableBlocksHashStore m_overwriteable_blocks;
+    std::chrono::time_point<std::chrono::steady_clock> m_last_release_time;
 public:
     struct UncachedBlockAllocation {
         BlocksPerLayer blocks;
@@ -243,6 +360,19 @@ public:
         UncachedBlockAllocation allocation;
         std::map<size_t, BlocksPerLayer> cached_node;
     };
+
+    /// Records that @p blocks enter the prefix cache now. Release times strictly increase, so blocks released
+    /// together keep their release order.
+    void stamp_release(const BlocksPerLayer& blocks) noexcept {
+        auto now = std::chrono::steady_clock::now();
+        if (now <= m_last_release_time) {
+            now = m_last_release_time + std::chrono::steady_clock::duration(1);
+        }
+        m_last_release_time = now;
+        for (const auto& block : blocks) {
+            block->set_timestamp(now);
+        }
+    }
 
     PreparedBlockRelease prepare_block_release(const BlocksPerLayer& blocks,
                                                const std::map<uint64_t, BlocksPerLayer>& registry) const {
@@ -270,6 +400,7 @@ public:
             return;
         }
         if (!prepared.cached_node.empty()) {
+            stamp_release(allocation.blocks);
             m_overwriteable_blocks.m_blocks.merge(prepared.cached_node);
             return;
         }
@@ -285,6 +416,7 @@ public:
         BlocksPerLayer blocks;
         std::optional<uint64_t> evicted_hash;
         std::optional<std::chrono::time_point<std::chrono::steady_clock>> evicted_timestamp;
+        BlockRetention evicted_retention;
         std::optional<uint64_t> erased_hash;
 
         operator BlocksPerLayer&() {
@@ -398,6 +530,16 @@ public:
         return m_overwriteable_blocks.num_blocks();
     }
 
+    /// @return Number of blocks in the prefix cache that no sequence uses, by current retention priority.
+    std::map<int64_t, size_t> get_cached_block_counts_by_retention_priority() const {
+        const auto now = std::chrono::steady_clock::now();
+        std::map<int64_t, size_t> counts;
+        for (const auto& [hash, blocks] : m_overwriteable_blocks.m_blocks) {
+            ++counts[blocks.front()->get_retention().get_priority(now)];
+        }
+        return counts;
+    }
+
     /**
      * Returns a boolean describing whether a given number of blocks can be allocated, based on the number of currently
      * available free blocks.
@@ -458,9 +600,10 @@ public:
                  iterator != m_overwriteable_blocks.m_blocks.end(); ++iterator) {
                 candidates.push_back(iterator);
             }
+            const auto now = std::chrono::steady_clock::now();
             std::partial_sort(candidates.begin(), candidates.begin() + eviction_count, candidates.end(),
-                              [](const StoreIterator& left, const StoreIterator& right) {
-                                  return left->second.front()->get_timestamp() < right->second.front()->get_timestamp();
+                              [now](const StoreIterator& left, const StoreIterator& right) {
+                                  return is_evicted_before(*left->second.front(), *right->second.front(), now);
                               });
         }
         std::vector<UncachedBlockAllocation> allocations(num_blocks);
@@ -556,6 +699,7 @@ public:
         result.blocks = m_overwriteable_blocks.get_lru_block_to_overwrite();
         result.evicted_hash = result.blocks.front()->get_hash();
         result.evicted_timestamp = result.blocks.front()->get_timestamp();
+        result.evicted_retention = result.blocks.front()->get_retention();
         if (erase_registration_if_owned(*result.evicted_hash, result.blocks, cached_blocks)) {
             result.erased_hash = result.evicted_hash;
         }
@@ -576,6 +720,7 @@ public:
         for (auto& block : allocation.blocks) {
             block->set_hash(*allocation.evicted_hash);
             block->set_timestamp(*allocation.evicted_timestamp);
+            block->get_retention() = allocation.evicted_retention;
             block->release();
         }
         if (allocation.erased_hash.has_value()) {
@@ -592,13 +737,16 @@ public:
     void free_uncached(const BlocksPerLayer& blocks_for_all_layers) {
         OPENVINO_ASSERT(blocks_for_all_layers.size() == m_num_layers);
         for (size_t layer_idx = 0; layer_idx < m_num_layers; ++layer_idx) {
-            auto& block_ptr = blocks_for_all_layers[layer_idx];
-            block_ptr->release();
-            if (block_ptr->is_free()) {
-                m_free_blocks[layer_idx].push_back(block_ptr);
-                ++m_free_blocks_num[layer_idx];
-            }
+            free_uncached_block(blocks_for_all_layers[layer_idx], layer_idx);
         }
+    }
+
+    void free_uncached_block(const CacheBlock::Ptr& block, size_t layer_idx) {
+        if (block->get_references_count() == 1) {
+            m_free_blocks[layer_idx].push_back(block);
+            ++m_free_blocks_num[layer_idx];
+        }
+        block->release();
     }
 
     /**
@@ -676,6 +824,7 @@ public:
                             }
                         }
                     }
+                    stamp_release(blocks_for_all_layers);
                     m_overwriteable_blocks.add(blocks_for_all_layers);
                 } else {
                     // This set of blocks to be freed corresponds to blocks from different time steps, and thus not eligible for caching
@@ -856,6 +1005,7 @@ public:
  * blocks within the block table being associated with "logical" block indices.
  */
 class BlockManager {
+    friend class LinearAttentionCheckpointCache;
 public:
     struct LinearAttentionLiveState {
         size_t endpoint = 0;
@@ -898,6 +1048,13 @@ private:
     size_t m_fixed_blocks_per_sequence = 0;  /// When > 0, each sequence gets exactly this many blocks.
     size_t m_max_total_blocks = 0;  /// When > 0, the pool may never grow beyond this many blocks.
     bool m_restore_latest_prefix_block_only = false;
+    // Gives back blocks held outside sequences when sequences need them; see set_block_reclaimer().
+    IBlockReclaimer* m_block_reclaimer = nullptr;
+    // Set by enable_computed_token_tracking(); see there.
+    bool m_track_computed_tokens = false;
+    // Prefix hash -> sequence that allocated the registered block and writes it. Entries are dropped when the
+    // sequence is freed; get_block_writer() checks that the registration is still that sequence's block.
+    std::map<uint64_t, uint64_t> m_in_flight_writers;
     // TODO: caching time can probably be improved if we use the prefix tree
     std::map<uint64_t, BlocksPerLayer> m_prefix_hash_to_cached_blocks;
     std::map<size_t, size_t> m_cached_content_length_ref_counts;
@@ -914,7 +1071,7 @@ private:
 
     std::map<uint64_t, LinearAttentionLiveState> m_linear_attention_live_states;
 
-    std::mutex m_cached_blocks_map_mutex;
+    mutable std::mutex m_cached_blocks_map_mutex;
 public:
     struct PrefixRestorePlan {
         std::vector<size_t> block_content_lengths;
@@ -1020,6 +1177,67 @@ public:
             }
         }
         return prepared;
+    }
+
+    /**
+     * Appends the prefix-cache blocks that @p group can restore beyond the blocks it already restored, for
+     * example blocks another request has computed since. The group must not have computed tokens itself.
+     * @return Whether the group's blocks are a prefix of its current restore plan, so the restore was extended
+     * or nothing new is available; false when the caller has to free the group and restore it again.
+     */
+    bool extend_restored_prefix(const SequenceGroup::Ptr& group) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        if (!m_enable_prefix_caching || m_restore_latest_prefix_block_only) {
+            return false;
+        }
+        const auto sequences = group->get_not_finished_sequences();
+        if (sequences.size() != 1) {
+            return false;
+        }
+        const Sequence::Ptr& sequence = sequences.front();
+        const uint64_t seq_id = sequence->get_id();
+        const auto table_it = m_block_table.find(seq_id);
+        if (table_it == m_block_table.end() || m_temporary_block_table.count(seq_id) != 0 ||
+            get_block_table_logical_start_unlocked(seq_id) != 0) {
+            return false;
+        }
+        std::vector<BlocksPerLayer>& tables = table_it->second;
+        const size_t num_restored = tables.front().size();
+        const PrefixRestorePlan plan = get_prefix_restore_plan_unlocked(group, group->get_prompt_len());
+        if (plan.block_content_lengths.size() < num_restored) {
+            return false;
+        }
+        const size_t restored_tokens = num_restored == 0 ? 0 : plan.block_content_lengths[num_restored - 1];
+        if (group->get_num_processed_tokens() != restored_tokens) {
+            return false;
+        }
+        for (size_t position = 0; position < num_restored; ++position) {
+            const auto rows = m_allocator.peek_cached_block(
+                sequence->get_hash(plan.block_content_lengths[position], m_block_size), m_prefix_hash_to_cached_blocks);
+            if (rows.empty() || rows.front() != tables.front()[position]) {
+                return false;
+            }
+        }
+        if (plan.block_content_lengths.size() == num_restored) {
+            return true;
+        }
+        const auto releases_it = m_prefix_restore_releases.find(seq_id);
+        const bool track_releases = releases_it != m_prefix_restore_releases.end() &&
+                                    releases_it->second.size() == num_restored;
+        for (size_t position = num_restored; position < plan.block_content_lengths.size(); ++position) {
+            const uint64_t hash = sequence->get_hash(plan.block_content_lengths[position], m_block_size);
+            const BlocksPerLayer rows = m_allocator.peek_cached_block(hash, m_prefix_hash_to_cached_blocks);
+            OPENVINO_ASSERT(rows.size() == m_num_layers, "Prefix restore plan row is not cached");
+            if (track_releases) {
+                releases_it->second.push_back(m_allocator.prepare_block_release(rows, m_prefix_hash_to_cached_blocks));
+            }
+            m_allocator.acquire_prepared_cached_block(hash, rows);
+            for (size_t layer = 0; layer < m_num_layers; ++layer) {
+                tables[layer].push_back(rows[layer]);
+            }
+        }
+        group->update_processed_tokens_num(plan.processed_tokens);
+        return true;
     }
 
     struct PreparedTemporaryBlocks {
@@ -1327,6 +1545,50 @@ public:
 
     bool is_prefix_caching_enabled() const {
         return m_enable_prefix_caching;
+    }
+
+    /**
+     * Restores prefix-cache blocks only up to the tokens a forward pass has computed. Blocks are registered in the
+     * prefix cache when they are allocated, so without tracking a request added while another request is in the
+     * middle of prefill can restore blocks whose KV is not written yet. The owner of the manager must then report
+     * every forward pass with mark_computed_tokens(). Without tracking, an allocated block counts as computed.
+     */
+    void enable_computed_token_tracking() {
+        m_track_computed_tokens = true;
+    }
+
+    /**
+     * @return The running sequence that allocated and writes the registered block identified by the first
+     * @p content_length tokens of @p sequence, or nothing. Requires computed-token tracking.
+     */
+    std::optional<uint64_t> get_block_writer(const Sequence::Ptr& sequence, size_t content_length) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        const uint64_t hash = sequence->get_hash(content_length, m_block_size);
+        const auto writer_it = m_in_flight_writers.find(hash);
+        if (writer_it == m_in_flight_writers.end()) {
+            return std::nullopt;
+        }
+        const uint64_t writer_id = writer_it->second;
+        const BlocksPerLayer blocks = m_allocator.peek_cached_block(hash, m_prefix_hash_to_cached_blocks);
+        const auto table_it = m_block_table.find(writer_id);
+        const size_t logical_block_idx = (content_length - 1) / m_block_size;
+        const size_t logical_start = get_block_table_logical_start_unlocked(writer_id);
+        const bool valid = !blocks.empty() && table_it != m_block_table.end() && !table_it->second.empty() &&
+                           logical_block_idx >= logical_start &&
+                           logical_block_idx - logical_start < table_it->second[0].size() &&
+                           table_it->second[0][logical_block_idx - logical_start] == blocks.front();
+        if (!valid) {
+            m_in_flight_writers.erase(writer_it);
+            return std::nullopt;
+        }
+        return writer_id;
+    }
+
+    /// @return Whether the first @p content_length tokens of @p sequence end in a cached block whose tokens are
+    /// computed.
+    bool has_computed_cached_block(const Sequence::Ptr& sequence, size_t content_length) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        return has_computed_cached_block(sequence->get_hash(content_length, m_block_size), content_length);
     }
 
     /// Maps physical = logical - m_block_table_logical_start for an append-only checkpoint table.
@@ -1723,6 +1985,51 @@ public:
         return get_total_block_count() - num_free_blocks();
     }
 
+private:
+    /**
+     * Takes one block out of the pool without assigning it to a sequence, growing the pool within its ceiling
+     * when it has no free block. At the ceiling, reclaim an unpinned checkpoint if possible.
+     * Requires m_cached_blocks_map_mutex and a single-layer manager without prefix caching.
+     */
+    CacheBlock::Ptr allocate_detached_block_unlocked() {
+        OPENVINO_ASSERT(!m_enable_prefix_caching && m_num_layers == 1,
+                        "Detached blocks require a single-layer block manager without prefix caching");
+        if (!m_allocator.can_allocate_blocks(1)) {
+            const size_t grown_block_count = get_total_block_count() + 1;
+            if (can_increase_block_count_to(grown_block_count)) {
+                m_allocator.increase_block_count(grown_block_count);
+            } else {
+                reclaim_blocks(1);
+                if (!m_allocator.can_allocate_blocks(1)) {
+                    return nullptr;
+                }
+            }
+        }
+        return m_allocator.allocate_block(0);
+    }
+
+    /// Drops one holder of a detached block with m_cached_blocks_map_mutex held.
+    void release_detached_block_unlocked(const CacheBlock::Ptr& block) {
+        m_allocator.free_uncached_block(block, 0);
+    }
+
+    /**
+     * Lets sequences take blocks that @p reclaimer holds outside them: they count as free, and an allocation for a
+     * sequence that finds no free block takes them back. Only for managers without prefix caching.
+     * @param reclaimer Must outlive this manager's allocations, or nullptr to remove it.
+     */
+    void set_block_reclaimer(IBlockReclaimer* reclaimer) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        OPENVINO_ASSERT(!m_enable_prefix_caching, "Block reclaimers require a block manager without prefix caching");
+        OPENVINO_ASSERT(!reclaimer || !m_block_reclaimer, "A block reclaimer is already registered");
+        m_block_reclaimer = reclaimer;
+    }
+
+public:
+    std::map<int64_t, size_t> get_cached_block_counts_by_retention_priority() const {
+        return m_allocator.get_cached_block_counts_by_retention_priority();
+    }
+
     size_t get_num_linear_attention_headroom_blocks() const {
         size_t num_blocks = 0;
         for (const auto& [seq_id, headroom] : m_linear_attention_headroom) {
@@ -2013,6 +2320,7 @@ public:
      * @return The number of additional tokens that can be stored.
      */
     size_t available_token_slots(SequenceGroup::CPtr seq_group) const {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         if (m_fixed_blocks_per_sequence > 0) {
             // Fixed block count: once allocated, unlimited tokens can be served.
             // If not yet allocated, capacity depends on available blocks.
@@ -2048,6 +2356,7 @@ public:
      * @return Whether the allocation is feasible.
      */
     bool can_allocate_tokens(SequenceGroup::CPtr seq_group, size_t num_tokens) const {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         if (m_fixed_blocks_per_sequence > 0) {
             // Fixed block count: check if we can allocate the fixed number of blocks
             // for each running sequence that does not yet have them.
@@ -2083,6 +2392,7 @@ public:
                                                         SequenceGroup::CPtr seq_group,
                                                         size_t num_tokens,
                                                         size_t prompt_size = 0) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         std::map<size_t, std::list<size_t>> copy_blocks_map;
         if (m_fixed_blocks_per_sequence > 0) {
             auto seq_id = sequence->get_id();
@@ -2134,11 +2444,12 @@ public:
     /// @brief Grows towards @p num_blocks, clamped to the configured ceiling.
     /// @return Whether the pool actually grew.
     bool increase_block_count_up_to(size_t num_blocks) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         const size_t target = m_max_total_blocks > 0 ? std::min(num_blocks, m_max_total_blocks) : num_blocks;
         if (target <= get_total_block_count()) {
             return false;
         }
-        increase_block_count(target);
+        m_allocator.increase_block_count(target);
         return true;
     }
 
@@ -2147,6 +2458,7 @@ public:
      * @param num_blocks The new number of blocks.
      */
     void increase_block_count(size_t num_blocks) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         OPENVINO_ASSERT(can_increase_block_count_to(num_blocks),
                         "Cache block pool cannot grow to ", num_blocks,
                         " blocks: the configured budget allows at most ", m_max_total_blocks,
@@ -2200,8 +2512,11 @@ public:
      * @brief Frees all blocks for a given sequence.
      * @param seq_id Identifier of the sequence to free.
      */
-    void free_sequence(size_t seq_id) {
+    void free_sequence(size_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        for (auto it = m_in_flight_writers.begin(); it != m_in_flight_writers.end();) {
+            it = it->second == seq_id ? m_in_flight_writers.erase(it) : std::next(it);
+        }
         OPENVINO_ASSERT(m_temporary_block_table.count(seq_id) == 0,
                         "Cannot free linear-attention sequence ", seq_id, " while a scratch lease is active");
         OPENVINO_ASSERT(m_block_table.find(seq_id) != m_block_table.end(), "sequence with id ", seq_id,
@@ -2217,6 +2532,9 @@ public:
         auto& block_table = m_block_table[seq_id];
         size_t effective_num_layers = block_table.size();
         size_t num_allocated_blocks = block_table[0].size();
+        if (retention) {
+            add_retention_hold(block_table, *retention);
+        }
         const auto restored = m_prefix_restore_releases.find(seq_id);
         if (restored != m_prefix_restore_releases.end()) {
             bool unchanged = restored->second.size() == num_allocated_blocks;
@@ -2236,8 +2554,9 @@ public:
                             restored->second[position].cached_node.begin()->first == registered->first;
             }
             if (unchanged) {
-                for (auto& release : restored->second) {
-                    m_allocator.release_prepared_block(release);
+                for (size_t i = 0; i < restored->second.size(); ++i) {
+                    const size_t position = releases_last_block_first() ? restored->second.size() - 1 - i : i;
+                    m_allocator.release_prepared_block(restored->second[position]);
                 }
                 m_prefix_restore_releases.erase(restored);
                 m_block_table.erase(seq_id);
@@ -2248,10 +2567,11 @@ public:
             m_prefix_restore_releases.erase(restored);
         }
         for (size_t i = 0; i < num_allocated_blocks; i++) {
+            const size_t position = releases_last_block_first() ? num_allocated_blocks - 1 - i : i;
             BlocksPerLayer blocks_to_free;
             blocks_to_free.reserve(effective_num_layers);
             for (size_t layer_idx = 0; layer_idx < effective_num_layers; layer_idx++) {
-               blocks_to_free.push_back(block_table[layer_idx][i]);
+               blocks_to_free.push_back(block_table[layer_idx][position]);
             }
             free_cached_blocks(blocks_to_free);
         }
@@ -2373,7 +2693,8 @@ public:
      * @return Whether enough cache blocks are available to host the sequences in the group.
      */
     bool can_append_slots(SequenceGroup::CPtr seq_group) {
-        return required_blocks_count(std::move(seq_group)) <= m_allocator.num_free_blocks(0);
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        return can_allocate_blocks(required_blocks_count_unlocked(std::move(seq_group)));
     }
 
     /**
@@ -2558,6 +2879,8 @@ public:
         if (m_enable_prefix_caching) {
             OPENVINO_ASSERT(required_blocks_count_unlocked(seq_group) <= m_allocator.num_free_blocks(0),
                             "Insufficient cache blocks to append sequence group slots");
+        } else if (m_block_reclaimer) {
+            reclaim_blocks(required_blocks_count_unlocked(seq_group));
         }
         // Will always allocate the identical number of new blocks (if any) to each of the "layers" to keep the
         // number of blocks occupied by each "layer" identical at all times.
@@ -2623,6 +2946,38 @@ public:
 
         // it returns information which blocks should be forked by ICacheManager
         return copy_blocks_map;
+    }
+
+    /**
+     * Records that the forward pass computed tokens [processed_before, processed_after) of @p sequence, so that
+     * the prefix cache restores its blocks only up to the computed tokens.
+     */
+    void mark_computed_tokens(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
+        if (!m_track_computed_tokens || processed_after <= processed_before) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        const auto block_table_it = m_block_table.find(sequence->get_id());
+        if (block_table_it == m_block_table.end() || block_table_it->second.empty()) {
+            return;
+        }
+        const size_t logical_start = get_block_table_logical_start_unlocked(sequence->get_id());
+        const size_t last_logical_block = (processed_after - 1) / m_block_size;
+        for (size_t logical_block_idx = std::max(processed_before / m_block_size, logical_start);
+             logical_block_idx <= last_logical_block; ++logical_block_idx) {
+            const size_t physical_block_idx = logical_block_idx - logical_start;
+            if (physical_block_idx >= block_table_it->second[0].size()) {
+                break;
+            }
+            const size_t block_start = logical_block_idx * m_block_size;
+            const size_t computed_tokens = std::min(processed_after - block_start, m_block_size);
+            for (const BlocksPerLayer& layer_table : block_table_it->second) {
+                const CacheBlock::Ptr& block = layer_table[physical_block_idx];
+                if (block->get_num_computed_tokens() < computed_tokens) {
+                    block->set_num_computed_tokens(computed_tokens);
+                }
+            }
+        }
     }
 
     void publish_completed_blocks(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
@@ -2702,6 +3057,7 @@ public:
         for (const auto& [hash, blocks] : prepared_blocks) {
             for (const CacheBlock::Ptr& block : blocks) {
                 block->set_hash(hash);
+                block->set_num_computed_tokens(CacheBlock::ALL_TOKENS_COMPUTED);
             }
         }
         m_prefix_hash_to_cached_blocks.merge(prepared_blocks);
@@ -2738,6 +3094,21 @@ public:
         return get_prefix_restore_plan_unlocked(group, max_cache_token_position);
     }
 
+    // Restores a fully preempted group from the prefix cache, including blocks that hold generated tokens.
+    bool restore_cached_blocks_with_generated(SequenceGroup::Ptr group, size_t max_cache_token_position) {
+        if (!m_enable_prefix_caching || m_restore_latest_prefix_block_only || max_cache_token_position == 0) {
+            return false;
+        }
+
+        const std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        const auto sequences = group->get_not_finished_sequences();
+        OPENVINO_ASSERT(sequences.size() == 1);
+        const size_t context_len = group->get_prompt_len() + sequences[0]->get_generated_len();
+        const PrefixRestorePlan plan =
+            get_full_prefix_restore_plan(sequences[0], std::min(max_cache_token_position, context_len), context_len);
+        return restore_cached_blocks_unlocked(group, plan);
+    }
+
     bool restore_cached_blocks(SequenceGroup::Ptr group, const PrefixRestorePlan& plan) {
         if (!m_enable_prefix_caching || plan.empty()) {
             return false;
@@ -2758,6 +3129,7 @@ public:
         m_temporary_block_table.clear();
         m_allocator.clear();
         m_inexact_restored_checkpoint.clear();
+        m_in_flight_writers.clear();
         m_prefix_hash_to_cached_blocks.clear();
         m_cached_content_length_ref_counts.clear();
         m_cached_hash_to_content_length.clear();
@@ -2850,7 +3222,7 @@ private:
                 content_len = capped_token_position;
             }
             const auto full_block_hash = sequence->get_hash(content_len, m_block_size);
-            if (m_allocator.has_cached_block(full_block_hash, m_prefix_hash_to_cached_blocks)) {
+            if (has_computed_cached_block(full_block_hash, content_len)) {
                 plan.block_content_lengths.push_back(content_len);
                 plan.cache_token_position = content_len;
                 plan.processed_tokens = get_processed_tokens_after_restore(content_len, prompt_len);
@@ -2861,7 +3233,7 @@ private:
                     }
                     const size_t partial_content_len = prev_iteration_content_len + i;
                     const auto hash = sequence->get_hash(partial_content_len, m_block_size);
-                    if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
+                    if (has_computed_cached_block(hash, partial_content_len)) {
                         plan.block_content_lengths.push_back(partial_content_len);
                         plan.cache_token_position = partial_content_len;
                         plan.processed_tokens = get_processed_tokens_after_restore(partial_content_len, prompt_len);
@@ -2872,6 +3244,16 @@ private:
             }
         }
         return plan;
+    }
+
+    /// @return Whether a cached block holds @p content_length tokens' identity and its tokens are computed.
+    bool has_computed_cached_block(uint64_t hash, size_t content_length) const {
+        const BlocksPerLayer blocks = m_allocator.peek_cached_block(hash, m_prefix_hash_to_cached_blocks);
+        if (blocks.empty()) {
+            return false;
+        }
+        const size_t tokens_in_block = content_length - (content_length - 1) / m_block_size * m_block_size;
+        return blocks.front()->get_num_computed_tokens() >= tokens_in_block;
     }
 
     PrefixRestorePlan get_latest_prefix_restore_plan(const Sequence::Ptr& sequence,
@@ -3276,10 +3658,48 @@ private:
     }
 
     bool can_allocate_blocks(size_t num_blocks) const {
-        for (size_t layer_idx = 0; layer_idx < m_num_layers; layer_idx++) {
-            if (!m_allocator.can_allocate_blocks(num_blocks, layer_idx)) return false;
+        const bool can_allocate = m_allocator.can_allocate_blocks(num_blocks);
+        if (can_allocate || !m_block_reclaimer) {
+            return can_allocate;
         }
-        return true;
+        const size_t num_reclaimable = m_block_reclaimer->num_reclaimable_blocks();
+        return m_allocator.can_allocate_blocks(num_blocks > num_reclaimable ? num_blocks - num_reclaimable : 0);
+    }
+
+    /// Takes blocks back from the reclaimer until the pool has @p num_blocks free blocks or it has none left.
+    void reclaim_blocks(size_t num_blocks) {
+        while (m_block_reclaimer && m_allocator.num_free_blocks(0) < num_blocks) {
+            std::list<CacheBlock::Ptr> free_node(1);
+            CacheBlock::Ptr block = m_block_reclaimer->take_reclaimable_block();
+            if (!block) {
+                break;
+            }
+            m_allocator.free_prepared(block, free_node, 0);
+        }
+    }
+
+    /// @return Whether free_sequence() releases a sequence's blocks last block first, so the prefix cache overwrites
+    /// the end of a chain before its start: a KV block is reusable only while all blocks before it are cached. A
+    /// linear-attention checkpoint (m_restore_latest_prefix_block_only) restores on its own and the latest one holds the
+    /// most state, so those blocks are released first block first, and earlier checkpoints are overwritten first.
+    bool releases_last_block_first() const {
+        return m_enable_prefix_caching && !m_restore_latest_prefix_block_only;
+    }
+
+    /// Adds the retention hold of a finished request to its blocks that are in the prefix cache.
+    static void add_retention_hold(const std::vector<BlocksPerLayer>& block_table, const CacheRetentionConfig& retention) {
+        const auto now = std::chrono::steady_clock::now();
+        std::optional<BlockRetention::TimePoint> expiry;
+        if (retention.ttl) {
+            expiry = now + *retention.ttl;
+        }
+        for (const BlocksPerLayer& layer_blocks : block_table) {
+            for (const CacheBlock::Ptr& block : layer_blocks) {
+                if (block->has_published_hash()) {
+                    block->get_retention().add(retention.priority, expiry, now);
+                }
+            }
+        }
     }
 
     void free_cached_blocks(const BlocksPerLayer& blocks_for_all_layers) {
@@ -3331,6 +3751,7 @@ private:
                 set_empty_linear_attention_live_state(sequence_id, live_rows);
             }
         } else if (!m_enable_prefix_caching) {
+            reclaim_blocks(num_blocks);
             for (size_t layer_idx = 0; layer_idx < m_block_table[sequence_id].size(); layer_idx++) {
                 auto& block_table = m_block_table[sequence_id][layer_idx];
                 for (size_t i = 0; i < num_blocks; ++i) {
@@ -3375,7 +3796,15 @@ private:
                 auto hash = sequence->get_hash(num_hashed_tokens, m_block_size);
                 auto blocks_for_all_layers = allocate_cached_block(hash, num_hashed_tokens);
                 for (size_t layer_idx = 0; layer_idx < blocks_for_all_layers.size(); layer_idx++) {
+                    // The block is registered before the forward pass writes it; mark_computed_tokens() records
+                    // the computed part. Linear-attention rows keep their own checkpoint validity rules.
+                    if (m_track_computed_tokens && !m_restore_latest_prefix_block_only) {
+                        blocks_for_all_layers[layer_idx]->set_num_computed_tokens(0);
+                    }
                     m_block_table[sequence_id][layer_idx].push_back(blocks_for_all_layers[layer_idx]);
+                }
+                if (m_track_computed_tokens && !m_restore_latest_prefix_block_only) {
+                    m_in_flight_writers[hash] = sequence_id;
                 }
             }
             if (m_restore_latest_prefix_block_only && m_linear_attention_live_states.count(sequence_id) == 0) {
