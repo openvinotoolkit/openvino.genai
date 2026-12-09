@@ -208,22 +208,53 @@ state, see section 1.
 
 ### Still open
 
-- Hybrid models: I-6 (`MESSAGE_BOUNDARY` states in the store) and the Qwen3.5-4B runs, with a Release build.
 - I-7 (retention hints with offload on speculative pipelines) is still rejected.
 - Retention holds don't reach the store (plugin ABI, #4680 arch review), and no workload yet keeps more contexts than
   the device holds, which is where write-through pays off.
 - A prefetch policy that bounds how long a resumed request waits for the store.
 
+## 6. Hybrid model across restarts: `MESSAGE_BOUNDARY` in the store (I-6)
+
+Qwen3.5-4B, CPU, Release build, `hybrid_checkpoint_workload.py`. Each workload gets its own store, and with
+`--restart` every batch of requests runs on a new pipeline. The device cache always starts empty, so a request only
+reuses what the earlier pipelines wrote to the store. Both runs use `WRITE_THROUGH`; with `ON_EVICT` a cache of 512
+KV blocks never fills, nothing is written, and a restart finds an empty store.
+
+| Workload | Requests after the first | Ideal reuse | A: `INTERVAL` ×4 hit | C: `MESSAGE_BOUNDARY` hit | A wall | C wall |
+|---|---:|---:|---:|---:|---:|---:|
+| `chat_template_thinking` | 3 | 1641 | 1536 | 1568 | 33.9 s | 34.4 s |
+| `agent_tool_loop` | 3 | 2887 | 2688 | 2848 | 41.1 s | 40.4 s |
+| `shared_system_prompt` | 4 | 2900 | 2560 | 2816 | 31.1 s | 29.5 s |
+| `branch_conversation` | 5 | 3224 | 2816 | 3136 | 46.5 s | 43.1 s |
+| Total | 15 | 10652 | 9600 (90%) | 10368 (97%) | 152.6 s | 147.4 s |
+| LA pool peak | | | 128 rows, 6.4 GiB | 6 rows, 306 MiB | | |
+
+- **C restores across a restart what device-only `MESSAGE_BOUNDARY` restores without one.** `agent_tool_loop` hits
+  672 / 960 / 1216 in both, and the generated tokens are equal too (below).
+- **A needs `cache_interval_multiplier=4` to restore anything.** The automatic interval for Qwen3.5-4B is 2880 tokens,
+  longer than every prompt here: a first run of A with the default restored 0 tokens on every request, as #4680's table
+  shows at 2k tokens for Qwen3.5-9B. With ×4 (128 tokens) A restores up to 127 tokens less than C, and holds 21× more
+  LA memory, since the interval saves a state every 128 tokens of every sequence.
+- Wall time is close: the prefill saved by C's extra 768 tokens is about 3% of the run on this CPU.
+
+**Correctness.** `--check` compares the generated tokens with a pipeline without prefix caching. C (store, restart) and
+device-only `MESSAGE_BOUNDARY` (no offload, no restart) diverge on the same three requests at the same token
+(`agent_tool_loop` step 2 at token 18, step 3 at token 5, `branch_conversation` branch 2 at token 20), and match on the
+other seven. A state read back from the store gives the same output as the one kept in device memory. The divergences
+come from prefix caching itself (a restored prefix is computed in other chunks than a full prefill) and exist on the POC
+branch.
+
 ## Not covered
 
-- Hybrid models (Qwen3.5, linear attention): the local environment can't export them (transformers 5.5.4). The
-  `INTERVAL` restart tables of #4680 and the `hybrid_checkpoint_workload.py` runs need an environment with the CI
-  export recipe.
+- Hybrid models in the TinyLlama scenarios above, and the tiny Qwen3.5 / LFM2 Python tests: the local environment can't
+  export them (transformers 5.5.4); they need the CI export recipe.
 - The same comparison with the POC branch for `demo`, `pressure` and `retention`; only `fanout` was run on both.
 - Repeated runs: one run per configuration; the paired runs follow the same schedule, but small differences (a few
   percent) are within run-to-run noise. The first run of a process starts without a pause, so its step times vary
   more: compare it with care.
-- A restart: a second process reading the store of the first one.
+- A restart in the TinyLlama scenarios; section 6 restarts in one process (a new pipeline on the same store), not
+  across processes.
+- A hybrid workload under device pressure (`ON_EVICT` writes on eviction and reclaim, covered by unit tests only).
 
 ## Reproduce
 
@@ -254,3 +285,14 @@ python $T/visualize_scheduler_trace.py /tmp/retention.0.jsonl /tmp/retention.2.j
 ```
 
 The images are 1500 px wide, 256-color PNG.
+
+Section 6 (Release build; drop `--restart` and the offload options for device-only, add `--check` to compare tokens):
+
+```sh
+Q=<Qwen3.5-4B OpenVINO dir>
+W="agent_tool_loop chat_template_thinking shared_system_prompt branch_conversation"
+PYTHONPATH=build-release python $T/hybrid_checkpoint_workload.py --model $Q --mode INTERVAL --multiplier 4 \
+    --offload-dir /tmp/store_interval --offload-write-through --restart --workloads $W --out a.json --label A
+PYTHONPATH=build-release python $T/hybrid_checkpoint_workload.py --model $Q --mode MESSAGE_BOUNDARY \
+    --offload-dir /tmp/store_mb --offload-write-through --restart --workloads $W --out c.json --label C
+```
