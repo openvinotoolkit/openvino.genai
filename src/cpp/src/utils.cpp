@@ -523,7 +523,17 @@ std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
             OPENVINO_THROW("Could not find a model in the directory '", model_dir, "'");
         }
 
-        return singleton_core().read_model(model_path, {}, filtered_properties);
+        auto model = singleton_core().read_model(model_path, {}, filtered_properties);
+        // The IR frontend records the weights file in rt_info only if its weights provider knows the file path. Device
+        // plugins use it when they read weights from the file at compile time (e.g. GPU MoE offloading with
+        // OFFLOAD_RATIO, weightless cache), so users don't have to pass the WEIGHTS_PATH property.
+        if (!model->has_rt_info("__weights_path")) {
+            const auto weights_path = std::filesystem::path(model_path).replace_extension(".bin");
+            if (std::filesystem::exists(weights_path)) {
+                model->get_rt_info()["__weights_path"] = weights_path.string();
+            }
+        }
+        return model;
     }
 }
 
@@ -605,15 +615,23 @@ KVAxesPosition get_kv_axes_pos(std::shared_ptr<const ov::Model> model) {
             continue;
         }
 
+        KVAxesPosition candidate = kv_pos;
+        bool has_seq_len_axis = false;
         for (size_t i = 0; i < shape.rank().get_length(); i++) {
             // Find axis = 0. This would be sequence length axis.
             if (shape[i] == 0) {
-                kv_pos.seq_len = i;
+                candidate.seq_len = i;
+                has_seq_len_axis = true;
             } else if (shape[i].is_dynamic()) {
                 // Dynamic axis is a batch
-                kv_pos.batch = i;
+                candidate.batch = i;
             }
         }
+        if (!has_seq_len_axis) {
+            // Rank-4 state without zero-length axis is a linear attention (ssm) state, not a KV cache
+            continue;
+        }
+        kv_pos = candidate;
         break;
     }
 
