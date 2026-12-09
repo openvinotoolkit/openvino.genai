@@ -20,6 +20,9 @@ IGNORE_MODEL_PATH_PARTS_SET = {
     x.lower() for x in (KNOWN_FRAMEWORKS + model_utils.KNOWN_PRECISIONS + OTHER_IGNORE_MODEL_PATH_PARTS)
 }
 
+# the task is given by key (`--task`) or by name (`--model-type`)
+IMAGE_GEN_TASKS = set(UseCaseImageGen.TASK) | {task["name"] for task in UseCaseImageGen.TASK.values()}
+
 # --- 1. Constants for maintainability ---
 # Use a set for efficient 'in' checks.
 DIFFUSERS_PIPELINE_TYPES = {
@@ -65,7 +68,7 @@ def get_model_name(model_path: Path, task: Optional[str] = None) -> Tuple[Option
     # Determine possible use cases based on task
     possible_use_cases = sum(USE_CASES.values(), [])
     if task:
-        if task in UseCaseImageGen.TASK:
+        if task in IMAGE_GEN_TASKS:
             possible_use_cases = USE_CASES.get("image_gen", [])
         else:
             possible_use_cases = USE_CASES.get(task, [])
@@ -105,7 +108,7 @@ def normalize_model_ids(model_ids_list):
 def get_use_case_by_model_id(model_id, task=None):
     possible_use_cases = sum(list(USE_CASES.values()), [])
     if task:
-        if task in list(UseCaseImageGen.TASK.keys()):
+        if task in IMAGE_GEN_TASKS:
             possible_use_cases = USE_CASES["image_gen"]
         else:
             possible_use_cases = USE_CASES[task]

@@ -43,6 +43,7 @@ enum class VLMModelType {
     LFM3_VL,
     LFM3_OMNI,
     MOLMO2,
+    BAGEL,
 };
 
 /// @brief A Configuration class passed to VLMPipeline and used to
@@ -218,6 +219,13 @@ public:
     int64_t molmo2_image_low_res_id = 151942;    // <im_low>
     int64_t molmo2_frame_start_token_id = 151943;// <frame_start>
     int64_t molmo2_frame_end_token_id = 151944;  // <frame_end>
+
+    /// @brief BAGEL image special token ids and ViT patch grid
+    int64_t bagel_start_of_image_token_id = 151652;
+    int64_t bagel_end_of_image_token_id = 151653;
+    int64_t bagel_image_token_id = 151655;
+    size_t bagel_vit_patch_size = 14;
+    size_t bagel_max_num_patches_per_side = 70;
 
     /// @brief Default constructor.
     VLMConfig() = default;

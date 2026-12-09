@@ -255,6 +255,32 @@ python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "cat wizard, gandal
 
 > **Supported Image Generation model types:** stable-diffusion, ssd, tiny-sd, small-sd, lcm, sdxl, dreamlike, flux
 
+### BAGEL
+BAGEL-7B-MoT is benchmarked through OpenVINO GenAI with its understanding, text-to-image, image editing and next-frame
+pipelines. Export it with optimum-intel (see the [BAGEL sample](../../samples/python/bagel/README.md)); `--model-kwargs '{"num_frames": 3}'`
+adds the 3-frame models that encode and decode the frames in one call.
+
+```sh
+# visual question answering (VLMPipeline)
+python benchmark.py -m models/BAGEL-7B-MoT-ov -n 2 --model-type visual-text -p "Describe the image." -i ./image.png
+# text to image (Text2ImagePipeline)
+python benchmark.py -m models/BAGEL-7B-MoT-ov -n 2 --model-type text-to-image -p "A red bicycle" --num_steps 20
+# image editing (Image2ImagePipeline)
+python benchmark.py -m models/BAGEL-7B-MoT-ov -n 2 --model-type image-to-image -p "Make the bicycle green" --media ./image.png
+# next frames of a video, from several input frames
+python benchmark.py -m models/BAGEL-7B-MoT-ov -n 2 --model-type image-to-image -pf ./frames.jsonl
+```
+
+`frames.jsonl` holds one JSON object per line. `media` lists the input frames, oldest first, `num_frames` is the number
+of frames to generate and `frame_labels` is optional text before each input frame:
+
+```json
+{"prompt": "The robot lifts the mug", "media": ["f0.png", "f1.png", "f2.png"], "num_frames": 3, "steps": 20, "frame_labels": ["Frame 1:", "Frame 2:", "Frame 3:"]}
+```
+
+All generated frames are saved when `--output_dir` is set. Without `--model-type`, a BAGEL model is benchmarked as
+text-to-image.
+
 ### Generation with LoRA
 LoRA is supported for Text Generation and Image Generation OpenVINO GenAI Pipelines.
 ```sh

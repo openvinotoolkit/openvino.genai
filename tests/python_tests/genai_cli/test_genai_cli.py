@@ -83,6 +83,42 @@ def test_native_export_reexecutes_with_pinned_transformers(tmp_path, monkeypatch
     assert calls == [(["transformers==4.57.6"], argv)]
 
 
+def test_bagel_export_needs_a_transformers_build_with_bagel(tmp_path, monkeypatch, capsys):
+    import importlib.util
+
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a: None if name == "transformers.models.bagel" else find_spec(name, *a),
+    )
+    model_dir = _checkpoint(tmp_path, "bagel")
+
+    with pytest.raises(SystemExit):
+        cli_main.main(["export", "-m", str(model_dir), str(tmp_path / "out")])
+    assert "transformers build with BAGEL support" in capsys.readouterr().err
+
+
+def test_bagel_transformers_requirement_is_not_a_url():
+    from openvino_genai._cli.exporters.bagel import BagelExporter
+
+    assert not Requirement(BagelExporter.transformers_requirement()).url
+
+
+def test_bagel_int4_default_matches_optimum_intel():
+    from openvino_genai._cli.exporters.bagel import BagelExporter
+
+    default = BagelExporter(_export_args("-m", "m", "--weight-format", "int4", "out"))._compression()
+    assert (default.mode, default.group_size, default.backup_precision, default.group_size_fallback) == (
+        "int4_sym",
+        128,
+        "int8_sym",
+        "adjust",
+    )
+    custom = BagelExporter(_export_args("-m", "m", "--weight-format", "int4", "--group-size", "64", "out"))
+    assert custom._compression().group_size == 64
+
+
 @pytest.mark.parametrize(
     "options, message",
     [
@@ -472,11 +508,13 @@ def test_fallback_imports_export_configs_only_with_supported_transformers(monkey
 
 def test_native_exporters_are_found_through_their_registration():
     from openvino_genai._cli.exporters import get_native_exporter
+    from openvino_genai._cli.exporters.bagel import BagelExporter
     from openvino_genai._cli.exporters.molmo2 import Molmo2Exporter
 
     assert get_native_exporter("molmo2", None) is Molmo2Exporter
     assert get_native_exporter("molmo2", "transformers") is Molmo2Exporter
     assert get_native_exporter("molmo2", "diffusers") is None
+    assert get_native_exporter("bagel", None) is BagelExporter
     assert get_native_exporter("llama", None) is None
     assert get_native_exporter(None, None) is None
 

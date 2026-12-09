@@ -37,7 +37,16 @@ def read_image(image_path: str, ov_tensor=True):
     return pil_image
 
 
-def collects_input_args(image_param, model_name, infer_count=None, height=None, width=None, callback=None, image_as_ov_tensor=True):
+def collects_input_args(
+    image_param,
+    model_name,
+    infer_count=None,
+    height=None,
+    width=None,
+    callback=None,
+    image_as_ov_tensor=True,
+    multi_image=False,
+):
     input_args = {}
     input_args["width"] = image_param.get('width', width or DEFAULT_IMAGE_WIDTH)
     input_args["height"] = image_param.get('height', height or DEFAULT_IMAGE_HEIGHT)
@@ -66,13 +75,21 @@ def collects_input_args(image_param, model_name, infer_count=None, height=None, 
         initial_images_list = []
         for img in images:
             initial_images_list.append(read_image(img, image_as_ov_tensor))
-        input_args["image"] = initial_images_list[0]
+        # BAGEL generates the frames that follow several input images
+        input_args["image"] = (
+            initial_images_list if multi_image and len(initial_images_list) > 1 else initial_images_list[0]
+        )
 
     if image_param.get('mask_image', None):
         input_args["mask_image"] = read_image(image_param.get('mask_image'), image_as_ov_tensor)
 
     if image_param.get('strength'):
         input_args["strength"] = image_param['strength']
+
+    if "num_frames" in image_param:
+        input_args["num_frames"] = image_param["num_frames"]
+    if "frame_labels" in image_param:
+        input_args["frame_labels"] = image_param["frame_labels"]
 
     return input_args
 
@@ -141,10 +158,28 @@ def run_image_generation_genai(image_param, num, image_id, pipe, args, iter_data
     set_seed(args['seed'])
     input_text = image_param['prompt']
     input_token_size = callback.orig_tokenizer(input_text, return_tensors="pt").input_ids.numel()
-    input_args = collects_input_args(image_param, args['model_name'], args["num_steps"], args.get("height"), args.get("width"), callback)
-    out_str = f"Input params: Batch_size={args['batch_size']}, " \
-              f"steps={input_args['num_inference_steps']}, width={input_args['width']}, height={input_args['height']}"
-    if 'guidance_scale' in input_args:
+    input_args = collects_input_args(
+        image_param,
+        args["model_name"],
+        args["num_steps"],
+        args.get("height"),
+        args.get("width"),
+        callback,
+        multi_image=args.get("model_type") == "bagel",
+    )
+    if args.get("model_type") == "bagel" and "image" in input_args:
+        # an edit or the next frames take the size of the input images
+        if image_param.get("width") or image_param.get("height") or args.get("width") or args.get("height"):
+            raise ValueError("BAGEL edits and frames take the size of the input images, width and height can't be set")
+        input_args.pop("width")
+        input_args.pop("height")
+    size_str = (
+        f"width={input_args['width']}, height={input_args['height']}"
+        if "width" in input_args
+        else "size of the input images"
+    )
+    out_str = f"Input params: Batch_size={args['batch_size']}, steps={input_args['num_inference_steps']}, {size_str}"
+    if "guidance_scale" in input_args:
         out_str += f", guidance_scale={input_args['guidance_scale']}"
     log.info(f"[{'warm-up' if num == 0 else num}][P{image_id}] {out_str}")
 
@@ -184,9 +219,13 @@ def run_image_generation_genai(image_param, num, image_id, pipe, args, iter_data
         performance_metrics = callback
 
     memory_metrics = mem_consumption.iter_stop_and_collect_data(num)
-    for bs_idx in range(args['batch_size']):
+    # generated frames are told apart by their index in the file name, as the images of a batch
+    name_args = {**args, "batch_size": res.shape[0]} if res.shape[0] > args["batch_size"] else args
+    for bs_idx in range(res.shape[0]):
         image = Image.fromarray(res[bs_idx])
-        rslt_img_fn = llm_bench_utils.output_file.output_gen_image(image, args, image_id, num, bs_idx, proc_id, '.png')
+        rslt_img_fn = llm_bench_utils.output_file.output_gen_image(
+            image, name_args, image_id, num, bs_idx, proc_id, ".png"
+        )
         result_md5_list.append(hashlib.md5(Image.open(rslt_img_fn).tobytes(), usedforsecurity=False).hexdigest())
     generation_time = end - start
     iter_data = gen_output_data.gen_iterate_data(

@@ -149,6 +149,8 @@ public:
      * @param positive_prompt Prompt to generate image(s) from
      * @param initial_images RGB/BGR images of [1, height, width, 3] shape the generation is conditioned on. The
      * images may differ in resolution and are referred to as "Picture 1", "Picture 2" and so on by the model.
+     * For BAGEL, `num_frames` (int) predicts that many next frames from the images taken as frames, oldest first, and
+     * returns [num_frames, height, width, 3]; `frame_labels` (list of str) sets the text before each input frame.
      * @param properties Image generation parameters specified as properties. Values in 'properties' override default value for generation parameters.
      * @returns A tensor which has dimensions [num_images_per_prompt, height, width, channels], where channels is 3
      * for RGB models and 4 for models decoding RGBA, such as Qwen-Image 2.1

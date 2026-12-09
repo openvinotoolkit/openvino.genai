@@ -381,8 +381,10 @@ def is_image_to_video_model(model_args, use_case):
 
 def create_image_gen_model(model_path, device, memory_data_collector, **kwargs):
     model_index_data = {}
-    with open(str(model_path / "model_index.json"), 'r') as f:
-        model_index_data = json.load(f)
+    # a BAGEL export has no model_index.json
+    if (Path(model_path) / "model_index.json").is_file():
+        with open(str(model_path / "model_index.json"), "r") as f:
+            model_index_data = json.load(f)
 
     image_gen_use_case = kwargs['use_case']
     model_class = image_gen_use_case.TASK["text2img"]["ov_cls"]
@@ -531,8 +533,9 @@ def create_genai_image_gen_model(model_path, device, ov_config, model_index_data
     main_model_name = "unet" if "unet" in model_index_data else "transformer"
     callback = PerfCollector(main_model_name)
 
+    is_bagel = kwargs.get("model_type") == "bagel"
     tokenizer_subfolder = "processor" if image_gen_use_case.tokenizer_cls is AutoProcessor else "tokenizer"
-    orig_tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=tokenizer_subfolder)
+    orig_tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder="" if is_bagel else tokenizer_subfolder)
     callback.orig_tokenizer = orig_tokenizer
 
     if kwargs.get("mem_consumption"):
@@ -540,8 +543,17 @@ def create_genai_image_gen_model(model_path, device, ov_config, model_index_data
     start = time.perf_counter()
 
     scheduler_type = model_index_data.get("scheduler", ["", ""])[1]
-    if (scheduler_type not in ["LCMScheduler", "DDIMScheduler", "PNDMScheduler", "EulerDiscreteScheduler",
-                               "FlowMatchEulerDiscreteScheduler", "EulerAncestralDiscreteScheduler"]):
+    if is_bagel:
+        # BAGEL has no scheduler of its own to configure, the pipeline reads its export
+        image_gen_pipe = image_gen_pipeline_class(model_path, device.upper(), **ov_config)
+    elif scheduler_type not in [
+        "LCMScheduler",
+        "DDIMScheduler",
+        "PNDMScheduler",
+        "EulerDiscreteScheduler",
+        "FlowMatchEulerDiscreteScheduler",
+        "EulerAncestralDiscreteScheduler",
+    ]:
         # It's possible we could support --static_reshape here, but initially it seems too complicated to be worth it..
         # (as we'd need to refactor each get_*_model calls below to perform explicit reshape + compile)
         if kwargs.get("static_reshape", False):
