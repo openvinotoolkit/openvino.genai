@@ -378,27 +378,31 @@ When chunks are merged:
 </LanguageTabs>
 
 :::note
-NPU requires static shapes, so the model is reshaped to accept one chunk of `chunk_length_s` seconds when the pipeline is created. Shorter audio is zero-padded, and batched inputs are processed one chunk at a time.
+NPU requires static shapes, so the model is reshaped to accept one chunk of `chunk_length_s` seconds when the pipeline is created. Shorter audio is zero-padded, and batched inputs are processed one chunk at a time. Compiling the model takes tens of seconds, and longer for a larger `chunk_length_s`, so set `CACHE_DIR` to reuse the compiled model between runs.
 :::
 
 :::note
-On NPU, the `mask_padding` pipeline property selects how the padding of a chunk shorter than `chunk_length_s` is handled. With `True` (default), the real length of each chunk is passed to the model and the padding is masked out. With `False`, the model has no length input and its attention mask is constant folded, which lowers latency. The audio is padded with silence and the model attends to the padding, so the transcription of a chunk much shorter than `chunk_length_s`, such as a one-second command with a 30-second chunk, can be less accurate. Set `chunk_length_s` close to the typical audio length when disabling the mask.
+On NPU, the `mask_padding` pipeline property selects how the padding of a chunk shorter than `chunk_length_s` is handled. With `True` (default), the real length of each chunk is passed to the model and the padding is masked out. With `False`, the model has no length input and its attention mask is constant folded, which lowers latency. The audio is padded with silence and the model attends to the padding, so the transcription of a chunk much shorter than `chunk_length_s`, such as a one-second command with a 5-second chunk, can be less accurate. Set `chunk_length_s` close to the typical audio length when disabling the mask. With `language` left at `auto`, the language of a very short input (about 1 second) is more often missing from the result when the mask is disabled, so for online ASR set `language` explicitly, for example `en`.
 :::
 
 <LanguageTabs>
     <TabItemPython>
         ```python
-        pipe = ov_genai.ASRPipeline(model_path, "NPU", chunk_length_s=5, mask_padding=False)
+        pipe = ov_genai.ASRPipeline(model_path, "NPU", chunk_length_s=5, mask_padding=False, CACHE_DIR="asr_cache")
+        result = pipe.generate(raw_speech, language="en")
         ```
     </TabItemPython>
     <TabItemCpp>
         ```cpp
-        ov::genai::ASRPipeline pipe(model_path, "NPU", ov::genai::chunk_length_s(5), ov::genai::mask_padding(false));
+        ov::genai::ASRPipeline pipe(model_path, "NPU", ov::genai::chunk_length_s(5), ov::genai::mask_padding(false),
+                                    ov::cache_dir("asr_cache"));
+        auto result = pipe.generate(raw_speech, ov::genai::language("en"));
         ```
     </TabItemCpp>
     <TabItemJS>
         ```javascript
-        const pipeline = await ASRPipeline(modelPath, "NPU", { chunk_length_s: 5, mask_padding: false });
+        const pipeline = await ASRPipeline(modelPath, "NPU", { chunk_length_s: 5, mask_padding: false, CACHE_DIR: "asr_cache" });
+        const result = await pipeline.generate(rawSpeech, { generationConfig: { language: "en" } });
         ```
     </TabItemJS>
 </LanguageTabs>

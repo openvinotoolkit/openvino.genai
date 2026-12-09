@@ -4,8 +4,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <memory>
+#include <random>
 #include <string>
 
 #include "automatic_speech_recognition/models/sensevoice/npu/static_model.hpp"
@@ -23,8 +25,14 @@ namespace {
 class SenseVoiceStaticModelTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        m_dir = std::filesystem::temp_directory_path() / "sensevoice_static_model_test";
-        std::filesystem::create_directories(m_dir);
+        // Test processes can run concurrently, so each fixture instance creates its own new directory.
+        std::random_device random_device;
+        do {
+            m_dir = std::filesystem::temp_directory_path() /
+                    ("sensevoice_static_model_test_" +
+                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
+                     std::to_string(random_device()));
+        } while (!std::filesystem::create_directory(m_dir));
         m_model_path = m_dir / "openvino_model.xml";
 
         auto input_features = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 560});

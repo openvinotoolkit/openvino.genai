@@ -914,12 +914,12 @@ def test_sensevoice_npu_unmasked_padding():
     model_id = SENSEVOICE_SMALL_TINY_MODEL_ID
     path = get_ov_cache_converted_models_dir() / model_id.split("/")[-1]
     read_asr_model((model_id, path), pipeline_type=PipelineType.ASR)
-    pipe = ov_genai.ASRPipeline(path, "NPU", chunk_length_s=10, mask_padding=False, **NPUW_CPU_PROPERTIES)
+    pipe = ov_genai.ASRPipeline(path, "NPU", chunk_length_s=5, mask_padding=False, **NPUW_CPU_PROPERTIES)
 
     samples = get_audio_dataset(long_form=False)
-    short_audio = samples[0]
+    short_audio = samples[0][: 3 * 16000]
     long_audio = np.concatenate(samples[:10])
-    assert len(short_audio) < 10 * 16000 < len(long_audio)
+    assert len(short_audio) < 5 * 16000 < len(long_audio)
 
     short_result = pipe.generate(short_audio)
     assert len(short_result.texts) == 1

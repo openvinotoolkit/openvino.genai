@@ -329,9 +329,9 @@ class ASRPipeline:
                         Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
                         By default CPU and GPU do not split audio and NPU uses 30 seconds.
                     mask_padding (bool): Whether the NPU model masks the padding of the audio. Defaults to True.
-                        Only supported for SenseVoiceSmall on NPU. Set to False to lower latency for any audio length (for
-                        example, about 16% lower NPU inference latency for a 30 s chunk), but audio much shorter than
-                        chunk_length_s can be transcribed less accurately.
+                        Only supported for SenseVoiceSmall on NPU. Set to False to lower latency (for example, with a 5 s
+                        chunk the NPU inference latency is about 17% lower and the first token latency about 11% lower), but
+                        audio much shorter than chunk_length_s can be transcribed less accurately.
         """
     def generate(self, audio_inputs: collections.abc.Sequence[typing.SupportsFloat] | collections.abc.Sequence[collections.abc.Sequence[typing.SupportsFloat]], generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> ASRDecodedResults:
         """

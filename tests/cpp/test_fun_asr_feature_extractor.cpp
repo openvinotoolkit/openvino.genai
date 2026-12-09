@@ -151,6 +151,7 @@ TEST(SenseVoiceSmallFeatureExtractor, RejectsIncompatibleMvnDimension) {
     EXPECT_THROW((SenseVoiceSmallFeatureExtractor{mvn, 0.0f}), ov::Exception);
 }
 
+// Without dither: the padding noise differs between extractions otherwise.
 TEST(SenseVoiceSmallFeatureExtractor, PaddedFeaturesMatchExtractionOfSilencePaddedAudio) {
     std::vector<float> shifts(kFeatureSize);
     std::vector<float> scales(kFeatureSize);

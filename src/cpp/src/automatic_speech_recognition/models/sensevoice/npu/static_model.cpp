@@ -9,8 +9,6 @@
 #include "openvino/core/model.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
-#include "openvino/pass/constant_folding.hpp"
-#include "openvino/pass/manager.hpp"
 #include "utils.hpp"
 
 namespace ov::genai {
@@ -49,10 +47,6 @@ ov::CompiledModel compile_sensevoice_for_npu(const std::filesystem::path& model_
         speech_lengths->output(0).replace(full_length->output(0));
         model->remove_parameter(speech_lengths);
         model->validate_nodes_and_infer_types();
-
-        ov::pass::Manager manager;
-        manager.register_pass<ov::pass::ConstantFolding>();
-        manager.run_passes(model);
     }
 
     return core.compile_model(model, device, properties);
