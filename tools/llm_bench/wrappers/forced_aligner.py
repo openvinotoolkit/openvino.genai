@@ -33,6 +33,26 @@ def import_qwen_asr_aligner():
     return Qwen3ForcedAligner, Qwen3ForceAlignProcessor
 
 
+# The Optimum backend runs the split export through optimum-intel internals of _OVModelForQwen3ASR and duck-types the
+# PyTorch model that qwen_asr.Qwen3ForcedAligner.align() calls. Checked with optimum-intel 2.3.0 and qwen-asr 0.0.6.
+OPTIMUM_SPLIT_EXPORT_METHODS = ("_process_audio_inputs", "_merge_audio_embeddings", "_get_prefill_positions")
+
+
+def check_optimum_split_export(model):
+    if not hasattr(model, "audio_encoder"):
+        raise RuntimeError(
+            "Qwen3-ForcedAligner benchmarking with Optimum Intel requires the split export "
+            "(openvino_audio_encoder_model.xml, openvino_text_embeddings_model.xml, openvino_language_model.xml), "
+            "produced by optimum-intel>=2.3.0."
+        )
+    missing = [name for name in OPTIMUM_SPLIT_EXPORT_METHODS if not callable(getattr(model, name, None))]
+    if missing:
+        raise RuntimeError(
+            f"The installed optimum-intel {type(model).__name__} lacks {', '.join(missing)}; "
+            "Qwen3-ForcedAligner benchmarking with Optimum Intel is supported with optimum-intel>=2.3.0."
+        )
+
+
 class _OptimumThinker:
     """Single prefill pass of the Optimum split export (audio encoder, text embeddings, language model)."""
 
@@ -72,11 +92,7 @@ class Qwen3ForcedAlignerQwenASR:
     def from_optimum(cls, ov_model, model_path):
         from transformers import AutoProcessor
 
-        if not hasattr(ov_model, "audio_encoder"):
-            raise RuntimeError(
-                "Qwen3-ForcedAligner benchmarking with Optimum Intel requires the split export "
-                "(openvino_audio_encoder_model.xml, openvino_text_embeddings_model.xml, openvino_language_model.xml)."
-            )
+        check_optimum_split_export(ov_model)
         Qwen3ForcedAligner, Qwen3ForceAlignProcessor = import_qwen_asr_aligner()
         processor = AutoProcessor.from_pretrained(str(model_path), fix_mistral_regex=True)
         return cls(Qwen3ForcedAligner(_OptimumAlignerModel(ov_model), processor, Qwen3ForceAlignProcessor()))
@@ -86,8 +102,11 @@ class Qwen3ForcedAlignerQwenASR:
         Qwen3ForcedAligner, _ = import_qwen_asr_aligner()
         return cls(Qwen3ForcedAligner.from_pretrained(str(model_path), **kwargs))
 
+    @staticmethod
+    def prepare_audio(audio):
+        return np.asarray(audio, dtype=np.float32)
+
     def align(self, audio, transcript, language):
-        audio = np.asarray(audio, dtype=np.float32)
         items = self.aligner.align((audio, SAMPLE_RATE), transcript, language)[0]
         return [(item.text, item.start_time, item.end_time) for item in items]
 
@@ -96,6 +115,10 @@ class Qwen3ForcedAlignerGenAI:
     def __init__(self, aligner):
         self.aligner = aligner
 
+    @staticmethod
+    def prepare_audio(audio):
+        return np.asarray(audio, dtype=np.float32).tolist()
+
     def align(self, audio, transcript, language):
-        words = self.aligner.align(np.asarray(audio, dtype=np.float32).tolist(), transcript, language=language)
+        words = self.aligner.align(audio, transcript, language=language)
         return [(word.text, round(word.start_ts, 3), round(word.end_ts, 3)) for word in words]

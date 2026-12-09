@@ -54,6 +54,7 @@ def run_forced_alignment(input_param, args, md5_list, iter_data_list):
     num = input_param["iter_idx"]
     prompt_idx = input_param["prompt_idx"]
     audio = input_param["audio"]
+    audio_duration = input_param["audio_duration"]
     transcript = input_param["transcript"]
     language = input_param["language"]
     mem_consumption = input_param["mem_consumption"]
@@ -68,7 +69,7 @@ def run_forced_alignment(input_param, args, md5_list, iter_data_list):
     result_md5_list = [hashlib.new("md5", result.encode(), usedforsecurity=False).hexdigest()]
     md5_list[num][prompt_idx] = result_md5_list
 
-    audio_duration = len(audio) / SAMPLE_RATE
+    rtf = generation_time / audio_duration if audio_duration > 0 else -1
     iter_data = gen_output_data.gen_iterate_data(
         iter_idx=num,
         out_size=len(words),
@@ -78,10 +79,10 @@ def run_forced_alignment(input_param, args, md5_list, iter_data_list):
         **memory_metrics,
     )
     iter_data["audio_duration_s"] = audio_duration
+    iter_data["rtf"] = rtf
     iter_data_list.append(iter_data)
 
     prefix = f"[{'warm-up' if num == 0 else num}][P{prompt_idx}]"
-    rtf = generation_time / audio_duration if audio_duration > 0 else -1
     log.info(
         f"{prefix} Audio duration: {audio_duration:.2f}s, Output size: {len(words)} words, "
         f"Alignment Time: {generation_time * 1000:.2f}ms, RTF: {rtf:.4f}"
@@ -114,7 +115,7 @@ def print_average(iter_data_list, prompt_idx_list):
             continue
         avg_time = sum(data["generation_time"] for data in prompt_iters) / len(prompt_iters)
         audio_duration = prompt_iters[0]["audio_duration_s"]
-        rtf = avg_time / audio_duration if audio_duration > 0 else -1
+        rtf = sum(data["rtf"] for data in prompt_iters) / len(prompt_iters)
         log.info(
             f"[Average] P[{prompt_idx}] Audio duration: {audio_duration:.2f}s, "
             f"Output size: {prompt_iters[0]['output_size']} words, "
@@ -123,6 +124,8 @@ def print_average(iter_data_list, prompt_idx_list):
 
 
 def run_forced_alignment_benchmark(model_path, framework, device, args, num_iters, mem_consumption):
+    if args["batch_size"] != 1:
+        raise RuntimeError("== Forced alignment supports only --batch_size 1 ==")
     inputs = get_alignment_inputs(args)
     if args["prompt_index"] is None:
         prompt_idx_list = list(range(len(inputs)))
@@ -139,6 +142,9 @@ def run_forced_alignment_benchmark(model_path, framework, device, args, num_iter
         model_path, device, mem_consumption, **args
     )
     audios = {idx: model_utils.read_wav(inputs[idx]["media"], SAMPLE_RATE) for idx in prompt_idx_list}
+    # Convert to the backend input type outside of the timed region.
+    durations = {idx: len(audio) / SAMPLE_RATE for idx, audio in audios.items()}
+    audios = {idx: aligner.prepare_audio(audio) for idx, audio in audios.items()}
     md5_list = {num: {} for num in range(num_iters + 1)}
     iter_timestamp = model_utils.init_timestamp(num_iters, [inputs[idx] for idx in prompt_idx_list], prompt_idx_list)
     input_param = {"aligner": aligner, "mem_consumption": mem_consumption}
@@ -152,6 +158,7 @@ def run_forced_alignment_benchmark(model_path, framework, device, args, num_iter
                 iter_idx=num,
                 prompt_idx=prompt_idx,
                 audio=audios[prompt_idx],
+                audio_duration=durations[prompt_idx],
                 transcript=inputs[prompt_idx]["text"],
                 language=inputs[prompt_idx]["language"] or args.get("speech_language") or DEFAULT_LANGUAGE,
             )

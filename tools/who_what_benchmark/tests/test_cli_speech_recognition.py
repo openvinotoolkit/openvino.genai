@@ -141,20 +141,51 @@ def _get_alignment_similarity(output: str) -> float:
     return float(re.search(r"^\s*0\s+([-+]?\d*\.\d+)", output[header:].split("\n", 1)[1]).group(1))
 
 
-def _forced_alignment_args(gt_file):
-    return ["--num-samples", "2", "--gt-data", gt_file, "--device", "CPU", "--model-type", "forced-alignment"]
+@pytest.fixture(scope="module")
+def forced_alignment_dataset(tmp_path_factory):
+    # A local dataset keeps the forced-alignment tests independent of Hugging Face Hub access.
+    import io
+
+    import numpy as np
+    import pandas as pd
+    import soundfile as sf
+
+    dataset_dir = tmp_path_factory.mktemp("forced_alignment_dataset")
+    rows = []
+    for seed, transcript in enumerate(["how are you doing today", "hello world"]):
+        audio = (np.random.default_rng(seed).standard_normal(16000) * 0.01).astype(np.float32)
+        wav = io.BytesIO()
+        sf.write(wav, audio, 16000, format="WAV")
+        rows.append({"audio": {"bytes": wav.getvalue(), "path": f"{seed}.wav"}, "transcription": transcript})
+    pd.DataFrame(rows).to_parquet(dataset_dir / "train.parquet")
+    return dataset_dir
+
+
+def _forced_alignment_args(gt_file, dataset):
+    return [
+        "--dataset",
+        dataset,
+        "--split",
+        "train",
+        "--gt-data",
+        gt_file,
+        "--device",
+        "CPU",
+        "--model-type",
+        "forced-alignment",
+    ]
 
 
 @pytest.fixture(scope="module")
-def forced_alignment_ground_truth(tmp_path_factory):
+def forced_alignment_ground_truth(tmp_path_factory, forced_alignment_dataset):
     gt_file = tmp_path_factory.mktemp("forced_alignment_ground_truth") / "gt.csv"
-    run_wwb(["--base-model", FORCED_ALIGNER_MODEL, *_forced_alignment_args(gt_file), "--hf"])
+    run_wwb(["--base-model", FORCED_ALIGNER_MODEL, *_forced_alignment_args(gt_file, forced_alignment_dataset), "--hf"])
     return gt_file
 
 
 @pytest.mark.parametrize("backend", [[], ["--genai"]], ids=["optimum", "genai"])
-def test_forced_alignment(tmp_path, forced_alignment_ground_truth, backend):
-    common = _forced_alignment_args(forced_alignment_ground_truth)
+def test_forced_alignment(tmp_path, forced_alignment_dataset, forced_alignment_ground_truth, backend):
+    common = _forced_alignment_args(forced_alignment_ground_truth, forced_alignment_dataset)
 
     model_path = convert_model(FORCED_ALIGNER_MODEL)
     similarity = _get_alignment_similarity(

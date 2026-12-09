@@ -372,9 +372,12 @@ Gemma 4 supports 16 kHz mono audio up to 30 seconds. For OpenVINO GenAI, `llm_be
 ### Forced Alignment models
 Forced aligners predict word-level timestamps for a known transcript of the audio. `llm_bench` reports the alignment
 time and its real-time factor (RTF, alignment time divided by audio duration).
+Both the export and the OpenVINO backends need the split export of optimum-intel>=2.3.0. The `qwen-asr` package is
+required for the export and for the `--optimum` and PyTorch (`-f pt`) backends; the default OpenVINO GenAI backend
+does not use it. `qwen-asr==0.0.6` pins `transformers==4.57.6` and lists `gradio`, which only its demo uses, so install it without dependencies, as CI does:
 ```sh
-# The qwen-asr package is required for the --optimum and PyTorch (-f pt) backends and for the export
-pip install qwen-asr
+pip install "optimum-intel>=2.3.0" transformers==4.57.6 nagisa==0.2.11 soynlp==0.0.493 accelerate==1.12.0 qwen-omni-utils librosa soundfile sox
+pip install --no-deps qwen-asr==0.0.6
 optimum-cli export openvino --model Qwen/Qwen3-ForcedAligner-0.6B --task automatic-speech-recognition-with-past \
     --trust-remote-code --weight-format int8 models/qwen3-forced-aligner
 # The transcript is passed with --prompt and its language with --speech_language (default: English)

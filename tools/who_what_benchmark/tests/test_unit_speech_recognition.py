@@ -358,6 +358,10 @@ def _alignment_frame(alignments):
     "reference, hypothesis, similarity, mean_error_ms, max_error_ms",
     [
         ([("hi", 0.0, 0.08), ("there", 0.08, 0.4)], [("hi", 0.0, 0.08), ("there", 0.08, 0.4)], 1.0, 0.0, 0.0),
+        # Exactly 1 ms apart is within the tolerance although 0.081 - 0.08 exceeds 0.001 in floating point.
+        ([("hi", 0.08, 0.16)], [("hi", 0.081, 0.16)], 1.0, 0.5, 1.0),
+        # 2 ms apart is outside the tolerance.
+        ([("hi", 0.08, 0.16)], [("hi", 0.082, 0.16)], 1 / 2, 1.0, 2.0),
         # One boundary moved by one 80 ms timestamp bin.
         ([("hi", 0.0, 0.08), ("there", 0.08, 0.4)], [("hi", 0.0, 0.16), ("there", 0.08, 0.4)], 3 / 4, 20.0, 80.0),
         # A different word contributes no boundary errors but both its boundaries are unmatched.

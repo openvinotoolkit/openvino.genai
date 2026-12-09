@@ -695,7 +695,10 @@ class TestBenchmarkLLM:
         assert "use_case: forced_alignment" in result.stdout
         assert "Output size: 5 words" in result.stdout
         assert any("[Average]" in line and "RTF: " in line for line in result.stdout.splitlines())
-        assert report_json.exists()
+        report = json.loads(report_json.read_text())
+        measured = [data for data in report["perfdata"]["results"] if data["iteration"] > 0]
+        assert measured and all(data["output_size"] == 5 and data["rtf"] > 0 for data in measured)
+        assert report["perfdata"]["results_averaged"]["audio_duration"] > 0
 
     @pytest.mark.samples
     @pytest.mark.sensevoice

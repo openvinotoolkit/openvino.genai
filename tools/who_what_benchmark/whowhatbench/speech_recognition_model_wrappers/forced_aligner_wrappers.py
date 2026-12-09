@@ -35,6 +35,16 @@ def _check_model(model_id) -> None:
         )
 
 
+def _torch_device(device: str) -> str:
+    import torch
+
+    if device.upper().startswith("GPU"):
+        if not torch.cuda.is_available():
+            raise ValueError("--hf with --device GPU requires a CUDA-enabled PyTorch build; use --device CPU.")
+        return "cuda"
+    return device.lower()
+
+
 def _to_words(items):
     return [(item.text, item.start_time, item.end_time) for item in items]
 
@@ -42,15 +52,37 @@ def _to_words(items):
 class Qwen3ForcedAlignerHF:
     """Reference PyTorch forced aligner from the qwen-asr package."""
 
-    def __init__(self, model_id, torch_dtype=None) -> None:
+    def __init__(self, model_id, device="CPU", torch_dtype=None) -> None:
         import torch
 
         Qwen3ForcedAligner, _ = _import_qwen_asr_aligner()
-        self.aligner = Qwen3ForcedAligner.from_pretrained(str(model_id), dtype=torch_dtype or torch.float32)
+        self.aligner = Qwen3ForcedAligner.from_pretrained(
+            str(model_id), dtype=torch_dtype or torch.float32, device_map=_torch_device(device)
+        )
 
     def align(self, audio, transcript: str, language: str):
         audio = np.asarray(audio, dtype=np.float32)
         return _to_words(self.aligner.align((audio, AUDIO_SAMPLING_RATE), transcript, language)[0])
+
+
+# The Optimum backend runs the split export through optimum-intel internals of _OVModelForQwen3ASR and duck-types the
+# PyTorch model that qwen_asr.Qwen3ForcedAligner.align() calls. Checked with optimum-intel 2.3.0 and qwen-asr 0.0.6.
+OPTIMUM_SPLIT_EXPORT_METHODS = ("_process_audio_inputs", "_merge_audio_embeddings", "_get_prefill_positions")
+
+
+def check_optimum_split_export(model):
+    if not hasattr(model, "audio_encoder"):
+        raise ValueError(
+            "Qwen3-ForcedAligner evaluation with Optimum Intel requires the split export "
+            "(openvino_audio_encoder_model.xml, openvino_text_embeddings_model.xml, openvino_language_model.xml), "
+            "produced by optimum-intel>=2.3.0."
+        )
+    missing = [name for name in OPTIMUM_SPLIT_EXPORT_METHODS if not callable(getattr(model, name, None))]
+    if missing:
+        raise ValueError(
+            f"The installed optimum-intel {type(model).__name__} lacks {', '.join(missing)}; "
+            "Qwen3-ForcedAligner evaluation with Optimum Intel is supported with optimum-intel>=2.3.0."
+        )
 
 
 class _OptimumThinker:
@@ -89,11 +121,7 @@ class Qwen3ForcedAlignerOptimum:
 
         Qwen3ForcedAligner, Qwen3ForceAlignProcessor = _import_qwen_asr_aligner()
         model = OVModelForSpeechSeq2Seq.from_pretrained(model_id, device=device, ov_config=ov_config)
-        if not hasattr(model, "audio_encoder"):
-            raise ValueError(
-                "Qwen3-ForcedAligner evaluation with Optimum Intel requires the split export "
-                "(openvino_audio_encoder_model.xml, openvino_text_embeddings_model.xml, openvino_language_model.xml)."
-            )
+        check_optimum_split_export(model)
         processor = AutoProcessor.from_pretrained(str(model_id), fix_mistral_regex=True)
         # Reuse the qwen-asr pre- and post-processing so only the inference backend differs from the reference.
         self.aligner = Qwen3ForcedAligner(_OptimumAlignerModel(model), processor, Qwen3ForceAlignProcessor())
@@ -118,7 +146,7 @@ def load_forced_aligner(model_id, device="CPU", ov_config=None, use_hf=False, us
     _check_model(model_id)
     if use_hf:
         logger.info("Using qwen-asr Qwen3ForcedAligner API")
-        return Qwen3ForcedAlignerHF(model_id, torch_dtype)
+        return Qwen3ForcedAlignerHF(model_id, device, torch_dtype)
     if use_genai:
         logger.info("Using OpenVINO GenAI ASRForcedAligner API")
         return Qwen3ForcedAlignerGenAI(model_id, device, ov_config)

@@ -242,12 +242,12 @@ class AlignmentSimilarity:
     """Word-timestamp agreement between reference and target forced alignments.
 
     Each answer is a list of (text, start_s, end_s) words. Words are compared by position: a boundary
-    (start or end) matches when the words have the same text and the times differ by at most
-    `tolerance_s`. Missing, extra or different words count as unmatched boundaries.
+    (start or end) matches when the words have the same text and the times, rounded to whole milliseconds,
+    differ by at most `tolerance_ms`. Missing, extra or different words count as unmatched boundaries.
     """
 
-    def __init__(self, tolerance_s: float = 1e-3) -> None:
-        self.tolerance_s = tolerance_s
+    def __init__(self, tolerance_ms: int = 1) -> None:
+        self.tolerance_ms = tolerance_ms
 
     def _compare(self, reference, hypothesis):
         errors_ms = []
@@ -256,9 +256,10 @@ class AlignmentSimilarity:
             if ref_text != hyp_text:
                 continue
             for ref_time, hyp_time in zip(ref_times, hyp_times):
-                error = abs(float(ref_time) - float(hyp_time))
-                errors_ms.append(error * 1000.0)
-                matched += error <= self.tolerance_s
+                # Compare integer milliseconds so that float subtraction cannot push an exact tolerance over it.
+                error_ms = abs(round(float(ref_time) * 1000) - round(float(hyp_time) * 1000))
+                errors_ms.append(float(error_ms))
+                matched += error_ms <= self.tolerance_ms
         total = 2 * max(len(reference), len(hypothesis))
         return matched, total, errors_ms
 

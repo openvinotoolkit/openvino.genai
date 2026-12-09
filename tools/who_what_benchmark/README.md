@@ -508,14 +508,18 @@ the transcript column is detected automatically (`raw_transcription`, `transcrip
 
 Words are compared by position, and each word has a start and an end boundary. The metrics are:
 
-* `similarity` - share of boundaries whose word text matches and whose time differs from `--base-model` by at most
-  1 ms. Missing, extra, or different words count as unmatched. The best is 1.0, higher-better.
+* `similarity` - share of boundaries whose word text matches and whose time, rounded to whole milliseconds, differs
+  from `--base-model` by at most 1 ms. Missing, extra, or different words count as unmatched. The best is 1.0, higher-better.
 * `mean_boundary_error_ms` and `max_boundary_error_ms` - absolute boundary time difference over words with
   matching text. The best is 0, lower-better. Qwen3-ForcedAligner predicts timestamps in steps of 80 ms.
 
+The OpenVINO backends need the split export of optimum-intel>=2.3.0. The `qwen-asr` package provides the `--hf`
+reference and the pre- and post-processing for the Optimum backend. `qwen-asr==0.0.6` pins `transformers==4.57.6` and
+lists `gradio`, which only its demo uses, so install it without dependencies, as CI does:
+
 ```sh
-# The qwen-asr package provides the --hf reference and the pre- and post-processing for the Optimum backend
-pip install qwen-asr
+pip install "optimum-intel>=2.3.0" transformers==4.57.6 nagisa==0.2.11 soynlp==0.0.493 accelerate==1.12.0 qwen-omni-utils librosa soundfile sox
+pip install --no-deps qwen-asr==0.0.6
 
 # Collect ground truth from the PyTorch model
 wwb --base-model Qwen/Qwen3-ForcedAligner-0.6B --gt-data gt.csv --model-type forced-alignment --hf
