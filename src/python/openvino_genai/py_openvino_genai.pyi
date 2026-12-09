@@ -4170,6 +4170,24 @@ class PipelineMetrics:
           This value represents reserved/allocated memory for the cache and does not
           distinguish between used and unused portions in dynamic cache configurations.
         :type cache_size_in_bytes: int
+    
+        :param la_peak_pool_blocks: High-water mark of the linear-attention pool size, including free blocks.
+        :type la_peak_pool_blocks: int
+    
+        :param offload_kv_blocks_stored: KV cache offload: KV blocks written to the store since the pipeline started.
+        :type offload_kv_blocks_stored: int
+    
+        :param offload_kv_blocks_loaded: KV cache offload: KV blocks read back from the store into device memory.
+        :type offload_kv_blocks_loaded: int
+    
+        :param offload_la_blocks_stored: KV cache offload: linear-attention states written to the store.
+        :type offload_la_blocks_stored: int
+    
+        :param offload_la_blocks_loaded: KV cache offload: linear-attention states read back from the store.
+        :type offload_la_blocks_loaded: int
+    
+        :param offload_blocks_dropped: KV cache offload: blocks and states not written because the staging buffer was full.
+        :type offload_blocks_dropped: int
     """
     def __init__(self) -> None:
         ...
@@ -4190,6 +4208,21 @@ class PipelineMetrics:
         ...
     @property
     def max_cache_usage(self) -> float:
+        ...
+    @property
+    def offload_blocks_dropped(self) -> int:
+        ...
+    @property
+    def offload_kv_blocks_loaded(self) -> int:
+        ...
+    @property
+    def offload_kv_blocks_stored(self) -> int:
+        ...
+    @property
+    def offload_la_blocks_loaded(self) -> int:
+        ...
+    @property
+    def offload_la_blocks_stored(self) -> int:
         ...
     @property
     def requests(self) -> int:

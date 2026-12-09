@@ -686,6 +686,13 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reserve_linear_attenti
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_publish_linear_attention_pool_metric() {
     m_pipeline_metrics.la_peak_pool_blocks = m_scheduler->get_linear_attention_pool_blocks_high_water();
+    if (const auto offload = m_scheduler->get_offload_statistics()) {
+        m_pipeline_metrics.offload_kv_blocks_stored = offload->kv.num_stored;
+        m_pipeline_metrics.offload_kv_blocks_loaded = offload->kv.num_loaded;
+        m_pipeline_metrics.offload_la_blocks_stored = offload->la.num_stored;
+        m_pipeline_metrics.offload_la_blocks_loaded = offload->la.num_loaded;
+        m_pipeline_metrics.offload_blocks_dropped = offload->kv.num_dropped_no_buffer + offload->la.num_dropped_no_buffer;
+    }
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_linear_attention_borrowed_rows(

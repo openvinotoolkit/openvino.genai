@@ -254,6 +254,24 @@ auto pipeline_metrics_docstring = R"(
       This value represents reserved/allocated memory for the cache and does not
       distinguish between used and unused portions in dynamic cache configurations.
     :type cache_size_in_bytes: int
+
+    :param la_peak_pool_blocks: High-water mark of the linear-attention pool size, including free blocks.
+    :type la_peak_pool_blocks: int
+
+    :param offload_kv_blocks_stored: KV cache offload: KV blocks written to the store since the pipeline started.
+    :type offload_kv_blocks_stored: int
+
+    :param offload_kv_blocks_loaded: KV cache offload: KV blocks read back from the store into device memory.
+    :type offload_kv_blocks_loaded: int
+
+    :param offload_la_blocks_stored: KV cache offload: linear-attention states written to the store.
+    :type offload_la_blocks_stored: int
+
+    :param offload_la_blocks_loaded: KV cache offload: linear-attention states read back from the store.
+    :type offload_la_blocks_loaded: int
+
+    :param offload_blocks_dropped: KV cache offload: blocks and states not written because the staging buffer was full.
+    :type offload_blocks_dropped: int
 )";
 
 std::ostream& operator << (std::ostream& stream, const GenerationResult& generation_result) {
@@ -607,7 +625,12 @@ void init_continuous_batching_pipeline(py::module_& m) {
             .def_readonly("cache_size_in_bytes", &PipelineMetrics::cache_size_in_bytes)
             .def_property_readonly("kv_cache_size_in_bytes", [](const PipelineMetrics& self) { return self.kv_cache_size_in_bytes; })
             .def_readonly("max_cache_usage", &PipelineMetrics::max_cache_usage)
-            .def_readonly("la_peak_pool_blocks", &PipelineMetrics::la_peak_pool_blocks);
+            .def_readonly("la_peak_pool_blocks", &PipelineMetrics::la_peak_pool_blocks)
+            .def_readonly("offload_kv_blocks_stored", &PipelineMetrics::offload_kv_blocks_stored)
+            .def_readonly("offload_kv_blocks_loaded", &PipelineMetrics::offload_kv_blocks_loaded)
+            .def_readonly("offload_la_blocks_stored", &PipelineMetrics::offload_la_blocks_stored)
+            .def_readonly("offload_la_blocks_loaded", &PipelineMetrics::offload_la_blocks_loaded)
+            .def_readonly("offload_blocks_dropped", &PipelineMetrics::offload_blocks_dropped);
 
     py::class_<ContinuousBatchingPipeline>(m, "ContinuousBatchingPipeline", "This class is used for generation with LLMs with continuous batchig")
         .def(py::init([](const std::filesystem::path& models_path, const SchedulerConfig& scheduler_config, const std::string& device, const std::map<std::string, py::object>& llm_plugin_config,
