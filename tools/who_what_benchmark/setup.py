@@ -81,7 +81,7 @@ setup(
             "accelerate==1.12.0",
             "nagisa==0.2.11",
             "soynlp==0.0.493",
-            "optimum-intel[nncf] @ https://github.com/huggingface/optimum-intel/archive/d304fb56602d878547c3d416e875c02cfd5e5479.tar.gz",
+            "optimum-intel[nncf]>=2.3.0",
         ],
         "qwen3_tts": [
             "qwen-tts",
