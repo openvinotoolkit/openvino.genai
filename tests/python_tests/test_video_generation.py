@@ -106,6 +106,15 @@ class TestVideoGenerationConfig:
         assert config.height == 32
         assert config.width == 64
 
+    @pytest.mark.parametrize("frame_rate", [0.0, -1.0, float("nan"), float("inf")])
+    def test_config_rejects_invalid_frame_rate(self, video_generation_model, frame_rate):
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
+        config = ov_genai.VideoGenerationConfig()
+        config.frame_rate = frame_rate
+
+        with pytest.raises(RuntimeError, match="frame_rate"):
+            pipe.set_generation_config(config)
+
     def test_config_validate_guidance_scale_with_negative_prompt(self, video_generation_model):
         """guidance_scale <= 1 with negative_prompt is accepted (warning only)."""
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")

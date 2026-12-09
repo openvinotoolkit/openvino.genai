@@ -1,6 +1,8 @@
 // Copyright (C) 2025-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cmath>
+
 #include "generation_config_utils.hpp"
 #include "logger.hpp"
 #include "utils.hpp"
@@ -12,6 +14,10 @@ bool requests_classifier_free_guidance(const VideoGenerationConfig& config) {
 }
 
 void validate_generation_config(const VideoGenerationConfig& config) {
+    if (config.frame_rate.has_value()) {
+        OPENVINO_ASSERT(std::isfinite(*config.frame_rate) && *config.frame_rate > 0.0f,
+                        "'frame_rate' must be a finite positive number");
+    }
     if (!requests_classifier_free_guidance(config) && config.negative_prompt != std::nullopt) {
         GENAI_WARN("Guidance scale <= 1.0 ignores negative prompt");
     }
