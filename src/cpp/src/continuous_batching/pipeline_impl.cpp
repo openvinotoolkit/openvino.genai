@@ -927,8 +927,13 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::step() {
         nothing_to_run = m_awaiting_requests.empty() && m_requests.empty();
     }
     // The only requests are still having their prefix read from the store: wait for one instead of running empty
-    // steps. Outside the execution lock, which the read needs.
-    if (nothing_to_run && m_prefix_fetch_worker) {
+    // steps. Outside the execution lock, which the read needs. m_requests changes only in steps of this thread.
+    const bool all_reading_store =
+        m_prefix_fetch_worker && !m_requests.empty() &&
+        std::all_of(m_requests.begin(), m_requests.end(), [this](const SequenceGroup::Ptr& request) {
+            return m_scheduler->waits_for_store_read(request);
+        });
+    if ((nothing_to_run || all_reading_store) && m_prefix_fetch_worker) {
         m_prefix_fetch_worker->wait_for_progress(std::chrono::milliseconds(10));
     }
     // A warm-up that waits to write the device cache goes first: it holds the lock for a block copy, while the steps of
@@ -1005,6 +1010,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     if (scheduler_output.m_total_num_scheduled_tokens == 0) {
         for (size_t i = 0; i < m_requests.size(); ++i) {
             SequenceGroup::Ptr sequence_group = m_requests[i];
+            // A released request that waits for its store read or for room to resume runs once that is done.
+            if (m_scheduler->waits_for_store_read(sequence_group) || m_scheduler->waits_to_resume(sequence_group)) {
+                continue;
+            }
             if (!sequence_group->is_waiting() && scheduler_output.m_first_class.contains(sequence_group)) {
                 _commit_perf_metrics(sequence_group);
                 sequence_group->set_out_of_memory();

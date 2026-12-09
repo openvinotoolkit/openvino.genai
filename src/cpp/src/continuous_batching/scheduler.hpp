@@ -380,7 +380,8 @@ public:
                 pass.request_class = request_class;
                 if (m_preempted_request_restorer) {
                     for (const SequenceGroup::Ptr& sequence_group : sequence_groups) {
-                        if (request_class.contains(sequence_group) && !sequence_group->has_finished()) {
+                        if (request_class.contains(sequence_group) && !sequence_group->has_finished() &&
+                            _has_room_to_resume(sequence_group, sequence_groups)) {
                             m_preempted_request_restorer->restore(sequence_group,
                                                                   *m_cache_orchestrator,
                                                                   m_read_resumed_prefixes_from_store);
@@ -460,6 +461,12 @@ public:
     /// @return Whether @p sequence_group waits for its prefix to be read from the offload store before it resumes.
     bool waits_for_store_read(const SequenceGroup::CPtr& sequence_group) const {
         return m_preempted_request_restorer && m_preempted_request_restorer->is_reading_store(sequence_group);
+    }
+
+    /// @return Whether @p sequence_group was released by priority scheduling and waits for room to resume; see
+    /// _has_room_to_resume(). It holds no blocks and is not scheduled meanwhile.
+    bool waits_to_resume(const SequenceGroup::CPtr& sequence_group) const {
+        return _defers_resume() && m_preempted_request_restorer->get_released_tokens(sequence_group).has_value();
     }
 
     /// Reads the prefix of @p sequence_group that is in the offload store back into device memory; see
@@ -704,6 +711,52 @@ private:
     }
 
 
+    /// @return Whether a released request waits for room before it resumes: with priority scheduling, chunked prefill
+    /// (the restorer runs in that pass only) and a KV cache of fixed size (a growing cache has room by construction).
+    bool _defers_resume() const {
+        return m_preempted_request_restorer.has_value() && m_config.dynamic_split_fuse && !m_dynamic_memory_allocation;
+    }
+
+    /**
+     * @return Whether @p sequence_group can resume: it isn't a released request waiting for room, or the KV blocks no
+     * request holds (free or only cached) cover its context and the blocks the higher-priority requests still need to
+     * reach their maximum length. Resumed with less, it would take its blocks back and be released again as soon as
+     * those requests grow.
+     */
+    bool _has_room_to_resume(const SequenceGroup::Ptr& sequence_group,
+                             const std::vector<SequenceGroup::Ptr>& sequence_groups) const {
+        if (!_defers_resume()) {
+            return true;
+        }
+        const std::optional<size_t> released_tokens = m_preempted_request_restorer->get_released_tokens(sequence_group);
+        if (!released_tokens) {
+            return true;
+        }
+        const size_t block_size = m_cache_orchestrator->get_block_size(CacheType::KV_CACHE);
+        const size_t total_blocks = m_cache_orchestrator->get_block_manager(CacheType::KV_CACHE).get_total_block_count();
+        // A request without a length limit can't need more than the whole cache.
+        const auto blocks_for = [block_size, total_blocks](size_t tokens) {
+            return tokens / block_size >= total_blocks ? total_blocks : (tokens + block_size - 1) / block_size;
+        };
+        // Its context and the block for its next token.
+        size_t needed = blocks_for(*released_tokens) + 1;
+        const int64_t priority = sequence_group->get_sampling_parameters().priority;
+        for (const SequenceGroup::Ptr& other : sequence_groups) {
+            if (other->get_sampling_parameters().priority <= priority || other->has_finished() ||
+                other->handle_stopped() || other->handle_cancelled()) {
+                continue;
+            }
+            const size_t prompt_len = other->get_prompt_len();
+            const size_t max_new_tokens = other->get_sampling_parameters().get_max_new_tokens(prompt_len);
+            const size_t max_length = max_new_tokens > total_blocks * block_size ? total_blocks * block_size
+                                                                                 : prompt_len + max_new_tokens;
+            const size_t target = blocks_for(max_length) * other->num_running_seqs();
+            const size_t held = m_cache_orchestrator->get_num_kv_logical_blocks(other);
+            needed += target > held ? target - held : 0;
+        }
+        return m_cache_orchestrator->get_block_manager(CacheType::KV_CACHE).num_free_blocks() >= needed;
+    }
+
     void _preempt_fully(const SequenceGroup::Ptr& victim) {
         const size_t processed_tokens = victim->get_num_processed_tokens();
         const bool was_evicted_from = (victim->get_num_evicted_tokens() != 0);
@@ -875,7 +928,8 @@ private:
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && pass.request_class.contains(sequence_group) &&
-                !waits_for_in_flight_prefix(sequence_group) && !waits_for_store_read(sequence_group)) {
+                !waits_for_in_flight_prefix(sequence_group) && !waits_for_store_read(sequence_group) &&
+                !waits_to_resume(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);
@@ -1102,7 +1156,8 @@ private:
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             const bool recompute_evicted_sequences = sequence_group->get_num_processed_tokens() == 0 && !m_can_use_partial_preemption;
             if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && request_class.contains(sequence_group) &&
-                !waits_for_in_flight_prefix(sequence_group) && !waits_for_store_read(sequence_group)) {
+                !waits_for_in_flight_prefix(sequence_group) && !waits_for_store_read(sequence_group) &&
+                !waits_to_resume(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);

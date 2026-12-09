@@ -4047,17 +4047,21 @@ SchedulerConfig in_flight_prefix_sharing_config(size_t max_num_batched_tokens) {
 }
 
 struct PrefixSharingRun {
-    explicit PrefixSharingRun(const SchedulerConfig& config)
+    explicit PrefixSharingRun(const SchedulerConfig& config, bool can_use_partial_preemption = true)
         : orchestrator(init_cache_orchestrator(config)),
-          scheduler(orchestrator, config) {
+          scheduler(orchestrator, config, can_use_partial_preemption) {
         orchestrator->enable_computed_token_tracking();
     }
 
-    SequenceGroup::Ptr add_request(uint64_t request_id, std::vector<int64_t> prompt, int64_t priority = 0) {
+    SequenceGroup::Ptr add_request(uint64_t request_id,
+                                   std::vector<int64_t> prompt,
+                                   int64_t priority = 0,
+                                   size_t max_new_tokens = 30) {
         prompts.push_back(std::move(prompt));
         std::vector<int64_t>& tokens = prompts.back();
         GenerationConfig generation_config = utils::get_greedy_config();
         generation_config.priority = priority;
+        generation_config.max_new_tokens = max_new_tokens;
         auto group = std::make_shared<SequenceGroup>(request_id,
                                                      ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
                                                      generation_config);
@@ -4273,4 +4277,49 @@ TEST(TestScheduler, prefix_caching_restores_only_computed_blocks) {
     for (const Sequence::Ptr& second_sequence : second_reader->get_sequences()) {
         run.scheduler.free_sequence(second_sequence->get_id());
     }
+}
+
+TEST(TestScheduler, released_request_resumes_only_when_higher_priority_requests_leave_room) {
+    SchedulerConfig config = in_flight_prefix_sharing_config(32);
+    config.share_in_flight_prefix = false;
+    config.num_kv_blocks = 8;
+    config.priority_scheduling_config = PrioritySchedulingConfig{};
+    config.priority_scheduling_config->preemption_mode = PriorityPreemptionMode::KEEP_IF_POSSIBLE;
+    PrefixSharingRun run(config, /* can_use_partial_preemption */ false);
+    std::vector<int64_t> low_prompt(20);
+    std::iota(low_prompt.begin(), low_prompt.end(), 0);
+    const SequenceGroup::Ptr low = run.add_request(0, low_prompt, /* priority */ 0);
+    for (size_t step = 0; step < 4; ++step) {
+        run.step();
+    }
+    ASSERT_TRUE(low->can_generate_tokens());
+    const uint64_t low_seq_id = low->get_sequences().front()->get_id();
+
+    // Needs 5 blocks to finish, more than the 2 the low-priority request leaves free, so the low one is released.
+    std::vector<int64_t> high_prompt(16);
+    std::iota(high_prompt.begin(), high_prompt.end(), 1000);
+    const SequenceGroup::Ptr high = run.add_request(1, high_prompt, /* priority */ 1, /* max_new_tokens */ 4);
+    for (size_t step = 0; step < 8 && run.orchestrator->has_block_table(low_seq_id); ++step) {
+        run.step();
+    }
+    ASSERT_FALSE(run.orchestrator->has_block_table(low_seq_id));
+    ASSERT_LT(high->get_sequences().front()->get_generated_len(), 4);
+
+    // Taking its context back would leave the high-priority request no room to grow, so it stays released.
+    while (high->get_sequences().front()->get_generated_len() < 4) {
+        const auto output = run.step();
+        EXPECT_TRUE(run.scheduler.waits_to_resume(low));
+        EXPECT_FALSE(run.orchestrator->has_block_table(low_seq_id));
+        EXPECT_EQ(std::count(output.m_scheduled_sequence_groups_ids.begin(),
+                             output.m_scheduled_sequence_groups_ids.end(),
+                             0),
+                  0);
+    }
+    run.finish(high);
+
+    // With the room back it resumes and restores the part of its context the cache kept.
+    run.step();
+    EXPECT_FALSE(run.scheduler.waits_to_resume(low));
+    EXPECT_TRUE(run.orchestrator->has_block_table(low_seq_id));
+    EXPECT_GT(low->get_num_processed_tokens(), 0);
 }

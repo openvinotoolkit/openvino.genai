@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,10 @@ namespace ov::genai {
  * that were overwritten while they waited. Without it, a resumed request recomputes its whole context.
  * Requires prefix caching; requests that don't support a repeated restore
  * (CacheOrchestrator::supports_repeated_restore) are recomputed as before.
+ *
+ * The scheduler resumes a released request only once taking its context back leaves the higher-priority requests
+ * room to finish (ContinuousBatchingScheduler::_has_room_to_resume); until then it holds no blocks. Resumed at once, it
+ * would re-pin its blocks and be released again as soon as those requests grow.
  *
  * With KV cache offload (SchedulerConfig::cache_offload), the blocks overwritten while a request waited are in the
  * store. Reading them blocks, so a step doesn't: restore() hands the request out through take_store_reads(), it
@@ -68,6 +73,17 @@ public:
     /// @return Whether @p sequence_group waits for its prefix to be read from the offload store.
     bool is_reading_store(const SequenceGroup::CPtr& sequence_group) const {
         return m_store_reads.count(sequence_group->get_request_id()) != 0;
+    }
+
+    /// @return The tokens a released group had processed, while it waits to resume and its store read hasn't started;
+    /// nothing otherwise.
+    std::optional<size_t> get_released_tokens(const SequenceGroup::CPtr& sequence_group) const {
+        const uint64_t request_id = sequence_group->get_request_id();
+        const auto it = m_processed_tokens.find(request_id);
+        if (it == m_processed_tokens.end() || m_store_reads.count(request_id) != 0) {
+            return std::nullopt;
+        }
+        return it->second;
     }
 
     /// Restores a group that restore() handed out, after its prefix was read back into device memory.
