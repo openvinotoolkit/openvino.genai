@@ -86,6 +86,12 @@ class ForcedAlignmentEvaluator(BaseEvaluator):
         self._validate_columns(predictions, "Prediction")
         if not (self.gt_data["prompts"].astype(str).values == predictions["prompts"].astype(str).values).all():
             raise ValueError("Ground truth and prediction audio ids ('prompts') do not match")
+        # The transcript is an alignment input, so different transcripts would be reported as accuracy differences.
+        if "transcripts" in self.gt_data.columns and "transcripts" in predictions.columns:
+            mismatched = self.gt_data["transcripts"].astype(str).values != predictions["transcripts"].astype(str).values
+            if mismatched.any():
+                ids = list(self.gt_data["prompts"].astype(str).values[mismatched])
+                raise ValueError(f"Ground truth and prediction transcripts do not match for audio ids: {ids}")
 
         metric, per_prompt_metric = self.similarity.evaluate(self.gt_data, predictions)
         self.last_cmp = pd.DataFrame(

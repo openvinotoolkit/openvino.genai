@@ -515,10 +515,11 @@ Words are compared by position, and each word has a start and an end boundary. T
 
 The OpenVINO backends need the split export of optimum-intel>=2.3.0. The `qwen-asr` package provides the `--hf`
 reference and the pre- and post-processing for the Optimum backend. `qwen-asr==0.0.6` pins `transformers==4.57.6` and
-lists `gradio`, which only its demo uses, so install it without dependencies, as CI does:
+lists `gradio`, which only its CLI demos use, so install its runtime dependencies with the `qwen3_forced_aligner` extra
+and the package itself without dependencies, as CI does:
 
 ```sh
-pip install "optimum-intel>=2.3.0" transformers==4.57.6 nagisa==0.2.11 soynlp==0.0.493 accelerate==1.12.0 qwen-omni-utils librosa soundfile sox
+pip install ".[qwen3_forced_aligner]"
 pip install --no-deps qwen-asr==0.0.6
 
 # Collect ground truth from the PyTorch model

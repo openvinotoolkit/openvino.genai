@@ -130,7 +130,10 @@ def run_forced_alignment_benchmark(model_path, framework, device, args, num_iter
     if args["prompt_index"] is None:
         prompt_idx_list = list(range(len(inputs)))
     else:
-        prompt_idx_list = [i for i in args["prompt_index"] if 0 <= i < len(inputs)]
+        invalid = [i for i in args["prompt_index"] if not 0 <= i < len(inputs)]
+        if invalid:
+            raise RuntimeError(f"== --prompt_index {invalid} out of range for {len(inputs)} forced alignment inputs ==")
+        prompt_idx_list = list(args["prompt_index"])
     if len(prompt_idx_list) == 0:
         raise RuntimeError("==Failure forced alignment input list is empty ==")
     log.info(

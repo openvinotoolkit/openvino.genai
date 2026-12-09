@@ -393,3 +393,15 @@ def test_forced_alignment_evaluator_passes_transcript_and_language(tmp_path):
     per_prompt, aggregate = ForcedAlignmentEvaluator(gt_data=str(gt_path)).score(str(gt_path))
     assert per_prompt["similarity"].tolist() == [1.0, 1.0]
     assert aggregate["similarity"][0] == 1.0
+
+
+def test_forced_alignment_score_rejects_transcript_mismatch(tmp_path):
+    def write(name, transcript):
+        path = tmp_path / name
+        alignment = format_alignment([("hello", 0.0, 0.4)])
+        pd.DataFrame({"prompts": ["a"], "transcripts": [transcript], "answers": [alignment]}).to_csv(path, index=False)
+        return str(path)
+
+    evaluator = ForcedAlignmentEvaluator(gt_data=write("gt.csv", "hello"))
+    with pytest.raises(ValueError, match=r"transcripts do not match for audio ids: \['a'\]"):
+        evaluator.score(write("target.csv", "hello world"))
