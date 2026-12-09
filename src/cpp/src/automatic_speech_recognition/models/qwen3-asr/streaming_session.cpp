@@ -38,6 +38,17 @@ static std::string join_to_committed(const std::string& committed, const std::st
     return " " + text;
 }
 
+// A decode cut off by max_new_tokens can end inside a multi-byte character, which detokenizes to replacement
+// characters. Drops them so the incomplete character is never shown or committed (by the stability flush or the final
+// result), which bypass the rollback in trim_rollback() that avoids them.
+static void strip_trailing_replacement_chars(std::string& text) {
+    const std::string replacement = REPLACEMENT_CHAR_UTF8;
+    while (text.size() >= replacement.size() &&
+           text.compare(text.size() - replacement.size(), replacement.size(), replacement) == 0) {
+        text.erase(text.size() - replacement.size());
+    }
+}
+
 }  // namespace
 
 Qwen3ASRStreamingSessionImpl::Qwen3ASRStreamingSessionImpl(Qwen3ASRPipelineBase* pipeline,
@@ -179,6 +190,7 @@ void Qwen3ASRStreamingSessionImpl::decode_current_accum(ASRPerfMetrics& perf_met
 
     const std::string full_raw = prefix + raw_out;
     auto [language, text] = m_pipeline->parse_asr_output(full_raw, m_generation_config.language);
+    strip_trailing_replacement_chars(text);
     m_current_language = std::move(language);
     const size_t this_chunk_index = m_chunk_count;
     const bool text_repeated = this_chunk_index > 0 && text == m_current_text;
