@@ -10,7 +10,9 @@ Output: JSON for visualize_hybrid_checkpoints.py.
 """
 
 import argparse
+import gc
 import json
+import shutil
 import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -51,8 +53,22 @@ class RequestRecord:
 
 
 class Runner:
-    def __init__(self, model_dir: Path, scheduler: ov_genai.SchedulerConfig, max_new_tokens: int, check: bool):
+    def __init__(
+        self,
+        model_dir: Path,
+        scheduler: ov_genai.SchedulerConfig,
+        max_new_tokens: int,
+        check: bool,
+        restart: bool = False,
+    ):
+        self.model_dir = model_dir
+        self.scheduler = scheduler
+        # With restart, every batch of requests runs on a new pipeline: its device cache starts empty, so a prefix is
+        # restored only from the KV cache offload store (SchedulerConfig.cache_offload) that the earlier pipelines wrote.
+        self.restart = restart
         self.pipe = ov_genai.ContinuousBatchingPipeline(str(model_dir), scheduler, "CPU")
+        self.num_runs = 0
+        self.la_peak_pool_blocks = 0
         self.reference = None
         if check:
             ref = ov_genai.SchedulerConfig()
@@ -84,6 +100,13 @@ class Runner:
 
     def run(self, prompts: list[str]):
         """Runs prompts concurrently. Returns (prompt_ids, generated_ids, hit, ideal) per prompt."""
+        if self.restart and self.num_runs > 0:
+            self.la_peak_pool_blocks = max(self.la_peak_pool_blocks, self.pipe.get_metrics().la_peak_pool_blocks)
+            # Closes the store of the old pipeline before the new one opens it.
+            del self.pipe
+            gc.collect()
+            self.pipe = ov_genai.ContinuousBatchingPipeline(str(self.model_dir), self.scheduler, "CPU")
+        self.num_runs += 1
         ids = [self.encode(p) for p in prompts]
         ideals = [self.ideal_hit(i) for i in ids]
         cfg = ov_genai.GenerationConfig(
@@ -244,6 +267,22 @@ def main():
     ap.add_argument("--no-prefix-caching", action="store_true")
     ap.add_argument("--workloads", nargs="*")
     ap.add_argument("--num-kv-blocks", type=int, default=512)
+    ap.add_argument(
+        "--offload-dir",
+        type=Path,
+        help="enables SchedulerConfig.cache_offload with a store per workload under this directory, emptied first",
+    )
+    ap.add_argument("--offload-capacity-gb", type=float, default=16.0)
+    ap.add_argument(
+        "--offload-write-through",
+        action="store_true",
+        help="CacheOffloadWritePolicy.WRITE_THROUGH; with ON_EVICT a cache that never fills writes nothing to the store",
+    )
+    ap.add_argument(
+        "--restart",
+        action="store_true",
+        help="run every batch of requests on a new pipeline, so prefixes come back only from the offload store",
+    )
     args = ap.parse_args()
     global SCALE
     SCALE = args.scale
@@ -264,8 +303,18 @@ def main():
             s.cache_interval_multiplier = args.multiplier
         if not args.no_prefix_caching:
             s.linear_attention_checkpoint_mode = getattr(ov_genai.LinearAttentionCheckpointMode, args.mode)
+        if args.offload_dir is not None:
+            store_dir = args.offload_dir / name
+            shutil.rmtree(store_dir, ignore_errors=True)
+            store_dir.mkdir(parents=True)
+            policy = ov_genai.CacheOffloadWritePolicy
+            s.cache_offload = ov_genai.CacheOffloadConfig(
+                ssd_cache_capacity_gb=args.offload_capacity_gb,
+                kv_cache_dir=str(store_dir),
+                write_policy=policy.WRITE_THROUGH if args.offload_write_through else policy.ON_EVICT,
+            )
         t0 = time.perf_counter()
-        runner = Runner(args.model, s, args.max_new_tokens, args.check)
+        runner = Runner(args.model, s, args.max_new_tokens, args.check, args.restart)
         first = len(records)
         fn(runner, args, records)
         for rec, mismatch in zip(records[first:], runner.matches):
@@ -273,7 +322,7 @@ def main():
             rec.first_mismatch = mismatch
         for rec, ttft in zip(records[first:], runner.ttfts):
             rec.ttft_ms = ttft
-        la_peak_pool_blocks[name] = runner.pipe.get_metrics().la_peak_pool_blocks
+        la_peak_pool_blocks[name] = max(runner.la_peak_pool_blocks, runner.pipe.get_metrics().la_peak_pool_blocks)
         print(f"{name}: {time.perf_counter() - t0:.1f}s")
 
     # In MESSAGE_BOUNDARY mode the multiplier sizes the LA block pool, not the checkpoint positions.
