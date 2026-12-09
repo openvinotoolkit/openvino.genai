@@ -84,6 +84,23 @@ void append_perf_metrics(const std::vector<ov::genai::VLMDecodedResults>& result
     }
 }
 
+// The inputs embedder appends the token ids of every prompt it prepares to a history that only chat mode ever clears,
+// so a pipeline that serves many requests would grow it without bound. On destruction, clears that history through the
+// public finish_chat(), which has no other effect outside chat mode. Declare it before the call that prepares the
+// prompt: the prompt ids are read inside add_request() and generate(), so they are consumed before it runs.
+class EmbedderHistoryResetGuard {
+public:
+    explicit EmbedderHistoryResetGuard(ov::genai::ContinuousBatchingPipeline& pipeline) : m_pipeline{pipeline} {}
+    ~EmbedderHistoryResetGuard() {
+        m_pipeline.finish_chat();
+    }
+    EmbedderHistoryResetGuard(const EmbedderHistoryResetGuard&) = delete;
+    EmbedderHistoryResetGuard& operator=(const EmbedderHistoryResetGuard&) = delete;
+
+private:
+    ov::genai::ContinuousBatchingPipeline& m_pipeline;
+};
+
 // Decrements a shared counter on destruction. Pairs with manually checking a precondition and incrementing the
 // counter under the same mutex lock, so the check and the increment happen as one atomic step; the matching
 // decrement on any exit path (return or exception) only needs to re-acquire the mutex.
@@ -133,13 +150,19 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
     const std::string prompt = build_text_prompt(config, streaming_prefix);
     const GenerationConfig chunk_config = create_chunk_generation_config(config);
     const uint64_t request_id = m_next_request_id++;
-    // add_request() encodes the audio synchronously, so the non-owning tensor is valid for the call.
-    const GenerationHandle handle = m_impl.add_request(request_id,
-                                                       prompt,
-                                                       std::vector<ov::Tensor>{},
-                                                       std::vector<ov::Tensor>{},
-                                                       std::vector<ov::Tensor>{wrap_chunk_audio(chunks.front())},
-                                                       chunk_config);
+    // add_request() encodes the audio synchronously, so the non-owning tensor is valid for the call. Concurrent
+    // infer() calls prepare their prompts one at a time, because the embedder history is shared by all of them and
+    // finish_chat() does not take add_request()'s own embedder lock.
+    const GenerationHandle handle = [&] {
+        const std::lock_guard<std::mutex> prompt_lock{m_prompt_preparation_mutex};
+        const EmbedderHistoryResetGuard reset_embedder_history{m_impl};
+        return m_impl.add_request(request_id,
+                                  prompt,
+                                  std::vector<ov::Tensor>{},
+                                  std::vector<ov::Tensor>{},
+                                  std::vector<ov::Tensor>{wrap_chunk_audio(chunks.front())},
+                                  chunk_config);
+    }();
 
     // Concurrent infer() calls take turns: one runs step(), which advances the requests of all calls, and the others
     // wait for that step to end and then re-check their own requests.
@@ -213,6 +236,8 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer_exclusive(cons
     // Qwen3ASRPipelineBase::generate() allows a streamer only for a single chunk.
     const StreamerVariant chunk_streamer =
         streamer ? StreamerVariant{create_chunk_streamer(streamer, config)} : StreamerVariant{std::monostate{}};
+    // No other call is using the pipeline here (see the exclusive-call check above), so no lock is needed.
+    const EmbedderHistoryResetGuard reset_embedder_history{m_impl};
     const std::vector<VLMDecodedResults> results =
         m_impl.generate(std::vector<std::string>(chunks.size(), prompt),
                         audios_batches(audios),

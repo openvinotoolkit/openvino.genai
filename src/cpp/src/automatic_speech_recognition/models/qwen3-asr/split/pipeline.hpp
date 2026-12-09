@@ -40,6 +40,8 @@ public:
 private:
     ContinuousBatchingPipeline m_impl;
     std::atomic<uint64_t> m_next_request_id{0};
+    // Serializes infer()'s add_request() and the embedder history reset that follows it.
+    std::mutex m_prompt_preparation_mutex;
     // ContinuousBatchingPipeline::step() must not run concurrently. m_stepping marks a step in progress;
     // m_step_cv is notified after every step so that each waiting infer() call re-checks its own requests.
     std::mutex m_step_mutex;
