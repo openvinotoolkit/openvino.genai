@@ -70,11 +70,37 @@ The store keeps a copy: a block read back stays in the store, so evicting it aga
 - Tested on CPU only, with the built-in file store and Qwen3.5-4B / TinyLlama. Not tested: GPU (the target of
   #4680), store plugins, restarts across processes, many concurrent requests under memory pressure.
 
+## Known risk: concurrency with offload on
+
+With offload on, three kinds of threads write the device cache: the threads that call `add_request` (they read a
+prompt's prefix from the store and write it into device blocks), a prefix fetch worker (prefixes of requests resumed
+after priority scheduling released them) and the step loop. They share one execution lock, which a step holds for the
+whole step. The lock is not fair, so a step lets a waiting prefix read go first for up to 50 ms.
+
+What can go wrong under load, none of which our single-threaded tests would show:
+
+- **Slower steps**: with many requests arriving at once, the steps of running requests wait for prefix reads, so time
+  per output token and its p99 grow.
+- **Slow prefix reads**: the other way round, a prefix read waits behind steps, which delays the request's first token.
+- **A hang**: if any path holds the execution lock and waits for a prefix read. The known paths are avoided (restores
+  inside a step read only device memory), but there is no multi-threaded stress test yet.
+- **A stalled pipeline on a slow store**: when every request waits for a store read, the step loop waits too; there is
+  no timeout yet.
+
+Wrong output is not expected from these: outputs were checked against runs without prefix caching. Without offload,
+there is no worker thread and only the step loop takes the execution lock, so there is no contention.
+
+A fix is designed: only the step loop writes the device cache, the other threads only read the store into host
+memory. It removes the shared lock and the 50 ms yield. It is not implemented yet. Until then, please watch p99 time
+per output token, requests that never finish, and requests that stay in `store_read_wait` in the scheduler trace.
+
 ## What would help us
 
 - Time to first token, prefix cache hit tokens and the offload counters for multi-session agent workloads, with and
   without offload, at a KV cache size that holds fewer sessions than the workload has.
 - The same after a server restart with `WRITE_THROUGH`.
+- A load test with offload on: 16–64 concurrent sessions, a KV cache that holds fewer of them, p99 time to first token
+  and time per output token compared with offload off.
 - Priority scheduling results compared with the POC branch, especially with many concurrent requests.
 - GPU results.
 
