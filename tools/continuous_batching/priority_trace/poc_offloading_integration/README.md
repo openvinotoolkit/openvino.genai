@@ -213,36 +213,109 @@ state, see section 1.
   the device holds, which is where write-through pays off.
 - A prefetch policy that bounds how long a resumed request waits for the store.
 
-## 6. Hybrid model across restarts: `MESSAGE_BOUNDARY` in the store (I-6)
+## 6. Hybrid model: checkpoint modes with and without offload (I-6)
 
-Qwen3.5-4B, CPU, Release build, `hybrid_checkpoint_workload.py`. Each workload gets its own store, and with
-`--restart` every batch of requests runs on a new pipeline. The device cache always starts empty, so a request only
-reuses what the earlier pipelines wrote to the store. Both runs use `WRITE_THROUGH`; with `ON_EVICT` a cache of 512
-KV blocks never fills, nothing is written, and a restart finds an empty store.
+Qwen3.5-4B, CPU, Release build, `hybrid_checkpoint_workload.py`, one run per configuration. A KV block is 32 tokens
+(584 KiB); a linear-attention (LA) state is 51 MiB. Six configurations: three checkpoint modes, each without and with
+offload.
 
-| Workload | Requests after the first | Ideal reuse | A: `INTERVAL` ×4 hit | C: `MESSAGE_BOUNDARY` hit | A wall | C wall |
-|---|---:|---:|---:|---:|---:|---:|
-| `chat_template_thinking` | 3 | 1641 | 1536 | 1568 | 33.9 s | 34.4 s |
-| `agent_tool_loop` | 3 | 2887 | 2688 | 2848 | 41.1 s | 40.4 s |
-| `shared_system_prompt` | 4 | 2900 | 2560 | 2816 | 31.1 s | 29.5 s |
-| `branch_conversation` | 5 | 3224 | 2816 | 3136 | 46.5 s | 43.1 s |
-| Total | 15 | 10652 | 9600 (90%) | 10368 (97%) | 152.6 s | 147.4 s |
-| LA pool peak | | | 128 rows, 6.4 GiB | 6 rows, 306 MiB | | |
+| Mode | Where it saves the LA state |
+|---|---|
+| default `INTERVAL` | every 2880 tokens (automatic `cache_interval_multiplier` 90 for this model) |
+| `INTERVAL` ×4 | every 128 tokens (`cache_interval_multiplier=4`) |
+| `MESSAGE_BOUNDARY` | end of the system prompt, end of the last message, end of the request, rounded down to a KV block |
 
-- **C restores across a restart what device-only `MESSAGE_BOUNDARY` restores without one.** `agent_tool_loop` hits
-  672 / 960 / 1216 in both, and the generated tokens are equal too (below).
-- **A needs `cache_interval_multiplier=4` to restore anything.** The automatic interval for Qwen3.5-4B is 2880 tokens,
-  longer than every prompt here: a first run of A with the default restored 0 tokens on every request, as #4680's table
-  shows at 2k tokens for Qwen3.5-9B. With ×4 (128 tokens) A restores up to 127 tokens less than C, and holds 21× more
-  LA memory, since the interval saves a state every 128 tokens of every sequence.
-- Wall time is close: the prefill saved by C's extra 768 tokens is about 3% of the run on this CPU.
+Offload only matters when the device loses a prefix, so the configurations run in two scenarios:
 
-**Correctness.** `--check` compares the generated tokens with a pipeline without prefix caching. C (store, restart) and
-device-only `MESSAGE_BOUNDARY` (no offload, no restart) diverge on the same three requests at the same token
-(`agent_tool_loop` step 2 at token 18, step 3 at token 5, `branch_conversation` branch 2 at token 20), and match on the
-other seven. A state read back from the store gives the same output as the one kept in device memory. The divergences
-come from prefix caching itself (a restored prefix is computed in other chunks than a full prefill) and exist on the POC
-branch.
+- **Memory pressure** (6.1): more contexts than the device cache holds. Offload writes what is evicted (`ON_EVICT`, the
+  default) and reads it back.
+- **Restart** (6.2): the pipeline is replaced before every batch of requests, so the device cache starts empty.
+  Offload writes every block (`WRITE_THROUGH`; with `ON_EVICT` a cache that never fills writes nothing and a restart
+  finds an empty store). The configurations without offload keep one pipeline: they show what the same mode reaches
+  on a server that never restarts.
+
+`summarize_hybrid_runs.py` draws the time to first token per agent step, the prompt tokens computed and reused, and
+the device cache next to the store traffic (`PipelineMetrics.offload_*`).
+
+### 6.1 Memory pressure: 5 interleaved agent sessions
+
+`interleaved_agents`: five coding-agent sessions share the system prompt and the tools and each has its own task. They
+are served round-robin, step 1 of every session, then step 2, up to step 4; each step adds a tool response of 200
+words. The device holds 96 KV blocks (3072 tokens, about two contexts) and 16 LA states for every mode, 871 MiB in
+total. `INTERVAL` ×4 needs about 12 LA states for one 1.5k-token context, so with 8 states a request didn't fit.
+
+![Memory pressure](hybrid_pressure.png)
+
+| Config | Prompt tokens computed | Reused (of ideal) | Mean TTFT | Wall | Device cache | Store writes KV / LA | Store reads KV / LA | Written | Read |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default interval | 21052 | 0 (0%) | 9.99 s | 283 s | 871 MiB | 0 / 0 | 0 / 0 | 0 MiB | 0 MiB |
+| default interval + offload | 21052 | 0 (0%) | 9.99 s | 283 s | 871 MiB | 145 / 5 | 185 / 0 | 338 MiB | 106 MiB |
+| interval x4 | 11068 | 9984 (60%) | 5.21 s | 187 s | 871 MiB | 0 / 0 | 0 / 0 | 0 MiB | 0 MiB |
+| interval x4 + offload | 5564 | 15488 (94%) | 2.71 s | 138 s | 871 MiB | 136 / 48 | 154 / 13 | 2526 MiB | 751 MiB |
+| MESSAGE_BOUNDARY | 10204 | 10848 (66%) | 4.83 s | 180 s | 871 MiB | 0 / 0 | 0 / 0 | 0 MiB | 0 MiB |
+| MESSAGE_BOUNDARY + offload | 4764 | 16288 (99%) | 2.28 s | 129 s | 871 MiB | 136 / 27 | 150 / 0 | 1455 MiB | 86 MiB |
+
+- **Offload pays off under pressure.** Without it, a session's own context is evicted while the other four run, and from
+  step 3 on only the shared system prompt (512 tokens) is reused: the time to first token grows to 9 s at step 4. With
+  offload it stays at 2.3–3 s, the wall time drops by 26% (×4) and 28% (`MESSAGE_BOUNDARY`).
+- **`MESSAGE_BOUNDARY` + offload is the best configuration**: 99% of the ideal reuse, 0.4 s less time to first token than
+  ×4 + offload, with 42% less data written to the store and 89% less read back. Its LA states fit in device memory
+  (no LA state was read back); only the KV prefix came from the store. ×4 writes and reads 51 MiB states every 128
+  tokens.
+- **Default `INTERVAL` reuses nothing**, with or without offload: no prompt reaches 2880 tokens. With offload it still
+  reads 185 KV blocks back (106 MiB) for nothing, since a hybrid restore needs an LA state under them. The KV warm-up
+  could stop at the latest LA checkpoint the store or the device has.
+
+### 6.2 Restart
+
+The four workloads of the POC report, 512 KV blocks; the LA pool follows from them (`num_linear_attention_blocks` 0):
+6 states for default and `MESSAGE_BOUNDARY`, 128 for ×4.
+
+![Restart](hybrid_restart_summary.png)
+
+| Config | Prompt tokens computed | Reused (of ideal) | Mean TTFT | Wall | Device cache | Store writes KV / LA | Store reads KV / LA | Written | Read |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default interval | 15201 | 0 (0%) | 13.37 s | 231 s | 598 MiB | 0 / 0 | 0 / 0 | 0 MiB | 0 MiB |
+| default interval + offload, restart | 15201 | 0 (0%) | 13.64 s | 253 s | 598 MiB | 163 / 2 | 213 / 0 | 195 MiB | 121 MiB |
+| interval x4 | 5601 | 9600 (90%) | 4.50 s | 127 s | 6820 MiB | 0 / 0 | 0 / 0 | 0 MiB | 0 MiB |
+| interval x4 + offload, restart | 5601 | 9600 (90%) | 4.88 s | 151 s | 6820 MiB | 163 / 34 | 213 / 10 | 1827 MiB | 631 MiB |
+| MESSAGE_BOUNDARY | 4833 | 10368 (97%) | 3.86 s | 122 s | 598 MiB | 0 / 0 | 0 / 0 | 0 MiB | 0 MiB |
+| MESSAGE_BOUNDARY + offload, restart | 4833 | 10368 (97%) | 4.16 s | 147 s | 598 MiB | 163 / 4 | 213 / 10 | 297 MiB | 631 MiB |
+
+The time-to-first-token panel shows `agent_tool_loop`, the only workload with agent steps.
+
+- **With offload, a restart keeps all of the reuse.** Each mode restores after a restart exactly the tokens it restores
+  on a pipeline that keeps running. The restart costs 20–25 s of wall time over 15 new pipelines (compile and store
+  open), and 0.3–0.4 s of mean time to first token for the reads.
+- **`MESSAGE_BOUNDARY` reuses 8% more than ×4 with 11× less device memory** (598 MiB against 6.8 GiB), since ×4 keeps a
+  51 MiB state every 128 tokens of every sequence.
+- Default `INTERVAL` again reuses nothing.
+
+![INTERVAL x4 vs MESSAGE_BOUNDARY across restarts, per request](hybrid_restart.png)
+
+Each bar is a request's prompt: green is restored from the store, hatched orange was computed by an earlier request
+but computed again because no LA state was saved there, blue is new. ×4 saves the state at every dashed line (128
+tokens). `MESSAGE_BOUNDARY` saves it at the triangles: the end of the system prompt and the end of the last message,
+rounded down to a KV block. The green of a request ends at the last triangle of the request before it: that state was
+written to the store, and the new pipeline read it back. ×4 stops at the dashed line before that point.
+
+### 6.3 Correctness
+
+`--check` compares the generated tokens with a pipeline without prefix caching (run on `agent_tool_loop` and
+`branch_conversation`). `MESSAGE_BOUNDARY` + offload with restarts and device-only `MESSAGE_BOUNDARY` diverge on the
+same three requests at the same token (`agent_tool_loop` step 2 at token 18, step 3 at token 5, `branch_conversation`
+branch 2 at token 20), and match on the other seven. A state read back from the store gives the same output as the one
+kept in device memory. The divergences come from prefix caching itself (a restored prefix is computed in other chunks
+than a full prefill) and exist on the POC branch.
+
+### 6.4 Caveats
+
+- One run per configuration. The runs without reuse (default) are within 1% of each other; differences of a few
+  percent elsewhere are within noise.
+- With restarts, the store writes are undercounted: a pipeline's counters are read before it closes, and the writes it
+  still had queued complete afterwards. That is why the restart rows read more than they wrote.
+- `INTERVAL` ×4 needs an LA pool that holds a whole context at 128-token steps; with 8 states for 1.5k-token prompts a
+  request didn't fit (6.1). `MESSAGE_BOUNDARY` needs one state per message boundary.
 
 ## Not covered
 
@@ -254,7 +327,8 @@ branch.
   more: compare it with care.
 - A restart in the TinyLlama scenarios; section 6 restarts in one process (a new pipeline on the same store), not
   across processes.
-- A hybrid workload under device pressure (`ON_EVICT` writes on eviction and reclaim, covered by unit tests only).
+- Hybrid pressure with fewer LA states than sessions need for `MESSAGE_BOUNDARY` (LA states read back from the store);
+  the hooks for that path are covered by unit tests only.
 
 ## Reproduce
 
@@ -286,13 +360,25 @@ python $T/visualize_scheduler_trace.py /tmp/retention.0.jsonl /tmp/retention.2.j
 
 The images are 1500 px wide, 256-color PNG.
 
-Section 6 (Release build; drop `--restart` and the offload options for device-only, add `--check` to compare tokens):
+Section 6, Release build. Each mode is `--mode INTERVAL` (default), `--mode INTERVAL --multiplier 4` or
+`--mode MESSAGE_BOUNDARY`; add `--check` to compare the tokens with a run without prefix caching. Shown for
+`MESSAGE_BOUNDARY`:
 
 ```sh
 Q=<Qwen3.5-4B OpenVINO dir>
+export PYTHONPATH=build-release
+H="python $T/hybrid_checkpoint_workload.py --model $Q --mode MESSAGE_BOUNDARY"
+# 6.1 memory pressure, without and with offload
+$H --workloads interleaved_agents --num-kv-blocks 96 --num-la-blocks 16 --out p_mb.json --label MESSAGE_BOUNDARY
+$H --workloads interleaved_agents --num-kv-blocks 96 --num-la-blocks 16 --offload-dir /tmp/store_p_mb \
+    --out p_mb_offload.json --label "MESSAGE_BOUNDARY + offload"
+# 6.2 one pipeline, then offload with a restart before every batch
 W="agent_tool_loop chat_template_thinking shared_system_prompt branch_conversation"
-PYTHONPATH=build-release python $T/hybrid_checkpoint_workload.py --model $Q --mode INTERVAL --multiplier 4 \
-    --offload-dir /tmp/store_interval --offload-write-through --restart --workloads $W --out a.json --label A
-PYTHONPATH=build-release python $T/hybrid_checkpoint_workload.py --model $Q --mode MESSAGE_BOUNDARY \
-    --offload-dir /tmp/store_mb --offload-write-through --restart --workloads $W --out c.json --label C
+$H --workloads $W --out r_mb.json --label MESSAGE_BOUNDARY
+$H --workloads $W --offload-dir /tmp/store_r_mb --offload-write-through --restart --out r_mb_offload.json \
+    --label "MESSAGE_BOUNDARY + offload, restart"
+# figures: list the six JSON files of a scenario
+python $T/summarize_hybrid_runs.py p_default.json p_default_offload.json p_x4.json p_x4_offload.json p_mb.json \
+    p_mb_offload.json -o hybrid_pressure.png
+python $T/visualize_hybrid_checkpoints.py r_x4_offload.json r_mb_offload.json --workloads $W -o hybrid_restart.png
 ```

@@ -68,7 +68,17 @@ class Runner:
         self.restart = restart
         self.pipe = ov_genai.ContinuousBatchingPipeline(str(model_dir), scheduler, "CPU")
         self.num_runs = 0
-        self.la_peak_pool_blocks = 0
+        # Peaks over every pipeline of the run, offload counters summed over them.
+        self.stats = {
+            "la_peak_pool_blocks": 0,
+            "max_cache_usage": 0.0,
+            "max_cache_size_in_bytes": 0,
+            "offload_kv_blocks_stored": 0,
+            "offload_kv_blocks_loaded": 0,
+            "offload_la_blocks_stored": 0,
+            "offload_la_blocks_loaded": 0,
+            "offload_blocks_dropped": 0,
+        }
         self.reference = None
         if check:
             ref = ov_genai.SchedulerConfig()
@@ -98,10 +108,26 @@ class Runner:
             best = max(best, i)
         return best
 
+    def collect_metrics(self):
+        """Adds the metrics of the current pipeline to self.stats; call once per pipeline, before it is replaced."""
+        m = self.pipe.get_metrics()
+        s = self.stats
+        s["la_peak_pool_blocks"] = max(s["la_peak_pool_blocks"], m.la_peak_pool_blocks)
+        s["max_cache_usage"] = max(s["max_cache_usage"], m.max_cache_usage)
+        s["max_cache_size_in_bytes"] = max(s["max_cache_size_in_bytes"], m.cache_size_in_bytes)
+        for key in (
+            "offload_kv_blocks_stored",
+            "offload_kv_blocks_loaded",
+            "offload_la_blocks_stored",
+            "offload_la_blocks_loaded",
+            "offload_blocks_dropped",
+        ):
+            s[key] += getattr(m, key)
+
     def run(self, prompts: list[str]):
         """Runs prompts concurrently. Returns (prompt_ids, generated_ids, hit, ideal) per prompt."""
         if self.restart and self.num_runs > 0:
-            self.la_peak_pool_blocks = max(self.la_peak_pool_blocks, self.pipe.get_metrics().la_peak_pool_blocks)
+            self.collect_metrics()
             # Closes the store of the old pipeline before the new one opens it.
             del self.pipe
             gc.collect()
@@ -238,6 +264,35 @@ def branch_conversation(r: Runner, n: int, records: list):
         records.append(RequestRecord(name, f"branch {i + 1}", len(p_ids), hit, ideal, len(gen), r.boundaries(m)))
 
 
+def interleaved_agents(r: Runner, sessions: int, steps: int, records: list):
+    """Coding-agent sessions served round-robin: step s of every session, then step s + 1. They share the system prompt
+    and the tools; each has its own task. With a device cache that holds fewer contexts than there are sessions, a
+    session's context is evicted while the others run (memory pressure)."""
+    name = "interleaved_agents"
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            },
+        }
+    ]
+    system = {"role": "system", "content": text(1, 250)}
+    histories = [[system, {"role": "user", "content": text(100 + i, 120)}] for i in range(sessions)]
+    for s in range(steps):
+        for i, messages in enumerate(histories):
+            prompt = r.render(messages, enable_thinking=False, tools=tools)
+            bnd = r.boundaries(messages, enable_thinking=False, tools=tools)
+            ((p_ids, gen, hit, ideal),) = r.run([prompt])
+            records.append(RequestRecord(name, f"s{i + 1} step {s + 1}", len(p_ids), hit, ideal, len(gen), bnd))
+            messages += [
+                {"role": "assistant", "content": r.tok.decode(gen)},
+                {"role": "tool", "content": text(200 + 10 * i + s, 200)},
+            ]
+
+
 WORKLOADS = {
     "chat_append_generated": lambda r, a, rec: chat_exact(r, a.turns, rec),
     "chat_template_thinking": lambda r, a, rec: chat_template(r, a.turns, rec, True),
@@ -245,6 +300,7 @@ WORKLOADS = {
     "agent_tool_loop": lambda r, a, rec: agent_tool_loop(r, a.turns, rec),
     "shared_system_prompt": lambda r, a, rec: shared_system_prompt(r, 4, rec),
     "branch_conversation": lambda r, a, rec: branch_conversation(r, 3, rec),
+    "interleaved_agents": lambda r, a, rec: interleaved_agents(r, a.sessions, a.turns, rec),
 }
 
 
@@ -261,12 +317,19 @@ def main():
         help="SchedulerConfig.linear_attention_checkpoint_mode",
     )
     ap.add_argument("--turns", type=int, default=4)
+    ap.add_argument("--sessions", type=int, default=5, help="agent sessions of interleaved_agents")
     ap.add_argument("--max-new-tokens", type=int, default=48)
     ap.add_argument("--check", action="store_true", help="compare generated tokens with prefix caching disabled")
     ap.add_argument("--scale", type=float, default=1.0, help="multiplies message lengths")
     ap.add_argument("--no-prefix-caching", action="store_true")
     ap.add_argument("--workloads", nargs="*")
     ap.add_argument("--num-kv-blocks", type=int, default=512)
+    ap.add_argument(
+        "--num-la-blocks",
+        type=int,
+        default=0,
+        help="SchedulerConfig.num_linear_attention_blocks; 0 derives it from the KV blocks and the checkpoint interval",
+    )
     ap.add_argument(
         "--offload-dir",
         type=Path,
@@ -288,7 +351,7 @@ def main():
     SCALE = args.scale
 
     records: list[RequestRecord] = []
-    la_peak_pool_blocks = {}
+    workload_stats = {}
     for name, fn in WORKLOADS.items():
         if args.workloads and name not in args.workloads:
             continue
@@ -296,6 +359,7 @@ def main():
         s = ov_genai.SchedulerConfig()
         s.enable_prefix_caching = not args.no_prefix_caching
         s.num_kv_blocks = args.num_kv_blocks
+        s.num_linear_attention_blocks = args.num_la_blocks
         s.max_num_batched_tokens = 256
         s.dynamic_split_fuse = True
         s.max_num_seqs = 8
@@ -322,8 +386,10 @@ def main():
             rec.first_mismatch = mismatch
         for rec, ttft in zip(records[first:], runner.ttfts):
             rec.ttft_ms = ttft
-        la_peak_pool_blocks[name] = max(runner.la_peak_pool_blocks, runner.pipe.get_metrics().la_peak_pool_blocks)
-        print(f"{name}: {time.perf_counter() - t0:.1f}s")
+        runner.collect_metrics()
+        wall = time.perf_counter() - t0
+        workload_stats[name] = {"wall_s": round(wall, 1), **runner.stats}
+        print(f"{name}: {wall:.1f}s {runner.stats}")
 
     # In MESSAGE_BOUNDARY mode the multiplier sizes the LA block pool, not the checkpoint positions.
     interval = KV_BLOCK_SIZE * args.multiplier if args.multiplier and args.mode == "INTERVAL" else None
@@ -331,8 +397,10 @@ def main():
         json.dumps(
             {
                 "label": args.label,
+                "mode": None if args.no_prefix_caching else args.mode,
                 "interval": interval,
-                "la_peak_pool_blocks": la_peak_pool_blocks,
+                "la_peak_pool_blocks": {n: st["la_peak_pool_blocks"] for n, st in workload_stats.items()},
+                "workload_stats": workload_stats,
                 "records": [asdict(r) for r in records],
             },
             indent=1,
@@ -343,7 +411,8 @@ def main():
             f"{rec.workload:28s} {rec.label:12s} prompt={rec.prompt_len:5d} hit={rec.hit:5d} ideal={rec.ideal:5d}"
             f" match={rec.matches_reference}/{rec.first_mismatch} ttft={rec.ttft_ms:7.1f}ms"
         )
-    print("LA peak pool rows:", la_peak_pool_blocks)
+    for name, stats in workload_stats.items():
+        print(name, stats)
 
 
 if __name__ == "__main__":
