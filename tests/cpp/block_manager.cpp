@@ -2323,3 +2323,35 @@ TEST(TestBlockManager, OffloadObserverSeesOnlyOverwrittenBlocksWhoseTokensAreCom
     EXPECT_EQ(observer.hashes.front(), released->get_hash(block_size, block_size));
     block_manager.free_sequence(next_group->get_running_sequences().front()->get_id());
 }
+
+TEST(TestBlockManager, OffloadObserverReceivesTheTailOfTheLeastRecentlyReleasedChain) {
+    struct RecordingObserver : ov::genai::IOverwrittenBlockObserver {
+        std::vector<size_t> hashes;
+        void on_blocks_overwritten(size_t hash, const ov::genai::BlocksPerLayer&) override {
+            hashes.push_back(hash);
+        }
+    } observer;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(4, true, block_size);
+    block_manager.set_overwritten_block_observer(&observer);
+
+    const auto prefill = [&](const std::vector<int64_t>& tokens, uint64_t request_id) {
+        auto group = create_sequence_group(tokens, request_id);
+        group->schedule_tokens(tokens.size());
+        block_manager.append_slots(group);
+        group->finish_iteration();
+        return group;
+    };
+    const auto a = prefill(token_range(0, 8), 80);
+    const auto b = prefill(token_range(100, 8), 81);
+    const auto b_sequence = b->get_running_sequences().front();
+    block_manager.free_sequence(b_sequence->get_id());
+    block_manager.free_sequence(a->get_running_sequences().front()->get_id());
+
+    const auto next = prefill(token_range(200, 4), 82);
+
+    // b was released first and is released last block first, so the store gets the end of its chain.
+    ASSERT_EQ(observer.hashes.size(), 1);
+    EXPECT_EQ(observer.hashes.front(), b_sequence->get_hash(2 * block_size, block_size));
+    block_manager.free_sequence(next->get_running_sequences().front()->get_id());
+}
