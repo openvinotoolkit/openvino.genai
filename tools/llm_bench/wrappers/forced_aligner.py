@@ -33,6 +33,9 @@ def import_qwen_asr_aligner():
     return Qwen3ForcedAligner, Qwen3ForceAlignProcessor
 
 
+# Keep in sync with tools/who_what_benchmark/whowhatbench/speech_recognition_model_wrappers/forced_aligner_wrappers.py:
+# llm_bench and WWB are installed separately, so the Optimum adapter below is duplicated there. Both copies are pinned
+# by a call-sequence test (test_optimum_thinker_prefill_call_sequence).
 # The Optimum backend runs the split export through optimum-intel internals of _OVModelForQwen3ASR and duck-types the
 # PyTorch model that qwen_asr.Qwen3ForcedAligner.align() calls. Checked with optimum-intel 2.3.0 and qwen-asr 0.0.6.
 OPTIMUM_SPLIT_EXPORT_METHODS = ("_process_audio_inputs", "_merge_audio_embeddings", "_get_prefill_positions")

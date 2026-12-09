@@ -76,7 +76,7 @@ class ForcedAlignmentEvaluator(BaseEvaluator):
             predictions = self._generate_data(model_or_data)
         if self.num_samples is not None:
             predictions = predictions.iloc[: self.num_samples]
-        elif len(self.gt_data) != len(predictions):
+        if len(self.gt_data) != len(predictions):
             raise ValueError(
                 f"Ground truth ({len(self.gt_data)} rows) and predictions ({len(predictions)} rows) differ in length"
             )

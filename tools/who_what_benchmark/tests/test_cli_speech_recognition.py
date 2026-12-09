@@ -188,8 +188,10 @@ def test_forced_alignment(tmp_path, forced_alignment_dataset, forced_alignment_g
     common = _forced_alignment_args(forced_alignment_ground_truth, forced_alignment_dataset)
 
     model_path = convert_model(FORCED_ALIGNER_MODEL)
+    # Pin f32 compute: CPUs with bf16 support would otherwise default to bf16 and perturb the logits.
+    f32 = ["--ov-config", '{"INFERENCE_PRECISION_HINT": "f32"}']
     similarity = _get_alignment_similarity(
-        run_wwb(["--target-model", model_path, *common, *backend, "--output", tmp_path])
+        run_wwb(["--target-model", model_path, *common, *backend, *f32, "--output", tmp_path])
     )
     reproduced = _get_alignment_similarity(run_wwb(["--target-data", tmp_path / "target.csv", *common]))
 

@@ -14,6 +14,10 @@ from whowhatbench.whowhat_metrics import AlignmentSimilarity, TranscriptSimilari
 from whowhatbench.forced_alignment_evaluator import ForcedAlignmentEvaluator, format_alignment
 from whowhatbench.utils import to_mono_16k
 from whowhatbench.speech_recognition_evaluator import SpeechRecognitionEvaluator
+from whowhatbench.speech_recognition_model_wrappers.forced_aligner_wrappers import (
+    _OptimumThinker as OptimumThinker,
+    check_optimum_split_export,
+)
 from whowhatbench.speech_recognition_model_wrappers.model_wrappers import (
     ASRGenAITranscriber,
     ASRGenAIPipelineTranscriber,
@@ -395,6 +399,19 @@ def test_forced_alignment_evaluator_passes_transcript_and_language(tmp_path):
     assert aggregate["similarity"][0] == 1.0
 
 
+def test_forced_alignment_score_rejects_different_length_with_num_samples(tmp_path):
+    def write(name, rows):
+        path = tmp_path / name
+        alignment = format_alignment([("hello", 0.0, 0.4)])
+        pd.DataFrame({"prompts": rows, "answers": [alignment] * len(rows)}).to_csv(path, index=False)
+        return str(path)
+
+    # Ground truth was collected with fewer samples than --num-samples requests from the target.
+    evaluator = ForcedAlignmentEvaluator(gt_data=write("gt.csv", ["a"]), num_samples=2)
+    with pytest.raises(ValueError, match=r"Ground truth \(1 rows\) and predictions \(2 rows\) differ in length"):
+        evaluator.score(write("target.csv", ["a", "b", "c"]))
+
+
 def test_forced_alignment_score_rejects_transcript_mismatch(tmp_path):
     def write(name, transcript):
         path = tmp_path / name
@@ -405,3 +422,49 @@ def test_forced_alignment_score_rejects_transcript_mismatch(tmp_path):
     evaluator = ForcedAlignmentEvaluator(gt_data=write("gt.csv", "hello"))
     with pytest.raises(ValueError, match=r"transcripts do not match for audio ids: \['a'\]"):
         evaluator.score(write("target.csv", "hello world"))
+
+
+def _split_export_model():
+    model = Mock()
+    model.language_model.embed_tokens.return_value = torch.zeros(1, 3, 4)
+    model._process_audio_inputs.return_value = ("audio_features", "audio_lens")
+    model._merge_audio_embeddings.return_value = "merged_embeddings"
+    model._get_prefill_positions.return_value = ("positions", "rope_deltas")
+    model.forward.return_value = "logits_output"
+    return model
+
+
+def test_optimum_thinker_prefill_call_sequence():
+    model = _split_export_model()
+    input_ids = torch.tensor([[1, 2, 3]])
+    attention_mask = torch.ones_like(input_ids)
+
+    output = OptimumThinker(model)(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        input_features="features",
+        feature_attention_mask="feature_mask",
+        ignored_processor_output=None,
+    )
+
+    assert output == "logits_output"
+    model.language_model.embed_tokens.assert_called_once_with(input_ids)
+    model._process_audio_inputs.assert_called_once_with("features", "feature_mask")
+    merge_args = model._merge_audio_embeddings.call_args.args
+    assert merge_args[0] is input_ids
+    assert merge_args[2:] == ("audio_features", "audio_lens")
+    model._get_prefill_positions.assert_called_once_with(attention_mask)
+    model.forward.assert_called_once_with(
+        inputs_embeds="merged_embeddings", attention_mask=attention_mask, position_ids="positions"
+    )
+
+
+def test_check_optimum_split_export_requires_split_export_and_private_methods():
+    with pytest.raises(ValueError, match=r"requires the split export.*optimum-intel>=2.3.0"):
+        check_optimum_split_export(types.SimpleNamespace())
+
+    incomplete = types.SimpleNamespace(audio_encoder=object(), _process_audio_inputs=lambda: None)
+    with pytest.raises(ValueError, match=r"lacks _merge_audio_embeddings, _get_prefill_positions"):
+        check_optimum_split_export(incomplete)
+
+    check_optimum_split_export(_split_export_model())
