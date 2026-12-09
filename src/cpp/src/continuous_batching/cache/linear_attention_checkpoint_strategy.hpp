@@ -90,7 +90,8 @@ public:
                                                              const BlocksPerLayer& rows,
                                                              size_t logical_start) = 0;
     virtual void complete_step(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) = 0;
-    virtual void free_sequence(uint64_t) {}
+    /// @param retention The retention hint of a request that finished (GenerationConfig::cache_retention), or nothing.
+    virtual void free_sequence(uint64_t, const std::optional<CacheRetentionConfig>&) {}
     virtual void abort_sequence(uint64_t) {}
     virtual void clear() {}
 
@@ -327,8 +328,8 @@ public:
         m_cache.complete_step(sequence, processed_after);
     }
 
-    void free_sequence(uint64_t seq_id) override {
-        m_cache.free_sequence(seq_id);
+    void free_sequence(uint64_t seq_id, const std::optional<CacheRetentionConfig>& retention) override {
+        m_cache.free_sequence(seq_id, /*publish_end=*/true, retention);
     }
 
     void abort_sequence(uint64_t seq_id) override {

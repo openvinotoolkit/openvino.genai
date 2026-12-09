@@ -515,7 +515,7 @@ public:
             }
         }
         if (m_linear_attention_checkpoints) {
-            m_linear_attention_checkpoints->free_sequence(seq_id);
+            m_linear_attention_checkpoints->free_sequence(seq_id, retention);
         }
     }
 

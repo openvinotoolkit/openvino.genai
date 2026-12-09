@@ -131,6 +131,8 @@ class LinearAttentionCheckpointCache final : public IBlockReclaimer {
         CacheBlock::Ptr end_row;
         size_t end_position = 0;
         uint64_t end_hash = 0;
+        // Saved states the sequence restored from or saved; they get its retention hold when it finishes.
+        std::vector<uint64_t> saved_hashes;
     };
 
 public:
@@ -170,6 +172,7 @@ public:
             auto& state = m_owner.m_sequences.at(m_seq_id);
             saved.row->increment();
             state.read_row = saved.row;
+            state.saved_hashes.push_back(m_hash);
             m_applied = true;
         }
 
@@ -310,6 +313,7 @@ public:
         auto& checkpoints = state.prompt_checkpoints;
         if (!checkpoints.empty() && checkpoints.front() == processed_after) {
             save(hash, processed_after, pending.block);
+            state.saved_hashes.push_back(hash);
             checkpoints.erase(checkpoints.begin());
         }
         if (processed_after % m_block_size == 0) {
@@ -324,8 +328,14 @@ public:
         state.pending_write.reset();
     }
 
-    /// Saves the end checkpoint of @p seq_id and drops its rows; called when the sequence is freed.
-    void free_sequence(uint64_t seq_id, bool publish_end = true) {
+    /**
+     * Saves the end checkpoint of @p seq_id and drops its rows; called when the sequence is freed. With @p retention
+     * (GenerationConfig::cache_retention of a finished request), the saved states the sequence restored from or saved
+     * get a hold, as its KV blocks do.
+     */
+    void free_sequence(uint64_t seq_id,
+                       bool publish_end = true,
+                       const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
         std::lock_guard<std::mutex> lock(m_rows.m_cached_blocks_map_mutex);
         const auto it = m_sequences.find(seq_id);
         if (it == m_sequences.end()) {
@@ -334,6 +344,19 @@ public:
         SequenceState& state = it->second;
         if (publish_end && state.end_row) {
             save(state.end_hash, state.end_position, state.end_row);
+            state.saved_hashes.push_back(state.end_hash);
+        }
+        if (retention) {
+            const auto now = std::chrono::steady_clock::now();
+            std::optional<BlockRetention::TimePoint> expiry;
+            if (retention->ttl) {
+                expiry = now + *retention->ttl;
+            }
+            for (const uint64_t hash : state.saved_hashes) {
+                if (const auto saved = m_saved.find(hash); saved != m_saved.end()) {
+                    saved->second.retention.add(retention->priority, expiry, now);
+                }
+            }
         }
         release_sequence_state(state);
         m_sequences.erase(it);
@@ -364,22 +387,45 @@ private:
     }
 
     CacheBlock::Ptr take_reclaimable_block() override {
-        for (const auto& [use, hash] : m_lru) {
-            const auto saved = m_saved.find(hash);
-            if (saved->second.row->get_references_count() == 1) {
-                CacheBlock::Ptr row = saved->second.row;
-                forget(saved);
-                return row;
-            }
+        const auto saved = next_victim([](const SavedState& state) {
+            return state.row->get_references_count() == 1;
+        });
+        if (saved == m_saved.end()) {
+            return nullptr;
         }
-        return nullptr;
+        CacheBlock::Ptr row = saved->second.row;
+        forget(saved);
+        return row;
     }
 
     struct SavedState {
         CacheBlock::Ptr row;
         size_t position = 0;
         uint64_t last_use = 0;
+        BlockRetention retention;
     };
+
+    /// @return Among the saved states @p eligible accepts, the one eviction takes first: the lowest retention priority,
+    /// then the least recently used, the order is_evicted_before() gives KV blocks. m_saved.end() when there is none.
+    template <typename Eligible>
+    std::map<uint64_t, SavedState>::iterator next_victim(Eligible eligible) {
+        const auto now = std::chrono::steady_clock::now();
+        auto victim = m_saved.end();
+        int64_t victim_priority = 0;
+        // In least recently used order, so the first state of the lowest priority wins.
+        for (const auto& [use, hash] : m_lru) {
+            const auto saved = m_saved.find(hash);
+            if (!eligible(saved->second)) {
+                continue;
+            }
+            const int64_t priority = saved->second.retention.get_priority(now);
+            if (victim == m_saved.end() || priority < victim_priority) {
+                victim = saved;
+                victim_priority = priority;
+            }
+        }
+        return victim;
+    }
 
     void release(CacheBlock::Ptr& row) {
         if (row) {
@@ -439,12 +485,14 @@ private:
         m_saved.erase(saved);
     }
 
-    /// Evicts the least recently used saved state. @return Whether there was one.
+    /// Evicts the saved state next_victim() picks. @return Whether there was one.
     bool evict_one() {
-        if (m_lru.empty()) {
+        const auto saved = next_victim([](const SavedState&) {
+            return true;
+        });
+        if (saved == m_saved.end()) {
             return false;
         }
-        const auto saved = m_saved.find(m_lru.begin()->second);
         CacheBlock::Ptr row = saved->second.row;
         release(row);
         forget(saved);

@@ -3,7 +3,9 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <numeric>
+#include <thread>
 
 #include "continuous_batching/cache/linear_attention_checkpoints.hpp"
 #include "sequence_group.hpp"
@@ -282,4 +284,52 @@ TEST(LinearAttentionCheckpointCache, restore_does_not_pin_the_last_block_needed_
     EXPECT_EQ(rows.get_total_block_count(), 2);
     rows.free_sequence(writer->get_sequences().front()->get_id());
     rows.free_sequence(sequence->get_id());
+}
+
+namespace {
+
+/// Saves the state at token 4 of a request whose prompt starts with @p first, then frees it with @p retention.
+void save_and_finish(BlockManager& rows,
+                     LinearAttentionCheckpointCache& cache,
+                     int64_t first,
+                     uint64_t request_id,
+                     const std::optional<CacheRetentionConfig>& retention) {
+    const auto group = make_group(make_tokens(6, first), request_id);
+    const int live_row = allocate_live_row(rows, group);
+    cache.plan_prompt_checkpoints(group, 0, 0);
+    run_step(cache, group, 6, live_row);
+    cache.free_sequence(group->get_sequences().front()->get_id(), /*publish_end=*/true, retention);
+    rows.free_sequence(group->get_sequences().front()->get_id());
+}
+
+size_t find_saved(LinearAttentionCheckpointCache& cache, int64_t first, uint64_t request_id) {
+    return cache.find(make_group(make_tokens(6, first), request_id)->get_sequences().front(), 5);
+}
+
+}  // namespace
+
+TEST(LinearAttentionCheckpointCache, evicts_lower_retention_priority_before_less_recently_used_states) {
+    BlockManager rows(8, false, 1, 1, 1);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 2, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    save_and_finish(rows, cache, 0, 0, CacheRetentionConfig{10});
+    save_and_finish(rows, cache, 100, 1, CacheRetentionConfig{});
+    // At capacity: the state without a hint goes, although the kept one was used less recently.
+    save_and_finish(rows, cache, 200, 2, std::nullopt);
+
+    EXPECT_EQ(find_saved(cache, 0, 3), 4);
+    EXPECT_EQ(find_saved(cache, 100, 4), 0);
+    EXPECT_EQ(find_saved(cache, 200, 5), 4);
+}
+
+TEST(LinearAttentionCheckpointCache, expired_retention_falls_back_to_least_recently_used_order) {
+    BlockManager rows(8, false, 1, 1, 1);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 2, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    save_and_finish(rows, cache, 0, 0, CacheRetentionConfig{10, std::chrono::milliseconds(1)});
+    save_and_finish(rows, cache, 100, 1, CacheRetentionConfig{});
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    save_and_finish(rows, cache, 200, 2, std::nullopt);
+
+    EXPECT_EQ(find_saved(cache, 0, 3), 0);
+    EXPECT_EQ(find_saved(cache, 100, 4), 4);
+    EXPECT_EQ(find_saved(cache, 200, 5), 4);
 }
