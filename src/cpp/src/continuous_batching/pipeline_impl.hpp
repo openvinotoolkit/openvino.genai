@@ -69,8 +69,8 @@ protected:
 
     std::shared_ptr<ov::genai::CacheRotationCalculator> m_cache_rotation_calculator;
 
-    // With KV cache offload, restores that read the store: a new request's before it is queued, and a released
-    // request's before it resumes. Stopped first in the destructor, since its jobs use the members above.
+    // With KV cache offload, reads a released request's prefix back from the store before it resumes, off the steps.
+    // Stopped first in the destructor, since its jobs use the members above.
     std::unique_ptr<PrefixFetchWorker> m_prefix_fetch_worker;
 
 
@@ -152,9 +152,6 @@ protected:
     void _fail_pipeline(std::exception_ptr error) noexcept;
     void _throw_if_failed() const;
     void _step();
-
-    /// Fetch worker job: restores the prefix of a new request, then queues the request for the next step.
-    void _restore_prefix_and_queue(const SequenceGroup::Ptr& sequence_group) noexcept;
 
     /// Fetch worker job: reads the prefix of a released request back from the store, then lets it resume.
     void _read_resumed_prefix(const SequenceGroup::Ptr& sequence_group, size_t max_processed_tokens) noexcept;

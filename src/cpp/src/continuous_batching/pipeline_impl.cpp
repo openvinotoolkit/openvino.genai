@@ -430,9 +430,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         });
     }
 
-    // Restores that read the offload store run on the worker, off the thread that adds a request and off the steps.
-    // Speculative decoding restores the prefixes of its two models together when it adds a request, so it keeps
-    // restoring there.
+    // A released request reads its prefix back from the store on the worker, off the steps. Speculative decoding
+    // doesn't release requests by priority (priority scheduling rejects it).
     if (normalized_config.cache_offload.has_value() && !is_speculative_decoding_component()) {
         m_prefix_fetch_worker = std::make_unique<PrefixFetchWorker>();
         m_scheduler->enable_store_reads_for_resumed_requests();
@@ -563,15 +562,8 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
     }
-    const auto handle =
-        std::make_shared<GenerationHandleImpl>(sequence_group->get_generation_stream(), sampling_params_copy);
-    if (m_prefix_fetch_worker) {
-        m_prefix_fetch_worker->submit(sampling_params_copy.priority, [this, sequence_group] {
-            _restore_prefix_and_queue(sequence_group);
-        });
-        return handle;
-    }
     // Restoring may read from a slow store, and step() waits for the awaiting-requests lock, so it runs outside it.
+    // It runs here and not on the fetch worker, so a request added right before step() runs in that step.
     initialize_prefix_cache(sequence_group);
     sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
     {
@@ -580,30 +572,7 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
         m_awaiting_requests.push_back(sequence_group);
     }
 
-    return handle;
-}
-
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::_restore_prefix_and_queue(
-    const SequenceGroup::Ptr& sequence_group) noexcept {
-    std::exception_ptr error;
-    try {
-        initialize_prefix_cache(sequence_group);
-        sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
-    } catch (...) {
-        error = std::current_exception();
-    }
-    {
-        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-        // _fail_pipeline() fails and releases the queued requests, and only on the first failure.
-        m_awaiting_requests.push_back(sequence_group);
-        if (m_failure) {
-            sequence_group->fail_generation(m_failure);
-            return;
-        }
-    }
-    if (error) {
-        _fail_pipeline(error);
-    }
+    return std::make_shared<GenerationHandleImpl>(sequence_group->get_generation_stream(), sampling_params_copy);
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_read_resumed_prefix(const SequenceGroup::Ptr& sequence_group,
@@ -647,8 +616,7 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
 bool ContinuousBatchingPipeline::ContinuousBatchingImpl::has_non_finished_requests() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     _throw_if_failed();
-    return !m_awaiting_requests.empty() || !m_requests.empty() ||
-           (m_prefix_fetch_worker && m_prefix_fetch_worker->num_pending() > 0);
+    return !m_awaiting_requests.empty() || !m_requests.empty();
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::discard_awaiting_request(uint64_t request_id) {
@@ -920,20 +888,18 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_commit_linear_attentio
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::step() {
-    bool nothing_to_run = false;
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
-        nothing_to_run = m_awaiting_requests.empty() && m_requests.empty();
     }
-    // The only requests are still having their prefix read from the store: wait for one instead of running empty
-    // steps. Outside the execution lock, which the read needs. m_requests changes only in steps of this thread.
+    // The only requests have their prefix read from the store before they resume: wait for one instead of running
+    // empty steps. Outside the execution lock, which the read needs. m_requests changes only in steps of this thread.
     const bool all_reading_store =
         m_prefix_fetch_worker && !m_requests.empty() &&
         std::all_of(m_requests.begin(), m_requests.end(), [this](const SequenceGroup::Ptr& request) {
             return m_scheduler->waits_for_store_read(request);
         });
-    if ((nothing_to_run || all_reading_store) && m_prefix_fetch_worker) {
+    if (all_reading_store) {
         m_prefix_fetch_worker->wait_for_progress(std::chrono::milliseconds(10));
     }
     // A warm-up that waits to write the device cache goes first: it holds the lock for a block copy, while the steps of
@@ -1967,22 +1933,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
 }
 
 std::vector<SequenceGroup::Ptr> ContinuousBatchingPipeline::ContinuousBatchingImpl::get_awaiting_requests() {
-    // With offload the fetch worker restores the added requests and then queues them; wait for that. The caller holds
-    // no lock the worker needs.
-    if (m_prefix_fetch_worker) {
-        while (m_prefix_fetch_worker->num_pending() > 0) {
-            m_prefix_fetch_worker->wait_for_progress(std::chrono::milliseconds(10));
-        }
-    }
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     _throw_if_failed();
-    std::vector<SequenceGroup::Ptr> requests = m_awaiting_requests;
-    // The worker queues higher priorities first; callers index the requests by request id, in the order they added them.
-    if (m_prefix_fetch_worker) {
-        std::stable_sort(requests.begin(), requests.end(), [](const SequenceGroup::Ptr& lhs, const SequenceGroup::Ptr& rhs) {
-            return lhs->get_request_id() < rhs->get_request_id();
-        });
-    }
-    return requests;
+    return m_awaiting_requests;
 }
 }  // namespace ov::genai

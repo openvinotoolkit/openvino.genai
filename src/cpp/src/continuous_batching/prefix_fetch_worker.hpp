@@ -15,10 +15,10 @@
 namespace ov::genai {
 
 /**
- * Runs the prefix restores that read the KV cache offload store (SchedulerConfig::cache_offload) on a thread of its
- * own, so neither the thread that adds a request nor a pipeline step waits for the store. Jobs run one at a time,
- * highest request priority first and in submission order within a priority; a prefix that several queued requests
- * share is therefore read once, and the later jobs find it in device memory.
+ * Runs the prefix reads from the KV cache offload store (SchedulerConfig::cache_offload) that a pipeline step must not
+ * wait for: those of requests released by priority scheduling, before they resume. Jobs run one at a time, highest
+ * request priority first and in submission order within a priority; a prefix that several queued requests share is
+ * therefore read once, and the later jobs find it in device memory.
  *
  * A job must not throw: it reports its failure to the pipeline itself.
  */
