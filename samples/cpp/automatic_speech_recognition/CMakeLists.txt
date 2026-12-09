@@ -28,6 +28,7 @@ endif()
 foreach(sample IN ITEMS
     automatic_speech_recognition
     forced_aligner_timestamps_generation
+    asr_streaming
 )
     add_executable(${sample} ${sample}.cpp ../speech_generation/audio_utils.cpp)
     target_link_libraries(${sample} PRIVATE openvino::genai)

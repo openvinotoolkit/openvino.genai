@@ -252,3 +252,71 @@ Example output:
 ```
 
 You can use FFmpeg to convert an existing recording.
+
+## Streaming input audio
+
+[`asr_streaming.cpp`](asr_streaming.cpp) transcribes audio while it is being spoken with `ov::genai::ASRStreamingSession` (Qwen3-ASR). The WAV file is fed at real-time speed, as a live microphone would deliver it:
+
+```c++
+ov::genai::ASRStreamingSession session(pipeline, streaming_config);
+for (const auto& piece : audio_pieces) {
+    session.push(piece);                 // only buffers audio
+    while (auto result = session.read())  // runs inference once a full chunk is buffered
+        print(*result);
+}
+session.end();                           // close input
+while (auto result = session.read())      // remaining audio; the last result has is_final == true
+    print(*result);
+```
+
+```sh
+asr_streaming <MODEL_DIR> <WAV_FILE> [--device DEVICE] [--chunk-size-sec SEC] [--block-ms MS]
+              [--window-max-chunk-num N] [--window-rollback-chunk-num N] [--warmup-pass-num N]
+              [--context-rollback-token-num N] [--attention-backend PA|SDPA]
+```
+
+For example:
+
+```sh
+asr_streaming qwen3-asr-ov how_are_you_doing_today.wav
+```
+
+Streaming options, which set the matching `ASRStreamingConfig` fields:
+
+- `--chunk-size-sec`: duration of new audio required before `read()` runs a decode pass, and the unit of the chunk counts below. Must be > 0.
+- `--window-max-chunk-num`: maximum audio window decoded per pass, in chunks. 0 = unbounded. Must be 0 or greater than both `--window-rollback-chunk-num` and `--warmup-pass-num`.
+- `--window-rollback-chunk-num`: chunks of already decoded audio the window is trimmed back to when it exceeds `--window-max-chunk-num`.
+- `--warmup-pass-num`: the first decode passes never commit text; the pass right after also runs prefix-free. Must be less than `--window-max-chunk-num` when the latter is nonzero.
+- `--context-rollback-token-num`: tokens at the tail of each pass treated as unstable and excluded from committed text.
+
+Audio is pushed to the session in blocks of `--block-ms` milliseconds (default: 500). This only sets how the sample delivers audio. Decode passes still run once `--chunk-size-sec` of new audio is buffered.
+
+Each result exposes:
+
+- `committed_text`: all stable text so far. It only grows.
+- `new_committed_text`: stable text added by this result.
+- `partial_text`: unstable tail that may change in the next result. Empty in the final result.
+- `is_final`: true for the last result after `end()`.
+
+The sample prints one timeline line per result: the newly committed text after `+`, and the unstable tail in `[ ]`. Then it compares latency with offline `generate()` over the same audio:
+
+```text
+partial audio   0.0-  2.0 s | read    986 ms | latency    986 ms | +"" [Streaming transcription turns speech]
+partial audio   2.0-  4.0 s | read   1187 ms | latency   1187 ms | +"Streaming transcription" [ turns speech into text while]
+partial audio   4.0-  6.0 s | read   1204 ms | latency   1204 ms | +" turns speech into text while the speaker" [ is still talking, and]
+final   audio   6.0-  8.0 s | read    885 ms | latency    885 ms | +" is still talking, and then it stops." []
+
+=== Latency: time from end of speech to text ===
+streaming, every result: p50   1187 ms | p95   1204 ms | max   1204 ms
+streaming, final result:    885 ms
+offline generate()     :   1900 ms
+
+=== Compute: total inference time ===
+streaming, sum of read():   4262 ms | 0.53 s per 1 s of audio
+offline generate()      :   1900 ms | 0.24 s per 1 s of audio
+```
+
+- `read`: time spent in `read()`, which runs inference on one chunk.
+- `latency`: time from the moment the last sample of the chunk was spoken until `read()` returned its result.
+- Offline `generate()` can only start after the speech has ended, so its whole duration is latency. Streaming runs most inference while the speech goes on.
+- Compute above 1.0 s per 1 s of audio means streaming can't keep up with a live source, and its latency grows with every chunk. Re-decoding models such as Qwen3-ASR spend more compute than offline `generate()`, because every chunk re-transcribes the audio window.
