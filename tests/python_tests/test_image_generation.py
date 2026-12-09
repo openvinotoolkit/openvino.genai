@@ -677,7 +677,9 @@ class TestQwenImage21PrefixKVCache:
         genai_pipe = ov_genai.Text2ImagePipeline(image_generation_model, "CPU", **QWEN_IMAGE_21_F32_PROPERTIES)
         latents = self.generate_genai_latents(genai_pipe, self.PROMPT, **genai_kwargs)
 
-        optimum_pipe = OVDiffusionPipeline.from_pretrained(image_generation_model, ov_config=QWEN_IMAGE_21_F32_PROPERTIES)
+        optimum_pipe = OVDiffusionPipeline.from_pretrained(
+            image_generation_model, ov_config=QWEN_IMAGE_21_F32_PROPERTIES
+        )
         reference = self.generate_optimum_latents(optimum_pipe, prompt=self.PROMPT, **optimum_kwargs)
 
         assert latents.shape == reference.shape
@@ -701,7 +703,9 @@ class TestQwenImage21PrefixKVCache:
         )
         np.testing.assert_array_equal(latents, latents_again)
 
-        optimum_pipe = OVPipelineForImage2Image.from_pretrained(image_generation_model, ov_config=QWEN_IMAGE_21_F32_PROPERTIES)
+        optimum_pipe = OVPipelineForImage2Image.from_pretrained(
+            image_generation_model, ov_config=QWEN_IMAGE_21_F32_PROPERTIES
+        )
         reference = self.generate_optimum_latents(
             optimum_pipe, prompt=self.PROMPT, image=Image.fromarray(image), true_cfg_scale=4.0, **kwargs
         )

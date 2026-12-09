@@ -1523,15 +1523,13 @@ void init_qwen_image21_transformer_2d_model(py::module_& m) {
             &ov::genai::QwenImage21Transformer2DModel::has_prefix_cache,
             "Whether the graph keeps the prefix keys/values in its state. Models exported before the prefix KV cache "
             "have no state and always process the whole joint sequence.")
-        .def("set_cache_context",
-            &ov::genai::QwenImage21Transformer2DModel::set_cache_context,
-            py::arg("context"),
-            "Makes the infer request of the given cache context the one that the inputs, the adapters and the "
-            "inference apply to. Context 0 is the request created at compilation, the other ones are created on "
-            "first use.")
         .def("reset_prefix_cache",
             &ov::genai::QwenImage21Transformer2DModel::reset_prefix_cache,
-            "Empties the prefix KV cache of the current cache context, keeping the rest of its state (e.g. LoRA).")
+            "Empties the prefix KV cache, keeping the rest of the state (e.g. LoRA).")
+        .def("clone",
+            &ov::genai::QwenImage21Transformer2DModel::clone,
+            "Creates an instance with its own infer request, and so its own prefix KV cache, on the same compiled "
+            "model, e.g. for the unconditional pass of classifier-free guidance.")
         .def("compile",
             [](ov::genai::QwenImage21Transformer2DModel& self, const std::string& device, const py::kwargs& kwargs) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);

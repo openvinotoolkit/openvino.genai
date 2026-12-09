@@ -308,6 +308,9 @@ public:
                 adapters = updated_adapters;
             }
             m_transformer->set_adapters(adapters);
+            if (m_negative_transformer) {
+                m_negative_transformer->set_adapters(adapters);
+            }
         }
     }
 
@@ -388,6 +391,11 @@ public:
         check_inputs(m_custom_generation_config,
                      initial_images.empty() ? ov::Tensor() : initial_images.front());
 
+        // With the prefix KV cache, the unconditional CFG pass needs its own cache, so its own instance: a clone shares
+        // the compiled model and the adapters with the conditional one.
+        if (do_true_cfg(m_custom_generation_config) && m_transformer->has_prefix_cache() && !m_negative_transformer) {
+            m_negative_transformer = std::make_shared<QwenImage21Transformer2DModel>(m_transformer->clone());
+        }
         set_lora_adapters(m_custom_generation_config.adapters);
 
         std::shared_ptr<ThreadedCallbackWrapper> callback_ptr = nullptr;
@@ -434,20 +442,24 @@ public:
             joint_row = joint_input.get_shape()[1] * joint_input.get_shape()[2];
         }
 
-        // With the prefix KV cache every CFG pass has its own cache context. The first step runs the whole joint
-        // sequence, which fills the cache with the text and condition-image keys/values, and the later steps process
-        // only the target image's tokens. Without it, every step runs the whole joint sequence.
+        // With the prefix KV cache every CFG pass has its own transformer instance and so its own cache. The first step
+        // runs the whole joint sequence, which fills the cache with the text and condition-image keys/values, and the
+        // later steps process only the target image's tokens. Without it, every step runs the whole joint sequence.
         const bool prefix_cache = m_transformer->has_prefix_cache();
-        const size_t num_passes = true_cfg ? 2 : 1;
+        QwenImage21Transformer2DModel& negative_transformer = prefix_cache && true_cfg ? *m_negative_transformer
+                                                                                       : *m_transformer;
         const auto bind_pass_inputs = [&](const bool target_only) {
-            for (size_t pass = 0; pass < num_passes; ++pass) {
-                m_transformer->set_cache_context(pass);
-                const JointSequenceInputs& inputs = pass == 0 ? positive_inputs : negative_inputs;
-                set_transformer_inputs(pass == 0 ? m_positive_prompt_embeds : m_negative_prompt_embeds,
-                                       target_only ? target_token_inputs(inputs) : inputs);
+            const auto bind = [&](QwenImage21Transformer2DModel& transformer,
+                                  const ov::Tensor& prompt_embeds,
+                                  const JointSequenceInputs& inputs) {
+                set_transformer_inputs(transformer, prompt_embeds, target_only ? target_token_inputs(inputs) : inputs);
                 if (!target_only) {
-                    m_transformer->reset_prefix_cache();
+                    transformer.reset_prefix_cache();
                 }
+            };
+            bind(*m_transformer, m_positive_prompt_embeds, positive_inputs);
+            if (true_cfg) {
+                bind(negative_transformer, m_negative_prompt_embeds, negative_inputs);
             }
         };
 
@@ -456,7 +468,7 @@ public:
         if (prefix_cache) {
             bind_pass_inputs(false);
         } else {
-            set_transformer_inputs(m_positive_prompt_embeds, positive_inputs);
+            set_transformer_inputs(*m_transformer, m_positive_prompt_embeds, positive_inputs);
         }
         const float true_cfg_scale = m_custom_generation_config.guidance_scale;
 
@@ -478,20 +490,16 @@ public:
             }
             const ov::Tensor model_input = joint_input ? joint_input : latents;
 
-            if (prefix_cache) {
-                m_transformer->set_cache_context(0);
-            }
-            ov::Tensor noise_pred = infer_transformer(model_input, timestep_tensor, image_seq_len);
+            ov::Tensor noise_pred = infer_transformer(*m_transformer, model_input, timestep_tensor, image_seq_len);
 
             if (true_cfg) {
-                if (prefix_cache) {
-                    m_transformer->set_cache_context(1);
-                } else {
-                    set_transformer_inputs(m_negative_prompt_embeds, negative_inputs);
-                }
-                const ov::Tensor negative_noise_pred = infer_transformer(model_input, timestep_tensor, image_seq_len);
                 if (!prefix_cache) {
-                    set_transformer_inputs(m_positive_prompt_embeds, positive_inputs);
+                    set_transformer_inputs(*m_transformer, m_negative_prompt_embeds, negative_inputs);
+                }
+                const ov::Tensor negative_noise_pred =
+                    infer_transformer(negative_transformer, model_input, timestep_tensor, image_seq_len);
+                if (!prefix_cache) {
+                    set_transformer_inputs(*m_transformer, m_positive_prompt_embeds, positive_inputs);
                 }
 
                 float* positive_data = noise_pred.data<float>();
@@ -865,20 +873,25 @@ private:
         return target_inputs;
     }
 
-    void set_transformer_inputs(const ov::Tensor prompt_embeds, const JointSequenceInputs& inputs) {
-        m_transformer->set_hidden_states("encoder_hidden_states", prompt_embeds);
-        m_transformer->set_hidden_states("cos", inputs.cos);
-        m_transformer->set_hidden_states("sin", inputs.sin);
-        m_transformer->set_hidden_states("gather_idx", inputs.gather_idx);
-        m_transformer->set_hidden_states("attn_mask", inputs.attn_mask);
-        m_transformer->set_hidden_states("modulation_mask", inputs.modulation_mask);
+    static void set_transformer_inputs(QwenImage21Transformer2DModel& transformer,
+                                       const ov::Tensor prompt_embeds,
+                                       const JointSequenceInputs& inputs) {
+        transformer.set_hidden_states("encoder_hidden_states", prompt_embeds);
+        transformer.set_hidden_states("cos", inputs.cos);
+        transformer.set_hidden_states("sin", inputs.sin);
+        transformer.set_hidden_states("gather_idx", inputs.gather_idx);
+        transformer.set_hidden_states("attn_mask", inputs.attn_mask);
+        transformer.set_hidden_states("modulation_mask", inputs.modulation_mask);
     }
 
     // The transformer returns every token it processed (the whole joint sequence, or the target image's tokens only
     // with the prefix KV cache); only the trailing image tokens are the noise prediction.
-    ov::Tensor infer_transformer(const ov::Tensor& latents, const ov::Tensor& timestep, const size_t image_seq_len) {
+    ov::Tensor infer_transformer(QwenImage21Transformer2DModel& transformer,
+                                 const ov::Tensor& latents,
+                                 const ov::Tensor& timestep,
+                                 const size_t image_seq_len) {
         const auto infer_start = std::chrono::steady_clock::now();
-        const ov::Tensor joint_output = m_transformer->infer(latents, timestep);
+        const ov::Tensor joint_output = transformer.infer(latents, timestep);
         m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(
             MicroSeconds(ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start)));
 
@@ -893,6 +906,8 @@ private:
     std::shared_ptr<Qwen3VLForConditionalGeneration> m_text_encoder;
     std::shared_ptr<AutoencoderKLQwenImage> m_vae;
     std::shared_ptr<QwenImage21Transformer2DModel> m_transformer;
+    // The unconditional CFG pass with the prefix KV cache, created on first use.
+    std::shared_ptr<QwenImage21Transformer2DModel> m_negative_transformer;
 
     ov::Tensor m_positive_prompt_embeds, m_positive_image_pad_mask;
     ov::Tensor m_negative_prompt_embeds, m_negative_image_pad_mask;

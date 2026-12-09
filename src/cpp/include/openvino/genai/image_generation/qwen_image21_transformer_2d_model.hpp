@@ -4,7 +4,6 @@
 #pragma once
 
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,8 +24,8 @@ namespace genai {
 /// and passed in as graph inputs.
 /// A graph exported with the prefix KV cache keeps the text and condition-image (prefix) keys/values, which do not
 /// change across denoising steps, in its state: a call over the whole joint sequence appends them to the state, and a
-/// call over the target image's tokens only reads them. Every cache context (e.g. each CFG pass) has its own infer
-/// request and thus its own cache.
+/// call over the target image's tokens only reads them. Every instance has its own infer request and thus its own
+/// cache: each pass of classifier-free guidance uses its own instance, e.g. a `clone()`.
 class OPENVINO_GENAI_EXPORTS QwenImage21Transformer2DModel {
 public:
     struct OPENVINO_GENAI_EXPORTS Config {
@@ -80,11 +79,7 @@ public:
     /// cache have no state and always process the whole joint sequence.
     bool has_prefix_cache() const;
 
-    /// @brief Makes the infer request of the given cache context the one that the inputs, the adapters and the
-    /// inference apply to. Context 0 is the request created at compilation, the other ones are created on first use.
-    void set_cache_context(size_t context);
-
-    /// @brief Empties the prefix KV cache of the current cache context, keeping the rest of its state (e.g. LoRA).
+    /// @brief Empties the prefix KV cache, keeping the rest of the state (e.g. LoRA).
     void reset_prefix_cache();
 
 private:
@@ -93,9 +88,6 @@ private:
     ov::InferRequest m_request;
     std::shared_ptr<ov::Model> m_model;
     bool m_has_prefix_cache = false;
-    // Infer requests of the cache contexts, m_request is the current one. Empty until a context is selected.
-    std::vector<ov::InferRequest> m_context_requests;
-    std::optional<AdapterConfig> m_adapters;
 };
 
 }  // namespace genai

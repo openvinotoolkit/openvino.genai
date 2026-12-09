@@ -67,7 +67,6 @@ QwenImage21Transformer2DModel QwenImage21Transformer2DModel::clone() {
         cloned.m_model = m_model->clone();
     } else {
         cloned.m_request = m_request.get_compiled_model().create_infer_request();
-        cloned.m_context_requests.clear();
     }
 
     return cloned;
@@ -103,13 +102,7 @@ void QwenImage21Transformer2DModel::set_hidden_states(const std::string& tensor_
 void QwenImage21Transformer2DModel::set_adapters(const std::optional<AdapterConfig>& adapters) {
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first");
     if (adapters) {
-        m_adapters = adapters;
-        if (m_context_requests.empty()) {
-            m_adapter_controller.apply(m_request, *adapters);
-        }
-        for (ov::InferRequest& request : m_context_requests) {
-            m_adapter_controller.apply(request, *adapters);
-        }
+        m_adapter_controller.apply(m_request, *adapters);
     }
 }
 
@@ -125,21 +118,6 @@ ov::Tensor QwenImage21Transformer2DModel::infer(const ov::Tensor latent, const o
 
 bool QwenImage21Transformer2DModel::has_prefix_cache() const {
     return m_has_prefix_cache;
-}
-
-void QwenImage21Transformer2DModel::set_cache_context(size_t context) {
-    OPENVINO_ASSERT(m_request, "Transformer model must be compiled first");
-    if (m_context_requests.empty()) {
-        m_context_requests.push_back(m_request);
-    }
-    while (m_context_requests.size() <= context) {
-        ov::InferRequest request = m_request.get_compiled_model().create_infer_request();
-        if (m_adapters) {
-            m_adapter_controller.apply(request, *m_adapters);
-        }
-        m_context_requests.push_back(request);
-    }
-    m_request = m_context_requests[context];
 }
 
 void QwenImage21Transformer2DModel::reset_prefix_cache() {

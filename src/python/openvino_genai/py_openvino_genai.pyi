@@ -4197,6 +4197,10 @@ class QwenImage21Transformer2DModel:
         """
         Device on which inference will be done
         """
+    def clone(self) -> QwenImage21Transformer2DModel:
+        """
+        Creates an instance with its own infer request, and so its own prefix KV cache, on the same compiled model, e.g. for the unconditional pass of classifier-free guidance.
+        """
     def compile(self, device: str, **kwargs) -> None:
         ...
     def get_config(self) -> QwenImage21Transformer2DModel.Config:
@@ -4209,11 +4213,7 @@ class QwenImage21Transformer2DModel:
         ...
     def reset_prefix_cache(self) -> None:
         """
-        Empties the prefix KV cache of the current cache context, keeping the rest of its state (e.g. LoRA).
-        """
-    def set_cache_context(self, context: typing.SupportsInt) -> None:
-        """
-        Makes the infer request of the given cache context the one that the inputs, the adapters and the inference apply to. Context 0 is the request created at compilation, the other ones are created on first use.
+        Empties the prefix KV cache, keeping the rest of the state (e.g. LoRA).
         """
     def set_hidden_states(self, tensor_name: str, tensor: openvino._pyopenvino.Tensor) -> None:
         ...
