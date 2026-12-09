@@ -1,0 +1,195 @@
+---
+sidebar_position: 4
+sidebar_label: Live Audio Streaming
+---
+
+# Live Audio Streaming Using an ASRStreamingSession
+
+`ASRStreamingSession` transcribes live audio while it is still being captured, for example from a microphone, and returns text as soon as it is stable.
+
+:::info
+This guide covers streaming audio **input**. To receive generated tokens as they are produced for a complete audio file, see [Streaming the Output](/docs/guides/streaming).
+
+Streaming sessions are available in Python and C++. See [Supported Models](#supported-models) for models that support them.
+:::
+
+## Basic Usage
+
+Create a session on an `ASRPipeline`, push audio as it arrives, and read results:
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python showLineNumbers
+        import openvino_genai as ov_genai
+
+        pipe = ov_genai.ASRPipeline(model_path, "CPU")
+
+        # highlight-next-line
+        session = ov_genai.ASRStreamingSession(pipe)
+
+        for block in audio_blocks:  # 16 kHz mono float32 audio, e.g. from a microphone
+            # highlight-next-line
+            session.push(block)  # only buffers audio
+            # highlight-next-line
+            while (result := session.read()) is not None:  # runs inference once a full chunk is buffered
+                print(result.new_committed_text, end="", flush=True)
+
+        # highlight-next-line
+        session.end()  # close input
+        # highlight-next-line
+        while (result := session.read()) is not None:  # remaining audio, the last result has is_final == True
+            print(result.new_committed_text, end="", flush=True)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp showLineNumbers
+        #include "openvino/genai/automatic_speech_recognition/pipeline.hpp"
+
+        ov::genai::ASRPipeline pipe(models_path, "CPU");
+
+        // highlight-next-line
+        ov::genai::ASRStreamingSession session(pipe);
+
+        for (const std::vector<float>& block : audio_blocks) {  // 16 kHz mono float32 audio, e.g. from a microphone
+            // highlight-next-line
+            session.push(block);  // only buffers audio
+            // highlight-next-line
+            while (auto result = session.read()) {  // runs inference once a full chunk is buffered
+                std::cout << result->new_committed_text << std::flush;
+            }
+        }
+
+        // highlight-next-line
+        session.end();  // close input
+        // highlight-next-line
+        while (auto result = session.read()) {  // remaining audio, the last result has is_final == true
+            std::cout << result->new_committed_text << std::flush;
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+- `push()` only buffers audio. It never runs inference.
+- `read()` runs one decode pass and returns its result once a full chunk of audio is buffered (`chunk_size_sec`, 2 seconds by default). Otherwise it returns `None` (`std::nullopt` in C++). It blocks while the decode pass runs.
+- `end()` closes the input. The following `read()` calls transcribe the remaining audio. The last result has `is_final` set.
+
+`push()` and `end()` can be called from a producer thread while `read()` is called from a consumer thread.
+
+## Results
+
+Each result describes the transcript after one decode pass:
+
+| Field | Description |
+|-------|-------------|
+| `committed_text` | All stable text so far. It only grows. |
+| `new_committed_text` | Stable text added by this result. |
+| `partial_text` | Unstable tail that may change in the next result. Empty in the final result. |
+| `language` | Detected or specified language. |
+| `is_final` | True for the last result after `end()`. |
+| `perf_metrics` | `ASRPerfMetrics` of this decode pass. See [Performance Metrics](/docs/guides/performance-metrics). |
+
+Committed text never changes once returned, so it is safe to display or store. For a live display, show `committed_text` followed by `partial_text`:
+
+```text
+committed: ""                         partial: "Streaming transcription turns speech"
+committed: "Streaming transcription"  partial: " turns speech into text while"
+committed: "Streaming transcription turns speech into text while the speaker"  partial: " is still talking, and"
+```
+
+The `asr_streaming` [Python](https://github.com/openvinotoolkit/openvino.genai/tree/master/samples/python/automatic_speech_recognition) and [C++](https://github.com/openvinotoolkit/openvino.genai/tree/master/samples/cpp/automatic_speech_recognition) samples print this timeline together with latency per result.
+
+## Configuration
+
+Pass an `ASRStreamingConfig` to the session. An optional `ASRGenerationConfig` (e.g. for the language) can follow it:
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        config = ov_genai.ASRStreamingConfig()
+        config.chunk_size_sec = 1.0
+
+        session = ov_genai.ASRStreamingSession(pipe, config)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::genai::ASRStreamingConfig config;
+        config.chunk_size_sec = 1.0f;
+
+        ov::genai::ASRStreamingSession session(pipe, config);
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `chunk_size_sec` | 2.0 | Duration of new audio required before `read()` runs a decode pass, and the unit of the chunk counts below. Must be > 0. |
+| `window_max_chunk_num` | 8 | Re-decode models: maximum audio window decoded per pass, in chunks. 0 = unbounded. Must be 0 or greater than both `window_rollback_chunk_num` and `warmup_pass_num`. |
+| `window_rollback_chunk_num` | 2 | Re-decode models: chunks of already decoded audio the window is trimmed back to when it exceeds `window_max_chunk_num`. |
+| `warmup_pass_num` | 1 | Re-decode models: the first `warmup_pass_num` decode passes never commit text; the pass right after also runs prefix-free. Must be less than `window_max_chunk_num` when the latter is nonzero. |
+| `context_rollback_token_num` | 5 | Re-decode models: tokens at the tail of each pass treated as unstable and excluded from committed text. |
+
+A smaller `chunk_size_sec` lowers latency but runs more decode passes. See [Re-decode Models](#re-decode-models) for what the other fields do.
+
+## Re-decode Models
+
+Some models, such as Qwen3-ASR, can't continue from an internal state when new audio arrives. Streaming sessions for these models decode a window of the most recent audio again on every pass, and give the already committed text back to the model as a prefix.
+
+- **Unstable tail.** The last `context_rollback_token_num` tokens of each pass are less reliable, because the model has not heard what follows them yet. They are returned as `partial_text` and committed by a later pass that confirms them. If the decoded text stops changing, for example during a pause in speech, the pending tail is committed instead of waiting for more audio.
+- **Window.** The audio window grows with every chunk. When it exceeds `window_max_chunk_num` chunks, it is trimmed back to `window_rollback_chunk_num` chunks of already decoded audio, plus the new chunk. This keeps the cost of a pass bounded, but the model sees less context. With `window_max_chunk_num = 0` the window is never trimmed, so the cost of every pass grows with the length of the stream.
+- **Warmup.** The first `warmup_pass_num` passes never commit text. This gives the detected language and the first words time to settle.
+
+## Tips
+
+### Check that inference keeps up
+
+Re-decode models do more work than offline `generate()`, because every chunk transcribes the audio window again. If the time spent in `read()` per second of audio is above 1.0, streaming can't keep up with a live source, and latency grows with every chunk. Use a larger `chunk_size_sec` or a smaller `window_max_chunk_num`.
+
+### Choose a bounded or unbounded window
+
+`window_max_chunk_num` sets how much audio each decode pass re-transcribes:
+
+- **Bounded** (default, 8 chunks, which is 16 seconds with the default `chunk_size_sec`). Once the window exceeds `window_max_chunk_num` chunks, it is trimmed back to `window_rollback_chunk_num` chunks of already decoded audio plus the new chunk. The cost of a pass is limited however long the stream runs: it grows with each chunk, then drops after each trim. The model only sees the audio in the window, so it has less context for what it transcribes. Committed text whose audio left the window is no longer given to the model as a prefix.
+- **Unbounded** (`window_max_chunk_num = 0`). The window is never trimmed, so every pass re-transcribes all audio since the start of the stream. The model always has the full context, and committed text is always given back as a prefix. The cost of a pass grows with every chunk, in audio encoding and in prefill of the ever-longer committed text prefix, so latency rises as the stream gets longer.
+
+Use a bounded window for streams of unknown or long duration, such as continuous dictation or meetings. An unbounded window can suit short utterances, such as voice commands, where the full context is cheap. If you do use a bounded window, make it large enough for the context you want the model to keep. For example, a window of 4 chunks with the default `chunk_size_sec` only sees at most 8 seconds of audio.
+
+### Consider skipping warmup when the language is known
+
+One of the main reasons for warmup is to let an auto-detected language settle. If you specify the language, you may want to set `warmup_pass_num` to 0 to commit text from the first pass:
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        config = ov_genai.ASRStreamingConfig()
+        config.warmup_pass_num = 0
+
+        generation_config = ov_genai.ASRGenerationConfig(language="English")  # form of the language depends on the model
+
+        session = ov_genai.ASRStreamingSession(pipe, config, generation_config)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::genai::ASRStreamingConfig config;
+        config.warmup_pass_num = 0;
+
+        ov::genai::ASRGenerationConfig generation_config;
+        generation_config.language = "English";  // form of the language depends on the model
+
+        ov::genai::ASRStreamingSession session(pipe, config, generation_config);
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+### Trade stability for latency
+
+Committed text is never revised, so `context_rollback_token_num` sets how many of the most recent tokens are held back until later passes confirm them. A larger value commits text later, but the committed text has fewer errors. A smaller value commits sooner, but a recent word that a later pass would have changed may be committed as it was first decoded.
+
+## Supported Models
+
+| Model | Streaming mode | Notes |
+|-------|----------------|-------|
+| Qwen3-ASR | [Re-decode](#re-decode-models) | With the `PA` attention backend, several sessions can run concurrently on one pipeline. With `SDPA`, only one session at a time. `read()` throws if the pipeline can't serve another concurrent session. |
+
+Creating a session for any other ASR model throws an error.
