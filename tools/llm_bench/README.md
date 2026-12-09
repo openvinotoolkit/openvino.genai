@@ -375,10 +375,9 @@ time and its real-time factor (RTF, alignment time divided by audio duration).
 Both the export and the OpenVINO backends need the split export of optimum-intel>=2.3.0. The `qwen-asr` package is
 required for the export and for the `--optimum` and PyTorch (`-f pt`) backends; the default OpenVINO GenAI backend
 does not use it. `qwen-asr==0.0.6` pins `transformers==4.57.6` and lists `gradio`, which only its CLI demos use, so install its runtime
-dependencies from [requirements_qwen3_forced_aligner.txt](./requirements_qwen3_forced_aligner.txt) and the package itself
-without dependencies, as CI does:
+dependencies explicitly and the package itself without dependencies, as CI does:
 ```sh
-pip install -r requirements_qwen3_forced_aligner.txt
+pip install transformers==4.57.6 accelerate==1.12.0 nagisa==0.2.11 soynlp==0.0.493 "optimum-intel[nncf]>=2.3.0"
 pip install --no-deps qwen-asr==0.0.6
 optimum-cli export openvino --model Qwen/Qwen3-ForcedAligner-0.6B --task automatic-speech-recognition-with-past \
     --trust-remote-code --weight-format int8 models/qwen3-forced-aligner
