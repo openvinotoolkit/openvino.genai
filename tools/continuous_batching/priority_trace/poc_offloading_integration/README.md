@@ -1,0 +1,176 @@
+# Baseline: POC features with KV cache offload, before the integration
+
+Branch `as/agentic-aware-scheduling-with-offloading-poc`: the priority scheduling POC
+([poc_report](../poc_report/README.md)) and the KV cache offload draft
+([openvinotoolkit/openvino.genai#4680](https://github.com/openvinotoolkit/openvino.genai/pull/4680)) merged, plus
+integration step I-0 of the integration plan (steps I-0 to I-7; the plan itself is not part of the branch):
+
+- Restores that run during a step (priority resume, sharing waiters) read only device memory, never the store.
+- Offload is rejected together with `share_in_flight_prefix`, with `MESSAGE_BOUNDARY` on a hybrid model, and with
+  `cache_retention` on a speculative decoding pipeline.
+
+So the features run side by side but don't use each other yet. These runs are the "before" numbers that the
+integration steps I-1 to I-7 of the plan have to improve. This report and its images are for review only.
+
+## Setup
+
+- TinyLlama-1.1B-Chat (int8 export) on CPU (Intel Core i9-14900), Debug GenAI build, so compare relative changes.
+- `samples/cpp/text_generation/priority_serving_scenario.cpp`, 256 tokens per step, prefix caching and chunked
+  prefill on, priority runs with `KEEP_IF_POSSIBLE`.
+- `PRIORITY_SERVING_OFFLOAD_DIR` runs every run a second time with `SchedulerConfig::cache_offload`: the in-tree file
+  store, 1 GB, an empty directory per run, so no run reads what an earlier one stored. Each chart puts a run next to
+  its offload pair.
+- Every run starts after a 60 s pause, so the paired runs see the same CPU state. Without the pause, a run's speed
+  depends on its position in the sequence, which changes the arrival of later turns (they arrive a think time after
+  the previous turn ends) and with it when the cache fills up.
+- One run per configuration. `check_priority_run.py` passes for every run.
+
+## What the trace adds for offload
+
+`OV_GENAI_SCHEDULER_TRACE` now also records, with offload on:
+
+- Per step, `offload.kv` and `offload.la`: blocks each tier wrote to its store (`stored`), read back from it
+  (`loaded`), found already stored (`already_present`), dropped because no staging buffer was free (`dropped`) and
+  failed to write (`failed`) since the previous step.
+- Per request, `offload_hit`: prompt tokens of its prefix restore that came from the store. They are part of
+  `cached`, the prompt tokens reused from the prefix cache.
+
+`visualize_scheduler_trace.py --offload` shows them:
+
+- Titles split the reused prompt tokens: "reused from prefix cache X (from store Y)".
+- A request that read from the store is labelled "from store N".
+- The bottom panel accumulates the KV blocks written to the store (brown) and read back (cyan) over the run.
+
+A block reaches the store when the device prefix cache overwrites it: it held a finished or released request's
+prompt, and a new block was needed. This is not the same as a release in the timeline (red, "evicted: KV cache
+released"), where priority scheduling frees a running request's blocks; a released request's blocks go to the
+prefix cache first and reach the store only once they are overwritten.
+
+KV block: 32 tokens, 405 504 bytes in the store (22 layers × K and V × 4 KV heads × 32 tokens × 64 u8 values plus an
+8-byte scale and zero point).
+
+## 1. Offload overhead: `demo` and `fanout`
+
+Both workloads keep the default cache size, so no block is overwritten and the store stays empty. They show what
+offload costs when it is idle.
+
+![demo](demo.png)
+
+![fanout](fanout.png)
+
+| Metric | `demo` default | + offload | `demo` priority (cap 32) | + offload | `fanout` default | + offload | `fanout` priority (cap 32) | + offload |
+|---|---|---|---|---|---|---|---|---|
+| Interactive time to first token, mean | 1372 ms | −0% | 284 ms | −0% | 5347 ms | −2% | 2973 ms | +0% |
+| Batch time to full answer, mean | 4785 ms | −1% | 5138 ms | −1% | 10350 ms | −3% | 12566 ms | +1% |
+| Workload duration | 7527 ms | −1% | 7410 ms | −0% | 13835 ms | −2% | 13974 ms | +0% |
+| KV blocks written / read | — | 0 / 0 | — | 0 / 0 | — | 0 / 0 | — | 0 / 0 |
+
+Every pair is within noise; prompt tokens computed and reused are identical.
+
+The `fanout` priority-with-sharing and sharing-only runs have no offload pair: the combination is rejected until
+I-3. Their numbers relative to the default run (agent time to first token −85% and −61%) are close to the POC
+report's (−90% and −57%), but the absolute times here are about 3–4× lower (default agent time to first token 5.3 s
+against 19.8 s). That report was made earlier; an exact comparison needs the POC branch run on the same machine
+state (see "Not covered").
+
+## 2. Released requests: `pressure`
+
+The `pressure` workload (2 batch jobs, 2 chats of 2 turns) at its own size of 56 KV blocks peaks at 49 blocks on an
+idle CPU: nothing is released and nothing reaches the store. These runs use 40 blocks
+(`PRIORITY_SERVING_NUM_KV_BLOCKS=40`).
+
+![pressure](pressure.png)
+
+| Metric | default | + offload | priority | + offload |
+|---|---|---|---|---|
+| Chat time to first token, mean | 456 ms | 439 ms | 186 ms | 150 ms |
+| Chat time to full answer, mean | 965 ms | 928 ms | 794 ms | 729 ms |
+| Batch time to full answer, mean | 2366 ms | 2362 ms | 3219 ms | 3147 ms |
+| Prompt tokens computed / reused | 2028 / 1449 | 1932 / 1545 | 2672 / 1353 | 2512 / 1513 |
+| Reused from the store | — | 96 | — | 160 |
+| KV blocks written / read / already stored | — | 26 / 3 / 1 | — | 33 / 5 / 15 |
+| batch-1: tokens recomputed after its releases | 32 | 32 | 384 | 384 |
+
+- Each pair releases and rebuilds the same requests at the same times.
+- The store helps only through `add_request`: chat-0's second turn reads back the blocks of its first turn that
+  were overwritten meanwhile, 96 tokens (default) and 160 tokens (priority).
+- The released batch job gets nothing from the store. In the priority runs it is released three times and resumes
+  with 416 of 448, 416 of 608 and 448 of 608 context tokens, the same with and without offload: in I-0 a resume
+  reads only device memory, and its overwritten blocks are recomputed.
+
+## 3. Retention hints and offload: `retention`
+
+3 agents with 8 s tool calls between turns, 12 batch jobs, 112 KV blocks. Retention hints: `{10, 16 s}` for a call
+that ends with a tool call, `{-1}` (evict first) for an agent's last call and for batch jobs.
+
+![retention](retention.png)
+
+| Metric | LRU | LRU + offload | LRU + hints | LRU + hints + offload |
+|---|---|---|---|---|
+| Resumed agent turns: prompt reused | 77% | 87% | 88% | 88% |
+| Resumed agent turns: time to first token, mean | 0.60 s | 0.35 s | 0.29 s | 0.29 s |
+| Agent turn 3: prompt tokens reused (agent-0, -1, -2) | 320, 832, 892 | 864, 864, 864 | 893, 895, 892 | 893, 895, 892 |
+| of them from the store | — | 544 each | — | 0 |
+| KV blocks written / read | — | 216 / 51 | — | 172 / 0 |
+| Store bytes written | — | 84 MiB | — | 66 MiB |
+
+- Without hints, offload brings most of an overwritten agent context back: turn 3 reuses 864 tokens, 544 of them
+  from the store. Resumed turns get their first token 40% sooner.
+- The store holds whole blocks only: 864 = 27 blocks, where the device cache with hints also reuses the cached part
+  of the 28th block (893 tokens).
+- With hints, the agents' contexts stay in device memory and nothing is read back, but 172 blocks (66 MiB) are still
+  written: the blocks that the hints mark "evict first", batch jobs and agents' last calls, which no request reads
+  again. That is point C of the plan.
+
+## 4. Numbers the integration steps have to change
+
+| Step | Baseline here | Expected after the step |
+|---|---|---|
+| I-1: priority resume and swap-out through the store | `pressure` priority + offload: batch-1 recomputes 384 tokens over three releases, with the store on | Its overwritten blocks are read back: close to 0 recomputed, at the cost of the store reads |
+| I-1 / Core: store reads off the step | `pressure`: chat time to first token 150 ms with offload | No regression when reads move to a background fetch |
+| I-3: sharing with offload | rejected | `fanout` sharing runs with an offload pair, and a shared prefix from the store read once |
+| I-5: retention as the write policy | `retention` hints + offload: 172 blocks (66 MiB) written, 0 read | "Evict first" blocks not written; resumed turns unchanged at 88% and 0.29 s |
+| I-5: hints across restarts | not measured | A restarted pipeline reads the kept contexts back |
+| I-6: `MESSAGE_BOUNDARY` in the store | rejected | Hybrid model runs, see "Not covered" |
+| Overhead | `demo`, `fanout`: within ±3% of the runs without offload | Stays within noise |
+
+## Not covered
+
+- Hybrid models (Qwen3.5, linear attention): the local environment can't export them (transformers 5.5.4). The
+  `INTERVAL` restart tables of #4680 and the `hybrid_checkpoint_workload.py` runs need an environment with the CI
+  export recipe.
+- An exact check that the merge left the POC unchanged with offload off: running the POC branch and this branch on
+  the same machine state and comparing traces.
+- Repeated runs: one run per configuration; the paired runs follow the same schedule, but small differences (a few
+  percent) are within run-to-run noise.
+- A restart: a second process reading the store of the first one.
+
+## Reproduce
+
+```sh
+M=<TinyLlama-1.1B-Chat OpenVINO dir>
+T=tools/continuous_batching/priority_trace
+OV_GENAI_SCHEDULER_TRACE=/tmp/demo PRIORITY_SERVING_OFFLOAD_DIR=/tmp/store_demo \
+    ./build/bin/priority_serving_scenario $M KEEP_IF_POSSIBLE demo 1 32
+OV_GENAI_SCHEDULER_TRACE=/tmp/fanout PRIORITY_SERVING_OFFLOAD_DIR=/tmp/store_fanout \
+    ./build/bin/priority_serving_scenario $M KEEP_IF_POSSIBLE fanout 1 32
+OV_GENAI_SCHEDULER_TRACE=/tmp/pressure PRIORITY_SERVING_OFFLOAD_DIR=/tmp/store_pressure \
+    PRIORITY_SERVING_NUM_KV_BLOCKS=40 ./build/bin/priority_serving_scenario $M KEEP_IF_POSSIBLE pressure
+OV_GENAI_SCHEDULER_TRACE=/tmp/retention PRIORITY_SERVING_OFFLOAD_DIR=/tmp/store_retention \
+    ./build/bin/priority_serving_scenario $M KEEP_IF_POSSIBLE retention
+python $T/check_priority_run.py /tmp/pressure    # likewise for the other prefixes
+```
+
+Run order in the traces: the workload's runs first (`demo`, `pressure`: 0 default, 1 priority; `fanout`: 0 default,
+1 priority, 2 priority + sharing, 3 sharing; `retention`: 0 default, 1 retention hints), then their offload pairs
+in the same order; `<prefix>.runs.json` lists the names.
+
+```sh
+python $T/visualize_scheduler_trace.py /tmp/pressure.0.jsonl /tmp/pressure.2.jsonl /tmp/pressure.1.jsonl \
+    /tmp/pressure.3.jsonl --titles default "default + offload" priority "priority + offload" --kv --offload -o p.png
+python $T/visualize_scheduler_trace.py /tmp/retention.0.jsonl /tmp/retention.2.jsonl /tmp/retention.1.jsonl \
+    /tmp/retention.3.jsonl --titles "LRU, no hints" "LRU + offload" "LRU + retention hints" \
+    "LRU + retention hints + offload" --kv --retention --offload -o r.png
+```
+
+The images are 1500 px wide, 256-color PNG.
