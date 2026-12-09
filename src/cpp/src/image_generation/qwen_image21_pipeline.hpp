@@ -850,9 +850,11 @@ private:
         const bool* modulation_data = inputs.modulation_mask.data<const bool>();
         const size_t seq_len = inputs.modulation_mask.get_size();
         const size_t prefix_len = std::find(modulation_data, modulation_data + seq_len, true) - modulation_data;
-        OPENVINO_ASSERT(std::find(modulation_data + prefix_len, modulation_data + seq_len, false) ==
-                            modulation_data + seq_len,
-                        "The prefix KV cache requires the target image to be the last block of the joint sequence");
+        OPENVINO_ASSERT(prefix_len < seq_len &&
+                            std::find(modulation_data + prefix_len, modulation_data + seq_len, false) ==
+                                modulation_data + seq_len,
+                        "The prefix KV cache requires the target image to be a non-empty last block of the joint "
+                        "sequence");
 
         const auto slice = [prefix_len](const ov::Tensor& tensor, const size_t axis) {
             ov::Shape shape = tensor.get_shape();
