@@ -10,6 +10,7 @@
 #include <numeric>
 
 #include "continuous_batching/timer.hpp"
+#include "logger.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "sampling/sampler.hpp"
@@ -434,6 +435,7 @@ Eagle3InferWrapperBase::Eagle3InferWrapperBase(const ModelDesc& model_desc)
     if (m_device == "NPU") {
         auto [compiled, kv_desc] = utils::compile_decoder_for_npu(model_desc.model, m_properties, m_kv_axes_pos);
         m_max_prompt_len = kv_desc.max_prompt_len;
+        m_kv_total_size = static_cast<size_t>(kv_desc.max_prompt_len) + kv_desc.min_response_len;
         m_request = compiled.create_infer_request();
     } else {
         m_request =
@@ -1357,6 +1359,17 @@ EncodedResults StatefulEagle3LLMPipeline::build_results(ManualTimer& generate_ti
     return results;
 }
 
+bool StatefulEagle3LLMPipeline::has_kv_room_for_next_iteration() const {
+    // NPUW keeps `window` slots of each KV cache for one step's new entries, so the past-KV extent is
+    // total - window. Another step is safe only while the sequence plus one step still fits in it.
+    const auto fits = [](const Eagle3InferWrapperBase& wrapper, size_t window) {
+        const size_t total = wrapper.kv_total_size();
+        return total == 0 || wrapper.get_sequence_length() + 2 * window <= total;
+    };
+    return fits(*m_target, m_compile_config.target_max_gen_tokens()) &&
+           (!m_draft_enabled || fits(*m_draft, m_compile_config.draft_max_gen_tokens()));
+}
+
 EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& inputs,
                                                           const GenerationConfig& config,
                                                           StreamerVariant streamer) {
@@ -1403,6 +1416,12 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
     if (!m_draft_enabled) {
         while (!eos_reached && generated_tokens < config.max_new_tokens &&
                streaming_status == ov::genai::StreamingStatus::RUNNING) {
+            if (!has_kv_room_for_next_iteration()) {
+                GENAI_WARN("Stopping generation after %zu tokens: the NPU KV cache is full. "
+                           "Increase \"MIN_RESPONSE_LEN\" to generate more tokens.",
+                           generated_tokens);
+                break;
+            }
             InferContext ctx;
             ctx.input_token_count = 1;
             const auto result = m_target->forward(ctx);
@@ -1418,6 +1437,12 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
 
         while (!eos_reached && generated_tokens < config.max_new_tokens &&
                streaming_status == ov::genai::StreamingStatus::RUNNING) {
+            if (!has_kv_room_for_next_iteration()) {
+                GENAI_WARN("Stopping generation after %zu tokens: the NPU KV cache is full. "
+                           "Increase \"MIN_RESPONSE_LEN\" to generate more tokens.",
+                           generated_tokens);
+                break;
+            }
             auto result = run_speculative_iteration(input_token_count, config.stop_token_ids, draft_iterations);
 
             // Truncate validated tokens if they would exceed max_new_tokens.
