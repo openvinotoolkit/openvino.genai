@@ -143,6 +143,77 @@ that ends with a tool call, `{-1}` (evict first) for an agent's last call and fo
 | I-6: `MESSAGE_BOUNDARY` in the store | rejected | Hybrid model runs, see "Not covered" |
 | Overhead | `demo`, `fanout`: within ±3% of the runs without offload | Stays within noise |
 
+## 5. After the integration
+
+Same branch, after the steps of the plan that don't need the #4680 arch review (commits `f2b2b78a3`..`df02b9cc4`):
+
+| Step | What changed |
+|---|---|
+| I-2 | Only overwritten blocks whose tokens are all computed reach the store. |
+| I-4 | Test: the store gets the tail of the least recently released chain. |
+| I-5 | A negative retention hint keeps a block out of the store; a positive one writes the request's blocks through when it finishes. |
+| I-6a | Saved `MESSAGE_BOUNDARY` states are evicted by retention priority, then least recently used. |
+| Core + I-1 | A released request reads its prefix back from the store on a worker thread, off the steps, and resumes after it; warm-ups take the execution lock only to write blocks they read, and a step lets a waiting one go first. |
+| Deferred resume (feature 1) | A released request waits without blocks until the higher-priority requests leave it room, instead of taking its blocks back at the next step. |
+| I-3 | In-flight prefix sharing is allowed with offload. |
+
+New requests still restore their prefix in `add_request`, as #4680 does: on the worker they missed the next step and
+waited a whole one (chat time to first token +120 ms in `demo`).
+
+### `pressure`, 40 KV blocks
+
+![integrated pressure](integrated_pressure.png)
+
+| Metric | baseline priority + offload | integrated priority | integrated priority + offload |
+|---|---|---|---|
+| batch-1 releases | 3 | 1 | 1 |
+| batch-1 context back at resume | 416, 416, 448 of 608 (device only) | 384 of 608 (device), 224 recomputed | 608: 384 device, 224 store |
+| Chat time to first token, mean / worst | 150 / 173 ms | 185 / 313 ms | 152 / 175 ms |
+| Batch time to full answer vs default | +33% | +14% | +7% |
+| Prompt tokens computed | 2512 | 2284 | 1868 |
+| KV blocks written / read | 33 / 5 | — | 27 / 13 |
+
+The deferred resume removes the repeated releases with and without offload. While the batch job waits, the chats
+overwrite 224 of its 608 context tokens. Without offload it recomputes them; with offload it reads them back from the
+store and recomputes nothing: the fewest prompt tokens computed of all runs.
+
+### `retention`
+
+![integrated retention](integrated_retention.png)
+
+| Metric | baseline hints + offload | integrated hints + offload |
+|---|---|---|
+| Agent turn 3: prompt tokens reused | 893, 895, 892 | 893, 895, 892 |
+| KV blocks written / found already stored / read | 172 / 0 / 0 | 61 / 89 / 0 |
+| Store bytes written | 66 MiB | 24 MiB |
+
+The blocks hints mark "evict first" (batch jobs, agents' last calls) are no longer written. The 61 written are the kept
+agent contexts, written through when each call finishes; later calls find most of them already stored. They come back
+from the store when the device has no room for them, which this workload doesn't reach (see "Not covered").
+
+### `demo` and `fanout`: overhead and sharing
+
+![integrated fanout sharing](integrated_fanout_sharing.png)
+
+| Run, agent or chat time to first token (mean) | without offload | with offload |
+|---|---|---|
+| `demo` priority (cap 32) | 284 ms | 283 ms |
+| `fanout` priority | 3626 ms | 3640 ms |
+| `fanout` priority + sharing | 950 ms | 951 ms |
+| `fanout` sharing | 2817 ms | 2797 ms |
+
+Every pair is within noise, now including the sharing runs; no block is overwritten in these workloads, so the store
+stays empty. The absolute `fanout` times are about 25% above the baseline's for every run, offload or not: machine
+state, see section 1.
+
+### Still open
+
+- Hybrid models: I-6 (`MESSAGE_BOUNDARY` states in the store) and the Qwen3.5-4B runs, with a Release build.
+- I-7 (retention hints with offload on speculative pipelines) is still rejected.
+- Retention holds don't reach the store (plugin ABI, #4680 arch review), and no workload yet keeps more contexts than
+  the device holds, which is where write-through pays off.
+- A prefetch policy that bounds how long a resumed request waits for the store.
+
 ## Not covered
 
 - Hybrid models (Qwen3.5, linear attention): the local environment can't export them (transformers 5.5.4). The
