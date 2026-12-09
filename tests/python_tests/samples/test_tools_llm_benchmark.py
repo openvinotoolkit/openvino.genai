@@ -1988,3 +1988,12 @@ def test_check_optimum_split_export_requires_split_export_and_private_methods():
         _load_forced_aligner_wrapper().check_optimum_split_export(incomplete)
 
     _load_forced_aligner_wrapper().check_optimum_split_export(_split_export_model())
+
+
+@pytest.mark.samples
+@pytest.mark.qwen3_forced_aligner
+def test_forced_aligner_missing_qwen_asr_points_to_supported_install(monkeypatch):
+    monkeypatch.setitem(sys.modules, "qwen_asr.inference.qwen3_forced_aligner", None)
+
+    with pytest.raises(ImportError, match=r"--no-deps qwen-asr==0\.0\.6"):
+        _load_forced_aligner_wrapper().import_qwen_asr_aligner()

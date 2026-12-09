@@ -28,7 +28,11 @@ def import_qwen_asr_aligner():
     except ImportError as exc:
         raise ImportError(
             "The 'qwen-asr' package is required for Qwen3-ForcedAligner inference. "
-            "Please install it using 'pip install qwen-asr'."
+            "Install its dependencies and then the package itself without dependencies, because its gradio "
+            "dependency conflicts with the pinned pillow: "
+            "'pip install transformers==4.57.6 accelerate==1.12.0 nagisa==0.2.11 soynlp==0.0.493' "
+            "and 'pip install --no-deps qwen-asr==0.0.6' (see the Forced Alignment models section of "
+            "tools/llm_bench/README.md)."
         ) from exc
     return Qwen3ForcedAligner, Qwen3ForceAlignProcessor
 

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import sys
 import types
 from unittest.mock import Mock
 
@@ -15,6 +16,7 @@ from whowhatbench.forced_alignment_evaluator import ForcedAlignmentEvaluator, fo
 from whowhatbench.utils import to_mono_16k
 from whowhatbench.speech_recognition_evaluator import SpeechRecognitionEvaluator
 from whowhatbench.speech_recognition_model_wrappers.forced_aligner_wrappers import (
+    _import_qwen_asr_aligner,
     _OptimumThinker as OptimumThinker,
     check_optimum_split_export,
 )
@@ -468,3 +470,10 @@ def test_check_optimum_split_export_requires_split_export_and_private_methods():
         check_optimum_split_export(incomplete)
 
     check_optimum_split_export(_split_export_model())
+
+
+def test_forced_aligner_missing_qwen_asr_points_to_supported_install(monkeypatch):
+    monkeypatch.setitem(sys.modules, "qwen_asr.inference.qwen3_forced_aligner", None)
+
+    with pytest.raises(ModuleNotFoundError, match=r"qwen3_forced_aligner\].*--no-deps qwen-asr==0\.0\.6"):
+        _import_qwen_asr_aligner()

@@ -22,7 +22,9 @@ def _import_qwen_asr_aligner():
     except ImportError as error:
         raise ModuleNotFoundError(
             "The `qwen-asr` package is required to evaluate Qwen3-ForcedAligner models. "
-            "Please install it with `pip install qwen-asr`."
+            "Install its dependencies with `pip install whowhatbench[qwen3_forced_aligner]` and then the package "
+            "itself without dependencies, because its gradio dependency conflicts with the pinned pillow: "
+            "`pip install --no-deps qwen-asr==0.0.6`."
         ) from error
     return Qwen3ForcedAligner, Qwen3ForceAlignProcessor
 
