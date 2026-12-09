@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from itertools import zip_longest
 
-from transformers import AutoTokenizer, AutoProcessor, AutoConfig
+from transformers import AutoTokenizer, AutoProcessor, AutoConfig, PretrainedConfig
 import openvino as ov
 
 import pandas as pd
@@ -19,13 +19,17 @@ from typing import Any, Optional
 
 from whowhatbench.model_loaders import TORCH_DTYPES, load_model
 from whowhatbench import EVALUATOR_REGISTRY
-from whowhatbench.utils import fix_phi3_v_eos_token_id
+from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_support
 from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
 from whowhatbench.utils import get_json_config, load_audio_dataset, resolve_json_dataset_path, read_json_dataset
+from whowhatbench.artifacts_manager import Metrics
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Used when --base-model is given without --gt-data
+DEFAULT_GT_DATA = "gt_data.csv"
 
 # Supported keys for --sd-generation-config and their expected Python types.
 # When updating this dict, also update the CLI help string for --sd-generation-config below to keep them consistent.
@@ -123,7 +127,8 @@ def parse_args():
         default=None,
         help=(
             "CSV file for ground truth outputs. If --base-model is provided, this file will be generated/"
-            "overwritten with --base-model evaluation. If --base-model is not provided, the file must exist."
+            "overwritten with --base-model evaluation (default: gt_data.csv in the current directory). "
+            "If --base-model is not provided, the file must exist."
         ),
     )
     parser.add_argument(
@@ -149,6 +154,7 @@ def parse_args():
             "visual-text-only",
             "visual-video-text",
             "image-to-image",
+            "multi-image-to-image",
             "image-inpainting",
             "text-embedding",
             "image-embedding",
@@ -168,6 +174,7 @@ def parse_args():
         "visual-video-text - for Visual Language Models with video inputs, \n"
         "text-to-image - for image generation, \n"
         "image-to-image - for image generation based on image and prompt, \n"
+        "multi-image-to-image - for image generation based on multiple images and a prompt, \n"
         "image-inpainting - for image generation based on image, mask and prompt, \n"
         "text-to-video - for video generation, \n"
         "image-to-video - for video generation conditioned on an input image and prompt, \n"
@@ -176,7 +183,7 @@ def parse_args():
         "image-embedding - for creation of embedding for a list of texts and images, \n"
         "video-embedding - for creation of embedding for a list of texts and videos, \n"
         "speech-generation - for text to speech generation, \n"
-        "speech-recognition - for speech to text generation, with native ASR models (FunASR) "
+        "speech-recognition - for speech to text generation, with native ASR models (FunASR, Whisper) "
         "or audio-capable multimodal models",
     )
     parser.add_argument(
@@ -193,6 +200,7 @@ def parse_args():
         default=None,
         help="Dataset source. For non-agent model types, this is passed to datasets.load_dataset "
         "as path,name (for example wikitext,wikitext-2-v1) and must follow Hugging Face datasets semantics. "
+        "Image-to-image model types also accept a local .json/.jsonl manifest. "
         "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
         "messages/tools records. If not provided, built-in defaults are used.",
     )
@@ -221,7 +229,7 @@ def parse_args():
     )
     parser.add_argument(
         "--num-samples",
-        type=int,
+        type=positive_integer,
         default=None,
         help="Maximum number of prompts to use from dataset",
     )
@@ -294,15 +302,17 @@ def parse_args():
     )
     parser.add_argument(
         "--image-size",
-        type=int,
+        type=positive_integer,
         default=None,
-        help="Text-to-image specific parameter that defines the image resolution.",
+        help="Defines a square image resolution for text-to-image and multi-image-to-image. "
+        "For multi-image-to-image, it overrides the per-sample width and height; samples without them use "
+        f"{EVALUATOR_REGISTRY['multi-image-to-image'].DEFAULT_IMAGE_SIZE}.",
     )
     parser.add_argument(
         "--num-inference-steps",
         type=int,
         default=None,
-        help="Text-to-image/text-to-video specific parameter that defines the number of denoising steps.",
+        help="Defines the number of denoising steps for image and video generation.",
     )
     parser.add_argument(
         "--seed",
@@ -388,6 +398,15 @@ def parse_args():
         "If the base/target model is a HuggingFace model ID, gguf-file should be a relative path.",
     )
     parser.add_argument(
+        "--les-predictor",
+        type=str,
+        default=None,
+        help="Path to the LES (lookahead expert scheduling) predictor file (.safetensors) of a Mixture-of-Experts "
+        "model. GenAI text models only (--genai, model types text, text-agent, text-chat). The GPU uses it with MoE "
+        "offloading (e.g. --ov-config with OFFLOAD_RATIO) to prefetch the experts of the next MoE "
+        "layer; it does not change the generated text, and devices without LES support ignore it.",
+    )
+    parser.add_argument(
         "--draft-model",
         default=None,
         help="Path to draft model folder including IR files for Speculative decoding generation.",
@@ -422,9 +441,8 @@ def parse_args():
         "--image-dir",
         type=str,
         default=None,
-        help="Directory holding the conditioning images for image-to-video generation. Relative filenames in the "
-        "test data's 'images'/'image' column are resolved against it; when the column is absent the images are "
-        "looked up as 0.png, 1.png, ... Not needed for the default dataset.",
+        help="Directory holding conditioning images for image-to-image or image-to-video generation. Relative filenames in the "
+        "test data's 'images'/'image' column are resolved against it. Not needed for the default dataset.",
     )
     parser.add_argument(
         "--video-frames-num",
@@ -449,10 +467,11 @@ def parse_args():
         "--speech-language",
         type=str,
         default="",
-        help="For speech-generation: language code, currently used only for Kokoro. "
-        "If omitted, the default language used is 'en-us'. \n"
+        help="Speech-generation language. For Qwen3 this can be values such as English, Chinese, or Auto. "
+        "For Kokoro this can be values such as en-us, en-gb, es, fr-fr, hi, it, pt-br, ja, or zh."
         "For speech-recognition: the language forced during transcription, in the form the model expects. "
-        "FunASR takes a code such as 'en', 'zh' or 'ja' and defaults to 'en'; audio VLMs take a name such as "
+        "FunASR takes a code such as 'en', 'zh' or 'ja' and defaults to 'en'; Whisper takes a code such as 'en' "
+        "and detects the language from the audio when unset; audio VLMs take a name such as "
         "'English' or 'Japanese' and default to 'English'.",
     )
     parser.add_argument(
@@ -462,6 +481,24 @@ def parse_args():
         help="Speech-generation voice name (for example, af_heart for Kokoro or Ethan for Qwen3-Omni). \n"
         "For SpeechT5, please use --speaker_embeddings parameter to specify the voice. "
         "If omitted, WWB uses the model-specific default speaker/voice.",
+    )
+    parser.add_argument(
+        "--speech-instruct",
+        type=str,
+        default="",
+        help="Optional natural-language style instruction for Qwen3 CustomVoice and VoiceDesign.",
+    )
+    parser.add_argument(
+        "--speech-ref-audio",
+        type=str,
+        default="",
+        help="Optional reference wav path for Qwen3 Base voice-clone generation.",
+    )
+    parser.add_argument(
+        "--speech-ref-text",
+        type=str,
+        default="",
+        help="Optional reference transcript text for Qwen3 Base voice-clone generation.",
     )
     parser.add_argument(
         "--tts-eval-whisper-model",
@@ -511,6 +548,40 @@ def parse_args():
         "Any other keys will be ignored with a warning. "
         'Example: \'{"num_assistant_tokens": 10, "branching_factor": 4, "tree_depth": 3}\'',
     )
+    parser.add_argument(
+        "--metrics",
+        nargs="+",
+        choices=[
+            Metrics.SIMILARITY.value,
+            Metrics.DIVERGENCY.value,
+            Metrics.KL_DIVERGENCY.value,
+            Metrics.TOKEN_SIMILARITY.value,
+        ],
+        required=False,
+        default=[Metrics.SIMILARITY.value],
+        help="List of metrics to compute. It applicable for text generation now.\n"
+        "similarity: Compute the similarity between generated and reference text. Default. \n"
+        "divergency: Compute the FDT, FDT norm, SDT, SDT norm between generated and reference encoded answer. \n"
+        "kl_divergency: Compute the KL divergence for the prompt tokens. Prompt is divided into two parts: prefix and scored tail. "
+        "Scored tail is used for the actual KL divergence computation. Context/scoring range may be adjasted with --kld-ctx, --kld-chunk. \n"
+        "token_similarity: Collect the tokenized prompt and generated results, no checks are performed at that moment.",
+    )
+    parser.add_argument(
+        "--kld-ctx",
+        dest="kld_ctx",
+        type=positive_integer,
+        default=None,
+        help="Applicable with `--metrics kl_divergency`. "
+        "KL divergence is calculated based on prompt tokens. This parameter specifies the number of tokens for KL divergence which "
+        "will be used for evaluation. Context will be split it into prefix and scored tail.",
+    )
+    parser.add_argument(
+        "--kld-chunk",
+        dest="kld_chunk",
+        type=positive_integer,
+        default=None,
+        help="Chunk size for KL divergence scoring loop. The selected context is still scored on its second half.",
+    )
 
     return parser.parse_args()
 
@@ -537,6 +608,11 @@ def check_args(args):
         )
     if args.hf and args.empty_adapters:
         raise ValueError("'empty_adapters' mode is not supported for HF Transformers.")
+    if args.les_predictor is not None:
+        if not args.genai or args.model_type not in ("text", "text-agent", "text-chat"):
+            raise ValueError("--les-predictor requires --genai and model type text, text-agent or text-chat")
+        if not os.path.isfile(args.les_predictor):
+            raise ValueError(f"LES predictor file does not exist: {args.les_predictor}")
     if args.torch_dtype is not None and not args.hf:
         raise ValueError("--torch-dtype requires --hf")
     if args.speaker_embeddings is not None and not os.path.exists(args.speaker_embeddings):
@@ -562,10 +638,56 @@ def check_args(args):
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 
+    if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text":
+        raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
+
 
 def load_prompts(args):
     if args.dataset is None:
         return None
+    # Allow passing a local CSV file through the same --dataset interface.
+    # This keeps VLM evaluation deterministic and independent of remote dataset
+    # availability. The CSV must contain a "prompts" column and may optionally
+    # contain "images" and "videos" columns (paths or None). Image paths are
+    # resolved relative to the CSV file location when not absolute.
+    dataset_path = Path(args.dataset)
+    if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
+        from transformers.image_utils import load_image
+
+        base_dir = dataset_path.resolve().parent
+        df = pd.read_csv(dataset_path)
+        if "prompts" not in df.columns:
+            raise ValueError(
+                f"Local dataset CSV '{dataset_path}' must contain a 'prompts' column, got columns: {list(df.columns)}."
+            )
+
+        def _resolve_media(value):
+            if value is None:
+                return None
+            # pandas represents empty cells as NaN (float)
+            if isinstance(value, float) and pd.isna(value):
+                return None
+            text = str(value).strip()
+            if text == "" or text.lower() == "none":
+                return None
+            path = Path(text)
+            if not path.is_absolute():
+                path = base_dir / path
+            return str(path)
+
+        prompts = list(df["prompts"])
+        if "images" in df.columns:
+            images = [
+                load_image(resolved) if (resolved := _resolve_media(v)) is not None else None for v in df["images"]
+            ]
+        else:
+            images = [None] * len(prompts)
+        if "videos" in df.columns:
+            videos = [_resolve_media(v) for v in df["videos"]]
+        else:
+            videos = [None] * len(prompts)
+
+        return {"prompts": prompts, "images": images, "videos": videos}
 
     dataset_split = "validation"
     if args.split is not None:
@@ -577,19 +699,60 @@ def load_prompts(args):
     looks_like_local_path = (
         candidate_path.is_absolute() or path.startswith(("./", "../", "~/")) or candidate_path.exists()
     )
+    is_image_to_image = getattr(args, "model_type", None) in ("image-to-image", "multi-image-to-image")
     if is_json_dataset_file and looks_like_local_path:
-        raise ValueError(
-            "--dataset points to a local .json/.jsonl file, which is supported only for "
-            "--model-type text-agent or --model-type visual-text-agent. "
-            "For non-agent model types, pass a Hugging Face dataset id/path[,name] instead."
-        )
-    if not separator:
-        name = None
-    data = load_dataset(path=path, name=name, split=dataset_split)
+        if not is_image_to_image:
+            raise ValueError(
+                "--dataset points to a local .json/.jsonl file, which is supported only for "
+                "--model-type text-agent or --model-type visual-text-agent. "
+                "For non-agent model types, pass a Hugging Face dataset id/path[,name] instead."
+            )
+        dataset_split = args.split if args.split is not None else "train"
+        data = load_dataset("json", data_files=str(candidate_path), split=dataset_split)
+    else:
+        if not separator:
+            name = None
+        data = load_dataset(path=path, name=name, split=dataset_split)
+
+    if is_image_to_image:
+        return prepare_image_to_image_prompts(data, args)
 
     res = data[args.dataset_field]
     prompts = {"prompts": list(res)}
     logger.info("Prompts source path %s name %s split %s: count=%d", path, name, dataset_split, len(res))
+    return prompts
+
+
+def prepare_image_to_image_prompts(data, args):
+    column_names = set(data.column_names)
+    prompt_field = next((field for field in (args.dataset_field, "prompts") if field in column_names), None)
+    image_field = next(
+        (field for field in ("input_images", "images", "image") if field in column_names),
+        None,
+    )
+    if prompt_field is None or image_field is None:
+        raise ValueError(
+            "Image-to-image datasets must contain a prompt column and one of 'input_images', 'images', or 'image'"
+        )
+    if args.num_samples is not None:
+        data = data.select(range(min(args.num_samples, len(data))))
+    prompts = {
+        "prompts": list(data[prompt_field]),
+        "images": list(data[image_field]),
+        **{
+            key: list(data[key])
+            for key in ("negative_prompt", "guidance_scale", "width", "height")
+            if key in column_names
+        },
+    }
+    logger.info(
+        "Prompts source path %s split %s: prompt field %s, image field %s, count=%d",
+        args.dataset,
+        data.split,
+        prompt_field,
+        image_field,
+        len(prompts["prompts"]),
+    )
     return prompts
 
 
@@ -614,6 +777,7 @@ def load_tokenizer(args):
     # Define kwargs based on args attributes
     kwargs = {}
     if args.gguf_file:
+        patch_transformers_gguf_support()
         kwargs['gguf_file'] = args.gguf_file
 
     tokenizer = None
@@ -627,9 +791,21 @@ def load_tokenizer(args):
                     args.tokenizer, trust_remote_code=False, **kwargs
                 )
             except Exception:
-                tokenizer = AutoTokenizer.from_pretrained(
-                    args.tokenizer, trust_remote_code=True, **kwargs
-                )
+                try:
+                    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True, **kwargs)
+                except Exception:
+                    # For a GenAI .gguf target the pipeline carries its own tokenizer built from
+                    # the gguf, so an external HF tokenizer is optional. transformers can't read
+                    # every gguf tokenizer (e.g. gemma's), so degrade gracefully instead of failing.
+                    if args.genai and args.gguf_file:
+                        logger.warning(
+                            "Could not load an external tokenizer for %s (gguf-file %s); "
+                            "relying on the GenAI pipeline's built-in gguf tokenizer.",
+                            args.tokenizer,
+                            args.gguf_file,
+                        )
+                    else:
+                        raise
     elif args.base_model is not None:
         try:
             tokenizer = AutoTokenizer.from_pretrained(
@@ -660,6 +836,18 @@ def load_processor(args):
     model_id = args.base_model if args.base_model is not None else args.target_model
     if model_id is None:
         return None, None
+
+    if args.gguf_file:
+        patch_transformers_gguf_support()
+
+    config_path = Path(model_id) / "config.json"
+    if (
+        getattr(args, "genai", False)
+        and config_path.is_file()
+        and get_json_config(config_path).get("model_type") == "minicpmv4_7"
+    ):
+        # MiniCPM-V 4.7 preprocessing is performed inside GenAI's VLMPipeline.
+        return None, PretrainedConfig.from_json_file(config_path)
 
     try:
         config = AutoConfig.from_pretrained(model_id, trust_remote_code=False)
@@ -693,13 +881,34 @@ def load_processor(args):
                 trust_remote_code=True)
             preprocessor = NanollavaProcessorWrapper(model.process_images, model.config, model.dtype, tokenizer)
             config = model.config
-        elif config.model_type == "videochat_flash_qwen":
+        elif config.model_type in ("videochat_flash_qwen", "internvl_chat"):
+            # Remote-code InternVL (internvl_chat) checkpoints are preprocessed with the tokenizer and config only
+            # (see inputs_preprocessors/internvl.py). Their processor_config.json may still reference the native
+            # transformers InternVLProcessor, which requires tokenizer attributes (e.g. start_image_token)
+            # that the remote-code tokenizer does not define, so the processor must not be instantiated.
             preprocessor = None
         else:
             preprocessor = AutoProcessor.from_pretrained(preprocessor_id, trust_remote_code=False)
     except Exception:
-        preprocessor = AutoProcessor.from_pretrained(preprocessor_id, trust_remote_code=True)
+        if config.model_type == "minicpmv4_7":
+            preprocessor = load_minicpmv4_7_processor(preprocessor_id)
+        else:
+            preprocessor = AutoProcessor.from_pretrained(preprocessor_id, trust_remote_code=True)
     return preprocessor, config
+
+
+def load_minicpmv4_7_processor(model_id):
+    # Original MiniCPM-V 4.7 checkpoints point to remote processor code written for an older transformers version.
+    # Assemble the processor from native classes instead (MiniCPM-V 4.7 reuses the 4.6 image and video processors).
+    from transformers import MiniCPMV4_6ImageProcessor, MiniCPMV4_6VideoProcessor, MiniCPMV4_7Processor
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    return MiniCPMV4_7Processor(
+        image_processor=MiniCPMV4_6ImageProcessor.from_pretrained(model_id),
+        video_processor=MiniCPMV4_6VideoProcessor.from_pretrained(model_id),
+        tokenizer=tokenizer,
+        chat_template=tokenizer.chat_template,
+    )
 
 
 def diff_strings(a: str, b: str, *, use_loguru_colors: bool = False) -> str:
@@ -798,26 +1007,6 @@ def genai_gen_chat_text(
     return answers
 
 
-def llamacpp_gen_text(
-    model,
-    tokenizer,
-    question,
-    max_new_tokens,
-    skip_question,
-    use_chat_template=False,
-    empty_adapters=False,
-    num_assistant_tokens=0,
-    assistant_confidence_threshold=0.0,
-    generation_config_extra=None,
-):
-    if use_chat_template:
-        output = model.create_chat_completion(messages=[{"role": "user", "content": question}], max_tokens=max_new_tokens, temperature=0.0)
-        return output["choices"][0]["message"]["content"]
-    else:
-        output = model(question, max_tokens=max_new_tokens, echo=False, temperature=0.0)
-        return output["choices"][0]["text"]
-
-
 def genai_gen_image(model, prompt, num_inference_steps, generator=None, empty_adapters=False):
     kwargs = {}
     adapter_config = getattr(model, "adapter_config", None)
@@ -846,15 +1035,19 @@ def genai_gen_image(model, prompt, num_inference_steps, generator=None, empty_ad
     return Image.fromarray(image_tensor.data[0])
 
 
-def genai_gen_image2image(model, prompt, image, num_inference_steps, generator=None):
-    image_data = ov.Tensor(np.array(image)[None])
-    image_tensor = model.generate(
-        prompt,
-        image=image_data,
-        num_inference_steps=num_inference_steps,
-        strength=0.8,
-        generator=generator,
-    )
+def genai_gen_image2image(model, prompt, image, num_inference_steps, generator=None, **generation_kwargs):
+    multiple_images = isinstance(image, (list, tuple))
+    images = list(image) if multiple_images else [image]
+    image_data = [ov.Tensor(np.array(item)[None]) for item in images]
+    kwargs = {
+        "image": image_data if multiple_images else image_data[0],
+        "num_inference_steps": num_inference_steps,
+        "generator": generator,
+        **generation_kwargs,
+    }
+    if not multiple_images:
+        kwargs["strength"] = 0.8
+    image_tensor = model.generate(prompt, **kwargs)
     return Image.fromarray(image_tensor.data[0])
 
 
@@ -941,7 +1134,17 @@ def _is_voice_pack_enabled_model(model):
     return voices_dir.is_dir()
 
 
-def genai_gen_speech(model, prompt, speaker_embedding=None, language="", voice=""):
+def genai_gen_speech(
+    model,
+    prompt,
+    speaker_embedding=None,
+    language="",
+    voice="",
+    instruct="",
+    max_new_tokens=None,
+    ref_audio="",
+    ref_text="",
+):
     from whowhatbench.speech_generation_evaluator import GenAIOmniSpeechWrapper
 
     if isinstance(model, GenAIOmniSpeechWrapper):
@@ -953,7 +1156,24 @@ def genai_gen_speech(model, prompt, speaker_embedding=None, language="", voice="
 
         generation_properties = {}
         if isinstance(language, str) and language.strip():
-            generation_properties["language"] = language.strip().lower()
+            generation_properties["language"] = language.strip()
+
+        if isinstance(instruct, str) and instruct.strip():
+            generation_properties["instruct"] = instruct.strip()
+
+        if max_new_tokens is not None:
+            generation_properties["max_new_tokens"] = int(max_new_tokens)
+
+        selected_voice = voice.strip() if isinstance(voice, str) else ""
+        generation_properties["voice"] = selected_voice
+
+        selected_ref_text = ref_text.strip() if isinstance(ref_text, str) else ""
+        if selected_ref_text:
+            generation_properties["ref_text"] = selected_ref_text
+
+        selected_ref_audio = ref_audio.strip() if isinstance(ref_audio, str) else ""
+        if selected_ref_audio:
+            generation_properties["ref_audio"] = selected_ref_audio
 
         # Kokoro voice-pack exports select the voice by loading <model_dir>/voices/<voice>.bin
         # and forwarding it as the speaker embedding.
@@ -1105,7 +1325,8 @@ def genai_gen_reranking(model, tokenizer, query, documents):
 def is_model_with_automatic_crop(config):
     return (
         "internvl" in config.model_type
-        or "minicpmv" in config.model_type
+        # remote-code MiniCPM-V only: the native transformers ones (e.g. minicpmv4_7) return the prompt with the answer
+        or config.model_type == "minicpmv"
         or "minicpmo" in config.model_type
         or "videochat_flash_qwen" in config.model_type
     )
@@ -1130,19 +1351,13 @@ def create_evaluator(base_model, args):
         if task == "text":
             tokenizer = load_tokenizer(args) if not args.llamacpp else None
 
-            if args.genai:
-                gen_answer_fn = genai_gen_text
-            elif args.llamacpp:
-                gen_answer_fn = llamacpp_gen_text
-            else:
-                gen_answer_fn = None
-
             if args.llamacpp:
                 use_chat_template = args.llamacpp_chat and not args.omit_chat_template
             else:
                 use_chat_template = (
                     tokenizer is not None and tokenizer.chat_template is not None and not args.omit_chat_template
                 )
+
             return EvaluatorCLS(
                 base_model=base_model,
                 gt_data=args.gt_data,
@@ -1152,7 +1367,6 @@ def create_evaluator(base_model, args):
                 max_new_tokens=args.max_new_tokens,
                 num_samples=args.num_samples,
                 language=args.language,
-                gen_answer_fn=gen_answer_fn,
                 use_chat_template=use_chat_template,
                 long_prompt=(not args.short_prompt),
                 num_assistant_tokens=(
@@ -1164,6 +1378,11 @@ def create_evaluator(base_model, args):
                     if args.assistant_confidence_threshold is not None else 0.0
                 ),
                 generation_config_extra=args.generation_config_extra,
+                kld_ctx=args.kld_ctx,
+                kld_chunk=args.kld_chunk,
+                metrics_list=args.metrics,
+                is_genai=args.genai,
+                is_llamacpp=args.llamacpp,
             )
         elif task == "text-agent" or task == "visual-text-agent":
             tokenizer = load_tokenizer(args)
@@ -1240,6 +1459,10 @@ def create_evaluator(base_model, args):
                 vocoder_path=args.vocoder_path,
                 speech_language=args.speech_language,
                 speech_voice=args.speech_voice,
+                speech_instruct=args.speech_instruct,
+                speech_ref_audio=args.speech_ref_audio,
+                speech_ref_text=args.speech_ref_text,
+                max_new_tokens=args.max_new_tokens,
             )
         elif task == "visual-text" or task == "visual-video-text" or task == "visual-text-only":
             processor, config = load_processor(args)
@@ -1268,7 +1491,10 @@ def create_evaluator(base_model, args):
                 language=args.language,
                 long_prompt=(not args.short_prompt),
             )
-        elif task == "image-to-image":
+        elif task in ("image-to-image", "multi-image-to-image"):
+            resolution = None
+            if task == "multi-image-to-image" and args.image_size is not None:
+                resolution = (args.image_size, args.image_size)
             return EvaluatorCLS(
                 base_model=base_model,
                 gt_data=args.gt_data,
@@ -1278,6 +1504,8 @@ def create_evaluator(base_model, args):
                 gen_image_fn=genai_gen_image2image if args.genai else None,
                 is_genai=args.genai,
                 seed=args.seed,
+                image_dir=args.image_dir,
+                resolution=resolution,
             )
         elif task == "image-inpainting":
             return EvaluatorCLS(
@@ -1439,6 +1667,31 @@ def print_text_results(evaluator):
         logger.info("## Diff:\n%s\n", diff)
 
 
+def print_text_results_metrics_list(evaluator, metric_of_interest=None):
+    worst_examples = evaluator.worst_examples(top_k=5, metric=metric_of_interest)
+    for i, e in enumerate(worst_examples):
+        logger.info(
+            "======================================================================================================="
+        )
+        logger.info("## Prompt %d:\n%s\n", i + 1, e["prompt"])
+        logger.info("## %s value:%.4f\n", metric_of_interest, e[metric_of_interest])
+
+        if metric_of_interest in [Metrics.DIVERGENCY.value, Metrics.SIMILARITY.value]:
+            ref_text = ""
+            actual_text = ""
+            diff = ""
+            for l1, l2 in zip_longest(e["source_model"].splitlines(), e["optimized_model"].splitlines(), fillvalue=""):
+                if l1 == "" and l2 == "":
+                    continue
+                ref_text += l1 + "\n"
+                actual_text += l2 + "\n"
+                diff += diff_strings(l1, l2) + "\n"
+
+            logger.info("## Reference text:\n%s\n", ref_text)
+            logger.info("## Actual text:\n%s\n", actual_text)
+            logger.info("## Diff:\n%s\n", diff)
+
+
 def print_image_results(evaluator):
     metric_of_interest = "similarity"
     pd.set_option('display.max_colwidth', None)
@@ -1510,6 +1763,10 @@ def _log_speech_metrics_summary(all_metrics: pd.DataFrame) -> None:
     logger.info("%s\n%s", overall_df.to_string(index=True), component_df.to_string(index=True))
 
 
+def _format_metrics_summary(all_metrics: pd.DataFrame) -> str:
+    return all_metrics.to_string(index=True, float_format=lambda value: f"{value:.7f}")
+
+
 def print_speech_results(evaluator):
     metric_of_interest = "overall similarity"
     worst_examples = evaluator.worst_examples(top_k=5, metric=metric_of_interest)
@@ -1532,6 +1789,12 @@ def print_speech_results(evaluator):
 def main():
     args = parse_args()
     check_args(args)
+
+    if args.base_model is not None and args.gt_data is None:
+        args.gt_data = DEFAULT_GT_DATA
+        logger.warning(
+            f"--gt-data was not provided, ground truth data will be saved to '{os.path.abspath(args.gt_data)}'"
+        )
 
     if args.num_assistant_tokens is not None:
         logger.warning(
@@ -1611,6 +1874,8 @@ def main():
         else:
             kwargs["alphas"] = [1.0] * len(args.adapters)
     kwargs["empty_adapters"] = args.empty_adapters
+    if args.les_predictor is not None:
+        kwargs["les_predictor"] = args.les_predictor
     if args.model_type in ("text-embedding", "image-embedding", "video-embedding"):
         kwargs["embeds_pooling"] = args.embeds_pooling_type
         kwargs["embeds_normalize"] = args.embeds_normalize
@@ -1651,6 +1916,8 @@ def main():
         kwargs["speech_language"] = args.speech_language
 
     kwargs["llamacpp_n_ctx"] = args.llamacpp_n_ctx
+    if args.llamacpp and args.metrics and Metrics.KL_DIVERGENCY.value in args.metrics:
+        kwargs["llamacpp_logits_all"] = True
 
     if args.base_model is not None:
         base_model = load_model(
@@ -1721,7 +1988,7 @@ def main():
         if args.model_type == "speech-generation":
             _log_speech_metrics_summary(all_metrics)
         else:
-            logger.info(all_metrics)
+            logger.info("%s", _format_metrics_summary(all_metrics))
 
         if args.output:
             os.makedirs(args.output, exist_ok=True)
@@ -1733,7 +2000,6 @@ def main():
 
     if args.verbose and (args.target_model or args.target_data):
         if args.model_type in [
-            "text",
             "text-agent",
             "text-chat",
             "visual-text",
@@ -1744,6 +2010,9 @@ def main():
             "visual-text-only",
         ]:
             print_text_results(evaluator)
+        elif args.model_type in ["text"]:
+            for metrcis in args.metrics:
+                print_text_results_metrics_list(evaluator, metrcis)
         elif (
             "text-to-image" in args.model_type
             or "image-to-image" in args.model_type

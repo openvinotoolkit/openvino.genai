@@ -4,6 +4,7 @@
 #include "visual_language/qwen3_vl/classes.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 
 #include "utils.hpp"
@@ -28,40 +29,40 @@ namespace {
 
 constexpr float DEFAULT_METADATA_FPS = 24.0f;
 
+}  // namespace
+
 /**
  * @brief Calculates timestamps for video frames based on encoded video metadata.
  * @return Vector of float timestamps corresponding to each video frame.
  */
-std::vector<float> calculate_timestamps(const VideoMetadata& video_metadata, size_t merge_size) {
+std::vector<float> calculate_video_timestamps(const VideoMetadata& video_metadata, size_t temporal_patch_size) {
     OPENVINO_ASSERT(video_metadata.fps >= 0.0f, "Video metadata fps must be non-negative for timestamp calculation.");
 
     float metadata_fps = video_metadata.fps;
     if (metadata_fps == 0.0f) {
-        GENAI_WARN("Qwen3-VL requires frame timestamps to construct prompts, but VideoMetadata is missing or fps is not set. "
+        GENAI_WARN("The model requires frame timestamps to construct prompts, but VideoMetadata is missing or fps is not set. "
             "Defaulting to 24 fps. Please provide VideoMetadata with fps for more accurate results.");
         metadata_fps = DEFAULT_METADATA_FPS;
     }
 
     // Copy frames_indices since padding may be needed
     std::vector<size_t> frames_indices = video_metadata.frames_indices;
-    if (frames_indices.size() % merge_size != 0) {
+    if (frames_indices.size() % temporal_patch_size != 0) {
         frames_indices.resize(
-            frames_indices.size() + (merge_size - frames_indices.size() % merge_size),
+            frames_indices.size() + (temporal_patch_size - frames_indices.size() % temporal_patch_size),
             frames_indices.back()
         );
     }
 
     std::vector<float> timestamps;
-    timestamps.reserve(frames_indices.size() / merge_size);
-    for (size_t i = 0; i < frames_indices.size(); i += merge_size) {
-        const float timestamp = (static_cast<float>(frames_indices[i] + frames_indices[i + merge_size - 1]))
+    timestamps.reserve(frames_indices.size() / temporal_patch_size);
+    for (size_t i = 0; i < frames_indices.size(); i += temporal_patch_size) {
+        const float timestamp = (static_cast<float>(frames_indices[i] + frames_indices[i + temporal_patch_size - 1]))
             / 2.0f / metadata_fps;
         timestamps.push_back(timestamp);
     }
     return timestamps;
 }
-
-}  // namespace
 
 /**
  * @brief Populates video metadata and computes frame sampling indices based on video processor config.
@@ -99,20 +100,20 @@ void fill_video_metadata(EncodedVideo& encoded_video,
         num_frames = static_cast<size_t>(
             total_num_frames / static_cast<double>(video_metadata.fps) * static_cast<double>(video_config.fps)
         );
-        num_frames = std::clamp(num_frames, video_config.min_frames, std::min(video_config.max_frames, total_num_frames));
+        // Not std::clamp: min_frames may exceed total_num_frames, and the transformers processors cap at the total.
+        num_frames = std::min({std::max(num_frames, video_config.min_frames), video_config.max_frames, total_num_frames});
     } else if (num_frames == 0) {
-        num_frames = std::clamp(total_num_frames, video_config.min_frames, video_config.max_frames);
+        num_frames = std::min(std::max(total_num_frames, video_config.min_frames), video_config.max_frames);
     }
 
     OPENVINO_ASSERT(num_frames > 1 && num_frames <= total_num_frames,
                     "Invalid number of frames (" + std::to_string(num_frames) + ") for video sampling.");
 
     video_metadata.frames_indices.reserve(num_frames);
+    // np.linspace(0, total - 1, n).round() of the transformers processors: i * step, then halves rounded to even.
+    const double step = static_cast<double>(total_num_frames - 1) / static_cast<double>(num_frames - 1);
     for (size_t i = 0; i < num_frames; ++i) {
-        size_t frame_idx = static_cast<size_t>(std::round(
-            static_cast<double>(i) * static_cast<double>(total_num_frames - 1) / static_cast<double>(num_frames - 1)
-        ));
-        video_metadata.frames_indices.push_back(frame_idx);
+        video_metadata.frames_indices.push_back(static_cast<size_t>(std::nearbyint(static_cast<double>(i) * step)));
     }
 }
 
@@ -148,11 +149,24 @@ std::pair<ov::Tensor, ov::Tensor> get_position_interpolation_indices_and_weights
         const float h_scale = h > 1 ? static_cast<float>(num_grid_per_side - 1) / (h - 1) : 0.0f;
         const float w_scale = w > 1 ? static_cast<float>(num_grid_per_side - 1) / (w - 1) : 0.0f;
 
+        // Match torch.linspace's endpoint-based rounding for vision position interpolation.
         for (size_t i = 0; i < h; ++i) {
-            h_idxs[i] = static_cast<float>(i) * h_scale;
+            if (h == 1 || i < h / 2) {
+                h_idxs[i] = static_cast<float>(i) * h_scale;
+            } else {
+                h_idxs[i] = std::fma(-h_scale,
+                                     static_cast<float>(h - i - 1),
+                                     static_cast<float>(num_grid_per_side - 1));
+            }
         }
         for (size_t i = 0; i < w; ++i) {
-            w_idxs[i] = static_cast<float>(i) * w_scale;
+            if (w == 1 || i < w / 2) {
+                w_idxs[i] = static_cast<float>(i) * w_scale;
+            } else {
+                w_idxs[i] = std::fma(-w_scale,
+                                     static_cast<float>(w - i - 1),
+                                     static_cast<float>(num_grid_per_side - 1));
+            }
         }
 
         // Compute floor/ceil indices and interpolation weights
@@ -408,48 +422,30 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderQwen3VL::encode_videos(
     return encoded_videos;
 }
 
-void InputsEmbedderQwen3VL::expand_video_tags_in_prompt(
-    std::string& unified_prompt,
-    const std::vector<EncodedVideo>& encoded_videos,
-    const std::vector<size_t>& videos_sequence,
-    size_t video_base_id
-) const {
-    std::vector<std::array<size_t, 3>> video_grid_thw_list;
-    video_grid_thw_list.reserve(encoded_videos.size());
+std::string InputsEmbedderQwen3VL::get_expanded_video_tag(const EncodedVideo& encoded_video) const {
+    const auto [grid_t, grid_h, grid_w] = qwen2_vl_utils::get_grid_thw(encoded_video);
 
-    for (const auto& encoded_video : encoded_videos) {
-        size_t grid_t = encoded_video.frame_num;
-        OPENVINO_ASSERT(grid_t > 0, "Video input must contain at least one frame.");
-        size_t grid_h = encoded_video.resized_source_size.height;
-        size_t grid_w = encoded_video.resized_source_size.width;
-        video_grid_thw_list.push_back({grid_t, grid_h, grid_w});
-    }
+    // Calculate number of video pad tokens for each frame
+    const size_t num_video_pad_tokens = calc_tokens_num(1, grid_h, grid_w);
 
-    for (size_t video_id : videos_sequence) {
-        auto [grid_t, grid_h, grid_w] = video_grid_thw_list.at(video_id - video_base_id);
-        // Calculate number of video pad tokens for each frame
-        const size_t num_video_pad_tokens = calc_tokens_num(1, grid_h, grid_w);
+    const size_t spatial_merge_size = m_vision_encoder->get_processor_config().merge_size;
+    auto timestamps = calculate_video_timestamps(encoded_video.metadata, spatial_merge_size);
+    OPENVINO_ASSERT(timestamps.size() == grid_t, "Timestamps size does not match the number of frames");
 
-        const auto& encoded_video = encoded_videos.at(video_id - video_base_id);
-        const size_t spatial_merge_size = m_vision_encoder->get_processor_config().merge_size;
-        auto timestamps = calculate_timestamps(encoded_video.metadata, spatial_merge_size);
-        OPENVINO_ASSERT(timestamps.size() == grid_t, "Timestamps size does not match the number of frames");
-
-        std::string expanded_tag;
-        for (size_t grid_t_idx = 0; grid_t_idx < grid_t; ++grid_t_idx) {
-            std::stringstream timestamp_ss;
-            timestamp_ss << std::fixed << std::setprecision(1) << timestamps[grid_t_idx];
-            const std::string timestamp_str = "<" + timestamp_ss.str() + " seconds>";
-            expanded_tag.append(timestamp_str);
-            expanded_tag.append(m_vlm_config.vision_start_token);
-            for (size_t i = 0; i < num_video_pad_tokens; ++i) {
-                expanded_tag.append(m_vlm_config.video_pad_token);
-            }
-            expanded_tag.append(m_vlm_config.vision_end_token);
+    std::string expanded_tag;
+    for (size_t grid_t_idx = 0; grid_t_idx < grid_t; ++grid_t_idx) {
+        std::stringstream timestamp_ss;
+        timestamp_ss << std::fixed << std::setprecision(1) << timestamps[grid_t_idx];
+        const std::string timestamp_str = "<" + timestamp_ss.str() + " seconds>";
+        expanded_tag.append(timestamp_str);
+        expanded_tag.append(m_vlm_config.vision_start_token);
+        for (size_t i = 0; i < num_video_pad_tokens; ++i) {
+            expanded_tag.append(m_vlm_config.video_pad_token);
         }
-
-        unified_prompt.replace(unified_prompt.find(NATIVE_VIDEO_TAG), NATIVE_VIDEO_TAG.length(), expanded_tag);
+        expanded_tag.append(m_vlm_config.vision_end_token);
     }
+
+    return expanded_tag;
 }
 
 void InputsEmbedderQwen3VL::add_interpolated_pos_embeds(
@@ -588,6 +584,12 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen3VL::run_video_image_embeddi
     ov::Tensor concatenated_embeds =
         qwen2_vl_utils::concatenate_video_image_embeds(reordered_video_embeds, reordered_image_embeds);
 
+    if (reordered_video_embeds.size() + reordered_image_embeds.size() == 1) {
+        ov::Tensor owned_embeds(concatenated_embeds.get_element_type(), concatenated_embeds.get_shape());
+        concatenated_embeds.copy_to(owned_embeds);
+        concatenated_embeds = std::move(owned_embeds);
+    }
+
     // Combined grid for position computation
     std::vector<std::array<size_t, 3>> combined_grid_thw;
     combined_grid_thw.insert(combined_grid_thw.end(),
@@ -605,6 +607,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen3VL::run_video_image_embeddi
 
     CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(m_ireq_queue_vision_embeddings_merger.get());
     ov::InferRequest& vision_embeddings_merger = infer_request_guard.get();
+    apply_vision_adapters(vision_embeddings_merger);
 
     vision_embeddings_merger.set_tensor("hidden_states", concatenated_embeds);
 
@@ -736,8 +739,12 @@ ov::Tensor InputsEmbedderQwen3VL::get_inputs_embeds(
 
     if (images.empty() && videos.empty()) {
         if (has_lm_extra_input("visual_pos_masks")) {
+            // Some exported LM graphs (e.g. Qwen3-VL-Embedding) build the deepstack gather indices from
+            // visual_pos_masks and reshape the gathered rows to the [batch, seq_len, hidden] shape of
+            // inputs_embeds, so the dummy mask must have batch * seq_len elements.
             const size_t batch_size = input_ids.get_shape()[0];
-            ov::Tensor visual_pos_masks(ov::element::boolean, {batch_size, 1});
+            const size_t seq_len = input_ids.get_shape()[1];
+            ov::Tensor visual_pos_masks(ov::element::boolean, {batch_size, seq_len});
             std::fill_n(visual_pos_masks.data<bool>(), visual_pos_masks.get_size(), false);
             m_lm_extra_inputs["visual_pos_masks"] = std::move(visual_pos_masks);
         }
@@ -750,6 +757,7 @@ ov::Tensor InputsEmbedderQwen3VL::get_inputs_embeds(
             m_lm_extra_inputs["deepstack_visual_embeds"] = std::move(deepstack_visual_embeds);
         }
 
+        set_cached_text_embeds(text_embeds);
         ov::Tensor inputs_embeds(text_embeds.get_element_type(), text_embeds.get_shape());
         std::memcpy(inputs_embeds.data(), text_embeds.data(), text_embeds.get_byte_size());
         return inputs_embeds;
@@ -805,6 +813,8 @@ ov::Tensor InputsEmbedderQwen3VL::get_inputs_embeds(
     if (has_lm_extra_input("visual_pos_masks")) {
         m_lm_extra_inputs["visual_pos_masks"] = create_visual_pos_masks(input_ids, image_pad_token_id, video_pad_token_id);
     }
+
+    set_cached_text_embeds(text_embeds);
 
     return qwen2_vl_utils::merge_text_and_video_image_embeddings(input_ids,
                                                                  text_embeds,

@@ -11,10 +11,20 @@ There are also Jupyter notebooks for some samples. You can find links to them in
 4. [Support and Contribution](#support-and-contribution)
 
 ## Download and convert the model and tokenizers
-The `--upgrade-strategy eager` option is needed to ensure `optimum-intel` is upgraded to the latest version.
 Install [../../export-requirements.txt](../../export-requirements.txt) if model conversion is required.
 ```sh
-pip install --upgrade-strategy eager -r ../../export-requirements.txt
+pip install -r ../../export-requirements.txt
+```
+
+Some newer models may require the latest Optimum Intel. If needed, run:
+
+```sh
+pip install "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@main"
+```
+
+Then, run the export with Optimum CLI:
+
+```sh
 optimum-cli export openvino --model <model> <output_folder>
 ```
 If a converted model in OpenVINO IR format is already available in the collection of [OpenVINO optimized LLMs](https://huggingface.co/collections/OpenVINO/llm-6687aaa2abca3bbcec71a9bd) on Hugging Face, it can be downloaded directly via hf.
@@ -27,8 +37,37 @@ hf download <model> --local-dir <output_folder>
 
 To run any samples with a GGUF model, simply provide the path to the .gguf file via the `<MODEL_DIR>` parameter.
 
-This capability is currently available in preview mode and supports a limited set of topologies, including SmolLM and Qwen2.5. For other models
-and architectures, we still recommend converting the model to the IR format using the `optimum-intel` tool.
+The default legacy reader handles `llama`, `qwen2`, and `qwen3`, and ignores some metadata,
+such as `rope_freqs.weight`. The OpenVINO GGUF frontend supports more architectures and is
+expected to provide better model quality, but is in preview and may have limitations.
+
+Prefer models quantized in `Q4_0` or `Q8_0` format for better performance and accuracy. Their quantization layouts are closest to those used by OpenVINO.
+
+Select the frontend when constructing the pipeline:
+
+```cpp
+#include <iostream>
+#include <openvino/genai/gguf.hpp>
+#include <openvino/genai/llm_pipeline.hpp>
+
+int main() {
+    ov::genai::LLMPipeline pipe(
+        "model.gguf", "CPU", ov::genai::gguf_reader("FRONTEND"));
+    ov::genai::GenerationConfig config;
+    config.max_new_tokens = 64;
+    std::cout << pipe.generate("Explain why the sky is blue.", config);
+}
+```
+
+With a compatible OpenVINO build, GenAI attempts paged attention by default and falls back to
+SDPA if conversion fails. An explicit `scheduler_config` requests continuous batching and
+reports conversion errors. Mamba2 and dense Nemotron-H GGUFs currently require SDPA.
+See [Run GGUF models](https://openvinotoolkit.github.io/openvino.genai/docs/guides/gguf) for model format recommendations, examples, and limitations.
+
+> [!NOTE]
+> The `GGUF_READER` property selects which reader converts the file. It defaults to
+> `"LEGACY"`, the hand-written reader described above; passing `ov::genai::gguf_reader("FRONTEND")`
+> (C++) or `GGUF_READER="FRONTEND"` (Python) uses the OpenVINO GGUF frontend instead.
 
 ## Sample Descriptions
 ### Common information
@@ -41,7 +80,7 @@ Refer to the [Supported Models](https://openvinotoolkit.github.io/openvino.genai
 
 Install [../../deployment-requirements.txt](../../deployment-requirements.txt) to run samples
 ```sh
-pip install --upgrade-strategy eager -r ../../deployment-requirements.txt
+pip install -r ../../deployment-requirements.txt
 ```
 
 ### 1. Chat Sample (`chat_sample`)
@@ -56,7 +95,7 @@ Recommended models: meta-llama/Llama-2-7b-chat-hf, TinyLlama/TinyLlama-1.1B-Chat
   ```
 #### Missing chat template
 If you encounter an exception indicating a missing "chat template" when launching the `ov::genai::LLMPipeline` in chat mode, it likely means the model was not tuned for chat functionality. To work this around, manually add the chat template to tokenizer_config.json of your model or update it using call `pipe.get_tokenizer().set_chat_template(new_chat_template)`.
-The following template can be used as a default, but it may not work properly with every model:
+The following template can be used as a fallback, but it may not work properly with every model and it ignores system prompts:
 ```
 "chat_template": "{% for message in messages %}{% if (message['role'] == 'user') %}{{'<|im_start|>user\n' + message['content'] + '<|im_end|>\n<|im_start|>assistant\n'}}{% elif (message['role'] == 'assistant') %}{{message['content'] + '<|im_end|>\n'}}{% endif %}{% endfor %}",
 ```
@@ -256,6 +295,18 @@ Recommended models: `meta-llama/Llama-3.2-1B-Instruct`, `meta-llama/Llama-3.2-8B
 
 **Note:**
 Structured output enforcement ensures valid JSON formatting, but does not guarantee factual accuracy or meaningfulness. The model may generate plausible-looking JSON with incorrect or nonsensical data (e.g., `{"explanation": "John", "output": 200000}` or `{"final_answer": "AbrakaKadabra9999######4242"}`). For best results, use the latest or fine-tuned models to improve output quality and relevance.
+
+### 11. LES Greedy Causal LM (`les_greedy_causal_lm`)
+- **Description:**
+This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Experts models with MoE offloading. LES with MoE offloading is supported only on GPU. With `OFFLOAD_RATIO` > 0, that share (%) of the routed experts stays on disk (in the model weights file) and is loaded to the GPU on demand. A LES predictor (`LESPredictor`, a safetensors file with one small head per MoE layer) predicts, one layer ahead, which experts the router of the next MoE layer selects, so the GPU plugin can load them in advance. The generated text does not change; only the decode speed does.
+- **Main Feature:** Faster decoding of MoE models with offloaded experts
+- **Run Command:**
+  ```bash
+  les_greedy_causal_lm <MODEL_DIR> <PREDICTOR_SAFETENSORS_FILE> "<PROMPT>" [OFFLOAD_RATIO]
+  ```
+  `OFFLOAD_RATIO` defaults to 50.
+  The predictor must be trained for the model. It predicts as many experts per token as the model router selects, from the current and the previous token.
+  The sample passes the predictor file path as `ov::genai::les_predictor(predictor_path)`; a `LESPredictor(predictor_path)` object works as well.
 
 ## Troubleshooting
 

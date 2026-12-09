@@ -4,11 +4,14 @@
 
 #include "llm/pipeline_stateful.hpp"
 
+#include "les_predictor/les_predictor.hpp"
 #include "lora/helper.hpp"
 #include "lm_encoding.hpp"
+#include "logger.hpp"
 #include "openvino/genai/text_streamer.hpp"
 
 #include "utils.hpp"
+#include "gguf_utils/gguf_utils.hpp"
 
 namespace ov::genai {
 
@@ -33,7 +36,7 @@ StatefulLLMPipeline::StatefulLLMPipeline(
     const std::string& device,
     const ov::AnyMap& properties)
     : StatefulLLMPipeline{
-        utils::read_model(models_path, properties),
+        utils::read_model(models_path, properties, ov::genai::ExtensionList{}),
         tokenizer,
         device,
         properties,
@@ -63,11 +66,21 @@ StatefulLLMPipeline::StatefulLLMPipeline(
     if (!m_use_full_chat_history)
         m_cache_state.seq_length_axis = kv_pos.seq_len;
 
-    auto [filtered_properties_without_gguf, enable_save_ov_model] = utils::extract_gguf_properties(properties);
+    auto filtered_properties_without_gguf = gguf_utils::extract_gguf_properties(properties).rest;
     auto filtered_properties = extract_adapters_from_properties(filtered_properties_without_gguf, &m_generation_config.adapters);
     if (m_generation_config.adapters) {
         m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
         m_adapter_controller = AdapterController(model, *m_generation_config.adapters, device);   // TODO: Make the prefix name configurable
+    }
+    // lookahead expert scheduling: the LES predictor heads run in the device plugin, apart from the model
+    std::optional<LESPredictor> les_predictor;
+    if (les::extract_from_properties(filtered_properties, les_predictor)) {
+        if (m_is_npu) {
+            // a performance hint that does not change the results: ignored like on other devices without LES support
+            GENAI_WARN("LES predictor: device %s does not support LES, the predictor is not used", device.c_str());
+        } else {
+            les::add_plugin_properties(filtered_properties, device, model, *les_predictor);
+        }
     }
     ov::CompiledModel compiled_model;
     if (m_is_npu) {

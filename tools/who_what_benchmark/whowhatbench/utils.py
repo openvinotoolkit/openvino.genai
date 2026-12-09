@@ -1,6 +1,7 @@
 # Copyright (C) 2023-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+from math import isfinite
 from typing import Union, Optional
 from packaging.version import Version
 
@@ -19,11 +20,13 @@ import transformers
 
 import numpy as np
 import pyarrow as pa
+import importlib.metadata
 import pyarrow.parquet as pq
 
 from pathlib import Path
 from transformers import set_seed, PreTrainedTokenizer
 from contextlib import contextmanager
+from datasets.packaged_modules.parquet.parquet import Parquet
 from datasets.utils.file_utils import xopen
 from transformers.image_utils import load_image
 
@@ -283,7 +286,7 @@ def preprocess_fn(example):
 
 
 def prepare_default_data_image(num_samples=None):
-    DATASET_NAME = "lmms-lab/VQAv2"
+    DATASET_NAME = "lmms-lab-encoder/VQAv2"
     NUM_SAMPLES = 24 if num_samples is None else num_samples
     set_seed(42)
     default_dataset = datasets.load_dataset(DATASET_NAME, split="test", streaming=True).shuffle(42).take(NUM_SAMPLES)
@@ -391,9 +394,92 @@ def parquet_generate_tables(self, files, *args, **kwargs):
                 logger.warning(f"Skipping bad file '{file}'. {type(e).__name__}: {e}`")
 
 
+# monkey patch of Parquet._generate_tables to avoid issue https://github.com/huggingface/datasets/issues/7357
+@contextmanager
+def patched_parquet(_custom_generate_tables):
+    orig = Parquet._generate_tables
+    Parquet._generate_tables = _custom_generate_tables
+    try:
+        yield
+    finally:
+        Parquet._generate_tables = orig
+
+
 def disable_diffusers_model_progress_bar(model):
     if hasattr(model, "set_progress_bar_config"):
         model.set_progress_bar_config(disable=True)
+
+
+class SDMetricsCollector:
+    """Collects per-prompt SD counters, or one explicitly marked total per CB batch."""
+
+    COLUMNS = (
+        "draft_processed_tokens",
+        "draft_candidate_tokens",
+        "num_accepted",
+        "rejected_tokens",
+        "acceptance_rate",
+        "miss_rate",
+    )
+    BATCH_COLUMNS = ("sd_metrics_scope", "sd_batch_size")
+
+    def __init__(self):
+        self.token_numbers = []
+
+    def collect(self, answer):
+        self.token_numbers.append(self._get_token_numbers(answer))
+
+    def collect_batch(self, answers):
+        if not answers:
+            return
+        # Native CB results repeat the same batch totals for every prompt. Store them
+        # only on the first row, marking their scope and keeping the other rows aligned.
+        numbers = self._get_token_numbers(answers[0])
+        if numbers is not None:
+            numbers.update(sd_metrics_scope="batch", sd_batch_size=len(answers))
+        self.token_numbers.append(numbers)
+        self.token_numbers.extend([None] * (len(answers) - 1))
+
+    def add_columns(self, df):
+        for column in self.COLUMNS + self.BATCH_COLUMNS:
+            if any(numbers and column in numbers for numbers in self.token_numbers):
+                df[column] = [numbers.get(column) if numbers else None for numbers in self.token_numbers]
+
+    @staticmethod
+    def _get_token_numbers(answer):
+        # SDPerModelsPerfMetrics is set as extended_perf_metrics only for speculative decoding pipelines
+        extended_perf_metrics = getattr(answer, "extended_perf_metrics", None)
+        if not hasattr(extended_perf_metrics, "get_num_accepted_tokens"):
+            return None
+
+        token_numbers = {
+            "draft_processed_tokens": extended_perf_metrics.draft_model_metrics.get_num_generated_tokens(),
+            "num_accepted": extended_perf_metrics.get_num_accepted_tokens(),
+        }
+
+        if not all(
+            hasattr(extended_perf_metrics, getter) for getter in ("get_num_draft_tokens", "get_num_rejected_tokens")
+        ):
+            return token_numbers
+        candidates = extended_perf_metrics.get_num_draft_tokens()
+        rejected = extended_perf_metrics.get_num_rejected_tokens()
+        if candidates < 0 or rejected < 0 or rejected > candidates:
+            return token_numbers
+        token_numbers["draft_candidate_tokens"] = candidates
+        token_numbers["rejected_tokens"] = rejected
+        if candidates == 0 and token_numbers["num_accepted"] > 0:
+            token_numbers.update(acceptance_rate=None, miss_rate=None)
+            return token_numbers
+        token_numbers["miss_rate"] = rejected / candidates * 100 if candidates > 0 else 0.0
+        acceptance_rate = 0.0
+        if candidates > 0:
+            acceptance_rate = float("nan")
+            if hasattr(extended_perf_metrics, "get_draft_acceptance_rate"):
+                acceptance_rate = extended_perf_metrics.get_draft_acceptance_rate()
+            if not isfinite(acceptance_rate):
+                acceptance_rate = (candidates - rejected) / candidates
+        token_numbers["acceptance_rate"] = acceptance_rate * 100
+        return token_numbers
 
 
 AUDIO_SAMPLING_RATE = 16000
@@ -448,7 +534,7 @@ def load_audio_dataset(args):
     return {"prompts": ids, "audio": audios}
 
 
-def _read_model_json(model_id, filename):
+def read_model_json(model_id, filename):
     model_path = Path(model_id)
     if model_path.is_dir():
         json_path = model_path / filename
@@ -470,11 +556,11 @@ def _read_model_json(model_id, filename):
 
 
 def get_model_type(model_id):
-    config = _read_model_json(model_id, "config.json")
+    config = read_model_json(model_id, "config.json")
     if isinstance(config, dict) and config.get("model_type"):
         return config["model_type"]
 
-    metadata = _read_model_json(model_id, "configuration.json")
+    metadata = read_model_json(model_id, "configuration.json")
     if isinstance(metadata, dict):
         model = metadata.get("model")
         if isinstance(model, dict) and model.get("type"):
@@ -526,3 +612,26 @@ def read_json_dataset(dataset_path: str):
 
     logger.info(f"Loaded {len(items)} records from JSON dataset")
     return items
+
+
+def patch_transformers_gguf_support():
+    try:
+        gguf_version = importlib.metadata.version("gguf")
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "Failed to resolve the gguf package metadata required by transformers GGUF loading. "
+            "Install a valid gguf distribution or use --llamacpp for GGUF models."
+        ) from exc
+
+    from transformers.utils import import_utils as transformers_import_utils
+
+    distributions = transformers_import_utils.PACKAGE_DISTRIBUTION_MAPPING.setdefault("gguf", [])
+    normalized_distributions = [distribution.replace("_", "-") for distribution in distributions]
+    if "gguf" not in normalized_distributions:
+        distributions.insert(0, "gguf")
+
+    transformers_import_utils.is_gguf_available.cache_clear()
+    if not transformers_import_utils.is_gguf_available():
+        raise ModuleNotFoundError(
+            f"transformers requires gguf>={transformers_import_utils.GGUF_MIN_VERSION}, found {gguf_version}."
+        )

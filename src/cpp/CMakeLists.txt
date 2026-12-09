@@ -29,7 +29,7 @@ if(ENABLE_MISAKI_CPP)
         target_compile_definitions(openvino_genai_misaki_cpp PRIVATE
             MISAKI_SOURCE_DIR="${MISAKI_CPP_ROOT}")
 
-        target_compile_features(openvino_genai_misaki_cpp PRIVATE cxx_std_17)
+        target_compile_features(openvino_genai_misaki_cpp PRIVATE cxx_std_20)
         set_target_properties(openvino_genai_misaki_cpp PROPERTIES POSITION_INDEPENDENT_CODE ON)
         if(MSVC)
             target_compile_options(openvino_genai_misaki_cpp PRIVATE /utf-8)
@@ -230,6 +230,16 @@ endif()
 if(ENABLE_GGUF)
     target_link_libraries(${TARGET_NAME_OBJ} PRIVATE gguflib)
     target_compile_definitions(${TARGET_NAME_OBJ} PRIVATE ENABLE_GGUF)
+    # GGUF conversion routes through the OpenVINO GGUF frontend and its adapt_to_genai()
+    # entry point. The frontend is a LINKABLE_FRONTEND
+    # exported by OpenVINO as openvino::frontend::gguf.
+    if(TARGET openvino::frontend::gguf)
+        target_link_libraries(${TARGET_NAME_OBJ} PRIVATE openvino::frontend::gguf)
+    else()
+        message(FATAL_ERROR "ENABLE_GGUF=ON requires the OpenVINO GGUF frontend "
+                            "(openvino::frontend::gguf). Build OpenVINO with "
+                            "-DENABLE_OV_GGUF_FRONTEND=ON.")
+    endif()
 endif()
 
 target_include_directories(${TARGET_NAME_OBJ} SYSTEM PRIVATE "${safetensors.h_SOURCE_DIR}")
@@ -249,7 +259,7 @@ else()
     message(STATUS "OpenCL library or headers not found, ENABLE_OPENCL_DPP will not be defined.")
 endif()
 
-target_compile_features(${TARGET_NAME_OBJ} PRIVATE cxx_std_17)
+target_compile_features(${TARGET_NAME_OBJ} PRIVATE cxx_std_20)
 
 target_compile_definitions(${TARGET_NAME_OBJ} PRIVATE openvino_genai_EXPORTS)
 
@@ -292,9 +302,12 @@ endif()
 
 if(ENABLE_GGUF)
   target_link_libraries(${TARGET_NAME} PRIVATE gguflib)
+  if(TARGET openvino::frontend::gguf)
+    target_link_libraries(${TARGET_NAME} PRIVATE openvino::frontend::gguf)
+  endif()
 endif()
 
-target_compile_features(${TARGET_NAME} INTERFACE cxx_std_17)
+target_compile_features(${TARGET_NAME} INTERFACE cxx_std_20)
 
 # Add /bigobj flag for MSVC to handle large object files
 if(MSVC)

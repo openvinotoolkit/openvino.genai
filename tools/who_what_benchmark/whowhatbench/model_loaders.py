@@ -5,6 +5,7 @@ from pathlib import Path
 import logging
 import torch
 import os
+from .utils import read_model_json
 
 from packaging.version import Version
 
@@ -13,6 +14,7 @@ from transformers import (
     AutoModelForCausalLM,
     AutoModel,
     AutoTokenizer,
+    PretrainedConfig,
     __version__,
 )
 
@@ -32,6 +34,7 @@ from .utils import (
     disable_diffusers_model_progress_bar,
     get_json_config,
     normalize_lora_adapters_and_alphas,
+    patch_transformers_gguf_support,
 )
 
 # hide transformers progress bar
@@ -62,6 +65,32 @@ def _resolve_torch_dtype(dtype):
         return TORCH_DTYPES[dtype]
     except KeyError as exc:
         raise ValueError(f"Unsupported PyTorch dtype '{dtype}'. Supported values: {', '.join(TORCH_DTYPES)}.") from exc
+
+
+_CASTABLE_FLOAT_DTYPES = {torch.float16, torch.bfloat16, torch.float32, torch.float64}
+
+
+def _unify_floating_dtype(model, dtype):
+    """Cast a model to ``dtype`` when its floating-point parameters are left with mixed dtypes.
+
+    Some quantized checkpoints (e.g. FP8 with ``modules_to_not_convert``) are dequantized on CPU
+    into the requested dtype while the excluded modules keep the checkpoint dtype, which breaks
+    generation with dtype mismatches. Only applied for an explicit concrete ``dtype``.
+    """
+    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+        return model
+    float_dtypes = {p.dtype for p in model.parameters() if p.is_floating_point()}
+    # Keep models that still hold low-precision quantized storage (e.g. float8) untouched.
+    if not float_dtypes or not float_dtypes <= _CASTABLE_FLOAT_DTYPES:
+        return model
+    if len(float_dtypes) > 1:
+        logger.info(
+            "Model parameters have mixed floating dtypes %s after loading; casting to %s.",
+            sorted(str(d) for d in float_dtypes),
+            dtype,
+        )
+        model = model.to(dtype)
+    return model
 
 
 def _sanitize_load_kwargs(model_type, use_hf, use_genai, use_llamacpp, kwargs):
@@ -144,10 +173,16 @@ class GenAIModelWrapper:
     A helper class to store additional attributes for GenAI models
     """
 
-    def __init__(self, model, model_dir, model_type):
+    def __init__(self, model, model_dir, model_type, gguf_file=None):
         self.model = model
         self.model_dir = model_dir
         self.model_type = model_type
+        self.config = None
+
+        # GGUF models have no HF config.json in the directory; the GenAI pipeline carries its
+        # own config from the .gguf, so skip the AutoConfig load (it would raise).
+        if gguf_file:
+            return
 
         if model_type in (
             "text",
@@ -162,10 +197,15 @@ class GenAIModelWrapper:
             "visual-text-only",
             "visual-text-agent",
         ):
-            try:
-                self.config = AutoConfig.from_pretrained(model_dir)
-            except Exception:
-                self.config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+            config_path = Path(model_dir) / "config.json"
+            if config_path.is_file() and get_json_config(config_path).get("model_type") == "minicpmv4_7":
+                # MiniCPM-V 4.7 exports can retain auto_map entries without the referenced Python files.
+                self.config = PretrainedConfig.from_json_file(config_path)
+            else:
+                try:
+                    self.config = AutoConfig.from_pretrained(model_dir)
+                except Exception:
+                    self.config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
         elif model_type in ("text-to-image", "text-to-video", "image-to-video"):
             from diffusers import DiffusionPipeline
             try:
@@ -238,6 +278,9 @@ def load_text_genai_pipeline(model_dir, device="CPU", ov_config=None, **kwargs):
 
     ov_config = {} if ov_config is None else ov_config
     _add_genai_draft_model_config(ov_config, device, "text", **kwargs)
+    if kwargs.get("les_predictor"):
+        logger.info(f"LES predictor: {kwargs['les_predictor']}")
+        ov_config = {**ov_config, "les_predictor": kwargs["les_predictor"]}
 
     is_continuous_batching = kwargs.get("cb_config", None) is not None
 
@@ -249,7 +292,7 @@ def load_text_genai_pipeline(model_dir, device="CPU", ov_config=None, **kwargs):
         logger.info("Using OpenVINO GenAI LLMPipeline API")
         pipeline = openvino_genai.LLMPipeline(pipeline_path, device=device, adapters=adapter_config, **ov_config)
 
-    return GenAIModelWrapper(pipeline, model_dir, "text")
+    return GenAIModelWrapper(pipeline, model_dir, "text", gguf_file=kwargs.get("gguf_file"))
 
 
 def load_text_llamacpp_pipeline(model_dir, **kwargs):
@@ -263,6 +306,8 @@ def load_text_llamacpp_pipeline(model_dir, **kwargs):
     model_kwargs = {}
     if n_ctx is not None:
         model_kwargs["n_ctx"] = int(n_ctx)
+    if kwargs.get("llamacpp_logits_all"):
+        model_kwargs["logits_all"] = True
     model_path = os.path.join(model_dir, kwargs["gguf_file"]) if kwargs.get("gguf_file") else model_dir
     model = Llama(model_path, **model_kwargs)
     return model
@@ -303,6 +348,7 @@ def load_text_hf_pipeline(model_id, device, **kwargs):
     trust_remote_code = False
     config = None
     if kwargs.get('gguf_file'):
+        patch_transformers_gguf_support()
         model_kwargs['gguf_file'] = kwargs['gguf_file']
     else:
         try:
@@ -490,7 +536,7 @@ def load_visual_text_genai_pipeline(model_dir, device="CPU", ov_config=None, **k
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     is_continuous_batching = kwargs.get("cb_config", None) is not None
@@ -583,6 +629,12 @@ def load_visual_text_model(
                         model_kwargs["torch_dtype"],
                     )
                 model_kwargs.update({"torch_dtype": torch.float32})
+            elif config.model_type == "molmo2":
+                # The remote code of molmo2 checkpoints registers the model only under AutoModelForImageTextToText.
+                from transformers import AutoModelForImageTextToText
+
+                model_cls = AutoModelForImageTextToText
+                model_kwargs["trust_remote_code"] = True
             elif transformers_version < Version("5.0.0"):
                 from transformers import AutoModelForVision2Seq
 
@@ -591,6 +643,15 @@ def load_visual_text_model(
                 from transformers import AutoModelForImageTextToText
 
                 model_cls = AutoModelForImageTextToText
+
+            if config.model_type == "mistral3":
+                # Checkpoint weights are bf16 while the processor emits fp32 pixel_values.
+                if model_kwargs["torch_dtype"] not in (None, torch.float32):
+                    logger.warning(
+                        "Mistral3 uses float32 because pixel_values are float32. Ignoring %s arg.",
+                        model_kwargs["torch_dtype"],
+                    )
+                model_kwargs.update({"torch_dtype": torch.float32})
 
             model = model_cls.from_pretrained(model_id, device_map=device.lower(), **model_kwargs)
         except ValueError:
@@ -634,6 +695,10 @@ def load_visual_text_model(
                         model.set_lora_adapter = lambda _: None
                     if hasattr(model.model, "_require_grads_hook"):
                         model.model.disable_input_require_grads()
+
+        if getattr(config, "model_type", None) == "mistral3":
+            # Mistral3 FP8 checkpoints may keep mixed floating dtypes after loading; unify them.
+            model = _unify_floating_dtype(model, model_kwargs["torch_dtype"])
 
         # Common LoRA support via PEFT
         if kwargs.get("adapters") is not None:
@@ -692,7 +757,7 @@ def load_image2image_genai_pipeline(model_dir, device="CPU", ov_config=None):
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     return GenAIModelWrapper(
@@ -747,7 +812,7 @@ def load_inpainting_genai_pipeline(model_dir, device="CPU", ov_config=None):
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     return GenAIModelWrapper(
@@ -782,7 +847,7 @@ def load_inpainting_model(
         try:
             model = OVPipelineForInpainting.from_pretrained(model_id, device=device, **model_kwargs)
         except ValueError as e:
-            logger.error("Failed to load inpaiting pipeline. Details:\n", e)
+            logger.error("Failed to load inpainting pipeline. Details:\n%s", e)
             model = OVPipelineForInpainting.from_pretrained(
                 model_id,
                 trust_remote_code=True,
@@ -806,7 +871,7 @@ def load_embedding_genai_pipeline(model_dir, device="CPU", ov_config=None, **kwa
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     config = openvino_genai.TextEmbeddingPipeline.Config()
@@ -871,7 +936,7 @@ def load_reranking_genai_pipeline(model_dir, device="CPU", ov_config=None, is_qw
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     logger.info("Using OpenVINO GenAI TextRerankPipeline API")
@@ -1078,6 +1143,90 @@ def load_speech_generation_genai_pipeline(model_dir, device="CPU", ov_config=Non
     )
 
 
+def _load_qwen3_tts_hf_pipeline(model_id, device, wrapper_cls, **kwargs):
+    from qwen_tts import Qwen3TTSModel
+
+    device_map = device.lower()
+    if device_map == "gpu":
+        device_map = "cuda"
+    if device_map.startswith("cuda") and not torch.cuda.is_available():
+        device_map = "cpu"
+    torch_dtype = _resolve_torch_dtype(kwargs.get("torch_dtype"))
+
+    from_pretrained_kwargs = {"device_map": device_map}
+    if torch_dtype is not None:
+        from_pretrained_kwargs["dtype"] = torch_dtype
+
+    model = Qwen3TTSModel.from_pretrained(model_id, **from_pretrained_kwargs)
+    return wrapper_cls(model)
+
+
+def _load_qwen3_tts_optimum_pipeline(model_id, device, ov_config, wrapper_cls):
+    from optimum.intel.openvino import OVModelForTextToSpeechSeq2Seq
+
+    model = OVModelForTextToSpeechSeq2Seq.from_pretrained(
+        model_id,
+        device=device,
+        ov_config=ov_config,
+        trust_remote_code=True,
+    )
+    return wrapper_cls(model)
+
+
+def _load_qwen3_tts_genai_pipeline(model_dir, device, ov_config, wrapper_cls):
+    import openvino_genai
+
+    model = openvino_genai.Text2SpeechPipeline(model_dir, device=device, **(ov_config or {}))
+    return wrapper_cls(model)
+
+
+def _get_qwen3_tts_wrappers():
+    from .speech_generation_evaluator import Qwen3CustomVoiceWrapper
+    from .speech_generation_evaluator import Qwen3VoiceDesignWrapper
+    from .speech_generation_evaluator import Qwen3BaseWrapper
+
+    return {
+        "custom_voice": ("CustomVoice", Qwen3CustomVoiceWrapper),
+        "voice_design": ("VoiceDesign", Qwen3VoiceDesignWrapper),
+        "base": ("Base", Qwen3BaseWrapper),
+    }
+
+
+def _get_qwen3_tts_model_type(model_id):
+    config = read_model_json(model_id, "config.json")
+    if not isinstance(config, dict):
+        return None
+    if config.get("model_type") != "qwen3_tts":
+        return None
+    return str(config.get("tts_model_type", "")).strip().lower() or None
+
+
+def _load_qwen3_speech_generation_model(
+    model_id, device="CPU", ov_config=None, use_hf=False, use_genai=False, **kwargs
+):
+    qwen3_tts_model_type = _get_qwen3_tts_model_type(model_id)
+    if qwen3_tts_model_type is None:
+        return None
+
+    qwen3_tts_wrappers = _get_qwen3_tts_wrappers()
+    qwen3_tts_wrapper = qwen3_tts_wrappers.get(qwen3_tts_model_type)
+    if qwen3_tts_wrapper is None:
+        raise ValueError(f"Unsupported Qwen3 TTS Model type: {qwen3_tts_model_type}")
+
+    qwen3_variant_name, qwen3_wrapper_cls = qwen3_tts_wrapper
+
+    if use_hf:
+        logger.info("Using Qwen3 TTS %s HF API", qwen3_variant_name)
+        return _load_qwen3_tts_hf_pipeline(model_id, device, qwen3_wrapper_cls, **kwargs)
+
+    if use_genai:
+        logger.info("Using Qwen3 TTS %s GenAI API", qwen3_variant_name)
+        return _load_qwen3_tts_genai_pipeline(model_id, device, ov_config, qwen3_wrapper_cls)
+
+    logger.info("Using Qwen3 TTS %s Optimum API", qwen3_variant_name)
+    return _load_qwen3_tts_optimum_pipeline(model_id, device, ov_config, qwen3_wrapper_cls)
+
+
 def _resolve_remote_code_and_config(model_id):
     remote_code = False
     try:
@@ -1126,6 +1275,10 @@ def _wrap_qwen3_omni(model, model_id, remote_code):
 
 def load_speech_generation_model(model_id, device="CPU", ov_config=None, use_hf=False, use_genai=False, **kwargs):
     from .speech_generation_evaluator import KokoroModelWrapper, SpeechT5Wrapper
+
+    qwen3_tts_model = _load_qwen3_speech_generation_model(model_id, device, ov_config, use_hf, use_genai, **kwargs)
+    if qwen3_tts_model is not None:
+        return qwen3_tts_model
 
     vocoder_path = kwargs.get("vocoder_path")
 
@@ -1212,7 +1365,7 @@ def load_speech_generation_model(model_id, device="CPU", ov_config=None, use_hf=
 
 def load_speech_recognition_model(model_id, device="CPU", ov_config=None, use_hf=False, use_genai=False, **kwargs):
     language = kwargs.pop("speech_language", "") or ""
-    from .speech_recognition_evaluator import ASRGenAITranscriber, ASRHFTranscriber, ASROptimumTranscriber
+    from .speech_recognition_model_wrappers import ASRGenAITranscriber, ASRHFTranscriber, ASROptimumTranscriber
 
     if use_hf:
         kwargs["torch_dtype"] = _resolve_torch_dtype(kwargs.get("torch_dtype"))
@@ -1249,7 +1402,7 @@ def load_model(
     ):
         sanitized_kwargs["model_type"] = model_type
         return load_visual_text_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
-    elif model_type == "image-to-image":
+    elif model_type in ("image-to-image", "multi-image-to-image"):
         return load_imagetext2image_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
     elif model_type == "image-inpainting":
         return load_inpainting_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)

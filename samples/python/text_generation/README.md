@@ -11,11 +11,16 @@ There are also Jupyter notebooks for some samples. You can find links to them in
 4. [Support and Contribution](#support-and-contribution)
 
 ## Download and convert the model and tokenizers
-The `--upgrade-strategy eager` option is needed to ensure `optimum-intel` is upgraded to the latest version.
 Install [../../export-requirements.txt](../../export-requirements.txt) if model conversion is required.
 
 ```sh
-pip install --upgrade-strategy eager -r ../../export-requirements.txt
+pip install -r ../../export-requirements.txt
+```
+
+Some newer models may require the latest Optimum Intel. If needed, run:
+
+```sh
+pip install "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@main"
 ```
 
 Then, run the export with Optimum CLI:
@@ -50,10 +55,20 @@ hf download <model> --local-dir <output_folder>
 
 ### Using GGUF models
 
-To run any samples with a GGUF model, simply provide the path to the .gguf file via the `model_dir` parameter.
+To run samples with a GGUF model, provide the path to the `.gguf` file via the `model_dir` parameter. The default legacy reader supports `llama`, `qwen2`, and `qwen3` architectures.
 
-This capability is currently available in preview mode and supports a limited set of topologies, including SmolLM and Qwen2.5. For other models
-and architectures, we still recommend converting the model to the IR format using the `optimum-intel` tool.
+Prefer models quantized in `Q4_0` or `Q8_0` format for better performance and accuracy. Their quantization layouts are closest to those used by OpenVINO.
+
+To use the OpenVINO GGUF frontend, select it when constructing the pipeline:
+
+```python
+import openvino_genai as genai
+
+pipe = genai.LLMPipeline("model.gguf", "CPU", GGUF_READER="FRONTEND")
+print(pipe.generate("Explain why the sky is blue.", max_new_tokens=64))
+```
+
+The frontend supports more architectures and is expected to provide better model quality, but is in preview and may have limitations. It requires a compatible OpenVINO build with the GGUF frontend. See [Run GGUF models](https://openvinotoolkit.github.io/openvino.genai/docs/guides/gguf) for model format recommendations and tokenizer, chat, and streaming examples.
 
 ## Sample Descriptions
 ### Common information
@@ -66,7 +81,7 @@ Refer to the [Supported Models](https://openvinotoolkit.github.io/openvino.genai
 
 Install [../../deployment-requirements.txt](../../deployment-requirements.txt) to run samples
 ```sh
-pip install --upgrade-strategy eager -r ../../deployment-requirements.txt
+pip install -r ../../deployment-requirements.txt
 ```
 
 ### 1. Chat Sample (`chat_sample`)
@@ -81,7 +96,7 @@ Recommended models: meta-llama/Llama-2-7b-chat-hf, TinyLlama/TinyLlama-1.1B-Chat
   ```
 #### Missing chat template
 If you encounter an exception indicating a missing "chat template" when launching the `ov::genai::LLMPipeline` in chat mode, it likely means the model was not tuned for chat functionality. To work this around, manually add the chat template to tokenizer_config.json of your model or update it using call `pipe.get_tokenizer().set_chat_template(new_chat_template)`.
-The following template can be used as a default, but it may not work properly with every model:
+The following template can be used as a fallback, but it may not work properly with every model and it ignores system prompts:
 ```
 "chat_template": "{% for message in messages %}{% if (message['role'] == 'user') %}{{'<|im_start|>user\n' + message['content'] + '<|im_end|>\n<|im_start|>assistant\n'}}{% elif (message['role'] == 'assistant') %}{{message['content'] + '<|im_end|>\n'}}{% endif %}{% endfor %}",
 ```
@@ -327,6 +342,16 @@ The sample is verified with `meta-llama/Llama-3.2-3B-Instruct` model. Other mode
   The sample prints finish reason for each generation turn. In the tool-calling turn, generation is stopped with `TOOL_CALL` as soon as the incremental parser successfully parses the `functools[...]` payload.
   The sample is verified with `microsoft/Phi-4-mini-instruct` model. Other models may not produce the expected results or might require different system prompt.
 
+### 14. LES Greedy Causal LM (`les_greedy_causal_lm`)
+- **Description:**
+This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Experts models with MoE offloading. LES with MoE offloading is supported only on GPU. With `OFFLOAD_RATIO` > 0, that share (%) of the routed experts stays on disk (in the model weights file) and is loaded to the GPU on demand. A LES predictor (`LESPredictor`, a safetensors file with one small head per MoE layer) predicts, one layer ahead, which experts the router of the next MoE layer selects, so the GPU plugin can load them in advance. The generated text does not change; only the decode speed does.
+- **Main Feature:** Faster decoding of MoE models with offloaded experts
+- **Run Command:**
+  ```bash
+  python les_greedy_causal_lm.py model_dir predictor_safetensors_file prompt [--offload_ratio 50]
+  ```
+  The predictor must be trained for the model. It predicts as many experts per token as the model router selects, from the current and the previous token.
+  The sample passes the predictor file path (str or `pathlib.Path`) as `les_predictor`; a `LESPredictor(predictor_path)` object works as well.
 
 ## Troubleshooting
 

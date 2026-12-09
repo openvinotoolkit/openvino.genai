@@ -14,22 +14,52 @@ The pybind variant alias OmniSpeechStreamerVariant is intentionally not in
 the smoke import — variant aliases are not re-exported in __init__.py per the
 existing AudioStreamerVariant convention.
 
-Two groups live here. The model-free group covers imports, config defaults, AnyMap
-update and validate() invariants. The audio group drives a real Qwen3-Omni export
-through VLMPipeline to cover `<ov_genai_audio_N>` placement; it is marked
-real_models and needs $QWEN3_OMNI_OV_MODEL.
+Three groups, following the other pipeline suites:
+
+1. Model-free tests — imports, config defaults, field round-trips, and dependency
+   injection of user-defined VLMPipelineBase / TalkerBase children. The DI tests
+   drive the real C++ OmniPipeline composition path against Python-defined mocks,
+   exercising virtual dispatch, the text vs speech branching, and the constructor
+   capability guards end to end.
+
+2. Real-model tests against `optimum-intel-internal-testing/tiny-random-qwen3-omni`,
+   covering the path-based constructor, text-only and speech generation, the
+   ChatHistory overload, generation-config sensitivity, ModelsMap/path equivalence,
+   multimodal inputs, and the speaker APIs.
+
+3. Audio tests that drive a real Qwen3-Omni export through VLMPipeline to cover
+   `<ov_genai_audio_N>` placement. They are marked real_models and need $QWEN3_OMNI_OV_MODEL.
+
+The tiny-checkpoint tier needs a newer transformers than tests/python_tests/requirements.txt
+pins, so the CI matrix entries install one per job: transformers 5.0.0 reads an unset
+`use_sliding_window` in `Qwen3OmniMoeTalkerCodePredictorConfig.__init__` and the export dies
+with an `AttributeError`, fixed in 5.1.0. The pinned optimum-intel already carries the
+talker/code2wav export from huggingface/optimum-intel#1700. `omni_model_path` skips on that
+transformers gap with the reason, so running the suite against the repo-wide pins degrades to
+the model-free tier instead of failing.
 """
 
 from __future__ import annotations
 
+import gc
 import json
 import os
+import platform
+import queue
+import shutil
+import sys
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import openvino
+import openvino as ov
 import pytest
+import transformers
+from optimum.intel.openvino import OVModelForVisualCausalLM
 
 import openvino_genai as ov_genai
 from openvino_genai import (
@@ -43,6 +73,27 @@ from openvino_genai import (
 )
 from utils.media_tags import ModalityType, get_universal_tag
 
+FRAME_RESOLUTION = 64
+VIDEO_FRAMES = 4
+AUDIO_SAMPLE_RATE = 16000
+AUDIO_SAMPLES = AUDIO_SAMPLE_RATE
+
+OPTIMUM_COMPARE_TOKENS = 6
+
+OPTIMUM_IMAGE_XFAIL_REASON = (
+    "optimum-intel builds 1D position ids on prefill instead of the thinker's mRoPE positions, so once an "
+    "image is attached its ids diverge from GenAI and HF transformers, which agree. Fixed by "
+    "huggingface/optimum-intel#2042; drop this xfail once the pinned optimum-intel includes it."
+)
+
+# Real Qwen3-Omni role ids; the tiny tokenizer never produces them, so the talker finds no segments.
+UNMATCHED_ROLE_TOKEN_IDS = {
+    "im_start_token_id": 151644,
+    "system_token_id": 8948,
+    "user_token_id": 872,
+    "assistant_token_id": 77091,
+}
+
 
 class TestOmniPipelineImports:
     """Smoke tests: do the new public symbols exist at all?"""
@@ -52,7 +103,9 @@ class TestOmniPipelineImports:
         from openvino_genai import (  # noqa: F401
             OmniPipeline,
             OmniSpeechStreamerBase,
+            OmniStreamerBase,
             OmniTalkerSpeechConfig,
+            OmniTextSourceBase,
         )
 
     def test_old_symbol_is_gone(self) -> None:
@@ -140,8 +193,8 @@ class TestOmniPipelineAccessors:
     """OmniPipeline getter/setter surface — methods must exist with the right signatures.
 
     No model is loaded here, so we only assert presence and signatures via the unbound
-    method handle. End-to-end behavior (get/set round-trip on a live pipeline) lives in
-    the temp/ scripts that load the MoE checkpoint.
+    method handle. End-to-end get/set behavior against injected pipelines is covered by
+    TestOmniPipelineDependencyInjection.
     """
 
     def test_methods_exist(self) -> None:
@@ -177,10 +230,1788 @@ class TestOmniPipelineAccessors:
         assert not isinstance(exc_info.value, TypeError), f"blob ctor overload did not resolve: {exc_info.value}"
 
 
+def _step(*tokens: int, hidden_size: int = 0, prompt_length: int | None = None) -> dict[str, Any]:
+    """One bridge step with optional hidden states and prompt-boundary metadata."""
+    step: dict[str, Any] = {"tokens": list(tokens)}
+    if hidden_size:
+        step["hidden_states"] = [ov.Tensor(np.full((1, 1, hidden_size), token, dtype=np.float32)) for token in tokens]
+    if prompt_length is not None:
+        step["prompt_length"] = prompt_length
+    return step
+
+
+# Upper bound for one blocking wait on a bridge, so a stage that never shows up fails the test instead of hanging it.
+BRIDGE_TIMEOUT_SECONDS = 60
+
+
+class RecordingOmniStreamer(ov_genai.OmniStreamerBase):
+    """User-defined write end that records what the VLM pushes into it."""
+
+    def __init__(self, status: ov_genai.StreamingStatus = ov_genai.StreamingStatus.RUNNING) -> None:
+        super().__init__()
+        self.steps: list[dict[str, Any]] = []
+        self.ended = 0
+        self.abandoned = 0
+        self._status = status
+
+    def write(self, step: dict[str, Any]) -> ov_genai.StreamingStatus:
+        self.steps.append(step)
+        return self._status
+
+    def end(self) -> None:
+        self.ended += 1
+
+    def abandon(self) -> None:
+        self.abandoned += 1
+
+
+class ListTextSource(ov_genai.OmniTextSourceBase):
+    """User-defined read end that replays a fixed list of steps."""
+
+    def __init__(self, steps: Sequence[dict[str, Any]], truncated: bool = False) -> None:
+        super().__init__()
+        self._steps = list(steps)
+        self._truncated = truncated
+        self.reads = 0
+
+    def read(self) -> dict[str, Any] | None:
+        self.reads += 1
+        return self._steps.pop(0) if self._steps else None
+
+    def truncated(self) -> bool:
+        return self._truncated
+
+
+class EndCountingSpeechStreamer(ov_genai.OmniSpeechStreamerBase):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ends = 0
+
+    def write(self, chunk: ov.Tensor) -> ov_genai.StreamingStatus:
+        return ov_genai.StreamingStatus.RUNNING
+
+    def end(self) -> None:
+        self.ends += 1
+
+
+class QueueOmniStreamer(ov_genai.OmniStreamerBase):
+    """Write end of a user-written thinker -> talker bridge. QueueTextSource is its read end."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.steps: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self.abandoned = False
+        self.reader_failed = False
+
+    def write(self, step: dict[str, Any]) -> ov_genai.StreamingStatus:
+        self.steps.put(step)
+        return ov_genai.StreamingStatus.STOP if self.reader_failed else ov_genai.StreamingStatus.RUNNING
+
+    def end(self) -> None:
+        self.steps.put(None)
+
+    def abandon(self) -> None:
+        self.abandoned = True
+        self.steps.put(None)
+
+
+class QueueTextSource(ov_genai.OmniTextSourceBase):
+    """Read end of QueueOmniStreamer: read() blocks until the thinker's thread writes the next step."""
+
+    def __init__(self, streamer: QueueOmniStreamer) -> None:
+        super().__init__()
+        self._streamer = streamer
+
+    def read(self) -> dict[str, Any] | None:
+        step = self._streamer.steps.get(timeout=BRIDGE_TIMEOUT_SECONDS)
+        if step is None:
+            # Keep the end marker so that a repeated read() returns None again instead of blocking.
+            self._streamer.steps.put(None)
+        return step
+
+    def truncated(self) -> bool:
+        return self._streamer.abandoned
+
+
+class TestPythonBridgeSubclasses:
+    """Python subclasses of OmniStreamerBase / OmniTextSourceBase are driven through the C++ interfaces."""
+
+    def test_streamer_subclass_receives_write_end_abandon(self) -> None:
+        streamer = RecordingOmniStreamer(ov_genai.StreamingStatus.STOP)
+
+        # Calling the C++ binding on the base class goes through the trampoline back into Python.
+        assert ov_genai.OmniStreamerBase.write(streamer, _step(1, 2, hidden_size=3)) == ov_genai.StreamingStatus.STOP
+        ov_genai.OmniStreamerBase.end(streamer)
+        ov_genai.OmniStreamerBase.abandon(streamer)
+
+        assert len(streamer.steps) == 1
+        assert streamer.steps[0]["tokens"] == [1, 2]
+        assert [tensor.shape for tensor in streamer.steps[0]["hidden_states"]] == [[1, 1, 3]] * 2
+        assert streamer.ended == 1
+        assert streamer.abandoned == 1
+
+    def test_text_source_subclass_is_read_from_cpp(self) -> None:
+        source = ListTextSource([_step(5, hidden_size=2), _step(6)], truncated=True)
+
+        first = ov_genai.OmniTextSourceBase.read(source)
+        assert first is not None
+        assert first["tokens"] == [5]
+        assert len(first["hidden_states"]) == 1
+        second = ov_genai.OmniTextSourceBase.read(source)
+        assert second is not None
+        assert second["tokens"] == [6]
+        assert ov_genai.OmniTextSourceBase.read(source) is None
+        assert ov_genai.OmniTextSourceBase.truncated(source) is True
+
+    def test_streamer_subclass_must_implement_write(self) -> None:
+        class NoWrite(ov_genai.OmniStreamerBase):
+            def end(self) -> None:
+                pass
+
+            def abandon(self) -> None:
+                pass
+
+        with pytest.raises(TypeError, match="write"):
+            ov_genai.OmniStreamerBase.write(NoWrite(), _step(1))
+
+    def test_text_source_subclass_must_implement_read(self) -> None:
+        class NoRead(ov_genai.OmniTextSourceBase):
+            def truncated(self) -> bool:
+                return False
+
+        with pytest.raises(TypeError, match="read"):
+            ov_genai.OmniTextSourceBase.read(NoRead())
+
+
+class RecordingTalker(ov_genai.TalkerBase):
+    """User-defined talker that counts invocations. Result fields are read-only from Python, so
+    dispatch is proven by the call count rather than by round-tripping audio.
+    """
+
+    def __init__(self, speakers: list[str] | None = None) -> None:
+        super().__init__()
+        self.generate_calls = 0
+        self.last_return_audio: bool | None = None
+        self.last_speech_streamer: object | None = None
+        self._speakers = speakers if speakers is not None else ["default_voice"]
+        self._speech_config = ov_genai.OmniTalkerSpeechConfig()
+
+    def generate(
+        self,
+        vlm_result: ov_genai.VLMDecodedResults,
+        talker_speech_config: ov_genai.OmniTalkerSpeechConfig,
+        speech_streamer: ov_genai.OmniSpeechStreamerBase | None = None,
+    ) -> ov_genai.TalkerResults:
+        self.generate_calls += 1
+        self.last_return_audio = talker_speech_config.return_audio
+        self.last_speech_streamer = speech_streamer
+        return ov_genai.TalkerResults()
+
+    # TalkerBase declares these pure virtual, so a Python backend has to store the config itself.
+    def get_speech_config(self) -> ov_genai.OmniTalkerSpeechConfig:
+        return self._speech_config
+
+    def set_speech_config(self, config: ov_genai.OmniTalkerSpeechConfig) -> None:
+        self._speech_config = config
+
+    def list_speakers(self) -> list[str]:
+        return self._speakers
+
+    def get_speaker_embedding(self, name: str) -> ov.Tensor:
+        return ov.Tensor(np.zeros((1, 1, 4), dtype=np.float32))
+
+
+class RecordingVLM(ov_genai.VLMPipelineBase):
+    """User-defined VLM (thinker) that counts generate() calls. Capability queries default to True
+    so the ctor accepts the mock; tests flip them to exercise its guard assertions.
+    """
+
+    def __init__(self, audio_output: bool = True, hidden_states: bool = True) -> None:
+        super().__init__()
+        self.generate_calls = 0
+        self.last_prompt: str | ov_genai.ChatHistory | None = None
+        self.last_images: list[ov.Tensor] = []
+        self.last_videos: list[ov.Tensor] = []
+        self.last_audios: list[ov.Tensor] = []
+        self.last_videos_metadata: list[ov_genai.VideoMetadata] = []
+        self.last_max_new_tokens: int | None = None
+        self._audio_output = audio_output
+        self._hidden_states = hidden_states
+
+    def generate(
+        self,
+        prompt: str | ov_genai.ChatHistory,
+        images: list[ov.Tensor] | None = None,
+        videos: list[ov.Tensor] | None = None,
+        audios: list[ov.Tensor] | None = None,
+        videos_metadata: list[ov_genai.VideoMetadata] | None = None,
+        generation_config: ov_genai.GenerationConfig | None = None,
+        streamer: ov_genai.StreamerBase | Callable[[str], bool] | None = None,
+    ) -> ov_genai.VLMDecodedResults:
+        self.generate_calls += 1
+        self.last_prompt = prompt
+        self.last_images = list(images or [])
+        self.last_videos = list(videos or [])
+        self.last_audios = list(audios or [])
+        self.last_videos_metadata = list(videos_metadata or [])
+        self.last_max_new_tokens = generation_config.max_new_tokens if generation_config else None
+        return ov_genai.VLMDecodedResults()
+
+    def get_tokenizer(self) -> ov_genai.Tokenizer:
+        raise RuntimeError("RecordingVLM.get_tokenizer() is not needed for the prompt-based path")
+
+    def set_chat_template(self, chat_template: str) -> None:
+        pass
+
+    def get_generation_config(self) -> ov_genai.GenerationConfig:
+        return ov_genai.GenerationConfig()
+
+    def set_generation_config(self, config: ov_genai.GenerationConfig) -> None:
+        pass
+
+    def supports_hidden_states_collection(self) -> bool:
+        return self._hidden_states
+
+    def is_audio_output_enabled(self) -> bool:
+        return self._audio_output
+
+
+class TestCustomTalkerSubclass:
+    """Users can define a TalkerBase child in Python and have its methods dispatched from C++."""
+
+    def test_subclass_is_instantiable(self) -> None:
+        """TalkerBase must expose a constructor so Python subclasses can be instantiated."""
+        talker = RecordingTalker()
+        assert isinstance(talker, ov_genai.TalkerBase)
+
+    def test_overrides_are_dispatched(self) -> None:
+        """Overridden list_speakers / get_speaker_embedding must call back into Python."""
+        talker = RecordingTalker(speakers=["alice", "bob"])
+        assert talker.list_speakers() == ["alice", "bob"]
+        embedding = talker.get_speaker_embedding("alice")
+        assert embedding.shape == [1, 1, 4]
+
+    @pytest.mark.parametrize(
+        "generate",
+        [lambda talker, *args, **kwargs: talker.generate(*args, **kwargs), ov_genai.TalkerBase.generate],
+        ids=["python_override", "cpp_binding"],
+    )
+    def test_typed_generate_dispatch(self, generate: Callable[..., ov_genai.TalkerResults]) -> None:
+        """The typed generate() reaches the Python override both from the instance and through the C++ binding."""
+        talker = RecordingTalker()
+        config = ov_genai.OmniTalkerSpeechConfig()
+        config.return_audio = False
+
+        generate(talker, ov_genai.VLMDecodedResults(), talker_speech_config=config)
+
+        assert talker.generate_calls == 1
+        assert talker.last_return_audio is False, "talker_speech_config must reach the override"
+
+    def test_property_bag_generate_reduces_to_typed_override(self) -> None:
+        """The kwargs generate() resolves the property bag and dispatches to the typed Python override.
+
+        Called through TalkerBase rather than the instance on purpose: a Python subclass's own
+        `generate` shadows the binding, so only the base entry point exercises the C++ AnyMap
+        overload and the trampoline reduction behind it. test_typed_generate_dispatch covers the
+        instance call.
+        """
+        talker = RecordingTalker()
+
+        ov_genai.TalkerBase.generate(talker, ov_genai.VLMDecodedResults(), return_audio=False)
+
+        assert talker.generate_calls == 1, "the property-bag overload must reach the typed Python override"
+        assert talker.last_return_audio is False, "return_audio must survive the AnyMap round-trip"
+
+    def test_property_bag_generate_falls_back_to_stored_config(self) -> None:
+        """Fields omitted from the kwargs come from get_speech_config(), not from a default-constructed one."""
+        talker = RecordingTalker()
+        stored = ov_genai.OmniTalkerSpeechConfig()
+        stored.return_audio = False
+        talker.set_speech_config(stored)
+
+        ov_genai.TalkerBase.generate(talker, ov_genai.VLMDecodedResults(), rng_seed=5)
+
+        assert talker.last_return_audio is False, "an omitted field must fall back to the backend's stored config"
+
+    def test_property_bag_generate_accepts_speech_streamer(self) -> None:
+        """A speech_streamer callable passed as a kwarg reaches the typed override.
+
+        The C++ AnyMap overload accepts a speech_streamer property, so the kwargs form has to as
+        well or the two APIs diverge on the one argument that is specific to the talker.
+        """
+        talker = RecordingTalker()
+
+        ov_genai.TalkerBase.generate(
+            talker, ov_genai.VLMDecodedResults(), return_audio=False, speech_streamer=lambda chunk: None
+        )
+
+        assert talker.generate_calls == 1, "a speech_streamer kwarg must not block the property-bag overload"
+        assert talker.last_speech_streamer is not None, "the streamer must survive the AnyMap round-trip"
+
+    def test_property_bag_generate_accepts_speech_streamer_object(self) -> None:
+        """An OmniSpeechStreamerBase subclass reaches the typed override, not just a callable.
+
+        The callable and the shared_ptr are separate alternatives of OmniSpeechStreamerVariant and
+        take different branches of the AnyMap reader, so a callable-only test leaves half of it
+        unexercised.
+        """
+
+        class Collector(ov_genai.OmniSpeechStreamerBase):
+            def write(self, chunk: ov.Tensor) -> ov_genai.StreamingStatus:
+                return ov_genai.StreamingStatus.RUNNING
+
+            def end(self) -> None:
+                pass
+
+        talker = RecordingTalker()
+        collector = Collector()
+
+        ov_genai.TalkerBase.generate(
+            talker, ov_genai.VLMDecodedResults(), return_audio=False, speech_streamer=collector
+        )
+
+        assert talker.generate_calls == 1, "a streamer object must not block the property-bag overload"
+        assert talker.last_speech_streamer is collector, "the streamer object must survive the AnyMap round-trip"
+
+    def test_property_bag_generate_accepts_whole_speech_config(self) -> None:
+        """A full OmniTalkerSpeechConfig passed as a kwarg reaches the typed override.
+
+        generate() documents talker_speech_config as a keyword and resolve_talker_properties()
+        reads it back as OmniTalkerSpeechConfig, so py_object_to_any() has to convert the type.
+        """
+        talker = RecordingTalker()
+        config = ov_genai.OmniTalkerSpeechConfig()
+        config.return_audio = False
+
+        ov_genai.TalkerBase.generate(talker, ov_genai.VLMDecodedResults(), talker_speech_config=config)
+
+        assert talker.generate_calls == 1, "a talker_speech_config kwarg must reach the backend"
+        assert talker.last_return_audio is False, "the passed config must win over the stored one"
+
+    def test_property_bag_generate_rejects_unknown_keys(self) -> None:
+        """A typo in a kwarg must raise rather than being silently dropped."""
+        talker = RecordingTalker()
+
+        with pytest.raises(RuntimeError, match="unrecognized property"):
+            ov_genai.TalkerBase.generate(talker, ov_genai.VLMDecodedResults(), bogus_key=1)
+
+        assert talker.generate_calls == 0, "an invalid property bag must not reach the backend"
+
+
+class TestCustomVLMSubclass:
+    """Users can define a VLMPipelineBase child in Python and have its methods dispatched from C++."""
+
+    def test_subclass_is_instantiable(self) -> None:
+        vlm = RecordingVLM()
+        assert isinstance(vlm, ov_genai.VLMPipelineBase)
+
+    def test_capability_overrides_are_dispatched(self) -> None:
+        vlm = RecordingVLM(audio_output=False, hidden_states=False)
+        assert vlm.is_audio_output_enabled() is False
+        assert vlm.supports_hidden_states_collection() is False
+
+    @pytest.mark.parametrize(
+        "generate",
+        [lambda vlm, *args, **kwargs: vlm.generate(*args, **kwargs), ov_genai.VLMPipelineBase.generate],
+        ids=["python_override", "cpp_binding"],
+    )
+    def test_typed_generate_dispatch(self, generate: Callable[..., ov_genai.VLMDecodedResults]) -> None:
+        """The typed generate() reaches the Python override both from the instance and through the C++ binding."""
+        vlm = RecordingVLM()
+        media = ov.Tensor(np.zeros((1, 4, 4, 3), dtype=np.uint8))
+        config = ov_genai.GenerationConfig()
+        config.max_new_tokens = 7
+
+        generate(vlm, "describe", images=[media], generation_config=config)
+
+        assert vlm.generate_calls == 1
+        assert vlm.last_prompt == "describe"
+        assert len(vlm.last_images) == 1, "images must reach the override"
+        assert vlm.last_max_new_tokens == 7, "generation_config must reach the override"
+
+    def test_property_bag_generate_reduces_to_typed_override(self) -> None:
+        """The kwargs generate() unpacks media and GenerationConfig fields into the typed override.
+
+        Called through VLMPipelineBase for the same reason as the talker case: the subclass's own
+        `generate` would otherwise shadow the binding under test. test_typed_generate_dispatch
+        covers the instance call.
+        """
+        vlm = RecordingVLM()
+        media = ov.Tensor(np.zeros((1, 4, 4, 3), dtype=np.uint8))
+
+        ov_genai.VLMPipelineBase.generate(vlm, "describe", images=[media], max_new_tokens=7)
+
+        assert vlm.generate_calls == 1, "the property-bag overload must reach the typed Python override"
+        assert vlm.last_prompt == "describe"
+        assert len(vlm.last_images) == 1, "images must survive the AnyMap round-trip"
+        assert vlm.last_max_new_tokens == 7, "a bare GenerationConfig field must be folded into the config"
+
+    def test_property_bag_generate_accepts_chat_history(self) -> None:
+        """The ChatHistory property-bag overload reduces the same way the prompt one does.
+
+        max_new_tokens is what forces the AnyMap path: every media argument is also a named
+        parameter of the typed binding, so a call passing only those resolves to the typed
+        overload and never exercises generate(history, AnyMap) at all.
+        """
+        vlm = RecordingVLM()
+        history = ov_genai.ChatHistory()
+        history.append({"role": "user", "content": "describe"})
+
+        ov_genai.VLMPipelineBase.generate(
+            vlm, history, videos=[ov.Tensor(np.zeros((2, 4, 4, 3), dtype=np.uint8))], max_new_tokens=3
+        )
+
+        assert vlm.generate_calls == 1
+        assert len(vlm.last_videos) == 1, "videos must survive the AnyMap round-trip"
+        assert vlm.last_max_new_tokens == 3, "the ChatHistory AnyMap overload must fold in config fields"
+
+    def test_property_bag_generate_rejects_speech_streamer(self) -> None:
+        """speech_streamer has no typed generate() parameter to land in, so it must be rejected loudly.
+
+        It is plumbing for the built-in Qwen3-Omni speech path; forwarding it to a Python subclass
+        would silently drop the caller's streamer. kwargs_to_any_map() accepts the key, so the
+        rejection has to come from unpack_config_map() rather than from the conversion failing.
+        """
+        vlm = RecordingVLM()
+
+        with pytest.raises(RuntimeError, match="speech_streamer"):
+            ov_genai.VLMPipelineBase.generate(vlm, "describe", speech_streamer=lambda chunk: None)
+
+        assert vlm.generate_calls == 0, "an unforwardable property must not reach the backend"
+
+
+@dataclass(frozen=True)
+class InjectedOmni:
+    """The DI pipeline together with the mocks it was built from, so tests can read the recorded calls."""
+
+    pipeline: ov_genai.OmniPipeline
+    vlm: RecordingVLM
+    talker: RecordingTalker
+
+
+@pytest.fixture
+def injected_omni() -> InjectedOmni:
+    """Function-scoped on purpose: the mocks carry per-test call counters that must start at zero."""
+    vlm, talker = RecordingVLM(), RecordingTalker()
+    return InjectedOmni(ov_genai.OmniPipeline(vlm, talker), vlm, talker)
+
+
+def _talker_speech_config(
+    return_audio: bool,
+    *,
+    speaker: str | ov.Tensor | None = None,
+    rng_seed: int | None = None,
+    max_new_tokens: int | None = None,
+) -> ov_genai.OmniTalkerSpeechConfig:
+    """Keyword-only extras default to unset, so existing call sites keep the C++ defaults verbatim."""
+    config = ov_genai.OmniTalkerSpeechConfig()
+    config.return_audio = return_audio
+    if speaker is not None:
+        config.speaker = speaker
+    if rng_seed is not None:
+        config.rng_seed = rng_seed
+    if max_new_tokens is not None:
+        config.max_new_tokens = max_new_tokens
+    return config
+
+
+class TestOmniPipelineDependencyInjection:
+    """OmniPipeline(vlm, talker) accepts user-defined children and orchestrates them via C++."""
+
+    def test_construct_from_python_children(self, injected_omni: InjectedOmni) -> None:
+        """The DI constructor accepts a Python-defined VLM and Talker and hands them back verbatim."""
+        assert injected_omni.pipeline.get_vlm() is injected_omni.vlm, (
+            "get_vlm() must return the exact injected instance"
+        )
+        assert injected_omni.pipeline.get_talker() is injected_omni.talker, (
+            "get_talker() must return the exact injected instance"
+        )
+
+    def test_children_outlive_their_python_references(self) -> None:
+        """Temporaries passed to the DI constructor must keep their Python overrides for later calls."""
+        pipeline = ov_genai.OmniPipeline(RecordingVLM(), RecordingTalker())
+        gc.collect()
+
+        pipeline.generate("describe this", talker_speech_config=_talker_speech_config(return_audio=True))
+
+        assert pipeline.get_vlm().generate_calls == 1, "the temporary VLM must still be driven through Python"
+        assert pipeline.get_talker().generate_calls == 1, "the temporary talker must still be driven through Python"
+
+    def test_speech_path_invokes_both_stages(self, injected_omni: InjectedOmni) -> None:
+        """With return_audio=True, generate() drives the VLM then the talker via virtual dispatch."""
+        result = injected_omni.pipeline.generate(
+            "describe this", talker_speech_config=_talker_speech_config(return_audio=True)
+        )
+
+        assert isinstance(result, ov_genai.OmniDecodedResults)
+        assert injected_omni.vlm.generate_calls == 1, "the injected VLM must be driven exactly once"
+        assert injected_omni.talker.generate_calls == 1, "the injected talker must be driven exactly once"
+        assert injected_omni.vlm.last_prompt == "describe this", "the prompt must reach the Python VLM unchanged"
+        assert injected_omni.talker.last_return_audio is True
+
+    def test_text_only_path_skips_talker(self, injected_omni: InjectedOmni) -> None:
+        """With return_audio=False, the talker must not be invoked at all."""
+        injected_omni.pipeline.generate("just text", talker_speech_config=_talker_speech_config(return_audio=False))
+
+        assert injected_omni.vlm.generate_calls == 1
+        assert injected_omni.talker.generate_calls == 0, "text-only generation must short-circuit the talker"
+
+    def test_media_arguments_do_not_leak_between_calls(self, injected_omni: InjectedOmni) -> None:
+        """Media passed to one generate() call must not reappear in the next call that omits it.
+
+        The binding declares images/videos/audios/videos_metadata with empty-list defaults, which
+        pybind11 materializes once per overload; a call that omits them must still see an empty
+        sequence rather than whatever the previous call supplied.
+        """
+        media = ov.Tensor(np.zeros((1, 4, 4, 3), dtype=np.uint8))
+        text_only = _talker_speech_config(return_audio=False)
+        injected_omni.pipeline.generate(
+            "with media",
+            images=[media],
+            videos=[media],
+            videos_metadata=[ov_genai.VideoMetadata()],
+            audios=[media],
+            talker_speech_config=text_only,
+        )
+        assert len(injected_omni.vlm.last_images) == 1, "the first call must reach the VLM with its media"
+
+        injected_omni.pipeline.generate("without media", talker_speech_config=text_only)
+
+        assert injected_omni.vlm.generate_calls == 2
+        assert len(injected_omni.vlm.last_images) == 0, "images leaked from the previous generate() call"
+        assert len(injected_omni.vlm.last_videos) == 0, "videos leaked from the previous generate() call"
+        assert len(injected_omni.vlm.last_audios) == 0, "audios leaked from the previous generate() call"
+        assert len(injected_omni.vlm.last_videos_metadata) == 0, "videos_metadata leaked from the previous call"
+
+    def test_rejects_model_without_audio_output(self) -> None:
+        """The constructor must reject a VLM whose is_audio_output_enabled() reports False."""
+        vlm = RecordingVLM(audio_output=False)
+        with pytest.raises(RuntimeError, match="requires a Qwen3-Omni model with audio output enabled"):
+            ov_genai.OmniPipeline(vlm, RecordingTalker())
+
+    def test_rejects_backend_without_hidden_states(self) -> None:
+        """The constructor must reject a VLM that cannot collect hidden states the talker needs."""
+        vlm = RecordingVLM(hidden_states=False)
+        with pytest.raises(RuntimeError, match="speech output requires the continuous-batching backend"):
+            ov_genai.OmniPipeline(vlm, RecordingTalker())
+
+
+STREAMED_TOKENS = [[11, 12, 13], [14], [15], [16]]
+
+
+class StreamingVLM(RecordingVLM):
+    """A thinker that supports stream_text2speech: it accepts the `omni_streamer` keyword and writes
+    STREAMED_TOKENS into it one step at a time, then closes the write end. With `gate` it writes the
+    first step and does not go on until the event is set.
+    """
+
+    def __init__(self, fail_after_steps: int | None = None, gate: threading.Event | None = None) -> None:
+        super().__init__()
+        self.last_omni_streamer: ov_genai.OmniStreamerBase | None = None
+        self.write_statuses: list[ov_genai.StreamingStatus] = []
+        self.gate_opened: bool | None = None
+        self._fail_after_steps = fail_after_steps
+        self._gate = gate
+
+    def generate(
+        self,
+        prompt: str | ov_genai.ChatHistory,
+        images: list[ov.Tensor] | None = None,
+        videos: list[ov.Tensor] | None = None,
+        audios: list[ov.Tensor] | None = None,
+        videos_metadata: list[ov_genai.VideoMetadata] | None = None,
+        generation_config: ov_genai.GenerationConfig | None = None,
+        streamer: ov_genai.StreamerBase | Callable[[str], bool] | None = None,
+        omni_streamer: ov_genai.OmniStreamerBase | None = None,
+    ) -> ov_genai.VLMDecodedResults:
+        super().generate(prompt, images, videos, audios, videos_metadata, generation_config, streamer)
+        self.last_omni_streamer = omni_streamer
+        if omni_streamer is None:
+            return ov_genai.VLMDecodedResults()
+        try:
+            for index, tokens in enumerate(STREAMED_TOKENS):
+                if self._fail_after_steps is not None and index == self._fail_after_steps:
+                    raise RuntimeError("StreamingVLM failed mid-generation")
+                self.write_statuses.append(omni_streamer.write(_step(*tokens, hidden_size=2)))
+                if index == 0 and self._gate is not None:
+                    self.gate_opened = self._gate.wait(timeout=BRIDGE_TIMEOUT_SECONDS)
+        except Exception:
+            omni_streamer.abandon()
+            raise
+        omni_streamer.end()
+        return ov_genai.VLMDecodedResults()
+
+
+class StreamingTalker(RecordingTalker):
+    """A talker that implements the OmniTextSourceBase form of generate(): it drains the bridge and
+    records what it read. The VLMDecodedResults form is inherited from RecordingTalker.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.read_tokens: list[list[int]] = []
+        self.read_hidden_state_count = 0
+        self.truncated: bool | None = None
+        self.text_source_calls = 0
+        self.thread_ids: set[int] = set()
+        self.first_read = threading.Event()
+
+    def generate(
+        self,
+        source: ov_genai.VLMDecodedResults | ov_genai.OmniTextSourceBase,
+        talker_speech_config: ov_genai.OmniTalkerSpeechConfig,
+        speech_streamer: ov_genai.OmniSpeechStreamerBase | None = None,
+    ) -> ov_genai.TalkerResults:
+        if not isinstance(source, ov_genai.OmniTextSourceBase):
+            return super().generate(source, talker_speech_config, speech_streamer)
+        self.text_source_calls += 1
+        self.thread_ids.add(threading.get_ident())
+        while (step := source.read()) is not None:
+            self.read_tokens.append(step["tokens"])
+            self.read_hidden_state_count += len(step.get("hidden_states", []))
+            self.first_read.set()
+        self.truncated = source.truncated()
+        return ov_genai.TalkerResults()
+
+
+def _streaming_text_config() -> ov_genai.GenerationConfig:
+    config = ov_genai.GenerationConfig()
+    config.max_new_tokens = 4
+    config.stream_text2speech = True
+    return config
+
+
+class TestStreamText2SpeechDependencyInjection:
+    """stream_text2speech bridges a Python thinker and a Python talker through OmniPipeline's own bridge."""
+
+    def test_talker_reads_what_the_vlm_wrote(self) -> None:
+        vlm, talker = StreamingVLM(), StreamingTalker()
+        pipeline = ov_genai.OmniPipeline(vlm, talker)
+
+        result = pipeline.generate(
+            "describe this",
+            text_config=_streaming_text_config(),
+            talker_speech_config=_talker_speech_config(return_audio=True),
+        )
+
+        assert isinstance(result, ov_genai.OmniDecodedResults)
+        assert isinstance(vlm.last_omni_streamer, ov_genai.OmniStreamerBase), "OmniPipeline must hand the VLM a bridge"
+        assert vlm.write_statuses == [ov_genai.StreamingStatus.RUNNING] * len(STREAMED_TOKENS), (
+            "a healthy bridge never asks the thinker to stop"
+        )
+        assert talker.text_source_calls == 1, "the talker must be driven through the OmniTextSourceBase form"
+        assert talker.generate_calls == 0, "the VLMDecodedResults form must not run as well"
+        assert talker.read_tokens == STREAMED_TOKENS, "the talker must read every step in write order"
+        assert talker.read_hidden_state_count == sum(len(tokens) for tokens in STREAMED_TOKENS)
+        assert talker.truncated is False
+        assert talker.thread_ids != {threading.get_ident()}, "the talker must run on its own thread"
+
+    def test_talker_reads_while_the_vlm_is_still_generating(self) -> None:
+        """The VLM writes one step and does not go on until the talker has read it.
+
+        A pipeline that ignores the flag, or starts the talker only after the VLM returned, never
+        opens the gate.
+        """
+        talker = StreamingTalker()
+        vlm = StreamingVLM(gate=talker.first_read)
+        pipeline = ov_genai.OmniPipeline(vlm, talker)
+
+        pipeline.generate(
+            "describe this",
+            text_config=_streaming_text_config(),
+            talker_speech_config=_talker_speech_config(return_audio=True),
+        )
+
+        assert vlm.gate_opened is True, "the talker must read the first step while the VLM is still generating"
+        assert talker.read_tokens == STREAMED_TOKENS
+
+    def test_vlm_failure_reaches_caller_and_truncates_talker(self) -> None:
+        vlm, talker = StreamingVLM(fail_after_steps=2), StreamingTalker()
+        pipeline = ov_genai.OmniPipeline(vlm, talker)
+
+        with pytest.raises(RuntimeError, match="StreamingVLM failed mid-generation"):
+            pipeline.generate(
+                "describe this",
+                text_config=_streaming_text_config(),
+                talker_speech_config=_talker_speech_config(return_audio=True),
+            )
+
+        assert talker.text_source_calls == 1
+        assert talker.truncated is True, "abandon() on the write end must surface as truncated() to the talker"
+        assert len(talker.read_tokens) <= 2, "abandon() drops the queue, so the talker sees at most the steps written"
+
+    def test_without_flag_the_batch_path_is_used(self) -> None:
+        vlm, talker = StreamingVLM(), StreamingTalker()
+        pipeline = ov_genai.OmniPipeline(vlm, talker)
+
+        pipeline.generate("describe this", talker_speech_config=_talker_speech_config(return_audio=True))
+
+        assert vlm.last_omni_streamer is None, "without stream_text2speech the VLM must not get a bridge"
+        assert talker.generate_calls == 1
+        assert talker.text_source_calls == 0
+
+    def test_requires_return_audio(self) -> None:
+        pipeline = ov_genai.OmniPipeline(StreamingVLM(), StreamingTalker())
+
+        with pytest.raises(RuntimeError, match="stream_text2speech"):
+            pipeline.generate(
+                "describe this",
+                text_config=_streaming_text_config(),
+                talker_speech_config=_talker_speech_config(return_audio=False),
+            )
+
+    def test_vlm_without_omni_streamer_parameter_is_rejected(self) -> None:
+        """A Python VLM written for the 7-argument generate() cannot silently drop the bridge: the
+        trampoline passes `omni_streamer` as a keyword, so the call fails on the signature.
+        """
+        pipeline = ov_genai.OmniPipeline(RecordingVLM(), StreamingTalker())
+
+        with pytest.raises(TypeError, match="omni_streamer"):
+            pipeline.generate(
+                "describe this",
+                text_config=_streaming_text_config(),
+                talker_speech_config=_talker_speech_config(return_audio=True),
+            )
+
+    def test_talker_without_streaming_support_raises_not_implemented(self) -> None:
+        """TalkerBase.generate(text_source, ...) is optional to override; the default refuses.
+
+        The subclass defines no generate() at all, so the trampoline finds no Python override and
+        falls through to the C++ default. A subclass that defines generate() receives the
+        OmniTextSourceBase itself (see StreamingTalker).
+        """
+
+        class StreamingUnawareTalker(ov_genai.TalkerBase):
+            def get_speech_config(self) -> ov_genai.OmniTalkerSpeechConfig:
+                return ov_genai.OmniTalkerSpeechConfig()
+
+            def set_speech_config(self, config: ov_genai.OmniTalkerSpeechConfig) -> None:
+                pass
+
+            def list_speakers(self) -> list[str]:
+                return []
+
+            def get_speaker_embedding(self, name: str) -> ov.Tensor:
+                return ov.Tensor(np.zeros((1, 1, 4), dtype=np.float32))
+
+        speech_streamer = EndCountingSpeechStreamer()
+
+        with pytest.raises(RuntimeError, match="stream_text2speech"):
+            StreamingUnawareTalker().generate(
+                ListTextSource([]), _talker_speech_config(return_audio=True), speech_streamer=speech_streamer
+            )
+
+        assert speech_streamer.ends == 1, "a refused call must still end the speech streamer"
+
+    def test_batch_only_talker_refuses_text_source_by_delegating(self) -> None:
+        """A generate() override gets the OmniTextSourceBase in the place of the VLMDecodedResults. A
+        talker without streaming support passes that form on to TalkerBase.generate(), which refuses.
+        """
+
+        class BatchOnlyTalker(RecordingTalker):
+            def generate(
+                self,
+                vlm_result: ov_genai.VLMDecodedResults | ov_genai.OmniTextSourceBase,
+                talker_speech_config: ov_genai.OmniTalkerSpeechConfig,
+                speech_streamer: ov_genai.OmniSpeechStreamerBase | None = None,
+            ) -> ov_genai.TalkerResults:
+                if isinstance(vlm_result, ov_genai.OmniTextSourceBase):
+                    return ov_genai.TalkerBase.generate(self, vlm_result, talker_speech_config, speech_streamer)
+                return super().generate(vlm_result, talker_speech_config, speech_streamer)
+
+        talker = BatchOnlyTalker()
+        pipeline = ov_genai.OmniPipeline(StreamingVLM(), talker)
+
+        with pytest.raises(RuntimeError, match="stream_text2speech"):
+            pipeline.generate(
+                "describe this",
+                text_config=_streaming_text_config(),
+                talker_speech_config=_talker_speech_config(return_audio=True),
+            )
+
+        assert talker.generate_calls == 0, "the batch form must not run on a text source"
+
+    def test_vlm_pipeline_base_binding_delegates_null_omni_streamer(self) -> None:
+        """VLMPipelineBase.generate(..., omni_streamer=None) is the plain generate(); the Python VLM
+        is called without the keyword so a 7-argument override keeps working.
+        """
+        vlm = RecordingVLM()
+        ov_genai.VLMPipelineBase.generate(vlm, "describe", omni_streamer=None)
+        assert vlm.generate_calls == 1
+
+    def test_vlm_pipeline_base_binding_forwards_omni_streamer(self) -> None:
+        vlm = StreamingVLM()
+        streamer = RecordingOmniStreamer()
+
+        ov_genai.VLMPipelineBase.generate(vlm, "describe", omni_streamer=streamer)
+
+        assert vlm.last_omni_streamer is streamer
+        assert [step["tokens"] for step in streamer.steps] == STREAMED_TOKENS
+        assert streamer.ended == 1
+        assert streamer.abandoned == 0
+
+    def test_vlm_pipeline_base_binding_abandons_omni_streamer_on_rejected_keyword(self) -> None:
+        """A call rejected before the VLM runs must still close the bridge, or its reader blocks forever."""
+        vlm = StreamingVLM()
+        streamer = RecordingOmniStreamer()
+
+        with pytest.raises(RuntimeError, match="speech_streamer"):
+            ov_genai.VLMPipelineBase.generate(
+                vlm, "describe", omni_streamer=streamer, speech_streamer=lambda chunk: None
+            )
+
+        assert vlm.generate_calls == 0
+        assert (streamer.ended, streamer.abandoned) == (0, 1)
+
+    @pytest.mark.parametrize(
+        ("make_vlm", "error", "match"),
+        [
+            (RecordingVLM, TypeError, "omni_streamer"),
+            (lambda: StreamingVLM(fail_after_steps=1), RuntimeError, "failed mid-generation"),
+        ],
+        ids=["rejected_before_the_override_runs", "raised_by_the_override"],
+    )
+    def test_vlm_pipeline_base_binding_abandons_omni_streamer_exactly_once(
+        self, make_vlm: Callable[[], RecordingVLM], error: type[Exception], match: str
+    ) -> None:
+        """An override that never got the bridge cannot close it, and one that closed it must not see it closed again."""
+        streamer = RecordingOmniStreamer()
+
+        with pytest.raises(error, match=match):
+            ov_genai.VLMPipelineBase.generate(make_vlm(), "describe", omni_streamer=streamer)
+
+        assert (streamer.ended, streamer.abandoned) == (0, 1)
+
+
+@pytest.fixture(scope="module")
+def omni_pipe(omni_model_path: Path) -> ov_genai.OmniPipeline:
+    """Pipeline built once per module — loading the model per test dominates the suite runtime.
+
+    Safe to share: none of these tests enters chat mode or mutates the stored configs, so no state
+    carries between them.
+    """
+    return ov_genai.OmniPipeline(omni_model_path, "CPU")
+
+
+def _text_config(max_new_tokens: int = 10) -> ov_genai.GenerationConfig:
+    config = ov_genai.GenerationConfig()
+    config.max_new_tokens = max_new_tokens
+    config.do_sample = False
+    return config
+
+
+# The random talker would otherwise stop only on a random codec EOS.
+TALKER_MAX_NEW_TOKENS = 8
+
+
+def _sampling_text_config(rng_seed: int, max_new_tokens: int = 20) -> ov_genai.GenerationConfig:
+    config = ov_genai.GenerationConfig()
+    config.max_new_tokens = max_new_tokens
+    config.do_sample = True
+    # A high temperature and ignore_eos keep different seeds on different sequences instead of
+    # collapsing them onto the same near-greedy one.
+    config.temperature = 1.3
+    config.ignore_eos = True
+    config.rng_seed = rng_seed
+    return config
+
+
+@pytest.fixture(scope="module")
+def omni_image() -> ov.Tensor:
+    """Deterministic RGB image as [H, W, 3] uint8 — the layout the image preprocessor expects."""
+    ramp = np.linspace(0, 255, FRAME_RESOLUTION, dtype=np.uint8)
+    frame = np.empty((FRAME_RESOLUTION, FRAME_RESOLUTION, 3), dtype=np.uint8)
+    frame[..., 0] = ramp[None, :]
+    frame[..., 1] = ramp[::-1][:, None]
+    frame[..., 2] = 128
+    return ov.Tensor(frame)
+
+
+@pytest.fixture(scope="module")
+def omni_video() -> ov.Tensor:
+    """Deterministic video as [N, H, W, 3] uint8, one horizontal shift per frame so frames differ."""
+    base = np.tile(np.linspace(0, 255, FRAME_RESOLUTION, dtype=np.uint8), (FRAME_RESOLUTION, 1))
+    frames = [np.repeat(np.roll(base, 8 * index, axis=1)[..., None], 3, axis=2) for index in range(VIDEO_FRAMES)]
+    return ov.Tensor(np.stack(frames))
+
+
+@pytest.fixture(scope="module")
+def omni_audio() -> ov.Tensor:
+    """Deterministic mono PCM as a 1-D float32 tensor at 16 kHz — what the audio encoder validates."""
+    seconds = np.arange(AUDIO_SAMPLES, dtype=np.float32) / AUDIO_SAMPLE_RATE
+    return ov.Tensor(np.sin(2.0 * np.pi * 440.0 * seconds).astype(np.float32))
+
+
+def _extract_assert_single_waveform(result: ov_genai.OmniDecodedResults) -> np.ndarray:
+    """Flatten the one waveform a speech-enabled result must carry, rejecting empty/non-finite audio."""
+    waveforms = result.speech_result.waveforms
+    assert len(waveforms) == 1, f"return_audio=True must produce exactly one waveform, got {len(waveforms)}"
+    waveform = np.array(waveforms[0].data, dtype=np.float32).reshape(-1)
+    assert waveform.size > 0, "waveform must not be empty"
+    assert np.isfinite(waveform).all(), "waveform must contain no NaN or Inf"
+    return waveform
+
+
+class _CapturingStreamer(ov_genai.StreamerBase):
+    """Records the raw token ids GenAI generates, so a mismatch points at the first diverging token."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.token_ids: list[int] = []
+
+    def write(self, token: int | Sequence[int]) -> ov_genai.StreamingStatus:
+        if isinstance(token, (list, tuple)):
+            self.token_ids.extend(int(one) for one in token)
+        else:
+            self.token_ids.append(int(token))
+        return ov_genai.StreamingStatus.RUNNING
+
+    def end(self) -> None:
+        pass
+
+
+def _genai_generated_ids(pipe: ov_genai.OmniPipeline, prompt: str, image: np.ndarray | None) -> list[int]:
+    """Token ids the thinker generates, harvested through a streamer."""
+    streamer = _CapturingStreamer()
+    pipe.generate(
+        prompt,
+        images=[ov.Tensor(image)] if image is not None else [],
+        text_config=_text_config(max_new_tokens=OPTIMUM_COMPARE_TOKENS),
+        talker_speech_config=_talker_speech_config(return_audio=False),
+        streamer=streamer,
+    )
+    return streamer.token_ids
+
+
+@dataclass(frozen=True)
+class OptimumReference:
+    """optimum-intel model plus the processor that builds its inputs."""
+
+    model: OVModelForVisualCausalLM
+    processor: transformers.ProcessorMixin
+
+
+def _optimum_generated_ids(reference: OptimumReference, prompt: str, image: np.ndarray | None) -> list[int]:
+    """Token ids optimum-intel generates for the same prompt, sliced off its echoed input."""
+    model = reference.model
+    inputs = model.preprocess_inputs(
+        text=prompt, image=image, processor=reference.processor, tokenizer=None, config=model.config
+    )
+    output_ids = model.generate(**inputs, max_new_tokens=OPTIMUM_COMPARE_TOKENS, do_sample=False)
+    input_ids = inputs["input_ids"] if isinstance(inputs, dict) else inputs.input_ids
+    return [out[len(inp) :].tolist() for inp, out in zip(input_ids, output_ids)][0]
+
+
+@pytest.fixture(scope="module")
+def optimum_reference(omni_model_path: Path) -> OptimumReference:
+    """optimum-intel over the same export, as a reference implementation.
+
+    Module-scoped: this is a second full model load on top of omni_pipe.
+    """
+    return OptimumReference(
+        model=OVModelForVisualCausalLM.from_pretrained(omni_model_path, export=False),
+        processor=transformers.AutoProcessor.from_pretrained(omni_model_path, trust_remote_code=True),
+    )
+
+
+def _load_models_map(model_dir: Path) -> dict[str, tuple[str, ov.Tensor]]:
+    """Read every exported IR in ``model_dir`` into the ModelsMap form the blob ctors accept.
+
+    Key convention is the one samples/python/visual_language_chat/encrypted_model_vlm.py uses:
+    ``openvino_<name>_model.xml`` -> ``<name>``. A single glob covers both stages — the VLM picks
+    up language/text_embeddings/vision_embeddings*, the talker picks up
+    talker*/code_predictor/code2wav, and each ignores the keys it does not know.
+    """
+    models_map: dict[str, tuple[str, ov.Tensor]] = {}
+    for xml_path in sorted(model_dir.glob("*.xml")):
+        weights_path = xml_path.with_suffix(".bin")
+        if "tokenizer" in xml_path.name or not weights_path.exists():
+            continue
+        name = xml_path.stem.removeprefix("openvino_").removesuffix("_model")
+        models_map[name] = (
+            xml_path.read_text(encoding="utf-8"),
+            ov.Tensor(np.fromfile(weights_path, dtype=np.uint8)),
+        )
+    return models_map
+
+
+@pytest.fixture(scope="module")
+def omni_pipe_from_models_map(omni_model_path: Path) -> ov_genai.OmniPipeline:
+    """The same checkpoint as omni_pipe, but with both stages built from in-memory IRs and injected.
+
+    Module-scoped for the same reason as omni_pipe: this is a second full model load. The tokenizer
+    is loaded separately rather than taken from omni_pipe.get_vlm(): get_tokenizer() hands back a
+    new wrapper around the *same* C++ impl, so sharing it would couple the two pipelines that this
+    test is supposed to compare independently. ATTENTION_BACKEND is requested explicitly because the
+    path ctor reaches the continuous-batching backend by default — naming it here turns a failure to
+    get it into a raise instead of a silent SDPA fallback that OmniPipeline would then reject with
+    an unrelated-looking "speech output requires the continuous-batching backend".
+    """
+    models_map = _load_models_map(omni_model_path)
+    vlm = ov_genai.VLMPipeline(
+        models_map,
+        ov_genai.Tokenizer(omni_model_path),
+        omni_model_path,
+        "CPU",
+        ATTENTION_BACKEND="PA",
+    )
+    all_on_cpu: dict[str, str] = {}
+    talker = ov_genai.Talker(models_map, ov_genai.OmniTalkerSpeechConfig(), omni_model_path, all_on_cpu)
+    return ov_genai.OmniPipeline(vlm, talker)
+
+
+@pytest.fixture(scope="module")
+def omni_pipe_with_unmatched_role_tokens(
+    omni_model_path: Path, tmp_path_factory: pytest.TempPathFactory
+) -> ov_genai.OmniPipeline:
+    """The exported checkpoint with only its role token ids intentionally broken in config.json.
+
+    Copied, not symlinked: the pipeline refuses to load model files that resolve outside the model dir.
+    """
+    model_dir = tmp_path_factory.mktemp("omni_unmatched_role_tokens") / "model"
+    shutil.copytree(omni_model_path, model_dir)
+    config = json.loads((model_dir / "config.json").read_text())
+    config.update(UNMATCHED_ROLE_TOKEN_IDS)
+    (model_dir / "config.json").write_text(json.dumps(config))
+    return ov_genai.OmniPipeline(model_dir, "CPU")
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin" and platform.machine() == "arm64",
+    reason="CVS-194249: OmniPipeline requires the continuous-batching backend, and PagedAttention is "
+    "unavailable on macOS arm64.",
+)
+class TestOmniPipelineRealModel:
+    """OmniPipeline driven by an exported tiny Qwen3-Omni checkpoint.
+
+    Covers what the mock-based DI tests cannot: the path-based constructor, the real
+    thinker/talker composition, and the speaker APIs backed by actual model data.
+    """
+
+    def test_constructs_from_path(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """The path-based ctor builds both stages from a single model directory."""
+        assert omni_pipe.get_vlm() is not None, "path ctor must build a VLM stage"
+        assert omni_pipe.get_talker() is not None, "path ctor must build a talker stage"
+
+    def test_models_map_ctor_matches_path_ctor_text(
+        self, omni_pipe: ov_genai.OmniPipeline, omni_pipe_from_models_map: ov_genai.OmniPipeline
+    ) -> None:
+        """Building both stages from in-memory IRs decodes the same text as building from a path.
+
+        Greedy decode keeps the two comparable token for token: handing the IRs over as strings and
+        weight tensors changes where they are read from, never the graph that gets compiled.
+        """
+        text_config = _text_config()
+        text_only = _talker_speech_config(return_audio=False)
+
+        from_path = omni_pipe.generate("Describe this.", text_config=text_config, talker_speech_config=text_only)
+        from_map = omni_pipe_from_models_map.generate(
+            "Describe this.", text_config=text_config, talker_speech_config=text_only
+        )
+
+        assert from_map.texts == from_path.texts, (
+            f"ModelsMap-built pipeline decoded {from_map.texts!r}, path-built decoded {from_path.texts!r}"
+        )
+
+        # Greedy text can agree while the sampling path differs; seeded sampling also compares the scores.
+        seeded = _sampling_text_config(rng_seed=42)
+        path_scores = omni_pipe.generate("Describe this.", text_config=seeded, talker_speech_config=text_only).scores
+        map_scores = omni_pipe_from_models_map.generate(
+            "Describe this.", text_config=seeded, talker_speech_config=text_only
+        ).scores
+
+        assert map_scores == path_scores, (
+            f"seeded sampling diverged: ModelsMap-built scored {map_scores}, path-built scored {path_scores}, "
+            "so the two constructions did not compile the same graph"
+        )
+
+    def test_models_map_ctor_matches_path_ctor_speech(
+        self, omni_pipe: ov_genai.OmniPipeline, omni_pipe_from_models_map: ov_genai.OmniPipeline
+    ) -> None:
+        """The ModelsMap-built talker synthesizes the same waveform as the path-built one.
+
+        The talker samples with top-k, but it re-seeds its RNG from talker_speech_config.rng_seed on
+        every call (default 0 on both sides here), so identical thinker hidden states yield an
+        identical codec token stream. Both stacks run the same IRs on the same device, so the
+        waveforms must match sample for sample, not just closely.
+        """
+        text_config = _text_config()
+        speech_on = _talker_speech_config(return_audio=True)
+
+        from_path = omni_pipe.generate("Describe this.", text_config=text_config, talker_speech_config=speech_on)
+        from_map = omni_pipe_from_models_map.generate(
+            "Describe this.", text_config=text_config, talker_speech_config=speech_on
+        )
+
+        assert from_map.texts == from_path.texts, "the thinker stages must agree before waveforms can be compared"
+
+        path_waveform = _extract_assert_single_waveform(from_path)
+        map_waveform = _extract_assert_single_waveform(from_map)
+
+        assert map_waveform.shape == path_waveform.shape, (
+            f"waveform lengths diverged ({map_waveform.size} vs {path_waveform.size} samples), so the two talkers "
+            "sampled different codec tokens"
+        )
+        assert np.array_equal(map_waveform, path_waveform), (
+            f"waveforms differ by up to {np.abs(map_waveform - path_waveform).max():.3g}; the ModelsMap and "
+            "path talkers run the same IRs from the same seed, so they must agree sample for sample"
+        )
+
+    def test_generate_text_only(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """With return_audio=False the pipeline decodes text and emits no waveform."""
+        result = omni_pipe.generate(
+            "Describe this.",
+            text_config=_text_config(),
+            talker_speech_config=_talker_speech_config(return_audio=False),
+        )
+
+        assert isinstance(result, ov_genai.OmniDecodedResults)
+        assert len(result.texts) == 1, "greedy decode must produce exactly one sequence"
+        assert result.speech_result.waveforms == [], "return_audio=False must not produce waveforms"
+
+    def test_max_new_tokens_changes_generated_length(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """max_new_tokens sets the generated length exactly.
+
+        ignore_eos is what makes the count exact rather than an upper bound: without it a checkpoint
+        that emitted EOS early would stop short of the cap.
+        """
+        short_config = _text_config(max_new_tokens=4)
+        short_config.ignore_eos = True
+        long_config = _text_config(max_new_tokens=24)
+        long_config.ignore_eos = True
+        text_only = _talker_speech_config(return_audio=False)
+
+        short_result = omni_pipe.generate("Describe this.", text_config=short_config, talker_speech_config=text_only)
+        long_result = omni_pipe.generate("Describe this.", text_config=long_config, talker_speech_config=text_only)
+
+        short_tokens = short_result.perf_metrics.get_num_generated_tokens()
+        long_tokens = long_result.perf_metrics.get_num_generated_tokens()
+
+        assert short_tokens == 4, f"max_new_tokens=4 with ignore_eos must generate 4 tokens, got {short_tokens}"
+        assert long_tokens == 24, f"max_new_tokens=24 with ignore_eos must generate 24 tokens, got {long_tokens}"
+
+    def test_rng_seed_steers_sampling(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """One rng_seed reproduces its own result, and each seed produces a different one.
+
+        Asserted on scores, not texts: on random weights two seeds can still decode to the same short
+        text, while the cumulative score shows whether rng_seed actually reaches the sampler.
+        """
+        text_only = _talker_speech_config(return_audio=False)
+        seeded = _sampling_text_config(rng_seed=42)
+
+        first = omni_pipe.generate("Describe this.", text_config=seeded, talker_speech_config=text_only)
+        second = omni_pipe.generate("Describe this.", text_config=seeded, talker_speech_config=text_only)
+        assert first.scores == second.scores, (
+            f"rng_seed=42 must reproduce its own scores, got {first.scores} then {second.scores}"
+        )
+
+        rng_seeds = (42, 123, 777, 2024)
+        sampled = {
+            tuple(
+                omni_pipe.generate(
+                    "Describe this.",
+                    text_config=_sampling_text_config(rng_seed=seed),
+                    talker_speech_config=text_only,
+                ).scores
+            )
+            for seed in rng_seeds
+        }
+        assert len(sampled) == len(rng_seeds), (
+            f"sampling with different rng_seeds {rng_seeds} produced the same scores for some seeds"
+        )
+
+    def test_generate_with_speech(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """With return_audio=True the talker produces a finite, non-empty waveform."""
+        result = omni_pipe.generate(
+            "Describe this.",
+            text_config=_text_config(),
+            talker_speech_config=_talker_speech_config(return_audio=True),
+        )
+
+        _extract_assert_single_waveform(result)
+
+    def test_stream_text2speech_does_not_change_results(
+        self, omni_pipe: ov_genai.OmniPipeline, omni_model_path: Path
+    ) -> None:
+        """Streaming the thinker's output to the talker changes when speech is computed, not what.
+
+        Greedy text decode keeps the thinker identical on both paths; the talker re-seeds from
+        talker_speech_config.rng_seed, so the same token and hidden-state stream yields the same codec
+        tokens whether it arrived one step at a time or all at once. That the two stages overlap in
+        time is covered by test_talker_reads_while_the_vlm_is_still_generating.
+        """
+        speech_on = _talker_speech_config(return_audio=True, rng_seed=7, max_new_tokens=TALKER_MAX_NEW_TOKENS)
+        batch_config = _text_config()
+        batch_config.ignore_eos = True
+        streaming_config = _text_config()
+        streaming_config.ignore_eos = True
+        streaming_config.stream_text2speech = True
+        generated = _CapturingStreamer()
+
+        batch = omni_pipe.generate(
+            "Describe this.", text_config=batch_config, talker_speech_config=speech_on, streamer=generated
+        )
+        streamed = omni_pipe.generate("Describe this.", text_config=streaming_config, talker_speech_config=speech_on)
+
+        im_start_token_id = json.loads((omni_model_path / "config.json").read_text())["im_start_token_id"]
+        assert im_start_token_id not in generated.token_ids, (
+            "the batch talker takes a generated <|im_start|> for the start of the response, so the two paths "
+            "would voice different text; pick a prompt that generates none"
+        )
+        assert streamed.texts == batch.texts, "stream_text2speech must not change the generated text"
+        batch_waveform = _extract_assert_single_waveform(batch)
+        streamed_waveform = _extract_assert_single_waveform(streamed)
+        assert streamed_waveform.shape == batch_waveform.shape, (
+            f"waveform lengths diverged ({streamed_waveform.size} vs {batch_waveform.size} samples), so the "
+            "streaming talker sampled different codec tokens"
+        )
+        assert np.array_equal(streamed_waveform, batch_waveform), (
+            f"waveforms differ by up to {np.abs(streamed_waveform - batch_waveform).max():.3g}; the streaming "
+            "and batch talkers consume the same thinker output from the same seed, so they must agree"
+        )
+
+    def test_vlm_and_talker_driven_through_python_bridge(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """VLMPipeline.generate(omni_streamer=...) and Talker.generate(text_source, ...) compose by hand
+        over a bridge written in Python.
+
+        Same result as OmniPipeline's own streaming path, proving the public bridge API is enough to
+        drive the two stages from Python without OmniPipeline. The talker waits in the Python read()
+        for the thinker's thread to write, and every hidden state crosses the binding in both directions.
+        """
+        vlm, talker = omni_pipe.get_vlm(), omni_pipe.get_talker()
+        speech_on = _talker_speech_config(return_audio=True, max_new_tokens=TALKER_MAX_NEW_TOKENS)
+        text_config = _text_config()
+        text_config.return_omni_outputs = True
+
+        reference = omni_pipe.generate("Describe this.", text_config=text_config, talker_speech_config=speech_on)
+        reference_waveform = _extract_assert_single_waveform(reference)
+
+        streamer = QueueOmniStreamer()
+        source = QueueTextSource(streamer)
+        vlm_results: list[ov_genai.VLMDecodedResults] = []
+        talker_results: list[ov_genai.TalkerResults] = []
+        errors: list[Exception] = []
+
+        def think() -> None:
+            try:
+                vlm_results.append(
+                    vlm.generate("Describe this.", generation_config=text_config, omni_streamer=streamer)
+                )
+            except Exception as error:
+                errors.append(error)
+
+        def speak() -> None:
+            try:
+                talker_results.append(talker.generate(source, speech_on))
+            except Exception as error:
+                streamer.reader_failed = True
+                errors.append(error)
+
+        thinker = threading.Thread(target=think, daemon=True)
+        speaker = threading.Thread(target=speak, daemon=True)
+        thinker.start()
+        speaker.start()
+        thinker.join(timeout=600)
+        speaker.join(timeout=600)
+
+        if thinker.is_alive() or speaker.is_alive():
+            streamer.abandon()
+            thinker.join(timeout=10)
+            speaker.join(timeout=10)
+
+        assert not thinker.is_alive(), "the thinker thread did not finish within 600 seconds"
+        assert not speaker.is_alive(), "the talker thread did not finish within 600 seconds"
+        if errors:
+            raise errors[0]
+        assert vlm_results[0].texts == reference.texts
+        talker_result = talker_results[0]
+        assert len(talker_result.waveforms) == 1
+        waveform = talker_result.waveforms[0].data.reshape(-1)
+        assert np.array_equal(waveform, reference_waveform), (
+            f"waveforms differ by up to {np.abs(waveform - reference_waveform).max():.3g}"
+        )
+
+    @pytest.mark.parametrize("as_history", [False, True], ids=["prompt", "history"])
+    @pytest.mark.parametrize(
+        ("status", "ended", "abandoned"),
+        [
+            (ov_genai.StreamingStatus.RUNNING, 1, 0),
+            (ov_genai.StreamingStatus.STOP, 1, 0),
+            (ov_genai.StreamingStatus.CANCEL, 0, 1),
+        ],
+        ids=["running", "stop", "cancel"],
+    )
+    def test_vlm_generate_feeds_and_closes_omni_streamer(
+        self,
+        omni_pipe: ov_genai.OmniPipeline,
+        as_history: bool,
+        status: ov_genai.StreamingStatus,
+        ended: int,
+        abandoned: int,
+    ) -> None:
+        """VLMPipeline.generate(omni_streamer=...) writes the tokens of its result to the bridge and closes it.
+
+        A bridge that is accepted but not closed would leave the reader blocked in read() forever.
+        end() tells the talker to voice what it got; a cancelled response is abandon()ed instead.
+        """
+        streamer = RecordingOmniStreamer(status)
+        max_new_tokens = 4
+        prompt = "Describe a calm morning."
+        inputs = ChatHistory([{"role": "user", "content": prompt}]) if as_history else prompt
+
+        result = omni_pipe.get_vlm().generate(
+            inputs, generation_config=_omni_outputs_config(max_new_tokens), omni_streamer=streamer
+        )
+
+        assert (streamer.ended, streamer.abandoned) == (ended, abandoned)
+        streamed = [token for step in streamer.steps for token in step["tokens"]]
+        num_generated = len(streamed) - streamer.steps[0]["prompt_length"]
+        if status == ov_genai.StreamingStatus.RUNNING:
+            assert num_generated == max_new_tokens
+            assert sum(len(step.get("hidden_states", [])) for step in streamer.steps) == len(streamed) - 1
+        else:
+            assert num_generated < max_new_tokens, "the status the bridge returns must end generation early"
+        if status != ov_genai.StreamingStatus.CANCEL:
+            assert streamed == list(result.full_token_ids[0])
+
+    def test_vlm_generate_abandons_omni_streamer_on_rejected_keyword(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """A call rejected while its keywords are parsed must still close the bridge, or its reader blocks forever."""
+        streamer = RecordingOmniStreamer()
+
+        with pytest.raises(RuntimeError, match="cannot be combined"):
+            omni_pipe.get_vlm().generate("Describe this.", omni_streamer=streamer, speech_streamer=lambda chunk: None)
+
+        assert (streamer.ended, streamer.abandoned) == (0, 1)
+        assert streamer.steps == []
+
+    def test_vlm_generate_abandons_omni_streamer_that_cancels_on_the_last_step(
+        self, omni_pipe: ov_genai.OmniPipeline
+    ) -> None:
+        """The only token is sampled on the step that also finishes the request, before the bridge can cancel it."""
+        streamer = RecordingOmniStreamer(ov_genai.StreamingStatus.CANCEL)
+
+        omni_pipe.get_vlm().generate(
+            "Describe this.", generation_config=_omni_outputs_config(1), omni_streamer=streamer
+        )
+
+        assert (streamer.ended, streamer.abandoned) == (0, 1)
+
+    def test_vlm_generate_does_not_abandon_omni_streamer_whose_end_raised(
+        self, omni_pipe: ov_genai.OmniPipeline
+    ) -> None:
+        """end() and abandon() are alternatives, also when end() fails."""
+
+        class FailingEnd(RecordingOmniStreamer):
+            def end(self) -> None:
+                super().end()
+                raise RuntimeError("end failed")
+
+        streamer = FailingEnd()
+
+        with pytest.raises(RuntimeError, match="end failed"):
+            omni_pipe.get_vlm().generate(
+                "Describe this.", generation_config=_omni_outputs_config(1), omni_streamer=streamer
+            )
+
+        assert (streamer.ended, streamer.abandoned) == (1, 0)
+
+    @pytest.mark.parametrize("as_history", [False, True], ids=["prompt", "history"])
+    @pytest.mark.parametrize("typed_inputs", [{}, {"images": []}], ids=["kwargs_overload", "typed_overload"])
+    def test_vlm_generate_treats_null_omni_streamer_as_omitted(
+        self, omni_pipe: ov_genai.OmniPipeline, as_history: bool, typed_inputs: dict[str, Any]
+    ) -> None:
+        """omni_streamer=None must not switch to the bridge path, which takes no speech_streamer."""
+        vlm = omni_pipe.get_vlm()
+        prompt = "Describe this."
+        inputs = ChatHistory([{"role": "user", "content": prompt}]) if as_history else prompt
+        arguments = {**typed_inputs, "generation_config": _text_config(4), "speech_streamer": lambda chunk: None}
+
+        expected = vlm.generate(inputs, **arguments)
+        result = vlm.generate(inputs, omni_streamer=None, **arguments)
+
+        assert result.texts == expected.texts
+
+    def test_talker_voices_nothing_of_response_abandoned_before_its_first_token(
+        self, omni_pipe: ov_genai.OmniPipeline
+    ) -> None:
+        """The prompt alone is enough to prefill the talker, but a response that was dropped has no speech."""
+        recorded = RecordingOmniStreamer()
+        omni_pipe.get_vlm().generate(
+            "Describe this.", generation_config=_omni_outputs_config(1), omni_streamer=recorded
+        )
+        prompt_length = recorded.steps[0]["prompt_length"]
+        prompt_tokens = [token for step in recorded.steps for token in step["tokens"]][:prompt_length]
+        source = ListTextSource([{"tokens": prompt_tokens, "prompt_length": prompt_length}], truncated=True)
+        speech_config = _talker_speech_config(return_audio=True, max_new_tokens=TALKER_MAX_NEW_TOKENS)
+        # One frame per chunk, so the first frame is streamed before the talker asks for more text.
+        speech_config.audio_chunk_frames = 1
+        chunks: list[ov.Tensor] = []
+
+        result = omni_pipe.get_talker().generate(source, speech_config, speech_streamer=chunks.append)
+
+        assert chunks == []
+        assert len(result.waveforms) == 0
+
+    def test_talker_reads_no_text_past_its_codec_budget(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """The talker's only frame is sampled from the prefix, so the token after it is never needed.
+
+        The speech streamer returns None, which the binding takes for RUNNING.
+        """
+        recorded = RecordingOmniStreamer()
+        omni_pipe.get_vlm().generate(
+            "Describe this.", generation_config=_omni_outputs_config(2), omni_streamer=recorded
+        )
+        prompt_length = recorded.steps[0]["prompt_length"]
+        tokens = [token for step in recorded.steps for token in step["tokens"]]
+        steps = [tokens[:prompt_length], tokens[prompt_length : prompt_length + 1], tokens[prompt_length + 1 :]]
+        source = ListTextSource([{"tokens": step, "prompt_length": prompt_length} for step in steps])
+        speech_config = _talker_speech_config(return_audio=True, max_new_tokens=1)
+        speech_config.audio_chunk_frames = 1
+        chunks: list[ov.Tensor] = []
+
+        result = omni_pipe.get_talker().generate(source, speech_config, speech_streamer=chunks.append)
+
+        assert len(chunks) == 1
+        assert len(result.waveforms) == 1
+        assert source.reads == 2, "the prompt and the first generated token are all the prefix takes"
+
+    def test_omni_streamer_gets_no_tokens_cut_by_stop_string(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """The talker must not voice what a stop string removes from the text, so it is never written."""
+        vlm = omni_pipe.get_vlm()
+        max_new_tokens = 16
+        prompt = "Describe a calm morning."
+        reference = list(vlm.generate(prompt, generation_config=_omni_outputs_config(max_new_tokens)).full_token_ids[0])
+        generated = reference[len(reference) - max_new_tokens :]
+        config = _omni_outputs_config(max_new_tokens)
+        # Starts past the first tokens so that the stop string leaves generated text in front of it.
+        config.stop_strings = {_find_stop_string(vlm.get_tokenizer(), generated, range(4, max_new_tokens))}
+        streamer = RecordingOmniStreamer()
+
+        stopped = list(vlm.generate(prompt, generation_config=config, omni_streamer=streamer).full_token_ids[0])
+
+        assert len(reference) - max_new_tokens < len(stopped) < len(reference)
+        assert [token for step in streamer.steps for token in step["tokens"]] == stopped
+        assert streamer.ended == 1
+
+    @pytest.mark.parametrize(
+        "field, value, message",
+        [
+            ("output_mode", ov_genai.SpeechOutputMode.SPEECH_ONLY, "output_mode applies to models"),
+            ("cp_repetition_penalty", 1.2, "cp_repetition_penalty applies to LFM3-Omni only"),
+            ("cp_repetition_penalty", 0.0, "cp_repetition_penalty must be > 0"),
+        ],
+    )
+    def test_rejects_in_stream_speech_fields(
+        self, omni_pipe: ov_genai.OmniPipeline, field: str, value: object, message: str
+    ) -> None:
+        """Fields of the LFM3-Omni in-stream speech decoder have no meaning for a separate talker.
+
+        The request is rejected before the VLM runs, so no text is streamed."""
+        config = _talker_speech_config(return_audio=True)
+        setattr(config, field, value)
+        streamed: list[str] = []
+
+        def streamer(subword: str) -> ov_genai.StreamingStatus:
+            streamed.append(subword)
+            return ov_genai.StreamingStatus.RUNNING
+
+        with pytest.raises(RuntimeError, match=message):
+            omni_pipe.generate(
+                "Describe this.", text_config=_text_config(2), talker_speech_config=config, streamer=streamer
+            )
+        assert streamed == []
+
+    @pytest.mark.parametrize(
+        "field, value", [("output_mode", ov_genai.SpeechOutputMode.SPEECH_ONLY), ("cp_repetition_penalty", 1.2)]
+    )
+    def test_in_stream_field_rejection_ends_speech_streamer(
+        self, omni_pipe: ov_genai.OmniPipeline, field: str, value: object
+    ) -> None:
+        """The rejected call still ends the speech streamer, as OmniSpeechStreamerBase promises."""
+        config = _talker_speech_config(return_audio=True)
+        setattr(config, field, value)
+        counter = EndCountingSpeechStreamer()
+        with pytest.raises(RuntimeError, match=field):
+            omni_pipe.generate(
+                "Describe this.", text_config=_text_config(2), talker_speech_config=config, speech_streamer=counter
+            )
+        assert counter.ends == 1
+
+    def test_matches_optimum_text(self, omni_pipe: ov_genai.OmniPipeline, optimum_reference: OptimumReference) -> None:
+        """Greedy decode must produce the same token ids as optimum-intel for a text-only prompt.
+
+        Compared on ids rather than decoded text, so a mismatch shows the first token the two stacks
+        disagree on.
+        """
+        prompt = "Describe."
+
+        optimum_ids = _optimum_generated_ids(optimum_reference, prompt, None)
+        genai_ids = _genai_generated_ids(omni_pipe, prompt, None)
+
+        assert genai_ids, "the streamer must observe generated tokens"
+        assert genai_ids == optimum_ids, (
+            f"GenAI generated {genai_ids}, optimum generated {optimum_ids} for the same greedy prompt"
+        )
+
+    @pytest.mark.xfail(reason=OPTIMUM_IMAGE_XFAIL_REASON, strict=True)
+    def test_matches_optimum_image(
+        self, omni_pipe: ov_genai.OmniPipeline, optimum_reference: OptimumReference, omni_image: ov.Tensor
+    ) -> None:
+        """The same comparison with an image attached.
+
+        Both stacks agree on the input length, so any divergence here is in the image embeddings
+        rather than in how the prompt is built.
+        """
+        prompt = "Describe this image."
+        image = np.array(omni_image.data, dtype=np.uint8).reshape(omni_image.shape)
+
+        optimum_ids = _optimum_generated_ids(optimum_reference, prompt, image)
+        genai_ids = _genai_generated_ids(omni_pipe, prompt, image)
+
+        assert genai_ids == optimum_ids, (
+            f"GenAI generated {genai_ids}, optimum generated {optimum_ids} for the same image prompt"
+        )
+
+    def test_speech_generation_rejects_unmatched_role_tokens(
+        self, omni_pipe_with_unmatched_role_tokens: ov_genai.OmniPipeline
+    ) -> None:
+        """A checkpoint whose role token ids never appear in its token stream must raise, not go quiet.
+
+        Speech used to warn and hand back an empty waveform list here, so a misconfigured checkpoint
+        looked like a model that simply had nothing to say. The caller asked for audio; failing to
+        segment the conversation is a configuration error and has to surface as one.
+
+        This is the inverse of test_generate_with_speech: that one asserts the audio a healthy
+        checkpoint owes us, this one pins the diagnosis we give for a broken one.
+        """
+        with pytest.raises(RuntimeError, match="im_start_token_id") as excinfo:
+            omni_pipe_with_unmatched_role_tokens.generate(
+                "Describe this.",
+                text_config=_text_config(),
+                talker_speech_config=_talker_speech_config(return_audio=True),
+            )
+
+        message = str(excinfo.value)
+        assert "no talker input" in message, f"the error must say what failed, got: {message}"
+        assert "config.json" in message, f"the error must point at the fix, got: {message}"
+
+    def test_generate_from_chat_history(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """The ChatHistory overload accepts structured turns and leaves the caller's history intact."""
+        history = ov_genai.ChatHistory()
+        history.append({"role": "user", "content": "Describe this."})
+        messages_before = history.get_messages()
+
+        result = omni_pipe.generate(
+            history,
+            text_config=_text_config(),
+            talker_speech_config=_talker_speech_config(return_audio=False),
+        )
+
+        assert len(result.texts) == 1
+        assert history.get_messages() == messages_before, "ChatHistory messages should not be mutated after generate."
+
+    @pytest.mark.parametrize(
+        "modality",
+        [
+            pytest.param("image", id="image"),
+            pytest.param("video", id="video"),
+            pytest.param("audio", id="audio"),
+        ],
+    )
+    def test_generate_from_chat_history_all_modalities(
+        self,
+        omni_pipe: ov_genai.OmniPipeline,
+        omni_image: ov.Tensor,
+        omni_video: ov.Tensor,
+        omni_audio: ov.Tensor,
+        modality: str,
+    ) -> None:
+        """Media attached to a ChatHistory turn reach the thinker instead of being silently dropped.
+
+        Each modality expands the prompt with its own placeholder tokens, so the input token count
+        must grow once media are attached — a modality that never reached preprocessing would leave
+        it untouched. The count is the whole assertion for the vision modalities:
+        vision_encoding_durations is appended unconditionally, so it is non-empty even for a
+        text-only call and proves nothing. audio_encoding_durations is only populated when audio
+        is actually encoded, so it is worth asserting on that branch.
+
+        One modality per case so a failure names the modality that broke rather than the whole set.
+        """
+
+        def fresh_history() -> ov_genai.ChatHistory:
+            # Reusing a ChatHistory whose first call had no media makes a later media call drop it.
+            history = ov_genai.ChatHistory()
+            history.append({"role": "user", "content": "Describe the attached media."})
+            return history
+
+        text_config = _text_config()
+        talker_config = _talker_speech_config(return_audio=False)
+        media: dict[str, list[ov.Tensor]] = {
+            "images": [omni_image] if modality == "image" else [],
+            "videos": [omni_video] if modality == "video" else [],
+            "audios": [omni_audio] if modality == "audio" else [],
+        }
+
+        text_only = omni_pipe.generate(fresh_history(), text_config=text_config, talker_speech_config=talker_config)
+        multimodal = omni_pipe.generate(
+            fresh_history(), **media, text_config=text_config, talker_speech_config=talker_config
+        )
+
+        assert len(multimodal.texts) == 1, "greedy decode must produce exactly one sequence"
+        assert multimodal.perf_metrics.get_num_input_tokens() > text_only.perf_metrics.get_num_input_tokens(), (
+            f"{modality} placeholders must expand the prompt; an unchanged input token count means "
+            "the media never reached preprocessing"
+        )
+        if modality == "audio":
+            assert multimodal.perf_metrics.vlm_raw_metrics.audio_encoding_durations, (
+                "the audio encoder must run when audios are passed"
+            )
+
+    def test_speaker_apis(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """list_speakers() reports the checkpoint's voices and each resolves to an embedding."""
+        speakers = omni_pipe.get_talker().list_speakers()
+
+        assert speakers, "the checkpoint declares speakers, so list_speakers() must not be empty"
+        embedding = omni_pipe.get_talker().get_speaker_embedding(speakers[0])
+        assert embedding.get_size() > 0, f"speaker {speakers[0]!r} must resolve to a non-empty embedding"
+
+    def test_speaker_embedding_steers_speech(self, omni_pipe: ov_genai.OmniPipeline) -> None:
+        """A speaker's own embedding reproduces its named voice, and an altered embedding changes the speech."""
+        talker = omni_pipe.get_talker()
+        speaker = talker.list_speakers()[0]
+        embedding = talker.get_speaker_embedding(speaker)
+        altered = ov.Tensor(np.array(embedding.data) + 1.0)
+
+        def speak(voice: str | ov.Tensor) -> np.ndarray:
+            result = omni_pipe.generate(
+                "Describe this.",
+                text_config=_text_config(),
+                talker_speech_config=_talker_speech_config(return_audio=True, speaker=voice),
+            )
+            return _extract_assert_single_waveform(result)
+
+        named = speak(speaker)
+        assert np.array_equal(speak(embedding), named), (
+            f"passing the embedding of {speaker!r} as a tensor must synthesize the same waveform as its name"
+        )
+        assert not np.array_equal(speak(altered), named), "an altered speaker embedding must change the speech"
+
+
+# Long enough for the first turn to fill a whole CPU KV block, which is what prefix caching restores.
+PREFIX_CACHE_PROMPT = "Describe in detail what a calm morning in a small mountain village looks like. " * 3
+CPU_KV_BLOCK_SIZE = 32
+
+requires_paged_attention = pytest.mark.skipif(
+    sys.platform == "darwin" and platform.machine() == "arm64",
+    reason="CVS-194249: PagedAttention is unavailable on macOS arm64.",
+)
+
+
+def _omni_outputs_config(max_new_tokens: int) -> GenerationConfig:
+    config = GenerationConfig(max_new_tokens=max_new_tokens, do_sample=False, ignore_eos=True)
+    config.return_omni_outputs = True
+    return config
+
+
+def _scheduler_config(**fields: bool | int) -> SchedulerConfig:
+    config = SchedulerConfig()
+    for name, value in fields.items():
+        setattr(config, name, value)
+    return config
+
+
+def _generate_omni_outputs(
+    pipe: ContinuousBatchingPipeline, histories: list[ChatHistory], max_new_tokens: int
+) -> list[VLMDecodedResults]:
+    # The overload without media returns plain GenerationResult, which has no hidden states.
+    no_media = [[] for _ in histories]
+    configs = [_omni_outputs_config(max_new_tokens) for _ in histories]
+    return pipe.generate(histories, no_media, no_media, configs)
+
+
+def _two_turns(pipe: ContinuousBatchingPipeline) -> tuple[VLMDecodedResults, VLMDecodedResults]:
+    history = ChatHistory()
+    history.append({"role": "user", "content": PREFIX_CACHE_PROMPT})
+    first = _generate_omni_outputs(pipe, [history], max_new_tokens=8)[0]
+    history.append({"role": "assistant", "content": first.texts[0]})
+    history.append({"role": "user", "content": "Now say it in one sentence."})
+    second = _generate_omni_outputs(pipe, [history], max_new_tokens=8)[0]
+    return first, second
+
+
+def _rows(result: VLMDecodedResults) -> list[np.ndarray]:
+    return [np.array(state.data) for state in result.intermediate_hidden_states[0]]
+
+
+def _find_stop_string(tokenizer: ov_genai.Tokenizer, generated: list[int], last_token_positions: range) -> str:
+    """Text of 3 generated tokens that occurs for the first time where it ends at one of the positions."""
+    for j in last_token_positions:
+        text = tokenizer.decode(generated[: j + 1])
+        candidate = tokenizer.decode(generated[j - 2 : j + 1])
+        if j >= 2 and candidate.strip() and text.find(candidate) + len(candidate) == len(text):
+            return candidate
+    pytest.fail(f"no clean 3-token stop string ends at one of the positions {last_token_positions}")
+
+
+@requires_paged_attention
+def test_prefix_cache_replays_hidden_states_of_restored_prefix(omni_model_path: Path) -> None:
+    """A restored prefix is not recomputed, yet the talker still needs one hidden state per position."""
+    cached = ContinuousBatchingPipeline(omni_model_path, _scheduler_config(enable_prefix_caching=True), "CPU")
+    uncached = ContinuousBatchingPipeline(omni_model_path, _scheduler_config(enable_prefix_caching=False), "CPU")
+
+    first, second = _two_turns(cached)
+    _, reference = _two_turns(uncached)
+
+    # KV restore is capped at the cached hidden states, so a hit proves the rows were replayed, not recomputed.
+    assert second.perf_metrics.get_num_prefix_cache_hit_tokens() >= CPU_KV_BLOCK_SIZE
+    assert len(second.intermediate_hidden_states[0]) == len(second.full_token_ids[0]) - 1
+    assert second.full_token_ids == reference.full_token_ids
+    restored_block = zip(_rows(second)[:CPU_KV_BLOCK_SIZE], _rows(first)[:CPU_KV_BLOCK_SIZE])
+    assert all(np.array_equal(got, want) for got, want in restored_block), "the restored block must replay turn 1"
+    for got, want in zip(_rows(second), _rows(reference)):
+        np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-5)
+
+
+@requires_paged_attention
+def test_preemption_keeps_one_hidden_state_per_position(omni_model_path: Path) -> None:
+    """A request preempted by recompute must not store the recomputed hidden states twice."""
+    # Each request needs 9 blocks of 32 tokens, so one fits in 12 blocks but three cannot run together.
+    scheduler_config = _scheduler_config(num_kv_blocks=12, dynamic_split_fuse=True, max_num_batched_tokens=256)
+    pipe = ContinuousBatchingPipeline(omni_model_path, scheduler_config, "CPU")
+    histories = [ChatHistory([{"role": "user", "content": f"{PREFIX_CACHE_PROMPT} {index}"}]) for index in range(3)]
+
+    results = _generate_omni_outputs(pipe, histories, max_new_tokens=32)
+
+    for result in results:
+        assert len(result.intermediate_hidden_states[0]) == len(result.full_token_ids[0]) - 1
+
+
+@requires_paged_attention
+def test_prefix_cache_survives_stop_string_trim_at_block_end(omni_model_path: Path) -> None:
+    """A stop string that completes a KV block and is trimmed must not hash past the kept tokens."""
+    pipe = ContinuousBatchingPipeline(omni_model_path, _scheduler_config(enable_prefix_caching=True), "CPU")
+    tokenizer = pipe.get_tokenizer()
+    history = ChatHistory([{"role": "user", "content": PREFIX_CACHE_PROMPT}])
+    max_new_tokens = 96
+    reference = list(_generate_omni_outputs(pipe, [history], max_new_tokens)[0].full_token_ids[0])
+    prompt_len = len(reference) - max_new_tokens
+    generated = reference[prompt_len:]
+
+    # Generated token j is sampled on the step that completes position prompt_len + j.
+    block_ends = range(-prompt_len % CPU_KV_BLOCK_SIZE, max_new_tokens, CPU_KV_BLOCK_SIZE)
+    stop_string = _find_stop_string(tokenizer, generated, block_ends)
+
+    config = _omni_outputs_config(max_new_tokens)
+    config.stop_strings = {stop_string}
+    stopped = pipe.generate([history], [[]], [[]], [config])[0].full_token_ids[0]
+
+    assert len(stopped) < len(reference)
+    assert list(stopped) == reference[: len(stopped)]
+
+
 # The tiny CI model's tokenizer lacks the audio tokens, so audio dies in the merge assert; audio
 # tests use a real export instead. `expected_audio_pads` is the upstream formula, which the
 # encoder matches since the disjoint-window fix (CVS-193623).
-AUDIO_SAMPLE_RATE = 16000
 AUDIO_TONE_HZ = 440
 
 
@@ -849,7 +2680,7 @@ def test_audio_identical_tensor_not_reencoded(qwen3_omni_pipe_pa: VLMPipeline, a
     """Re-sending the same tensor on a later turn must hit the content-hash cache, not re-encode.
 
     Uses the ChatHistory overload on one persistent ChatHistory object, because that is where the
-    cache lives: `VLMChatContext` registers media in the `VisionRegistry` and skips encoding on a
+    cache lives: `VLMChatContext` registers media in the `EmbeddingsRegistry` and skips encoding on a
     hash hit. The `start_chat()` + prompt path accumulates `m_history_*` and re-encodes each turn
     instead — for images and video too, not just audio — and a fresh ChatHistory per call would
     release the registry refs and drop the entry.
@@ -1022,16 +2853,6 @@ def test_audio_cb_chat_history_leaves_prompt_calls_stateless(
     second = cb_audio_run(qwen3_omni_cb, [prompt], [audio_1s_tensor])
     assert first[0].texts == second[0].texts
     assert num_input_tokens(first[0]) == num_input_tokens(second[0])
-
-
-@pytest.mark.real_models
-@pytest.mark.vlm
-def test_audio_cb_add_request_rejects_audio(
-    qwen3_omni_cb: ContinuousBatchingPipeline, audio_1s_tensor: openvino.Tensor
-):
-    """add_request() has no audio path, so audio must raise instead of being dropped."""
-    with pytest.raises(RuntimeError, match="not supported by add_request"):
-        qwen3_omni_cb.add_request(0, "Describe", [], [], audio_generation_config(), audios=[audio_1s_tensor])
 
 
 @pytest.mark.real_models

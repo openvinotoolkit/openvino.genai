@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -12,12 +13,18 @@
 
 namespace utils {
 namespace audio {
+
+inline constexpr uint32_t COMMON_SAMPLE_RATE = 16000;
+
 /**
- * Reads a mono or stereo 16kHz WAV file and returns it as mono float samples.
+ * Reads a mono or stereo WAV file and returns it as mono float samples.
  *
  * @param filename Path to the WAV file, a WAV buffer, or "-" to read from stdin
+ * @param expected_sample_rate Expected sample rate of the WAV file in Hz.
+ *                             Optional; defaults to COMMON_SAMPLE_RATE (16000).
  */
-ov::genai::RawSpeechInput read_wav(const std::string& filename);
+ov::genai::RawSpeechInput read_wav(const std::string& filename,
+                                   uint32_t expected_sample_rate = COMMON_SAMPLE_RATE);
 
 /**
  * Reads a WAV file into a 1-D f32 ov::Tensor without copying the decoded samples.
@@ -26,8 +33,11 @@ ov::genai::RawSpeechInput read_wav(const std::string& filename);
  * owns the samples directly.
  *
  * @param filename Path to the WAV file
+ * @param expected_sample_rate Expected sample rate of the WAV file in Hz.
+ *                             Optional; defaults to COMMON_SAMPLE_RATE (16000).
  */
-ov::Tensor read_wav_as_tensor(const std::string& filename);
+ov::Tensor read_wav_as_tensor(const std::string& filename,
+                              uint32_t expected_sample_rate = COMMON_SAMPLE_RATE);
 
 /**
  * This function saves an audio waveform, provided as an array of floating-point samples, to a WAV file.
@@ -41,7 +51,23 @@ void save_to_wav(const float* waveform_ptr,
                  size_t waveform_size,
                  const std::filesystem::path& file_path,
                  uint32_t bits_per_sample,
-                 uint32_t sample_rate = 16000);
+                 uint32_t sample_rate = COMMON_SAMPLE_RATE);
+
+/**
+ * Writes a mono 32-bit float WAV file chunk by chunk, for audio that arrives while it is generated.
+ * The file is complete once the writer is destroyed.
+ */
+class WavWriter {
+public:
+    WavWriter(const std::filesystem::path& file_path, uint32_t sample_rate);
+    ~WavWriter();
+
+    void write(const float* samples, size_t sample_count);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
 
 /**
  * Reads a binary file of float32 values and returns an ov::Tensor with the given shape.
@@ -53,5 +79,6 @@ void save_to_wav(const float* waveform_ptr,
  */
 ov::Tensor read_speaker_embedding(const std::filesystem::path& file_path,
                                   const ov::Shape& shape);
+
 }  // namespace audio
 }  // namespace utils

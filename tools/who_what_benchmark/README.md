@@ -15,6 +15,7 @@ WWB provides default datasets for the supported use cases. However, it is relati
     * Support of custom datasets of the user choice
 * Validation of text-to-image pipelines. Computes similarity score between generated images with Diffusers library, Optimum-Intel, and OpenVINO GenAI via `Text2ImageEvaluator` class.
 * Validation of Visual Language pipelines. Computes similarity score between generated images with Diffusers library, Optimum-Intel, and OpenVINO GenAI via `VisualTextEvaluator` class.
+* Validation of agent-style text and visual-text models with local JSON or JSONL message and tool datasets.
 * Text-to-video evaluator defaults `guidance_scale` to 1; set higher to enable CFG.
 
 ### Installation
@@ -73,6 +74,71 @@ wwb --target-model phi-3-openvino --gt-data gt.csv --model-type text --genai
 > **NOTE**: use `--model-type text-chat` option to run evaluation in chat mode<br>
 > **NOTE**: for llama.cpp in `--model-type text`, use `--llamacpp-chat` to force chat-completions formatting.<br>
 > **NOTE**: for llama.cpp in `--model-type text`, use `--llamacpp-n-ctx` to set context window size; if omitted, WWB uses 8192.<br>
+> **NOTE**: for Mixture-of-Experts models with MoE offloading on GPU, use `--les-predictor predictor.safetensors` (with `--genai`) to enable lookahead expert scheduling, e.g. `--ov-config '{"OFFLOAD_RATIO": 50}'`. It speeds up decoding without changing the outputs.<br>
+
+When speculative decoding is active, generated CSV files include draft processed, candidate,
+accepted and rejected token counts, plus acceptance and miss rates. Rates are unavailable
+when accepted tokens are reported without a candidate count. In the batched continuous
+batching path, native SD counters cover the entire batch. These totals appear only on the
+first row of each batch, marked with `sd_metrics_scope=batch` and `sd_batch_size`; the
+remaining rows have empty SD fields. Non-speculative runs do not add SD columns.
+### Compare Agent-style Models
+
+Use `--model-type text-agent` for agent-style text models or `--model-type visual-text-agent` for agent-style datasets evaluated with VLM backends. The agent evaluator generates text from messages and tool definitions; it does not execute tools or load images/videos. To evaluate image or video inputs, use `visual-text` or `visual-video-text` instead.
+
+Both agent types accept a local `.json` or `.jsonl` dataset. A JSON file contains an array of records; a JSONL file contains one record per line. Each record must include a non-empty `messages` list with user text and may include a `tools` list in the chat-template tool/function format. Save this example as `agent.json`:
+
+```json
+[
+  {
+    "messages": [
+      {"role": "user", "content": "Find the weather in Paris."}
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get the weather for a city.",
+          "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"]
+          }
+        }
+      }
+    ]
+  }
+]
+```
+
+Generate the reference outputs with a Hugging Face model, export the model to OpenVINO, then evaluate the exported model with either the Optimum-Intel or OpenVINO GenAI backend. Reuse the same dataset and `--model-type` as in the reference run. Without `--genai`, WWB uses the Optimum-Intel backend. Each comparison writes its metrics and target outputs to the directory specified by `--output`:
+
+```sh
+# Generate references for an agent-style text model
+wwb --base-model Qwen/Qwen2.5-0.5B-Instruct --gt-data text_agent_gt.csv --dataset agent.json --model-type text-agent --num-samples 1 --max_new_tokens 64 --hf
+# Export the model to OpenVINO
+optimum-cli export openvino -m Qwen/Qwen2.5-0.5B-Instruct --weight-format fp16 qwen2.5-agent-openvino
+# Compare with the Optimum-Intel backend (the default)
+wwb --target-model qwen2.5-agent-openvino --gt-data text_agent_gt.csv --dataset agent.json --model-type text-agent --num-samples 1 --max_new_tokens 64 --output text_agent_optimum
+# Compare with OpenVINO GenAI
+wwb --target-model qwen2.5-agent-openvino --gt-data text_agent_gt.csv --dataset agent.json --model-type text-agent --num-samples 1 --max_new_tokens 64 --genai --output text_agent_genai
+```
+
+For `visual-text-agent`, replace the model identifiers and exported model directory below with a supported VLM. The tokenizer's chat template must accept the dataset's messages and tools:
+
+```sh
+# Generate references for an agent-style visual language model
+wwb --base-model org/visual-agent-model --gt-data visual_agent_gt.csv --dataset path/to/visual_agent.jsonl --model-type visual-text-agent --hf
+# Compare with the Optimum-Intel backend (the default)
+wwb --target-model path/to/openvino-visual-agent --gt-data visual_agent_gt.csv --dataset path/to/visual_agent.jsonl --model-type visual-text-agent --output visual_agent_optimum
+# Compare with OpenVINO GenAI
+wwb --target-model path/to/openvino-visual-agent --gt-data visual_agent_gt.csv --dataset path/to/visual_agent.jsonl --model-type visual-text-agent --genai --output visual_agent_genai
+```
+
+Check the `metrics.csv` and `metrics_per_question.csv` files in each output directory to compare results.
+
+If `--dataset` is omitted, WWB uses its built-in long agent dataset; use `--short-prompt` to select the short dataset. `--split` and `--dataset-field` do not apply to these local JSON/JSONL datasets. To override a model's chat template, provide `--chat-template-source` with a local `.jinja` file, an HTTP(S) URL, or a Hugging Face model/tokenizer source. Apply the same override when generating references and evaluating the target.
 
 ### Compare Visual Language Models with image inputs (VLMs)
 ```sh
@@ -111,6 +177,42 @@ wwb --base-model SimianLuo/LCM_Dreamshaper_v7 --gt-data lcm_test/gt.csv --model-
 # Target images will be stored in the "target" subfolder under the same path with .csv.
 wwb --target-model sd-lcm-int8 --gt-data lcm_test/gt.csv --model-type text-to-image --genai
 ```
+
+### Compare Multiple-image-to-image models
+
+Use `--model-type multi-image-to-image` for models such as Qwen-Image 2.1 that generate one image from multiple ones. The default dataset is [OmniGen2/OmniContext](https://huggingface.co/datasets/OmniGen2/OmniContext) (Apache-2.0). By default we evaluate 7 records with two or three input_images. Also we use different sizes, guidance scales and negative prompts to cover the wider range of parameters.
+
+```sh
+# Export an INT4 OpenVINO model for the GenAI run
+optimum-cli export openvino --model Qwen/Qwen-Image-2.1 --task image-to-image --library diffusers --weight-format int4 qwen-image-2.1-ov
+
+# Collect reference images with Diffusers
+wwb --base-model Qwen/Qwen-Image-2.1 --gt-data multi_i2i_test/gt.csv --model-type multi-image-to-image --hf
+
+# Evaluate the converted OpenVINO GenAI model
+wwb --target-model qwen-image-2.1-ov --gt-data multi_i2i_test/gt.csv --model-type multi-image-to-image --genai
+```
+
+To use local images, pass a JSON or JSONL manifest through `--dataset` and their directory through `--image-dir`:
+
+```json
+[
+  {
+    "prompts": "Place the object from Picture 1 into the scene from Picture 2.",
+    "images": ["object.png", "scene.png"]
+  }
+]
+```
+
+```sh
+# Collect references from the custom manifest
+wwb --base-model Qwen/Qwen-Image-2.1 --gt-data multi_i2i_test/gt.csv --model-type multi-image-to-image --dataset manifest.json --image-dir path/to/images --hf
+
+# Evaluate the target model with the same manifest and conditioning images
+wwb --target-model qwen-image-2.1-ov --gt-data multi_i2i_test/gt.csv --model-type multi-image-to-image --dataset manifest.json --image-dir path/to/images --genai
+```
+
+The manifest may use `input_images`, `images`, or `image` for the conditioning-image field. Image order is preserved and determines the model's Picture 1, Picture 2, ... numbering. Each record may also set `width`, `height`, `guidance_scale` and `negative_prompt`; classifier-free guidance is applied only when `guidance_scale > 1` and a negative prompt (possibly empty) is given.
 
 ### Compare Text-to-image models with LoRA
 ```sh
@@ -285,7 +387,75 @@ wwb --target-model ov_Kokoro-82M --gt-data kokoro_test/gt.csv --model-type speec
 
 For Kokoro, `--speech-voice` is optional. If not specified, it will default to `"af_heart"`. For *optimum* and *genai* modes, you can alternatively use `--speaker_embeddings <model>/voices/<voice>.bin`.
 
+#### Qwen3 TTS
 
+Before exporting models, install extra dependencies:
+```sh
+pip install .[qwen3_tts]
+```
+
+**Note**: The below commands demonstrate export & run commands that maximize similarity scores with `--hf` (native `qwen-tts` pipeline) results.
+* OpenVINO models exported using `--weight-format fp32`
+* For Optimum & GenAI, `--ov-config` points to `kvcache_f32.json`, which contains: `{"KV_CACHE_PRECISION": "f32"}`
+
+##### Qwen3 TTS Voice Design
+```sh
+# Export
+optimum-cli export openvino --model Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --weight-format fp32 --trust-remote-code qwen3_tts_voicedesign_ov
+
+# Collect HF reference
+wwb --model-type speech-generation --base-model Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --gt-data voice_design/gt.csv --hf
+
+# Compute metrics with Optimum
+wwb --model-type speech-generation --target-model qwen3_tts_voicedesign_ov --gt-data voice_design/gt.csv --ov-config kvcache_f32.json
+
+# Compute metrics with GenAI
+wwb --model-type speech-generation --target-model qwen3_tts_voicedesign_ov --gt-data voice_design/gt.csv --ov-config kvcache_f32.json --genai
+```
+
+**Note**: `--speech-instruct` can be optionally specified. Otherwise, it will default to `"Male, 17 years old, tenor range, gaining confidence - deeper breath support now, though vowels still tighten when nervous"`
+
+##### Qwen3 TTS CustomVoice
+```sh
+# Export
+optimum-cli export openvino --model Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --weight-format fp32 --trust-remote-code qwen3_tts_customvoice_ov
+
+# Collect HF reference
+wwb --model-type speech-generation --base-model Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --gt-data custom_voice/gt.csv --hf
+
+# Compute metrics with Optimum
+wwb --model-type speech-generation --target-model qwen3_tts_customvoice_ov --gt-data custom_voice/gt.csv --ov-config kvcache_f32.json
+
+# Compute metrics with GenAI
+wwb --model-type speech-generation --target-model qwen3_tts_customvoice_ov --gt-data custom_voice/gt.csv --ov-config kvcache_f32.json --genai
+```
+**Note**: `--speech-voice` will default to "Ryan" if not specified. Other valid speakers are: "Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric", "Aiden", "Ono_Anna", and "Sohee".
+
+**Note**: For the 1.7B CustomVoice variant (`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`), you can also pass `--speech-instruct`, for example: `--speech-instruct "Speak in a calm, professional tone."`
+
+##### Qwen3 TTS Base
+
+```sh
+# Export
+optimum-cli export openvino --model Qwen/Qwen3-TTS-12Hz-0.6B-Base --weight-format fp32 --trust-remote-code qwen3_tts_base_ov
+
+# Collect HF reference
+wwb --model-type speech-generation --base-model Qwen/Qwen3-TTS-12Hz-0.6B-Base --gt-data base/gt.csv --hf
+
+# Compute metrics with Optimum
+wwb --model-type speech-generation --target-model qwen3_tts_base_ov --gt-data base/gt.csv --ov-config kvcache_f32.json
+
+# Compute metrics with GenAI
+wwb --model-type speech-generation --target-model qwen3_tts_base_ov --gt-data base/gt.csv --ov-config kvcache_f32.json --genai
+```
+
+**Note** The Base model requires a 24 kHz reference audio file; reference text is optional.
+* If `--speech-ref-audio` is not specified, WWB uses "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen3-TTS-Repo/clone.wav".
+* If `--speech-ref-audio` is not specified and `--speech-ref-text` is also not specified, WWB uses "Okay. Yeah. I resent you. I love you. I respect you. But you know what? You blew it! And thanks to you.".
+* When `--speech-ref-audio` is not specified, the default audio and default text are both used, which enables ICL (in-context learning) mode.
+* To use x-vector mode, specify `--speech-ref-audio` explicitly and do not provide `--speech-ref-text`.
+
+#### Speech Generation Scoring Overview
 The speech-generation evaluator reports these metrics:
 
 * `speaker score` - speaker similarity based on SpeechBrain speaker verification.
@@ -297,13 +467,15 @@ The speech-generation evaluator reports these metrics:
 ### Compare Speech-recognition models (ASR)
 
 `speech-recognition` works with native ASR models, for example
-[FunAudioLLM/Fun-ASR-Nano-2512](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512).
+[FunAudioLLM/Fun-ASR-Nano-2512](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512) and
+[FunAudioLLM/SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall), and
+[openai/whisper-tiny](https://huggingface.co/openai/whisper-tiny).
 
 The metric is `similarity = max(0, 1 - error rate)` between the normalized target and `--base-model`
 transcripts, where 1 is a perfect match and 0 is completely different. WWB uses character error rate
 (CER) when `--speech-language` is `zh`, `ja`, `Chinese`, or `Japanese`, and word error rate (WER) otherwise.
 
-#### FunASR
+#### Speech recognition pipeline
 
 ```sh
 pip install .[funasr]
