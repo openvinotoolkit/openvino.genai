@@ -148,6 +148,7 @@ void GenerationConfig::update_generation_config(const ov::AnyMap& properties) {
     read_anymap_param(properties, "adapters", adapters);
     read_anymap_param(properties, "apply_chat_template", apply_chat_template);
     read_anymap_param(properties, "return_omni_outputs", return_omni_outputs);
+    read_anymap_param(properties, "stream_text2speech", stream_text2speech);
 
     // penalties
     read_anymap_param(properties, "frequency_penalty", frequency_penalty);
@@ -178,6 +179,7 @@ void GenerationConfig::update_generation_config(const ov::AnyMap& properties) {
 
     // Structured output
     read_anymap_param(properties, "structured_output_config", structured_output_config);
+    read_anymap_param(properties, "reasoning_config", reasoning_config);
     read_anymap_param(properties, "parsers", parsers);
 
     // CDPruner
@@ -336,7 +338,7 @@ void GenerationConfig::validate() const {
 
     // generic penalties, but not supported by beam search currently
     if (!is_beam_search()) {
-        OPENVINO_ASSERT(frequency_penalty >= -2.0f && frequency_penalty <= 2.0f, "'frequence_penalty' penalty must be within [-2.0; 2.0], but got ", frequency_penalty);
+        OPENVINO_ASSERT(frequency_penalty >= -2.0f && frequency_penalty <= 2.0f, "'frequency_penalty' penalty must be within [-2.0; 2.0], but got ", frequency_penalty);
         OPENVINO_ASSERT(presence_penalty >= -2.0f && presence_penalty <= 2.0f, "'presence_penalty' penalty must be within [-2.0; 2.0], but got ", presence_penalty);
         OPENVINO_ASSERT(repetition_penalty > 0.0f, "'repetition_penalty' must be a strictly positive float, but got ", repetition_penalty);
     } else {
@@ -368,11 +370,11 @@ void GenerationConfig::validate() const {
         OPENVINO_ASSERT(!do_sample,
                         "Beam search with sampling is not supported yet. "
                         "Please either set do_sample=false to use beam search "
-                        "or set num_beams=1 if you with to use multinomial sampling.");
+                        "or set num_beams=1 if you wish to use multinomial sampling.");
 
         OPENVINO_ASSERT(no_repeat_ngram_size > 0, "'no_repeat_ngram_size' must be positive");
         if (num_beam_groups > 1) {
-            OPENVINO_ASSERT(diversity_penalty != 0.0f, "For grouped beam search 'diversity_penalty' should not be zero, otherwise it fallbacks to non-grouped beam search");
+            OPENVINO_ASSERT(diversity_penalty != 0.0f, "For grouped beam search 'diversity_penalty' should not be zero, otherwise it falls back to non-grouped beam search");
         } else {
             OPENVINO_ASSERT(diversity_penalty == 0.0f, "For beam search 'diversity_penalty' is applicable only when grouped beam search is used, but got 'num_beam_groups' == 1");
         }
@@ -431,6 +433,19 @@ void GenerationConfig::validate() const {
 
     if(is_structured_output_generation()) {
         (*structured_output_config).validate();
+    }
+
+    // reasoning budget
+    if (is_reasoning_budget_enabled()) {
+        OPENVINO_ASSERT(reasoning_config->end_token_id >= 0,
+                        "'reasoning_config.end_token_id' must be a non-negative token id, but got ",
+                        reasoning_config->end_token_id);
+        OPENVINO_ASSERT(reasoning_config->budget <= max_new_tokens,
+                        "'reasoning_config.budget' must not exceed 'max_new_tokens' (", max_new_tokens,
+                        "), but got ", reasoning_config->budget);
+        OPENVINO_ASSERT(!is_beam_search(), "reasoning_config is not supported by beam search");
+        OPENVINO_ASSERT(!is_tree_search(), "reasoning_config is not supported by tree search (EAGLE)");
+        OPENVINO_ASSERT(!is_assisting_generation(), "reasoning_config is not supported by assistant generation");
     }
 }
 
