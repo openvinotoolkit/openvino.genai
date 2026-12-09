@@ -1813,6 +1813,68 @@ def test_vlm_npu_multiple_images(
     ov_pipe.generate(PROMPTS[0], images=[cat_tensor, handwritten_tensor], generation_config=generation_config)
 
 
+# The NPU PA front-end on CPU: NPUW_PA routes VLMPipeline on NPU to the continuous batching pipeline,
+# whose embedders compile on AUTO with CPU, as in the stateful NPU pipeline. NPU_USE_NPUW defaults to YES there.
+NPUW_PA_PROPERTIES: dict = {"NPUW_PA": "YES", "NPUW_DEVICES": "CPU", "NPUW_F16IC": "NO"}
+# With transformers 5 the first NPU model is tiny-random-phi3-vision, and _get_ov_model turns every test on it into an
+# xfail (CVS-175110). mistral3 exports, so the NPUW_PA tests run.
+NPUW_PA_MODEL_ID = "optimum-intel-internal-testing/tiny-random-mistral3"
+
+
+@pytest.mark.skipif(**should_skip_npuw_tests())
+@pytest.mark.parametrize(
+    "npuw_pa_properties",
+    [
+        pytest.param(NPUW_PA_PROPERTIES, id="top_level"),
+        pytest.param({"MODEL_PROPERTIES": {"language_model": NPUW_PA_PROPERTIES}}, id="model_properties"),
+    ],
+)
+def test_vlm_npuw_pa_runs_through_continuous_batching(cat_tensor: openvino.Tensor, npuw_pa_properties: dict):
+    models_path = _get_ov_model(NPUW_PA_MODEL_ID)
+    npu_pipe = VLMPipeline(models_path, "NPU", **npuw_pa_properties)
+    cpu_pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND="PA")
+
+    # A few tokens are enough to check the route, and each one is slow on the emulated NPUW.
+    generation_config = _setup_generation_config(cpu_pipe, max_new_tokens=8, do_sample=False)
+
+    ref_out = cpu_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=generation_config)
+    actual_out = npu_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=generation_config)
+
+    assert actual_out.texts == ref_out.texts
+
+
+@pytest.mark.skipif(**should_skip_npuw_tests())
+@pytest.mark.parametrize(
+    "properties, message",
+    [
+        pytest.param(
+            NPUW_PA_PROPERTIES | {"ATTENTION_BACKEND": "SDPA"},
+            "NPUW_PA=YES needs ATTENTION_BACKEND=PA",
+            id="sdpa_backend",
+        ),
+        pytest.param(
+            NPUW_PA_PROPERTIES | {"NPU_USE_NPUW": "NO"},
+            "NPUW_PA=YES runs on NPUW, but NPU_USE_NPUW is NO",
+            id="npuw_off",
+        ),
+        pytest.param(
+            DEFAULT_NPUW_PROPERTIES | {"ATTENTION_BACKEND": "PA"},
+            "ATTENTION_BACKEND=PA on NPU needs NPUW_PA=YES",
+            id="pa_backend_without_npuw_pa",
+        ),
+        pytest.param(
+            DEFAULT_NPUW_PROPERTIES | {"scheduler_config": SchedulerConfig()},
+            "scheduler config on NPU needs NPUW_PA=YES",
+            id="scheduler_config_without_npuw_pa",
+        ),
+    ],
+)
+def test_vlm_npuw_pa_rejects_conflicting_properties(properties: dict, message: str):
+    models_path = _get_ov_model(NPUW_PA_MODEL_ID)
+    with pytest.raises(RuntimeError, match=message):
+        VLMPipeline(models_path, "NPU", **properties)
+
+
 @pytest.mark.transformers_dependent(
     reason="minicpmv, internvl_chat, minicpmo is not supported by transformers>=v5; gemma3, llava-next, llava - CVS-186059"
 )
