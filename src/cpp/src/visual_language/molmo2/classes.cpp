@@ -598,7 +598,7 @@ VisionEncoderMolmo2::VisionEncoderMolmo2(const VLMModelSource& source,
                                          const std::string& device,
                                          const ov::AnyMap properties)
     : VisionEncoder(source, device, properties) {
-    read_preprocessing_options(source.config_dir());
+    read_preprocessing_options(source.get_config_dir());
 }
 
 void VisionEncoderMolmo2::read_preprocessing_options(const std::filesystem::path& config_dir) {
@@ -714,7 +714,7 @@ InputsEmbedderMolmo2::InputsEmbedderMolmo2(const VLMConfig& vlm_config,
                                            const std::string& device,
                                            const ov::AnyMap device_config)
     : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
-    validate_video_config(source.config_dir());
+    validate_video_config(source.get_config_dir());
 }
 
 void InputsEmbedderMolmo2::validate_video_config(const std::filesystem::path& config_dir) const {

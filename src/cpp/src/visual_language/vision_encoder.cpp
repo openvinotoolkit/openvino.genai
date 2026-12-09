@@ -46,7 +46,7 @@ VisionEncoder::VisionEncoder(const VLMModelSource& source, const std::string& de
         [&compiled_model]() -> ov::InferRequest {
             return compiled_model.create_infer_request();
         });
-    resolve_processor_configs(source.config_dir());
+    resolve_processor_configs(source.get_config_dir());
 }
 
 void VisionEncoder::resolve_processor_configs(const std::filesystem::path& config_dir_path) {
@@ -87,7 +87,7 @@ void VisionEncoder::resolve_processor_configs(const std::filesystem::path& confi
 }
 
 VisionEncoder::VisionEncoder(const VLMModelSource& source, ConfigOnlyTag) {
-    resolve_processor_configs(source.config_dir());
+    resolve_processor_configs(source.get_config_dir());
 }
 
 ProcessorConfig VisionEncoder::get_processor_config() const {

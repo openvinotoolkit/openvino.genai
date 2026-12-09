@@ -884,7 +884,7 @@ void VisionEncoderVideoChatFlashQwen::initialize_vision_projection_queue(ov::Com
 VisionEncoderVideoChatFlashQwen::VisionEncoderVideoChatFlashQwen(const VLMModelSource& source,
                                                                  const std::string& device,
                                                                  const ov::AnyMap properties) {
-    initialize_shared_config(source.config_dir());
+    initialize_shared_config(source.get_config_dir());
     m_use_ov_vision_preprocess = check_vision_preprocess_env();
 
     auto model = source.read_model("vision_embeddings");

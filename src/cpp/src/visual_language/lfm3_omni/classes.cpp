@@ -122,10 +122,10 @@ InputsEmbedderLFM3Omni::InputsEmbedderLFM3Omni(const VLMConfig& vlm_config,
                                                const std::string& device,
                                                const ov::AnyMap device_config)
     : InputsEmbedderLFM3VL(vlm_config, source, tokenizer, device, device_config),
-      m_suppressed_token_ids(read_suppressed_token_ids(source.config_dir())) {
+      m_suppressed_token_ids(read_suppressed_token_ids(source.get_config_dir())) {
     if (source.has_model("audio_encoder")) {
         m_audio_encoder = std::make_unique<AudioEncoderLFM3>(source.read_model("audio_encoder"),
-                                                             source.config_dir(),
+                                                             source.get_config_dir(),
                                                              device,
                                                              device_config);
     }

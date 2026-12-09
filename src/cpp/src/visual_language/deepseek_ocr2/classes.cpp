@@ -319,7 +319,7 @@ VisionEncoderDeepseekOCR2::VisionEncoderDeepseekOCR2(const VLMModelSource& sourc
             return compiled_tiles.create_infer_request();
         });
 
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.config_dir(), "config.json");
+    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
 }
 
 EncodedImage VisionEncoderDeepseekOCR2::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {

@@ -342,7 +342,7 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
                                const Tokenizer& tokenizer,
                                const std::string& device,
                                const ov::AnyMap device_config) {
-    auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.config_dir(), "config.json");
+    auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
 
     if (vlm_config.model_type == VLMModelType::MINICPM) {
         m_impl = std::make_shared<InputsEmbedderMiniCPM>(vlm_config, source, tokenizer, device, device_config);

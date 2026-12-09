@@ -75,7 +75,7 @@ InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
                              tokenizer,
                              EmbeddingsModel::create(source, config.scale_emb, device, properties),
                              source.read_model("audio_encoder"),
-                             source.config_dir(),
+                             source.get_config_dir(),
                              device,
                              properties) {}
 

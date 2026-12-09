@@ -163,7 +163,7 @@ std::unique_ptr<AudioEncoderGemma4> AudioEncoderGemma4::create(const VLMModelSou
         return nullptr;
     }
     const std::shared_ptr<ov::Model> model = source.read_model("audio_embeddings");
-    return create_audio_encoder(model, model_type, source.config_dir(), device, properties);
+    return create_audio_encoder(model, model_type, source.get_config_dir(), device, properties);
 }
 
 }  // namespace ov::genai

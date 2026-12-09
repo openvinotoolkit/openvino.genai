@@ -1052,8 +1052,8 @@ VisionEncoderMiniCPM::VisionEncoderMiniCPM(const VLMModelSource& source,
                                            const std::string& device,
                                            const ov::AnyMap properties)
     : VisionEncoder{source, device, properties},
-      m_padding_mask_value{get_resampler_padding_mask_value(source.config_dir())} {
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.config_dir(), "config.json");
+      m_padding_mask_value{get_resampler_padding_mask_value(source.get_config_dir())} {
+    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
     OPENVINO_ASSERT(m_vlm_config.query_num > 0,
                     "MiniCPM query_num must be positive, got ", m_vlm_config.query_num, ".");
     auto compiled_model =

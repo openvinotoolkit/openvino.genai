@@ -277,7 +277,7 @@ VisionEncoderLLaVANextVideo::VisionEncoderLLaVANextVideo(const VLMModelSource& s
         [&compiled_model]() -> ov::InferRequest {
             return compiled_model.create_infer_request();
         });
-    auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.config_dir(), "config.json");
+    auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
     m_patch_size = vlm_config.vision_config_patch_size;
 }
 

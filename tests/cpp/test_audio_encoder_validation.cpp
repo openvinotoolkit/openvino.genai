@@ -97,7 +97,7 @@ TEST(AudioEncoderModelSource, LoadsEncoderFromModelsMapWithoutOnDiskModel) {
         std::filesystem::temp_directory_path() /
         ("qwen3_omni_audio_encoder_map_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const ov::genai::VLMDirectoryModelSource directory_source{config_dir};
-    EXPECT_FALSE(std::filesystem::exists(directory_source.model_path("audio_encoder")));
+    EXPECT_FALSE(std::filesystem::exists(directory_source.get_model_path("audio_encoder")));
 
     ov::genai::AudioEncoderQwen3Omni encoder(ov::genai::VLMModelsMapSource{models, config_dir},
                                              ov::genai::VLMConfig{},

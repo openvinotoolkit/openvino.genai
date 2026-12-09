@@ -30,7 +30,7 @@ public:
                                             const std::string& device,
                                             const ov::AnyMap& properties) const = 0;
 
-    virtual const std::filesystem::path& config_dir() const = 0;
+    virtual const std::filesystem::path& get_config_dir() const = 0;
 };
 
 class VLMDirectoryModelSource final : public VLMModelSource {
@@ -43,11 +43,11 @@ public:
     ov::CompiledModel compile_model(const std::string& name,
                                     const std::string& device,
                                     const ov::AnyMap& properties) const override;
-    const std::filesystem::path& config_dir() const override {
+    const std::filesystem::path& get_config_dir() const override {
         return m_model_dir;
     }
 
-    std::filesystem::path model_path(const std::string& name) const;
+    std::filesystem::path get_model_path(const std::string& name) const;
 
 private:
     std::filesystem::path m_model_dir;
@@ -66,7 +66,7 @@ public:
     ov::CompiledModel compile_model(const std::string& name,
                                     const std::string& device,
                                     const ov::AnyMap& properties) const override;
-    const std::filesystem::path& config_dir() const override {
+    const std::filesystem::path& get_config_dir() const override {
         return m_config_dir;
     }
 

@@ -844,7 +844,7 @@ VisionEncoderPhi3V::VisionEncoderPhi3V(const VLMModelSource& source,
         [&compiled_model]() -> ov::InferRequest {
             return compiled_model.create_infer_request();
         });
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.config_dir(), "config.json");
+    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
 }
 
 InputsEmbedderPhi3V::InputsEmbedderPhi3V(const VLMConfig& vlm_config,
