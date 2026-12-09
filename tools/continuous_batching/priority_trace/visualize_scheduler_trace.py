@@ -33,6 +33,16 @@ priority: the order in which the cache overwrites them.
     OV_GENAI_SCHEDULER_TRACE=/tmp/ret ./priority_serving_scenario <MODEL_DIR> KEEP_IF_POSSIBLE retention
     python visualize_scheduler_trace.py /tmp/ret.0.jsonl /tmp/ret.1.jsonl \
         --titles "LRU" "LRU + retention hints" --kv --retention -o retention.png
+
+With --offload (runs with SchedulerConfig::cache_offload, PRIORITY_SERVING_OFFLOAD_DIR of priority_serving_scenario),
+rows show the prompt tokens a request read back from the offload store, titles split the reused prompt tokens into
+device memory and store, and a panel shows the KV blocks written to the store, read back from it and dropped
+because no staging buffer was free, accumulated over the run.
+
+    OV_GENAI_SCHEDULER_TRACE=/tmp/mem PRIORITY_SERVING_OFFLOAD_DIR=/tmp/store \
+        ./priority_serving_scenario <MODEL_DIR> KEEP_IF_POSSIBLE pressure
+    python visualize_scheduler_trace.py /tmp/mem.1.jsonl /tmp/mem.3.jsonl \
+        --titles priority "priority + offload" --kv --offload -o pressure_offload.png
 """
 
 import argparse
@@ -61,6 +71,12 @@ STATES = {
     "recompute": ("rebuilding evicted KV cache", "#ff7f0e"),
 }
 PRIORITY_COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd", "#8c564b"]
+# Offload counter of a step -> (legend label, color, line style), accumulated over the run.
+OFFLOAD_SERIES = [
+    ("stored", "written to store", "#8c564b", "-"),
+    ("loaded", "read back from store", "#17becf", "-"),
+    ("dropped", "dropped: no staging buffer", "#d62728", "--"),
+]
 # Cached blocks by retention priority -> (legend label, color), in the order eviction takes them.
 RETENTION_CLASSES = [
     ("cached, evicted first (retention < 0)", "#f4a3a3", lambda priority: priority < 0),
@@ -126,7 +142,7 @@ def summarize(steps, requests, names, axis):
     print(
         f"{'request':>16} {'priority':>8} {'arrival':>8} {'first token after':>18} {'answer after':>13} "
         f"{'held-back steps':>16} {'evicted steps':>14} {'rebuild steps':>14} {'in-flight prefix wait steps':>28} "
-        f"{'reused tokens':>14}  [{unit}]"
+        f"{'reused tokens':>14} {'from store':>11}  [{unit}]"
     )
     for request_id, entry in requests.items():
         rows = entry["rows"]
@@ -142,7 +158,8 @@ def summarize(steps, requests, names, axis):
         print(
             f"{name:>16} {entry['priority']:>8} {arrive:>8.2f} {ttft} {finish - arrive:13.2f} "
             f"{counts['throttled']:>16} {counts['preempted']:>14} {counts['recompute']:>14} "
-            f"{counts['in_flight_prefix_wait']:>28} {rows[-1][1].get('cached', 0):>14}"
+            f"{counts['in_flight_prefix_wait']:>28} {rows[-1][1].get('cached', 0):>14} "
+            f"{rows[-1][1].get('offload_hit', 0):>11}"
         )
 
 
@@ -165,6 +182,11 @@ def prompt_token_totals(steps, requests):
     )
     reused = sum(entry["rows"][-1][1]["cached"] for entry in requests.values())
     return computed, reused
+
+
+def offload_hit_tokens(requests):
+    """Returns the prompt tokens that requests read back from the offload store."""
+    return sum(entry["rows"][-1][1].get("offload_hit", 0) for entry in requests.values())
 
 
 def retention_tag(retention):
@@ -201,7 +223,7 @@ def ordered_requests(requests):
     return sorted(requests.items(), key=lambda item: -item[1]["priority"])
 
 
-def plot_timeline(ax, steps, requests, names, axis, retention=False):
+def plot_timeline(ax, steps, requests, names, axis, retention=False, offload=False):
     xs = x_values(steps, axis)
     widths = [xs[i + 1] - xs[i] if i + 1 < len(xs) else (xs[i] - xs[i - 1] if i else 1) for i in range(len(xs))]
     labels, previous_priority = [], None
@@ -219,6 +241,8 @@ def plot_timeline(ax, steps, requests, names, axis, retention=False):
             ax.plot(xs[first], row, marker="o", color="black", markersize=3)
         name = names.get(request_id)
         label = f"{name[0]}, turn {name[1] + 1}" if name else f"#{request_id} p{entry['priority']}"
+        offload_hit = entry["rows"][-1][1].get("offload_hit", 0) if offload else 0
+        resumed = bool(name and name[1] > 0)
         if retention:
             last = entry["rows"][-1][1]
             tag = retention_tag(last.get("retention"))
@@ -236,7 +260,7 @@ def plot_timeline(ax, steps, requests, names, axis, retention=False):
             if name and name[1] > 0:
                 start = xs[entry["rows"][0][0]]
                 ax.annotate(
-                    f"reused {last['cached']}/{last['prompt_len']}",
+                    f"reused {last['cached']}/{last['prompt_len']}" + (f", store {offload_hit}" if offload_hit else ""),
                     (start, row),
                     xytext=(-4, 0),
                     textcoords="offset points",
@@ -244,6 +268,17 @@ def plot_timeline(ax, steps, requests, names, axis, retention=False):
                     va="center",
                     fontsize="x-small",
                 )
+        if offload_hit and not (retention and resumed):
+            ax.annotate(
+                f"from store {offload_hit}",
+                (xs[entry["rows"][0][0]], row),
+                xytext=(-4, 0),
+                textcoords="offset points",
+                ha="right",
+                va="center",
+                fontsize="x-small",
+                color="#0f8a96",
+            )
         labels.append(label)
     ax.set_yticks(range(len(labels)), labels, fontsize="small")
     ax.set_ylim(len(labels) - 0.5, -0.5)
@@ -316,6 +351,29 @@ def plot_kv_blocks(ax, steps, requests, names, axis, show_legend, retention=Fals
         ax.legend(loc="upper right", fontsize="small")
 
 
+def plot_offload(ax, steps, axis, show_legend):
+    """KV blocks written to the offload store, read back from it and dropped, accumulated over the run.
+    Returns the largest total; the row shares its y axis, so main() sets the limit once for all runs."""
+    ax.set_ylabel("offload\nKV blocks")
+    if "offload" not in steps[0]:
+        ax.text(0.5, 0.5, "offload off", transform=ax.transAxes, ha="center", va="center", color="gray")
+        return 0
+    xs = x_values(steps, axis)
+    largest = 0
+    for key, label, color, style in OFFLOAD_SERIES:
+        total, series = 0, []
+        for step in steps:
+            total += step["offload"]["kv"][key]
+            series.append(total)
+        if key == "dropped" and total == 0:
+            continue
+        ax.step(xs, series, where="post", color=color, linestyle=style, label=label)
+        largest = max(largest, total)
+    if show_legend:
+        ax.legend(loc="upper left", fontsize="small")
+    return largest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("traces", nargs="+", type=Path, help="Trace files written by the pipeline")
@@ -327,6 +385,11 @@ def main():
         action="store_true",
         help="Show retention hints, reused prompt tokens of resumed turns and cached blocks by retention priority",
     )
+    parser.add_argument(
+        "--offload",
+        action="store_true",
+        help="Show prompt tokens read back from the offload store and add the offload panel",
+    )
     parser.add_argument("-o", "--output", type=Path, default=Path("scheduler_trace.png"))
     args = parser.parse_args()
 
@@ -336,6 +399,8 @@ def main():
     traces = [(load_trace(path), load_request_names(path)) for path in args.traces]
     num_requests = max(len(collect_requests(steps)) for steps, _ in traces)
     panel_heights = [max(3.0, 0.22 * num_requests), 1.6, 1.2] + ([2.2 if args.retention else 1.6] if args.kv else [])
+    if args.offload:
+        panel_heights.append(1.4)
     figure, axes = plt.subplots(
         len(panel_heights),
         len(traces),
@@ -346,6 +411,9 @@ def main():
         gridspec_kw={"height_ratios": panel_heights},
     )
     present_states = set()
+    # The offload legend goes to the first run with offload.
+    first_offload_column = next((i for i, (steps, _) in enumerate(traces) if "offload" in steps[0]), 0)
+    offload_max = 0
     for column, ((steps, names), title, path) in enumerate(zip(traces, titles, args.traces)):
         requests = collect_requests(steps)
         present_states |= {record["state"] for entry in requests.values() for _, record in entry["rows"]}
@@ -362,6 +430,8 @@ def main():
         totals = prompt_token_totals(steps, requests)
         if totals is not None:
             subtitle += f"\nprompt tokens computed {totals[0]}, reused from prefix cache {totals[1]}"
+            if args.offload and "offload" in steps[0]:
+                subtitle += f" (from store {offload_hit_tokens(requests)})"
         resumed = resumed_turn_reuse(steps, requests, names, args.x_axis) if args.retention else None
         if resumed is not None:
             reused, total, delay = resumed
@@ -369,12 +439,18 @@ def main():
             if delay is not None:
                 subtitle += f", first token after {delay:.2f} {unit}"
         axes[0][column].set_title(title + subtitle)
-        plot_timeline(axes[0][column], steps, requests, names, args.x_axis, args.retention)
+        plot_timeline(axes[0][column], steps, requests, names, args.x_axis, args.retention, args.offload)
         plot_scheduled_tokens(axes[1][column], steps, requests, names, args.x_axis, column == 0)
         plot_step_duration(axes[2][column], steps, args.x_axis)
         if args.kv:
             plot_kv_blocks(axes[3][column], steps, requests, names, args.x_axis, column == 0, args.retention)
+        if args.offload:
+            offload_max = max(
+                offload_max, plot_offload(axes[-1][column], steps, args.x_axis, column == first_offload_column)
+            )
         axes[-1][column].set_xlabel("time since start, s" if args.x_axis == "time" else "scheduler step")
+    if args.offload:
+        axes[-1][0].set_ylim(0, max(offload_max, 1) * 1.15)
     handles = [Patch(color=color, label=label) for state, (label, color) in STATES.items() if state in present_states]
     handles.append(Line2D([], [], marker="o", color="black", linestyle="", markersize=4, label="first token"))
     figure.legend(handles=handles, loc="upper center", ncols=len(handles), fontsize="small", frameon=False)

@@ -26,7 +26,10 @@ namespace ov::genai {
  * processed/scheduled/generated tokens, prompt tokens reused from the prefix cache ("cached"), the retention hint
  * (GenerationConfig::cache_retention) and KV blocks, split into blocks private to the request and blocks shared
  * with other requests (prefix caching). Each step also counts the cached KV blocks that no request uses by
- * retention priority ("cached_kv_blocks"), which is the order eviction takes them in. Enabled by
+ * retention priority ("cached_kv_blocks"), which is the order eviction takes them in. With KV cache offload
+ * (SchedulerConfig::cache_offload), each step also counts the blocks each offload tier wrote to its store, read back
+ * from it, found already stored, dropped for lack of a staging buffer or failed to write since the previous step
+ * ("offload"), and each request reports the prompt tokens its restore read from the store ("offload_hit"). Enabled by
  * the OV_GENAI_SCHEDULER_TRACE environment variable, whose value is a file prefix; each pipeline writes
  * <prefix>.<index>.jsonl.
  * tools/continuous_batching/priority_trace/visualize_scheduler_trace.py renders the file.
@@ -65,6 +68,11 @@ public:
             cached_kv_blocks[std::to_string(retention_priority)] = count;
         }
         step["cached_kv_blocks"] = std::move(cached_kv_blocks);
+        if (const auto offload = scheduler.get_offload_statistics()) {
+            step["offload"] = {{"kv", _offload_delta(offload->kv, m_offload.kv)},
+                               {"la", _offload_delta(offload->la, m_offload.la)}};
+            m_offload = *offload;
+        }
 
         // Count how many requests reference each physical block to separate shared prefix blocks.
         std::vector<std::set<size_t>> block_indices;
@@ -105,6 +113,7 @@ public:
                 {"scheduled", request->is_scheduled() ? request->get_num_scheduled_tokens() : 0},
                 {"generated", generated},
                 {"cached", request->get_num_prefix_cache_hit_tokens()},
+                {"offload_hit", request->get_num_offload_hit_tokens()},
                 {"retention", std::move(retention)},
                 {"kv_blocks", block_indices[request_idx].size()},
                 {"kv_private_blocks", private_blocks},
@@ -145,6 +154,15 @@ private:
         OPENVINO_ASSERT(m_file.is_open(), "Cannot open scheduler trace file ", path);
     }
 
+    template <typename Statistics>
+    static nlohmann::json _offload_delta(const Statistics& now, const Statistics& before) {
+        return {{"stored", now.num_stored - before.num_stored},
+                {"loaded", now.num_loaded - before.num_loaded},
+                {"already_present", now.num_already_present - before.num_already_present},
+                {"dropped", now.num_dropped_no_buffer - before.num_dropped_no_buffer},
+                {"failed", now.num_failed - before.num_failed}};
+    }
+
     // A request whose processed tokens dropped below the most it ever had lost KV to preemption: it is
     // "preempted" until scheduled again and "recompute" while it rebuilds the lost context. An unscheduled
     // request below the highest active priority class is "throttled": its state is kept. A request that waits
@@ -183,6 +201,8 @@ private:
     std::chrono::steady_clock::time_point m_step_start;
     nlohmann::json m_pending;
     std::map<uint64_t, size_t> m_max_processed;
+    // Offload tier counters at the previous step.
+    CacheOffloadCoordinator::Statistics m_offload;
     size_t m_step = 0;
 };
 

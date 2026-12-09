@@ -548,6 +548,16 @@ public:
         return kv_block_manager.get_cached_block_counts_by_retention_priority();
     }
 
+    /// @return Cumulative counters of the KV cache offload tiers (SchedulerConfig::cache_offload), or nothing when
+    /// offload is off.
+    std::optional<CacheOffloadCoordinator::Statistics> get_offload_statistics() const {
+        const CacheOffloadCoordinator& offload = m_cache_orchestrator->get_offload_coordinator();
+        if (!offload.enabled()) {
+            return std::nullopt;
+        }
+        return offload.get_statistics();
+    }
+
     size_t get_num_kv_logical_blocks(SequenceGroup::CPtr seq_group) const {
         return m_cache_orchestrator->get_num_kv_logical_blocks(seq_group);
     }

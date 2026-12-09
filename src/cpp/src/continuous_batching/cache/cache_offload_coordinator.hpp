@@ -184,6 +184,23 @@ public:
         WarmupStats la;
     };
 
+    /// Cumulative counters of the KV and the linear-attention tier; a cache without a tier reports zeros.
+    struct Statistics {
+        KVCacheOffloadCache::Statistics kv;
+        LinearAttentionOffloadCache::Statistics la;
+    };
+
+    Statistics get_statistics() const {
+        Statistics statistics;
+        if (m_kv != nullptr) {
+            statistics.kv = m_kv->get_statistics();
+        }
+        if (m_la != nullptr) {
+            statistics.la = m_la->get_statistics();
+        }
+        return statistics;
+    }
+
     /**
      * @brief Refills the in-memory prefix cache of the registered block managers from the offload tiers, so that the
      * prefix restore that follows sees those blocks as cached. A manager without a tier is skipped.

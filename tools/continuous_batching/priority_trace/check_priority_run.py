@@ -24,6 +24,7 @@ Other differences are reported, not failed.
 
 import argparse
 import json
+import os
 import sys
 
 
@@ -105,6 +106,10 @@ def main():
         runs = json.load(results_file)
     run_turns = [{(t["session"], t["turn"]): t for t in run} for run in runs]
     names = ["default", "priority", "priority+share", "share"] + [f"run {i}" for i in range(4, len(runs))]
+    # Written by priority_serving_scenario next to the results; older runs don't have it.
+    if os.path.exists(f"{args.prefix}.runs.json"):
+        with open(f"{args.prefix}.runs.json", encoding="utf-8") as names_file:
+            names = json.load(names_file)
     failures = []
 
     for key, turn in run_turns[0].items():

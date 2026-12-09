@@ -562,6 +562,8 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
 
     size_t m_num_streamed_tokens = 0, m_stream_window_size = 0;
     bool m_terminal_notification_sent = false;
+    // Prompt tokens of the last prefix-cache restore that read the offload store and came from the store.
+    size_t m_num_offload_hit_tokens = 0;
     TimePoint m_start_time = std::chrono::steady_clock::now();
     PerfMetrics m_perf_metrics;
 
@@ -1096,6 +1098,17 @@ public:
 
     size_t get_num_prefix_cache_hit_tokens() const {
         return m_perf_metrics.num_prefix_cache_hit_tokens;
+    }
+
+    /// @return Prompt tokens of the last prefix-cache restore that read the KV cache offload store
+    /// (SchedulerConfig::cache_offload) and that came from the store; they are included in
+    /// get_num_prefix_cache_hit_tokens(). Restores from device memory only leave it unchanged.
+    size_t get_num_offload_hit_tokens() const {
+        return m_num_offload_hit_tokens;
+    }
+
+    void set_num_offload_hit_tokens(size_t num_offload_hit_tokens) {
+        m_num_offload_hit_tokens = num_offload_hit_tokens;
     }
 
     void update_perf_metrics(MicroSeconds inference_duration,

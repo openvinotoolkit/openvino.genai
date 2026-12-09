@@ -589,6 +589,9 @@ public:
         // Once per restore, after it is decided, also when nothing was found, so a store sees every request.
         if (use_store) {
             m_offload->report_restore(sequence_group, found, reused_tokens);
+            // The KV blocks found in device memory come first in the chain, the blocks read from the store after them.
+            const size_t from_device = std::min(reused_tokens, found.kv.device_hit_tokens);
+            sequence_group->set_num_offload_hit_tokens(std::min(found.kv.store_hit_tokens, reused_tokens - from_device));
         }
     }
 
