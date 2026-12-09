@@ -1035,6 +1035,11 @@ def genai_gen_image(model, prompt, num_inference_steps, generator=None, empty_ad
     return Image.fromarray(image_tensor.data[0])
 
 
+def _is_qwen_image21(model) -> bool:
+    model_index = Path(getattr(model, "model_dir", "") or "") / "model_index.json"
+    return model_index.is_file() and get_json_config(str(model_index)).get("_class_name") == "QwenImage21Pipeline"
+
+
 def genai_gen_image2image(model, prompt, image, num_inference_steps, generator=None, **generation_kwargs):
     multiple_images = isinstance(image, (list, tuple))
     images = list(image) if multiple_images else [image]
@@ -1046,7 +1051,8 @@ def genai_gen_image2image(model, prompt, image, num_inference_steps, generator=N
         **generation_kwargs,
     }
     if not multiple_images:
-        kwargs["strength"] = 0.8
+        # Qwen Image 2.1 conditions on image tokens and only accepts strength=1.0.
+        kwargs["strength"] = 1.0 if _is_qwen_image21(model) else 0.8
     image_tensor = model.generate(prompt, **kwargs)
     return Image.fromarray(image_tensor.data[0])
 
