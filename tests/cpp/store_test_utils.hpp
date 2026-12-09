@@ -113,7 +113,7 @@ public:
         return m_inner->capacity_blocks_hint();
     }
     size_t get_num_free_blocks() const override {
-        const auto* files = dynamic_cast<const DefaultFileStore*>(m_inner.get());
+        const auto* files = dynamic_cast<const DefaultFileGroupStore*>(m_inner.get());
         return files != nullptr ? files->get_num_free_blocks() : 0;
     }
 

@@ -28,6 +28,7 @@
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/kv_cache_offload_cache.hpp"
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
+#include "continuous_batching/cache/linear_attention_offload_cache.hpp"
 #include "continuous_batching/cache/store_registry.hpp"
 #include "logger.hpp"
 
@@ -246,21 +247,37 @@ public:
     }
 
     /**
-     * @brief Creates the offload cache of the KV blocks and attaches it to the block manager, see
-     * CacheOffloadCoordinator::enable.
+     * @brief Creates the offload caches of the KV blocks and, for a model with linear attention, of its state blocks,
+     * and attaches each to its block manager. Both go to one store set, see CacheOffloadCoordinator::enable, and share
+     * the budget of @p offload_config.
      */
     void enable_cache_offload(const CacheOffloadConfig& offload_config, const std::string& device) {
         auto cache_mgr_it = m_cache_managers.find(CacheType::KV_CACHE);
         OPENVINO_ASSERT(cache_mgr_it != m_cache_managers.end(),
                         "KV cache offload requires a model with KV cache inputs");
-        OPENVINO_ASSERT(m_cache_managers.find(CacheType::LINEAR_ATTENTION_CACHE) == m_cache_managers.end(),
-                        "KV cache offload is not supported yet for models with linear attention cache inputs");
         auto& kv_manager = static_cast<KVCacheManager&>(*cache_mgr_it->second);
         // The offload slot holds only the key/value blocks; the index caches of the same block would come back stale.
         OPENVINO_ASSERT(!kv_manager.has_qsa_index_caches(),
                         "KV cache offload is not supported yet for models with sparse attention index caches (QSA)");
         BlockManager& kv_block_manager = *m_block_managers.at(CacheType::KV_CACHE);
-        m_offload->enable(kv_manager, kv_block_manager, resolve_offload_settings(offload_config), device);
+        std::vector<GroupCost> groups{{kv_manager.get_block_layout().get_slot_size(), kv_block_manager.get_block_size()}};
+
+        LinearAttentionCacheManager* la_manager = nullptr;
+        BlockManager* la_block_manager = nullptr;
+        if (const auto la_mgr_it = m_cache_managers.find(CacheType::LINEAR_ATTENTION_CACHE);
+            la_mgr_it != m_cache_managers.end()) {
+            la_manager = &static_cast<LinearAttentionCacheManager&>(*la_mgr_it->second);
+            la_block_manager = m_block_managers.at(CacheType::LINEAR_ATTENTION_CACHE).get();
+            // The LA block manager's block size is the checkpoint interval in tokens.
+            groups.push_back({la_manager->get_block_layout().get_slot_size(), la_block_manager->get_block_size()});
+        }
+
+        m_offload->enable(kv_manager,
+                          kv_block_manager,
+                          la_manager,
+                          la_block_manager,
+                          resolve_offload_settings(offload_config, groups),
+                          device);
     }
 
     /**
@@ -470,7 +487,7 @@ public:
 
     void restore_cached_blocks(const SequenceGroup::Ptr& sequence_group,
                                size_t max_processed_tokens = std::numeric_limits<size_t>::max()) {
-        WarmupStats found;
+        CacheOffloadCoordinator::WarmupReport found;
         size_t reused_tokens = 0;
         restore_cached_blocks_impl(sequence_group, max_processed_tokens, found, reused_tokens);
         // Once per restore, after it is decided, also when nothing was found, so a store sees every request.
@@ -484,7 +501,7 @@ private:
     /// the prefix length that was finally restored; the latter stays 0 when the restore did not happen.
     void restore_cached_blocks_impl(const SequenceGroup::Ptr& sequence_group,
                                     size_t max_processed_tokens,
-                                    WarmupStats& found,
+                                    CacheOffloadCoordinator::WarmupReport& found,
                                     size_t& reused_tokens) {
         if (m_block_managers.empty()) {
             return;
@@ -497,7 +514,7 @@ private:
                 "Prefix restore supports only KV and linear-attention caches");
 
         // Refill the in-memory prefix cache from disk first, so the restore below sees those blocks as cached.
-        if (m_offload->enabled() && kv_it != m_block_managers.end()) {
+        if (m_offload->enabled()) {
             // Warming writes into physical blocks, which a pipeline that has not scheduled anything yet has not
             // allocated. Allocating rebinds the cache tensors, so it must not overlap a step of the pipeline.
             const DevicePhaseGuard begin_device_phase = [this] {
@@ -505,7 +522,11 @@ private:
                 allocate_cache_if_needed();
                 return execution_lock;
             };
-            found = m_offload->warm(*kv_it->second, sequence_group, max_processed_tokens, begin_device_phase);
+            found = m_offload->warm(kv_it != m_block_managers.end() ? kv_it->second.get() : nullptr,
+                                    la_it != m_block_managers.end() ? la_it->second.get() : nullptr,
+                                    sequence_group,
+                                    max_processed_tokens,
+                                    begin_device_phase);
         }
 
         if (kv_it != m_block_managers.end() && la_it != m_block_managers.end()) {
@@ -1266,19 +1287,6 @@ private:
             kv_manager ? kv_manager->get_block_size_in_bytes() + kv_block_size * hidden_state_bytes_per_token : 0;
         const size_t la_block_size_in_bytes = la_manager ? la_manager->get_block_size_in_bytes() : 0;
 
-        auto bytes_for_token_target = [&](size_t token_target) {
-            size_t total_bytes = 0;
-            if (kv_manager) {
-                const size_t kv_blocks = (token_target + kv_block_size - 1) / kv_block_size;
-                total_bytes += kv_blocks * kv_block_budget_bytes;
-            }
-            if (la_manager && config.enable_prefix_caching) {
-                const size_t la_blocks = (token_target + cache_interval - 1) / cache_interval;
-                total_bytes += la_blocks * la_block_size_in_bytes;
-            }
-            return total_bytes;
-        };
-
         size_t normalized_num_kv_blocks = config.num_kv_blocks;
         size_t normalized_num_la_blocks = config.num_linear_attention_blocks;
 
@@ -1302,22 +1310,14 @@ private:
                     normalized_num_kv_blocks = (budget_in_bytes - reserved_la_bytes) / kv_block_budget_bytes;
                 }
             } else {
-                size_t low = 0;
-                size_t high = 0;
+                std::vector<GroupCost> groups;
                 if (kv_manager) {
-                    high = (budget_in_bytes / kv_block_budget_bytes) * kv_block_size;
-                } else if (la_manager) {
-                    high = (budget_in_bytes / la_block_size_in_bytes) * cache_interval;
+                    groups.push_back({kv_block_budget_bytes, kv_block_size});
                 }
-
-                while (low < high) {
-                    const size_t mid = low + (high - low + 1) / 2;
-                    if (bytes_for_token_target(mid) <= budget_in_bytes) {
-                        low = mid;
-                    } else {
-                        high = mid - 1;
-                    }
+                if (la_manager && config.enable_prefix_caching) {
+                    groups.push_back({la_block_size_in_bytes, cache_interval});
                 }
+                const size_t low = groups.empty() ? 0 : max_tokens_within_budget(groups, budget_in_bytes);
 
                 if (kv_manager) {
                     normalized_num_kv_blocks = (low + kv_block_size - 1) / kv_block_size;

@@ -258,18 +258,18 @@ private:
 }  // namespace default_file_store_detail
 
 /**
- * @brief The in-tree store of the KV cache: fixed-size slots in a file of the SSD tier, with an LRU of its own.
+ * @brief The in-tree store of one cache group: fixed-size slots in a file of the SSD tier, with an LRU of its own.
  *
  * The store is private to its pipeline: its file is deleted with it, and a block is addressed by its size_t hash.
  * It evicts the least recently used block when it is full, so writing never fails for lack of capacity.
  */
-class DefaultFileStore final : public IKVCacheStore {
+class DefaultFileGroupStore final : public IKVCacheStore {
 public:
-    DefaultFileStore(const std::filesystem::path& kv_cache_dir,
-                     const std::string& file_stem,
-                     size_t block_bytes,
-                     size_t capacity_blocks)
-        : m_directory(std::make_unique<default_file_store_detail::StoreDirectory>(kv_cache_dir)),
+    DefaultFileGroupStore(std::shared_ptr<default_file_store_detail::StoreDirectory> directory,
+                          const std::string& file_stem,
+                          size_t block_bytes,
+                          size_t capacity_blocks)
+        : m_directory(std::move(directory)),
           m_block_bytes(block_bytes),
           m_capacity_blocks(capacity_blocks),
           m_stride(align_up(block_bytes, default_file_store_detail::STRIDE_ALIGNMENT)) {
@@ -439,7 +439,7 @@ private:
         return true;
     }
 
-    std::unique_ptr<default_file_store_detail::StoreDirectory> m_directory;
+    std::shared_ptr<default_file_store_detail::StoreDirectory> m_directory;
     size_t m_block_bytes;
     size_t m_capacity_blocks;
     size_t m_stride;
@@ -449,6 +449,37 @@ private:
     mutable Recency m_recency;
     mutable std::vector<size_t> m_free_slots;
     uint64_t m_next_seq = 1;
+};
+
+/// The group stores of one pipeline directory; see DefaultFileGroupStore.
+class DefaultFileStore final : public IGroupedKVCacheStore {
+public:
+    struct Group {
+        std::string file_stem;
+        size_t block_bytes;
+        size_t capacity_blocks;
+    };
+
+    DefaultFileStore(const std::filesystem::path& kv_cache_dir, const std::vector<Group>& groups) {
+        auto directory = std::make_shared<default_file_store_detail::StoreDirectory>(kv_cache_dir);
+        for (const Group& group : groups) {
+            m_views.push_back(std::make_unique<DefaultFileGroupStore>(directory,
+                                                                      group.file_stem,
+                                                                      group.block_bytes,
+                                                                      group.capacity_blocks));
+        }
+    }
+
+    size_t group_count() const override {
+        return m_views.size();
+    }
+
+    std::unique_ptr<IKVCacheStore> group(size_t index) override {
+        return std::move(m_views.at(index));
+    }
+
+private:
+    std::vector<std::unique_ptr<DefaultFileGroupStore>> m_views;
 };
 
 }  // namespace ov::genai

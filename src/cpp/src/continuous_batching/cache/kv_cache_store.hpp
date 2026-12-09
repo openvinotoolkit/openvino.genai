@@ -16,7 +16,7 @@ struct PrefixKey {
 };
 
 /**
- * @brief Host-internal, key-addressed interface to a KV cache block store.
+ * @brief Host-internal, key-addressed interface to a KV/linear-attention cache block store.
  *
  * The calls that move blocks never throw: a failure is reported per block (false), and a store that fails is simply
  * a store that does not have the block.
@@ -26,7 +26,7 @@ struct PrefixKey {
  * policy when it is full: a write never fails for lack of capacity, and any block written earlier may be gone by the
  * time it is asked for again, in which case the caller recomputes it.
  *
- * This is the in-tree C++ seam behind KVCacheOffloadCache.
+ * This is the in-tree C++ seam behind KVCacheOffloadCache / LinearAttentionOffloadCache.
  */
 class IKVCacheStore {
 public:
@@ -66,6 +66,21 @@ public:
     /// @return How many blocks this store aims to hold. A hint for diagnostics and for sizing tables; the store may hold
     /// more or fewer.
     virtual size_t capacity_blocks_hint() const = 0;
+};
+
+/**
+ * @brief The stores of all cache groups of one pipeline (KV, and linear attention for a hybrid model), opened together.
+ *
+ * Each group is used through an IKVCacheStore view.
+ */
+class IGroupedKVCacheStore {
+public:
+    virtual ~IGroupedKVCacheStore() = default;
+
+    virtual size_t group_count() const = 0;
+
+    /// Hands out the view of group @p index; each view can be taken once.
+    virtual std::unique_ptr<IKVCacheStore> group(size_t index) = 0;
 };
 
 }  // namespace ov::genai

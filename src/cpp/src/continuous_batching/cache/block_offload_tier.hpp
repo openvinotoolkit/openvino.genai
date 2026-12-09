@@ -21,17 +21,20 @@
 #include "continuous_batching/cache/prefix_offload_hooks.hpp"
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/kv_cache_store.hpp"
+#include "continuous_batching/cache/linear_attention_cache_manager.hpp"
 #include "logger.hpp"
 
 namespace ov::genai {
 
-/// Text an instantiation's traces and diagnostics use; specialized for KVCacheManager below.
+/// Text an instantiation's traces and diagnostics use; specialized for KVCacheManager and
+/// LinearAttentionCacheManager below so the two offload paths read exactly as they did before
+/// they shared one implementation.
 template <typename CacheManagerT>
 struct BlockOffloadTierTraits;
 
 /**
- * @brief Second-level prefix cache holding block contents of one physical cache type (KV) in a key-addressed store
- * (an in-tree file, see IKVCacheStore).
+ * @brief Second-level prefix cache holding block contents of one physical cache type (KV or linear
+ * attention) in a key-addressed store (an in-tree file, see IKVCacheStore).
  *
  * Blocks are written when the in-memory prefix cache is about to overwrite them, which is the last
  * point where their contents are still intact (or, with store_completed_blocks, as soon as the
@@ -44,8 +47,10 @@ struct BlockOffloadTierTraits;
  * Offload is best effort: a failed store is reported through the statistics and never propagates to
  * the caller, since losing a cache entry only costs recomputation.
  *
- * Templated on the physical cache manager, whose type is the only thing that differs between caches (how a block's
- * raw bytes are read from/written to the device). See BlockOffloadTierTraits for the diagnostic text.
+ * Templated on the physical cache manager (KVCacheManager or LinearAttentionCacheManager) so the KV
+ * and linear-attention offload paths share one implementation instead of two parallel copies - the
+ * manager type is the only thing that differs (how a block's raw bytes are read from/written to the
+ * device). See BlockOffloadTierTraits for the per-instantiation diagnostic text.
  */
 template <typename CacheManagerT>
 class BlockOffloadTier : public IOverwrittenBlockObserver, public IExternalPrefixSource {
@@ -477,6 +482,12 @@ template <>
 struct BlockOffloadTierTraits<KVCacheManager> {
     static constexpr const char* kKind = "KV cache offload";
     static constexpr const char* kClassName = "KVCacheOffloadCache";
+};
+
+template <>
+struct BlockOffloadTierTraits<LinearAttentionCacheManager> {
+    static constexpr const char* kKind = "Linear attention cache offload";
+    static constexpr const char* kClassName = "LinearAttentionOffloadCache";
 };
 
 }  // namespace ov::genai
