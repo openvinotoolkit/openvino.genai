@@ -327,6 +327,32 @@ EncodedVideo VisionEncoderGemma4::encode_frames(const std::vector<ov::Tensor>& f
     return result;
 }
 
+void InputsEmbedderGemma4::init_per_layer_embeddings_model(ov::CompiledModel& compiled, const std::string& device) {
+    const auto& out_pshape = compiled.output().get_partial_shape();
+    if (out_pshape.rank().is_static() && out_pshape.rank().get_length() == 4) {
+        if (out_pshape[2].is_static()) {
+            m_ple_num_layers = static_cast<size_t>(out_pshape[2].get_length());
+        }
+        if (out_pshape[3].is_static()) {
+            m_ple_hidden_size = static_cast<size_t>(out_pshape[3].get_length());
+        }
+    }
+    try {
+        m_ple_remote_context = compiled.get_context();
+    } catch (const ov::Exception&) {
+        m_ple_remote_context = ov::RemoteContext{};
+    }
+
+    // Use 1 request on GPU so decode step 1 deterministically reclaims the multi-hundred-MB prefill output buffer.
+    const size_t optimal_nireq = static_cast<size_t>(std::max<uint32_t>(1u, compiled.get_property(ov::optimal_number_of_infer_requests)));
+    const size_t queue_len = device.find("GPU") != std::string::npos ? size_t(1) : optimal_nireq;
+    m_per_layer_embeddings_requests = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+        queue_len,
+        [&compiled]() -> ov::InferRequest {
+            return compiled.create_infer_request();
+        });
+}
+
 InputsEmbedderGemma4::InputsEmbedderGemma4(const VLMConfig& vlm_config,
                                            const std::filesystem::path& model_dir,
                                            const Tokenizer& tokenizer,
@@ -347,11 +373,7 @@ InputsEmbedderGemma4::InputsEmbedderGemma4(const VLMConfig& vlm_config,
         device,
         utils::get_model_properties(device_config, "text_embeddings_per_layer", device));
     ov::genai::utils::print_compiled_model_properties(compiled, "VLM per-layer text embeddings model");
-    m_per_layer_embeddings_requests = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled]() -> ov::InferRequest {
-            return compiled.create_infer_request();
-        });
+    init_per_layer_embeddings_model(compiled, device);
 }
 
 InputsEmbedderGemma4::InputsEmbedderGemma4(const VLMConfig& vlm_config,
@@ -380,11 +402,7 @@ InputsEmbedderGemma4::InputsEmbedderGemma4(const VLMConfig& vlm_config,
         device,
         utils::get_model_properties(device_config, "text_embeddings_per_layer", device));
     ov::genai::utils::print_compiled_model_properties(compiled, "VLM per-layer text embeddings model");
-    m_per_layer_embeddings_requests = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled]() -> ov::InferRequest {
-            return compiled.create_infer_request();
-        });
+    init_per_layer_embeddings_model(compiled, device);
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderGemma4::encode_images(const std::vector<ov::Tensor>& images) {
@@ -605,8 +623,46 @@ void InputsEmbedderGemma4::expand_video_tags_in_prompt(std::string& unified_prom
     }
 }
 
+void InputsEmbedderGemma4::release_prompt_per_layer_extra_input() {
+    auto it = m_lm_extra_inputs.find("per_layer_inputs");
+    if (it != m_lm_extra_inputs.end() && it->second && it->second.get_size() > 0) {
+        // Keep the map entry with a zero-length rank-4 f32 tensor so stateful decode loops
+        // checking m_lm_extra_inputs keys continue to see "per_layer_inputs", while freeing
+        // the multi-hundred-MB prompt tensor immediately on decode step 1.
+        it->second = ov::Tensor(ov::element::f32, {1, 0, m_ple_num_layers, m_ple_hidden_size});
+    }
+}
+
+void InputsEmbedderGemma4::infer_per_layer_embeddings_into(const ov::Tensor& input_ids, ov::Tensor& dst_output) {
+    OPENVINO_ASSERT(m_per_layer_embeddings_requests, "Per-layer embeddings model is not loaded");
+
+    const auto& in_shape = input_ids.get_shape();
+    if (m_ple_num_layers > 0 && m_ple_hidden_size > 0 && in_shape.size() == 2) {
+        const ov::Shape expected_shape{in_shape[0], in_shape[1], m_ple_num_layers, m_ple_hidden_size};
+        if (dst_output.get_shape() != expected_shape) {
+            dst_output.set_shape(expected_shape);
+        }
+    }
+
+    CircularBufferQueueElementGuard<ov::InferRequest> guard(m_per_layer_embeddings_requests.get());
+    ov::InferRequest& req = guard.get();
+    req.set_tensor("input_ids", input_ids);
+    req.set_output_tensor(dst_output);
+    req.infer();
+}
+
 ov::Tensor InputsEmbedderGemma4::get_per_layer_embeddings(const ov::Tensor& input_ids) {
     OPENVINO_ASSERT(m_per_layer_embeddings_requests, "Per-layer embeddings model is not loaded");
+
+    const auto& in_shape = input_ids.get_shape();
+    if (m_ple_num_layers > 0 && m_ple_hidden_size > 0 && in_shape.size() == 2) {
+        if (input_ids.get_size() == 0) {
+            return ov::Tensor(ov::element::f32, {in_shape[0], 0, m_ple_num_layers, m_ple_hidden_size});
+        }
+        ov::Tensor result(ov::element::f32, {in_shape[0], in_shape[1], m_ple_num_layers, m_ple_hidden_size});
+        infer_per_layer_embeddings_into(input_ids, result);
+        return result;
+    }
 
     CircularBufferQueueElementGuard<ov::InferRequest> guard(m_per_layer_embeddings_requests.get());
     ov::InferRequest& req = guard.get();

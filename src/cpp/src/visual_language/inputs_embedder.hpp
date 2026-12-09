@@ -16,6 +16,7 @@
 #include "openvino/genai/visual_language/pipeline.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/runtime/infer_request.hpp"
+#include "openvino/runtime/remote_context.hpp"
 #include "visual_language/vlm_config.hpp"
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/vision_encoder.hpp"
@@ -85,6 +86,12 @@ public:
 
     // returns per-layer embeddings callback, or nullptr if not available
     std::function<ov::Tensor(const ov::Tensor& new_input_ids)> get_per_layer_embeddings_callback();
+
+    // returns direct-into per-layer embeddings callback (writing into pre-allocated host or remote tensor), or nullptr
+    std::function<void(const ov::Tensor& new_input_ids, ov::Tensor& dst_output)> get_per_layer_embeddings_into_callback();
+
+    // returns remote context of the per-layer embeddings model when available
+    ov::RemoteContext get_per_layer_embeddings_remote_context() const;
     
     // returns ngram embeddings callback, or nullptr if not available
     std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
@@ -240,6 +247,15 @@ private:
 
         virtual std::function<ov::Tensor(const ov::Tensor& new_input_ids)> get_per_layer_embeddings_callback() {
             return nullptr;
+        }
+
+        virtual std::function<void(const ov::Tensor& new_input_ids, ov::Tensor& dst_output)>
+        get_per_layer_embeddings_into_callback() {
+            return nullptr;
+        }
+
+        virtual ov::RemoteContext get_per_layer_embeddings_remote_context() const {
+            return {};
         }
 
         virtual std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>

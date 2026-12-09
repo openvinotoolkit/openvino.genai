@@ -41,28 +41,46 @@ size_t Sequence::_make_hash(size_t content_length, size_t block_size) {
         }
     }
     else if (sequence_group->get_sequence_group_type() == SequenceGroupType::EMBEDDINGS) {
-        const auto& input_embeds = sequence_group->get_input_embeds();
+        const size_t prompt_len = sequence_group->get_prompt_len();
+        const size_t hidden_size = sequence_group->get_hidden_size();
+        if (content_length > prompt_len) {
+            const size_t required_gen_embeds = content_length - prompt_len;
+            if (m_generated_ids_embeds.size() < required_gen_embeds && sequence_group->has_lazy_embedder()) {
+                OPENVINO_ASSERT(required_gen_embeds <= m_generated_ids.size(),
+                                "Cannot hash beyond generated token count");
+                sequence_group->materialize_generated_embeds(m_generated_ids,
+                                                             m_generated_ids_embeds,
+                                                             required_gen_embeds);
+            }
+        }
         const auto& generated_embeds = m_generated_ids_embeds;
-        OPENVINO_ASSERT(content_length <= input_embeds.size() + generated_embeds.size());
+        OPENVINO_ASSERT(content_length <= prompt_len + generated_embeds.size());
 
         // get inputs embeddings
-        if (block_start_idx < input_embeds.size()) {
-            for (size_t idx = block_start_idx; idx < std::min(input_embeds.size(), content_length); idx++) {
+        if (block_start_idx < prompt_len) {
+            const bool has_full_prompt = sequence_group->has_input_embeds_data();
+            const float* prompt_data = has_full_prompt ? sequence_group->get_input_embeds_data() : nullptr;
+            for (size_t idx = block_start_idx; idx < std::min(prompt_len, content_length); idx++) {
                 if (m_prefix_publication_limit != std::numeric_limits<size_t>::max()) {
                     const auto& prompt_ids = sequence_group->get_prompt_ids();
-                    OPENVINO_ASSERT(prompt_ids.size() == input_embeds.size(),
+                    OPENVINO_ASSERT(prompt_ids.size() == prompt_len,
                                     "Prompt-only embedding prefix caching requires one token ID per embedding");
                     content.push_back(prompt_ids[idx]);
                 }
-                auto embed = _reduce_embedding(input_embeds[idx]);
-                content.insert(content.end(), embed.begin(), embed.end());
+                if (has_full_prompt) {
+                    auto embed = _reduce_embedding(prompt_data + idx * hidden_size, hidden_size);
+                    content.insert(content.end(), embed.begin(), embed.end());
+                } else {
+                    const auto& digest = sequence_group->get_tail_prompt_embed_digest(idx);
+                    content.insert(content.end(), digest.begin(), digest.end());
+                }
             }
         }
 
         // get generated ids embeddings
-        if (content_length > input_embeds.size()) {
-            size_t start = block_start_idx < input_embeds.size() ? 0 : block_start_idx - input_embeds.size();
-            for (size_t idx = start; idx < content_length - input_embeds.size(); idx++) {
+        if (content_length > prompt_len) {
+            size_t start = block_start_idx < prompt_len ? 0 : block_start_idx - prompt_len;
+            for (size_t idx = start; idx < content_length - prompt_len; idx++) {
                 auto embed = _reduce_embedding(generated_embeds[idx]);
                 content.insert(content.end(), embed.begin(), embed.end());
             }
@@ -76,17 +94,26 @@ size_t Sequence::_make_hash(size_t content_length, size_t block_size) {
     return std::hash<std::string_view>{}(std::string_view(data, size));
 }
 
-std::vector<int64_t> Sequence::_reduce_embedding(const std::vector<float>& embedding) {
-    size_t res_size = std::min((size_t)ceil(float(embedding.size()) / m_embeddings_hash_calculation_stride), m_embeddings_hash_max_num_values);
+std::vector<int64_t> Sequence::_reduce_embedding(const float* embedding, size_t embedding_size) {
+    size_t res_size = std::min(static_cast<size_t>(std::ceil(float(embedding_size) / m_embeddings_hash_calculation_stride)),
+                               m_embeddings_hash_max_num_values);
     std::vector<int64_t> res(res_size, 0);
-    for (size_t i = 0, idx=0; idx < res_size; i+= m_embeddings_hash_calculation_stride, idx++) {
+    for (size_t i = 0, idx = 0; idx < res_size; i += m_embeddings_hash_calculation_stride, idx++) {
         std::memcpy(&(res[idx]), &(embedding[i]), sizeof(embedding[i]));
     }
     return res;
 }
 
+std::vector<int64_t> Sequence::_reduce_embedding(const std::vector<float>& embedding) {
+    return _reduce_embedding(embedding.data(), embedding.size());
+}
+
 size_t Sequence::get_prefix_identity_length() const {
     const auto sequence_group = get_sequence_group_ptr();
+    if (sequence_group->get_sequence_group_type() == SequenceGroupType::EMBEDDINGS &&
+        sequence_group->has_lazy_embedder()) {
+        return sequence_group->get_prompt_len() + m_generated_ids.size();
+    }
     return sequence_group->get_prompt_len() + (sequence_group->get_sequence_group_type() == SequenceGroupType::TOKENS
                                                    ? m_generated_ids.size()
                                                    : m_generated_ids_embeds.size());
