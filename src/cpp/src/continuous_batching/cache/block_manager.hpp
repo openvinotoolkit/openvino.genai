@@ -1129,6 +1129,31 @@ private:
 
     mutable std::mutex m_cached_blocks_map_mutex;
     IOverwrittenBlockObserver* m_link_observer = nullptr;
+
+    /**
+     * Passes overwritten blocks to the offload observer only when their tokens are all computed. A block is registered
+     * in the prefix cache when it is allocated, so a request released or cancelled before the forward pass completed it
+     * leaves an incomplete block in the cache; stored, it would come back as valid KV. A partly filled last block of a
+     * prompt is not passed either: a warm-up reads back whole blocks only.
+     */
+    class CompleteBlockFilter final : public IOverwrittenBlockObserver {
+    public:
+        CompleteBlockFilter(IOverwrittenBlockObserver& target, size_t block_size)
+            : m_target{target},
+              m_block_size{block_size} {}
+
+        void on_blocks_overwritten(size_t hash, const BlocksPerLayer& blocks) override {
+            if (blocks.front()->get_num_computed_tokens() >= m_block_size) {
+                m_target.on_blocks_overwritten(hash, blocks);
+            }
+        }
+
+    private:
+        IOverwrittenBlockObserver& m_target;
+        const size_t m_block_size;
+    };
+    // Set together with m_link_observer; the allocator reports overwritten blocks through it.
+    std::unique_ptr<CompleteBlockFilter> m_complete_block_filter;
 public:
     struct PrefixRestorePlan {
         std::vector<size_t> block_content_lengths;
@@ -1530,7 +1555,9 @@ public:
      */
     void set_overwritten_block_observer(IOverwrittenBlockObserver* observer) {
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
-        m_allocator.set_overwritten_block_observer(observer);
+        auto filter = observer != nullptr ? std::make_unique<CompleteBlockFilter>(*observer, m_block_size) : nullptr;
+        m_allocator.set_overwritten_block_observer(filter.get());
+        m_complete_block_filter = std::move(filter);
         m_link_observer = observer;
     }
 

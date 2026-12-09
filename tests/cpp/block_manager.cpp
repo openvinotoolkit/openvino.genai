@@ -2293,3 +2293,33 @@ TEST(TestBlockManager, BlockRetentionKeepsHighestUnexpiredHold) {
     block.set_hash(2);
     EXPECT_EQ(block.get_retention().get_priority(now), 0);
 }
+
+TEST(TestBlockManager, OffloadObserverSeesOnlyOverwrittenBlocksWhoseTokensAreComputed) {
+    struct RecordingObserver : ov::genai::IOverwrittenBlockObserver {
+        std::vector<size_t> hashes;
+        void on_blocks_overwritten(size_t hash, const ov::genai::BlocksPerLayer&) override {
+            hashes.push_back(hash);
+        }
+    } observer;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(2, true, block_size);
+    block_manager.enable_computed_token_tracking();
+    block_manager.set_overwritten_block_observer(&observer);
+
+    // Released after the forward pass that computed its first block, before the one that computes its second.
+    auto released_group = create_sequence_group(token_range(0, 8), 70);
+    const auto released = released_group->get_running_sequences().front();
+    released_group->schedule_tokens(8);
+    block_manager.append_slots(released_group);
+    block_manager.mark_computed_tokens(released, 0, block_size);
+    block_manager.free_sequence(released->get_id());
+
+    // Takes both cached blocks.
+    auto next_group = create_sequence_group(token_range(100, 8), 71);
+    next_group->schedule_tokens(8);
+    block_manager.append_slots(next_group);
+
+    ASSERT_EQ(observer.hashes.size(), 1);
+    EXPECT_EQ(observer.hashes.front(), released->get_hash(block_size, block_size));
+    block_manager.free_sequence(next_group->get_running_sequences().front()->get_id());
+}
