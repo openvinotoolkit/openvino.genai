@@ -202,3 +202,25 @@ def test_reranking_custom_dataset_invalid_passages(tmp_path):
             ]
         )
     assert "'passages' must be a JSON list of strings" in error.value.output
+
+
+def test_reranking_non_csv_dataset_not_supported(tmp_path):
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        run_wwb(
+            [
+                "--base-model",
+                RERANKING_MODEL_ID,
+                "--num-samples",
+                "1",
+                "--gt-data",
+                tmp_path / "gt.csv",
+                "--device",
+                "CPU",
+                "--model-type",
+                "text-reranking",
+                "--hf",
+                "--dataset",
+                "wikitext,wikitext-2-v1",
+            ]
+        )
+    assert "is not supported for --model-type text-reranking for now" in error.value.output

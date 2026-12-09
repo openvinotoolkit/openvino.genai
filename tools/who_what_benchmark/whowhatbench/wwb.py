@@ -3,7 +3,6 @@
 
 import argparse
 import difflib
-import json
 import numpy as np
 import logging
 import os
@@ -22,7 +21,13 @@ from whowhatbench.model_loaders import TORCH_DTYPES, load_model
 from whowhatbench import EVALUATOR_REGISTRY
 from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_support
 from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
-from whowhatbench.utils import get_json_config, load_audio_dataset, resolve_json_dataset_path, read_json_dataset
+from whowhatbench.utils import (
+    get_json_config,
+    load_audio_dataset,
+    load_reranking_csv,
+    resolve_json_dataset_path,
+    read_json_dataset,
+)
 from whowhatbench.artifacts_manager import Metrics
 
 # Configure logging
@@ -622,32 +627,18 @@ def check_args(args):
         raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
 
 
-def load_reranking_csv(dataset_path):
-    # A text-reranking CSV has one row per query: a "query" column and a "passages"
-    # column holding a JSON list of strings, e.g. ["first passage", "second passage"].
-    df = pd.read_csv(dataset_path, keep_default_na=False)
-    if not {"query", "passages"} <= set(df.columns):
-        raise ValueError(
-            f"Local dataset CSV '{dataset_path}' for text-reranking must contain 'query' and 'passages' columns, "
-            f"got columns: {list(df.columns)}."
-        )
-
-    passages = []
-    for row, value in enumerate(df["passages"], start=1):
-        try:
-            docs = json.loads(value)
-        except json.JSONDecodeError as e:
-            raise ValueError(
-                f"Row {row} of '{dataset_path}': 'passages' must be a JSON list of strings, got {value!r}."
-            ) from e
-        if not isinstance(docs, list) or not docs or not all(isinstance(doc, str) for doc in docs):
-            raise ValueError(
-                f"Row {row} of '{dataset_path}': 'passages' must be a non-empty JSON list of strings, got {value!r}."
-            )
-        passages.append(docs)
-
-    logger.info("Reranking dataset loaded from %s: count=%d", dataset_path, len(df))
-    return {"query": [str(query) for query in df["query"]], "passages": passages}
+def load_prompts_reranking(args):
+    if args.dataset is None:
+        return None
+    # For text-reranking, --dataset is only supported as a local CSV file with "query" and
+    # "passages" columns (see load_reranking_csv).
+    dataset_path = Path(args.dataset)
+    if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
+        return load_reranking_csv(dataset_path)
+    raise ValueError(
+        f"--dataset '{args.dataset}' is not supported for --model-type text-reranking for now. "
+        "Only a local .csv file with 'query' and 'passages' columns is supported."
+    )
 
 
 def load_prompts(args):
@@ -658,11 +649,8 @@ def load_prompts(args):
     # availability. The CSV must contain a "prompts" column and may optionally
     # contain "images" and "videos" columns (paths or None). Image paths are
     # resolved relative to the CSV file location when not absolute.
-    # For --model-type text-reranking the CSV needs "query" and "passages" columns instead (see load_reranking_csv).
     dataset_path = Path(args.dataset)
     if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
-        if args.model_type == "text-reranking":
-            return load_reranking_csv(dataset_path)
         from transformers.image_utils import load_image
 
         base_dir = dataset_path.resolve().parent
@@ -1502,7 +1490,7 @@ def create_evaluator(base_model, args):
                 base_model=base_model,
                 tokenizer=load_tokenizer(args),
                 gt_data=args.gt_data,
-                test_data=get_prompts(),
+                test_data=load_prompts_reranking(args),
                 num_samples=args.num_samples,
                 gen_rerank_fn=genai_gen_reranking if args.genai else None
             )
