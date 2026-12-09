@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include "openvino/genai/cache_eviction.hpp"
+#include "openvino/genai/cache_offload.hpp"
 #include "openvino/genai/sparse_attention.hpp"
 
 namespace ov::genai {
@@ -187,6 +188,15 @@ struct SchedulerConfig {
      */
     bool share_in_flight_prefix = false;
 
+    /**
+     * Offloads KV cache blocks (and the linear attention state of a hybrid model) that are about to be dropped from the
+     * in-memory prefix cache to a store, so that a later request with the same prefix can restore them. Setting it
+     * enables offload; leaving it unset keeps offload off.
+     * Requires `enable_prefix_caching`. Not supported yet together with `use_cache_eviction`, `use_sparse_attention`,
+     * or models whose sparse attention keeps index caches per block (QSA).
+     */
+    std::optional<CacheOffloadConfig> cache_offload;
+
     std::size_t get_cache_interval(std::size_t kv_block_size) const {
         const std::size_t effective_cache_interval_multiplier =
             cache_interval_multiplier.value_or(DEFAULT_LINEAR_ATTENTION_CACHE_INTERVAL_MULTIPLIER);
@@ -209,6 +219,15 @@ struct SchedulerConfig {
                         "SchedulerConfig linear_attention_checkpoint_mode ",
                         ov::genai::to_string(linear_attention_checkpoint_mode),
                         " requires enable_prefix_caching = true, got false");
+        // Offloaded blocks are only rediscoverable through the prefix-cache block hash, and the disk slot layout
+        // assumes the single shared block table that is used when cache eviction is off.
+        if (cache_offload.has_value()) {
+            cache_offload->validate();
+            OPENVINO_ASSERT(enable_prefix_caching, "SchedulerConfig cache_offload requires enable_prefix_caching to be enabled");
+            OPENVINO_ASSERT(!use_cache_eviction, "SchedulerConfig cache_offload is not supported together with use_cache_eviction");
+            OPENVINO_ASSERT(!use_sparse_attention,
+                            "SchedulerConfig cache_offload is not supported together with use_sparse_attention yet");
+        }
     }
 
     bool operator==(const SchedulerConfig& other) const {
@@ -219,7 +238,8 @@ struct SchedulerConfig {
                cache_interval_multiplier == other.cache_interval_multiplier &&
                linear_attention_checkpoint_mode == other.linear_attention_checkpoint_mode &&
                priority_scheduling_config == other.priority_scheduling_config &&
-               share_in_flight_prefix == other.share_in_flight_prefix;
+               share_in_flight_prefix == other.share_in_flight_prefix &&
+               cache_offload == other.cache_offload;
     }
 
     /**
@@ -256,6 +276,10 @@ struct SchedulerConfig {
         }
         if (priority_scheduling_config.has_value()) {
             oss << "  " << priority_scheduling_config->to_string() << "\n";
+        }
+        oss << "  cache_offload: " << (cache_offload.has_value() ? "enabled" : "disabled") << "\n";
+        if (cache_offload.has_value()) {
+            oss << cache_offload->to_string() << "\n";
         }
         oss << " }";
         return oss.str();

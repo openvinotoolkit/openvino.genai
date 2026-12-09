@@ -8,13 +8,20 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <utility>
 #include <vector>
 
+#include "continuous_batching/cache/prefix_offload_hooks.hpp"
 #include "logger.hpp"
+#include "content_hash.hpp"
+#include "prefix_digest_registry.hpp"
 #include "sequence_group.hpp"
 
 namespace ov::genai {
@@ -74,6 +81,23 @@ private:
     std::vector<Hold> m_holds;
 };
 
+/**
+ * @brief Timestamp for ordering cache blocks by recency, always later than the previous one.
+ *
+ * The steady clock can return the same value for consecutive calls. Blocks released back to back then tie, and the
+ * eviction choice among them falls to hash table iteration order, which differs from run to run.
+ */
+inline std::chrono::steady_clock::time_point next_block_timestamp() {
+    static std::atomic<std::chrono::steady_clock::rep> last_ticks{0};
+    const auto now_ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto previous_ticks = last_ticks.load(std::memory_order_relaxed);
+    std::chrono::steady_clock::rep next_ticks = 0;
+    do {
+        next_ticks = std::max(now_ticks, previous_ticks + 1);
+    } while (!last_ticks.compare_exchange_weak(previous_ticks, next_ticks, std::memory_order_relaxed));
+    return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(next_ticks));
+}
+
 class CacheBlock {
     int m_ref_count;
     int m_live_ref_count;
@@ -81,6 +105,7 @@ class CacheBlock {
     size_t m_hash;
     bool m_has_published_hash;
     size_t m_num_computed_tokens;
+    std::optional<ContentHash> m_digest;
     std::chrono::time_point<std::chrono::steady_clock> m_timestamp;
     BlockRetention m_retention;
 public:
@@ -95,7 +120,7 @@ public:
           m_hash(0),
           m_has_published_hash(false),
           m_num_computed_tokens(ALL_TOKENS_COMPUTED),
-          m_timestamp(std::chrono::steady_clock::now()) { }
+          m_timestamp(next_block_timestamp()) { }
 
     int get_index() const {
         return m_index;
@@ -145,8 +170,20 @@ public:
         if (!m_has_published_hash || m_hash != hash) {
             m_retention.clear();
         }
+        // Taken now, while Sequence has just recorded it: the digest then lives as long as the block, however many
+        // newer hashes the registry has seen by the time the block is evicted.
+        if (const auto digest = PrefixDigestRegistry::enabled() ? PrefixDigestRegistry::instance().find(hash) : std::nullopt) {
+            m_digest = digest;
+        } else if (!m_has_published_hash || m_hash != hash) {
+            m_digest.reset();
+        }
         m_hash = hash;
         m_has_published_hash = true;
+    }
+
+    /// The 128-bit digest of the published hash, when digests were recorded as the block was published.
+    const std::optional<ContentHash>& get_digest() const {
+        return m_digest;
     }
 
     bool has_published_hash() const {
@@ -155,6 +192,7 @@ public:
 
     void clear_published_hash() {
         m_has_published_hash = false;
+        m_digest.reset();
         m_retention.clear();
     }
 
@@ -187,9 +225,6 @@ public:
     }
 };
 
-
-using BlocksPerLayer = std::vector<CacheBlock::Ptr>;
-
 /// @return Whether the prefix cache overwrites @p lhs before @p rhs: lower retention priority first, then the block
 /// released earlier. A request's blocks are released last block first, so a chain is evicted from its end.
 inline bool is_evicted_before(const CacheBlock& lhs,
@@ -213,12 +248,20 @@ class OverwritableBlocksHashStore {
     std::map<size_t, BlocksPerLayer> m_blocks;
     friend class BlockAllocator;
     size_t m_num_layers;
+    IOverwrittenBlockObserver* m_observer = nullptr;
     public:
     /**
      * Constructs the BlockHashStore.
      * @param num_layers The number of separate attention layers with KV caches in the LLM associated with the pipeline.
      */
     explicit OverwritableBlocksHashStore(size_t num_layers = 1) : m_num_layers(num_layers) { OPENVINO_ASSERT(num_layers != 0, "num_layers must be non-zero"); }
+
+    /**
+     * @brief Sets the observer notified before block contents are overwritten. Pass nullptr to detach.
+     */
+    void set_overwritten_block_observer(IOverwrittenBlockObserver* observer) {
+        m_observer = observer;
+    }
 
     /**
      * Registers allocated KV cache blocks as overwritable. The blocks must not be owned by any sequence.
@@ -255,7 +298,7 @@ class OverwritableBlocksHashStore {
         BlocksPerLayer blocks_for_all_layers = it->second;
         for (auto& block_ptr : blocks_for_all_layers) {
 
-            block_ptr->set_timestamp(std::chrono::steady_clock::now());
+            block_ptr->set_timestamp(next_block_timestamp());
             block_ptr->increment();
         }
         m_blocks.erase(it);
@@ -277,11 +320,16 @@ class OverwritableBlocksHashStore {
             std::min_element(std::begin(m_blocks), std::end(m_blocks), [now](const auto& lhs, const auto& rhs) {
                 return is_evicted_before(*lhs.second[0], *rhs.second[0], now);
             });
+        const size_t overwritten_hash = hash_and_blocks_for_all_layers->first;
         auto blocks_for_all_layers = hash_and_blocks_for_all_layers->second;
+        // Last point at which these blocks still hold the contents computed for `overwritten_hash`.
+        if (m_observer != nullptr) {
+            m_observer->on_blocks_overwritten(overwritten_hash, blocks_for_all_layers);
+        }
         for (auto& block_ptr : blocks_for_all_layers) {
             block_ptr->increment();
         }
-        m_blocks.erase(hash_and_blocks_for_all_layers->first);
+        m_blocks.erase(overwritten_hash);
         return blocks_for_all_layers;
     }
 
@@ -349,7 +397,6 @@ class BlockAllocator {
     size_t m_num_layers;
     bool m_enable_prefix_caching;
     ov::genai::OverwritableBlocksHashStore m_overwriteable_blocks;
-    std::chrono::time_point<std::chrono::steady_clock> m_last_release_time;
 public:
     struct UncachedBlockAllocation {
         BlocksPerLayer blocks;
@@ -361,14 +408,10 @@ public:
         std::map<size_t, BlocksPerLayer> cached_node;
     };
 
-    /// Records that @p blocks enter the prefix cache now. Release times strictly increase, so blocks released
-    /// together keep their release order.
+    /// Records that @p blocks enter the prefix cache now. Release times strictly increase (next_block_timestamp()),
+    /// so blocks released together keep their release order.
     void stamp_release(const BlocksPerLayer& blocks) noexcept {
-        auto now = std::chrono::steady_clock::now();
-        if (now <= m_last_release_time) {
-            now = m_last_release_time + std::chrono::steady_clock::duration(1);
-        }
-        m_last_release_time = now;
+        const auto now = next_block_timestamp();
         for (const auto& block : blocks) {
             block->set_timestamp(now);
         }
@@ -482,6 +525,13 @@ public:
         } else {
             m_free_blocks_num = std::vector<size_t>(m_num_layers, 0);
         }
+    }
+
+    /**
+     * @brief Sets the observer notified before cached block contents are overwritten. Pass nullptr to detach.
+     */
+    void set_overwritten_block_observer(IOverwrittenBlockObserver* observer) {
+        m_overwriteable_blocks.set_overwritten_block_observer(observer);
     }
 
     ~BlockAllocator() {
@@ -912,7 +962,7 @@ public:
             }
 
             // update block with new hash
-            const auto timestamp = std::chrono::steady_clock::now();
+            const auto timestamp = next_block_timestamp();
             for (auto& block : result.blocks) {
                 block->set_hash(hash);
                 block->set_timestamp(timestamp);
@@ -935,6 +985,9 @@ public:
     BlocksPerLayer get_cached_block(size_t hash, std::map<uint64_t, BlocksPerLayer>& cached_blocks) {
         auto blocks_for_all_layers = m_overwriteable_blocks.get_block_to_restore(hash);
         if (!blocks_for_all_layers.empty()) {
+            GENAI_DEBUG("[KV_TRACE] prefix_restore hash=%zu source=overwriteable blocks=%zu",
+                       hash,
+                       blocks_for_all_layers.size());
             // use cached block from internal store
             return blocks_for_all_layers;
         }
@@ -946,6 +999,9 @@ public:
             for (auto& block_ptr : cached_blocks[hash]) {
                 block_ptr->increment();
             }
+            GENAI_DEBUG("[KV_TRACE] prefix_restore hash=%zu source=active blocks=%zu",
+                       hash,
+                       blocks_for_all_layers.size());
             return blocks_for_all_layers;
         }
         return {};
@@ -968,7 +1024,7 @@ public:
         m_overwriteable_blocks.m_blocks.erase(hash);
         for (const auto& block : blocks) {
             block->increment();
-            block->set_timestamp(std::chrono::steady_clock::now());
+            block->set_timestamp(next_block_timestamp());
         }
     }
 
@@ -1072,6 +1128,7 @@ private:
     std::map<uint64_t, LinearAttentionLiveState> m_linear_attention_live_states;
 
     mutable std::mutex m_cached_blocks_map_mutex;
+    IOverwrittenBlockObserver* m_link_observer = nullptr;
 public:
     struct PrefixRestorePlan {
         std::vector<size_t> block_content_lengths;
@@ -1464,6 +1521,17 @@ public:
                       leaked_tables,
                       static_cast<unsigned long long>(first_leaked_seq_id));
         }
+    }
+
+    /**
+     * @brief Sets the observer notified before cached block contents are overwritten. Pass nullptr to detach.
+     *
+     * The observer is invoked while this manager's cache lock is held.
+     */
+    void set_overwritten_block_observer(IOverwrittenBlockObserver* observer) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        m_allocator.set_overwritten_block_observer(observer);
+        m_link_observer = observer;
     }
 
     /**
@@ -2629,8 +2697,10 @@ public:
      * Frees specific blocks layer-wise from a given sequence.
      * @param seq_id Sequence identifier for the blocks to be freed from.
      * @param logical_block_index_sets_to_free Sets (one for each layer) of logical block indices to be freed from this sequence.
+     * @return The freed block sets, captured before any of them was released. The blocks are not pinned, so their
+     * contents stay valid only until the allocator hands them out again.
      */
-    void free_blocks_from_sequence(size_t seq_id, const std::vector<std::set<size_t>>& logical_block_index_sets_to_free) {
+    std::vector<BlocksPerLayer> free_blocks_from_sequence(size_t seq_id, const std::vector<std::set<size_t>>& logical_block_index_sets_to_free) {
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         std::vector<std::vector<size_t>> logical_block_indices_to_free(logical_block_index_sets_to_free.size());
         for (size_t i = 0; i < logical_block_index_sets_to_free.size(); i++) {
@@ -2647,12 +2717,14 @@ public:
         }
 
         if (logical_block_indices_to_free[0].empty()) {
-            return;
+            return {};
         }
 
         size_t num_blocks_to_free = logical_block_indices_to_free[0].size();
+        std::vector<BlocksPerLayer> captured_blocks;
+        captured_blocks.reserve(num_blocks_to_free);
 
-        // free blocks at the allocator level
+        // capture every block set before any of them is freed, so callers observe pre-free physical blocks
         for (size_t block_idx = 0; block_idx < num_blocks_to_free; block_idx++) {
             BlocksPerLayer per_layer_cache_blocks_to_free;
             per_layer_cache_blocks_to_free.reserve(presumed_num_layers);
@@ -2666,6 +2738,11 @@ public:
                 auto block = per_layer_block_table[logical_block_idx];
                 per_layer_cache_blocks_to_free.push_back(block);
             }
+            captured_blocks.push_back(std::move(per_layer_cache_blocks_to_free));
+        }
+
+        // free blocks at the allocator level
+        for (const auto& per_layer_cache_blocks_to_free : captured_blocks) {
             free_cached_blocks(per_layer_cache_blocks_to_free);
         }
 
@@ -2686,6 +2763,7 @@ public:
 
             per_layer_block_table = new_sequence_blocks;
         }
+        return captured_blocks;
     }
 
     /**
@@ -2939,6 +3017,7 @@ public:
                         m_prefix_hash_to_cached_blocks[hash] = last_blocks;
                         unregister_cached_hash(prev_hash);
                         register_cached_content_length(hash, content_length);
+                        note_prefix_link(sequence, content_length, hash);
                     }
                 }
             }
@@ -3009,6 +3088,8 @@ public:
         std::map<uint64_t, BlocksPerLayer> prepared_blocks;
         std::map<uint64_t, size_t> prepared_hash_lengths;
         std::map<size_t, size_t> prepared_length_counts;
+        // Blocks hashed when they were allocated are only complete once the forward pass has covered them.
+        std::vector<std::pair<uint64_t, BlocksPerLayer>> completed_published_blocks;
         for (size_t logical_block_idx = processed_before / m_block_size;
              logical_block_idx < processed_after / m_block_size; ++logical_block_idx) {
             if (logical_block_idx < logical_start) {
@@ -3027,10 +3108,18 @@ public:
                                 "Cache blocks across layers must share publication state");
                 completed_blocks.push_back(std::move(block));
             }
+            const size_t content_length = (logical_block_idx + 1) * m_block_size;
             if (completed_blocks[0]->has_published_hash()) {
+                // Only an offload observer wants these, and a stop-string trim can leave a block past the positions
+                // that get_hash() can identify.
+                if (m_link_observer != nullptr && content_length <= sequence->get_prefix_identity_length()) {
+                    const uint64_t published_hash = completed_blocks[0]->get_hash();
+                    if (published_hash == sequence->get_hash(content_length, m_block_size)) {
+                        completed_published_blocks.emplace_back(published_hash, std::move(completed_blocks));
+                    }
+                }
                 continue;
             }
-            const size_t content_length = (logical_block_idx + 1) * m_block_size;
             const uint64_t hash = sequence->get_hash(content_length, m_block_size);
             const auto content_length_it = m_cached_hash_to_content_length.find(hash);
             OPENVINO_ASSERT(content_length_it == m_cached_hash_to_content_length.end() ||
@@ -3048,6 +3137,7 @@ public:
             }
             const auto [prepared_it, inserted] = prepared_blocks.emplace(hash, std::move(completed_blocks));
             OPENVINO_ASSERT(inserted, "Crossed cache boundaries must have distinct prefix identities");
+            note_prefix_link(sequence, content_length, hash);
             if (content_length_it == m_cached_hash_to_content_length.end()) {
                 prepared_hash_lengths.emplace(prepared_it->first, content_length);
                 ++prepared_length_counts[content_length];
@@ -3059,6 +3149,9 @@ public:
                 block->set_hash(hash);
                 block->set_num_computed_tokens(CacheBlock::ALL_TOKENS_COMPUTED);
             }
+            if (m_link_observer != nullptr) {
+                m_link_observer->on_blocks_published(hash, blocks);
+            }
         }
         m_prefix_hash_to_cached_blocks.merge(prepared_blocks);
         for (const auto& [content_length, count] : prepared_length_counts) {
@@ -3069,6 +3162,11 @@ public:
         }
         m_cached_content_length_ref_counts.merge(prepared_length_counts);
         m_cached_hash_to_content_length.merge(prepared_hash_lengths);
+        if (m_link_observer != nullptr) {
+            for (const auto& [hash, blocks] : completed_published_blocks) {
+                m_link_observer->on_blocks_published(hash, blocks);
+            }
+        }
     }
 
     bool restore_cached_blocks(SequenceGroup::Ptr group) {
@@ -3116,6 +3214,227 @@ public:
 
         const std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         return restore_cached_blocks_unlocked(group, plan);
+    }
+
+    /**
+     * @brief Brings prompt prefix blocks back into the in-memory cache from an external source.
+     *
+     * Restored blocks are left unowned, so a subsequent prefix restore claims them the same way it claims
+     * blocks that never left memory. Stops at the first prompt block the source cannot supply, because a
+     * restore chain has to be contiguous to be usable. A manager that restores only the latest prefix block
+     * (linear attention) brings back just the newest block the source can supply, since each of its blocks holds
+     * the complete state at its position and does not depend on the earlier ones.
+     *
+     * @param max_content_len Longest prefix, in tokens, the caller can still use; blocks beyond it are not brought back.
+     * @param begin_device_phase Called after the store I/O and before the first block is written into the device cache.
+     * @param stats When given, receives how many tokens of the chain were already in the device cache and how many
+     * were brought back from the source.
+     * @return The number of blocks brought back into memory.
+     */
+    size_t warm_prefix_cache(SequenceGroup::Ptr group,
+                             IExternalPrefixSource& source,
+                             size_t max_content_len = std::numeric_limits<size_t>::max(),
+                             const DevicePhaseGuard& begin_device_phase = {},
+                             WarmupStats* stats = nullptr) {
+        if (stats != nullptr) {
+            *stats = WarmupStats{};
+        }
+        if (!m_enable_prefix_caching) {
+            return 0;
+        }
+
+        const auto sequences = group->get_not_finished_sequences();
+        if (sequences.size() != 1) {
+            return 0;
+        }
+        const auto& sequence = sequences[0];
+        const size_t chain_limit = std::min(group->get_prompt_len(), max_content_len);
+
+        // Ask the source about the whole chain at once, from block 0 in order, before reading anything: a store
+        // numbers the blocks by their place in this query. The walk below then only looks at the answer.
+        std::vector<size_t> chain_lengths;
+        for (size_t content_len = m_block_size; content_len <= chain_limit; content_len += m_block_size) {
+            chain_lengths.push_back(content_len);
+        }
+        std::vector<size_t> chain_hashes;
+        chain_hashes.reserve(chain_lengths.size());
+        for (const size_t content_len : chain_lengths) {
+            chain_hashes.push_back(sequence->get_hash(content_len, m_block_size));
+        }
+        // The source may be a slow plugin, so the probe and the prefetch run without the manager lock.
+        const std::vector<bool> probed = source.probe(chain_hashes);
+        OPENVINO_ASSERT(probed.size() == chain_hashes.size(), "A prefix probe must answer for every block of the chain");
+        std::set<size_t> available;
+        for (size_t i = 0; i < chain_hashes.size(); ++i) {
+            if (probed[i]) {
+                available.insert(chain_hashes[i]);
+            }
+        }
+
+        std::unique_lock<std::mutex> lock(m_cached_blocks_map_mutex);
+        std::vector<size_t> walk_lengths = chain_lengths;
+        if (m_restore_latest_prefix_block_only) {
+            walk_lengths.clear();
+            for (auto it = chain_lengths.rbegin(); it != chain_lengths.rend(); ++it) {
+                const auto hash = sequence->get_hash(*it, m_block_size);
+                if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks) || available.count(hash) != 0) {
+                    walk_lengths.push_back(*it);
+                    break;
+                }
+            }
+        }
+
+        size_t num_restored = 0;
+        // Hold every chain block until the walk is over. A warmed block keeps the timestamp it was created
+        // with, so releasing it immediately would make it the very next block the allocator overwrites.
+        std::vector<BlocksPerLayer> chain;
+        // The chain blocks that are still in the device cache. They are held from the moment the walk looks at them,
+        // since allocating a block for an earlier chain block would otherwise take one of them as its victim.
+        std::unordered_map<size_t, BlocksPerLayer> pinned;
+        // A round that throws (the source, or the device phase growing the cache) must not leave the chain pinned.
+        struct ChainRelease {
+            BlockManager& manager;
+            std::unique_lock<std::mutex>& lock;
+            std::vector<BlocksPerLayer>& chain;
+            std::unordered_map<size_t, BlocksPerLayer>& pinned;
+            ~ChainRelease() {
+                if (chain.empty() && pinned.empty()) {
+                    return;
+                }
+                try {
+                    if (!lock.owns_lock()) {
+                        lock.lock();
+                    }
+                    for (const auto& blocks : chain) {
+                        manager.free_cached_blocks(blocks);
+                    }
+                    for (const auto& [hash, blocks] : pinned) {
+                        manager.free_cached_blocks(blocks);
+                    }
+                } catch (...) {
+                }
+            }
+        } chain_release{*this, lock, chain, pinned};
+
+        // Blocks to read ahead for the walk, in chain order, so that they are read in one batch and not one by one.
+        const auto note_to_load = [&](std::vector<size_t>& to_load, size_t hash) {
+            if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
+                if (pinned.find(hash) == pinned.end()) {
+                    pinned.emplace(hash, m_allocator.get_cached_block(hash, m_prefix_hash_to_cached_blocks));
+                }
+                return;
+            }
+            if (available.count(hash) != 0 && m_allocator.can_allocate_blocks(to_load.size() + 1)) {
+                to_load.push_back(hash);
+            }
+        };
+
+        // @return false when the chain cannot be extended with the block ending at `content_len`.
+        const auto extend_chain = [&](size_t content_len) {
+            const size_t block_tokens = m_restore_latest_prefix_block_only ? content_len : m_block_size;
+            const auto hash = sequence->get_hash(content_len, m_block_size);
+            if (const auto held = pinned.find(hash); held != pinned.end()) {
+                chain.push_back(std::move(held->second));
+                pinned.erase(held);
+                if (stats != nullptr) {
+                    stats->device_hit_tokens += block_tokens;
+                }
+                return true;
+            }
+            if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
+                chain.push_back(m_allocator.get_cached_block(hash, m_prefix_hash_to_cached_blocks));
+                if (stats != nullptr) {
+                    stats->device_hit_tokens += block_tokens;
+                }
+                return true;
+            }
+            // A block evicted from the device while this walk allocates reaches the source after the probe above.
+            if ((available.find(hash) == available.end() && !source.contains(hash)) || !m_allocator.can_allocate_blocks(1)) {
+                return false;
+            }
+
+            auto blocks = allocate_cached_block(hash, content_len);
+            OPENVINO_ASSERT(!blocks.empty(), "Failed to allocate a block for prefix cache warm-up");
+            if (!source.load_into(hash, static_cast<size_t>(blocks[0]->get_index()))) {
+                // A partially filled block must never become visible under its hash.
+                m_prefix_hash_to_cached_blocks.erase(hash);
+                unregister_cached_hash(hash);
+                m_allocator.free_uncached(blocks);
+                return false;
+            }
+            // A recycled block keeps the computed-token count of its previous content; a restore stops at a block
+            // that isn't complete.
+            for (const CacheBlock::Ptr& block : blocks) {
+                block->set_num_computed_tokens(CacheBlock::ALL_TOKENS_COMPUTED);
+            }
+
+            chain.push_back(std::move(blocks));
+            ++num_restored;
+            if (stats != nullptr) {
+                stats->store_hit_tokens += block_tokens;
+            }
+            return true;
+        };
+
+        // The source reads ahead only so many blocks at once, so a long chain is walked in rounds. A round reads its
+        // batch with no lock held, writes it into the device cache and lets the source drop it, which keeps the memory
+        // bounded however long the chain is. The pipeline takes the execution lock before the manager lock, so the
+        // manager lock is given up before each round and the execution lock is taken before it is taken again.
+        const size_t batch_limit = std::max<size_t>(1, source.max_prefetch_blocks());
+        size_t next = 0;
+        bool chain_ended = false;
+        while (next < walk_lengths.size() && !chain_ended) {
+            std::vector<size_t> to_load;
+            size_t batch_end = next;
+            while (batch_end < walk_lengths.size() && to_load.size() < batch_limit) {
+                const auto hash = sequence->get_hash(walk_lengths[batch_end], m_block_size);
+                if (!m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks) && available.count(hash) == 0) {
+                    chain_ended = true;
+                    break;
+                }
+                note_to_load(to_load, hash);
+                ++batch_end;
+            }
+
+            lock.unlock();
+            struct PrefetchRelease {
+                IExternalPrefixSource& source;
+                ~PrefetchRelease() {
+                    source.release_prefetched();
+                }
+            } prefetch_release{source};
+            if (!to_load.empty()) {
+                source.prefetch(to_load);
+            }
+            std::unique_lock<std::recursive_mutex> device_phase;
+            if (begin_device_phase) {
+                device_phase = begin_device_phase();
+            }
+            lock.lock();
+
+            for (size_t i = next; i < batch_end; ++i) {
+                if (!extend_chain(walk_lengths[i])) {
+                    chain_ended = true;
+                    break;
+                }
+            }
+            next = batch_end;
+        }
+
+        // Drop ownership so that the regular restore path can claim the chain by hash.
+        for (const auto& blocks : chain) {
+            free_cached_blocks(blocks);
+        }
+        chain.clear();
+        for (const auto& [hash, blocks] : pinned) {
+            free_cached_blocks(blocks);
+        }
+        pinned.clear();
+
+        GENAI_INFO("[KV_TRACE] prefix_warm_from_disk seq=%llu blocks=%zu",
+                   static_cast<unsigned long long>(sequence->get_id()),
+                   num_restored);
+        return num_restored;
     }
 
     void clear() {
@@ -3181,7 +3500,7 @@ private:
             auto blocks = m_allocator.get_cached_block(sequence->get_hash(content_len, m_block_size),
                                                        m_prefix_hash_to_cached_blocks);
             OPENVINO_ASSERT(!blocks.empty(), "Prefix restore plan became unavailable for token position ", content_len);
-            const auto timestamp = std::chrono::steady_clock::now();
+            const auto timestamp = next_block_timestamp();
             for (size_t layer_idx = 0; layer_idx < block_table.size(); layer_idx++) {
                 auto& block = blocks[layer_idx];
                 block->set_timestamp(timestamp);
@@ -3318,6 +3637,18 @@ private:
         }
         m_cached_hash_to_content_length[hash] = content_length;
         ++m_cached_content_length_ref_counts[content_length];
+    }
+
+    /// Reports where the block ending at `content_length` sits in the sequence's chain (see on_prefix_link).
+    void note_prefix_link(const Sequence::Ptr& sequence, size_t content_length, uint64_t hash) {
+        if (m_link_observer == nullptr) {
+            return;
+        }
+        const size_t parent_length = (content_length - 1) / m_block_size * m_block_size;
+        const bool has_parent = parent_length > 0;
+        m_link_observer->on_prefix_link(hash,
+                                        has_parent ? sequence->get_hash(parent_length, m_block_size) : 0,
+                                        has_parent);
     }
 
     void unregister_cached_hash(uint64_t hash) {
@@ -3720,6 +4051,12 @@ private:
         OPENVINO_ASSERT(num_blocks > 0 && can_allocate_blocks(num_blocks));
 
         auto sequence_id = sequence->get_id();
+        GENAI_DEBUG("[KV_TRACE] logical_allocate seq=%llu blocks=%zu prompt=%zu prefix=%s free_before=%zu",
+                   static_cast<unsigned long long>(sequence_id),
+                   num_blocks,
+                   prompt_size,
+                   m_enable_prefix_caching ? "true" : "false",
+                   num_free_blocks());
         if (m_block_table.find(sequence_id) == m_block_table.end()) {
             m_block_table[sequence_id].resize(m_num_layers);
         }
@@ -3786,6 +4123,7 @@ private:
                     m_prefix_hash_to_cached_blocks[hash] = last_blocks_vec;
                     unregister_cached_hash(prev_hash);
                     register_cached_content_length(hash, content_length);
+                    note_prefix_link(sequence, content_length, hash);
                 }
             }
             for (size_t i = 0; i < num_blocks; ++i) {
@@ -3795,6 +4133,7 @@ private:
                 }
                 auto hash = sequence->get_hash(num_hashed_tokens, m_block_size);
                 auto blocks_for_all_layers = allocate_cached_block(hash, num_hashed_tokens);
+                note_prefix_link(sequence, num_hashed_tokens, hash);
                 for (size_t layer_idx = 0; layer_idx < blocks_for_all_layers.size(); layer_idx++) {
                     // The block is registered before the forward pass writes it; mark_computed_tokens() records
                     // the computed part. Linear-attention rows keep their own checkpoint validity rules.
@@ -3816,6 +4155,10 @@ private:
                 set_empty_linear_attention_live_state(sequence_id, live_rows);
             }
         }
+        GENAI_DEBUG("[KV_TRACE] logical_allocate_done seq=%llu table_blocks=%zu free_after=%zu",
+                   static_cast<unsigned long long>(sequence_id),
+                   m_block_table[sequence_id][0].size(),
+                   num_free_blocks());
     }
 };
 
