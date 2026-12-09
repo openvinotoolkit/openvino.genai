@@ -105,22 +105,16 @@ proves nothing.
 
 ### model-checker on a native export
 
-Use the work directory `.model_enabler/<model_type>/model_checker` and an environment with the exporter's
-`TRANSFORMERS_VERSION`: the HF reference runs with the installed transformers.
+Run **model-checker** in an environment with the exporter's `TRANSFORMERS_VERSION`: the HF reference runs with the
+installed transformers, and the script warns when they differ. Its default exporter is genai-cli, so it checks the IR
+your exporter produces. For a model with a native exporter it skips `llm_bench_optimum` and `wwb_optimum_target_eval`,
+because optimum-intel cannot load those IRs.
 
-`check_model.py` is `.github/skills/model-checker/scripts/check_model.py`, run from the repository root.
-
-- **Hub id**: `genai-cli export -m <hub id> --task <task> --weight-format fp32 <work-dir>/model_ir`, then
-  `check_model.py --model-id <hub id> --task <task> --skip-export --work-dir <work-dir>`.
-- **Local checkpoint**: `check_model.py` treats an existing directory as an IR and would use it as its own HF
-  reference. Create the ground truth first (the only direct `wwb` call this skill needs):
-  ```
-  wwb --base-model <checkpoint> --gt-data <work-dir>/wwb/gt.csv --model-type <type> --num-samples 4 --hf --torch-dtype fp32
-  check_model.py --model-id <exported dir> --task <task> --skip-wwb-ground-truth --work-dir <work-dir>
-  ```
-  A path shaped like `org/model` must be passed as `./org/model` or as an absolute path.
-- The optimum-intel steps of `check_model.py` (`llm_bench_optimum`, `wwb_optimum_target_eval`) cannot pass for a
-  genai-cli-only model and make the exit code non-zero. Judge `llm_bench_genai` and `wwb_genai_target_eval` by their logs.
+- Use a fresh work directory, so no IR of an earlier optimum-cli export is mixed in:
+  `.model_enabler/<model_type>/model_checker_genai_cli`.
+- A local directory without OpenVINO IRs is a checkpoint: the script exports it and uses it as the HF reference. An IR
+  directory needs `--hf-model <checkpoint>` for the ground truth. Pass a path shaped like `org/model` as `./org/model`.
+- Add `--trust-remote-code` only for an exporter with `REQUIRES_REMOTE_CODE = True`, and only once the user agreed.
 - Tasks the script does not support: see [tasks.md](tasks.md). Compare with the reference pipeline per submodel and
   end to end.
 
