@@ -8,6 +8,7 @@
 #include <variant>
 #include <string>
 #include <sstream>
+#include <vector>
 
 #include "openvino/runtime/compiled_model.hpp"
 #include "openvino/runtime/infer_request.hpp"
@@ -607,8 +608,15 @@ struct OPENVINO_GENAI_EXPORTS ReasoningConfig {
  * @param include_stop_str_in_output if set to true stop string that matched generation will be included in generation output (default: false)
  * @param stop_token_ids A set of tokens that will cause pipeline to stop generating further tokens.
  * @param echo if set to true, output will include user prompt (default: false).
- * @param logprobs number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
- *                 Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
+ * @param logprobs if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
+ *                 Any logprobs > 1 is treated as logprobs == 1. The log-probabilities of other tokens are requested with top_logprobs and logprob_token_ids. (default: 0).
+ * @param top_logprobs the number of most likely tokens whose log-probabilities are returned for each generated token in the top_logprobs result field.
+ *                 A value greater than or equal to the vocabulary size returns the whole vocabulary. (default: 0).
+ * @param logprob_token_ids token ids whose log-probabilities are returned for each generated token in the token_id_logprobs result field. (default: empty).
+ *                 top_logprobs and logprob_token_ids values are computed from the model output over the whole vocabulary, before penalties, temperature,
+ *                 top_k, top_p and structured output constraints are applied. They don't depend on logprobs and can be set together.
+ *                 Only generate() calls that return token ids and GenerationHandle return them, calls that return text throw.
+ *                 They are supported for greedy and multinomial decoding, without echo and assisting generation.
  *
  * @param repetition_penalty the parameter for repetition penalty. 1.0 means no penalty.
  * @param presence_penalty reduces absolute log prob if the token was generated at least once.
@@ -696,6 +704,8 @@ public:
     size_t min_new_tokens = 0;
     bool echo = false;
     size_t logprobs = 0;
+    size_t top_logprobs = 0;
+    std::vector<int64_t> logprob_token_ids;
 
     // EOS special token
     int64_t eos_token_id = -1;

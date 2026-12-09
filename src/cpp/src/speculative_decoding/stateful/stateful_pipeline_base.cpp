@@ -46,6 +46,9 @@ GenerationConfig StatefulSpeculativePipelineBase::resolve_generation_config(
     }
 
     config.validate();
+    // validate() can't check it: the pipeline sets num_assistant_tokens of the config later.
+    OPENVINO_ASSERT(!utils::requests_token_logprobs(config),
+                    "'top_logprobs' and 'logprob_token_ids' are not supported with assisting generation");
     return config;
 }
 

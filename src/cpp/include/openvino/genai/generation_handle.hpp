@@ -32,6 +32,13 @@ enum class GenerationFinishReason {
     TOOL_CALL = 3 // Generation stop invoked by tool calling parser
 };
 
+/// @brief Log-probabilities GenerationConfig::top_logprobs requests for one generated token.
+struct TokenLogprobs {
+    /// Token ids, the most likely first. Empty if logprobs covers the whole vocabulary: logprobs[i] then belongs to token id i.
+    std::vector<int64_t> token_ids;
+    std::vector<float> logprobs;
+};
+
 struct EncodedGenerationResult {
     // request ID - obsolete when handle API is approved as handle will connect results with prompts.
     uint64_t m_request_id;
@@ -63,6 +70,13 @@ struct EncodedGenerationResult {
     // Full prompt + generated token IDs (needed for talker input construction).
     // Outer vector: per return sequence, aligned with m_intermediate_hidden_states.
     std::vector<std::vector<int64_t>> m_full_token_ids;
+
+    // GenerationConfig::top_logprobs results: m_top_logprobs[i][j] belongs to m_generation_ids[i][j].
+    std::vector<std::vector<TokenLogprobs>> m_top_logprobs;
+
+    // GenerationConfig::logprob_token_ids results: m_token_id_logprobs[i][j][k] is the log-probability
+    // of logprob_token_ids[k] at the position of m_generation_ids[i][j].
+    std::vector<std::vector<std::vector<float>>> m_token_id_logprobs;
 };
 
 struct GenerationResult {
@@ -97,6 +111,11 @@ struct GenerationOutput {
     GenerationFinishReason finish_reason = GenerationFinishReason::NONE;
     // Per-token hidden states collected for Qwen3-Omni speech generation. Preview API: subject to change.
     std::vector<ov::Tensor> intermediate_hidden_states;
+    // GenerationConfig::top_logprobs results: top_logprobs[i] belongs to generated_ids[i].
+    std::vector<TokenLogprobs> top_logprobs;
+    // GenerationConfig::logprob_token_ids results: token_id_logprobs[i][k] is the log-probability of
+    // logprob_token_ids[k] at the position of generated_ids[i].
+    std::vector<std::vector<float>> token_id_logprobs;
 };
 
 using GenerationOutputs = std::unordered_map<uint64_t, GenerationOutput>;

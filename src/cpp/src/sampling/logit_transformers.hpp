@@ -31,7 +31,7 @@ struct Logits {
     // SamplingDistribution owns the max scan and the expf().
     bool m_defer_expf = false;
 
-    // Set by FullVocabLogSumExpTransform when logprobs > 0 for multinomial sampling.
+    // Set when logprobs > 0 by FullVocabLogSumExpTransform, or before it by get_position_logprobs() of the sampler.
     // Holds log(Σ exp(raw_logit_i)) over ALL N vocabulary tokens computed from the original
     // model output, before any penalty, filter, or temperature transform.
     //
@@ -99,6 +99,11 @@ public:
     virtual void accept_tokens(const TokenIds& input_ids) = 0;
 };
 
+// Ties are ordered by index, so the order does not depend on the sort implementation.
+inline bool is_more_likely(const Token& lhs, const Token& rhs) {
+    return lhs.m_log_prob > rhs.m_log_prob || (lhs.m_log_prob == rhs.m_log_prob && lhs.m_index < rhs.m_index);
+}
+
 
 // The nucleus is the shortest prefix of the tokens sorted by descending probability whose mass exceeds top_p, or every
 // token if no prefix does. The tokens with p >= threshold form a prefix of the same order, so once their mass exceeds
@@ -144,10 +149,7 @@ public:
                         selected.push_back(logits.m_vector[i]);
             }
             // Ties are ordered by index, so the nucleus and the sampled token do not depend on the sort implementation.
-            std::sort(selected.begin(), selected.end(), [](const Token& lhs, const Token& rhs) {
-                return lhs.m_log_prob > rhs.m_log_prob ||
-                       (lhs.m_log_prob == rhs.m_log_prob && lhs.m_index < rhs.m_index);
-            });
+            std::sort(selected.begin(), selected.end(), is_more_likely);
             float sum = 0.0f;
             for (size_t i = 0; i < selected.size(); ++i) {
                 sum += selected[i].m_log_prob;
@@ -312,6 +314,15 @@ protected:
     size_t m_top_k = 0;
 };
 
+// log(Σ exp(logit_i)) of the model output of one position.
+inline float log_sum_exp(const float* logits, size_t size) {
+    const float max_logit = *std::max_element(logits, logits + size);
+    float sum = 0.0f;
+    for (size_t i = 0; i < size; ++i)
+        sum += exp_flush_tail(logits[i] - max_logit);
+    return logf(sum) + max_logit;
+}
+
 // Computes log(Σ exp(raw_logit_i)) over the full vocabulary and stores it in
 // Logits::m_full_vocab_log_sum_exp.  Must run first, before m_data is modified or m_vector
 // is created, so it captures the original model logits.
@@ -328,11 +339,10 @@ public:
     void apply(Logits& logits) override {
         OPENVINO_ASSERT(!logits.is_vector_initialized(),
             "FullVocabLogSumExpTransform must run before any transform that modifies m_data or creates m_vector");
-        const float max_logit = *std::max_element(logits.m_data, logits.m_data + logits.m_size);
-        float sum = 0.0f;
-        for (size_t i = 0; i < logits.m_size; ++i)
-            sum += exp_flush_tail(logits.m_data[i] - max_logit);
-        logits.m_full_vocab_log_sum_exp = logf(sum) + max_logit;
+        // The sampler has already computed it if it also returns top_logprobs or logprob_token_ids results.
+        if (std::isnan(logits.m_full_vocab_log_sum_exp)) {
+            logits.m_full_vocab_log_sum_exp = log_sum_exp(logits.m_data, logits.m_size);
+        }
     }
 };
 

@@ -20,6 +20,7 @@ from .py_openvino_genai import (
     get_version,
     StreamingStatus,
     TextStreamer,
+    TokenLogprobs,
     TextParserStreamer,
 )
 

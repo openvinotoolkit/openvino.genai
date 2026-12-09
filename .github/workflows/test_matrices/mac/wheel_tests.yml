@@ -92,7 +92,7 @@
 
 # Only supported on X64 or ARM with SVE support
 # - name: API tests
-#   cmd: tests/python_tests/test_continuous_batching.py tests/python_tests/test_generation_config.py tests/python_tests/test_sampling.py tests/python_tests/test_text_streamer.py
+#   cmd: tests/python_tests/test_continuous_batching.py tests/python_tests/test_generation_config.py tests/python_tests/test_sampling.py tests/python_tests/test_logprobs.py tests/python_tests/test_text_streamer.py
 #   timeout: 60
 #   components:
 #     - continuous_batching
