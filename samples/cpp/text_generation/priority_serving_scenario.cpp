@@ -25,8 +25,8 @@
 // tools/continuous_batching/priority_trace/visualize_scheduler_trace.py.
 //
 // Set PRIORITY_SERVING_OFFLOAD_DIR=<dir> to run each run again with KV cache offload (SchedulerConfig::cache_offload)
-// into an empty 1 GB store under <dir>, named "<run>+offload" and traced after the runs above. Runs with prefix
-// sharing have no offload variant. Every run then starts after a pause, so the paired runs see the same CPU state.
+// into an empty 1 GB store under <dir>, named "<run>+offload" and traced after the runs above. Every run then starts
+// after a pause, so the paired runs see the same CPU state.
 // Set PRIORITY_SERVING_NUM_KV_BLOCKS=<n> to size the KV cache in blocks instead of the workload's default.
 
 #include <algorithm>
@@ -361,19 +361,16 @@ int main(int argc, char* argv[]) try {
         runs.push_back({"priority+share", priority_config, true});
         runs.push_back({"share", std::nullopt, true});
     }
-    // Each run again with KV cache offload, into a store under this directory. Prefix sharing is not supported
-    // together with offload yet, so its runs have no offload variant.
+    // Each run again with KV cache offload, into a store under this directory.
     std::optional<std::filesystem::path> offload_root;
     if (const char* offload_dir = std::getenv("PRIORITY_SERVING_OFFLOAD_DIR"); offload_dir && offload_dir[0] != '\0') {
         offload_root = offload_dir;
         const size_t num_base_runs = runs.size();
         for (size_t i = 0; i < num_base_runs; ++i) {
-            if (!runs[i].share_in_flight_prefix) {
-                RunSpec offload_run = runs[i];
-                offload_run.name += "+offload";
-                offload_run.cache_offload = true;
-                runs.push_back(offload_run);
-            }
+            RunSpec offload_run = runs[i];
+            offload_run.name += "+offload";
+            offload_run.cache_offload = true;
+            runs.push_back(offload_run);
         }
     }
     std::cout << std::fixed << std::setprecision(1);
