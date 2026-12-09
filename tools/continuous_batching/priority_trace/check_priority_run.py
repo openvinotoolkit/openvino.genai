@@ -39,8 +39,10 @@ def rebuild_points(steps):
     previous_state = {}
     for step in steps:
         for record in step["requests"]:
-            lost = record["state"] in ("preempted", "recompute")
-            if lost and previous_state.get(record["id"]) not in ("preempted", "recompute"):
+            # "store_read_wait": a released request reading its prefix back from the KV cache offload store.
+            lost_states = ("preempted", "store_read_wait", "recompute")
+            lost = record["state"] in lost_states
+            if lost and previous_state.get(record["id"]) not in lost_states:
                 points.setdefault(record["id"], []).append(record["generated"])
             previous_state[record["id"]] = record["state"]
     return points

@@ -68,6 +68,7 @@ STATES = {
     "throttled": ("held back for higher priority", "#f2c14e"),
     "in_flight_prefix_wait": ("waiting for in-flight prefix", "#9467bd"),
     "preempted": ("evicted: KV cache released", "#d62728"),
+    "store_read_wait": ("reading evicted KV back from store", "#17becf"),
     "recompute": ("rebuilding evicted KV cache", "#ff7f0e"),
 }
 PRIORITY_COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd", "#8c564b"]

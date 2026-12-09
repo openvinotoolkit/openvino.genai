@@ -11,6 +11,7 @@
 #include "continuous_batching/cache/cache_orchestrator.hpp"
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/kv_cache_disk_layout.hpp"
+#include "continuous_batching/preempted_request_restorer.hpp"
 #include "helper.hpp"
 #include "utils.hpp"
 
@@ -128,6 +129,71 @@ TEST(TestCacheManager, device_only_restore_does_not_read_the_offload_store) {
 
         orchestrator->restore_cached_blocks(reader);
         EXPECT_GT(reader->get_num_processed_tokens(), 0);
+        orchestrator->free_sequence(reader->get_running_sequences().front()->get_id());
+    }
+    std::filesystem::remove_all(kv_cache_dir);
+}
+
+TEST(TestCacheManager, released_request_reads_its_overwritten_prefix_from_the_offload_store_before_it_resumes) {
+    ov::Core core;
+    ov::InferRequest request = core.compile_model(get_dummy_model(core, 2), "CPU").create_infer_request();
+    const std::filesystem::path kv_cache_dir =
+        std::filesystem::temp_directory_path() /
+        ("genai_resume_store_read_" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
+    std::filesystem::create_directories(kv_cache_dir);
+
+    SchedulerConfig config;
+    config.num_kv_blocks = 3;
+    config.enable_prefix_caching = true;
+    config.cache_offload = CacheOffloadConfig{};
+    config.cache_offload->ssd_cache_capacity_gb = 1.0 / 1024;
+    config.cache_offload->kv_cache_dir = kv_cache_dir.string();
+    {
+        auto orchestrator = CacheOrchestrator::create(request, config, [](const std::string&, size_t) {
+            return std::numeric_limits<size_t>::max();
+        });
+        orchestrator->allocate_cache_if_needed();
+        const size_t prompt_len = orchestrator->get_block_size(CacheType::KV_CACHE) * 3;
+        const auto make_group = [&](uint64_t id, int64_t token) {
+            std::vector<int64_t> tokens(prompt_len, token);
+            return std::make_shared<SequenceGroup>(id,
+                                                   ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                                   utils::get_greedy_config());
+        };
+        const auto compute_and_release = [&](const SequenceGroup::Ptr& group) {
+            const auto sequence = group->get_running_sequences().front();
+            group->schedule_tokens(prompt_len);
+            orchestrator->allocate_tokens(sequence, group, prompt_len, prompt_len);
+            orchestrator->mark_computed_tokens(sequence, 0, prompt_len);
+            orchestrator->publish_completed_blocks(sequence, 0, prompt_len);
+            orchestrator->free_sequence(sequence->get_id());
+            group->clear_scheduled_tokens();
+        };
+
+        // Released by priority scheduling after it computed its prompt.
+        const auto released = make_group(0, 10);
+        compute_and_release(released);
+        PreemptedRequestRestorer restorer;
+        restorer.on_full_preemption(released, prompt_len);
+        // Takes every device block, so the released request's blocks are overwritten and go to the store.
+        compute_and_release(make_group(1, 20));
+
+        // The step hands the request out instead of restoring it, once, and it waits.
+        restorer.restore(released, *orchestrator, /*read_store=*/true);
+        restorer.restore(released, *orchestrator, /*read_store=*/true);
+        EXPECT_EQ(released->get_num_processed_tokens(), 0);
+        EXPECT_TRUE(restorer.is_reading_store(released));
+        const auto reads = restorer.take_store_reads();
+        ASSERT_EQ(reads.size(), 1);
+        EXPECT_EQ(reads.front().first, released);
+        EXPECT_EQ(reads.front().second, prompt_len);
+        EXPECT_TRUE(restorer.take_store_reads().empty());
+
+        orchestrator->warm_prefix(released, reads.front().second);
+        restorer.complete_store_read(released, *orchestrator);
+        EXPECT_FALSE(restorer.is_reading_store(released));
+        EXPECT_GT(released->get_num_processed_tokens(), 0);
+        orchestrator->free_sequence(released->get_running_sequences().front()->get_id());
     }
     std::filesystem::remove_all(kv_cache_dir);
 }

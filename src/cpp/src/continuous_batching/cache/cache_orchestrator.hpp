@@ -595,6 +595,34 @@ public:
         }
     }
 
+    /**
+     * Reads the prefix of @p sequence_group up to @p max_processed_tokens that is in the offload store back into the
+     * device prefix cache (SchedulerConfig::cache_offload), without restoring it to the group: a restore from device
+     * memory that follows takes it. Reads the store with no lock held, then writes the device cache under the
+     * execution lock, so it runs off a pipeline step; a cache without offload does nothing.
+     * @return How many tokens the KV and the linear-attention caches already held and how many were read back.
+     */
+    CacheOffloadCoordinator::WarmupReport warm_prefix(const SequenceGroup::Ptr& sequence_group,
+                                                      size_t max_processed_tokens) {
+        if (!m_offload->enabled()) {
+            return {};
+        }
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        const auto la_it = m_block_managers.find(CacheType::LINEAR_ATTENTION_CACHE);
+        // Warming writes into physical blocks, which a pipeline that has not scheduled anything yet has not
+        // allocated. Allocating rebinds the cache tensors, so it must not overlap a step of the pipeline.
+        const DevicePhaseGuard begin_device_phase = [this] {
+            auto execution_lock = lock_execution();
+            allocate_cache_if_needed();
+            return execution_lock;
+        };
+        return m_offload->warm(kv_it != m_block_managers.end() ? kv_it->second.get() : nullptr,
+                               la_it != m_block_managers.end() ? la_it->second.get() : nullptr,
+                               sequence_group,
+                               max_processed_tokens,
+                               begin_device_phase);
+    }
+
 private:
     /// Restores the cached prefix of @p sequence_group. @p found and @p reused_tokens tell what the warm-up found and
     /// the prefix length that was finally restored; the latter stays 0 when the restore did not happen.
@@ -615,18 +643,7 @@ private:
 
         // Refill the in-memory prefix cache from disk first, so the restore below sees those blocks as cached.
         if (use_store) {
-            // Warming writes into physical blocks, which a pipeline that has not scheduled anything yet has not
-            // allocated. Allocating rebinds the cache tensors, so it must not overlap a step of the pipeline.
-            const DevicePhaseGuard begin_device_phase = [this] {
-                auto execution_lock = lock_execution();
-                allocate_cache_if_needed();
-                return execution_lock;
-            };
-            found = m_offload->warm(kv_it != m_block_managers.end() ? kv_it->second.get() : nullptr,
-                                    la_it != m_block_managers.end() ? la_it->second.get() : nullptr,
-                                    sequence_group,
-                                    max_processed_tokens,
-                                    begin_device_phase);
+            found = warm_prefix(sequence_group, max_processed_tokens);
         }
 
         if (kv_it != m_block_managers.end() && la_it != m_block_managers.end()) {

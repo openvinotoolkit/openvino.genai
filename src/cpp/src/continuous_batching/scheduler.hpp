@@ -76,6 +76,8 @@ private:
     std::unique_ptr<SchedulingPolicy> m_policy;
     // Set when priority scheduling and prefix caching are enabled.
     std::optional<PreemptedRequestRestorer> m_preempted_request_restorer;
+    // Set by enable_store_reads_for_resumed_requests().
+    bool m_read_resumed_prefixes_from_store = false;
     // Set when SchedulerConfig::share_in_flight_prefix is enabled.
     std::optional<InFlightPrefixSharing> m_in_flight_prefix_sharing;
     std::map<uint64_t, size_t> m_expected_num_scheduled_tokens;
@@ -379,7 +381,9 @@ public:
                 if (m_preempted_request_restorer) {
                     for (const SequenceGroup::Ptr& sequence_group : sequence_groups) {
                         if (request_class.contains(sequence_group) && !sequence_group->has_finished()) {
-                            m_preempted_request_restorer->restore(sequence_group, *m_cache_orchestrator);
+                            m_preempted_request_restorer->restore(sequence_group,
+                                                                  *m_cache_orchestrator,
+                                                                  m_read_resumed_prefixes_from_store);
                         }
                     }
                 }
@@ -435,6 +439,38 @@ public:
     /// (SchedulerConfig::share_in_flight_prefix).
     bool waits_for_in_flight_prefix(const SequenceGroup::CPtr& sequence_group) const {
         return m_in_flight_prefix_sharing && m_in_flight_prefix_sharing->is_waiting(sequence_group);
+    }
+
+    /**
+     * Lets a released request (priority scheduling) read its prefix from the KV cache offload store before it
+     * resumes: schedule() hands it out through take_store_reads() instead of restoring it, and doesn't schedule it
+     * until complete_store_read(). The caller must read every request it is handed and complete it.
+     */
+    void enable_store_reads_for_resumed_requests() {
+        m_read_resumed_prefixes_from_store = m_preempted_request_restorer.has_value() && m_config.cache_offload.has_value();
+    }
+
+    /// @return The released requests to read from the offload store before they resume, with the tokens each had
+    /// processed; see enable_store_reads_for_resumed_requests().
+    std::vector<std::pair<SequenceGroup::Ptr, size_t>> take_store_reads() {
+        return m_preempted_request_restorer ? m_preempted_request_restorer->take_store_reads()
+                                            : std::vector<std::pair<SequenceGroup::Ptr, size_t>>{};
+    }
+
+    /// @return Whether @p sequence_group waits for its prefix to be read from the offload store before it resumes.
+    bool waits_for_store_read(const SequenceGroup::CPtr& sequence_group) const {
+        return m_preempted_request_restorer && m_preempted_request_restorer->is_reading_store(sequence_group);
+    }
+
+    /// Reads the prefix of @p sequence_group that is in the offload store back into device memory; see
+    /// CacheOrchestrator::warm_prefix(). Runs off a step.
+    void warm_prefix(const SequenceGroup::Ptr& sequence_group, size_t max_processed_tokens) {
+        m_cache_orchestrator->warm_prefix(sequence_group, max_processed_tokens);
+    }
+
+    /// Restores a request that take_store_reads() returned, after its prefix was read back; under the execution lock.
+    void complete_store_read(const SequenceGroup::Ptr& sequence_group) {
+        m_preempted_request_restorer->complete_store_read(sequence_group, *m_cache_orchestrator);
     }
 
     /**
@@ -829,7 +865,7 @@ private:
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && pass.request_class.contains(sequence_group) &&
-                !waits_for_in_flight_prefix(sequence_group)) {
+                !waits_for_in_flight_prefix(sequence_group) && !waits_for_store_read(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);
@@ -1056,7 +1092,7 @@ private:
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             const bool recompute_evicted_sequences = sequence_group->get_num_processed_tokens() == 0 && !m_can_use_partial_preemption;
             if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() && request_class.contains(sequence_group) &&
-                !waits_for_in_flight_prefix(sequence_group)) {
+                !waits_for_in_flight_prefix(sequence_group) && !waits_for_store_read(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);

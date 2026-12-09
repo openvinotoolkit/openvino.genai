@@ -184,6 +184,9 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::ContinuousBatchingImpl(
 }
 
 ContinuousBatchingPipeline::ContinuousBatchingImpl::~ContinuousBatchingImpl() {
+    // Its jobs use the scheduler and the requests, so it stops before anything else goes.
+    m_prefix_fetch_worker.reset();
+
     // manually release all blocks, which can re-initialize OpenVINO plugins during destruction
     if (m_model_runner) {
         try {
@@ -427,6 +430,14 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         });
     }
 
+    // Restores that read the offload store run on the worker, off the thread that adds a request and off the steps.
+    // Speculative decoding restores the prefixes of its two models together when it adds a request, so it keeps
+    // restoring there.
+    if (normalized_config.cache_offload.has_value() && !is_speculative_decoding_component()) {
+        m_prefix_fetch_worker = std::make_unique<PrefixFetchWorker>();
+        m_scheduler->enable_store_reads_for_resumed_requests();
+    }
+
     if (m_scheduler->linear_attention_checkpoints_need_prompt_ids()) {
         m_scheduler->set_linear_attention_generation_prompt(get_generation_prompt_tokens(m_tokenizer));
     }
@@ -552,6 +563,14 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
     }
+    const auto handle =
+        std::make_shared<GenerationHandleImpl>(sequence_group->get_generation_stream(), sampling_params_copy);
+    if (m_prefix_fetch_worker) {
+        m_prefix_fetch_worker->submit(sampling_params_copy.priority, [this, sequence_group] {
+            _restore_prefix_and_queue(sequence_group);
+        });
+        return handle;
+    }
     // Restoring may read from a slow store, and step() waits for the awaiting-requests lock, so it runs outside it.
     initialize_prefix_cache(sequence_group);
     sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
@@ -561,7 +580,43 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
         m_awaiting_requests.push_back(sequence_group);
     }
 
-    return std::make_shared<GenerationHandleImpl>(sequence_group->get_generation_stream(), sampling_params_copy);
+    return handle;
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_restore_prefix_and_queue(
+    const SequenceGroup::Ptr& sequence_group) noexcept {
+    std::exception_ptr error;
+    try {
+        initialize_prefix_cache(sequence_group);
+        sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
+    } catch (...) {
+        error = std::current_exception();
+    }
+    {
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        // _fail_pipeline() fails and releases the queued requests, and only on the first failure.
+        m_awaiting_requests.push_back(sequence_group);
+        if (m_failure) {
+            sequence_group->fail_generation(m_failure);
+            return;
+        }
+    }
+    if (error) {
+        _fail_pipeline(error);
+    }
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_read_resumed_prefix(const SequenceGroup::Ptr& sequence_group,
+                                                                             size_t max_processed_tokens) noexcept {
+    try {
+        m_scheduler->warm_prefix(sequence_group, max_processed_tokens);
+        // The blocks just read back are the first ones the cache overwrites, so the request takes them before a step
+        // can run.
+        const std::lock_guard<std::recursive_mutex> execution_lock{m_execution_mutex};
+        m_scheduler->complete_store_read(sequence_group);
+    } catch (...) {
+        _fail_pipeline(std::current_exception());
+    }
 }
 
 GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request(
@@ -592,7 +647,8 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
 bool ContinuousBatchingPipeline::ContinuousBatchingImpl::has_non_finished_requests() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     _throw_if_failed();
-    return !m_awaiting_requests.empty() || !m_requests.empty();
+    return !m_awaiting_requests.empty() || !m_requests.empty() ||
+           (m_prefix_fetch_worker && m_prefix_fetch_worker->num_pending() > 0);
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::discard_awaiting_request(uint64_t request_id) {
@@ -864,9 +920,16 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_commit_linear_attentio
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::step() {
+    bool nothing_to_run = false;
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
+        nothing_to_run = m_awaiting_requests.empty() && m_requests.empty();
+    }
+    // The only requests are still having their prefix read from the store: wait for one instead of running empty
+    // steps. Outside the execution lock, which the read needs.
+    if (nothing_to_run && m_prefix_fetch_worker) {
+        m_prefix_fetch_worker->wait_for_progress(std::chrono::milliseconds(10));
     }
 
     const std::lock_guard<std::recursive_mutex> execution_lock{m_execution_mutex};
@@ -895,6 +958,15 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         scheduling_timer.start();
         scheduler_output = m_scheduler->schedule(m_requests);
         scheduling_timer.end();
+
+        if (m_prefix_fetch_worker) {
+            for (const auto& [sequence_group, max_processed_tokens] : m_scheduler->take_store_reads()) {
+                m_prefix_fetch_worker->submit(sequence_group->get_sampling_parameters().priority,
+                                              [this, sequence_group = sequence_group, max_processed_tokens = max_processed_tokens] {
+                                                  _read_resumed_prefix(sequence_group, max_processed_tokens);
+                                              });
+            }
+        }
 
         m_pipeline_metrics.cache_size_in_bytes = scheduler_output.m_cache_size_in_bytes;
         m_pipeline_metrics.scheduled_requests = scheduler_output.m_scheduled_sequence_groups_ids.size();

@@ -164,7 +164,8 @@ private:
     }
 
     // A request whose processed tokens dropped below the most it ever had lost KV to preemption: it is
-    // "preempted" until scheduled again and "recompute" while it rebuilds the lost context. An unscheduled
+    // "preempted" until scheduled again and "recompute" while it rebuilds the lost context; while its prefix is read
+    // back from the KV cache offload store before it resumes, it is "store_read_wait". An unscheduled
     // request below the highest active priority class is "throttled": its state is kept. A request that waits
     // for another request to compute their shared prompt prefix (SchedulerConfig::share_in_flight_prefix) is
     // "in_flight_prefix_wait".
@@ -183,6 +184,9 @@ private:
                 return "recompute";
             }
             return processed < request->get_prompt_len() ? "prefill" : "decode";
+        }
+        if (scheduler.waits_for_store_read(request)) {
+            return "store_read_wait";
         }
         if (lost_state) {
             return "preempted";
