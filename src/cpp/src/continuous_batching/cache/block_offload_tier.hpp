@@ -23,6 +23,7 @@
 #include "continuous_batching/cache/kv_cache_store.hpp"
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
 #include "logger.hpp"
+#include "prefix_digest_registry.hpp"
 
 namespace ov::genai {
 
@@ -102,6 +103,10 @@ public:
         OPENVINO_ASSERT(m_max_queued_stores > 0, Traits::kKind, " needs at least one staging buffer");
         OPENVINO_ASSERT(m_store->block_bytes() == m_cache_manager.get_block_layout().get_slot_size(),
                         Traits::kKind, " store block size does not match the cache block layout");
+        if (m_store->is_persistent()) {
+            // A store that outlives this process is keyed by the 128-bit digest, which Sequence records on request.
+            m_digest_lease.emplace();
+        }
         m_max_store_hits = std::max<std::size_t>(65536, 8 * m_store->capacity_blocks_hint());
         m_writer = std::thread(&BlockOffloadTier::run_writer, this);
     }
@@ -141,7 +146,8 @@ public:
         if (find_queued(hash) != nullptr) {
             return true;
         }
-        // The store is never asked here, because callers hold the block manager lock; probe() finds what the store holds.
+        // The store is never asked here, because callers hold the block manager lock. It may hold blocks this
+        // instance never wrote, e.g. blocks of an earlier pipeline on a persistent store; probe() finds them.
         return m_store_hits.find(hash) != m_store_hits.end();
     }
 
@@ -157,10 +163,15 @@ public:
             return present;
         }
         std::vector<bool> in_store;
+        // The digests are resolved here, once, so that the keys of this probe name every block by one digest.
+        std::vector<std::optional<ContentHash>> digests(chain.size());
+        if (m_digest_lease) {
+            digests = PrefixDigestRegistry::instance().find_many(chain);
+        }
         std::vector<PrefixKey> keys;
         keys.reserve(chain.size());
         for (std::size_t i = 0; i < chain.size(); ++i) {
-            keys.push_back(PrefixKey{chain[i]});
+            keys.push_back(PrefixKey{chain[i], digests[i]});
         }
         // A store reports a failed probe as blocks it does not have.
         in_store = m_store->has_blocks(keys);
@@ -239,7 +250,7 @@ public:
                     continue;
                 }
                 wanted.push_back(hash);
-                wanted_keys.push_back(PrefixKey{hash});
+                wanted_keys.push_back(PrefixKey{hash, digest_locked(hash)});
             }
         }
         if (wanted.empty()) {
@@ -287,12 +298,15 @@ public:
         m_max_staging_bytes = bytes;
     }
 
-    /// Waits until every queued store has been handed to the store. Not to be called while a
+    /// Waits until every queued store has been handed to the store, then flushes the store. Not to be called while a
     /// ScopedReclamationPause holds the queued blocks back, which would wait for the pause to end.
     void flush() {
-        std::unique_lock<std::mutex> lock(m_mutex);
-        OPENVINO_ASSERT(!m_reclamation_paused, Traits::kKind, " cannot be flushed while reclamation is paused");
-        m_drained_cv.wait(lock, [this] { return m_queued_stores.empty(); });
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            OPENVINO_ASSERT(!m_reclamation_paused, Traits::kKind, " cannot be flushed while reclamation is paused");
+            m_drained_cv.wait(lock, [this] { return m_queued_stores.empty(); });
+        }
+        m_store->flush();
     }
 
     /**
@@ -300,13 +314,14 @@ public:
      * @return false if @p hash has no entry, in which case @p block_data is left untouched.
      */
     bool read(std::size_t hash, std::vector<uint8_t>& block_data) const {
-        PrefixKey key{hash};
+        PrefixKey key{hash, std::nullopt};
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (const QueuedStore* queued = find_queued(hash)) {
                 block_data = queued->data;
                 return true;
             }
+            key.digest = digest_locked(hash);
         }
         std::vector<std::vector<uint8_t>> blocks;
         const std::vector<bool> found = m_store->read_blocks({key}, blocks);
@@ -326,6 +341,8 @@ private:
     /// A block whose contents are already copied out but not yet on disk.
     struct QueuedStore {
         std::size_t hash = 0;
+        // The 128-bit digest behind hash, when known; a persistent store addresses the block by it.
+        std::optional<ContentHash> digest;
         std::vector<uint8_t> data;
     };
 
@@ -358,6 +375,11 @@ private:
 
         QueuedStore queued;
         queued.hash = hash;
+        // The block carries its own digest; the lookups by hash only serve a block that was published without one.
+        queued.digest = blocks.front()->get_digest();
+        if (!queued.digest) {
+            queued.digest = digest_locked(hash);
+        }
         try {
             // Copy the contents out now; the block is handed over for overwriting as soon as this returns.
             queued.data = m_cache_manager.read_block(static_cast<std::size_t>(block_index));
@@ -406,7 +428,7 @@ private:
                 std::vector<PrefixKey> keys;
                 std::vector<const std::vector<uint8_t>*> data;
                 for (const QueuedStore* queued : batch) {
-                    keys.push_back(PrefixKey{queued->hash});
+                    keys.push_back(PrefixKey{queued->hash, queued->digest});
                     data.push_back(&queued->data);
                 }
                 // A store reports a block it failed to write as false, so a failed write only costs a recompute.
@@ -434,6 +456,14 @@ private:
         }
     }
 
+    /// @return The digest of @p hash that Sequence recorded last, when this store is keyed by digests.
+    std::optional<ContentHash> digest_locked(std::size_t hash) const {
+        if (!m_digest_lease) {
+            return std::nullopt;
+        }
+        return PrefixDigestRegistry::instance().find(hash);
+    }
+
     void remember_store_hit_locked(std::size_t hash) {
         if (m_store_hits.size() >= m_max_store_hits) {
             m_store_hits.clear();
@@ -457,6 +487,8 @@ private:
     std::size_t m_max_store_hits = 0;
     std::size_t m_max_prefetch_bytes = 256ull * 1024 * 1024;
     std::size_t m_max_staging_bytes = kDefaultMaxStagingBytes;
+    // Held for a persistent store, so that Sequence records the digests it is keyed by.
+    std::optional<PrefixDigestRegistry::Lease> m_digest_lease;
     bool m_store_completed_blocks = false;
     // A store stays queued until it is published, so readers never lose sight of it.
     std::deque<QueuedStore> m_queued_stores;

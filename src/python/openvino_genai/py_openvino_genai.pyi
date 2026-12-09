@@ -1261,10 +1261,15 @@ class CacheOffloadConfig:
     
         :param kv_cache_dir: existing, writable directory of the SSD tier.
         :type kv_cache_dir: str
+    
+        :param reuse_ssd_cache: whether the cache an earlier run left in kv_cache_dir for the same model is loaded (True,
+            default) or purged when the store is opened (False).
+        :type reuse_ssd_cache: bool
     """
     kv_cache_dir: str
+    reuse_ssd_cache: bool
     write_policy: CacheOffloadWritePolicy
-    def __init__(self, write_policy: CacheOffloadWritePolicy = ..., ssd_cache_capacity_gb: typing.SupportsFloat = 0.0, kv_cache_dir: str = '') -> None:
+    def __init__(self, write_policy: CacheOffloadWritePolicy = ..., ssd_cache_capacity_gb: typing.SupportsFloat = 0.0, kv_cache_dir: str = '', reuse_ssd_cache: bool = True) -> None:
         ...
     def to_string(self) -> str:
         ...

@@ -4,12 +4,14 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "content_hash.hpp"
 #include "continuous_batching/cache/block_manager.hpp"
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/kv_cache_offload_cache.hpp"
@@ -23,14 +25,15 @@ namespace ov::genai {
 
 /**
  * @brief Owns the offload tiers of the KV and linear-attention caches and everything that connects them to a store:
- * the observer registration on the block managers and the warm-up of the in-memory prefix cache from the tiers.
+ * the namespace a store is opened under, the observer registration on the block managers and the warm-up of the
+ * in-memory prefix cache from the tiers.
  *
  * The block managers and cache managers stay with the CacheOrchestrator, which only decides where blocks live. The
  * coordinator must be destroyed before the block managers it registered an observer on.
  */
 class CacheOffloadCoordinator {
 public:
-    CacheOffloadCoordinator() = default;
+    explicit CacheOffloadCoordinator(std::string model_identity = {}) : m_model_identity(std::move(model_identity)) {}
 
     CacheOffloadCoordinator(const CacheOffloadCoordinator&) = delete;
     CacheOffloadCoordinator& operator=(const CacheOffloadCoordinator&) = delete;
@@ -66,14 +69,28 @@ public:
                 const std::string& device) {
         OPENVINO_ASSERT((la_manager == nullptr) == (la_block_manager == nullptr),
                         "The linear attention cache manager and its block manager go together");
+        const size_t kv_block_tokens = kv_block_manager.get_block_size();
         std::vector<StoreGroupSpec> specs;
-        specs.push_back(StoreGroupSpec{"kv", kv_manager.get_block_layout(), offload_config.capacity_bytes});
+        specs.push_back(StoreGroupSpec{
+            "kv",
+            group_name("kv", kv_manager.get_block_layout(), kv_block_tokens, device, kv_manager.get_layout_signature()),
+            kv_manager.get_block_layout(),
+            offload_config.capacity_bytes});
         if (la_manager != nullptr) {
-            specs.push_back(StoreGroupSpec{"la", la_manager->get_block_layout(), offload_config.linear_attention_capacity_bytes});
+            // The LA block manager's block size is the checkpoint interval in tokens.
+            const size_t la_interval = la_block_manager->get_block_size();
+            specs.push_back(StoreGroupSpec{
+                "la",
+                group_name("la", la_manager->get_block_layout(), la_interval, device, la_manager->get_layout_signature()),
+                la_manager->get_block_layout(),
+                offload_config.linear_attention_capacity_bytes});
         }
 
-        GENAI_INFO("KV cache offload plan: %s", offload_config.to_string().c_str());
-        auto stores = open_grouped_kv_cache_store(specs, offload_config, device);
+        // Only the blocks of an identified model are of use to a later run.
+        OffloadSettings settings = offload_config;
+        settings.persistent = !m_model_identity.empty();
+        GENAI_INFO("KV cache offload plan: %s", settings.to_string().c_str());
+        auto stores = open_grouped_kv_cache_store(specs, settings, device, shared_namespace(specs));
         auto kv_store = stores->group(0);
         GENAI_INFO("[KV_TRACE] kv_cache_offload slot_bytes=%zu capacity_blocks=%zu",
                    kv_store->block_bytes(),
@@ -100,6 +117,49 @@ public:
             m_la_block_manager = la_block_manager;
             m_la->set_store_completed_blocks(offload_config.store_completed_blocks);
         }
+    }
+
+    /// Namespace of the store instance that serves all groups of @p specs: made of the identities of the groups.
+    std::string shared_namespace(const std::vector<StoreGroupSpec>& specs) const {
+        if (m_model_identity.empty()) {
+            return "kv+la";
+        }
+        std::string key;
+        for (const StoreGroupSpec& spec : specs) {
+            key += spec.identity;
+            key += '|';
+        }
+        const ContentHash digest = compute_content_hash(key.data(), key.size());
+        char hex[33];
+        std::snprintf(hex, sizeof(hex), "%016llx%016llx", static_cast<unsigned long long>(digest.hi),
+                      static_cast<unsigned long long>(digest.lo));
+        return std::string("kv+la:") + hex;
+    }
+
+    /**
+     * @brief Namespace the offload store of one cache type is opened under.
+     *
+     * Without a model identity this is just `base` ("kv" / "la"). With one, the namespace also carries a digest of
+     * the identity and the cache layout, so a persistent plugin keeps entries of different models, devices and
+     * layouts apart. `layout_signature` carries each segment's precision and shape, so two models whose aggregate
+     * block byte size happens to match (e.g. FP16 vs BF16) still open different namespaces.
+     */
+    std::string group_name(const std::string& base,
+                           const KVCacheDiskLayout& layout,
+                           size_t block_tokens,
+                           const std::string& device,
+                           const std::string& layout_signature = "") const {
+        if (m_model_identity.empty()) {
+            return base;
+        }
+        const std::string key = m_model_identity + '|' + device + '|' + std::to_string(layout.get_slot_size()) + '|' +
+                                std::to_string(layout.get_num_layers()) + '|' + std::to_string(block_tokens) + '|' +
+                                layout_signature;
+        const ContentHash digest = compute_content_hash(key.data(), key.size());
+        char hex[33];
+        std::snprintf(hex, sizeof(hex), "%016llx%016llx", static_cast<unsigned long long>(digest.hi),
+                      static_cast<unsigned long long>(digest.lo));
+        return base + ':' + hex;
     }
 
     /// What a warm-up found in the KV and in the linear-attention cache; a cache without a tier reports zeros.
@@ -173,6 +233,7 @@ public:
 
 private:
     std::mutex m_warm_mutex;
+    std::string m_model_identity;
 
     std::unique_ptr<KVCacheOffloadCache> m_kv;
     std::unique_ptr<LinearAttentionOffloadCache> m_la;

@@ -30,6 +30,7 @@
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
 #include "continuous_batching/cache/linear_attention_offload_cache.hpp"
 #include "continuous_batching/cache/store_registry.hpp"
+#include "content_hash.hpp"
 #include "logger.hpp"
 
 namespace ov::genai {
@@ -188,16 +189,20 @@ public:
      *                              string and number of cache tensors across all cache types.
      * @param hidden_state_bytes_per_token  Bytes the pipeline's HiddenStateCache keeps per KV token.
      *                              They share the cache_size budget with KV. 0 when there is no such cache.
+     * @param model_identity        Digest of the model's weights. When non-empty, the offload stores are
+     *                              opened under namespaces derived from it, so entries a persistent store
+     *                              keeps for one model are never served to another.
      */
     static std::shared_ptr<CacheOrchestrator> create(
             ov::InferRequest& infer_request,
             SchedulerConfig& config,
             std::function<size_t(const std::string&, size_t)> get_available_memory,
-            size_t hidden_state_bytes_per_token = 0) {
+            size_t hidden_state_bytes_per_token = 0,
+            const std::string& model_identity = {}) {
         config.validate();
 
         auto orchestrator = std::make_shared<CacheOrchestrator>();
-        orchestrator->m_offload = std::make_unique<CacheOffloadCoordinator>();
+        orchestrator->m_offload = std::make_unique<CacheOffloadCoordinator>(model_identity);
 
         auto [kv_mgr, la_mgr] = detect_cache_managers(infer_request, config);
 

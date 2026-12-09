@@ -199,6 +199,7 @@ def test_cache_offload_config_defaults():
     assert config.write_policy == CacheOffloadWritePolicy.ON_EVICT
     assert config.ssd_cache_capacity_gb == 0
     assert config.kv_cache_dir == ""
+    assert config.reuse_ssd_cache is True
 
     assert SchedulerConfig().cache_offload is None
 
@@ -208,11 +209,13 @@ def test_cache_offload_config_keyword_construction_and_assignment(tmp_path: Path
         write_policy=CacheOffloadWritePolicy.WRITE_THROUGH,
         ssd_cache_capacity_gb=0.5,
         kv_cache_dir=str(tmp_path),
+        reuse_ssd_cache=False,
     )
 
     assert config.write_policy == CacheOffloadWritePolicy.WRITE_THROUGH
     assert config.ssd_cache_capacity_gb == 0.5
     assert config.kv_cache_dir == str(tmp_path)
+    assert config.reuse_ssd_cache is False
     config.validate()
     assert "ssd_cache_capacity_gb: 0.5" in config.to_string()
     assert "WRITE_THROUGH" in config.to_string()

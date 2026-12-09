@@ -20,6 +20,8 @@
 
 #include "continuous_batching/cache/prefix_offload_hooks.hpp"
 #include "logger.hpp"
+#include "content_hash.hpp"
+#include "prefix_digest_registry.hpp"
 #include "sequence_group.hpp"
 
 namespace ov::genai {
@@ -47,6 +49,7 @@ class CacheBlock {
     int m_index;
     size_t m_hash;
     bool m_has_published_hash;
+    std::optional<ContentHash> m_digest;
     std::chrono::time_point<std::chrono::steady_clock> m_timestamp;
 public:
     using Ptr = std::shared_ptr<CacheBlock>;
@@ -103,8 +106,20 @@ public:
     }
 
     void set_hash(size_t hash) {
+        // Taken now, while Sequence has just recorded it: the digest then lives as long as the block, however many
+        // newer hashes the registry has seen by the time the block is evicted.
+        if (const auto digest = PrefixDigestRegistry::enabled() ? PrefixDigestRegistry::instance().find(hash) : std::nullopt) {
+            m_digest = digest;
+        } else if (!m_has_published_hash || m_hash != hash) {
+            m_digest.reset();
+        }
         m_hash = hash;
         m_has_published_hash = true;
+    }
+
+    /// The 128-bit digest of the published hash, when digests were recorded as the block was published.
+    const std::optional<ContentHash>& get_digest() const {
+        return m_digest;
     }
 
     bool has_published_hash() const {
@@ -113,6 +128,7 @@ public:
 
     void clear_published_hash() {
         m_has_published_hash = false;
+        m_digest.reset();
     }
 
     void set_timestamp(const std::chrono::time_point<std::chrono::steady_clock>& timestamp) {

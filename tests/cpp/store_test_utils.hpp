@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "continuous_batching/cache/default_file_store.hpp"
@@ -15,7 +16,7 @@ namespace ov::genai::test {
  * @brief An IKVCacheStore that tests drive with one block hash at a time.
  *
  * The production interface is addressed by PrefixKey and probes whole chains; tests mostly want to say "write block
- * 42", so this class turns the hash-addressed calls below into the key-addressed ones.
+ * 42", so this class turns the hash-addressed calls below into the key-addressed ones. A hash is a key without a digest.
  * Test doubles derive from it and override what they observe.
  */
 class HashKeyedStore : public IKVCacheStore {
@@ -28,6 +29,9 @@ public:
     virtual size_t get_capacity_blocks() const = 0;
     virtual size_t get_num_free_blocks() const {
         return 0;
+    }
+    virtual bool is_plugin_backed() const {
+        return false;
     }
 
     virtual std::vector<bool> has_blocks(const std::vector<size_t>& chain) const {
@@ -73,6 +77,9 @@ public:
     size_t capacity_blocks_hint() const override {
         return get_capacity_blocks();
     }
+    bool is_persistent() const override {
+        return is_plugin_backed();
+    }
 
 protected:
     static std::vector<size_t> hashes_of(const std::vector<PrefixKey>& keys) {
@@ -84,27 +91,27 @@ protected:
     }
 };
 
-/// A HashKeyedStore over any store, for tests that name blocks by hash.
+/// A HashKeyedStore over any store, for tests that name blocks by hash. The inner store has to take blocks without a digest.
 class HashAdapter final : public HashKeyedStore {
 public:
     explicit HashAdapter(std::unique_ptr<IKVCacheStore> inner) : m_inner(std::move(inner)) {}
 
     bool has_block(size_t hash) const override {
-        return m_inner->has_blocks({PrefixKey{hash}})[0];
+        return m_inner->has_blocks({PrefixKey{hash, std::nullopt}})[0];
     }
     bool write_block(size_t hash, const std::vector<uint8_t>& data) override {
-        return m_inner->write_blocks({PrefixKey{hash}}, {&data})[0];
+        return m_inner->write_blocks({PrefixKey{hash, std::nullopt}}, {&data})[0];
     }
     bool read_block(size_t hash, std::vector<uint8_t>& data) const override {
         std::vector<std::vector<uint8_t>> blocks;
-        if (!m_inner->read_blocks({PrefixKey{hash}}, blocks)[0]) {
+        if (!m_inner->read_blocks({PrefixKey{hash, std::nullopt}}, blocks)[0]) {
             return false;
         }
         data = std::move(blocks[0]);
         return true;
     }
     void drop_block(size_t hash) override {
-        m_inner->invalidate(PrefixKey{hash});
+        m_inner->invalidate(PrefixKey{hash, std::nullopt});
     }
     size_t get_block_size() const override {
         return m_inner->block_bytes();
@@ -115,6 +122,9 @@ public:
     size_t get_num_free_blocks() const override {
         const auto* files = dynamic_cast<const DefaultFileGroupStore*>(m_inner.get());
         return files != nullptr ? files->get_num_free_blocks() : 0;
+    }
+    void flush() noexcept override {
+        m_inner->flush();
     }
 
 private:

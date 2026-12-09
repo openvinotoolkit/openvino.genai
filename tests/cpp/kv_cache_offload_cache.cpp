@@ -604,7 +604,7 @@ TEST(TestKVCacheOffloadCache, ConcurrentOverwritesNeverExceedTheStoreCapacity) {
 
 namespace {
 
-/// Forwards every call to another store, so that a test can override single calls.
+/// Lets several offload caches see one store, the way pipelines do through a persistent plugin.
 class SharedStore : public test::HashKeyedStore {
 public:
     explicit SharedStore(std::shared_ptr<test::HashKeyedStore> inner) : m_inner(std::move(inner)) {}
@@ -630,6 +630,9 @@ public:
     size_t get_num_free_blocks() const override {
         return m_inner->get_num_free_blocks();
     }
+    void flush() noexcept override {
+        m_inner->flush();
+    }
 
 private:
     std::shared_ptr<test::HashKeyedStore> m_inner;
@@ -640,15 +643,48 @@ std::shared_ptr<test::HashKeyedStore> make_shared_file_store(CacheFixture& fixtu
         open_kv_cache_store(fixture.cache_manager->get_block_layout(), make_offload_config(fixture, num_slots), "CPU", "kv"));
 }
 
+std::unique_ptr<KVCacheOffloadCache> make_offload_cache_on(CacheFixture& fixture, std::shared_ptr<test::HashKeyedStore> store) {
+    return std::make_unique<KVCacheOffloadCache>(*fixture.cache_manager,
+                                                 std::make_unique<SharedStore>(std::move(store)),
+                                                 /*max_queued_stores=*/8);
+}
+
 }  // namespace
+
+TEST(TestKVCacheOffloadCache, AnotherInstanceServesEntriesItNeverWrote) {
+    CacheFixture fixture;
+    auto store = make_shared_file_store(fixture, 1);
+    const auto expected = fixture.fill_block(0, /*seed=*/17);
+    {
+        auto first = make_offload_cache_on(fixture, store);
+        first->on_blocks_overwritten(/*hash=*/42, make_block_set(0));
+        first->flush();
+    }
+
+    auto second = make_offload_cache_on(fixture, store);
+    EXPECT_EQ(second->get_statistics().num_stored, 0);
+    // The store is only asked through probe(); contains() answers from what the probes found.
+    EXPECT_EQ(second->probe({42, 43}), (std::vector<bool>{true, false}));
+    EXPECT_TRUE(second->contains(42));
+    EXPECT_FALSE(second->contains(43));
+
+    std::vector<uint8_t> restored;
+    ASSERT_TRUE(second->read(42, restored));
+    EXPECT_EQ(restored, expected);
+    fixture.fill_block(1, /*seed=*/0);
+    second->prefetch({42});
+    ASSERT_TRUE(second->load_into(/*hash=*/42, /*block_index=*/1));
+    EXPECT_EQ(fixture.cache_manager->read_block(1), expected);
+}
 
 namespace {
 
 /// Records every question and write the host puts to the store, in order.
 class RecordingStore : public test::HashKeyedStore {
 public:
-    RecordingStore(std::shared_ptr<test::HashKeyedStore> inner, std::vector<std::string>& events)
+    RecordingStore(std::shared_ptr<test::HashKeyedStore> inner, bool plugin_backed, std::vector<std::string>& events)
         : m_inner(std::move(inner)),
+          m_plugin_backed(plugin_backed),
           m_events(events) {}
 
     bool has_block(size_t hash) const override {
@@ -687,18 +723,27 @@ public:
     size_t get_num_free_blocks() const override {
         return m_inner->get_num_free_blocks();
     }
+    void flush() noexcept override {
+        m_events.push_back("flush");
+        m_inner->flush();
+    }
+    bool is_plugin_backed() const override {
+        return m_plugin_backed;
+    }
 
 private:
     std::shared_ptr<test::HashKeyedStore> m_inner;
+    bool m_plugin_backed;
     std::vector<std::string>& m_events;
 };
 
 std::unique_ptr<KVCacheOffloadCache> make_recording_cache(CacheFixture& fixture,
+                                                          bool plugin_backed,
                                                           std::vector<std::string>& events,
                                                           size_t num_slots = 4) {
     return std::make_unique<KVCacheOffloadCache>(
         *fixture.cache_manager,
-        std::make_unique<RecordingStore>(make_shared_file_store(fixture, num_slots), events),
+        std::make_unique<RecordingStore>(make_shared_file_store(fixture, num_slots), plugin_backed, events),
         /*max_queued_stores=*/8);
 }
 
@@ -748,11 +793,155 @@ TEST(TestKVCacheOffloadCache, ABudgetBelowOneBlockStillStagesOneBlock) {
     EXPECT_THROW(offload_cache->set_max_staging_bytes(0), ov::Exception);
 }
 
+// The digest of a persistent write is taken from the block, so it does not depend on the process-wide registry still
+// remembering the hash when the block is finally evicted.
+TEST(TestKVCacheOffloadCache, AnEvictedBlockIsPersistedEvenWhenTheDigestRegistryHasForgottenItsHash) {
+    CacheFixture fixture;
+    OffloadSettings config = make_offload_config(fixture, /*num_slots=*/4);
+    config.persistent = true;
+    auto store = open_kv_cache_store(fixture.cache_manager->get_block_layout(), config, "CPU", "kv:aged_digest");
+    KVCacheOffloadCache offload_cache(*fixture.cache_manager, std::move(store), /*max_queued_stores=*/8);  // takes the digest lease
+    fixture.fill_block(0, /*seed=*/3);
+
+    constexpr size_t hash = 0x5eed0001;
+    PrefixDigestRegistry::instance().record(hash, ContentHash{hash, hash * 3});
+    auto blocks = make_block_set(0);
+    blocks.front()->set_hash(hash);
+    for (size_t i = 0; i < (size_t{1} << 18) + 16; ++i) {
+        PrefixDigestRegistry::instance().record(0x7000000 + i, ContentHash{i, i});
+    }
+    ASSERT_FALSE(PrefixDigestRegistry::instance().find(hash).has_value());
+
+    offload_cache.on_blocks_overwritten(hash, blocks);
+    offload_cache.flush();
+
+    EXPECT_EQ(offload_cache.get_statistics().num_stored, 1u);
+    EXPECT_EQ(offload_cache.get_statistics().num_failed, 0u);
+}
+
+TEST(TestKVCacheOffloadCache, ABlockDoesNotKeepTheDigestOfAnotherHash) {
+    PrefixDigestRegistry::Lease lease;
+    CacheBlock block(0);
+    PrefixDigestRegistry::instance().record(0x5eed0002, ContentHash{7, 8});
+    block.set_hash(0x5eed0002);
+    ASSERT_TRUE(block.get_digest().has_value());
+
+    block.set_hash(0x5eed0003);  // a hash the registry never saw
+    EXPECT_FALSE(block.get_digest().has_value());
+    block.clear_published_hash();
+    EXPECT_FALSE(block.get_digest().has_value());
+}
+
+namespace {
+
+/// A store that is addressed by key and records the keys it is asked about.
+class KeyRecordingStore : public test::HashKeyedStore {
+public:
+    KeyRecordingStore(std::shared_ptr<test::HashKeyedStore> inner, std::vector<std::string>& events)
+        : m_inner(std::move(inner)),
+          m_events(events) {}
+
+    static std::string describe(const PrefixKey& key) {
+        return std::to_string(key.hash) + ":" + (key.digest ? std::to_string(key.digest->hi) : "none");
+    }
+    static std::string describe(const std::string& verb, const std::vector<PrefixKey>& keys) {
+        std::string event = verb;
+        for (const PrefixKey& key : keys) {
+            event += " " + describe(key);
+        }
+        return event;
+    }
+
+    bool has_block(size_t hash) const override {
+        return m_inner->has_block(hash);
+    }
+    bool write_block(size_t hash, const std::vector<uint8_t>& data) override {
+        return m_inner->write_block(hash, data);
+    }
+    bool read_block(size_t hash, std::vector<uint8_t>& data) const override {
+        return m_inner->read_block(hash, data);
+    }
+    void drop_block(size_t hash) override {
+        m_inner->drop_block(hash);
+    }
+    std::vector<bool> has_blocks(const std::vector<PrefixKey>& chain) const noexcept override {
+        m_events.push_back(describe("has", chain));
+        return m_inner->has_blocks(hashes_of(chain));
+    }
+    std::vector<bool> write_blocks(const std::vector<PrefixKey>& keys,
+                                          const std::vector<const std::vector<uint8_t>*>& data) noexcept override {
+        m_events.push_back(describe("write", keys));
+        return m_inner->write_blocks(hashes_of(keys), data);
+    }
+    std::vector<bool> read_blocks(const std::vector<PrefixKey>& keys,
+                                         std::vector<std::vector<uint8_t>>& data) const noexcept override {
+        m_events.push_back(describe("read", keys));
+        return m_inner->read_blocks(hashes_of(keys), data);
+    }
+    void invalidate(const PrefixKey& key) noexcept override {
+        m_events.push_back("drop " + describe(key));
+        m_inner->drop_block(key.hash);
+    }
+    size_t get_block_size() const override {
+        return m_inner->get_block_size();
+    }
+    size_t get_capacity_blocks() const override {
+        return m_inner->get_capacity_blocks();
+    }
+    size_t get_num_free_blocks() const override {
+        return m_inner->get_num_free_blocks();
+    }
+    bool is_plugin_backed() const override {
+        return true;
+    }
+
+private:
+    std::shared_ptr<test::HashKeyedStore> m_inner;
+    std::vector<std::string>& m_events;
+};
+
+}  // namespace
+
+TEST(TestKVCacheOffloadCache, PersistentStoreIsAddressedByTheDigestOfEveryBlockItIsAskedAbout) {
+    CacheFixture fixture;
+    std::vector<std::string> events;
+    KVCacheOffloadCache offload_cache(*fixture.cache_manager,
+                                      std::make_unique<KeyRecordingStore>(make_shared_file_store(fixture, 1), events),
+                                      /*max_queued_stores=*/8);
+    // Hashes that no other test uses, so that the process-wide registry holds nothing else for them.
+    constexpr size_t first = 910011;
+    constexpr size_t second = 910022;
+    constexpr size_t unrecorded = 910033;
+    auto& registry = PrefixDigestRegistry::instance();
+    registry.record(first, ContentHash{1, 5001});
+    registry.record(second, ContentHash{1, 5002});
+    fixture.fill_block(0, /*seed=*/3);
+
+    offload_cache.on_blocks_overwritten(second, make_block_set(0));
+    offload_cache.flush();
+    EXPECT_EQ(events, (std::vector<std::string>{"write 910022:5002"}));
+
+    events.clear();
+    EXPECT_EQ(offload_cache.probe({first, second}), (std::vector<bool>{false, true}));
+    EXPECT_EQ(events, (std::vector<std::string>{"has 910011:5001 910022:5002"}));
+
+    events.clear();
+    offload_cache.prefetch({second});
+    std::vector<uint8_t> restored;
+    ASSERT_TRUE(offload_cache.read(second, restored));
+    EXPECT_EQ(events, (std::vector<std::string>{"read 910022:5002", "read 910022:5002"}));
+
+    // A block the registry does not know is addressed by its hash alone.
+    events.clear();
+    EXPECT_EQ(offload_cache.probe({unrecorded}), (std::vector<bool>{false}));
+    EXPECT_EQ(events, (std::vector<std::string>{"has 910033:none"}));
+}
+
 TEST(TestKVCacheOffloadCache, WarmPrefixCacheWalksAChainLongerThanOnePrefetchInRounds) {
     constexpr size_t block_size = 4;
     CacheFixture fixture(/*num_blocks=*/2);
     std::vector<std::string> events;
-    auto offload_cache = make_recording_cache(fixture, events, /*num_slots=*/4);
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/false, events, /*num_slots=*/4);
     // One block per prefetch, so the two-block chain below takes two rounds.
     offload_cache->set_max_prefetch_bytes(fixture.cache_manager->get_block_layout().get_slot_size());
 
@@ -845,7 +1034,7 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheCountsTheStoreTokensOfAllRoundsToge
     constexpr size_t block_size = 4;
     CacheFixture fixture(/*num_blocks=*/2);
     std::vector<std::string> events;
-    auto offload_cache = make_recording_cache(fixture, events, /*num_slots=*/4);
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/false, events, /*num_slots=*/4);
     // One block per prefetch, so the two-block chain below takes two rounds.
     offload_cache->set_max_prefetch_bytes(fixture.cache_manager->get_block_layout().get_slot_size());
 
@@ -885,20 +1074,20 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheCountsTheStoreTokensOfAllRoundsToge
 TEST(TestKVCacheOffloadCache, FileStoreIsNotProbedBeforeWrites) {
     CacheFixture fixture;
     std::vector<std::string> events;
-    auto offload_cache = make_recording_cache(fixture, events);
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/false, events);
     fixture.fill_block(0, /*seed=*/3);
 
     offload_cache->on_blocks_overwritten(/*hash=*/11, make_block_set(0));
     offload_cache->flush();
 
-    const std::vector<std::string> expected{"write_block 11"};
+    const std::vector<std::string> expected{"write_block 11", "flush"};
     EXPECT_EQ(events, expected);
 }
 
 TEST(TestKVCacheOffloadCache, ProbeReportsEveryBlockOfTheChainInOrderWithOneStoreCall) {
     CacheFixture fixture;
     std::vector<std::string> events;
-    auto offload_cache = make_recording_cache(fixture, events);
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/true, events);
     fixture.fill_block(0, /*seed=*/3);
     store_block(*offload_cache, /*hash=*/22, /*block_index=*/0);
     events.clear();
@@ -938,6 +1127,9 @@ public:
     }
     size_t get_capacity_blocks() const override {
         return m_inner->get_capacity_blocks();
+    }
+    void flush() noexcept override {
+        m_inner->flush();
     }
 
 private:
@@ -1030,6 +1222,9 @@ public:
     }
     size_t get_num_free_blocks() const override {
         return 0;
+    }
+    bool is_plugin_backed() const override {
+        return true;
     }
 
     size_t num_writes() const {
@@ -1407,7 +1602,7 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheProbesTheWholeChainOnceBeforeReadin
     constexpr size_t num_blocks = 3;
     CacheFixture fixture(num_blocks);
     std::vector<std::string> events;
-    auto offload_cache = make_recording_cache(fixture, events, num_blocks);
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/true, events, num_blocks);
     BlockManager block_manager(num_blocks, /*enable_prefix_caching=*/true, block_size, /*num_layers=*/1);
 
     std::vector<int64_t> tokens(num_blocks * block_size + 1);
@@ -1466,7 +1661,7 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheTreatsBlocksAsMissesWhenTheBatchRea
 
 namespace {
 
-/// A store that answers every call with fewer entries than it was asked for.
+/// A store that answers every call with fewer entries than it was asked for, and counts its flushes.
 class ShortAnswerStore final : public IKVCacheStore {
 public:
     explicit ShortAnswerStore(size_t block_bytes) : m_block_bytes(block_bytes) {}
@@ -1488,6 +1683,14 @@ public:
     size_t capacity_blocks_hint() const override {
         return 4;
     }
+    bool is_persistent() const override {
+        return false;
+    }
+    void flush() noexcept override {
+        ++num_flushes;
+    }
+
+    std::atomic<size_t> num_flushes{0};
 
 private:
     size_t m_block_bytes;
@@ -1498,6 +1701,7 @@ private:
 TEST(TestKVCacheOffloadCache, AStoreThatAnswersWithFewerEntriesThanAskedIsTreatedAsMissingBlocks) {
     CacheFixture fixture;
     auto owned = std::make_unique<ShortAnswerStore>(fixture.cache_manager->get_block_layout().get_slot_size());
+    ShortAnswerStore* store = owned.get();
     KVCacheOffloadCache cache(*fixture.cache_manager, std::move(owned), /*max_queued_stores=*/8);
 
     cache.on_blocks_overwritten(/*hash=*/1, make_block_set(0));
@@ -1508,6 +1712,7 @@ TEST(TestKVCacheOffloadCache, AStoreThatAnswersWithFewerEntriesThanAskedIsTreate
     EXPECT_FALSE(cache.read(/*hash=*/2, data));
     EXPECT_NO_THROW(cache.prefetch({2}));
     EXPECT_FALSE(cache.load_into(/*hash=*/2, /*block_index=*/1));
+    EXPECT_GE(store->num_flushes.load(), 1u) << "flush() hands the writes on to the store's own flush";
 }
 
 TEST(TestKVCacheOffloadCache, WarmPrefixCacheReleasesItsChainWhenALaterRoundThrows) {

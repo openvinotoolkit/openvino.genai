@@ -27,12 +27,14 @@ std::unique_ptr<IKVCacheStore> open_kv_cache_store(const KVCacheDiskLayout& layo
                                                    const OffloadSettings& config,
                                                    const std::string& device,
                                                    const std::string& group) {
-    return open_grouped_kv_cache_store({StoreGroupSpec{group, layout, config.capacity_bytes}}, config, device)->group(0);
+    // One group, so the group (kv / la, plus the model digest) is also the namespace of the store.
+    return open_grouped_kv_cache_store({StoreGroupSpec{group, group, layout, config.capacity_bytes}}, config, device, group)->group(0);
 }
 
 std::unique_ptr<IGroupedKVCacheStore> open_grouped_kv_cache_store(const std::vector<StoreGroupSpec>& groups,
                                                                   const OffloadSettings& config,
-                                                                  const std::string& device) {
+                                                                  const std::string& device,
+                                                                  const std::string& shared_namespace) {
     OPENVINO_ASSERT(!groups.empty(), "A grouped KV cache store needs at least one group");
     // Device caches are staged through host tensors, so anything the KV cache manager can copy a block out of works;
     // NPU keeps its cache outside of that manager and is therefore excluded.
@@ -49,7 +51,7 @@ std::unique_ptr<IGroupedKVCacheStore> open_grouped_kv_cache_store(const std::vec
                    static_cast<unsigned long long>(group.capacity_bytes));
         files.push_back({file_stem_of(group.name), block_bytes, capacity_blocks});
     }
-    return std::make_unique<DefaultFileStore>(config.kv_cache_dir, files);
+    return std::make_unique<DefaultFileStore>(config.kv_cache_dir, shared_namespace, files, config.persistent, config.reuse_ssd_cache);
 }
 
 }  // namespace ov::genai

@@ -275,6 +275,82 @@ TEST(TestLinearAttentionOffloadCache, WarmUpStaysWithinTheRestoreLimit) {
     block_manager.free_sequence(sequence->get_id());
 }
 
+namespace {
+
+/// Lets several offload caches see one store, the way pipelines do through a persistent plugin.
+class SharedStore : public test::HashKeyedStore {
+public:
+    explicit SharedStore(std::shared_ptr<test::HashKeyedStore> inner) : m_inner(std::move(inner)) {}
+
+    bool has_block(size_t hash) const override {
+        return m_inner->has_block(hash);
+    }
+    bool write_block(size_t hash, const std::vector<uint8_t>& data) override {
+        return m_inner->write_block(hash, data);
+    }
+    bool read_block(size_t hash, std::vector<uint8_t>& data) const override {
+        return m_inner->read_block(hash, data);
+    }
+    void drop_block(size_t hash) override {
+        m_inner->drop_block(hash);
+    }
+    size_t get_block_size() const override {
+        return m_inner->get_block_size();
+    }
+    size_t get_capacity_blocks() const override {
+        return m_inner->get_capacity_blocks();
+    }
+    size_t get_num_free_blocks() const override {
+        return m_inner->get_num_free_blocks();
+    }
+    void flush() noexcept override {
+        m_inner->flush();
+    }
+
+private:
+    std::shared_ptr<test::HashKeyedStore> m_inner;
+};
+
+std::shared_ptr<test::HashKeyedStore> make_shared_file_store(LaCacheFixture& fixture, size_t num_slots) {
+    return std::make_shared<test::HashAdapter>(
+        open_kv_cache_store(fixture.cache_manager->get_block_layout(), make_offload_config(fixture, num_slots), "CPU", "kv"));
+}
+
+std::unique_ptr<LinearAttentionOffloadCache> make_offload_cache_on(LaCacheFixture& fixture,
+                                                                   std::shared_ptr<test::HashKeyedStore> store) {
+    return std::make_unique<LinearAttentionOffloadCache>(*fixture.cache_manager,
+                                                         std::make_unique<SharedStore>(std::move(store)),
+                                                         /*max_queued_stores=*/8);
+}
+
+}  // namespace
+
+TEST(TestLinearAttentionOffloadCache, AnotherInstanceServesEntriesItNeverWrote) {
+    LaCacheFixture fixture;
+    auto store = make_shared_file_store(fixture, 1);
+    const auto expected = fixture.fill_block(0, /*seed=*/17);
+    {
+        auto first = make_offload_cache_on(fixture, store);
+        first->on_blocks_overwritten(/*hash=*/42, make_block_set(0));
+        first->flush();
+    }
+
+    auto second = make_offload_cache_on(fixture, store);
+    EXPECT_EQ(second->get_statistics().num_stored, 0);
+    // The store is only asked through probe(); contains() answers from what the probes found.
+    EXPECT_EQ(second->probe({42, 43}), (std::vector<bool>{true, false}));
+    EXPECT_TRUE(second->contains(42));
+    EXPECT_FALSE(second->contains(43));
+
+    std::vector<uint8_t> restored;
+    ASSERT_TRUE(second->read(42, restored));
+    EXPECT_EQ(restored, expected);
+    fixture.fill_block(1, /*seed=*/0);
+    second->prefetch({42});
+    ASSERT_TRUE(second->load_into(/*hash=*/42, /*block_index=*/1));
+    EXPECT_EQ(fixture.cache_manager->read_block(1), expected);
+}
+
 TEST(TestLinearAttentionOffloadCache, ConcurrentOverwritesNeverExceedTheStoreCapacity) {
     LaCacheFixture fixture;
     auto offload_cache = make_offload_cache(fixture, 2);

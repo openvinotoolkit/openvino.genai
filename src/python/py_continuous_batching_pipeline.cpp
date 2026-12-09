@@ -128,6 +128,10 @@ auto cache_offload_config_docstring = R"(
 
     :param kv_cache_dir: existing, writable directory of the SSD tier.
     :type kv_cache_dir: str
+
+    :param reuse_ssd_cache: whether the cache an earlier run left in kv_cache_dir for the same model is loaded (True,
+        default) or purged when the store is opened (False).
+    :type reuse_ssd_cache: bool
 )";
 
 auto scheduler_config_docstring = R"(
@@ -466,18 +470,21 @@ void init_continuous_batching_pipeline(py::module_& m) {
 
     py::class_<CacheOffloadConfig>(m, "CacheOffloadConfig", cache_offload_config_docstring)
             .def(py::init([](CacheOffloadWritePolicy write_policy, double ssd_cache_capacity_gb,
-                             const std::string& kv_cache_dir) {
+                             const std::string& kv_cache_dir, bool reuse_ssd_cache) {
                 CacheOffloadConfig config;
                 config.write_policy = write_policy;
                 config.ssd_cache_capacity_gb = ssd_cache_capacity_gb;
                 config.kv_cache_dir = kv_cache_dir;
+                config.reuse_ssd_cache = reuse_ssd_cache;
                 return config; }),
                  py::arg("write_policy") = CacheOffloadWritePolicy::ON_EVICT,
                  py::arg("ssd_cache_capacity_gb") = 0.0,
-                 py::arg("kv_cache_dir") = std::string{})
+                 py::arg("kv_cache_dir") = std::string{},
+                 py::arg("reuse_ssd_cache") = true)
             .def_readwrite("write_policy", &CacheOffloadConfig::write_policy)
             .def_readwrite("ssd_cache_capacity_gb", &CacheOffloadConfig::ssd_cache_capacity_gb)
             .def_readwrite("kv_cache_dir", &CacheOffloadConfig::kv_cache_dir)
+            .def_readwrite("reuse_ssd_cache", &CacheOffloadConfig::reuse_ssd_cache)
             .def("validate", &CacheOffloadConfig::validate)
             .def("to_string", &CacheOffloadConfig::to_string);
 
