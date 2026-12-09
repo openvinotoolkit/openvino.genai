@@ -3368,6 +3368,7 @@ public:
         };
 
         // @return false when the chain cannot be extended with the block ending at `content_len`.
+        bool holds_device_phase = false;
         const auto extend_chain = [&](size_t content_len) {
             const size_t block_tokens = m_restore_latest_prefix_block_only ? content_len : m_block_size;
             const auto hash = sequence->get_hash(content_len, m_block_size);
@@ -3386,8 +3387,10 @@ public:
                 }
                 return true;
             }
-            // A block evicted from the device while this walk allocates reaches the source after the probe above.
-            if ((available.find(hash) == available.end() && !source.contains(hash)) || !m_allocator.can_allocate_blocks(1)) {
+            // A block evicted from the device while this walk allocates reaches the source after the probe above. A round
+            // that doesn't hold the execution lock must not write the device cache, so its chain ends here.
+            if (!holds_device_phase || (available.find(hash) == available.end() && !source.contains(hash)) ||
+                !m_allocator.can_allocate_blocks(1)) {
                 return false;
             }
 
@@ -3444,10 +3447,13 @@ public:
             if (!to_load.empty()) {
                 source.prefetch(to_load);
             }
+            // Only blocks read from the store are written to the device cache; blocks already in it are just pinned.
             std::unique_lock<std::recursive_mutex> device_phase;
-            if (begin_device_phase) {
+            if (begin_device_phase && !to_load.empty()) {
                 device_phase = begin_device_phase();
             }
+            // Without a device phase (tests, a caller that doesn't run concurrently with steps) a round may always write.
+            holds_device_phase = !begin_device_phase || !to_load.empty();
             lock.lock();
 
             for (size_t i = next; i < batch_end; ++i) {

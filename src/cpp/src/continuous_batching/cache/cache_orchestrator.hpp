@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <functional>
 #include <limits>
@@ -183,8 +184,19 @@ public:
 
     /// @return The lock on the execution mutex of the pipeline, or no lock when none is set.
     std::unique_lock<std::recursive_mutex> lock_execution() const {
-        return m_execution_mutex != nullptr ? std::unique_lock<std::recursive_mutex>(*m_execution_mutex)
-                                            : std::unique_lock<std::recursive_mutex>();
+        if (m_execution_mutex == nullptr) {
+            return std::unique_lock<std::recursive_mutex>();
+        }
+        ++m_execution_waiters;
+        std::unique_lock<std::recursive_mutex> lock(*m_execution_mutex);
+        --m_execution_waiters;
+        return lock;
+    }
+
+    /// @return Whether a prefix warm-up waits for the execution lock; a step lets it go first, since the steps of a
+    /// generation loop follow each other at once and the lock is not fair.
+    bool has_execution_waiters() const {
+        return m_execution_waiters.load() > 0;
     }
 
     /**
@@ -1495,6 +1507,8 @@ private:
     // Destroy the strategy before the block managers it uses.
     std::unique_ptr<ILinearAttentionCheckpointStrategy> m_linear_attention_checkpoints;
     std::recursive_mutex* m_execution_mutex = nullptr;
+    // Threads waiting in lock_execution().
+    mutable std::atomic<size_t> m_execution_waiters{0};
     // Declared after the block managers and the checkpoint strategy so that it is destroyed first and can detach its
     // observers from them.
     std::unique_ptr<CacheOffloadCoordinator> m_offload = std::make_unique<CacheOffloadCoordinator>();

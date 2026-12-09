@@ -1679,7 +1679,7 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheHoldsTheDevicePhaseGuardOnlyWhileIt
     execution_mutex.unlock();
 }
 
-TEST(TestKVCacheOffloadCache, PrefixWarmUpWaitsForTheExecutionMutexBeforeItAllocatesCache) {
+TEST(TestKVCacheOffloadCache, PrefixWarmUpWithNothingInTheStoreNeitherWaitsForAStepNorAllocatesCache) {
     ov::Core core;
     ov::InferRequest request = core.compile_model(get_dummy_model(core, NUM_DECODER_LAYERS)).create_infer_request();
     SchedulerConfig config;
@@ -1704,16 +1704,14 @@ TEST(TestKVCacheOffloadCache, PrefixWarmUpWaitsForTheExecutionMutexBeforeItAlloc
     }
     auto group = make_group(tokens, /*request_id=*/34);
 
-    // A step of the pipeline holds this mutex for as long as it runs.
+    // A step of the pipeline holds this mutex for as long as it runs. The warm-up writes the device cache only for
+    // blocks it reads from the store, and takes the mutex only then; with an empty store it finishes at once.
     execution_mutex.lock();
     auto restoring = std::async(std::launch::async, [&] { orchestrator->restore_cached_blocks(group); });
-    EXPECT_EQ(restoring.wait_for(std::chrono::milliseconds(300)), std::future_status::timeout);
-    EXPECT_EQ(num_allocated(), 0u);
-
-    execution_mutex.unlock();
-    ASSERT_EQ(restoring.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    EXPECT_EQ(restoring.wait_for(std::chrono::seconds(30)), std::future_status::ready);
     restoring.get();
-    EXPECT_GT(num_allocated(), 0u);
+    EXPECT_EQ(num_allocated(), 0u);
+    execution_mutex.unlock();
 }
 
 TEST(TestKVCacheOffloadCache, ARestoreThatNoStoreTakesIsReportedOnceByTheHost) {

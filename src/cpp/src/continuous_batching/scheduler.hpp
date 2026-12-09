@@ -468,6 +468,16 @@ public:
         m_cache_orchestrator->warm_prefix(sequence_group, max_processed_tokens);
     }
 
+    /// @return Whether a prefix warm-up waits to write the device cache; see CacheOrchestrator::has_execution_waiters().
+    bool has_device_cache_writers_waiting() const {
+        return m_cache_orchestrator->has_execution_waiters();
+    }
+
+    /// @return The pipeline's execution lock, taken so that has_device_cache_writers_waiting() sees the wait.
+    std::unique_lock<std::recursive_mutex> lock_execution() const {
+        return m_cache_orchestrator->lock_execution();
+    }
+
     /// Restores a request that take_store_reads() returned, after its prefix was read back; under the execution lock.
     void complete_store_read(const SequenceGroup::Ptr& sequence_group) {
         m_preempted_request_restorer->complete_store_read(sequence_group, *m_cache_orchestrator);

@@ -612,7 +612,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_read_resumed_prefix(co
         m_scheduler->warm_prefix(sequence_group, max_processed_tokens);
         // The blocks just read back are the first ones the cache overwrites, so the request takes them before a step
         // can run.
-        const std::lock_guard<std::recursive_mutex> execution_lock{m_execution_mutex};
+        const auto execution_lock = m_scheduler->lock_execution();
         m_scheduler->complete_store_read(sequence_group);
     } catch (...) {
         _fail_pipeline(std::current_exception());
@@ -930,6 +930,14 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::step() {
     // steps. Outside the execution lock, which the read needs.
     if (nothing_to_run && m_prefix_fetch_worker) {
         m_prefix_fetch_worker->wait_for_progress(std::chrono::milliseconds(10));
+    }
+    // A warm-up that waits to write the device cache goes first: it holds the lock for a block copy, while the steps of
+    // a generation loop follow each other at once and would keep taking it. Bounded, so a step is never held long.
+    if (m_prefix_fetch_worker) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        while (m_scheduler->has_device_cache_writers_waiting() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
     }
 
     const std::lock_guard<std::recursive_mutex> execution_lock{m_execution_mutex};
