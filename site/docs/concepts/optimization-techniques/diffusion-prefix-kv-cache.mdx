@@ -1,0 +1,156 @@
+---
+sidebar_position: 6
+---
+
+# Diffusion Prefix KV Cache (Qwen-Image 2.1)
+
+## Overview
+
+Qwen-Image 2.1 denoises a single joint sequence: the prompt's text tokens and the tokens of the condition images (the prefix), followed by the tokens of the image being generated (the target). The prefix tokens do not depend on the timestep or on the latents, so their attention keys and values are the same at every denoising step.
+
+The transformer exported by [optimum-intel](https://github.com/huggingface/optimum-intel) keeps these prefix keys/values in its OpenVINO state, one variable per transformer block and per key/value:
+
+- The first denoising step processes the whole joint sequence and appends the prefix keys/values to the state.
+- Every later step processes only the target tokens and attends over the cached prefix followed by the target.
+
+Unlike [TaylorSeer](./diffusion-caching.md), this is not an approximation: every step computes the same result as a full pass over the joint sequence, and the later steps are several times faster since they only process the target tokens.
+
+The cache is used by default: models are exported with it by `optimum-cli export openvino` (exporting with `--disable-stateful` is not supported for Qwen-Image 2.1). Models exported before the cache was introduced keep working: they have no state and process the whole joint sequence at every step.
+
+## Image Generation Pipelines
+
+`Text2ImagePipeline` and `Image2ImagePipeline` manage the cache automatically, no configuration is required:
+
+- each pass of classifier-free guidance (the conditional and the unconditional one) has its own cache;
+- every generation starts with an empty cache;
+- the denoising steps after the first one pass only the target tokens to the transformer.
+
+```python
+import openvino_genai as ov_genai
+
+pipe = ov_genai.Text2ImagePipeline(models_path, "CPU")
+# The prefix KV cache is used out of the box, with or without classifier-free guidance
+image = pipe.generate(prompt, negative_prompt="blurry", guidance_scale=4.0, num_inference_steps=20)
+```
+
+## Using the Transformer Directly
+
+`QwenImage21Transformer2DModel` exposes the cache for custom denoising loops. The joint-sequence inputs are computed by the caller and set with `set_hidden_states()`:
+
+- `encoder_hidden_states`: the prompt embeddings;
+- `cos`, `sin`: the rotary table of the joint sequence, `[1, sequence, 1, head_dim]`;
+- `gather_idx`: the index that builds the joint sequence from the concatenated text and image tokens, `[sequence]`;
+- `attn_mask`: the additive attention mask, `[batch, 1, sequence, sequence]`. The prefix tokens must not attend to the target tokens, as in the model's block-causal mask: otherwise the prefix keys/values depend on the latents, which change at every step, and the cache is stale after the first one;
+- `modulation_mask`: whether each token belongs to the target image, `[sequence]`.
+
+`infer(latent, timestep)` returns the transformer output for the processed tokens. The returned tensor belongs to the infer request of the current context, so the next call of the same context overwrites it.
+
+### Cache API
+
+| Method | Description |
+|:--|:--|
+| `has_prefix_cache()` | Whether the model keeps the prefix keys/values in its state. If `false`, every call must process the whole joint sequence and no other cache method is needed. |
+| `set_cache_context(context)` | Makes the infer request of the given cache context the one that the inputs, the adapters and the inference apply to. Context `0` is the request created at compilation, the other ones are created on first use. Each context has its own cache, for example one per classifier-free guidance pass. |
+| `reset_prefix_cache()` | Empties the cache of the current context. The rest of its state, such as LoRA adapters, is kept. |
+
+### Cache Lifecycle
+
+A call over the whole joint sequence appends its prefix keys/values to the cache, so the calls of every generation must follow this sequence for each cache context:
+
+1. Select the context with `set_cache_context()`, call `reset_prefix_cache()` and set the inputs of the whole joint sequence.
+2. Run the first denoising step: it fills the cache.
+3. Set the target-only inputs, then run the remaining steps. The target tokens are the trailing block of the joint sequence (`modulation_mask` is `true`), so the target-only inputs are the trailing rows of the full ones:
+   - `cos`, `sin`: the target rows of axis 1;
+   - `gather_idx`, `modulation_mask`: the target elements;
+   - `attn_mask`: the target rows of axis 2, keeping every column (the keys are the cached prefix followed by the target);
+   - `encoder_hidden_states` and the latent passed to `infer()` stay the same.
+
+With the cache, the inputs are bound to the infer request of each context, so they are set once per context and only change between the first and the second step.
+
+A call over the whole joint sequence on a cache that is not empty fails, so a new generation must reset the cache of every context it uses before its first step.
+
+### Example
+
+The example below runs classifier-free guidance with one cache context per pass. `full_inputs(prompt_embeds)` stands for the caller's computation of the joint-sequence inputs and `target_inputs(inputs)` for the selection of their target rows described above.
+
+<LanguageTabs>
+    <TabItemPython>
+```python
+import openvino_genai as ov_genai
+
+transformer = ov_genai.QwenImage21Transformer2DModel(models_path / "transformer", "CPU")
+
+def set_inputs(inputs):
+    for name, tensor in inputs.items():
+        transformer.set_hidden_states(name, tensor)
+
+passes = {0: full_inputs(positive_prompt_embeds), 1: full_inputs(negative_prompt_embeds)}
+use_cache = transformer.has_prefix_cache()
+
+for step, timestep in enumerate(timesteps):
+    noise_preds = []
+    for context, inputs in passes.items():
+        if use_cache:
+            transformer.set_cache_context(context)
+            if step == 0:
+                # Every generation starts from an empty cache, which the first step fills.
+                transformer.reset_prefix_cache()
+                set_inputs(inputs)
+            elif step == 1:
+                # The later steps read the prefix from the cache and process only the target tokens.
+                set_inputs(target_inputs(inputs))
+        else:
+            set_inputs(inputs)
+        output = transformer.infer(latents, timestep)
+        # The target image's tokens are the trailing rows of the output. The output tensor belongs to the infer
+        # request and the next call of the same context overwrites it, so it is copied.
+        noise_preds.append(output.data[:, -num_target_tokens:].copy())
+    latents = scheduler_step(noise_preds, latents, step)
+```
+    </TabItemPython>
+    <TabItemCpp>
+```cpp
+#include "openvino/genai/image_generation/qwen_image21_transformer_2d_model.hpp"
+
+ov::genai::QwenImage21Transformer2DModel transformer(models_path / "transformer", "CPU");
+
+auto set_inputs = [&](const std::map<std::string, ov::Tensor>& inputs) {
+    for (const auto& [name, tensor] : inputs) {
+        transformer.set_hidden_states(name, tensor);
+    }
+};
+
+const std::vector<std::map<std::string, ov::Tensor>> passes = {full_inputs(positive_prompt_embeds),
+                                                               full_inputs(negative_prompt_embeds)};
+const bool use_cache = transformer.has_prefix_cache();
+
+for (size_t step = 0; step < timesteps.size(); ++step) {
+    std::vector<ov::Tensor> noise_preds;
+    for (size_t context = 0; context < passes.size(); ++context) {
+        if (use_cache) {
+            transformer.set_cache_context(context);
+            if (step == 0) {
+                // Every generation starts from an empty cache, which the first step fills.
+                transformer.reset_prefix_cache();
+                set_inputs(passes[context]);
+            } else if (step == 1) {
+                // The later steps read the prefix from the cache and process only the target tokens.
+                set_inputs(target_inputs(passes[context]));
+            }
+        } else {
+            set_inputs(passes[context]);
+        }
+        // The target image's tokens are the trailing rows of the output. The output tensor belongs to the infer
+        // request and the next call of the same context overwrites it, so `target_rows()` copies them.
+        noise_preds.push_back(target_rows(transformer.infer(latents, timestep_tensor(step))));
+    }
+    latents = scheduler_step(noise_preds, latents, step);
+}
+```
+    </TabItemCpp>
+</LanguageTabs>
+
+## Current Limitations
+
+- The prefix KV cache is supported by Qwen-Image 2.1 only.
+- The condition images must precede the target image in the joint sequence, which is the layout built by the image generation pipelines.
