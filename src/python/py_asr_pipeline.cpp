@@ -153,9 +153,10 @@ auto asr_generation_config_docstring = R"(
                                models, beam search, stop_strings, ignore_eos, or NPU.
     :type return_avg_logprob: bool
 
-    :param return_no_speech_prob: If `true`, metadata[0]["no_speech_probs"] holds the probability of the no-speech token
-                                  at the start-of-transcript position of each processing window, as defined by OpenAI
-                                  Whisper `no_speech_prob`. Whisper models on CPU only.
+    :param return_no_speech_prob: If True, report in metadata[audio]["no_speech_probs"][window] the probability of
+                                  Whisper's no-speech token at the start-of-transcript position of each processing
+                                  window, before token suppression or timestamp rules. Supported by Whisper models
+                                  only, and not by the current NPU integration.
     :type return_no_speech_prob: bool
 
     :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.

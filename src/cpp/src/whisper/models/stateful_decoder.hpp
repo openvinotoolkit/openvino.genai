@@ -23,6 +23,10 @@ public:
 
     Tensor wait() override;
 
+    bool supports_extra_logits_position() const override {
+        return m_has_sampled_tokens_indices;
+    }
+
     void reset_state() override;
 
     ov::Tensor create_host_tensor(const element::Type element_type, const Shape& shape) override;

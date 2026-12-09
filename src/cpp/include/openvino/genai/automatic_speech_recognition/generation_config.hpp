@@ -57,8 +57,7 @@ public:
     // If `true`, reports Whisper's average token log-probability for each processing window.
     bool return_avg_logprob = false;
 
-    // If `true`, `metadata[0]["no_speech_probs"]` holds one OpenAI Whisper `no_speech_prob` per processing window.
-    // Whisper models on CPU only.
+    // If true, report Whisper's no-speech probability for each processing window.
     bool return_no_speech_prob = false;
 
     /*

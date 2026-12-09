@@ -135,10 +135,17 @@ private:
         }
 
         if (whisper_result.no_speech_probs.has_value()) {
+            auto& no_speech_probs = *whisper_result.no_speech_probs;
+            OPENVINO_ASSERT(no_speech_probs.size() == result.texts.size(),
+                            "Whisper no_speech_probs must have one entry per transcription.");
             if (!result.metadata.has_value()) {
-                result.metadata = std::vector<ov::AnyMap>(1);
+                result.metadata.emplace(result.texts.size());
             }
-            result.metadata->front()["no_speech_probs"] = std::move(*whisper_result.no_speech_probs);
+            OPENVINO_ASSERT(result.metadata->size() == result.texts.size(),
+                            "ASR metadata must have one entry per transcription.");
+            for (size_t i = 0; i < no_speech_probs.size(); ++i) {
+                (*result.metadata)[i]["no_speech_probs"] = std::move(no_speech_probs[i]);
+            }
         }
 
         return result;
