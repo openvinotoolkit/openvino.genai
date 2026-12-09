@@ -1519,6 +1519,19 @@ void init_qwen_image21_transformer_2d_model(py::module_& m) {
     cls.def("get_config", &ov::genai::QwenImage21Transformer2DModel::get_config)
         .def("infer", &ov::genai::QwenImage21Transformer2DModel::infer, py::call_guard<py::gil_scoped_release>(), py::arg("latent"), py::arg("timestep"))
         .def("set_hidden_states", &ov::genai::QwenImage21Transformer2DModel::set_hidden_states, py::arg("tensor_name"), py::arg("tensor"))
+        .def("has_prefix_cache",
+            &ov::genai::QwenImage21Transformer2DModel::has_prefix_cache,
+            "Whether the graph keeps the prefix keys/values in its state. Models exported before the prefix KV cache "
+            "have no state and always process the whole joint sequence.")
+        .def("set_cache_context",
+            &ov::genai::QwenImage21Transformer2DModel::set_cache_context,
+            py::arg("context"),
+            "Makes the infer request of the given cache context the one that the inputs, the adapters and the "
+            "inference apply to. Context 0 is the request created at compilation, the other ones are created on "
+            "first use.")
+        .def("reset_prefix_cache",
+            &ov::genai::QwenImage21Transformer2DModel::reset_prefix_cache,
+            "Empties the prefix KV cache of the current cache context, keeping the rest of its state (e.g. LoRA).")
         .def("compile",
             [](ov::genai::QwenImage21Transformer2DModel& self, const std::string& device, const py::kwargs& kwargs) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);

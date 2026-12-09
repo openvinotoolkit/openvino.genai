@@ -4201,8 +4201,20 @@ class QwenImage21Transformer2DModel:
         ...
     def get_config(self) -> QwenImage21Transformer2DModel.Config:
         ...
+    def has_prefix_cache(self) -> bool:
+        """
+        Whether the graph keeps the prefix keys/values in its state. Models exported before the prefix KV cache have no state and always process the whole joint sequence.
+        """
     def infer(self, latent: openvino._pyopenvino.Tensor, timestep: openvino._pyopenvino.Tensor) -> openvino._pyopenvino.Tensor:
         ...
+    def reset_prefix_cache(self) -> None:
+        """
+        Empties the prefix KV cache of the current cache context, keeping the rest of its state (e.g. LoRA).
+        """
+    def set_cache_context(self, context: typing.SupportsInt) -> None:
+        """
+        Makes the infer request of the given cache context the one that the inputs, the adapters and the inference apply to. Context 0 is the request created at compilation, the other ones are created on first use.
+        """
     def set_hidden_states(self, tensor_name: str, tensor: openvino._pyopenvino.Tensor) -> None:
         ...
 class QwenImageTransformer2DModel:
