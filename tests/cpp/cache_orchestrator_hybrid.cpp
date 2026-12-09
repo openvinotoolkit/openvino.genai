@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <limits>
 
@@ -344,6 +345,34 @@ TEST(TestCacheOrchestratorHybrid, CreateAcceptsCacheIntervalMultiplierForHybridM
                                               [](const std::string&, size_t) {
                                                   return std::numeric_limits<size_t>::max();
                                               }));
+}
+
+TEST(TestCacheOrchestratorHybrid, MessageCheckpointsRejectCacheOffload) {
+    ov::Core core;
+    auto request = core.compile_model(get_dummy_hybrid_model(core, 1, 1), "CPU").create_infer_request();
+    SchedulerConfig config;
+    config.num_kv_blocks = 8;
+    config.cache_interval_multiplier = 4;
+    config.enable_prefix_caching = true;
+    config.linear_attention_checkpoint_mode = LinearAttentionCheckpointMode::MESSAGE_BOUNDARY;
+    config.cache_offload = CacheOffloadConfig{};
+    config.cache_offload->ssd_cache_capacity_gb = 1.0 / 1024;
+    config.cache_offload->kv_cache_dir = std::filesystem::temp_directory_path().string();
+
+    EXPECT_THROW(
+        {
+            try {
+                CacheOrchestrator::create(request, config, [](const std::string&, size_t) {
+                    return std::numeric_limits<size_t>::max();
+                });
+            } catch (const ov::Exception& error) {
+                EXPECT_NE(std::string(error.what()).find("supports only linear_attention_checkpoint_mode INTERVAL"),
+                          std::string::npos)
+                    << error.what();
+                throw;
+            }
+        },
+        ov::Exception);
 }
 
 TEST(TestCacheOrchestratorHybrid, MessageCheckpointRestoreDoesNotCommitKVWithoutLACapacity) {

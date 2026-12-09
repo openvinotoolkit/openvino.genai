@@ -736,7 +736,10 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
             }
             request->update_processed_tokens_num(0);
             if (m_scheduler->get_config().enable_prefix_caching) {
-                m_scheduler->restore_cached_blocks(request);
+                // Runs during generation: the state to rewind to was just computed and is in the device cache.
+                m_scheduler->restore_cached_blocks(request,
+                                                   std::numeric_limits<size_t>::max(),
+                                                   PrefixRestoreSource::DEVICE_ONLY);
             }
             const size_t restored_endpoint = request->get_num_processed_tokens();
             OPENVINO_ASSERT(restored_endpoint <= accepted_endpoint,

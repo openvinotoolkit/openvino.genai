@@ -208,6 +208,10 @@ public:
     }
 
 protected:
+    bool is_speculative_decoding_component() const override {
+        return true;
+    }
+
     void finish_request(SequenceGroup::Ptr request);
     void _pull_awaiting_requests() override {};
     bool _can_publish_kv_only_completed_blocks() const override {

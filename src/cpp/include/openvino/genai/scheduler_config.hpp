@@ -227,6 +227,8 @@ struct SchedulerConfig {
             OPENVINO_ASSERT(!use_cache_eviction, "SchedulerConfig cache_offload is not supported together with use_cache_eviction");
             OPENVINO_ASSERT(!use_sparse_attention,
                             "SchedulerConfig cache_offload is not supported together with use_sparse_attention yet");
+            OPENVINO_ASSERT(!share_in_flight_prefix,
+                            "SchedulerConfig cache_offload is not supported together with share_in_flight_prefix yet");
         }
     }
 

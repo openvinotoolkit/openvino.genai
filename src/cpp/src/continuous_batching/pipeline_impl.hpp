@@ -196,6 +196,11 @@ public:
         return false;
     }
 
+    /// @return Whether this pipeline runs the main or the draft model of speculative decoding.
+    virtual bool is_speculative_decoding_component() const {
+        return false;
+    }
+
     virtual void initialize_prefix_cache(const SequenceGroup::Ptr& group) {
         if (!m_scheduler->get_config().enable_prefix_caching) {
             return;

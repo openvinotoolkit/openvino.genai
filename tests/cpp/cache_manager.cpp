@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <filesystem>
+#include <limits>
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "continuous_batching/scheduler.hpp"
@@ -11,6 +12,7 @@
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/kv_cache_disk_layout.hpp"
 #include "helper.hpp"
+#include "utils.hpp"
 
 using namespace ov::genai;
 
@@ -78,6 +80,56 @@ TEST(TestCacheManager, cache_offload_is_rejected_for_models_with_qsa_index_cache
     offload_config.cache_offload->ssd_cache_capacity_gb = 1.0 / 1024;
     offload_config.cache_offload->kv_cache_dir = std::filesystem::temp_directory_path().string();
     EXPECT_THROW(CacheOrchestrator::create(request, offload_config, get_available_memory), ov::Exception);
+}
+
+TEST(TestCacheManager, device_only_restore_does_not_read_the_offload_store) {
+    ov::Core core;
+    ov::InferRequest request = core.compile_model(get_dummy_model(core, 2), "CPU").create_infer_request();
+    const std::filesystem::path kv_cache_dir =
+        std::filesystem::temp_directory_path() /
+        ("genai_device_only_restore_" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
+    std::filesystem::create_directories(kv_cache_dir);
+
+    SchedulerConfig config;
+    config.num_kv_blocks = 3;
+    config.enable_prefix_caching = true;
+    config.cache_offload = CacheOffloadConfig{};
+    config.cache_offload->ssd_cache_capacity_gb = 1.0 / 1024;
+    config.cache_offload->kv_cache_dir = kv_cache_dir.string();
+    {
+        auto orchestrator = CacheOrchestrator::create(request, config, [](const std::string&, size_t) {
+            return std::numeric_limits<size_t>::max();
+        });
+        // schedule() allocates the device cache in a pipeline; the store reads overwritten blocks from it.
+        orchestrator->allocate_cache_if_needed();
+        const size_t prompt_len = orchestrator->get_block_size(CacheType::KV_CACHE) * 3;
+        const auto make_group = [&](uint64_t id, int64_t token) {
+            std::vector<int64_t> tokens(prompt_len, token);
+            return std::make_shared<SequenceGroup>(id,
+                                                   ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                                   utils::get_greedy_config());
+        };
+        const auto compute_and_release = [&](const SequenceGroup::Ptr& group) {
+            const auto sequence = group->get_running_sequences().front();
+            group->schedule_tokens(prompt_len);
+            orchestrator->allocate_tokens(sequence, group, prompt_len, prompt_len);
+            orchestrator->mark_computed_tokens(sequence, 0, prompt_len);
+            orchestrator->publish_completed_blocks(sequence, 0, prompt_len);
+            orchestrator->free_sequence(sequence->get_id());
+        };
+
+        compute_and_release(make_group(0, 10));
+        // Takes every device block, so the first prompt's blocks are overwritten and go to the store.
+        compute_and_release(make_group(1, 20));
+
+        const auto reader = make_group(2, 10);
+        orchestrator->restore_cached_blocks(reader, std::numeric_limits<size_t>::max(), PrefixRestoreSource::DEVICE_ONLY);
+        EXPECT_EQ(reader->get_num_processed_tokens(), 0);
+
+        orchestrator->restore_cached_blocks(reader);
+        EXPECT_GT(reader->get_num_processed_tokens(), 0);
+    }
+    std::filesystem::remove_all(kv_cache_dir);
 }
 
 TEST(TestCacheManager, test_kv_blocks_param) {

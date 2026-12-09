@@ -493,6 +493,11 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     if (sampling_params_copy.eos_token_id == -1)
         sampling_params_copy.set_eos_token_id(m_generation_config.eos_token_id);
     sampling_params_copy.validate();
+    // The main and the draft model each have an offload store; keeping the same prefixes in both is not done yet.
+    OPENVINO_ASSERT(!sampling_params_copy.cache_retention.has_value() ||
+                        !m_scheduler->get_config().cache_offload.has_value() || !is_speculative_decoding_component(),
+                    "GenerationConfig cache_retention is not supported yet with speculative decoding when "
+                    "SchedulerConfig cache_offload is set");
     // Beam search selects tokens without the LogitProcessor, so it would sample suppressed ids
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),

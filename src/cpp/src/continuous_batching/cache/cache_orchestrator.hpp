@@ -36,6 +36,14 @@
 
 namespace ov::genai {
 
+/// Where a prefix restore may take cached blocks from.
+enum class PrefixRestoreSource {
+    /// The device prefix cache and the offload store. Reading the store blocks, so it runs outside a pipeline step.
+    DEVICE_AND_STORE,
+    /// The device prefix cache only: restores that run during a pipeline step.
+    DEVICE_ONLY,
+};
+
 /**
  * @brief Aggregates multiple cache type managers and block managers, presenting a unified,
  *        cache-type-agnostic interface.
@@ -254,6 +262,13 @@ public:
         OPENVINO_ASSERT(orchestrator->has_registered_types(), "No supported cache types detected in the model");
 
         if (config.cache_offload.has_value()) {
+            // MESSAGE_BOUNDARY keeps its saved states outside the linear-attention block manager, where the offload
+            // hooks don't see them.
+            OPENVINO_ASSERT(!orchestrator->m_block_managers.count(CacheType::LINEAR_ATTENTION_CACHE) ||
+                                config.linear_attention_checkpoint_mode == LinearAttentionCheckpointMode::INTERVAL,
+                            "SchedulerConfig cache_offload supports only linear_attention_checkpoint_mode INTERVAL "
+                            "for models with linear attention, got ",
+                            ov::genai::to_string(config.linear_attention_checkpoint_mode));
             orchestrator->enable_cache_offload(*config.cache_offload, allocation_device);
         }
 
@@ -529,7 +544,7 @@ public:
         if (kv_it != m_block_managers.end() && m_block_managers.size() == 1) {
             kv_it->second->restore_cached_blocks_with_generated(sequence_group, max_processed_tokens);
         } else {
-            restore_cached_blocks(sequence_group, max_processed_tokens);
+            restore_cached_blocks(sequence_group, max_processed_tokens, PrefixRestoreSource::DEVICE_ONLY);
         }
     }
 
@@ -561,16 +576,18 @@ public:
             }
         }
         sequence_group->preempt_tokens(sequence_group->get_num_processed_tokens());
-        restore_cached_blocks(sequence_group);
+        restore_cached_blocks(sequence_group, std::numeric_limits<size_t>::max(), PrefixRestoreSource::DEVICE_ONLY);
     }
 
     void restore_cached_blocks(const SequenceGroup::Ptr& sequence_group,
-                               size_t max_processed_tokens = std::numeric_limits<size_t>::max()) {
+                               size_t max_processed_tokens = std::numeric_limits<size_t>::max(),
+                               PrefixRestoreSource source = PrefixRestoreSource::DEVICE_AND_STORE) {
+        const bool use_store = m_offload->enabled() && source == PrefixRestoreSource::DEVICE_AND_STORE;
         CacheOffloadCoordinator::WarmupReport found;
         size_t reused_tokens = 0;
-        restore_cached_blocks_impl(sequence_group, max_processed_tokens, found, reused_tokens);
+        restore_cached_blocks_impl(sequence_group, max_processed_tokens, use_store, found, reused_tokens);
         // Once per restore, after it is decided, also when nothing was found, so a store sees every request.
-        if (m_offload->enabled()) {
+        if (use_store) {
             m_offload->report_restore(sequence_group, found, reused_tokens);
         }
     }
@@ -580,6 +597,7 @@ private:
     /// the prefix length that was finally restored; the latter stays 0 when the restore did not happen.
     void restore_cached_blocks_impl(const SequenceGroup::Ptr& sequence_group,
                                     size_t max_processed_tokens,
+                                    bool use_store,
                                     CacheOffloadCoordinator::WarmupReport& found,
                                     size_t& reused_tokens) {
         if (m_block_managers.empty()) {
@@ -593,7 +611,7 @@ private:
                 "Prefix restore supports only KV and linear-attention caches");
 
         // Refill the in-memory prefix cache from disk first, so the restore below sees those blocks as cached.
-        if (m_offload->enabled()) {
+        if (use_store) {
             // Warming writes into physical blocks, which a pipeline that has not scheduled anything yet has not
             // allocated. Allocating rebinds the cache tensors, so it must not overlap a step of the pipeline.
             const DevicePhaseGuard begin_device_phase = [this] {

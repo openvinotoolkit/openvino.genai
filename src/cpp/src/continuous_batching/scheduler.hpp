@@ -573,8 +573,10 @@ public:
     }
 
     void restore_cached_blocks(const SequenceGroup::Ptr& sequence_group,
-                               size_t max_processed_tokens = std::numeric_limits<size_t>::max()) {
-        if (m_config.cache_offload.has_value() && m_config.num_kv_blocks == 0 && m_config.cache_size == 0) {
+                               size_t max_processed_tokens = std::numeric_limits<size_t>::max(),
+                               PrefixRestoreSource source = PrefixRestoreSource::DEVICE_AND_STORE) {
+        if (source == PrefixRestoreSource::DEVICE_AND_STORE && m_config.cache_offload.has_value() &&
+            m_config.num_kv_blocks == 0 && m_config.cache_size == 0) {
             // Blocks are read back into free cache blocks, which a dynamically sized cache only has once schedule()
             // has sized it, so a request arriving first has to size it here and keep it growing afterwards.
             // schedule() runs under the execution mutex, which sizing the cache and the flag have to be too.
@@ -583,7 +585,7 @@ public:
             m_cache_orchestrator->ensure_sequence_capacity(sequence_group);
             m_dynamic_memory_allocation = true;
         }
-        m_cache_orchestrator->restore_cached_blocks(sequence_group, max_processed_tokens);
+        m_cache_orchestrator->restore_cached_blocks(sequence_group, max_processed_tokens, source);
     }
 
     const SchedulerConfig& get_config() const {

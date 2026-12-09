@@ -319,6 +319,42 @@ def test_cache_offload_rejects_invalid_scheduler_config(
         ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, scheduler_config, "CPU")
 
 
+def test_cache_offload_rejects_share_in_flight_prefix(model_facebook_opt_125m: OVConvertedModelSchema, tmp_path: Path):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.share_in_flight_prefix = True
+    scheduler_config.cache_offload = CacheOffloadConfig(ssd_cache_capacity_gb=0.25, kv_cache_dir=str(tmp_path))
+
+    with pytest.raises(RuntimeError, match="cache_offload is not supported together with share_in_flight_prefix"):
+        ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, scheduler_config, "CPU")
+
+
+def test_cache_offload_with_speculative_decoding_rejects_cache_retention(tmp_path: Path):
+    target_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3").models_path
+    properties = {hints.inference_precision: ov.Type.f32, hints.kv_cache_precision: ov.Type.f32}
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    # The draft keeps its own config without offload: a draft that copies it opens the target's store directory.
+    draft_scheduler_config = SchedulerConfig()
+    draft_scheduler_config.enable_prefix_caching = True
+    scheduler_config.cache_offload = CacheOffloadConfig(ssd_cache_capacity_gb=0.25, kv_cache_dir=str(tmp_path))
+    pipe = ContinuousBatchingPipeline(
+        target_path,
+        scheduler_config,
+        "CPU",
+        {
+            **properties,
+            "draft_model": draft_model(target_path, "CPU", scheduler_config=draft_scheduler_config, **properties),
+        },
+    )
+    config = GenerationConfig(do_sample=False, max_new_tokens=4, num_assistant_tokens=3)
+    assert pipe.generate(["What's OpenVINO?"], [config])[0].m_generation_ids
+
+    config.cache_retention = CacheRetentionConfig(priority=10)
+    with pytest.raises(RuntimeError, match="cache_retention is not supported yet with speculative decoding"):
+        pipe.generate(["What's OpenVINO?"], [config])
+
+
 def test_cache_offload_restores_an_evicted_prefix_with_the_same_output(
     model_facebook_opt_125m: OVConvertedModelSchema, tmp_path: Path
 ):
