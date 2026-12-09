@@ -137,8 +137,12 @@ class WeightCompressionConfig:
         import nncf
         from nncf.quantization.advanced_parameters import AdvancedCompressionParameters, GroupSizeFallbackMode
 
+        mode = self.mode
+        if mode == "mxfp8":
+            mode = "mxfp8_e4m3"
+
         kwargs = {
-            "mode": nncf.CompressWeightsMode(self.mode),
+            "mode": nncf.CompressWeightsMode(mode),
             "ratio": self.ratio,
             "group_size": self.group_size,
             "all_layers": self.all_layers,
@@ -204,7 +208,7 @@ def validate_weight_compression_args(args) -> None:
     # Options the selected format does not implement are rejected instead of being silently dropped.
     if weight_format in ("fp32", "fp16"):
         ignored = _provided_options(args, _4BIT_ONLY_OPTIONS + ("sym",))
-    elif weight_format in ("mxfp4", "nf4", "cb4"):
+    elif weight_format in ("mxfp8", "mxfp4", "nf4", "cb4"):
         # These formats have no zero point, so there is no symmetric variant to select.
         ignored = _provided_options(args, ("sym",))
     elif weight_format == "int8":
@@ -263,7 +267,7 @@ def weight_compression_config_from_args(args) -> WeightCompressionConfig | None:
     if weight_format == "int4":
         mode = "int4_sym" if params["sym"] else "int4_asym"
     else:
-        mode = weight_format  # mxfp4, nf4, cb4
+        mode = weight_format  # mxfp8, mxfp4, nf4, cb4
     return WeightCompressionConfig(
         mode=mode,
         ratio=params["ratio"],
