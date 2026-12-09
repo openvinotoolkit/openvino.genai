@@ -1,0 +1,285 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+
+#include <gtest/gtest.h>
+
+#include <numeric>
+
+#include "continuous_batching/cache/linear_attention_checkpoints.hpp"
+#include "sequence_group.hpp"
+#include "utils.hpp"
+
+namespace {
+
+using namespace ov::genai;
+
+constexpr size_t BLOCK_SIZE = 4;
+
+SequenceGroup::Ptr make_group(std::vector<int64_t> tokens, uint64_t request_id) {
+    return std::make_shared<SequenceGroup>(request_id,
+                                           ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                           utils::get_greedy_config());
+}
+
+std::vector<int64_t> make_tokens(size_t length, int64_t first) {
+    std::vector<int64_t> tokens(length);
+    std::iota(tokens.begin(), tokens.end(), first);
+    return tokens;
+}
+
+/// Places checkpoints at fixed positions, so the tests below check LinearAttentionCheckpointCache on its own.
+class FixedPlacement final : public ILinearAttentionCheckpointPlacement {
+public:
+    explicit FixedPlacement(std::vector<size_t> positions) : m_positions{std::move(positions)} {}
+
+    std::vector<size_t> get_prompt_checkpoints(const SequenceGroup&, size_t restored, size_t) const override {
+        std::vector<size_t> positions;
+        std::copy_if(m_positions.begin(), m_positions.end(), std::back_inserter(positions), [restored](size_t position) {
+            return position > restored;
+        });
+        return positions;
+    }
+
+private:
+    std::vector<size_t> m_positions;
+};
+
+struct StepRows {
+    int read;
+    int write;
+};
+
+/// Runs one step of @p num_tokens for @p group whose live row is @p live_row.
+StepRows run_step(LinearAttentionCheckpointCache& cache, const SequenceGroup::Ptr& group, size_t num_tokens,
+                  int live_row) {
+    const Sequence::Ptr sequence = group->get_sequences().front();
+    group->schedule_tokens(cache.limit_scheduled_tokens(group, num_tokens));
+    const auto [read, write] = cache.get_step_rows(group, sequence->get_id(), live_row);
+    group->finish_iteration();
+    cache.complete_step(sequence, group->get_num_processed_tokens());
+    return {read, write};
+}
+
+int allocate_live_row(BlockManager& rows, const SequenceGroup::Ptr& group) {
+    const Sequence::Ptr sequence = group->get_sequences().front();
+    rows.allocate_tokens(sequence, group, 1, group->get_prompt_len());
+    return rows.get_block_table(sequence->get_id(), 0).front()->get_index();
+}
+
+}  // namespace
+
+TEST(MessageBoundaryPlacement, saves_at_message_boundaries_and_kv_hit_rounded_down_to_blocks) {
+    constexpr int64_t message_start = 100;
+    MessageBoundaryPlacement placement(BLOCK_SIZE);
+    placement.set_generation_prompt({message_start, 50, 51});
+    // System message [0, 7), user message [7, 15), generation prompt [15, 18).
+    const auto group = make_group({message_start, 1, 2, 3, 4, 5, 6, message_start, 7, 8, 9, 10, 11, 12, 13,
+                                   message_start, 50, 51},
+                                  0);
+
+    EXPECT_EQ(placement.get_prompt_checkpoints(*group, 0, 9), (std::vector<size_t>{4, 8, 12}));
+    // Only positions after the restored prefix are saved again.
+    EXPECT_EQ(placement.get_prompt_checkpoints(*group, 8, 9), (std::vector<size_t>{12}));
+}
+
+TEST(MessageBoundaryPlacement, finds_generation_prompt_rendered_with_other_options) {
+    constexpr int64_t message_start = 100;
+    MessageBoundaryPlacement placement(BLOCK_SIZE);
+    placement.set_generation_prompt({message_start, 50, 51});
+    // The template rendered disabled thinking (60, 61) after the generation prompt's first token.
+    const auto group = make_group({message_start, 1, 2, 3, 4, 5, 6, 7, 8, 9, message_start, 50, 60, 61}, 0);
+
+    EXPECT_EQ(placement.get_prompt_checkpoints(*group, 0, 0), (std::vector<size_t>{8}));
+}
+
+TEST(LinearAttentionCheckpointCache, saves_state_at_prompt_checkpoint_in_a_fresh_row_and_reads_it_next_step) {
+    BlockManager rows(8, false, 1, 1, 1);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 8, std::make_unique<FixedPlacement>(std::vector<size_t>{6}));
+    const auto group = make_group(make_tokens(10, 0), 0);
+    const int live_row = allocate_live_row(rows, group);
+    cache.plan_prompt_checkpoints(group, 0, 0);
+
+    // The step stops at the checkpoint and writes its state to a fresh row instead of the live row.
+    const StepRows first = run_step(cache, group, 10, live_row);
+    EXPECT_EQ(group->get_num_processed_tokens(), 6);
+    EXPECT_EQ(first.read, live_row);
+    EXPECT_NE(first.write, live_row);
+    EXPECT_EQ(cache.num_saved_states(), 1);
+
+    // The next step continues from the saved row and writes the live row again.
+    const StepRows second = run_step(cache, group, 4, live_row);
+    EXPECT_EQ(second.read, first.write);
+    EXPECT_EQ(second.write, live_row);
+
+    // A request with the same first 6 tokens finds the state, one with other tokens does not.
+    auto same_prefix = make_tokens(12, 0);
+    same_prefix[8] = 1000;
+    EXPECT_EQ(cache.find(make_group(same_prefix, 1)->get_sequences().front(), 11), 6);
+    EXPECT_EQ(cache.find(make_group(make_tokens(12, 1), 2)->get_sequences().front(), 11), 0);
+
+    cache.free_sequence(group->get_sequences().front()->get_id());
+    rows.free_sequence(group->get_sequences().front()->get_id());
+}
+
+TEST(LinearAttentionCheckpointCache, saves_state_at_last_block_boundary_when_sequence_is_freed) {
+    BlockManager rows(8, false, 1, 1, 1);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 8, std::make_unique<FixedPlacement>(std::vector<size_t>{}));
+    const auto group = make_group(make_tokens(11, 0), 0);
+    const int live_row = allocate_live_row(rows, group);
+    cache.plan_prompt_checkpoints(group, 0, 0);
+
+    for (size_t num_tokens : {4, 4, 3}) {
+        run_step(cache, group, num_tokens, live_row);
+    }
+    EXPECT_EQ(cache.num_saved_states(), 0);
+
+    cache.free_sequence(group->get_sequences().front()->get_id());
+    rows.free_sequence(group->get_sequences().front()->get_id());
+
+    EXPECT_EQ(cache.num_saved_states(), 1);
+    EXPECT_EQ(cache.find(make_group(make_tokens(12, 0), 1)->get_sequences().front(), 11), 8);
+}
+
+TEST(LinearAttentionCheckpointCache, restored_sequence_reads_saved_state_in_its_first_step) {
+    BlockManager rows(8, false, 1, 1, 1);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 8, std::make_unique<FixedPlacement>(std::vector<size_t>{8}));
+    const auto writer = make_group(make_tokens(10, 0), 0);
+    const int writer_row = allocate_live_row(rows, writer);
+    cache.plan_prompt_checkpoints(writer, 0, 0);
+    const StepRows saved = run_step(cache, writer, 10, writer_row);
+
+    const auto reader = make_group(make_tokens(12, 0), 1);
+    const Sequence::Ptr reader_sequence = reader->get_sequences().front();
+    ASSERT_EQ(cache.find(reader_sequence, 11), 8);
+    {
+        auto restore = cache.prepare_restore(reader_sequence, 8);
+        ASSERT_TRUE(restore);
+        restore->apply();
+    }
+    reader->update_processed_tokens_num(8);
+    const int reader_row = allocate_live_row(rows, reader);
+    cache.plan_prompt_checkpoints(reader, 8, 8);
+
+    // The step ends inside a block, so it writes the live row.
+    const StepRows first = run_step(cache, reader, 3, reader_row);
+    EXPECT_EQ(first.read, saved.write);
+    EXPECT_EQ(first.write, reader_row);
+
+    for (const auto& group : {writer, reader}) {
+        cache.free_sequence(group->get_sequences().front()->get_id());
+        rows.free_sequence(group->get_sequences().front()->get_id());
+    }
+}
+
+TEST(LinearAttentionCheckpointCache, gives_saved_rows_back_to_sequences_when_pool_is_full) {
+    BlockManager rows(1, false, 1, 1, 1, false, /*max_total_blocks=*/2);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 8, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    const auto writer = make_group(make_tokens(6, 0), 0);
+    const int writer_row = allocate_live_row(rows, writer);
+    cache.plan_prompt_checkpoints(writer, 0, 0);
+    run_step(cache, writer, 6, writer_row);
+    run_step(cache, writer, 2, writer_row);
+    // The writer's end checkpoint holds the saved row until the writer's checkpoint state is freed.
+    cache.free_sequence(writer->get_sequences().front()->get_id());
+    ASSERT_EQ(cache.num_saved_states(), 1);
+    ASSERT_EQ(rows.num_free_blocks(), 0);
+
+    // The pool is at its ceiling; the saved state, held by the cache only, gives its row to a new sequence.
+    const auto reader = make_group(make_tokens(6, 50), 1);
+    EXPECT_TRUE(rows.can_allocate_tokens(reader, 1));
+    allocate_live_row(rows, reader);
+    EXPECT_EQ(cache.num_saved_states(), 0);
+
+    rows.free_sequence(writer->get_sequences().front()->get_id());
+    rows.free_sequence(reader->get_sequences().front()->get_id());
+}
+
+TEST(LinearAttentionCheckpointCache, evicts_least_recently_used_state_at_capacity) {
+    BlockManager rows(8, false, 1, 1, 1);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 1, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    for (uint64_t request_id : {0, 1}) {
+        const auto group = make_group(make_tokens(6, static_cast<int64_t>(request_id) * 100), request_id);
+        const int live_row = allocate_live_row(rows, group);
+        cache.plan_prompt_checkpoints(group, 0, 0);
+        run_step(cache, group, 6, live_row);
+        cache.free_sequence(group->get_sequences().front()->get_id());
+        rows.free_sequence(group->get_sequences().front()->get_id());
+    }
+
+    EXPECT_EQ(cache.num_saved_states(), 1);
+    EXPECT_EQ(cache.find(make_group(make_tokens(6, 0), 2)->get_sequences().front(), 5), 0);
+    EXPECT_EQ(cache.find(make_group(make_tokens(6, 100), 3)->get_sequences().front(), 5), 4);
+}
+
+TEST(LinearAttentionCheckpointCache, failed_step_discards_reserved_block_without_publishing) {
+    BlockManager rows(2, false, 1, 1, 1, false, /*max_total_blocks=*/2);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 2, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    const auto group = make_group(make_tokens(6, 0), 0);
+    const auto seq_id = group->get_sequences().front()->get_id();
+    const int live = allocate_live_row(rows, group);
+    cache.plan_prompt_checkpoints(group, 0, 0);
+    group->schedule_tokens(4);
+    const auto [read, write] = cache.get_step_rows(group, seq_id, live);
+    ASSERT_NE(read, write);
+    ASSERT_EQ(rows.num_free_blocks(), 0);
+
+    cache.free_sequence(seq_id, /*publish_end=*/false);
+    EXPECT_EQ(cache.find(group->get_sequences().front(), 4), 0);
+    EXPECT_EQ(rows.num_free_blocks(), 1);
+    rows.free_sequence(seq_id);
+}
+
+TEST(LinearAttentionCheckpointCache, readers_keep_an_evicted_block_until_both_release_it) {
+    BlockManager rows(4, false, 1, 1, 1, false, /*max_total_blocks=*/4);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 1, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    const auto first = make_group(make_tokens(6, 0), 0);
+    const int first_live = allocate_live_row(rows, first);
+    cache.plan_prompt_checkpoints(first, 0, 0);
+    run_step(cache, first, 6, first_live);
+    cache.free_sequence(first->get_sequences().front()->get_id());
+    rows.free_sequence(first->get_sequences().front()->get_id());
+
+    const auto group_a = make_group(make_tokens(6, 0), 1);
+    const auto group_b = make_group(make_tokens(6, 0), 2);
+    const auto reader_a = group_a->get_sequences().front();
+    const auto reader_b = group_b->get_sequences().front();
+    for (const auto& reader : {reader_a, reader_b}) {
+        auto restore = cache.prepare_restore(reader, 4);
+        ASSERT_TRUE(restore);
+        restore->apply();
+    }
+    EXPECT_EQ(rows.num_free_blocks(), 3);
+
+    const auto second = make_group(make_tokens(6, 100), 3);
+    const int second_live = allocate_live_row(rows, second);
+    cache.plan_prompt_checkpoints(second, 0, 0);
+    run_step(cache, second, 6, second_live);
+    EXPECT_EQ(cache.find(reader_a, 4), 0);
+    EXPECT_EQ(rows.num_free_blocks(), 1);
+    cache.free_sequence(reader_a->get_id(), /*publish_end=*/false);
+    EXPECT_EQ(rows.num_free_blocks(), 1);
+    cache.free_sequence(reader_b->get_id(), /*publish_end=*/false);
+    EXPECT_EQ(rows.num_free_blocks(), 2);
+    cache.free_sequence(second->get_sequences().front()->get_id());
+    rows.free_sequence(second->get_sequences().front()->get_id());
+}
+
+TEST(LinearAttentionCheckpointCache, restore_does_not_pin_the_last_block_needed_for_admission) {
+    BlockManager rows(2, false, 1, 1, 1, false, /*max_total_blocks=*/2);
+    LinearAttentionCheckpointCache cache(rows, BLOCK_SIZE, 2, std::make_unique<FixedPlacement>(std::vector<size_t>{4}));
+    const auto writer = make_group(make_tokens(6, 0), 0);
+    const int live = allocate_live_row(rows, writer);
+    cache.plan_prompt_checkpoints(writer, 0, 0);
+    run_step(cache, writer, 6, live);
+    cache.free_sequence(writer->get_sequences().front()->get_id());
+
+    const auto reader = make_group(make_tokens(6, 0), 1);
+    const auto sequence = reader->get_sequences().front();
+    ASSERT_EQ(cache.find(sequence, 4), 4);
+    EXPECT_FALSE(cache.prepare_restore(sequence, 4));
+    EXPECT_TRUE(rows.can_allocate_tokens(reader, 1));
+    allocate_live_row(rows, reader);
+    EXPECT_EQ(rows.get_total_block_count(), 2);
+    rows.free_sequence(writer->get_sequences().front()->get_id());
+    rows.free_sequence(sequence->get_id());
+}
