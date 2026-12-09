@@ -68,10 +68,19 @@ offload costs when it is idle.
 Every pair is within noise; prompt tokens computed and reused are identical.
 
 The `fanout` priority-with-sharing and sharing-only runs have no offload pair: the combination is rejected until
-I-3. Their numbers relative to the default run (agent time to first token −85% and −61%) are close to the POC
-report's (−90% and −57%), but the absolute times here are about 3–4× lower (default agent time to first token 5.3 s
-against 19.8 s). That report was made earlier; an exact comparison needs the POC branch run on the same machine
-state (see "Not covered").
+I-3.
+
+**Same behavior as the POC branch with offload off.** `fanout` from `as/request_priority_poc` (`dd3ba0828`), run
+on the same machine right after these runs, schedules identically: the same number of steps (one run differs by
+one step) and the same prompt tokens computed and reused in all four runs. Agent time to first token: priority
+2982 ms (here 2973 ms), priority + sharing 823 ms (819 ms), sharing 2103 ms (2095 ms). Its default run took 6379 ms
+(here 5347 ms) with the same schedule, because its full steps took 342 ms against 244 ms in its other runs: the
+first run of a process has no pause before it, and its speed varies in both directions (in `retention` here the
+first run's steps are 5% faster than the others').
+
+The POC report's `fanout` numbers are 3–4× higher (default agent time to first token 19.8 s, workload 37 s) because
+its full steps took about 750–800 ms, against about 245 ms now, while its `demo` steps took about 220 ms like now.
+The scheduling matches (same prompt tokens reused with sharing); the machine was slower in that run.
 
 ## 2. Released requests: `pressure`
 
@@ -139,10 +148,10 @@ that ends with a tool call, `{-1}` (evict first) for an agent's last call and fo
 - Hybrid models (Qwen3.5, linear attention): the local environment can't export them (transformers 5.5.4). The
   `INTERVAL` restart tables of #4680 and the `hybrid_checkpoint_workload.py` runs need an environment with the CI
   export recipe.
-- An exact check that the merge left the POC unchanged with offload off: running the POC branch and this branch on
-  the same machine state and comparing traces.
+- The same comparison with the POC branch for `demo`, `pressure` and `retention`; only `fanout` was run on both.
 - Repeated runs: one run per configuration; the paired runs follow the same schedule, but small differences (a few
-  percent) are within run-to-run noise.
+  percent) are within run-to-run noise. The first run of a process starts without a pause, so its step times vary
+  more: compare it with care.
 - A restart: a second process reading the store of the first one.
 
 ## Reproduce
