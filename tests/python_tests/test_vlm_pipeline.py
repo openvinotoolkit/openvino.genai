@@ -2813,8 +2813,8 @@ OPTIMUM_VS_GENAI_MODEL_EXPECTED_FAIL_CASES = {
     "*tiny-random-qwen38-flash-next/*/GRAPH/image-100x77": "CVS-180070",
     "*tiny-random-qwen38-flash-next/*/image-350x350": "CVS-180070",
     # Qwen3.8-Flash-Next video cases
-    "*tiny-random-qwen38-flash-next/*/video-*": "CVS-199012",
-    "*tiny-random-qwen38-flash-next/*/preresized-image+video": "CVS-199012",
+    "*tiny-random-qwen38-flash-next/*/video-*": "CVS-180070",
+    "*tiny-random-qwen38-flash-next/*/preresized-image+video": "CVS-180070",
     # llava-next-video graph pre-processing 'real' resize cases that include video
     "*tiny-random-llava-next-video/*/GRAPH/video*": "CVS-180070",
     "*tiny-random-llava-next-video/*/GRAPH/image*/video*": "CVS-180070",
