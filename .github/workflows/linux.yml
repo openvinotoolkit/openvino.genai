@@ -925,6 +925,8 @@ jobs:
           source ${{ env.INSTALL_DIR }}/setupvars.sh
           # Transformers 5.5 is failing, pin 5.0 for now; tracking issue CVS-194062.
           python -m pip install transformers==5.0.0
+          # Needed for kokoro tts llm_bench tests
+          python -m pip install -r "${{ env.SRC_DIR }}/tests/python_tests/deps/kokoro/requirements.txt"
           python -m pip install --no-deps "git+https://github.com/huggingface/optimum-intel.git@afc4d9709dea2ace2e7b74faa9b434b917ce189b#egg=optimum-intel"
           python -m pytest -vs ${{ env.SRC_DIR }}/tests/python_tests/samples/test_tools_llm_benchmark.py -m "samples and not transformers_lower_v5 and not transformers_higher_v5_1 and not llm_bench_qwen3_tts and not sensevoice and not qwen3_forced_aligner" -k "not image2video and not gemma4_speech_to_text"
         env:
