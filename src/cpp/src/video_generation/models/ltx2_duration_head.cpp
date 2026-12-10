@@ -117,16 +117,17 @@ size_t LTX2DurationHead::duration_to_num_frames(float seconds,
     if (num_frames < min_frames) {
         // Flooring undershot the lower bound; the next grid point up is the in-bounds choice
         num_frames += ratio;
-        OPENVINO_ASSERT(num_frames <= max_frames,
-                        "Duration bounds [",
-                        min_seconds,
-                        "s, ",
-                        max_seconds,
-                        "s] at ",
-                        frame_rate,
-                        " fps admit no frame count on the VAE's temporal grid (k * ",
-                        ratio,
-                        " + 1)");
     }
+    // Also when the upper bound is below the lower one, e.g. at a very low frame rate
+    OPENVINO_ASSERT(num_frames <= max_frames,
+                    "Duration bounds [",
+                    min_seconds,
+                    "s, ",
+                    max_seconds,
+                    "s] at ",
+                    frame_rate,
+                    " fps admit no frame count on the VAE's temporal grid (k * ",
+                    ratio,
+                    " + 1)");
     return static_cast<size_t>(num_frames);
 }
