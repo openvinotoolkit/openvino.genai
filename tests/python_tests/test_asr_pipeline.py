@@ -1597,26 +1597,17 @@ def test_asr_streaming_session_transcribes(pipelines_fixture, sample_from_datase
     # whatever test runs next against this same (fixture-cached) pipeline.
     try:
         block_size = 8000  # 0.5s at 16 kHz
-        committed_text = ""
-        saw_final = False
+        results = []
         for start in range(0, len(audio), block_size):
             session.push(audio[start : start + block_size].tolist())
-            while True:
-                result = session.read()
-                if result is None:
-                    break
-                committed_text = result.committed_text
-                saw_final = saw_final or result.is_final
+            results.extend(drain_reads(session))
         session.end()
-        while True:
-            result = session.read()
-            if result is None:
-                break
-            committed_text = result.committed_text
-            saw_final = saw_final or result.is_final
+        results.extend(drain_reads(session))
     finally:
         del session
 
+    saw_final = any(result.is_final for result in results)
+    committed_text = results[-1].committed_text if results else ""
     assert saw_final, "Session never delivered a final (is_final=True) result."
     assert committed_text.strip(), "Streaming session produced no committed text."
 
@@ -1651,13 +1642,9 @@ def test_asr_streaming_session_single_slot(pipelines_fixture, sample_from_datase
         second_session.read()  # first_session still holds the only slot.
 
     first_session.end()
-    saw_final = False
-    while True:
-        result = first_session.read()
-        if result is None:
-            break
-        saw_final = saw_final or result.is_final
-    assert saw_final, "Session never delivered a final (is_final=True) result."
+    assert any(
+        result.is_final for result in drain_reads(first_session)
+    ), "Session never delivered a final (is_final=True) result."
 
     # The slot was released right after that last decode pass completed, so this succeeds even though
     # first_session hasn't been destroyed (or even dropped) yet.
@@ -1738,6 +1725,21 @@ def make_redecode_streaming_config(**fields):
     return config
 
 
+MAX_RESULTS_PER_DRAIN = 200  # Far above what any test here needs; only a runaway loop reaches it.
+
+
+def drain_reads(session, max_results=MAX_RESULTS_PER_DRAIN):
+    """Calls read() until it returns None and returns the results.
+
+    A read() that returns a result without consuming audio would loop forever. The bound turns that into a failure.
+    """
+    results = []
+    while (result := session.read()) is not None:
+        results.append(result)
+        assert len(results) <= max_results, f"read() returned more than {max_results} results in one drain."
+    return results
+
+
 def audio_of_length(audio, num_samples):
     return np.tile(audio, -(-num_samples // len(audio)))[:num_samples]
 
@@ -1757,12 +1759,10 @@ def stream_audio(
             session.push(audio[start : start + block_size].tolist())
             if not end_after_drain and index == len(starts) - 1:
                 session.end()
-            while (result := session.read()) is not None:
-                results.append(result)
+            results.extend(drain_reads(session))
         if end_after_drain:
             session.end()
-        while (result := session.read()) is not None:
-            results.append(result)
+        results.extend(drain_reads(session))
     finally:
         del session
     return results
@@ -1886,7 +1886,7 @@ def test_asr_streaming_redecode_committed_text_has_no_replacement_characters(
 
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-@pytest.mark.parametrize("num_samples", [0, 1600, STREAMING_CHUNK_SAMPLES - 1])
+@pytest.mark.parametrize("num_samples", [0, 160, 1600, STREAMING_CHUNK_SAMPLES - 1])
 def test_asr_streaming_redecode_audio_shorter_than_a_chunk(pipelines_fixture, sample_from_dataset, num_samples):
     _, genai_pipe, model_id, _ = pipelines_fixture
     audio = audio_of_length(sample_from_dataset, STREAMING_CHUNK_SAMPLES)[:num_samples]
@@ -1900,6 +1900,32 @@ def test_asr_streaming_redecode_audio_shorter_than_a_chunk(pipelines_fixture, sa
     assert results[0].is_final
     if num_samples == 0:
         assert results[0].committed_text == ""
+
+
+@pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_asr_streaming_redecode_chunk_shorter_than_minimum_model_input(pipelines_fixture, sample_from_dataset):
+    # A 1 ms chunk makes the first pass decode 16 samples, fewer than the feature extractor needs.
+    # The pass must succeed instead of failing and being retried forever.
+    _, genai_pipe, model_id, _ = pipelines_fixture
+    audio = audio_of_length(sample_from_dataset, STREAMING_CHUNK_SAMPLES)[:160]  # 10 passes
+    session = ov_genai.ASRStreamingSession(
+        genai_pipe,
+        make_redecode_streaming_config(chunk_size_sec=0.001),
+        make_streaming_generation_config(model_id, max_new_tokens=16),
+    )
+    session.push(audio.tolist())
+    session.end()
+    # 160 samples in 16-sample chunks: 9 full-chunk passes plus the final one. 11 allows for the chunk size
+    # rounding down to 15 samples. The bound inside the loop turns a pass that doesn't consume audio into a test
+    # failure instead of an endless loop.
+    max_passes = 11
+    results = []
+    while (result := session.read()) is not None:
+        results.append(result)
+        assert len(results) <= max_passes
+    assert 10 <= len(results) <= max_passes
+    assert results[-1].is_final
 
 
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_ASR_PARAMS, indirect=True)
@@ -2045,13 +2071,10 @@ def test_asr_streaming_session_rejected_read_loses_no_audio(pipelines_fixture, s
             waiting.read()
 
         holder.end()
-        while holder.read() is not None:
-            pass  # The final result releases the slot.
+        drain_reads(holder)  # The final result releases the slot.
 
-        results = []
         waiting.end()
-        while (result := waiting.read()) is not None:
-            results.append(result)
+        results = drain_reads(waiting)
     finally:
         del holder, waiting
 
@@ -2084,11 +2107,9 @@ def test_asr_streaming_session_outlives_its_pipeline(request, pipelines_fixture,
     try:
         for start in range(0, len(audio), STREAMING_CHUNK_SAMPLES):
             session.push(audio[start : start + STREAMING_CHUNK_SAMPLES].tolist())
-            while (result := session.read()) is not None:
-                results.append(result)
+            results.extend(drain_reads(session))
         session.end()
-        while (result := session.read()) is not None:
-            results.append(result)
+        results.extend(drain_reads(session))
     finally:
         del session
 
@@ -2119,23 +2140,14 @@ def test_qwen3_asr_streaming_session_concurrent_on_pa(pipelines_fixture, sample_
         session = ov_genai.ASRStreamingSession(genai_pipe, streaming_config, generation_config)
         try:
             block_size = 8000  # 0.5s at 16 kHz
-            committed_text = ""
-            saw_final = False
+            session_results = []
             for start in range(0, len(audio), block_size):
                 session.push(audio[start : start + block_size].tolist())
-                while True:
-                    result = session.read()
-                    if result is None:
-                        break
-                    committed_text = result.committed_text
-                    saw_final = saw_final or result.is_final
+                session_results.extend(drain_reads(session))
             session.end()
-            while True:
-                result = session.read()
-                if result is None:
-                    break
-                committed_text = result.committed_text
-                saw_final = saw_final or result.is_final
+            session_results.extend(drain_reads(session))
+            saw_final = any(result.is_final for result in session_results)
+            committed_text = session_results[-1].committed_text if session_results else ""
             return saw_final, committed_text
         finally:
             del session
