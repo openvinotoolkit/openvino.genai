@@ -8,13 +8,10 @@
 #include <memory>
 #include <string>
 
-#include <nlohmann/json.hpp>
-
 #include "openvino/core/any.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/genai/common_types.hpp"
 #include "openvino/runtime/compiled_model.hpp"
-#include "visual_language/vlm_config.hpp"
 
 namespace ov::genai {
 
@@ -37,8 +34,6 @@ public:
                                             const ov::AnyMap& properties) const = 0;
 
     virtual const std::filesystem::path& get_config_dir() const = 0;
-
-    virtual VLMConfig get_vlm_config() const;
 };
 
 class VLMDirectoryModelSource final : public VLMModelSource {
@@ -85,14 +80,11 @@ private:
 
 class TemporaryConfigDirectory;
 
-// In-memory models with their config files materialized in a temporary directory.
+// In-memory models with a config directory owned by the source and removed on destruction.
+// The producer of the models writes their config files into get_config_dir().
 class VLMInMemoryModelSource final : public VLMModelSource {
 public:
-    VLMInMemoryModelSource(VLMModelMap models,
-                           const nlohmann::json& config,
-                           const nlohmann::json& preprocessor_config,
-                           const nlohmann::json& video_preprocessor_config,
-                           const nlohmann::json& processor_config);
+    explicit VLMInMemoryModelSource(VLMModelMap models);
     ~VLMInMemoryModelSource() override;
 
     bool has_model(const std::string& name) const override;

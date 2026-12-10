@@ -3,10 +3,8 @@
 
 #pragma once
 
-#include <map>
+#include <memory>
 #include <set>
-
-#include <nlohmann/json.hpp>
 
 #include "openvino/core/model.hpp"
 #include "openvino/genai/generation_config.hpp"
@@ -17,11 +15,7 @@
 namespace ov::genai {
 struct GGUFMultimodalModels {
     std::shared_ptr<ov::Model> language;
-    VLMModelMap vlm_models;
-    nlohmann::json config;
-    nlohmann::json preprocessor_config;
-    nlohmann::json video_preprocessor_config;
-    nlohmann::json processor_config;
+    std::unique_ptr<VLMInMemoryModelSource> source;
     Tokenizer tokenizer;
     std::set<int64_t> stop_token_ids;
 

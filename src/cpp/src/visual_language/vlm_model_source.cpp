@@ -3,7 +3,6 @@
 
 #include "visual_language/vlm_model_source.hpp"
 
-#include <fstream>
 #include <random>
 
 #include "logger.hpp"
@@ -51,13 +50,6 @@ private:
 };
 
 namespace {
-void write_config(const std::filesystem::path& path, const nlohmann::json& config) {
-    std::ofstream stream(path);
-    OPENVINO_ASSERT(stream.is_open(), "Failed to open '", path.string(), "' for writing");
-    stream << config.dump(2);
-    OPENVINO_ASSERT(stream.good(), "Failed to write VLM config '", path.string(), "'");
-}
-
 // Logical names are directory file stems (openvino_<name>_model.xml). The ModelsMap key of the LLaVA-NeXT-Video
 // resampler is "resampler", which would clash with the MiniCPM "resampler" file stem, so it is aliased explicitly.
 const std::string& get_models_map_key(const std::string& name) {
@@ -68,10 +60,6 @@ const std::string& get_models_map_key(const std::string& name) {
 
 std::filesystem::path VLMDirectoryModelSource::get_model_path(const std::string& name) const {
     return m_model_dir / ("openvino_" + name + "_model.xml");
-}
-
-VLMConfig VLMModelSource::get_vlm_config() const {
-    return utils::from_config_json_if_exists<VLMConfig>(get_config_dir(), "config.json");
 }
 
 bool VLMDirectoryModelSource::has_model(const std::string& name) const {
@@ -105,19 +93,9 @@ ov::CompiledModel VLMModelsMapSource::compile_model(const std::string& name,
     return utils::singleton_core().compile_model(model, weights, device, properties);
 }
 
-VLMInMemoryModelSource::VLMInMemoryModelSource(VLMModelMap models,
-                                               const nlohmann::json& config,
-                                               const nlohmann::json& preprocessor_config,
-                                               const nlohmann::json& video_preprocessor_config,
-                                               const nlohmann::json& processor_config)
+VLMInMemoryModelSource::VLMInMemoryModelSource(VLMModelMap models)
     : m_models(std::move(models)),
-      m_config_dir(std::make_unique<TemporaryConfigDirectory>()) {
-    const auto& config_dir = m_config_dir->path();
-    write_config(config_dir / "config.json", config);
-    write_config(config_dir / "preprocessor_config.json", preprocessor_config);
-    write_config(config_dir / "video_preprocessor_config.json", video_preprocessor_config);
-    write_config(config_dir / "processor_config.json", processor_config);
-}
+      m_config_dir(std::make_unique<TemporaryConfigDirectory>()) {}
 
 VLMInMemoryModelSource::~VLMInMemoryModelSource() = default;
 

@@ -386,7 +386,7 @@ public:
         auto embedder_properties = forward_adapters_to_submodels(plugin_properties, std::nullopt);
         embedder_properties.erase(ov::genai::prompt_lookup.name());
         auto embedder = std::make_shared<InputsEmbedder>(source, tokenizer, device, embedder_properties);
-        const auto vlm_config = source.get_vlm_config();
+        const auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
         const auto paged = [&](const std::shared_ptr<ov::Model>& language) {
             return std::make_shared<VLMContinuousBatchingAdapter>(language,
                                                                   embedder,
@@ -1334,13 +1334,8 @@ VLMPipeline::VLMPipeline(
         OPENVINO_ASSERT(device.find("NPU") == std::string::npos,
                         "GGUF VLMPipeline is currently supported on CPU and GPU devices only");
         const auto models = read_gguf_multimodal(models_dir, properties);
-        const VLMInMemoryModelSource source(models.vlm_models,
-                                            models.config,
-                                            models.preprocessor_config,
-                                            models.video_preprocessor_config,
-                                            models.processor_config);
         m_pimpl = VLMPipelineImpl::create_from_models(models.language,
-                                                      source,
+                                                      *models.source,
                                                       models.tokenizer,
                                                       models.generation_config(),
                                                       device,
