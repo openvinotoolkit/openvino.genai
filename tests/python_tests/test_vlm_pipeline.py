@@ -1243,30 +1243,25 @@ def test_vlm_pipeline_chat(
 
     generation_config = _setup_generation_config(ov_pipe, do_sample=False, prompt_lookup=ov_pipe_model.prompt_lookup)
 
-    ov_pipe.start_chat(system_message)
+    history = ChatHistory()
+    if system_message:
+        history.append({"role": "system", "content": system_message})
 
-    images = iteration_images[0]
-
-    result_from_streamer = []
-    res = ov_pipe.generate(
-        PROMPTS[0],
-        images=images,
-        generation_config=generation_config,
-        streamer=streamer,
-    )
-    assert res.texts[0] == "".join(result_from_streamer)
-
-    for image_set in iteration_images[1:]:
+    prompts_with_images = [
+        (PROMPTS[0], iteration_images[0]),
+        *[(PROMPTS[1], image_set) for image_set in iteration_images[1:]],
+    ]
+    for prompt, images in prompts_with_images:
         result_from_streamer = []
+        history.append({"role": "user", "content": prompt})
         res = ov_pipe.generate(
-            PROMPTS[1],
-            images=image_set,
+            history,
+            images=images,
             generation_config=generation_config,
             streamer=streamer,
         )
         assert res.texts[0] == "".join(result_from_streamer)
-
-    ov_pipe.finish_chat()
+        history.append({"role": "assistant", "content": res.texts[0]})
 
 
 @parametrize_all_models
@@ -1548,19 +1543,21 @@ def test_vlm_pipeline_chat_npu(ov_npu_pipe_model: VlmModelInfo, system_message, 
         generation_config.max_new_tokens = 30
         generation_config.set_eos_token_id(ov_pipe.get_tokenizer().get_eos_token_id())
 
-        ov_pipe.start_chat(system_message)
+        history = ChatHistory()
+        if system_message:
+            history.append({"role": "system", "content": system_message})
 
         for i, image_set in enumerate(iteration_images):
             result_from_streamer = []
+            history.append({"role": "user", "content": PROMPTS[i % len(PROMPTS)]})
             res = ov_pipe.generate(
-                PROMPTS[i % len(PROMPTS)],
+                history,
                 images=image_set,
                 generation_config=generation_config,
                 streamer=streamer,
             )
             assert res.texts[0] == "".join(result_from_streamer)
-
-        ov_pipe.finish_chat()
+            history.append({"role": "assistant", "content": res.texts[0]})
 
     npu_pipe = ov_npu_pipe_model.pipeline
 
@@ -1593,36 +1590,28 @@ def test_vlm_pipeline_chat_with_video(
         generation_config.num_assistant_tokens = 5
         generation_config.max_ngram_size = 3
 
-    ov_pipe.start_chat(system_message)
+    history = ChatHistory()
+    if system_message:
+        history.append({"role": "system", "content": system_message})
     iteration_images = iteration_images_and_videos[0]
     iteration_videos = iteration_images_and_videos[1]
 
-    images = iteration_images[0]
-    videos = iteration_videos[0]
-
-    result_from_streamer = []
-    res = ov_pipe.generate(
-        PROMPTS[0],
-        images=images,
-        videos=videos,
-        generation_config=generation_config,
-        streamer=streamer,
-    )
-    assert res.texts[0] == "".join(result_from_streamer)
-
-    for idx, image_set in enumerate(iteration_images[1:]):
+    prompts_with_media = [
+        (PROMPTS[0], iteration_images[0], iteration_videos[0]),
+        *[(PROMPTS[1], image_set, iteration_videos[idx]) for idx, image_set in enumerate(iteration_images[1:])],
+    ]
+    for prompt, images, videos in prompts_with_media:
         result_from_streamer = []
-        videos = iteration_videos[idx]
+        history.append({"role": "user", "content": prompt})
         res = ov_pipe.generate(
-            PROMPTS[1],
-            images=image_set,
+            history,
+            images=images,
             videos=videos,
             generation_config=generation_config,
             streamer=streamer,
         )
         assert res.texts[0] == "".join(result_from_streamer)
-
-    ov_pipe.finish_chat()
+        history.append({"role": "assistant", "content": res.texts[0]})
 
 
 @parametrize_one_model_backends
@@ -1883,46 +1872,32 @@ def test_vlm_pipeline_chat_streamer_cancel_second_generate(
         video = request.getfixturevalue("synthetic_video_32x32_tensor")
         images_and_videos["videos"] = video
 
-    results_with_cancel = ""
-    ov_pipe.start_chat()
-    results_with_cancel += ov_pipe.generate(
-        callback_questions[0], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    # doesn't add to results_with_cancel as it should be completely removed from the history
+    def run_reference() -> str:
+        history = ChatHistory([{"role": "user", "content": callback_questions[0]}])
+        first = ov_pipe.generate(history, **images_and_videos, generation_config=generation_config).texts[0]
+        history.append({"role": "assistant", "content": first})
+        history.append({"role": "user", "content": callback_questions[2]})
+        return first + ov_pipe.generate(history, **images_and_videos, generation_config=generation_config).texts[0]
+
+    history = ChatHistory([{"role": "user", "content": callback_questions[0]}])
+    first = ov_pipe.generate(history, **images_and_videos, generation_config=generation_config).texts[0]
+    history.append({"role": "assistant", "content": first})
+    history.append({"role": "user", "content": callback_questions[1]})
     ov_pipe.generate(
-        callback_questions[1],
+        history,
         images=image_sequence,
         generation_config=generation_config,
         streamer=streamer,
     )
-    results_with_cancel += ov_pipe.generate(
-        callback_questions[2], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    ov_pipe.finish_chat()
+    # The cancelled turn is dropped from the conversation.
+    history.pop()
+    history.append({"role": "user", "content": callback_questions[2]})
+    results_with_cancel = (
+        first + ov_pipe.generate(history, **images_and_videos, generation_config=generation_config).texts[0]
+    )
 
-    results = ""
-    ov_pipe.start_chat()
-    results += ov_pipe.generate(
-        callback_questions[0], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    results += ov_pipe.generate(
-        callback_questions[2], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    ov_pipe.finish_chat()
-
-    assert results_with_cancel == results
-
-    results = ""
-    ov_pipe.start_chat()
-    results += ov_pipe.generate(
-        callback_questions[0], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    results += ov_pipe.generate(
-        callback_questions[2], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    ov_pipe.finish_chat()
-
-    assert results_with_cancel == results
+    assert results_with_cancel == run_reference()
+    assert results_with_cancel == run_reference()
 
 
 @parametrize_one_model_backends
@@ -2023,9 +1998,9 @@ def test_vlm_pipeline_chat_streamer_cancel_first_generate(
         video = request.getfixturevalue("synthetic_video_32x32_tensor")
         images_and_videos["videos"] = video
 
-    ov_pipe.start_chat()
+    history = ChatHistory([{"role": "user", "content": callback_questions[0]}])
     ov_pipe.generate(
-        callback_questions[0],
+        history,
         **images_and_videos,
         generation_config=generation_config,
         streamer=streamer,
@@ -2034,12 +2009,11 @@ def test_vlm_pipeline_chat_streamer_cancel_first_generate(
     current_iter = 0
     streamer_generation_result = ""
     ov_pipe.generate(
-        callback_questions[0],
+        history,
         **images_and_videos,
         generation_config=generation_config,
         streamer=streamer,
     )
-    ov_pipe.finish_chat()
     res_second = streamer_generation_result
 
     assert res_first == res_second
@@ -2063,12 +2037,13 @@ def generate(
 ):
     generation_config = _setup_generation_config(vlm, set_eos_token=False)
     vlm.set_generation_config(generation_config)
-    vlm.start_chat()
-    answers = [
-        vlm.generate(prompt, **get_media_inputs_kwargs(media, modality_type), do_sample=False)
-        for (prompt, media) in requests
-    ]
-    vlm.finish_chat()
+    history = ChatHistory()
+    answers = []
+    for prompt, media in requests:
+        history.append({"role": "user", "content": prompt})
+        answer = vlm.generate(history, **get_media_inputs_kwargs(media, modality_type), do_sample=False)
+        history.append({"role": "assistant", "content": answer.texts[0]})
+        answers.append(answer)
     return answers
 
 
@@ -2257,22 +2232,17 @@ def test_model_tags_prepend_native(
         __tracebackhide__ = True
         answers = generate(ov_pipe, conversation_requests, modality_type)
 
-        ov_pipe.start_chat()
-        native_tag0 = ov_pipe.generate(
-            media_tag(0) + conversation_requests[0][0],
-            **get_media_inputs_kwargs(conversation_requests[0][1], modality_type),
-            do_sample=False,
+        native_tags = generate(
+            ov_pipe,
+            [
+                (media_tag(0) + conversation_requests[0][0], conversation_requests[0][1]),
+                (media_tag(1) + media_tag(2) + conversation_requests[1][0], conversation_requests[1][1]),
+            ],
+            modality_type,
         )
-        assert native_tag0.texts == answers[0].texts
-        assert native_tag0.scores == answers[0].scores
-        native_tags1 = ov_pipe.generate(
-            media_tag(1) + media_tag(2) + conversation_requests[1][0],
-            **get_media_inputs_kwargs(conversation_requests[1][1], modality_type),
-            do_sample=False,
-        )
-        assert native_tags1.texts == answers[1].texts
-        assert native_tags1.scores == answers[1].scores
-        ov_pipe.finish_chat()
+        for native, answer in zip(native_tags, answers):
+            assert native.texts == answer.texts
+            assert native.scores == answer.scores
 
     retry(workaround_inconsistent_inference)
 
@@ -2296,22 +2266,22 @@ def test_model_tags_prepend_universal(
         __tracebackhide__ = True
         answers = generate(ov_pipe, conversation_requests, modality_type)
 
-        ov_pipe.start_chat()
-        universal_tag0 = ov_pipe.generate(
-            get_universal_tag(modality_type, 0) + conversation_requests[0][0],
-            **get_media_inputs_kwargs(conversation_requests[0][1], modality_type),
-            do_sample=False,
+        universal_tags = generate(
+            ov_pipe,
+            [
+                (get_universal_tag(modality_type, 0) + conversation_requests[0][0], conversation_requests[0][1]),
+                (
+                    get_universal_tag(modality_type, 1)
+                    + get_universal_tag(modality_type, 2)
+                    + conversation_requests[1][0],
+                    conversation_requests[1][1],
+                ),
+            ],
+            modality_type,
         )
-        assert universal_tag0.texts == answers[0].texts
-        assert universal_tag0.scores == answers[0].scores
-        universal_tags1 = ov_pipe.generate(
-            get_universal_tag(modality_type, 1) + get_universal_tag(modality_type, 2) + conversation_requests[1][0],
-            **get_media_inputs_kwargs(conversation_requests[1][1], modality_type),
-            do_sample=False
-        )
-        assert universal_tags1.texts == answers[1].texts
-        assert universal_tags1.scores == answers[1].scores
-        ov_pipe.finish_chat()
+        for universal, answer in zip(universal_tags, answers):
+            assert universal.texts == answer.texts
+            assert universal.scores == answer.scores
 
     retry(workaround_inconsistent_inference)
 
@@ -2337,35 +2307,30 @@ def test_model_tags_append(
 
     def workaround_inconsistent_inference():
         __tracebackhide__ = True
-        ov_pipe.start_chat()
-        native_tag0 = ov_pipe.generate(
-            conversation_requests[0][0] + media_tag(0),
-            **get_media_inputs_kwargs(conversation_requests[0][1], modality_type),
-            do_sample=False,
+        native_tags = generate(
+            ov_pipe,
+            [
+                (conversation_requests[0][0] + media_tag(0), conversation_requests[0][1]),
+                (conversation_requests[1][0] + media_tag(1) + media_tag(2), conversation_requests[1][1]),
+            ],
+            modality_type,
         )
-        native_tags1 = ov_pipe.generate(
-            conversation_requests[1][0] + media_tag(1) + media_tag(2),
-            **get_media_inputs_kwargs(conversation_requests[1][1], modality_type),
-            do_sample=False,
+        universal_tags = generate(
+            ov_pipe,
+            [
+                (conversation_requests[0][0] + get_universal_tag(modality_type, 0), conversation_requests[0][1]),
+                (
+                    conversation_requests[1][0]
+                    + get_universal_tag(modality_type, 1)
+                    + get_universal_tag(modality_type, 2),
+                    conversation_requests[1][1],
+                ),
+            ],
+            modality_type,
         )
-        ov_pipe.finish_chat()
-
-        ov_pipe.start_chat()
-        universal_tag0 = ov_pipe.generate(
-            conversation_requests[0][0] + get_universal_tag(modality_type, 0),
-            **get_media_inputs_kwargs(conversation_requests[0][1], modality_type),
-            do_sample=False,
-        )
-        assert universal_tag0.texts == native_tag0.texts
-        assert universal_tag0.scores == native_tag0.scores
-        universal_tags1 = ov_pipe.generate(
-            conversation_requests[1][0] + get_universal_tag(modality_type, 1) + get_universal_tag(modality_type, 2),
-            **get_media_inputs_kwargs(conversation_requests[1][1], modality_type),
-            do_sample=False
-        )
-        assert universal_tags1.texts == native_tags1.texts
-        assert universal_tags1.scores == native_tags1.scores
-        ov_pipe.finish_chat()
+        for universal, native in zip(universal_tags, native_tags):
+            assert universal.texts == native.texts
+            assert universal.scores == native.scores
 
     retry(workaround_inconsistent_inference)
 
@@ -2423,11 +2388,13 @@ def test_model_tags_older(
 
     generation_config = _setup_generation_config(ov_pipe, set_eos_token=False)
     ov_pipe.set_generation_config(generation_config)
-    ov_pipe.start_chat()
-    ov_pipe.generate("", **get_media_inputs_kwargs([input_tensor], modality_type))
+    media_kwargs = get_media_inputs_kwargs([input_tensor], modality_type)
+    history = ChatHistory([{"role": "user", "content": ""}])
+    first = ov_pipe.generate(history, **media_kwargs)
+    history.append({"role": "assistant", "content": first.texts[0]})
+    history.append({"role": "user", "content": get_universal_tag(modality_type, 0)})
     with pytest.raises(RuntimeError):
-        ov_pipe.generate(get_universal_tag(modality_type, 0), **get_media_inputs_kwargs([input_tensor], modality_type))
-    ov_pipe.finish_chat()
+        ov_pipe.generate(history, **media_kwargs)
 
 
 @pytest.mark.transformers_dependent(
