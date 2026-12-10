@@ -4,6 +4,7 @@
 import os
 import csv
 import json
+import platform
 import pytest
 import shutil
 import sys
@@ -1895,3 +1896,37 @@ class TestBenchmarkLLM:
         benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
         benchmark_py_command = [sys.executable, benchmark_script, "-m", convert_model, *prompt_args] + sample_args
         run_sample(benchmark_py_command)
+
+    @pytest.mark.samples
+    @pytest.mark.parametrize(
+        "system, machine, ov_config, expected_backend",
+        [
+            pytest.param("Darwin", "arm64", None, None, id="apple_silicon_no_pa"),
+            pytest.param("Darwin", "arm64", '{"ATTENTION_BACKEND": "PA"}', "PA", id="apple_silicon_user_pa"),
+            pytest.param("Darwin", "x86_64", None, "PA", id="intel_mac_pa"),
+            pytest.param("Linux", "x86_64", None, "PA", id="linux_x86_pa"),
+            pytest.param("Linux", "x86_64", '{"ATTENTION_BACKEND": "SDPA"}', "SDPA", id="linux_user_sdpa"),
+        ],
+    )
+    def test_llm_bench_default_attention_backend(
+        self, monkeypatch, tmp_path, system, machine, ov_config, expected_backend
+    ):
+        monkeypatch.syspath_prepend(str(Path(SAMPLES_PY_DIR).resolve() / "llm_bench"))
+        from benchmark import get_argparser
+        from llm_bench_utils import get_use_case as get_use_case_module
+        from llm_bench_utils.config_class import UseCaseTextGen
+        from llm_bench_utils.model_utils import analyze_args
+
+        monkeypatch.setattr(platform, "system", lambda: system)
+        monkeypatch.setattr(platform, "machine", lambda: machine)
+        monkeypatch.setattr(
+            get_use_case_module, "get_use_case", lambda path, task: (UseCaseTextGen(), "llama", "model")
+        )
+        argv = ["benchmark.py", "-m", str(tmp_path), "--genai"]
+        if ov_config is not None:
+            argv += ["--ov-config", ov_config]
+        monkeypatch.setattr(sys, "argv", argv)
+
+        _, _, model_args = analyze_args(get_argparser())
+
+        assert model_args["config"].get("ATTENTION_BACKEND") == expected_backend

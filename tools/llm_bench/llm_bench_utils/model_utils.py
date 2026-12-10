@@ -4,6 +4,7 @@
 import os
 import io
 import json
+import platform
 import torch
 import librosa
 import numpy as np
@@ -162,6 +163,11 @@ def resolve_model_dir(model_path: str | Path) -> Path:
     if p.name.endswith("xml"):
         return p.parents[2]
     return p
+
+
+def is_pa_supported():
+    # shortcut: detects only Apple Silicon; GenAI also rejects other ARM64 builds without SVE
+    return not (platform.system() == "Darwin" and platform.machine() == "arm64")
 
 
 def set_default_param_for_ov_config(ov_config):
@@ -352,7 +358,10 @@ def analyze_args(args):
     if model_framework == "ov":
         set_default_param_for_ov_config(model_args["config"])
         if "ATTENTION_BACKEND" not in model_args["config"] and not optimum and args.device.upper() != "NPU":
-            if use_case.task in ["text_gen", "text_gen_chat", "visual_text_gen", "visual_text_gen_chat"]:
+            if (
+                use_case.task in ["text_gen", "text_gen_chat", "visual_text_gen", "visual_text_gen_chat"]
+                and is_pa_supported()
+            ):
                 model_args["config"]["ATTENTION_BACKEND"] = PA_ATTENTION_BACKEND
         log.info(f"OV Config={model_args['config']}")
     elif model_framework == 'pt':
