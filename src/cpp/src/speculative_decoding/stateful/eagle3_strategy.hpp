@@ -145,6 +145,11 @@ public:
         return m_kv_total_size;
     }
 
+    /// @brief KV-cache slots NPUW keeps free for one step's new entries; 0 if the NPUW version does not report it.
+    size_t kv_reserved_slots() const {
+        return m_kv_reserved_slots;
+    }
+
     /// @brief Returns generated token ids for sequence 0.
     ///
     /// Intended for the target wrapper (which always holds a single sequence).
@@ -260,6 +265,7 @@ protected:
     ov::genai::utils::KVAxesPosition m_kv_axes_pos;
     size_t m_max_prompt_len = 0;
     size_t m_kv_total_size = 0;
+    size_t m_kv_reserved_slots = 0;
 
     ov::element::Type m_eagle_tree_mask_type;
     ov::element::Type m_hidden_output_type;
