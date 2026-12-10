@@ -17,16 +17,9 @@ namespace ov::genai {
 
 class VisionEncoderVideoChatFlashQwen : public VisionEncoder {
 public:
-    VisionEncoderVideoChatFlashQwen(
-        const std::filesystem::path& model_dir,
-        const std::string& device,
-        const ov::AnyMap properties);
-
-    VisionEncoderVideoChatFlashQwen(
-        const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap properties);
+    VisionEncoderVideoChatFlashQwen(const VLMModelSource& source,
+                                    const std::string& device,
+                                    const ov::AnyMap properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
     EncodedVideo encode_video(const ov::Tensor& video);
@@ -88,21 +81,11 @@ private:
 
 class InputsEmbedderVideoChatFlashQwen : public InputsEmbedder::IInputsEmbedder {
 public:
-    InputsEmbedderVideoChatFlashQwen(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config
-    );
-
-    InputsEmbedderVideoChatFlashQwen(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    InputsEmbedderVideoChatFlashQwen(const VLMConfig& vlm_config,
+                                     const VLMModelSource& source,
+                                     const Tokenizer& tokenizer,
+                                     const std::string& device,
+                                     const ov::AnyMap device_config);
 
     std::vector<ov::genai::EncodedVideo> encode_videos(
         const std::vector<ov::Tensor>& videos,

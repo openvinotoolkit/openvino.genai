@@ -127,19 +127,11 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
 }
 
 InputsEmbedderLFM3VL::InputsEmbedderLFM3VL(const VLMConfig& vlm_config,
-                                         const std::filesystem::path& model_dir,
-                                         const Tokenizer& tokenizer,
-                                         const std::string& device,
-                                         const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {}
-
-InputsEmbedderLFM3VL::InputsEmbedderLFM3VL(const VLMConfig& vlm_config,
-                                         const ModelsMap& models_map,
-                                         const Tokenizer& tokenizer,
-                                         const std::filesystem::path& config_dir_path,
-                                         const std::string& device,
-                                         const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {}
+                                           const VLMModelSource& source,
+                                           const Tokenizer& tokenizer,
+                                           const std::string& device,
+                                           const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
 
 std::vector<EncodedImage> InputsEmbedderLFM3VL::encode_images(const std::vector<ov::Tensor>& images) {
     const auto single_images = to_single_image_tensors(images);
