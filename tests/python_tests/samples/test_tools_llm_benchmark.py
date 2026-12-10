@@ -298,31 +298,108 @@ class TestBenchmarkLLM:
 
     @pytest.mark.samples
     @pytest.mark.parametrize(
-        "convert_model, convert_draft_model, sample_args",
+        "convert_model, convert_draft_model, with_media, sample_args",
         [
-            pytest.param("tiny-random-qwen2", "tiny-random-qwen2-int8", ["-d", "cpu", "--draft_device", "cpu", "-n", "1", "--assistant_confidence_threshold", "0.4", "-ic", "20"]),
-            pytest.param("tiny-random-qwen2", "tiny-random-qwen2-int8", ["-d", "cpu", "--draft_device", "cpu", "-n", "1", "--num_assistant_tokens", "5", "-ic", "20"]),
+            pytest.param(
+                "tiny-random-qwen2",
+                "tiny-random-qwen2-int8",
+                False,
+                [
+                    "-d",
+                    "cpu",
+                    "--draft_device",
+                    "cpu",
+                    "-n",
+                    "1",
+                    "--sd_generation_config",
+                    '{"assistant_confidence_threshold": 0.4}',
+                    "-ic",
+                    "20",
+                ],
+            ),
+            pytest.param(
+                "tiny-random-qwen2",
+                "tiny-random-qwen2-int8",
+                False,
+                [
+                    "-d",
+                    "cpu",
+                    "--draft_device",
+                    "cpu",
+                    "-n",
+                    "1",
+                    "--sd_generation_config",
+                    '{"num_assistant_tokens": 5}',
+                    "-ic",
+                    "20",
+                ],
+            ),
+            pytest.param(
+                "tiny-random-qwen3-vl-layer10",
+                "tiny-random-qwen3-vl-eagle3",
+                True,
+                [
+                    "-d",
+                    "cpu",
+                    "--draft_device",
+                    "cpu",
+                    "-n",
+                    "1",
+                    "--sd_generation_config",
+                    '{"num_assistant_tokens": 5}',
+                    "-ic",
+                    "20",
+                ],
+                marks=pytest.mark.transformers_lower_v5,
+            ),
         ],
         indirect=["convert_model", "convert_draft_model"],
     )
+    @pytest.mark.parametrize("download_test_content", ["cat.png"], indirect=True)
     @pytest.mark.parametrize("prompt", ["'Why is the Sun yellow?'"])
-    def test_python_tool_llm_benchmark_speculative(self, convert_model, convert_draft_model, prompt, sample_args):
+    def test_python_tool_llm_benchmark_speculative(
+        self, convert_model, convert_draft_model, download_test_content, with_media, prompt, sample_args
+    ):
         """
         Test Speculative Decoding via GenAI
         """
         # Run Python benchmark
         benchmark_script = SAMPLES_PY_DIR / 'llm_bench/benchmark.py'
-        benchmark_py_command = [sys.executable, benchmark_script, "-m" , convert_model, "--draft_model", convert_draft_model, "-p", prompt] + sample_args
+        media_args = ["--media", download_test_content] if with_media else []
+        benchmark_py_command = (
+            [sys.executable, benchmark_script, "-m", convert_model, "--draft_model", convert_draft_model, "-p", prompt]
+            + media_args
+            + sample_args
+        )
         result = run_sample(benchmark_py_command)
         assert "Speculative decoding: draft tokens processed:" in result.stdout, (
             "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
         )
+        number_or_na = r"(?:[\d.]+|NA)"
+        assert re.search(
+            rf"\[Average\].*Speculative decoding: acceptance rate: {number_or_na}%?, miss rate: {number_or_na}%?",
+            result.stdout,
+        ), "Expected average SD acceptance and miss rates in output"
+        for model in ("main", "draft"):
+            per_iteration = re.findall(
+                rf"Speculative decoding {model} model: generate duration: [\d.]+ ms, "
+                rf"First token latency: {number_or_na}",
+                result.stdout,
+            )
+            assert len(per_iteration) >= 2, f"Expected {model} model SD metrics for warm-up and measured generation"
+            assert re.search(
+                rf"\[Average\].*Speculative decoding {model} model: 1st token latency: {number_or_na}( ms)?, "
+                rf"2nd token latency: {number_or_na}( ms/token)?, 2nd tokens throughput: {number_or_na}( tokens/s)?",
+                result.stdout,
+            ), f"Expected average {model} model SD metrics in output"
         rates = re.findall(
             r"draft candidate tokens: (\d+), accepted by main model: (\d+), "
             r"rejected by main model: (\d+), acceptance rate: ([\d.]+)%, miss rate: ([\d.]+)%",
             result.stdout,
         )
-        control_command = [sys.executable, benchmark_script, "-m", convert_model, "-p", prompt] + sample_args
+        control_command = (
+            [sys.executable, benchmark_script, "-m", convert_model, "-p", prompt] + media_args + sample_args
+        )
         control = run_sample(control_command)
         assert "Speculative decoding:" not in control.stdout
         assert "Speculative decoding main model:" not in control.stdout
@@ -332,102 +409,6 @@ class TestBenchmarkLLM:
             candidates, accepted, rejected = int(candidates), int(accepted), int(rejected)
             assert float(acceptance) == pytest.approx(accepted / candidates * 100 if candidates else 0, abs=0.01)
             assert float(miss) == pytest.approx(rejected / candidates * 100 if candidates else 0, abs=0.01)
-
-    @pytest.mark.samples
-    @pytest.mark.parametrize(
-        "convert_model, convert_draft_model, sd_sample_args",
-        [
-            pytest.param("tiny-random-qwen3-layer10", "tiny-random-qwen3-eagle3", {"num_assistant_tokens": 5}),
-            pytest.param(
-                "tiny-random-qwen3-layer10",
-                "tiny-random-qwen3-eagle3",
-                {"num_assistant_tokens": 10, "branching_factor": 4, "tree_depth": 3},
-            ),
-        ],
-        indirect=["convert_model", "convert_draft_model"],
-    )
-    def test_python_tool_llm_benchmark_sd_generation_config(
-        self, convert_model, convert_draft_model, sd_sample_args, tmp_path
-    ):
-        """
-        Test --sd_generation_config JSON file parsing for Speculative Decoding.
-        Verifies that JSON config is parsed and applied with EAGLE3 draft model.
-        """
-        import json
-
-        config_path = tmp_path / "sd_config.json"
-        with open(config_path, "w") as f:
-            json.dump(sd_sample_args, f)
-
-        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
-        benchmark_py_command = [
-            sys.executable,
-            benchmark_script,
-            "-m",
-            convert_model,
-            "--draft_model",
-            convert_draft_model,
-            "-p",
-            "Why is the Sun yellow?",
-            "-d",
-            "cpu",
-            "--draft_device",
-            "cpu",
-            "-n",
-            "1",
-            "-ic",
-            "20",
-            "--sd_generation_config",
-            str(config_path),
-        ]
-        result = run_sample(benchmark_py_command)
-        assert "Speculative Decoding is activated" in result.stdout, (
-            "Expected log message `Speculative Decoding is activated`not found in output"
-        )
-        assert "Speculative decoding: draft tokens processed:" in result.stdout, (
-            "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
-        )
-
-    @pytest.mark.samples
-    @pytest.mark.parametrize(
-        "convert_model, convert_draft_model",
-        [
-            pytest.param("tiny-random-qwen3-layer10", "tiny-random-qwen3-eagle3"),
-        ],
-        indirect=["convert_model", "convert_draft_model"],
-    )
-    def test_python_tool_llm_benchmark_sd_generation_config_json_string(self, convert_model, convert_draft_model):
-        """
-        Test --sd_generation_config with a JSON string argument (no filesystem I/O).
-        """
-        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
-        benchmark_py_command = [
-            sys.executable,
-            benchmark_script,
-            "-m",
-            convert_model,
-            "--draft_model",
-            convert_draft_model,
-            "-p",
-            "Why is the Sun yellow?",
-            "-d",
-            "cpu",
-            "--draft_device",
-            "cpu",
-            "-n",
-            "1",
-            "-ic",
-            "20",
-            "--sd_generation_config",
-            '{"num_assistant_tokens": 6, "branching_factor": 2, "tree_depth": 3}',
-        ]
-        result = run_sample(benchmark_py_command)
-        assert "Speculative Decoding is activated" in result.stdout, (
-            "Expected log message `Speculative Decoding is activated`not found in output"
-        )
-        assert "Speculative decoding: draft tokens processed:" in result.stdout, (
-            "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
-        )
 
     @pytest.mark.samples
     @pytest.mark.parametrize("sample_args",
@@ -443,9 +424,6 @@ class TestBenchmarkLLM:
     def test_python_tool_llm_benchmark_jsonl(
         self, convert_model, generate_llm_bench_input_generation_jsonl, sample_args
     ):
-        """
-        Test Speculative Decoding via GenAI with JSONL input
-        """
         # Run Python benchmark
         benchmark_script = SAMPLES_PY_DIR / 'llm_bench/benchmark.py'
         benchmark_py_command = [

@@ -242,12 +242,10 @@ def run_visual_language_generation_genai(
         log.warning("No generated tokens")
     sd_metric = get_sd_metrics(generation_result.extended_perf_metrics)
     first_token_time = (perf_metrics.get_ttft().mean - perf_metrics.raw_metrics.tokenization_durations[-1] / 1000)
-    second_tokens_durations = (
-        np.array(perf_metrics.raw_metrics.m_new_token_times[1:])
-        - np.array(perf_metrics.raw_metrics.m_new_token_times[:-1])
-    ).tolist()
-
-    tm_list = np.array([first_token_time] + second_tokens_durations) / 1000
+    # m_durations holds per token durations in microseconds, a step which generates several tokens
+    # (e.g. in speculative decoding) is split between them
+    second_tokens_durations = (np.array(perf_metrics.raw_metrics.m_durations) / 1000).tolist()
+    tm_list = (np.array([first_token_time] + second_tokens_durations) / 1000).tolist()
     log.debug('latency of all tokens:')
     [log.debug('[{}]{:.4f}'.format(idx, tm)) for idx, tm in enumerate(tm_list)]
     tokenization_time = (
@@ -273,7 +271,7 @@ def run_visual_language_generation_genai(
     metrics_print.print_metrics(
         num,
         iter_data,
-        tm_list.tolist(),
+        tm_list,
         inference_durations.tolist(),
         warm_up=(num == 0),
         tokenization_time=tokenization_time,
