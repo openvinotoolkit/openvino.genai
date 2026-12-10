@@ -54,6 +54,10 @@ public:
 
     const Config& get_config() const;
 
+    /// @brief Fixes every graph input to a static shape. The joint sequence is 'text_length' prompt tokens followed by
+    /// 'image_sequence_length' latent tokens, so shorter prompts have to be padded up to 'text_length'.
+    QwenImage21Transformer2DModel& reshape(size_t batch_size, size_t text_length, size_t image_sequence_length);
+
     QwenImage21Transformer2DModel& compile(const std::string& device, const ov::AnyMap& properties = {});
 
     template <typename... Properties>

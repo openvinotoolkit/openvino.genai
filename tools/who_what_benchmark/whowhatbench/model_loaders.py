@@ -450,7 +450,11 @@ def load_text2image_genai_pipeline(model_dir, device="CPU", ov_config=None, **kw
             )
 
         pipe = openvino_genai.Text2ImagePipeline(model_dir)
-        guidance_scale = pipe.get_generation_config().guidance_scale
+        config = pipe.get_generation_config()
+        if kwargs.get("max_sequence_length"):
+            config.max_sequence_length = kwargs["max_sequence_length"]
+            pipe.set_generation_config(config)
+        guidance_scale = config.guidance_scale
         logger.info(
             "Reshaping text-to-image pipeline to static shapes for NPU: "
             f"num_images_per_prompt=1, height={image_size}, width={image_size}, guidance_scale={guidance_scale}"

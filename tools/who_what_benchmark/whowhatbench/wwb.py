@@ -309,6 +309,12 @@ def parse_args():
         f"{EVALUATOR_REGISTRY['multi-image-to-image'].DEFAULT_IMAGE_SIZE}.",
     )
     parser.add_argument(
+        "--max-sequence-length",
+        type=positive_integer,
+        default=None,
+        help="Text-to-image GenAI on NPU: static prompt length in tokens used when the pipeline is reshaped.",
+    )
+    parser.add_argument(
         "--num-inference-steps",
         type=int,
         default=None,
@@ -1883,6 +1889,7 @@ def main():
         kwargs["embeds_batch_size"] = args.embeds_batch_size
     if args.model_type == "text-to-image":
         kwargs["image_size"] = args.image_size
+        kwargs["max_sequence_length"] = args.max_sequence_length
 
     if args.draft_model is not None:
         kwargs["draft_model"] = args.draft_model

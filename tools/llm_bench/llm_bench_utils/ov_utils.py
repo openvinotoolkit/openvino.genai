@@ -574,6 +574,10 @@ def create_genai_image_gen_model(model_path, device, ov_config, model_index_data
     else:
         if kwargs.get("static_reshape", False):
             image_gen_pipe = image_gen_pipeline_class(model_path)
+            if kwargs.get("max_sequence_length"):
+                generation_config = image_gen_pipe.get_generation_config()
+                generation_config.max_sequence_length = kwargs["max_sequence_length"]
+                image_gen_pipe.set_generation_config(generation_config)
             guidance_scale = kwargs.get("guidance_scale", image_gen_pipe.get_generation_config().guidance_scale)
             num_images_per_prompt = kwargs.get("batch_size", 1)
             height = kwargs.get("height", 512)

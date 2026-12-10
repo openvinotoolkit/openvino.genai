@@ -90,6 +90,11 @@ public:
 
     bool has_vision_tower() const;
 
+    /// @brief Fixes the text-only language model to a static token count: the system prefix plus 'max_prompt_tokens'.
+    /// Shorter prompts are right-padded with a zero attention mask, which leaves the embeddings of the real
+    /// tokens unchanged because the model is causal. Image-conditioned prompts are not affected.
+    Qwen3VLForConditionalGeneration& reshape(size_t max_prompt_tokens);
+
     /// @brief Embeds a text-only prompt.
     /// @return Prompt embeddings of shape (1, prompt_sequence_length, hidden_size). The chat template prefix
     /// occupied by the system message is dropped, so the sequence length depends on the prompt.
@@ -144,6 +149,7 @@ private:
     std::shared_ptr<ov::Model> m_model, m_vision_model, m_i2i_model;
     Tokenizer m_tokenizer;
     size_t m_system_prefix_length;
+    size_t m_static_token_count = 0;
     ov::Tensor m_image_pad_mask;
     VisionOutputs m_vision_outputs;
 };

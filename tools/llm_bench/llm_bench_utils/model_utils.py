@@ -224,6 +224,7 @@ def analyze_args(args):
     model_args['torch_compile_input_module'] = args.torch_compile_input_module
     model_args['media'] = args.media
     model_args["static_reshape"] = args.static_reshape
+    model_args["max_sequence_length"] = args.max_sequence_length
     model_args["num_frames"] = args.num_frames
     model_args["frame_rate"] = args.frame_rate
     model_args["negative_prompt"] = args.negative_prompt
