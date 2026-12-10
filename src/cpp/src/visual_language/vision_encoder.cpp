@@ -52,7 +52,9 @@ VisionEncoder::VisionEncoder(const VLMModelSource& source, const std::string& de
 void VisionEncoder::resolve_processor_configs(const VLMModelSource& source) {
     const ProcessorConfig* processor_config = source.get_processor_config();
     const VideoProcessorConfig* video_processor_config = source.get_video_processor_config();
-    if (!processor_config || !video_processor_config) {
+    OPENVINO_ASSERT(!processor_config == !video_processor_config,
+                    "VLM model source must provide both processor configs or neither");
+    if (!processor_config) {
         resolve_processor_configs(source.get_config_dir());
         return;
     }

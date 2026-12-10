@@ -380,7 +380,9 @@ uint8_t byte_token_value(const std::string& token) {
 
 // A merge is "left right"; the left piece may itself start with a space.
 size_t merge_separator(const std::string& merge) {
-    return merge.find(' ', 1);
+    const auto space = merge.find(' ', 1);
+    OPENVINO_ASSERT(space != std::string::npos, "Invalid GGUF tokenizer merge without a separator: '", merge, "'");
+    return space;
 }
 
 std::vector<std::string> split_utf8_chars(const std::string& input) {

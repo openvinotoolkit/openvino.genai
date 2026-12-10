@@ -35,7 +35,8 @@ public:
 
     virtual VLMConfig get_vlm_config() const;
 
-    // Sources without config files return parsed processor configs; nullptr means read them from get_config_dir().
+    // Sources without config files return both parsed processor configs; nullptr for both means read them from
+    // get_config_dir().
     virtual const ProcessorConfig* get_processor_config() const {
         return nullptr;
     }

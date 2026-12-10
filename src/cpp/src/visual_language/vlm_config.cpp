@@ -66,7 +66,7 @@ void assert_size(size_t size, VLMModelType model_type) {
 VLMConfig::VLMConfig(const std::filesystem::path& json_path)
     : VLMConfig([&json_path] {
           std::ifstream stream(json_path);
-          OPENVINO_ASSERT(stream.is_open(), "Failed to open '", json_path, "' with processor config");
+          OPENVINO_ASSERT(stream.is_open(), "Failed to open '", json_path, "' with VLM config");
           return nlohmann::json::parse(stream);
       }()) {}
 
