@@ -36,3 +36,28 @@ export const LinksCell = ({ links }: { links: string[] }) => (
 export const StatusCell = ({ value }: { value: boolean }) => (
   <td style={{ textAlign: 'center' }}>{value ? '✅' : '❌'}</td>
 );
+
+const GENAI_CLI_GUIDE = '/docs/guides/model-preparation/convert-to-openvino#genai-cli';
+
+export type ModelNameCellProps = {
+  name: string;
+  notesLink?: string;
+  // The model is converted by genai-cli only, optimum-cli does not support it yet.
+  genaiCliOnly?: boolean;
+};
+
+export const ModelNameCell = ({ name, notesLink, genaiCliOnly }: ModelNameCellProps) => (
+  <td>
+    {name}
+    {notesLink && (
+      <>
+        &nbsp;(<Link href={notesLink}>Notes</Link>)
+      </>
+    )}
+    {genaiCliOnly && (
+      <>
+        &nbsp;(<Link href={GENAI_CLI_GUIDE}>genai-cli only</Link>)
+      </>
+    )}
+  </td>
+);

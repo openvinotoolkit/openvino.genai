@@ -90,7 +90,10 @@ def _native_exporter_for_config(config: dict | None, library: str | None):
     from openvino_genai._cli.exporters import get_native_exporter
 
     model_type = config.get("model_type") if config else None
-    return model_type, get_native_exporter(model_type, library)
+    exporter_cls = get_native_exporter(model_type, library, config)
+    if model_type is None and exporter_cls is not None:
+        model_type = exporter_cls.MODEL_TYPE  # a checkpoint without model_type claimed by its exporter
+    return model_type, exporter_cls
 
 
 def _export_openvino(parser: ArgumentParser, args, argv: list[str], export_argv: list[str]) -> int:
@@ -99,6 +102,9 @@ def _export_openvino(parser: ArgumentParser, args, argv: list[str], export_argv:
     config = _read_model_config(args.model, args.cache_dir)
     model_type, exporter_cls = _native_exporter_for_config(config, args.library)
     if exporter_cls is None:
+        if args.tokenizer is not None:
+            # optimum-cli has no such option: it would reject the forwarded command line.
+            parser.error(f"--tokenizer is only supported by native genai-cli exporters, not for `{model_type}` models.")
         from openvino_genai._cli.optimum_fallback import export_with_optimum_intel
 
         return export_with_optimum_intel(config, args.task, export_argv, argv)

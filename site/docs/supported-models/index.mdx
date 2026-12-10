@@ -55,6 +55,21 @@ Models should belong to the same family and have the same tokenizers.
 
 ::::
 
+:::warning LLM Models Notes
+#### Mamba-3 {#mamba3-notes}
+
+1. Mamba-3 checkpoints are saved by [`mamba_ssm`](https://github.com/state-spaces/mamba) and ship without a tokenizer.
+   `genai-cli` converts the tokenizer named by the model card, `meta-llama/Llama-3.1-8B`, which is a gated repository:
+   accept its license on Hugging Face and log in with `hf auth login`, or pass another tokenizer (Hub ID or local
+   directory) with `--tokenizer`:
+   ```bash
+   genai-cli export -m state-spaces/mamba3-siso-1.5b mamba3-siso-1.5b-ov
+   ```
+2. Mamba-3 has no attention layers: it runs with the stateful backend (`ATTENTION_BACKEND="SDPA"`, selected
+   automatically). Continuous batching and the PagedAttention backend are not supported yet.
+3. The pretrained checkpoints are base models without a chat template.
+:::
+
 ## Image Generation Models
 
 <ImageGenerationModelsTable />
