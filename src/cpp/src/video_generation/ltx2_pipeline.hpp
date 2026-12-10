@@ -544,7 +544,7 @@ public:
         // LTX-2.5 onwards; LTX-2.3 exports made with newer diffusers list it as [null, null]
         const auto duration_head_entry = data.find("duration_head");
         if (duration_head_entry != data.end() && duration_head_entry->is_array() && duration_head_entry->size() == 2 &&
-            (*duration_head_entry)[1].is_string() && std::filesystem::exists(root_dir / "duration_head")) {
+            (*duration_head_entry)[1].is_string()) {
             m_duration_head = std::make_shared<LTX2DurationHead>(root_dir / "duration_head");
         }
 
