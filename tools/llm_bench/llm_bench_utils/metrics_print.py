@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 import logging as log
 import sys
-from llm_bench_utils.gen_output_data import SD_MODELS, get_end_to_end_token_throughput, get_sd_throughput, get_latency_samples
+from llm_bench_utils.gen_output_data import (
+    SD_MODELS,
+    get_end_to_end_token_throughput,
+    get_sd_throughput,
+    get_latency_samples,
+)
 
 MAX_INPUT_TXT_IN_LOG = 1024
 
@@ -165,9 +170,9 @@ def print_sd_per_model_metrics(prefix, model_name, model_metric):
     log.info(
         f"{prefix} Speculative decoding {model_name}: "
         f"generate duration: {model_metric['generate_duration']:.2f} ms, "
-        f"TTFT: {format_value('ttft', 'ms')}, "
-        f"TTST: {format_value('ttst', 'ms')}, "
-        f"TPOT: {format_value('tpot', 'ms/token')}, "
+        f"First token latency: {format_value('ttft', 'ms')}, "
+        f"second token latency: {format_value('ttst', 'ms')}, "
+        f"other token latency: {format_value('tpot', 'ms/token')}, "
         f"first infer latency: {format_value('first_infer_latency', 'ms')}, "
         f"other infers latency: {format_value('other_infers_avg_latency', 'ms/infer')}, "
         f"throughput: {format_value('throughput', 'tokens/s')}, "
