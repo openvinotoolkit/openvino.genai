@@ -9,12 +9,7 @@ namespace ov::genai {
 
 class VisionEncoderLFM3VL : public VisionEncoder {
 public:
-    VisionEncoderLFM3VL(const std::filesystem::path& model_dir, const std::string& device, const ov::AnyMap properties);
-
-    VisionEncoderLFM3VL(const ModelsMap& models_map,
-                        const std::filesystem::path& config_dir_path,
-                        const std::string& device,
-                        const ov::AnyMap device_config);
+    VisionEncoderLFM3VL(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
     EncodedVideo encode_frames(const std::vector<ov::Tensor>& frames) override;

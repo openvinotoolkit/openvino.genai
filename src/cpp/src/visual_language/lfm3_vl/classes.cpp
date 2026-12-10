@@ -164,24 +164,12 @@ std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov:
 
 }  // namespace
 
-VisionEncoderLFM3VL::VisionEncoderLFM3VL(const std::filesystem::path& model_dir,
+VisionEncoderLFM3VL::VisionEncoderLFM3VL(const VLMModelSource& source,
                                          const std::string& device,
                                          const ov::AnyMap properties)
-    : VisionEncoder(model_dir, ConfigOnlyTag{}),
+    : VisionEncoder(source, ConfigOnlyTag{}),
       m_use_ov_vision_preprocess(use_ov_vision_preprocess()) {
-    compile_vision_encoder(utils::singleton_core().read_model(model_dir / "openvino_vision_embeddings_model.xml"),
-                           device,
-                           properties);
-}
-
-VisionEncoderLFM3VL::VisionEncoderLFM3VL(const ModelsMap& models_map,
-                                         const std::filesystem::path& config_dir_path,
-                                         const std::string& device,
-                                         const ov::AnyMap device_config)
-    : VisionEncoder(models_map, config_dir_path, ConfigOnlyTag{}),
-      m_use_ov_vision_preprocess(use_ov_vision_preprocess()) {
-    const auto& [model, weights] = utils::get_model_weights_pair(models_map, "vision_embeddings");
-    compile_vision_encoder(utils::singleton_core().read_model(model, weights), device, device_config);
+    compile_vision_encoder(source.read_model("vision_embeddings"), device, properties);
 }
 
 void VisionEncoderLFM3VL::compile_vision_encoder(const std::shared_ptr<ov::Model>& model,

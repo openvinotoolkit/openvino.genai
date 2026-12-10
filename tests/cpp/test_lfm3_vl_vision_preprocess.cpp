@@ -27,6 +27,7 @@
 #include "visual_language/clip.hpp"
 #include "visual_language/lfm3_vl/classes.hpp"
 #include "visual_language/processor_config.hpp"
+#include "visual_language/vlm_model_source.hpp"
 
 namespace {
 
@@ -145,8 +146,7 @@ protected:
         const ov::genai::ModelsMap models{{"vision_embeddings", serialize_model(make_vision_model())}};
         // f32 keeps CPUs that default to bf16 from rounding the preprocessed values.
         return std::make_unique<ov::genai::VisionEncoderLFM3VL>(
-            models,
-            dir,
+            ov::genai::VLMModelsMapSource{models, dir},
             "CPU",
             ov::AnyMap{ov::hint::inference_precision(ov::element::f32)});
     }
