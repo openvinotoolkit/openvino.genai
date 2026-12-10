@@ -1642,9 +1642,9 @@ def test_asr_streaming_session_single_slot(pipelines_fixture, sample_from_datase
         second_session.read()  # first_session still holds the only slot.
 
     first_session.end()
-    assert any(
-        result.is_final for result in drain_reads(first_session)
-    ), "Session never delivered a final (is_final=True) result."
+    assert any(result.is_final for result in drain_reads(first_session)), (
+        "Session never delivered a final (is_final=True) result."
+    )
 
     # The slot was released right after that last decode pass completed, so this succeeds even though
     # first_session hasn't been destroyed (or even dropped) yet.
