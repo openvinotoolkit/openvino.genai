@@ -119,6 +119,13 @@
   components:
     - classification
 
+- name: LLM bench unit tests
+  cmd: |-
+    python -m pytest -v ./tools/llm_bench/tests
+  timeout: 30
+  components:
+    - llm_bench
+
 # WWB tests are split in two jobs that run in parallel. The second job runs every file the first job does not.
 - name: WWB tests (embeddings, reranking, CDPruner)
   cmd: |-
