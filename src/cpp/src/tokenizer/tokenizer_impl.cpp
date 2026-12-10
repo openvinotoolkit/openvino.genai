@@ -438,7 +438,9 @@ void Tokenizer::TokenizerImpl::setup_tokenizer(const std::pair<std::shared_ptr<o
         manager.register_pass<MakeAddSpecialTokensSatateful>();
         manager.register_pass<MakePaddingSatateful>();
         manager.run_passes(ov_tokenizer);
-        ov::CompiledModel tokenizer = core.compile_model(ov_tokenizer, device, properties);
+        auto tokenizer_properties = properties;
+        tokenizer_properties.insert(ov::hint::inference_precision(ov::element::f32));
+        ov::CompiledModel tokenizer = core.compile_model(ov_tokenizer, device, tokenizer_properties);
         ov::genai::utils::print_compiled_model_properties(tokenizer, "OV Tokenizer");
 
         m_ireq_queue_tokenizer = std::make_unique<CircularBufferQueue<InferRequestWithState>>(
