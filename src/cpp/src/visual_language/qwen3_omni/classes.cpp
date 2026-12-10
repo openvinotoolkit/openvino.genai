@@ -229,18 +229,10 @@ std::shared_ptr<ov::Model> build_patch_preprocess_model_for_test() {
 
 // --- VisionEncoderQwen3Omni ---
 
-VisionEncoderQwen3Omni::VisionEncoderQwen3Omni(const std::filesystem::path& model_dir,
+VisionEncoderQwen3Omni::VisionEncoderQwen3Omni(const VLMModelSource& source,
                                                const std::string& device,
                                                const ov::AnyMap properties)
-    : VisionEncoderQwen3VL(model_dir, ConfigOnlyTag{}) {
-    initialize_patch_preprocessing(device, properties);
-}
-
-VisionEncoderQwen3Omni::VisionEncoderQwen3Omni(const ModelsMap& models_map,
-                                               const std::filesystem::path& config_dir_path,
-                                               const std::string& device,
-                                               const ov::AnyMap properties)
-    : VisionEncoderQwen3VL(models_map, config_dir_path, ConfigOnlyTag{}) {
+    : VisionEncoderQwen3VL(source, ConfigOnlyTag{}) {
     initialize_patch_preprocessing(device, properties);
 }
 
@@ -460,59 +452,20 @@ EncodedVideo VisionEncoderQwen3Omni::encode_frames(const std::vector<ov::Tensor>
 // --- InputsEmbedderQwen3Omni ---
 
 InputsEmbedderQwen3Omni::InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
-                                                 const std::filesystem::path& model_dir,
+                                                 const VLMModelSource& source,
                                                  const Tokenizer& tokenizer,
                                                  const std::string& device,
                                                  const ov::AnyMap device_config)
-    : InputsEmbedderQwen3VL(vlm_config, model_dir, tokenizer, device, device_config),
+    : InputsEmbedderQwen3VL(vlm_config, source, tokenizer, device, device_config),
       m_audio_token_id(vlm_config.audio_token_id),
       m_tokenizer_encodes_audio_pad(encodes_audio_pad_as_single_token(m_tokenizer, m_audio_token_id)) {
     // Audio encoder is optional — check is_available() / has_audio_encoder() before encoding
-    m_audio_encoder = std::make_unique<AudioEncoderQwen3Omni>(model_dir, vlm_config, device, device_config);
+    m_audio_encoder = std::make_unique<AudioEncoderQwen3Omni>(source, vlm_config, device, device_config);
 
     // Merged vision model is optional — check has_merged_vision_model() before calling
     // run_video_image_embeddings_merger(). Without it the model works as text+audio only.
-    auto vision_model_path = model_dir / "openvino_vision_embeddings_model.xml";
-    if (std::filesystem::exists(vision_model_path)) {
-        auto model = utils::singleton_core().read_model(vision_model_path);
-        // Enable VLSDPA (CM flash-attention) fusion on the vision transformer's self-attention.
-        // Sets rt_info "model_type_hint"="QWenVL" so the GPU SDPAToVLSDPA pass can replace the dense
-        // "attention_mask" parameter with a packed "cu_seq_lens" input (eliminates N*N score I/O).
-        utils::request_vl_sdpa_transformations(model);
-        auto compiled = utils::singleton_core().compile_model(
-            model, device, utils::get_model_properties(device_config, "vision_embeddings", device));
-        m_with_cu_seqlens_input = utils::has_vl_sdpa_input(compiled, "cu_seq_lens");
-        ov::genai::utils::print_compiled_model_properties(compiled,
-            m_with_cu_seqlens_input ? "Omni vision embeddings model with VLSDPA optimization ENABLED"
-                                    : "Omni vision embeddings model with VLSDPA optimization DISABLED");
-        m_ireq_queue_merged_vision = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-            compiled.get_property(ov::optimal_number_of_infer_requests),
-            [&compiled]() -> ov::InferRequest {
-                return compiled.create_infer_request();
-            });
-        // Cache rotary dim to avoid queue lock in get_rotary_pos_emb
-        auto rotary_pshape = compiled.input("rotary_pos_emb").get_partial_shape();
-        m_rotary_dim = static_cast<size_t>(rotary_pshape[rotary_pshape.rank().get_length() - 1].get_length());
-    }
-}
-
-InputsEmbedderQwen3Omni::InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
-                                                 const ModelsMap& models_map,
-                                                 const Tokenizer& tokenizer,
-                                                 const std::filesystem::path& config_dir_path,
-                                                 const std::string& device,
-                                                 const ov::AnyMap device_config)
-    : InputsEmbedderQwen3VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config),
-      m_audio_token_id(vlm_config.audio_token_id),
-      m_tokenizer_encodes_audio_pad(encodes_audio_pad_as_single_token(m_tokenizer, m_audio_token_id)) {
-    // Audio encoder is optional — check is_available() / has_audio_encoder() before encoding
-    m_audio_encoder = std::make_unique<AudioEncoderQwen3Omni>(config_dir_path, vlm_config, device, device_config);
-
-    // Merged vision model is optional — check has_merged_vision_model() before calling
-    // run_video_image_embeddings_merger(). Without it the model works as text+audio only.
-    if (models_map.count("vision_embeddings")) {
-        const auto& [model_str, weights] = utils::get_model_weights_pair(models_map, "vision_embeddings");
-        auto model = utils::singleton_core().read_model(model_str, weights);
+    if (source.has_model("vision_embeddings")) {
+        auto model = source.read_model("vision_embeddings");
         // Enable VLSDPA (CM flash-attention) fusion on the vision transformer's self-attention.
         // Sets rt_info "model_type_hint"="QWenVL" so the GPU SDPAToVLSDPA pass can replace the dense
         // "attention_mask" parameter with a packed "cu_seq_lens" input (eliminates N*N score I/O).
