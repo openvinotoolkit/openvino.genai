@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import queue
+import threading
 import time
 
 import librosa
@@ -125,21 +127,49 @@ def blocks_of(audio: np.ndarray, block_size: int):
 
 
 def microphone_blocks(duration_sec: float, block_size: int, captured: list):
+    """Yields microphone blocks. A producer thread captures continuously, so audio is not lost while the consumer is
+    blocked in a decode pass. Blocks wait in a queue until the consumer takes them."""
     import pyaudio
 
-    p = pyaudio.PyAudio()
-    stream = p.open(format=pyaudio.paInt16, channels=1, rate=SAMPLE_RATE, input=True, frames_per_buffer=block_size)
-    print("Microphone is live. Start speaking now.")
+    blocks = queue.Queue()
+    stop = threading.Event()
+
+    def capture():
+        p = pyaudio.PyAudio()
+        stream = None
+        try:
+            stream = p.open(
+                format=pyaudio.paInt16, channels=1, rate=SAMPLE_RATE, input=True, frames_per_buffer=block_size
+            )
+            print("Microphone is live. Start speaking now.")
+            for _ in range(int(duration_sec * SAMPLE_RATE) // block_size):
+                if stop.is_set():
+                    break
+                data = stream.read(block_size)  # Raises on input overflow instead of silently dropping audio.
+                blocks.put(np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0)
+            blocks.put(None)  # End of capture.
+        except Exception as error:
+            blocks.put(error)
+        finally:
+            if stream is not None:
+                stream.stop_stream()
+                stream.close()
+            p.terminate()
+
+    thread = threading.Thread(target=capture, daemon=True)
+    thread.start()
     try:
-        for _ in range(int(duration_sec * SAMPLE_RATE) // block_size):
-            data = stream.read(block_size, exception_on_overflow=False)
-            block = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+        while True:
+            block = blocks.get()
+            if block is None:
+                break
+            if isinstance(block, Exception):
+                raise block
             captured.append(block)
             yield block
     finally:
-        stream.stop_stream()
-        stream.close()
-        p.terminate()
+        stop.set()
+        thread.join()
 
 
 def main():
