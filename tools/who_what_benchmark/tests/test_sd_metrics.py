@@ -1,7 +1,9 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import csv
 import io
+import json
 import logging
 import sys
 from pathlib import Path
@@ -20,7 +22,9 @@ from whowhatbench.utils import SDMetricsCollector
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "llm_bench"))
 from llm_bench_utils.gen_output_data import gen_iterate_data  # noqa: E402
 from llm_bench_utils.metrics_collection_utils import get_sd_metrics, get_sd_per_model_metrics  # noqa: E402
-from llm_bench_utils.metrics_print import print_metrics  # noqa: E402
+from llm_bench_utils.metrics_print import print_average, print_metrics  # noqa: E402
+import llm_bench_utils.output_csv as output_csv  # noqa: E402
+import llm_bench_utils.output_json as output_json  # noqa: E402
 
 
 def submodel(processed=40, durations=(), batches=(), ttft=-1, ttst=-1, tpot=-1):
@@ -158,6 +162,116 @@ def test_mixed_csv_keeps_zero_rows_and_missing_values():
     assert result["num_accepted"].iloc[:3].tolist() == [24, 0, 3]
     assert result["draft_processed_tokens"].iloc[1] == 0
     assert result[list(collector.COLUMNS)].iloc[3].isna().all()
+
+
+def sd_iter_data(iteration, draft_ttft=10, draft_tpot=4, candidates=32, accepted=24, main_ttft=20, main_tpot=8):
+    extended = metrics(40, candidates, accepted)
+    extended.draft_model_metrics = submodel(40, ttft=draft_ttft, tpot=draft_tpot)
+    extended.main_model_metrics = submodel(0, ttft=main_ttft, tpot=main_tpot)
+    return gen_iterate_data(iter_idx=iteration, prompt_idx=0, sd_metric=get_sd_metrics(extended))
+
+
+class NoMemoryCollector:
+    mth = None
+
+    def get_initial_mem_data(self, print_unit=None):
+        return {}
+
+    def get_compilation_mem_data(self, print_unit=None):
+        return {}
+
+
+def write_reports(tmp_path, iter_data_list):
+    model_args = {"use_case": SimpleNamespace(task="text_gen"), "num_beams": 1, "batch_size": 1}
+    report_args = ("model", "ov", "CPU", model_args, iter_data_list, 1.0, "INT4", {}, NoMemoryCollector())
+    output_csv.write_result(tmp_path / "report.csv", *report_args)
+    output_json.write_result(tmp_path / "report.json", *report_args)
+    with open(tmp_path / "report.csv") as f:
+        csv_rows = list(csv.DictReader(f))
+    with open(tmp_path / "report.json") as f:
+        json_report = json.load(f)
+    return csv_rows, json_report
+
+
+def test_iter_data_keeps_sd_metrics_and_marks_unavailable_values():
+    iter_data = sd_iter_data(1)
+    assert iter_data["sd_acceptance_rate"] == 75
+    assert iter_data["sd_miss_rate"] == 25
+    assert iter_data["sd_accepted_tokens"] == 24
+    assert iter_data["sd_draft_first_token_latency"] == 10
+    assert iter_data["sd_draft_other_tokens_avg_latency"] == 4
+    assert iter_data["sd_main_first_token_latency"] == 20
+    assert iter_data["sd_main_other_tokens_avg_latency"] == 8
+
+    iter_data = sd_iter_data(1, draft_ttft=-1, draft_tpot=-1, candidates=0, accepted=3, main_tpot=-1)
+    assert iter_data["sd_acceptance_rate"] == ""
+    assert iter_data["sd_miss_rate"] == ""
+    assert iter_data["sd_draft_other_tokens_avg_latency"] == ""
+    assert iter_data["sd_main_other_tokens_avg_latency"] == ""
+    assert "sd_accepted_tokens" not in gen_iterate_data()
+
+
+def test_reports_include_sd_metrics_and_exclude_warm_up_from_average(tmp_path):
+    iter_data_list = [
+        sd_iter_data(0, draft_ttft=1000, draft_tpot=100, accepted=0, main_ttft=2000, main_tpot=200),
+        sd_iter_data(1, draft_tpot=4, accepted=24, main_tpot=8),
+        sd_iter_data(2, draft_tpot=6, accepted=16, main_tpot=12),
+    ]
+    csv_rows, json_report = write_reports(tmp_path, iter_data_list)
+
+    avg_row = next(row for row in csv_rows if row["iteration"] == "avg")
+    assert float(avg_row["sd_acceptance_rate(%)"]) == pytest.approx(62.5)
+    assert float(avg_row["sd_miss_rate(%)"]) == pytest.approx(37.5)
+    assert float(avg_row["sd_draft_1st_latency(ms)"]) == pytest.approx(10)
+    assert float(avg_row["sd_draft_2nd_avg_latency(ms)"]) == pytest.approx(5)
+    assert float(avg_row["sd_draft_2nd_token_throughput(tokens/s)"]) == pytest.approx(200)
+    assert float(avg_row["sd_main_1st_latency(ms)"]) == pytest.approx(20)
+    assert float(avg_row["sd_main_2nd_avg_latency(ms)"]) == pytest.approx(10)
+    assert float(avg_row["sd_main_2nd_token_throughput(tokens/s)"]) == pytest.approx(100)
+
+    results = json_report["perfdata"]["results"]
+    assert results[1]["sd_draft_second_token_throughput"] == pytest.approx(250)
+    assert results[1]["sd_main_second_token_throughput"] == pytest.approx(125)
+    averaged = json_report["perfdata"]["results_averaged"]
+    assert averaged["sd_acceptance_rate"] == pytest.approx(62.5)
+    assert averaged["sd_miss_rate"] == pytest.approx(37.5)
+    assert averaged["sd_draft_first_token_latency"] == pytest.approx(10)
+    assert averaged["sd_draft_other_tokens_avg_latency"] == pytest.approx(5)
+    assert averaged["sd_draft_second_token_throughput"] == pytest.approx(200)
+    assert averaged["sd_main_first_token_latency"] == pytest.approx(20)
+    assert averaged["sd_main_other_tokens_avg_latency"] == pytest.approx(10)
+    assert averaged["sd_main_second_token_throughput"] == pytest.approx(100)
+
+
+def test_reports_have_no_sd_metrics_without_sd(tmp_path):
+    iter_data_list = [gen_iterate_data(iter_idx=i, prompt_idx=0) for i in range(2)]
+    csv_rows, json_report = write_reports(tmp_path, iter_data_list)
+    assert not any(column.startswith("sd_") for column in csv_rows[0])
+    assert not any(key.startswith("sd_") for key in json_report["perfdata"]["results"][1])
+
+
+def test_print_average_reports_sd_metrics(caplog):
+    iter_data_list = [
+        sd_iter_data(0, draft_tpot=100, accepted=0, main_tpot=200),
+        sd_iter_data(1, draft_tpot=4, accepted=24, main_tpot=8),
+        sd_iter_data(2, draft_tpot=6, accepted=16, main_tpot=12),
+    ]
+    with caplog.at_level(logging.INFO):
+        print_average(iter_data_list, [0], 1, True)
+    assert "Speculative decoding: acceptance rate: 62.50%, miss rate: 37.50%\n" in caplog.text
+    assert (
+        "Speculative decoding main model: 1st token latency: 20.00 ms, 2nd token latency: 10.00 ms/token, "
+        "2nd tokens throughput: 100.00 tokens/s\n"
+    ) in caplog.text
+    assert (
+        "Speculative decoding draft model: 1st token latency: 10.00 ms, 2nd token latency: 5.00 ms/token, "
+        "2nd tokens throughput: 200.00 tokens/s"
+    ) in caplog.text
+
+    with caplog.at_level(logging.INFO):
+        caplog.clear()
+        print_average([gen_iterate_data(iter_idx=i, prompt_idx=0) for i in range(2)], [0], 1, True)
+    assert "Speculative decoding" not in caplog.text
 
 
 def test_cb_batch_totals_are_recorded_once_and_marked_with_their_scope():
