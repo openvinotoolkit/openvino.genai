@@ -52,15 +52,8 @@ private:
 class InputsEmbedderLFM3Omni : public InputsEmbedderLFM3VL {
 public:
     InputsEmbedderLFM3Omni(const VLMConfig& vlm_config,
-                           const std::filesystem::path& model_dir,
+                           const VLMModelSource& source,
                            const Tokenizer& tokenizer,
-                           const std::string& device,
-                           const ov::AnyMap device_config);
-
-    InputsEmbedderLFM3Omni(const VLMConfig& vlm_config,
-                           const ModelsMap& models_map,
-                           const Tokenizer& tokenizer,
-                           const std::filesystem::path& config_dir_path,
                            const std::string& device,
                            const ov::AnyMap device_config);
 
