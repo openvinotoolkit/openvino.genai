@@ -1342,9 +1342,9 @@ void Sampler::_sample_next_tokens(SequenceGroup::Ptr sequence_group,
 
             auto logit_vector = _get_logit_vector(sequence_group_logits, running_sequence_id, 0);
             // apply n-gram, as beam search does: ban the tokens that would repeat an n-gram of the prompt and the
-            // generated tokens (Hugging Face's NoRepeatNGramLogitsProcessor). Before the logit processor, which
-            // takes the raw logits and may replace them by a filtered vector. Skipped by an EAGLE draft, whose
-            // logits index its own vocabulary.
+            // generated tokens (Hugging Face's NoRepeatNGramLogitsProcessor). The logit processor masks them after
+            // its log-probability snapshot of the raw logits. Skipped by an EAGLE draft, whose logits index its own
+            // vocabulary.
             const size_t ngram_size = sampling_params.no_repeat_ngram_size;
             if (!d2t && ngram_size != 0 && ngram_size != std::numeric_limits<size_t>::max()) {
                 const std::vector<int64_t>& generated_ids = running_sequence->get_generated_ids();
@@ -1354,9 +1354,7 @@ void Sampler::_sample_next_tokens(SequenceGroup::Ptr sequence_group,
                                  generated_ids.begin() + ptrdiff_t(generated_len));
                 if (full_text.size() >= ngram_size) {
                     auto tail_start = full_text.end() - ptrdiff_t(ngram_size) + 1;
-                    for (int64_t banned_token : kmp_search(full_text, {tail_start, full_text.end()})) {
-                        logit_vector.m_data[banned_token] = -std::numeric_limits<float>::infinity();
-                    }
+                    logit_processor.ban_next_tokens(kmp_search(full_text, {tail_start, full_text.end()}));
                 }
             }
             logit_processor.update_generated_len(generated_len);
