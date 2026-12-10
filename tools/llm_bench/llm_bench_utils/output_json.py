@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from llm_bench_utils.gen_output_data import get_end_to_end_token_throughput
+from llm_bench_utils.gen_output_data import (
+    SD_ITER_DATA_KEYS,
+    SD_MODELS,
+    get_end_to_end_token_throughput,
+    get_sd_throughput,
+)
 from llm_bench_utils.memory_monitor import MemoryUnit, MemThreadHandler
 
 
@@ -110,6 +115,15 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
         second_token_throughput = estimate_throughput(other_latency, model_args["batch_size"])
         if second_token_throughput:
             res_data["second_token_throughput"] = second_token_throughput
+
+        for key in SD_ITER_DATA_KEYS:
+            value = iter_data.get(key, "")
+            if value != "":
+                res_data[key] = round(value, 5)
+        for model in SD_MODELS:
+            sd_throughput = get_sd_throughput(res_data.get(f"sd_{model}_other_tokens_avg_latency"))
+            if sd_throughput is not None:
+                res_data[f"sd_{model}_second_token_throughput"] = round(sd_throughput, 5)
         result.append(res_data)
 
     keys_to_average = [
@@ -123,6 +137,13 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
         "detokenization_time",
         "tts_output_duration",
         "tts_rtf",
+        "sd_acceptance_rate",
+        "sd_miss_rate",
+        "sd_draft_to_main_duration_ratio",
+        "sd_main_first_token_latency",
+        "sd_main_other_tokens_avg_latency",
+        "sd_draft_first_token_latency",
+        "sd_draft_other_tokens_avg_latency",
     ]
     results_averaged = {}
     for key in keys_to_average:
@@ -141,6 +162,11 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
         second_token_throughput = estimate_throughput(avg_2nd_tokens_latency, model_args["batch_size"])
         if second_token_throughput:
             results_averaged["second_token_throughput"] = second_token_throughput
+
+    for model in SD_MODELS:
+        sd_throughput = get_sd_throughput(results_averaged.get(f"sd_{model}_other_tokens_avg_latency"))
+        if sd_throughput is not None:
+            results_averaged[f"sd_{model}_second_token_throughput"] = round(sd_throughput, 5)
 
     end_to_end_token_throughput = get_end_to_end_token_throughput(iter_data_list)
     if end_to_end_token_throughput is not None:

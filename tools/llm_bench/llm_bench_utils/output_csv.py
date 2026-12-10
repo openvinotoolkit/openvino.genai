@@ -6,11 +6,31 @@ import numpy as np
 import copy
 from pathlib import Path
 import llm_bench_utils.output_json as output_json
-from llm_bench_utils.gen_output_data import get_end_to_end_token_throughput
+from llm_bench_utils.gen_output_data import (
+    SD_ITER_DATA_KEYS,
+    SD_MODELS,
+    get_end_to_end_token_throughput,
+    get_sd_throughput,
+)
 from llm_bench_utils.memory_monitor import MemThreadHandler, MemoryUnit
 
+SD_CSV_COLUMNS = {
+    "sd_acceptance_rate": "sd_acceptance_rate(%)",
+    "sd_miss_rate": "sd_miss_rate(%)",
+    "sd_draft_processed_tokens": "sd_draft_processed_tokens",
+    "sd_draft_candidate_tokens": "sd_draft_candidate_tokens",
+    "sd_accepted_tokens": "sd_accepted_tokens",
+    "sd_rejected_tokens": "sd_rejected_tokens",
+    "sd_draft_to_main_duration_ratio": "sd_draft_to_main_duration_ratio",
+    "sd_main_first_token_latency": "sd_main_1st_latency(ms)",
+    "sd_main_other_tokens_avg_latency": "sd_main_2nd_avg_latency(ms)",
+    "sd_draft_first_token_latency": "sd_draft_1st_latency(ms)",
+    "sd_draft_other_tokens_avg_latency": "sd_draft_2nd_avg_latency(ms)",
+}
+SD_THROUGHPUT_CSV_COLUMNS = {model: f"sd_{model}_2nd_token_throughput(tokens/s)" for model in SD_MODELS}
 
-def output_comments(result, use_case, writer):
+
+def output_comments(result, use_case, writer, include_sd_metrics=False):
     for key in result.keys():
         result[key] = ''
     writer.writerow(result)
@@ -58,6 +78,27 @@ def output_comments(result, use_case, writer):
         )
         comment_list.append("tts_sample_rate(hz): Generated audio sample rate in Hz")
         comment_list.append("tts_rtf: Real-time factor for TTS (generation_time / tts_output_duration(s))")
+    if include_sd_metrics:
+        comment_list.append(
+            "sd_acceptance_rate(%)/sd_miss_rate(%): Speculative decoding: share of draft candidate tokens "
+            "accepted/rejected by the main model"
+        )
+        comment_list.append("sd_draft_processed_tokens: Speculative decoding: tokens processed by the draft model")
+        comment_list.append(
+            "sd_draft_candidate_tokens/sd_accepted_tokens/sd_rejected_tokens: Speculative decoding: "
+            "draft candidate tokens and tokens accepted/rejected by the main model"
+        )
+        comment_list.append(
+            "sd_draft_to_main_duration_ratio: Speculative decoding: draft to main model inference duration ratio"
+        )
+        comment_list.append(
+            "sd_main_1st_latency/sd_main_2nd_avg_latency/sd_main_2nd_token_throughput: Speculative decoding: "
+            "main model first token latency (TTFT), other tokens latency (TPOT) and its throughput"
+        )
+        comment_list.append(
+            "sd_draft_1st_latency/sd_draft_2nd_avg_latency/sd_draft_2nd_token_throughput: Speculative decoding: "
+            "draft model first token latency (TTFT), other tokens latency (TPOT) and its throughput"
+        )
     comment_list.append("pretrain_time: Total time of load model and compile model")
     comment_list.append(
         "generation_time: Time for one interaction. (e.g. The duration of  answering one question or generating one picture)"
@@ -83,7 +124,7 @@ def output_comments(result, use_case, writer):
         writer.writerow(result)
 
 
-def output_avg_min_median(iter_data_list, include_tts_metrics=False):
+def output_avg_min_median(iter_data_list, include_tts_metrics=False, include_sd_metrics=False):
     # In chat mode prompt_idx is the turn inside a chat, so the same prompt_idx
     # appears in every chat. Group by (chat_idx, prompt_idx) to keep chats apart.
     input_keys = list(dict.fromkeys((data.get("chat_idx", ""), data["prompt_idx"]) for data in iter_data_list))
@@ -114,6 +155,8 @@ def output_avg_min_median(iter_data_list, include_tts_metrics=False):
         ]
         if include_tts_metrics:
             key_word.extend(["tts_output_duration_s", "tts_sample_rate", "tts_rtf"])
+        if include_sd_metrics:
+            key_word.extend(SD_ITER_DATA_KEYS)
         if len(same_prompt_datas) > 0:
             iters_idx = ['avg', 'mini', 'median']
             result[input_key] = [copy.deepcopy(same_prompt_datas[0]) for i in range(3)]
@@ -152,6 +195,7 @@ def gen_data_to_csv(
     include_tts_metrics: bool = False,
     include_e2e_throughput: bool = False,
     first_latency_unit: str = "ms",
+    include_sd_metrics: bool = False,
 ):
     generation_time = iter_data["generation_time"]
     latency = iter_data["latency"]
@@ -215,6 +259,14 @@ def gen_data_to_csv(
         result["end_to_end_token_throughput(tokens/s)"] = (
             round(e2e_throughput, 5) if e2e_throughput is not None else "NA"
         )
+    if include_sd_metrics:
+        for key, column in SD_CSV_COLUMNS.items():
+            value = iter_data.get(key, "")
+            result[column] = round(value, 5) if value != "" else value
+        # Throughput is derived from the row latency so avg/mini/median rows stay consistent with it
+        for model, column in SD_THROUGHPUT_CSV_COLUMNS.items():
+            sd_throughput = get_sd_throughput(iter_data.get(f"sd_{model}_other_tokens_avg_latency"))
+            result[column] = round(sd_throughput, 5) if sd_throughput is not None else ""
     input_idx = chat_idx if chat_idx != "" else iter_data["prompt_idx"]
     result["start"], result["end"] = output_json.get_timestamp(iter_data["iteration"], input_idx, iter_timestamp)
     result = result | output_json.get_pre_gen_memory_data(memory_data_collector, print_unit=mem_unit)
@@ -237,6 +289,7 @@ def write_result(
         mem_unit = memory_data_collector.mth.memory_unit
     include_tts_metrics = model_args["use_case"].task == "text_to_speech"
     include_e2e_throughput = any("throughput_token_count" in iter_data for iter_data in iter_data_list)
+    include_sd_metrics = any("sd_accepted_tokens" in iter_data for iter_data in iter_data_list)
     first_latenct_unit = (
         "ms/token" if model_args["use_case"].task in ["text_gen_chat", "visual_text_gen_chat"] else "ms"
     )
@@ -286,6 +339,8 @@ def write_result(
         )
     if include_e2e_throughput:
         header.extend(["throughput_token_count", "end_to_end_token_throughput(tokens/s)"])
+    if include_sd_metrics:
+        header.extend([*SD_CSV_COLUMNS.values(), *SD_THROUGHPUT_CSV_COLUMNS.values()])
     out_file = Path(report_file)
 
     if len(iter_data_list) > 0:
@@ -314,10 +369,11 @@ def write_result(
                     include_tts_metrics,
                     include_e2e_throughput,
                     first_latency_unit=first_latenct_unit,
+                    include_sd_metrics=include_sd_metrics,
                 )
                 writer.writerow(result)
 
-            res_data = output_avg_min_median(iter_data_list, include_tts_metrics)
+            res_data = output_avg_min_median(iter_data_list, include_tts_metrics, include_sd_metrics)
 
             for key in res_data.keys():
                 for data in res_data[key]:
@@ -331,6 +387,7 @@ def write_result(
                         include_tts_metrics,
                         include_e2e_throughput,
                         first_latency_unit=first_latenct_unit,
+                        include_sd_metrics=include_sd_metrics,
                     )
                     writer.writerow(result)
-            output_comments(result, model_args["use_case"].task, writer)
+            output_comments(result, model_args["use_case"].task, writer, include_sd_metrics)
