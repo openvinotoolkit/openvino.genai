@@ -52,6 +52,11 @@ public:
     // The token history only serves chat mode, which Qwen3-ASR does not support, so drop it once a request has
     // captured its prompt ids.
     void release_request_prompt_history() override;
+    // Like offline generate(), every request hands its prompt ids to the engine, so options that read them (such as
+    // the repetition penalty) see the prompt, including a streaming pass's committed prefix.
+    bool requires_request_prompt_ids() const override {
+        return true;
+    }
 
 private:
     InputsEmbedderQwen3ASR(const VLMConfig& config,

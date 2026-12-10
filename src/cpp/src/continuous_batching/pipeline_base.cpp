@@ -938,7 +938,11 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
 
         const auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
             m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
-        const bool capture_prompt_ids = sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation();
+        // An embedder can ask for the ids of every request, as the generate() path does for audio, because options
+        // such as the repetition penalty (which covers prompt tokens) read them.
+        const bool capture_prompt_ids = sampling_params.is_prompt_lookup() ||
+                                        sampling_params.is_assisting_generation() ||
+                                        m_inputs_embedder->requires_request_prompt_ids();
         const size_t cache_size_before =
             capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
 
