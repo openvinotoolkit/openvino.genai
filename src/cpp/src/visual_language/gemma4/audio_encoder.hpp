@@ -17,14 +17,8 @@ public:
     /// @brief Return owned audio embeddings with shape [1, tokens, hidden_size].
     virtual ov::Tensor encode(const ov::Tensor& audio) = 0;
 
-    static std::unique_ptr<AudioEncoderGemma4> create(const std::filesystem::path& model_dir,
+    static std::unique_ptr<AudioEncoderGemma4> create(const VLMModelSource& source,
                                                       VLMModelType model_type,
-                                                      const std::string& device,
-                                                      const ov::AnyMap& properties);
-
-    static std::unique_ptr<AudioEncoderGemma4> create(const ModelsMap& models_map,
-                                                      VLMModelType model_type,
-                                                      const std::filesystem::path& config_dir_path,
                                                       const std::string& device,
                                                       const ov::AnyMap& properties);
 };

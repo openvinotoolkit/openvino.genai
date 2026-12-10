@@ -25,16 +25,7 @@ class VisionEncoderPhi3V : public VisionEncoder {
     std::unique_ptr<CircularBufferQueue<ov::InferRequest>> m_ireq_queue_vision_projection;
     VLMConfig m_vlm_config;
 public:
-    VisionEncoderPhi3V(
-        const std::filesystem::path& model_dir,
-        const std::string& device,
-        const ov::AnyMap properties);
-
-    VisionEncoderPhi3V(
-        const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap properties);
+    VisionEncoderPhi3V(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
 
@@ -45,21 +36,11 @@ private:
 
 class InputsEmbedderPhi3V : public InputsEmbedder::IInputsEmbedder {
 public:
-    InputsEmbedderPhi3V(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config
-    );
-
-    InputsEmbedderPhi3V(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    InputsEmbedderPhi3V(const VLMConfig& vlm_config,
+                        const VLMModelSource& source,
+                        const Tokenizer& tokenizer,
+                        const std::string& device,
+                        const ov::AnyMap device_config);
 
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) override;
 
