@@ -201,9 +201,8 @@ ov::Tensor InputsEmbedderQwen3ASR::get_inputs_embeds(
     text_embeddings.copy_to(inputs_embeds);
 
     merge_audio_embeddings(inputs_embeds, input_ids, audios, audios_sequence);
-    // Unlike other embedders, this one does not append the prompt token ids to m_cache_state. That history only
-    // serves chat mode, which Qwen3-ASR does not support (see start_chat()), and nothing clears it between
-    // requests, so it would grow with every request served by the pipeline.
+    m_prev_hist_length = m_cache_state.get_state().size();
+    m_cache_state.add_inputs(input_ids);
 
     return inputs_embeds;
 }
@@ -254,6 +253,10 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen3ASR::get_positi
 
 void InputsEmbedderQwen3ASR::start_chat(const std::string& system_message) {
     OPENVINO_THROW("Qwen3-ASR does not support chat mode");
+}
+
+void InputsEmbedderQwen3ASR::release_request_prompt_history() {
+    m_cache_state.reset_state();
 }
 
 }  // namespace ov::genai

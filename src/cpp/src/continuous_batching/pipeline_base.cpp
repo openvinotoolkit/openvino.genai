@@ -515,6 +515,8 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
             ));
 
             extract_audio_prompt_ids(sampling_params[i], cache_size_before);
+            // The ids are captured; drop what only this request needed before the next prompt's snapshot.
+            m_inputs_embedder->release_request_prompt_history();
 
             position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[i].get_shape()[1], 0));
 
@@ -964,6 +966,8 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
             prompt_ids.emplace(ov::element::i64, ov::Shape{1, prompt_length});
             std::copy(cache_ids.begin() + cache_size_before, cache_ids.end(), prompt_ids->data<int64_t>());
         }
+        // Still under m_embeddings_mutex: drop what only this request needed before the next request's snapshot.
+        m_inputs_embedder->release_request_prompt_history();
         PerfMetrics::emplace_duration(metrics.vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
         handle = add_request(
             request_id,
