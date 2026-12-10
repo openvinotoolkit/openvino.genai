@@ -145,7 +145,7 @@ public:
         return m_kv_total_size;
     }
 
-    /// @brief KV-cache slots NPUW keeps free for one step's new entries; 0 if the NPUW version does not report it.
+    /// @brief KV-cache slots NPUW keeps free for one step's new entries.
     size_t kv_reserved_slots() const {
         return m_kv_reserved_slots;
     }

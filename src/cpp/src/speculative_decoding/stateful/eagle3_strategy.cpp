@@ -436,11 +436,8 @@ Eagle3InferWrapperBase::Eagle3InferWrapperBase(const ModelDesc& model_desc)
         auto [compiled, kv_desc] = utils::compile_decoder_for_npu(model_desc.model, m_properties, m_kv_axes_pos);
         m_max_prompt_len = kv_desc.max_prompt_len;
         m_kv_total_size = static_cast<size_t>(kv_desc.max_prompt_len) + kv_desc.min_response_len;
-        // NPUW pads the step size, so ask it how many slots it really keeps free; older versions do not report it.
-        try {
-            m_kv_reserved_slots = compiled.get_property("NPUW_LLM_MAX_GENERATION_TOKEN_LEN").as<uint32_t>();
-        } catch (const ov::Exception&) {
-        }
+        // NPUW pads the step size, so ask it how many slots it really keeps free.
+        m_kv_reserved_slots = compiled.get_property("NPUW_LLM_MAX_GENERATION_TOKEN_LEN").as<uint32_t>();
         m_request = compiled.create_infer_request();
     } else {
         m_request =
@@ -1366,11 +1363,10 @@ EncodedResults StatefulEagle3LLMPipeline::build_results(ManualTimer& generate_ti
 
 bool StatefulEagle3LLMPipeline::has_kv_room_for_next_iteration() const {
     // The past-KV extent is total - reserved, where `reserved` slots are kept free by NPUW for one step's new
-    // entries. It is at least the step size, and larger when NPUW pads the step size.
+    // entries (padded up from the requested window, e.g. to a multiple of 8).
     const auto fits = [](const Eagle3InferWrapperBase& wrapper, size_t window) {
         const size_t total = wrapper.kv_total_size();
-        const size_t reserved = std::max(wrapper.kv_reserved_slots(), window);
-        return total == 0 || wrapper.get_sequence_length() + window + reserved <= total;
+        return total == 0 || wrapper.get_sequence_length() + window + wrapper.kv_reserved_slots() <= total;
     };
     return fits(*m_target, m_compile_config.target_max_gen_tokens()) &&
            (!m_draft_enabled || fits(*m_draft, m_compile_config.draft_max_gen_tokens()));
