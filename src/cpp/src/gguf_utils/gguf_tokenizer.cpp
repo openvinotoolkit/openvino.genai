@@ -785,13 +785,13 @@ static void promote_unknown_token_type(std::vector<int32_t>& token_types,
 static SpmOptions spm_options(const std::string& tokenizer_model,
                               const std::map<std::string, GGUFMetaData>& tokenizer_config) {
     SpmOptions options;
+    options.remove_extra_whitespaces = read_tokenizer_flag(tokenizer_config, "remove_extra_whitespaces", false);
     if (tokenizer_model == "llama") {
         options.add_dummy_prefix = read_tokenizer_flag(tokenizer_config, "add_space_prefix", true);
         return options;
     }
     options.unigram = true;
     options.add_dummy_prefix = read_tokenizer_flag(tokenizer_config, "add_space_prefix", false);
-    options.remove_extra_whitespaces = read_tokenizer_flag(tokenizer_config, "remove_extra_whitespaces", false);
     options.escape_whitespaces = tokenizer_model == "t5";
     return options;
 }

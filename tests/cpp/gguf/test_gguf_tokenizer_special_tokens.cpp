@@ -446,7 +446,8 @@ TEST(GGUFMultimodal, PreformattedChatDoesNotDuplicateSpecialTokens) {
         using InputsEmbedderGemma4::InputsEmbedderGemma4;
         using IInputsEmbedder::get_encoded_input_ids;
     };
-    TestEmbedder embedder(gemma4_models(), tokenizer, "CPU", {});
+    const auto models = gemma4_models();
+    TestEmbedder embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
     const auto encode = [&](const std::string& prompt) {
         VLMPerfMetrics metrics;
         auto ids = embedder.get_encoded_input_ids(prompt, metrics);
@@ -473,7 +474,7 @@ TEST(GGUFMultimodal, LlavaUnknownTextTokensRemainTextEmbeddings) {
     auto models = gemma4_models();
     models.config.model_type = VLMModelType::LLAVA;
     map_gguf_image_token_for_embeddings(models.at("text_embeddings"), image_token);
-    InputsEmbedderLLaVA embedder(models, tokenizer, "CPU", {});
+    InputsEmbedderLLaVA embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
     embedder.set_prompt_formatting(PromptFormatting::Raw);
     ov::Tensor pixels(ov::element::f32, {1, 2, 4});
     std::fill_n(pixels.data<float>(), pixels.get_size(), 9.f);
@@ -506,7 +507,7 @@ TEST(GGUFMultimodal, Gemma3LiteralPadsRemainTextAfterCacheClipping) {
     for (size_t i = 0; i < pixels.get_size(); ++i)
         pixels.data<float>()[i] = float(10 + i);
     const std::vector<EncodedImage> images{{pixels}};
-    InputsEmbedderGemma3 normalizer(models, tokenizer, "CPU", {});
+    InputsEmbedderGemma3 normalizer(models.config, VLMInMemoryModelSource(models), tokenizer, "CPU", {});
     const auto normalized = normalizer.normalize_prompt("<pad>a<start_of_image>a<pad>", 0, images);
     const auto ids = tokenizer.encode(normalized.unified_prompt, add_special_tokens(false)).input_ids;
     const auto* data = ids.data<const int64_t>();
@@ -517,7 +518,7 @@ TEST(GGUFMultimodal, Gemma3LiteralPadsRemainTextAfterCacheClipping) {
     ASSERT_EQ(data[begin + 2], 7);
     for (size_t skip : {size_t(0), size_t(begin), size_t(begin + 1), size_t(begin + 2)}) {
         SCOPED_TRACE(skip);
-        InputsEmbedderGemma3 embedder(models, tokenizer, "CPU", {});
+        InputsEmbedderGemma3 embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
         embedder.set_prompt_formatting(PromptFormatting::Raw);
         embedder.set_add_special_tokens(false);
         if (skip) {
@@ -565,7 +566,7 @@ TEST(GGUFMultimodal, LlavaLongSpansAreNotTruncated) {
     auto models = gemma4_models();
     models.config.model_type = VLMModelType::LLAVA;
     map_gguf_image_token_for_embeddings(models.at("text_embeddings"), image_token);
-    TestEmbedder embedder(models, tokenizer, "CPU", {});
+    TestEmbedder embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
     embedder.set_prompt_formatting(PromptFormatting::Raw);
     VLMPerfMetrics metrics;
     const auto ids =
@@ -597,7 +598,7 @@ TEST(GGUFMultimodal, LlavaAutomaticEosFollowsAllImageSlots) {
                     auto models = gemma4_models();
                     models.config.model_type = VLMModelType::LLAVA;
                     map_gguf_image_token_for_embeddings(models.at("text_embeddings"), image_token);
-                    TestEmbedder embedder(models, tokenizer, "CPU", {});
+                    TestEmbedder embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
                     embedder.set_prompt_formatting(mode == 2 ? PromptFormatting::AlreadyTemplated
                                                              : PromptFormatting::Raw);
                     if (mode == 1)

@@ -180,6 +180,7 @@ Configs gguf_configs(const std::string& architecture,
         OPENVINO_ASSERT(size > 0 && patch > 0 && size % patch == 0,
                         "GGUF LLaVA and InternVL image size must be a positive patch multiple");
         c.config["model_type"] = projector == "mlp" ? "llava" : "internvl_chat";
+        c.config["vision_config"]["image_size"] = size;
         c.image["crop_size"] = {{"height", size}, {"width", size}};
         c.image["size"]["shortest_edge"] = size;
         c.video = c.image;

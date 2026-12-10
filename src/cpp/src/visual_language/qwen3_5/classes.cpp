@@ -6,32 +6,12 @@
 
 namespace ov::genai {
 
-InputsEmbedderQwen3_5::InputsEmbedderQwen3_5(const VLMModels& models,
+InputsEmbedderQwen3_5::InputsEmbedderQwen3_5(const VLMConfig& vlm_config,
+                                             const VLMModelSource& source,
                                              const Tokenizer& tokenizer,
                                              const std::string& device,
-                                             const ov::AnyMap& properties)
-    : InputsEmbedderQwen3VL(models, tokenizer, device, properties) {
-    patch_chat_template();
-}
-
-InputsEmbedderQwen3_5::InputsEmbedderQwen3_5(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3VL(vlm_config, model_dir, tokenizer, device, device_config) {
-    patch_chat_template();
-}
-
-InputsEmbedderQwen3_5::InputsEmbedderQwen3_5(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
+                                             const ov::AnyMap device_config)
+    : InputsEmbedderQwen3VL(vlm_config, source, tokenizer, device, device_config) {
     patch_chat_template();
 }
 

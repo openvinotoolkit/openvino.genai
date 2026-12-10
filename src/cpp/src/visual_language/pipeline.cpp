@@ -384,7 +384,8 @@ public:
         const auto& plugin_properties = scheduled.first;
         auto embedder_properties = forward_adapters_to_submodels(plugin_properties, std::nullopt);
         embedder_properties.erase(ov::genai::prompt_lookup.name());
-        auto embedder = std::make_shared<InputsEmbedder>(models, tokenizer, device, embedder_properties);
+        auto embedder =
+            std::make_shared<InputsEmbedder>(VLMInMemoryModelSource(models), tokenizer, device, embedder_properties);
         const auto paged = [&](const std::shared_ptr<ov::Model>& language) {
             return std::make_shared<VLMContinuousBatchingAdapter>(language,
                                                                   embedder,
