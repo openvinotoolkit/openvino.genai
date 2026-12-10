@@ -16,9 +16,11 @@ import llm_bench_utils.metrics_print as metrics_print
 import llm_bench_utils.gen_output_data as gen_output_data
 from llm_bench_utils.prompt_utils import extract_prompt_data
 from llm_bench_utils.prompt_utils import get_vlm_prompt
+from llm_bench_utils.metrics_collection_utils import get_sd_metrics
 from task.text_generation import (
     save_input_data_to_file,
     print_generated_output,
+    apply_sd_generation_config,
 )
 
 
@@ -197,8 +199,6 @@ def run_visual_language_generation_genai(
     if args["relevance_weight"] is not None:
         gen_config.relevance_weight = args["relevance_weight"]
     if args.get("draft_model", ""):
-        from task.text_generation import apply_sd_generation_config
-
         apply_sd_generation_config(args, gen_config)
     kwargs = {}
     prefix = "[warm-up]" if num == 0 else "[{}]".format(num)
@@ -240,6 +240,7 @@ def run_visual_language_generation_genai(
         per_token_time = generation_time * 1000 / (generated_text_len / args['batch_size'])
     else:
         log.warning("No generated tokens")
+    sd_metric = get_sd_metrics(generation_result.extended_perf_metrics)
     first_token_time = (perf_metrics.get_ttft().mean - perf_metrics.raw_metrics.tokenization_durations[-1] / 1000)
     second_tokens_durations = (
         np.array(perf_metrics.raw_metrics.m_new_token_times[1:])
@@ -264,6 +265,7 @@ def run_visual_language_generation_genai(
         prompt_idx=prompt_index,
         tokenization_time=tokenization_time,
         mm_embeddings_preparation_time=perf_metrics.get_prepare_embeddings_duration().mean,
+        sd_metric=sd_metric,
         **memory_metrics,
     )
     iter_data_list.append(iter_data)
@@ -276,7 +278,8 @@ def run_visual_language_generation_genai(
         warm_up=(num == 0),
         tokenization_time=tokenization_time,
         batch_size=args['batch_size'],
-        prompt_idx=prompt_index
+        prompt_idx=prompt_index,
+        sd_metric=sd_metric,
     )
     print_generated_output(
         prompt_index, num, result_md5_list, md5_list, generated_text, enable_prompt_permutations=False

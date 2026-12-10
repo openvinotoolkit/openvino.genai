@@ -29,6 +29,7 @@ from task.text_generation_chat import (
 from task.text_generation import (
     save_input_data_to_file,
     print_generated_output,
+    apply_sd_generation_config,
 )
 
 from inputs_preprocessors import MODEL_TYPE_TO_CLS_MAPPING
@@ -314,8 +315,6 @@ class GenAIVLMGenerationChatAdapter(GenAITextGenerationChatAdapter):
         if self.args["relevance_weight"] is not None:
             gen_config.relevance_weight = self.args["relevance_weight"]
         if self.args.get("draft_model", ""):
-            from task.text_generation import apply_sd_generation_config
-
             apply_sd_generation_config(self.args, gen_config)
 
         return gen_config

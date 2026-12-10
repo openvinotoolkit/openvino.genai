@@ -583,6 +583,7 @@ def run_text_generation_genai(
         if hasattr(pipeline_metrics, 'avg_cache_usage') and hasattr(pipeline_metrics, 'max_cache_usage'):
             cache_usage = {"avg_cache_usage": pipeline_metrics.avg_cache_usage, "max_cache_usage": pipeline_metrics.max_cache_usage}
 
+    sd_metric = get_sd_metrics(extended_perf_metrics)
     iter_data = gen_output_data.gen_iterate_data(
         iter_idx=num,
         in_size=num_input_tokens * args['batch_size'],
@@ -593,6 +594,7 @@ def run_text_generation_genai(
         res_md5=result_md5_list,
         prompt_idx=prompt_index,
         tokenization_time=tokenization_time,
+        sd_metric=sd_metric,
         **memory_metrics,
     )
     iter_data_list.append(iter_data)
@@ -608,7 +610,7 @@ def run_text_generation_genai(
         prompt_idx=prompt_index,
         cb_metric=cache_usage,
         prefill_time=inference_durations[0] * 1000 if args.get("num_prefill_tokens", None) else "",
-        sd_metric=get_sd_metrics(extended_perf_metrics),
+        sd_metric=sd_metric,
     )
 
     print_generated_output(prompt_index, num, result_md5_list, md5_list, generated_text, enable_prompt_permutations)
@@ -710,6 +712,7 @@ def run_text_generation_genai_with_stream(
     log.debug('latency of all tokens:')
     [log.debug('[{}]{:.4f}'.format(idx, tm)) for idx, tm in enumerate(tm_list)]
 
+    sd_metric = get_sd_metrics(generation_result.extended_perf_metrics)
     iter_data = gen_output_data.gen_iterate_data(
         iter_idx=num,
         in_size=input_token_size * args['batch_size'],
@@ -720,6 +723,7 @@ def run_text_generation_genai_with_stream(
         res_md5=result_md5_list,
         prompt_idx=prompt_index,
         tokenization_time=(tok_encode_time, tok_decode_time),
+        sd_metric=sd_metric,
         **memory_metrics,
     )
     iter_data_list.append(iter_data)
@@ -733,7 +737,7 @@ def run_text_generation_genai_with_stream(
         tokenization_time=(tok_encode_time, tok_decode_time),
         batch_size=args['batch_size'],
         prompt_idx=prompt_index,
-        sd_metric=get_sd_metrics(generation_result.extended_perf_metrics),
+        sd_metric=sd_metric,
     )
 
     print_generated_output(prompt_index, num, result_md5_list, md5_list, generated_text, enable_prompt_permutations)
