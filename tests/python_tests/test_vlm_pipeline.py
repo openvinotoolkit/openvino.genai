@@ -1883,13 +1883,18 @@ def test_vlm_pipeline_chat_streamer_cancel_second_generate(
     first = ov_pipe.generate(history, **images_and_videos, generation_config=generation_config).texts[0]
     history.append({"role": "assistant", "content": first})
     history.append({"role": "user", "content": callback_questions[1]})
-    ov_pipe.generate(
+    cancelled = ov_pipe.generate(
         history,
         images=image_sequence,
         generation_config=generation_config,
         streamer=streamer,
     )
-    # The cancelled turn is dropped from the conversation.
+
+    # Check generation was cancelled
+    assert current_iter >= num_iters
+    assert cancelled.perf_metrics.get_num_generated_tokens() < generation_config.max_new_tokens
+
+    # Remove cancelled user message before replacing it with the next question
     history.pop()
     history.append({"role": "user", "content": callback_questions[2]})
     results_with_cancel = (
@@ -1999,21 +2004,32 @@ def test_vlm_pipeline_chat_streamer_cancel_first_generate(
         images_and_videos["videos"] = video
 
     history = ChatHistory([{"role": "user", "content": callback_questions[0]}])
-    ov_pipe.generate(
+    cancelled = ov_pipe.generate(
         history,
         **images_and_videos,
         generation_config=generation_config,
         streamer=streamer,
     )
+
+    # Check generation was cancelled
+    assert current_iter >= num_iters
+    assert cancelled.perf_metrics.get_num_generated_tokens() < generation_config.max_new_tokens
+
     res_first = streamer_generation_result
+
     current_iter = 0
     streamer_generation_result = ""
-    ov_pipe.generate(
+    cancelled = ov_pipe.generate(
         history,
         **images_and_videos,
         generation_config=generation_config,
         streamer=streamer,
     )
+
+    # Check generation was cancelled
+    assert current_iter >= num_iters
+    assert cancelled.perf_metrics.get_num_generated_tokens() < generation_config.max_new_tokens
+
     res_second = streamer_generation_result
 
     assert res_first == res_second
