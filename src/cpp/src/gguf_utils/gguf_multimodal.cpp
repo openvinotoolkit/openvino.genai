@@ -15,6 +15,7 @@
 #include "gguf_utils.hpp"
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
+#include "openvino/frontend/manager.hpp"
 #include "openvino/genai/extensions.hpp"
 #include "openvino/genai/gguf.hpp"
 #include "openvino/op/constant.hpp"
@@ -106,6 +107,20 @@ void extend_gguf_language_logits_for_token(const std::shared_ptr<ov::Model>& mod
     extended_logits->get_rt_info()[gguf_utils::LOGITS_VOCAB_EXTENSION] = true;
     result->input(0).replace_source_output(extended_logits);
     model->validate_nodes_and_infer_types();
+}
+
+bool is_supported_gguf_language_projector(const std::string& architecture,
+                                          const std::string& projector,
+                                          bool has_audio_projector) {
+    const bool gemma4 = architecture == "gemma4" && (projector == "gemma4v" || projector == "gemma4uv");
+    const bool clip = projector == "mlp" || projector == "internvl";
+    return (gemma4 || !has_audio_projector) &&
+           ((architecture == "gemma3" && projector == "gemma3") ||
+            ((architecture == "qwen35" || architecture == "qwen35moe") && projector == "qwen3vl_merger") ||
+            ((architecture == "qwen3vl" || architecture == "qwen3vlmoe") && projector == "qwen3vl_merger" &&
+             !has_audio_projector) ||
+            (architecture == "lfm3" && projector == "lfm3vl" && !has_audio_projector) ||
+            (architecture == "muse-glimmer" && projector == "muse-glimmer") || gemma4 || clip);
 }
 
 namespace {
@@ -346,22 +361,21 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     namespace gguf = ov::frontend::gguf;
     GGUFMultimodalModels result;
     const auto frontend_extensions = utils::extract_extensions_to_core(properties, true);
-    gguf::FrontEnd language_frontend;
-    register_gguf_extensions(language_frontend, frontend_extensions);
+    ov::frontend::FrontEndManager frontend_manager;
+    auto language_frontend = frontend_manager.load_by_framework("gguf");
+    register_gguf_extensions(*language_frontend, frontend_extensions);
     const auto language_path = language.string();
-    auto language_models = convert_gguf_with_frontend(language_frontend,
+    auto language_models = convert_gguf_with_frontend(*language_frontend,
                                                       language_path,
                                                       {gguf::pass::AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS});
     result.language = get_gguf_language_model(language_models, language_path);
     result.language->set_rt_info(ov::element::f16, {"runtime_options", ov::hint::kv_cache_precision.name()});
     auto tokenizer_metadata = take_gguf_tokenizer_metadata(result.language);
     result.stop_token_ids = gguf_stop_token_ids(tokenizer_metadata);
-    gguf::FrontEnd projector_frontend;
-    register_gguf_extensions(projector_frontend, frontend_extensions);
-    auto combined = projector_frontend.convert(projector_frontend.load(mmproj));
+    auto projector_frontend = frontend_manager.load_by_framework("gguf");
+    register_gguf_extensions(*projector_frontend, frontend_extensions);
+    auto combined = projector_frontend->convert(projector_frontend->load(mmproj));
     const MmprojMetadata meta(combined);
-    auto encoders = gguf::adapt_to_genai(combined);
-    combined.reset();
     const auto architecture = result.language->get_rt_info<std::string>("gguf_architecture");
     const auto projector = meta.text("vision.projector");
     std::optional<size_t> image_token_id;
@@ -411,16 +425,14 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     if (clip)
         validate_gguf_clip_language(result.language);
     const bool gemma4 = architecture == "gemma4" && (projector == "gemma4v" || projector == "gemma4uv");
-    OPENVINO_ASSERT((architecture == "gemma3" && projector == "gemma3") ||
-                        ((architecture == "qwen35" || architecture == "qwen35moe") && projector == "qwen3vl_merger") ||
-                        ((architecture == "qwen3vl" || architecture == "qwen3vlmoe") &&
-                         projector == "qwen3vl_merger" && !meta.has("audio.projector")) ||
-                        (architecture == "lfm3" && projector == "lfm3vl" && !meta.has("audio.projector")) ||
-                        (architecture == "muse-glimmer" && projector == "muse-glimmer") || gemma4 || clip,
+    OPENVINO_ASSERT(is_supported_gguf_language_projector(architecture, projector, meta.has("audio.projector")),
                     "Unsupported GGUF language/projector pair: ",
                     architecture,
                     " / ",
                     projector);
+
+    auto encoders = gguf::adapt_to_genai(combined);
+    combined.reset();
 
     auto& vlm = result.vlm;
     for (auto& [name, model] : encoders) {

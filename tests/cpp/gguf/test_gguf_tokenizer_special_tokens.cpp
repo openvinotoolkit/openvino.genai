@@ -8,6 +8,8 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "openvino/genai/gguf.hpp"
@@ -770,6 +772,29 @@ TEST(GGUFMultimodal, ClipRequiresCompatibleLanguageInputs) {
         language->remove_parameter(extra);
     }
     EXPECT_NO_THROW(validate_gguf_clip_language(language));
+}
+
+TEST(GGUFMultimodal, AudioProjectorsAreOnlySupportedWithGemma4) {
+    using ov::genai::is_supported_gguf_language_projector;
+    const std::vector<std::pair<std::string, std::string>> non_gemma4_pairs{
+        {"gemma3", "gemma3"},
+        {"qwen35", "qwen3vl_merger"},
+        {"qwen35moe", "qwen3vl_merger"},
+        {"qwen3vl", "qwen3vl_merger"},
+        {"qwen3vlmoe", "qwen3vl_merger"},
+        {"lfm3", "lfm3vl"},
+        {"muse-glimmer", "muse-glimmer"},
+        {"llava", "mlp"},
+        {"internvl", "internvl"},
+    };
+    for (const auto& [architecture, projector] : non_gemma4_pairs) {
+        EXPECT_FALSE(is_supported_gguf_language_projector(architecture, projector, true))
+            << architecture << " / " << projector;
+    }
+
+    EXPECT_TRUE(is_supported_gguf_language_projector("gemma4", "gemma4v", true));
+    EXPECT_TRUE(is_supported_gguf_language_projector("gemma4", "gemma4uv", true));
+    EXPECT_TRUE(is_supported_gguf_language_projector("llava", "mlp", false));
 }
 
 TEST(GGUFMultimodal, ProjectorWidthsMustMatchLanguage) {
