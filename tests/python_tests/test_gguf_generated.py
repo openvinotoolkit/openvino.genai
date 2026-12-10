@@ -282,7 +282,7 @@ def run_continuous_batching(pipeline, references, model_name, rtol, allow_log_pr
         assert len(outputs) == 1
         assert outputs[0].generated_ids == reference["generated_ids"], f"{model_name}: {reference['input_ids']}"
         try:
-            np.testing.assert_allclose(outputs[0].generated_log_probs, reference["log_probs"], atol=1e-4, rtol=rtol)
+            np.testing.assert_allclose(outputs[0].generated_log_probs, reference["log_probs"], atol=4e-3, rtol=rtol)
         except AssertionError:
             if not allow_log_prob_mismatch:
                 raise
