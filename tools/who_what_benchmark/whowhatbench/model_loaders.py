@@ -205,7 +205,14 @@ class GenAIModelWrapper:
                 try:
                     self.config = AutoConfig.from_pretrained(model_dir)
                 except Exception:
-                    self.config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+                    try:
+                        self.config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+                    except ValueError:
+                        if not config_path.is_file():
+                            raise
+                        # Models transformers does not know (e.g. Mamba-3 exported from a mamba_ssm checkpoint, whose
+                        # config.json has no model_type): the GenAI pipeline does not need a transformers config.
+                        self.config = PretrainedConfig.from_json_file(config_path)
         elif model_type in ("text-to-image", "text-to-video", "image-to-video"):
             from diffusers import DiffusionPipeline
             try:
