@@ -624,7 +624,8 @@ struct OPENVINO_GENAI_EXPORTS ReasoningConfig {
  *        likelihood of the sequence (i.e. negative), `length_penalty` > 0.0 promotes longer sequences, while
  *        `length_penalty` < 0.0 encourages shorter sequences.
  * @param num_return_sequences the number of sequences to return for grouped beam search decoding per batch element. num_return_sequences must be less or equal to num_beams.
- * @param no_repeat_ngram_size if set to int > 0, all ngrams of that size can only occur once.
+ * @param no_repeat_ngram_size if set to int > 0, all ngrams of that size can only occur once. Applied by beam search
+ *        and by greedy and multinomial decoding, not by speculative or prompt lookup decoding.
  * @param stop_criteria controls the stopping condition for grouped beam search. It accepts the following values:
  *        "EARLY", where the generation stops as soon as there are `num_beams` complete candidates; "HEURISTIC", where an
  *        "HEURISTIC" is applied and the generation stops when is it very unlikely to find better candidates;
@@ -715,6 +716,7 @@ public:
     float diversity_penalty = 0.0f;
     float length_penalty = 1.0f;
     size_t num_return_sequences = 1;
+    // also applied by greedy and multinomial decoding
     size_t no_repeat_ngram_size = std::numeric_limits<size_t>::max();
     StopCriteria stop_criteria = StopCriteria::HEURISTIC;
 

@@ -60,9 +60,11 @@ configs = [
     dict(max_new_tokens=1, num_beams=4, no_repeat_ngram_size=2),
     # parameters requiring beam search are ignored when num_beams == 1
     dict(max_new_tokens=1, num_beam_groups=2), # requiring beam search
-    dict(max_new_tokens=1, no_repeat_ngram_size=2), # requiring beam search
     dict(max_new_tokens=1, diversity_penalty=1.0), # requiring beam search
     dict(max_new_tokens=1, length_penalty=2), # requiring beam search
+    # applied by ordinary greedy and multinomial decoding too; 0 disables it outside beam search
+    dict(max_new_tokens=1, no_repeat_ngram_size=2),
+    dict(max_new_tokens=1, no_repeat_ngram_size=0),
     # assistant generation
     dict(max_new_tokens=1, assistant_confidence_threshold=0.5),
     dict(max_new_tokens=1, num_assistant_tokens=0),
