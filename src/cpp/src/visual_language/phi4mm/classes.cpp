@@ -630,45 +630,21 @@ TargetSizes get_target_sizes(const ov::Tensor& image, const size_t dynamic_hd = 
 
 namespace ov::genai {
 
-VisionEncoderPhi4MM::VisionEncoderPhi4MM(
-    const std::filesystem::path& model_dir,
-    const std::string& device,
-    const ov::AnyMap properties
-) :
-VisionEncoder(model_dir, device, properties),
-m_image_preprocessors{create_image_preprocessors(device)},
-m_separator_inserters{create_separator_inserters(device)} {
-    auto compiled_model = utils::singleton_core().compile_model(
-        model_dir / "openvino_vision_projection_model.xml", device,
-        utils::get_model_properties(properties, "vision_projection", device));
+VisionEncoderPhi4MM::VisionEncoderPhi4MM(const VLMModelSource& source,
+                                         const std::string& device,
+                                         const ov::AnyMap properties)
+    : VisionEncoder(source, device, properties),
+      m_image_preprocessors{create_image_preprocessors(device)},
+      m_separator_inserters{create_separator_inserters(device)} {
+    auto compiled_model = source.compile_model("vision_projection",
+                                               device,
+                                               utils::get_model_properties(properties, "vision_projection", device));
     m_ireq_queue_vision_projection = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         compiled_model.get_property(ov::optimal_number_of_infer_requests),
         [&compiled_model]() -> ov::InferRequest {
             return compiled_model.create_infer_request();
         });
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(model_dir, "config.json");
-}
-
-VisionEncoderPhi4MM::VisionEncoderPhi4MM(
-    const ModelsMap& models_map,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap properties
-) :
-VisionEncoder(models_map, config_dir_path, device, properties),
-m_image_preprocessors{create_image_preprocessors(device)},
-m_separator_inserters{create_separator_inserters(device)} {
-    const auto& vision_projection_model = utils::get_model_weights_pair(models_map, "vision_projection").first;
-    const auto& vision_projection_weights = utils::get_model_weights_pair(models_map, "vision_projection").second;
-    auto compiled_model = utils::singleton_core().compile_model(
-        vision_projection_model, vision_projection_weights, device,
-        utils::get_model_properties(properties, "vision_projection", device));
-    m_ireq_queue_vision_projection = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled_model.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled_model]() -> ov::InferRequest {
-            return compiled_model.create_infer_request();
-        });
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(config_dir_path, "config.json");
+    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
 }
 
 EncodedImage VisionEncoderPhi4MM::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
@@ -766,24 +742,12 @@ EncodedImage VisionEncoderPhi4MM::encode(const ov::Tensor& image, const ov::AnyM
     return encoded_image;
 }
 
-
-InputsEmbedderPhi4MM::InputsEmbedderPhi4MM(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {}
-
-
-InputsEmbedderPhi4MM::InputsEmbedderPhi4MM(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {}
+InputsEmbedderPhi4MM::InputsEmbedderPhi4MM(const VLMConfig& vlm_config,
+                                           const VLMModelSource& source,
+                                           const Tokenizer& tokenizer,
+                                           const std::string& device,
+                                           const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
 
 NormalizedPrompt InputsEmbedderPhi4MM::normalize_prompt(const std::string& prompt, size_t base_id, const std::vector<EncodedImage>& images) const {
     return {phi_utils::normalize_prompt(prompt, base_id, images.size(), NATIVE_PATTERN, write_native), {}, {}};
