@@ -8,11 +8,11 @@
   components:
     - automatic_speech_recognition
 
-- name: ASR static with Transformers 5.0
+- name: ASR NPU Whisper with Transformers 5.0
   cmd: |-
     # Transformers 5.5 is failing, pin 5.0 for now; tracking issue CVS-194253.
     python -m pip install transformers==5.0.0
-    python -m pytest -s -v tests/python_tests/test_whisper_pipeline_static.py -m "not transformers_lower_v5"
+    python -m pytest -s -v tests/python_tests/test_whisper_pipeline_npu.py -m "not transformers_lower_v5"
   timeout: 120
   components:
     - automatic_speech_recognition
@@ -20,7 +20,7 @@
 - name: ASR Transformers under 5.0
   cmd: |-
     python -m pip install transformers==4.57.6
-    python -m pytest -v ./tests/python_tests/test_asr_pipeline.py ./tests/python_tests/test_whisper_pipeline_static.py -m "transformers_lower_v5"
+    python -m pytest -v ./tests/python_tests/test_asr_pipeline.py ./tests/python_tests/test_whisper_pipeline_npu.py -m "transformers_lower_v5"
   timeout: 120
   components:
     - automatic_speech_recognition

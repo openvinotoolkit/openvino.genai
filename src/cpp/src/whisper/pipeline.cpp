@@ -16,7 +16,6 @@
 #include "whisper/models.hpp"
 #include "whisper/models/decoder.hpp"
 #include "whisper/pipeline_base.hpp"
-#include "whisper/pipeline_static.hpp"
 #include "whisper/whisper.hpp"
 #include "whisper/word_level_timestamps.hpp"
 #include "whisper_utils.hpp"
@@ -192,17 +191,7 @@ ov::genai::WhisperPipeline::WhisperPipeline(const std::filesystem::path& models_
                                             const std::string& device,
                                             const ov::AnyMap& properties) {
     auto start_time = std::chrono::steady_clock::now();
-    if (device == "NPU") {
-        auto properties_copy = properties;
-        const bool use_static_pipeline = utils::pop_or_default(properties_copy, "STATIC_PIPELINE", false);
-        if (!use_static_pipeline) {
-            m_impl = std::make_unique<WhisperPipelineStatefulImpl>(models_path, device, properties_copy);
-        } else {
-            m_impl = std::make_unique<StaticWhisperPipeline>(models_path, properties_copy);
-        }
-    } else {
-        m_impl = std::make_unique<WhisperPipelineStatefulImpl>(models_path, device, properties);
-    }
+    m_impl = std::make_unique<WhisperPipelineStatefulImpl>(models_path, device, properties);
     auto stop_time = std::chrono::steady_clock::now();
     m_impl->m_load_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(stop_time - start_time).count();
 }
