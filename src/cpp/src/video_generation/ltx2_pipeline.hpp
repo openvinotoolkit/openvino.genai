@@ -219,6 +219,8 @@ class LTX2Pipeline : public VideoPipeline {
         OPENVINO_ASSERT(!generation_config.taylorseer_config,
                         "TaylorSeer is not supported for LTX2 pipelines");
         OPENVINO_ASSERT(!generation_config.adapters, "LoRA adapters are not supported for LTX2 pipelines");
+        const float frame_rate = generation_config.frame_rate.value_or(m_default_config->frame_rate.value());
+        OPENVINO_ASSERT(std::isfinite(frame_rate) && frame_rate > 0, "'frame_rate' must be positive, got ", frame_rate);
     }
 
     size_t audio_num_frames_for(const VideoGenerationConfig& generation_config) const {

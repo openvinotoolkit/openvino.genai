@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "utils.hpp"
 
@@ -89,12 +90,28 @@ size_t LTX2DurationHead::duration_to_num_frames(float seconds,
                                                 float min_seconds,
                                                 float max_seconds) {
     OPENVINO_ASSERT(temporal_compression_ratio > 0, "The VAE's temporal compression ratio must be positive");
+    OPENVINO_ASSERT(std::isfinite(frame_rate) && frame_rate > 0, "'frame_rate' must be positive, got ", frame_rate);
+    OPENVINO_ASSERT(std::isfinite(seconds), "The duration head predicted a non-finite duration: ", seconds);
+    // Keeps the frame counts of both bounds within int64_t when they are rounded below
+    OPENVINO_ASSERT(std::isfinite(min_seconds) && std::isfinite(max_seconds) && min_seconds >= 0 && max_seconds >= 0 &&
+                        static_cast<double>(std::max(min_seconds, max_seconds)) * frame_rate <=
+                            std::numeric_limits<int32_t>::max(),
+                    "Duration bounds [",
+                    min_seconds,
+                    "s, ",
+                    max_seconds,
+                    "s] at ",
+                    frame_rate,
+                    " fps are out of range");
     const auto ratio = static_cast<int64_t>(temporal_compression_ratio);
     // Floored at 1 so the grid arithmetic below cannot go negative
     const int64_t min_frames = std::max<int64_t>(1, round_half_to_even(min_seconds * frame_rate));
     const int64_t max_frames = round_half_to_even(max_seconds * frame_rate);
-    const int64_t clamped_frames =
-        std::max(min_frames, std::min(round_half_to_even(static_cast<double>(seconds) * frame_rate), max_frames));
+    // Clamped before the conversion to int64_t, which is undefined for out-of-range values. The bounds are whole
+    // numbers, so clamping first rounds the same as rounding first.
+    const double frames = static_cast<double>(seconds) * frame_rate;
+    const int64_t clamped_frames = round_half_to_even(
+        std::clamp(frames, static_cast<double>(min_frames), static_cast<double>(std::max(min_frames, max_frames))));
 
     int64_t num_frames = (clamped_frames - 1) / ratio * ratio + 1;
     if (num_frames < min_frames) {
