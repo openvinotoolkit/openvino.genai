@@ -349,9 +349,7 @@ void Qwen3OmniSpeechPipeline::initialize(const std::filesystem::path& config_dir
         // On GPU, run the smallest code2wav bucket once now, so that its one-time primitive creation
         // happens at load and not when the first audio chunk is due. With the default chunk settings,
         // every streamed chunk runs at this bucket.
-        m_code2wav_frame_buckets =
-            code2wav_uses_frame_buckets(m_code2wav.get_compiled_model().get_property(ov::execution_devices));
-        if (m_code2wav_frame_buckets) {
+        if (code2wav_runs_bucketed()) {
             ov::Tensor warmup_codes(ov::element::i64, {1, m_config.num_code_groups, code2wav_bucket_frames(1)});
             std::fill_n(warmup_codes.data<int64_t>(), warmup_codes.get_size(), int64_t{0});
             m_code2wav.set_tensor("codes", warmup_codes);
@@ -847,13 +845,17 @@ std::pair<std::vector<int64_t>, ov::Tensor> Qwen3OmniSpeechPipeline::predict_cod
     return {codes, m_cp_embed_sum};
 }
 
+bool Qwen3OmniSpeechPipeline::code2wav_runs_bucketed() {
+    return code2wav_uses_frame_buckets(m_code2wav.get_compiled_model().get_property(ov::execution_devices));
+}
+
 ov::Tensor Qwen3OmniSpeechPipeline::codes_to_wav(const ov::Tensor& codes) {
     auto codes_shape = codes.get_shape();
     GENAI_DEBUG("Speech: code2wav input codes shape=[%zu, %zu, %zu]",
                 codes_shape[0], codes_shape[1], codes_shape[2]);
 
     const size_t frames = codes_shape[2];
-    const size_t bucket = m_code2wav_frame_buckets && frames > 0 ? code2wav_bucket_frames(frames) : frames;
+    const size_t bucket = frames > 0 && code2wav_runs_bucketed() ? code2wav_bucket_frames(frames) : frames;
     if (bucket == frames) {
         m_code2wav.set_tensor("codes", codes);
     } else {

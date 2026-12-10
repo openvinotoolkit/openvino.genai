@@ -209,8 +209,7 @@ private:
     ov::Tensor m_cp_embed_sum;
     ov::Tensor m_stack_codes_buf;
 
-    // On GPU, code2wav runs only at bucketed frame counts (see codes_to_wav()).
-    bool m_code2wav_frame_buckets = false;
+    // Scratch buffer for code2wav inputs padded to a bucketed frame count (see codes_to_wav()).
     ov::Tensor m_code2wav_padded_codes;
 
     // Constant embeddings pre-computed at pipeline construction. TTS specials are in
@@ -346,8 +345,13 @@ private:
                                                               float cp_temperature,
                                                               size_t cp_top_k);
 
+    /// @brief Whether code2wav runs at bucketed frame counts right now, see code2wav_uses_frame_buckets().
+    /// Asked again for every decode instead of once at load: with an AUTO device, the execution device
+    /// can be the CPU at load and change to the GPU later.
+    bool code2wav_runs_bucketed();
+
     /// @brief Convert codec codes [1, num_code_groups, frames] to waveform.
-    /// With m_code2wav_frame_buckets, the frames are padded to a bucketed count and the samples of
+    /// With code2wav_runs_bucketed(), the frames are padded to a bucketed count and the samples of
     /// the padded frames are trimmed. code2wav is causal, so the result is the unpadded decode up to
     /// the numeric differences between input shapes.
     ov::Tensor codes_to_wav(const ov::Tensor& codes);

@@ -115,6 +115,8 @@ TEST(Code2WavFrameBuckets, UsedOnlyWhenCode2WavRunsOnGPU) {
     EXPECT_TRUE(ov::genai::code2wav_uses_frame_buckets(Devices{"GPU.0"}));
     EXPECT_TRUE(ov::genai::code2wav_uses_frame_buckets(Devices{"CPU", "GPU.1"}));
     EXPECT_FALSE(ov::genai::code2wav_uses_frame_buckets(Devices{"CPU"}));
+    // AUTO reports its CPU startup model as "(CPU)" until it has switched to the GPU.
+    EXPECT_FALSE(ov::genai::code2wav_uses_frame_buckets(Devices{"(CPU)"}));
     EXPECT_FALSE(ov::genai::code2wav_uses_frame_buckets(Devices{"NPU"}));
     EXPECT_FALSE(ov::genai::code2wav_uses_frame_buckets(Devices{}));
 }
