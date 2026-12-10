@@ -201,8 +201,9 @@ ov::Tensor InputsEmbedderQwen3ASR::get_inputs_embeds(
     text_embeddings.copy_to(inputs_embeds);
 
     merge_audio_embeddings(inputs_embeds, input_ids, audios, audios_sequence);
-    m_prev_hist_length = m_cache_state.get_state().size();
-    m_cache_state.add_inputs(input_ids);
+    // Unlike other embedders, this one does not append the prompt token ids to m_cache_state. That history only
+    // serves chat mode, which Qwen3-ASR does not support (see start_chat()), and nothing clears it between
+    // requests, so it would grow with every request served by the pipeline.
 
     return inputs_embeds;
 }
