@@ -5,6 +5,8 @@
 #include "model_desc.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 #include <variant>
 #include <fstream>
 #include <map>
@@ -475,6 +477,118 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
         result.insert_or_assign(property.first, property.second);
     }
     return result;
+}
+
+namespace {
+
+std::string trim_ascii_whitespace(const std::string& str) {
+    size_t start = 0;
+    while (start < str.size() && std::isspace(static_cast<unsigned char>(str[start]))) {
+        ++start;
+    }
+    size_t end = str.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(str[end - 1]))) {
+        --end;
+    }
+    return str.substr(start, end - start);
+}
+
+bool is_mp_property_key(const std::string& key) {
+    return key.rfind("MP_", 0) == 0;
+}
+
+bool is_mp_device_key(const std::string& key) {
+    return key == "MP" || key.rfind("MP:", 0) == 0;
+}
+
+ov::AnyMap strip_mp_keys_from_map(const ov::AnyMap& map) {
+    ov::AnyMap cleaned;
+    for (const auto& [key, val] : map) {
+        if (is_mp_property_key(key)) {
+            continue;
+        }
+        cleaned.emplace(key, val);
+    }
+    return cleaned;
+}
+
+}  // namespace
+
+std::string extract_mp_primary_device(const std::string& device) {
+    constexpr std::string_view mp_prefix = "MP:";
+    if (device.rfind(mp_prefix, 0) != 0) {
+        return device;
+    }
+    const size_t list_start = mp_prefix.size();
+    const size_t comma_pos = device.find(',', list_start);
+    const std::string first_entry = (comma_pos == std::string::npos)
+        ? device.substr(list_start)
+        : device.substr(list_start, comma_pos - list_start);
+    const std::string trimmed = trim_ascii_whitespace(first_entry);
+    if (trimmed.empty()) {
+        return device;
+    }
+    return trimmed;
+}
+
+ov::AnyMap strip_mp_properties(const ov::AnyMap& properties) {
+    ov::AnyMap result;
+    for (const auto& [key, val] : properties) {
+        if (is_mp_property_key(key)) {
+            continue;
+        }
+        if (key == ov::device::properties.name() && val.is<ov::AnyMap>()) {
+            ov::AnyMap filtered_dp;
+            for (const auto& [dev_key, dev_val] : val.as<ov::AnyMap>()) {
+                if (is_mp_device_key(dev_key)) {
+                    continue;
+                }
+                if (dev_val.is<ov::AnyMap>()) {
+                    const auto& orig_dev_map = dev_val.as<ov::AnyMap>();
+                    auto cleaned_dev = strip_mp_keys_from_map(orig_dev_map);
+                    if (!cleaned_dev.empty() || orig_dev_map.empty()) {
+                        filtered_dp.emplace(dev_key, std::move(cleaned_dev));
+                    }
+                } else {
+                    filtered_dp.emplace(dev_key, dev_val);
+                }
+            }
+            if (!filtered_dp.empty()) {
+                result.emplace(key, std::move(filtered_dp));
+            }
+            continue;
+        }
+        if (key == PER_MODEL_PROPERTIES && val.is<ov::AnyMap>()) {
+            ov::AnyMap filtered_models;
+            for (const auto& [role_key, role_val] : val.as<ov::AnyMap>()) {
+                if (role_val.is<ov::AnyMap>()) {
+                    const auto& orig_role_map = role_val.as<ov::AnyMap>();
+                    auto cleaned_role = strip_mp_keys_from_map(orig_role_map);
+                    if (!cleaned_role.empty() || orig_role_map.empty()) {
+                        filtered_models.emplace(role_key, std::move(cleaned_role));
+                    }
+                } else {
+                    filtered_models.emplace(role_key, role_val);
+                }
+            }
+            if (!filtered_models.empty()) {
+                result.emplace(key, std::move(filtered_models));
+            }
+            continue;
+        }
+        result.emplace(key, val);
+    }
+    return result;
+}
+
+std::pair<std::string, ov::AnyMap> resolve_embedder_device_and_properties(
+    const std::string& device,
+    const ov::AnyMap& properties) {
+    const std::string primary_device = extract_mp_primary_device(device);
+    if (primary_device == device) {
+        return {device, properties};
+    }
+    return {primary_device, strip_mp_properties(properties)};
 }
 
 std::pair<ov::AnyMap, bool> extract_gguf_properties(const ov::AnyMap& external_properties) {

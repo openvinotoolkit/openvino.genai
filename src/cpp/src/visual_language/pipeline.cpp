@@ -130,6 +130,7 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     Sampler m_sampler;
     size_t m_max_prompt_len = std::numeric_limits<size_t>::max();
     bool m_is_npu = false;
+    bool m_is_mp = false;
     bool m_has_position_ids = true;
     size_t m_image_id = 0;
     size_t m_video_id = 0;
@@ -193,6 +194,7 @@ private:
         const ov::AnyMap& properties
     ) {
         m_is_npu = device.find("NPU") != std::string::npos;
+        m_is_mp = device.rfind("MP:", 0) == 0;
 
         utils::validate_vlm_model_properties(properties);
 
@@ -222,14 +224,16 @@ private:
             properties_copy, ov::device::properties.name(), { }
         );
 
-        const auto embedder_device = m_is_npu ? "AUTO" : device;
         if (m_is_npu) {
             npu_auto_default_properties(device_properties);
         }
         if (!device_properties.empty()) {
             properties_copy[ov::device::properties.name()] = device_properties;
         }
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy);
+        auto [embedder_device, embedder_properties] = m_is_npu
+            ? std::pair<std::string, ov::AnyMap>{"AUTO", properties_copy}
+            : utils::resolve_embedder_device_and_properties(device, properties_copy);
+        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_dir, embedder_device, embedder_properties);
 
         if (m_generation_config.adapters) {
             m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
@@ -270,7 +274,7 @@ private:
                 return std::filesystem::exists(models_dir / ("openvino_" + std::string(name) + "_model.xml"));
             })) {
             m_speech_engine =
-                std::make_unique<LFM3OmniSpeechEngine>(models_dir, m_language, m_embedding, device, properties_copy);
+                std::make_unique<LFM3OmniSpeechEngine>(models_dir, m_language, m_embedding, embedder_device, embedder_properties);
         }
     }
 
@@ -283,6 +287,7 @@ private:
         const ov::AnyMap& properties
     ) {
         m_is_npu = device.find("NPU") != std::string::npos;
+        m_is_mp = device.rfind("MP:", 0) == 0;
         OPENVINO_ASSERT(!m_is_npu,
             "VLMPipeline initialization from string isn't supported for NPU device");
 
@@ -299,7 +304,10 @@ private:
         update_adapters_from_properties(lm_properties, m_generation_config.adapters);
         lm_properties.erase(AdaptersProperty::name());
 
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, config_dir_path, device, properties_copy);
+        auto [embedder_device, embedder_properties] =
+            utils::resolve_embedder_device_and_properties(device, properties_copy);
+        m_inputs_embedder = std::make_shared<InputsEmbedder>(
+            models_map, tokenizer, config_dir_path, embedder_device, embedder_properties);
 
         m_tokenizer = m_inputs_embedder->get_tokenizer();
         m_embedding = m_inputs_embedder->get_embedding_model();
@@ -333,8 +341,8 @@ private:
                                                                      config_dir_path,
                                                                      m_language,
                                                                      m_embedding,
-                                                                     device,
-                                                                     properties_copy);
+                                                                     embedder_device,
+                                                                     embedder_properties);
         }
     }
 public:
@@ -476,7 +484,7 @@ public:
 
         setup_generation_config(generation_config);
 
-        bool intermediate_remote_tensor = true;
+        bool intermediate_remote_tensor = !m_is_mp;
         if (m_is_npu) {
             validate_inputs_for_npu(images, videos, generation_config);
             intermediate_remote_tensor = false;
@@ -760,7 +768,7 @@ public:
 
         setup_generation_config(generation_config);
 
-        bool intermediate_remote_tensor = true;
+        bool intermediate_remote_tensor = !m_is_mp;
         if (m_is_npu) {
             validate_inputs_for_npu(images, videos, generation_config);
             intermediate_remote_tensor = false;
