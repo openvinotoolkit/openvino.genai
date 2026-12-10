@@ -142,6 +142,18 @@
 - 'samples/python/rag/**/*'
 - 'tests/python_tests/samples/test_rag_sample.py'
 
+'category: classification':
+- 'src/cpp/include/openvino/genai/classification/**/*'
+- 'src/cpp/src/classification/**/*'
+- 'src/python/py_classification_pipeline.cpp'
+- 'tests/python_tests/test_classification_pipeline.py'
+- 'tests/python_tests/utils/classification.py'
+
+'category: classification samples':
+- 'samples/cpp/classification/**/*'
+- 'samples/python/classification/**/*'
+- 'tests/python_tests/samples/test_minicpm_ocr_jev_sample.py'
+
 'category: structured output generation':
 - 'src/cpp/src/sampling/structured_output/*'
 - 'tests/python_tests/test_structured_output.py'
@@ -151,6 +163,7 @@
 - 'src/cpp/include/openvino/genai/whisper_generation_config.hpp'
 - 'src/cpp/include/openvino/genai/whisper_pipeline.hpp'
 - 'src/cpp/src/automatic_speech_recognition/**/*'
+- 'src/cpp/src/audio_processing/**/*'
 - 'src/cpp/src/whisper/**/*'
 - 'src/python/py_asr_pipeline.cpp'
 - 'src/python/py_whisper_pipeline.cpp'
@@ -250,7 +263,7 @@
 
 'category: genai cli':
 - 'src/python/openvino_genai/_cli/**/*'
-- 'tests/python_tests/test_genai_cli.py'
+- 'tests/python_tests/genai_cli/**/*'
 - 'tests/python_tests/utils/export.py'
 
 'category: CPP API':

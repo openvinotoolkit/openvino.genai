@@ -165,6 +165,12 @@ ov::genai::TokenizedInputs subtract_chat_tokenized_inputs(const ov::genai::Token
 
 void apply_slice_before_matmul_transformation(std::shared_ptr<ov::Model> model);
 
+/// [batch, seq_len, hidden] -> [batch, hidden]: the last non-padded token of each sequence.
+/// With left padding the last position is taken directly; otherwise the token at sum(attention_mask) - 1.
+std::shared_ptr<ov::Node> last_token_pooling(const ov::Output<ov::Node>& hidden_states,
+                                             const ov::Output<ov::Node>& attention_mask,
+                                             bool left_padding);
+
 void apply_gather_before_matmul_transformation(std::shared_ptr<ov::Model> model);
 
 std::tuple<std::shared_ptr<ov::Node>, int64_t> find_llm_matmul(const std::shared_ptr<ov::Model>& model);
@@ -200,7 +206,9 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
 
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);
 
-std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,  const ov::AnyMap& config);
+std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
+                                      const ov::AnyMap& config,
+                                      const ExtensionList& frontend_extensions);
 
 void release_core_plugin(const std::string& device);
 
@@ -438,6 +446,7 @@ ExtensionList extract_extensions(ov::AnyMap& properties);
  * @param properties Properties map that may contain the "extensions" key.
  */
 void extract_extensions_to_core(ov::AnyMap& properties);
+ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_frontend_registers_extensions_separately);
 
 void clear_false_prompt_lookup_from_config(ov::AnyMap& properties);
 

@@ -11,7 +11,7 @@ from transformers import AutoTokenizer
 from optimum.intel.openvino import OVModelForCausalLM, OVWeightQuantizationConfig
 
 from test_cli_image import get_similarity
-from conftest import convert_text_model, run_wwb
+from conftest import convert_text_model, run_wwb, write_les_predictor
 
 
 logging.basicConfig(level=logging.INFO)
@@ -200,7 +200,12 @@ def test_text_hf_model(model_id, tmp_path):
     assert len(data["prompts"].values) == 1
 
 
-def test_text_genai_model():
+@pytest.mark.parametrize("les_predictor", [False, True], ids=["default", "les_predictor"])
+def test_text_genai_model(les_predictor, tmp_path):
+    extra_args = []
+    if les_predictor:
+        # CPU ignores the LES predictor after reading it: checks that --les-predictor reaches the pipeline
+        extra_args = ["--les-predictor", write_les_predictor(tmp_path / "les_predictor.safetensors")]
     output = run_wwb(
         [
             "--base-model",
@@ -214,9 +219,12 @@ def test_text_genai_model():
             "--genai",
             "--short-prompt",
         ]
+        + extra_args
     )
     assert "Metrics for model" in output
     assert "## Reference text" not in output
+    if les_predictor:
+        assert f"LES predictor: {extra_args[1]}" in output
 
 
 def test_text_genai_cb_model(tmp_path):
@@ -354,6 +362,19 @@ def test_text_genai_sd_generation_config_json_string(tmp_path, sd_main_model_pat
         ]
     )
 
+    reference = pd.read_csv(temp_file_name)
+    sd_columns = {
+        "draft_processed_tokens",
+        "draft_candidate_tokens",
+        "num_accepted",
+        "rejected_tokens",
+        "acceptance_rate",
+        "miss_rate",
+    }
+    assert sd_columns.isdisjoint(reference.columns)
+    assert reference["answers"].map(lambda answer: isinstance(answer, str)).all()
+
+    output_dir = tmp_path / "sd_output"
     output = run_wwb(
         [
             "--target-model",
@@ -370,12 +391,29 @@ def test_text_genai_sd_generation_config_json_string(tmp_path, sd_main_model_pat
             sd_draft_model_path,
             "--sd-generation-config",
             sd_config_string,
+            "--output",
+            str(output_dir),
         ]
     )
     assert "sd_generation_config:" in output
     assert "Metrics for model" in output
     similarity = get_similarity(output)
     assert similarity >= SD_SIMILARITY_THRESHOLD
+
+    predictions = pd.read_csv(output_dir / "target.csv")
+    assert len(predictions) == 2
+    assert sd_columns.issubset(predictions.columns)
+    assert predictions[list(sd_columns)].notna().all().all()
+    assert predictions["answers"].map(lambda answer: isinstance(answer, str)).all()
+    for row in predictions.itertuples():
+        candidates = row.draft_candidate_tokens
+        assert row.draft_processed_tokens >= 0
+        assert row.num_accepted >= 0
+        assert row.rejected_tokens >= 0
+        if candidates:
+            assert row.num_accepted + row.rejected_tokens == candidates
+        assert row.acceptance_rate == pytest.approx(row.num_accepted / candidates * 100 if candidates else 0)
+        assert row.miss_rate == pytest.approx(row.rejected_tokens / candidates * 100 if candidates else 0)
 
 
 @pytest.mark.skipif(
