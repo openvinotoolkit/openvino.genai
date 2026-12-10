@@ -1490,6 +1490,10 @@ def create_evaluator(base_model, args):
                 generation_config_extra=args.generation_config_extra,
                 language=args.language,
                 long_prompt=(not args.short_prompt),
+                metrics_list=args.metrics,
+                kld_ctx=args.kld_ctx,
+                kld_chunk=args.kld_chunk,
+                is_genai=args.genai,
             )
         elif task in ("image-to-image", "multi-image-to-image"):
             resolution = None

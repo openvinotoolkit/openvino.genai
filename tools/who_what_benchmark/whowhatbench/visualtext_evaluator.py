@@ -23,6 +23,7 @@ from .utils import (
     fix_phi3_v_eos_token_id,
 )
 from .inputs_preprocessors import MODEL_TYPE_TO_CLS_MAPPING
+from .artifacts_manager import Metrics
 
 DEF_VIDEO_FRAMES_AMOUNT = 10
 DEF_VIDEO_FRAMES_AMOUNT_GEMMA4 = 32
@@ -52,6 +53,10 @@ class VisualTextEvaluator(TextEvaluator):
         generation_config_extra=None,
         language="en",
         long_prompt=True,
+        metrics_list=None,
+        kld_ctx=None,
+        kld_chunk=None,
+        is_genai=False,
     ) -> None:
         self.processor = processor
         self.is_image_input = task_type == "visual-text"
@@ -61,13 +66,14 @@ class VisualTextEvaluator(TextEvaluator):
         self.relevance_weight = relevance_weight
         self.generation_config_extra = generation_config_extra or {}
         self.generation_fn = gen_answer_fn
+        effective_metrics_list = metrics_list or ["similarity"]
 
         super().__init__(
             base_model=base_model,
             tokenizer=tokenizer,
             gt_data=gt_data,
             test_data=test_data,
-            metrics="similarity",
+            metrics=None,
             similarity_model_id=similarity_model_id,
             max_new_tokens=max_new_tokens,
             crop_question=crop_question,
@@ -77,13 +83,30 @@ class VisualTextEvaluator(TextEvaluator):
             generation_config_extra=self.generation_config_extra,
             language=language,
             long_prompt=long_prompt,
+            kld_ctx=kld_ctx,
+            kld_chunk=kld_chunk,
+            metrics_list=effective_metrics_list,
+            is_genai=is_genai,
         )
 
-    def score(self, model_or_data, gen_answer_fn=None, **kwargs):
+    def score(self, model_or_data, gen_answer_fn=None, output_dir="wwb_target", **kwargs):
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
-            predictions = self._generate_data(model_or_data, gen_answer_fn, self.generation_config)
+            reference_token_ids_path = None
+            if isinstance(self.gt_data, pd.DataFrame) and "prompt_input_ids_path" in self.gt_data.columns:
+                reference_token_ids_path = [
+                    row["prompt_input_ids_path"]
+                    for _, row in self.gt_data.iterrows()
+                    if isinstance(row.get("prompt_input_ids_path"), str)
+                ]
+            predictions = self._generate_data(
+                model_or_data,
+                gen_answer_fn,
+                self.generation_config,
+                reference_token_ids_path=reference_token_ids_path,
+                output_dir=output_dir,
+            )
         self.predictions = predictions
 
         # Align gt_data with predictions (handles skipped prompts)
@@ -101,6 +124,13 @@ class VisualTextEvaluator(TextEvaluator):
 
         if self.divergency:
             metric_dict, metric_per_question = self.divergency.evaluate(
+                self.gt_data, predictions
+            )
+            all_metrics.update(metric_dict)
+            all_metrics_per_prompt.update(metric_per_question)
+
+        if hasattr(self, "kl_divergency") and self.kl_divergency:
+            metric_dict, metric_per_question = self.kl_divergency.evaluate(
                 self.gt_data, predictions
             )
             all_metrics.update(metric_dict)
@@ -127,7 +157,19 @@ class VisualTextEvaluator(TextEvaluator):
 
         return res
 
-    def _generate_data(self, model, gen_answer_fn=None, generation_config=None, output_dir=None):
+    def _generate_data(self, model, gen_answer_fn=None, generation_config=None,
+                       reference_token_ids_path=None, output_dir=None):
+        if Metrics.KL_DIVERGENCY.value in self.metrics_list:
+            if not self.is_text_only:
+                raise ValueError("KL divergence is supported only for --model-type visual-text-only.")
+            return super()._generate_data(
+                model,
+                self.generation_strategy.run_generation,
+                generation_config,
+                reference_token_ids_path=reference_token_ids_path,
+                output_dir=output_dir,
+            )
+
         def default_gen_answer(
             model,
             prompt,
