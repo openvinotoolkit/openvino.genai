@@ -19,20 +19,11 @@ public:
 
 class InputsEmbedderQwen3_5 : public InputsEmbedderQwen3VL {
 public:
-    InputsEmbedderQwen3_5(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config);
-
-    InputsEmbedderQwen3_5(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    InputsEmbedderQwen3_5(const VLMConfig& vlm_config,
+                          const VLMModelSource& source,
+                          const Tokenizer& tokenizer,
+                          const std::string& device,
+                          const ov::AnyMap device_config);
 
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override;
 
