@@ -178,6 +178,11 @@ class GenAIModelWrapper:
         self.model_dir = model_dir
         self.model_type = model_type
         self.config = None
+        # Pipeline class name from model_index.json (diffusion models), read once at load time.
+        self.class_name = None
+        model_index = Path(model_dir) / "model_index.json" if model_dir else None
+        if model_index is not None and model_index.is_file():
+            self.class_name = get_json_config(str(model_index)).get("_class_name")
 
         # GGUF models have no HF config.json in the directory; the GenAI pipeline carries its
         # own config from the .gguf, so skip the AutoConfig load (it would raise).
