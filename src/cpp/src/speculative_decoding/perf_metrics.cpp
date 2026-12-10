@@ -99,7 +99,12 @@ void ov::genai::SDPerfMetrics::evaluate_statistics(std::optional<TimePoint> star
 
     inference_duration = ov::genai::calc_mean_and_std(raw_metrics.m_inference_durations);
 
-    throughput = {1000.0f / tpot.mean, (tpot.std * 1000.0f) / (tpot.mean * tpot.mean)};
+    
+    if (tpot.mean > 0.0f) {
+        throughput = {1000.0f / tpot.mean, (tpot.std * 1000.0f) / (tpot.mean * tpot.mean)};
+    } else {
+        throughput = {-1.0f, -1.0f};
+    }
 
     m_evaluated = true;
 }
