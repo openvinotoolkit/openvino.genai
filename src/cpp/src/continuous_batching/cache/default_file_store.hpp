@@ -106,12 +106,12 @@ inline bool decode_header(const uint8_t (&bytes)[HEADER_BYTES], SlotHeader& head
 }
 
 /// Reserves @p size bytes of disk for the file, so that a full disk is found when the store opens and not by a failed write.
-/// A file system without the call (e.g. tmpfs) is left sparse.
+/// A file system without the call (e.g. tmpfs) and macOS, which has no posix_fallocate, leave the file sparse.
 inline void reserve_file_space(const std::filesystem::path& path, size_t size) {
     std::error_code error;
     std::filesystem::resize_file(path, size, error);
     OPENVINO_ASSERT(!error, "Failed to reserve ", size, " bytes in '", path.string(), "': ", error.message());
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     const int fd = ::open(path.c_str(), O_RDWR);
     if (fd >= 0) {
         const int result = ::posix_fallocate(fd, 0, static_cast<off_t>(size));
