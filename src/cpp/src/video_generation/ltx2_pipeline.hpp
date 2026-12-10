@@ -20,7 +20,7 @@
 #include "openvino/genai/image_generation/gemma3_text_encoder.hpp"
 #include "openvino/genai/video_generation/autoencoder_kl_ltx2_audio.hpp"
 #include "openvino/genai/video_generation/autoencoder_kl_ltx2_video.hpp"
-#include "openvino/genai/video_generation/ltx2_duration_head.hpp"
+#include "video_generation/ltx2_duration_head.hpp"
 #include "openvino/genai/video_generation/ltx2_text_connectors.hpp"
 #include "openvino/genai/video_generation/ltx2_video_transformer_3d_model.hpp"
 #include "openvino/genai/video_generation/ltx2_vocoder.hpp"

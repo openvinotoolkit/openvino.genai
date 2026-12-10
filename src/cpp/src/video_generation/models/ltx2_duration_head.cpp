@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "openvino/genai/video_generation/ltx2_duration_head.hpp"
+#include "video_generation/ltx2_duration_head.hpp"
 
 #include <algorithm>
 #include <cmath>

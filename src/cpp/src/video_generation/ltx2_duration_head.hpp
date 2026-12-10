@@ -11,15 +11,13 @@
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
 
-#include "openvino/genai/visibility.hpp"
-
 namespace ov::genai {
 
 /**
  * LTX-2.5 duration head: predicts a video length in seconds from the text connector outputs, so that a
  * pipeline can choose the number of frames for a prompt.
  */
-class OPENVINO_GENAI_EXPORTS LTX2DurationHead {
+class LTX2DurationHead {
 public:
     explicit LTX2DurationHead(const std::filesystem::path& root_dir);
 
@@ -27,22 +25,11 @@ public:
                      const std::string& device,
                      const ov::AnyMap& properties = {});
 
-    template <typename... Properties,
-              typename std::enable_if<ov::util::StringAny<Properties...>::value, bool>::type = true>
-    LTX2DurationHead(const std::filesystem::path& root_dir, const std::string& device, Properties&&... properties)
-        : LTX2DurationHead(root_dir, device, ov::AnyMap{std::forward<Properties>(properties)...}) {}
-
     LTX2DurationHead(const LTX2DurationHead&);
 
     LTX2DurationHead clone();
 
     LTX2DurationHead& compile(const std::string& device, const ov::AnyMap& properties = {});
-
-    template <typename... Properties>
-    ov::util::EnableIfAllStringAny<LTX2DurationHead&, Properties...> compile(const std::string& device,
-                                                                             Properties&&... properties) {
-        return compile(device, ov::AnyMap{std::forward<Properties>(properties)...});
-    }
 
     LTX2DurationHead& reshape(int64_t batch_size);
 
