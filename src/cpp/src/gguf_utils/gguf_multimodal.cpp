@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <sstream>
@@ -205,7 +206,13 @@ Configs gguf_configs(const std::string& architecture,
     c.config["vision_config"]["patch_size"] = patch;
     c.image["patch_size"] = patch;
     c.image["image_mean"] = meta.floats("clip.vision.image_mean");
-    c.image["image_std"] = meta.floats("clip.vision.image_std");
+    const auto image_std = meta.floats("clip.vision.image_std");
+    OPENVINO_ASSERT(image_std.size() == 3 &&
+                        std::all_of(image_std.begin(), image_std.end(), [](float value) {
+                            return std::isfinite(value) && value > 0.0f;
+                        }),
+                    "GGUF mmproj image_std must contain three finite positive values");
+    c.image["image_std"] = image_std;
     if (architecture == "gemma4" && meta.has("audio.projector") && meta.text("audio.projector") == "gemma4a")
         c.processor["feature_extractor"]["feature_size"] = meta.integer("clip.audio.num_mel_bins");
     if (is_clip_projector(projector)) {
@@ -286,8 +293,15 @@ Configs gguf_configs(const std::string& architecture,
     c.image["temporal_patch_size"] = 2;
     // mtmd PROJECTOR_TYPE_QWEN3VL: set_limit_image_tokens(8, 4096); metadata may override the minimum.
     const auto merged_patch = patch * merge;
-    c.image["min_pixels"] = meta.integer("clip.vision.image_min_pixels", 8 * merged_patch * merged_patch);
-    c.image["max_pixels"] = 4096 * merged_patch * merged_patch;
+    const auto min_pixels = meta.integer("clip.vision.image_min_pixels", 8 * merged_patch * merged_patch);
+    const auto max_pixels = 4096 * merged_patch * merged_patch;
+    OPENVINO_ASSERT(min_pixels > 0 && min_pixels <= max_pixels,
+                    "GGUF image pixel limits must satisfy 0 < min_pixels <= max_pixels; got ",
+                    min_pixels,
+                    " and ",
+                    max_pixels);
+    c.image["min_pixels"] = min_pixels;
+    c.image["max_pixels"] = max_pixels;
     c.unsampled_video_from_image();
     return c;
 }
@@ -359,7 +373,13 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
                     "draft_model is not supported for GGUF VLMPipeline");
     const auto it = properties.find(mmproj_path.name());
     OPENVINO_ASSERT(it != properties.end(), "A language GGUF requires mmproj_path for VLMPipeline");
-    const auto mmproj = it->second.as<std::string>();
+    std::string mmproj;
+    if (it->second.is<std::filesystem::path>()) {
+        mmproj = it->second.as<std::filesystem::path>().string();
+    } else {
+        OPENVINO_ASSERT(it->second.is<std::string>(), "mmproj_path must be a string or filesystem path");
+        mmproj = it->second.as<std::string>();
+    }
     properties.erase(it);
     auto gguf_properties = gguf_utils::extract_gguf_properties(properties);
     OPENVINO_ASSERT(!gguf_properties.legacy_reader.value_or(false),

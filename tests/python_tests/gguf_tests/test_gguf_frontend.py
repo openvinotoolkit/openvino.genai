@@ -816,6 +816,31 @@ def test_gguf_lfm3_image_pixel_limits(tiny_gguf_vlm_model, tmp_path, min_pixels,
     assert result.perf_metrics.get_num_generated_tokens() == 2
 
 
+@pytest.mark.parametrize("tiny_gguf_vlm_model", ["qwen3vl"], indirect=True)
+def test_gguf_qwen3vl_rejects_min_pixels_above_max(tiny_gguf_vlm_model, tmp_path):
+    from gguf import GGUFReader, GGUFWriter
+
+    language, projector = tiny_gguf_vlm_model
+    reader = GGUFReader(projector)
+    key = "clip.vision.image_min_pixels"
+    modified = tmp_path / "mmproj-invalid-min-pixels.gguf"
+    writer = GGUFWriter(modified, reader.fields["general.architecture"].contents(), endianess=reader.endianess)
+    for name, field in reader.fields.items():
+        if name.startswith("GGUF.") or name == "general.architecture" or name == key:
+            continue
+        writer.add_key_value(name, field.contents(), field.types[0], field.types[1] if len(field.types) > 1 else None)
+    writer.add_uint32(key, 1_000_000_000)
+    for tensor in reader.tensors:
+        writer.add_tensor(tensor.name, tensor.data, raw_dtype=tensor.tensor_type, tensor_endianess=reader.endianess)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    with pytest.raises(RuntimeError, match="0 < min_pixels <= max_pixels"):
+        genai.VLMPipeline(language, "CPU", mmproj_path=str(modified), **reference_properties())
+
+
 def test_gguf_vlm_attention_backends_and_images(gguf_vlm_pipelines):
     image = ov.Tensor(np.random.default_rng(0).integers(0, 256, (1, 48, 64, 3), dtype=np.uint8))
     config = genai.GenerationConfig(max_new_tokens=8, do_sample=False, ignore_eos=True)
@@ -1014,6 +1039,35 @@ def test_gguf_llava_projector_variant(tiny_gguf_vlm_model, tmp_path, backend, me
 
 
 @pytest.mark.parametrize("tiny_gguf_vlm_model", ["llava"], indirect=True)
+@pytest.mark.parametrize(
+    "image_std",
+    [[0.0, 0.5, 0.5], [-0.5, 0.5, 0.5], [float("nan"), 0.5, 0.5], [0.5, 0.5]],
+)
+def test_gguf_rejects_invalid_image_std(tiny_gguf_vlm_model, tmp_path, image_std):
+    from gguf import GGUFReader, GGUFWriter
+
+    language, projector = tiny_gguf_vlm_model
+    reader = GGUFReader(projector)
+    key = "clip.vision.image_std"
+    modified = tmp_path / f"mmproj-invalid-image-std-{len(image_std)}.gguf"
+    writer = GGUFWriter(modified, reader.fields["general.architecture"].contents(), endianess=reader.endianess)
+    for name, field in reader.fields.items():
+        if name.startswith("GGUF.") or name == "general.architecture" or name == key:
+            continue
+        writer.add_key_value(name, field.contents(), field.types[0], field.types[1] if len(field.types) > 1 else None)
+    writer.add_array(key, image_std)
+    for tensor in reader.tensors:
+        writer.add_tensor(tensor.name, tensor.data, raw_dtype=tensor.tensor_type, tensor_endianess=reader.endianess)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    with pytest.raises(RuntimeError, match="image_std must contain three finite positive values"):
+        genai.VLMPipeline(language, "CPU", mmproj_path=str(modified), **reference_properties())
+
+
+@pytest.mark.parametrize("tiny_gguf_vlm_model", ["llava"], indirect=True)
 @pytest.mark.parametrize("metadata_case", ["fallback", "out-of-range", "missing"])
 def test_gguf_llava_unknown_token_metadata(tiny_gguf_vlm_model, tmp_path, metadata_case):
     from gguf import GGUFReader, GGUFWriter, TokenType
@@ -1128,6 +1182,18 @@ def test_gguf_vlm_requires_projector(tiny_gguf_vlm_model):
     language, _ = tiny_gguf_vlm_model
     with pytest.raises(RuntimeError, match="mmproj_path"):
         genai.VLMPipeline(language, "CPU")
+
+
+def test_gguf_vlm_accepts_pathlike_mmproj(tiny_gguf_vlm_model):
+    language, projector = tiny_gguf_vlm_model
+    pipe = genai.VLMPipeline(
+        language,
+        "CPU",
+        mmproj_path=Path(projector),
+        GGUF_READER="FRONTEND",
+        **reference_properties(),
+    )
+    assert pipe is not None
 
 
 @pytest.mark.parametrize("option", ["prompt_lookup", "adapters_sdpa", "adapters_pa"])
