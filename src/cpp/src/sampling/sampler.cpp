@@ -1354,7 +1354,13 @@ void Sampler::_sample_next_tokens(SequenceGroup::Ptr sequence_group,
                                  generated_ids.begin() + ptrdiff_t(generated_len));
                 if (full_text.size() >= ngram_size) {
                     auto tail_start = full_text.end() - ptrdiff_t(ngram_size) + 1;
-                    logit_processor.ban_next_tokens(kmp_search(full_text, {tail_start, full_text.end()}));
+                    std::vector<int64_t> banned_tokens = kmp_search(full_text, {tail_start, full_text.end()});
+                    // Drops the ids outside the vocabulary, e.g. the negative image placeholders of a VLM prompt
+                    const auto vocab_size = static_cast<int64_t>(logit_vector.m_size);
+                    std::erase_if(banned_tokens, [vocab_size](int64_t token) {
+                        return token < 0 || token >= vocab_size;
+                    });
+                    logit_processor.ban_next_tokens(banned_tokens);
                 }
             }
             logit_processor.update_generated_len(generated_len);
