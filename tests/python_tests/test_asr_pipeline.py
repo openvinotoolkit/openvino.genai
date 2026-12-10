@@ -1701,7 +1701,7 @@ def test_asr_streaming_config_defaults_and_setters():
     config = ov_genai.ASRStreamingConfig()
     assert config.chunk_size_sec == 2.0
     assert config.window_max_chunk_num == 8
-    assert config.window_rollback_chunk_num == 2
+    assert config.window_rollback_chunk_num == 3
     assert config.warmup_pass_num == 1
     assert config.context_rollback_token_num == 5
 

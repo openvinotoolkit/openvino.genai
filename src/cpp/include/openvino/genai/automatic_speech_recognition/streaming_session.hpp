@@ -27,7 +27,7 @@ struct OPENVINO_GENAI_EXPORTS ASRStreamingConfig {
     size_t window_max_chunk_num = 8;
     /// Re-decode models: chunks of already decoded audio the window is trimmed back to when it exceeds
     /// window_max_chunk_num.
-    size_t window_rollback_chunk_num = 2;
+    size_t window_rollback_chunk_num = 3;
     /// Re-decode models: the first warmup_pass_num decode passes never commit text; the pass right after also runs
     /// prefix-free. Must be less than window_max_chunk_num when the latter is nonzero.
     size_t warmup_pass_num = 1;
