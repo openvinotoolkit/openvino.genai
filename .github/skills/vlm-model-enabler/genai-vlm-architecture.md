@@ -141,16 +141,14 @@ public:
                                             const ov::AnyMap& properties) const = 0;
     virtual const std::filesystem::path& get_config_dir() const = 0;
     virtual VLMConfig get_vlm_config() const;  // config.json from get_config_dir() by default
-    virtual const ProcessorConfig* get_processor_config() const;  // nullptr: read from get_config_dir()
-    virtual const VideoProcessorConfig* get_video_processor_config() const;
 };
 ```
 
 - `VLMDirectoryModelSource` loads `openvino_<name>_model.xml` from the model directory. `compile_model()` compiles from the file path so `CACHE_DIR` can skip model reading.
 - `VLMModelsMapSource` loads from a `ModelsMap` keyed by `<name>` (LLaVA-NeXT-Video's `vision_resampler` uses the `resampler` key) and reads config files from a separate config directory.
-- `VLMInMemoryModelSource` serves in-memory `VLMModels` (for example converted from GGUF) with parsed configs and an empty config directory. `read_model()` returns a clone.
+- `VLMInMemoryModelSource` owns in-memory models and a temporary config directory. For GGUF, the loader supplies the generated VLM and processor config JSON, which the source writes to that directory. `read_model()` returns a clone.
 
-Submodels are addressed by logical name (for example `"vision_embeddings"`, `"text_embeddings"`, `"resampler"`). Use `has_model()` for optional submodels, `compile_model()` when the model is compiled as is, and `read_model()` when the graph must be modified before compilation. Use `get_vlm_config()` and the vision encoder's processor configs instead of reading them directly; read other JSON configs from `get_config_dir()`, which may be empty.
+Submodels are addressed by logical name (for example `"vision_embeddings"`, `"text_embeddings"`, `"resampler"`). Use `has_model()` for optional submodels, `compile_model()` when the model is compiled as is, and `read_model()` when the graph must be modified before compilation. Use `get_vlm_config()` and load processor configs from `get_config_dir()`; read other JSON configs from that directory as needed.
 
 ### EncodedImage (vision_encoder.hpp)
 

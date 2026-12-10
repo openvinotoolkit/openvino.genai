@@ -4,16 +4,21 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
+
+#include <nlohmann/json.hpp>
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/genai/common_types.hpp"
 #include "openvino/runtime/compiled_model.hpp"
-#include "visual_language/vlm_models.hpp"
+#include "visual_language/vlm_config.hpp"
 
 namespace ov::genai {
+
+using VLMModelMap = std::map<std::string, std::shared_ptr<ov::Model>>;
 
 // Abstracts where VLM submodels and config files come from: a model directory, a ModelsMap or in-memory models.
 class VLMModelSource {
@@ -34,15 +39,6 @@ public:
     virtual const std::filesystem::path& get_config_dir() const = 0;
 
     virtual VLMConfig get_vlm_config() const;
-
-    // Sources without config files return both parsed processor configs; nullptr for both means read them from
-    // get_config_dir().
-    virtual const ProcessorConfig* get_processor_config() const {
-        return nullptr;
-    }
-    virtual const VideoProcessorConfig* get_video_processor_config() const {
-        return nullptr;
-    }
 };
 
 class VLMDirectoryModelSource final : public VLMModelSource {
@@ -87,11 +83,17 @@ private:
     std::filesystem::path m_config_dir;
 };
 
-// In-memory models and parsed configs, e.g. converted from GGUF; get_config_dir() is empty.
+class TemporaryConfigDirectory;
+
+// In-memory models with their config files materialized in a temporary directory.
 class VLMInMemoryModelSource final : public VLMModelSource {
 public:
-    // models is referenced, not copied; it must outlive the source.
-    explicit VLMInMemoryModelSource(const VLMModels& models) : m_models(models) {}
+    VLMInMemoryModelSource(VLMModelMap models,
+                           const nlohmann::json& config,
+                           const nlohmann::json& preprocessor_config,
+                           const nlohmann::json& video_preprocessor_config,
+                           const nlohmann::json& processor_config);
+    ~VLMInMemoryModelSource() override;
 
     bool has_model(const std::string& name) const override;
     std::shared_ptr<ov::Model> read_model(const std::string& name,
@@ -99,22 +101,11 @@ public:
     ov::CompiledModel compile_model(const std::string& name,
                                     const std::string& device,
                                     const ov::AnyMap& properties) const override;
-    const std::filesystem::path& get_config_dir() const override {
-        return m_config_dir;
-    }
-    VLMConfig get_vlm_config() const override {
-        return m_models.config;
-    }
-    const ProcessorConfig* get_processor_config() const override {
-        return &m_models.processor_config;
-    }
-    const VideoProcessorConfig* get_video_processor_config() const override {
-        return &m_models.video_processor_config;
-    }
+    const std::filesystem::path& get_config_dir() const override;
 
 private:
-    const VLMModels& m_models;
-    std::filesystem::path m_config_dir;
+    VLMModelMap m_models;
+    std::unique_ptr<TemporaryConfigDirectory> m_config_dir;
 };
 
 }  // namespace ov::genai

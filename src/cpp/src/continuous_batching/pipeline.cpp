@@ -555,6 +555,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov:
     const auto start = std::chrono::steady_clock::now();
     auto backend_properties = properties;
     if (extract_prompt_lookup_from_config(backend_properties)) {
+        // TODO(CVS-201701): Apply this Prompt Lookup + LoRA config handling to the other constructors.
         auto effective_config = generation_config;
         update_adapters_from_properties(utils::get_model_properties(backend_properties, "language_model", device),
                                         effective_config.adapters);

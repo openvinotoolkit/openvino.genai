@@ -180,7 +180,10 @@ private:
 };
 
 struct Configs {
-    json config, image, video;
+    json config = json::object();
+    json image = json::object();
+    json video = json::object();
+    json processor = json::object();
 
     // Videos use the image settings, with the frames passed through unsampled.
     void unsampled_video_from_image() {
@@ -203,6 +206,8 @@ Configs gguf_configs(const std::string& architecture,
     c.image["patch_size"] = patch;
     c.image["image_mean"] = meta.floats("clip.vision.image_mean");
     c.image["image_std"] = meta.floats("clip.vision.image_std");
+    if (architecture == "gemma4" && meta.has("audio.projector") && meta.text("audio.projector") == "gemma4a")
+        c.processor["feature_extractor"]["feature_size"] = meta.integer("clip.audio.num_mel_bins");
     if (is_clip_projector(projector)) {
         const auto size = meta.integer("clip.vision.image_size");
         OPENVINO_ASSERT(size > 0 && patch > 0 && size % patch == 0,
@@ -224,9 +229,10 @@ Configs gguf_configs(const std::string& architecture,
     if (architecture == "gemma4") {
         const bool unified = projector == "gemma4uv";
         c.config["model_type"] = unified ? "gemma4_unified" : "gemma4";
-        if (const auto per_layer = models.vlm.find("text_embeddings_per_layer"))
+        if (const auto per_layer = models.vlm_models.find("text_embeddings_per_layer");
+            per_layer != models.vlm_models.end())
             c.config["text_config"]["hidden_size_per_layer_input"] =
-                per_layer->output().get_partial_shape()[3].get_length();
+                per_layer->second->output().get_partial_shape()[3].get_length();
         if (utils::has_input(models.language, "token_type_ids"))
             c.config["text_config"]["use_bidirectional_attention"] = "vision";
         c.image["pooling_kernel_size"] = meta.integer("clip.vision.projector.scale_factor", 3);
@@ -266,7 +272,7 @@ Configs gguf_configs(const std::string& architecture,
     const bool qwen3vl = architecture == "qwen3vl" || architecture == "qwen3vlmoe";
     c.config["model_type"] = qwen3vl ? "qwen3_vl" : architecture == "qwen35moe" ? "qwen3_5_moe" : "qwen3_5";
     if (qwen3vl) {
-        const auto shape = models.vlm.at("vision_embeddings_merger")
+        const auto shape = models.vlm_models.at("vision_embeddings_merger")
                                ->output("deepstack_feature_lists")
                                .get_partial_shape();
         OPENVINO_ASSERT(shape.rank().is_static() && shape.rank().get_length() == 3 && shape[0].is_static() &&
@@ -300,7 +306,7 @@ void validate_gguf_clip_language(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
-void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& language, const VLMModels& models) {
+void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& language, const VLMModelMap& models) {
     const auto& inputs_shape = language->input("inputs_embeds").get_partial_shape();
     OPENVINO_ASSERT(inputs_shape.rank().is_static() && inputs_shape.rank().get_length() == 3 &&
                         inputs_shape[2].is_static() && inputs_shape[2].get_length() > 0,
@@ -323,18 +329,18 @@ void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& langu
     };
     check_width(models.at("text_embeddings")->output(0), "text_embeddings");
     const auto merger = models.find("vision_embeddings_merger");
-    const auto vision = merger ? merger : models.at("vision_embeddings");
+    const auto& vision = merger != models.end() ? merger->second : models.at("vision_embeddings");
     for (const auto& output : vision->outputs())
-        check_width(output, merger ? "vision_embeddings_merger" : "vision_embeddings");
-    if (const auto audio = models.find("audio_embeddings"))
-        check_width(audio->output(0), "audio_embeddings");
+        check_width(output, merger != models.end() ? "vision_embeddings_merger" : "vision_embeddings");
+    if (const auto audio = models.find("audio_embeddings"); audio != models.end())
+        check_width(audio->second->output(0), "audio_embeddings");
 
     const auto per_layer = models.find("text_embeddings_per_layer");
-    OPENVINO_ASSERT(bool(per_layer) == utils::has_input(language, "per_layer_inputs"),
+    OPENVINO_ASSERT((per_layer != models.end()) == utils::has_input(language, "per_layer_inputs"),
                     "GGUF per-layer embeddings must match language per_layer_inputs presence");
-    if (per_layer) {
+    if (per_layer != models.end()) {
         const auto& expected = language->input("per_layer_inputs").get_partial_shape();
-        const auto& actual = per_layer->output(0).get_partial_shape();
+        const auto& actual = per_layer->second->output(0).get_partial_shape();
         OPENVINO_ASSERT(expected.rank().is_static() && expected.rank().get_length() == 4 && actual.rank().is_static() &&
                             actual.rank().get_length() == 4,
                         "GGUF per-layer embeddings require rank 4 [batch, tokens, layers, width]");
@@ -437,26 +443,26 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     auto encoders = gguf::adapt_to_genai(combined);
     combined.reset();
 
-    auto& vlm = result.vlm;
+    auto& vlm = result.vlm_models;
     for (auto& [name, model] : encoders) {
         if (name.rfind("vision_embeddings", 0) == 0)
-            vlm.models[name] = std::move(model);
+            vlm[name] = std::move(model);
     }
     if (gemma4 && meta.has("audio.projector")) {
         OPENVINO_ASSERT(meta.text("audio.projector") == "gemma4ua" || (meta.text("audio.projector") == "gemma4a" &&
                                                                        meta.integer("clip.audio.num_mel_bins") == 128),
                         "Unsupported GGUF Gemma4 audio configuration");
-        vlm.models["audio_embeddings"] = encoders.at("audio_embeddings");
+        vlm["audio_embeddings"] = encoders.at("audio_embeddings");
     }
-    vlm.models["text_embeddings"] = language_models.at("text_embeddings");
+    vlm["text_embeddings"] = language_models.at("text_embeddings");
     if (image_token_id)
-        map_gguf_image_token_for_embeddings(vlm.models["text_embeddings"], *image_token_id);
+        map_gguf_image_token_for_embeddings(vlm["text_embeddings"], *image_token_id);
     if (const auto it = language_models.find("text_embeddings_per_layer"); it != language_models.end())
-        vlm.models["text_embeddings_per_layer"] = it->second;
+        vlm["text_embeddings_per_layer"] = it->second;
 
     validate_gguf_multimodal_dimensions(result.language, vlm);
     const auto configs = gguf_configs(architecture, projector, meta, result);
-    vlm.config = VLMConfig(configs.config);
+    result.config = configs.config;
     const auto placeholder_id = [&](const std::string& token, const char* error) {
         const auto ids = result.tokenizer.encode(token, add_special_tokens(false)).input_ids;
         OPENVINO_ASSERT(ids.get_size() == 1, error);
@@ -464,17 +470,24 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     };
     if (architecture == "lfm3") {
         const char* error = "GGUF LFM3 requires single-token image and video placeholders";
-        vlm.config.image_token_id = placeholder_id(vlm.config.image_token, error);
-        vlm.config.video_token_id = placeholder_id(vlm.config.video_token, error);
+        auto vlm_config = VLMConfig(result.config);
+        vlm_config.image_token_id = placeholder_id(vlm_config.image_token, error);
+        vlm_config.video_token_id = placeholder_id(vlm_config.video_token, error);
+        result.config["image_token_id"] = vlm_config.image_token_id;
+        result.config["video_token_id"] = vlm_config.video_token_id;
     }
-    if (vlm.find("audio_embeddings"))
-        vlm.config.audio_token_id =
-            placeholder_id(vlm.config.audio_token, "GGUF Gemma4 requires a single audio placeholder token");
-    vlm.processor_config = ProcessorConfig(configs.image);
-    vlm.video_processor_config = VideoProcessorConfig(configs.video);
+    if (vlm.find("audio_embeddings") != vlm.end()) {
+        auto vlm_config = VLMConfig(result.config);
+        vlm_config.audio_token_id =
+            placeholder_id(vlm_config.audio_token, "GGUF Gemma4 requires a single audio placeholder token");
+        result.config["audio_token_id"] = vlm_config.audio_token_id;
+    }
+    result.preprocessor_config = configs.image;
+    result.video_preprocessor_config = configs.video;
+    result.processor_config = configs.processor;
     if (enable_save_ov_model) {
         utils::save_openvino_model(result.language, language.string() + ".language.xml", false);
-        for (const auto& [name, model] : vlm.models)
+        for (const auto& [name, model] : vlm)
             utils::save_openvino_model(model, mmproj + "." + name + ".xml", false);
     }
     return result;

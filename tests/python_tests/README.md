@@ -70,7 +70,8 @@ They cover CPU image, video and Gemma-4 audio generation with SDPA and PA. Image
 checks reuse `test_vlm_pipeline.py` helpers; these VLM checks cover integration and backend agreement, not Optimum output parity.
 A Gemma-3 regression covers truncated image slots, chat-cache resets and cancellation;
 adapter tests cover language-model overrides in SDPA and prompt-lookup pipelines.
-A strict xfail tracks pending Muse Glimmer video handling.
+A non-strict xfail tracks pending Muse Glimmer image/video handling in
+`test_vlm_pipeline.py` (`CVS-192673`).
 
 This suite validates GenAI integration rather than standalone frontend translation.
 OpenVINO frontend tests should check graph conversion, operators and metadata handling

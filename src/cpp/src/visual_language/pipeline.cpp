@@ -371,8 +371,9 @@ public:
         finalize_initialization(language_model, kv_pos);
     }
 
+    // TODO: Route directory and ModelsMap loading through this source-based backend selection path.
     static std::shared_ptr<VLMBackend> create_from_models(const std::shared_ptr<ov::Model>& language_model,
-                                                          const VLMModels& models,
+                                                          const VLMModelSource& source,
                                                           const Tokenizer& tokenizer,
                                                           const GenerationConfig& generation_config,
                                                           const std::string& device,
@@ -384,13 +385,13 @@ public:
         const auto& plugin_properties = scheduled.first;
         auto embedder_properties = forward_adapters_to_submodels(plugin_properties, std::nullopt);
         embedder_properties.erase(ov::genai::prompt_lookup.name());
-        auto embedder =
-            std::make_shared<InputsEmbedder>(VLMInMemoryModelSource(models), tokenizer, device, embedder_properties);
+        auto embedder = std::make_shared<InputsEmbedder>(source, tokenizer, device, embedder_properties);
+        const auto vlm_config = source.get_vlm_config();
         const auto paged = [&](const std::shared_ptr<ov::Model>& language) {
             return std::make_shared<VLMContinuousBatchingAdapter>(language,
                                                                   embedder,
                                                                   tokenizer,
-                                                                  models.config,
+                                                                  vlm_config,
                                                                   scheduled.second,
                                                                   device,
                                                                   plugin_properties,
@@ -409,7 +410,7 @@ public:
         }
 #endif
         return std::make_shared<VLMPipelineImpl>(language_model,
-                                                 models.config,
+                                                 vlm_config,
                                                  embedder,
                                                  generation_config,
                                                  device,
@@ -1333,8 +1334,13 @@ VLMPipeline::VLMPipeline(
         OPENVINO_ASSERT(device.find("NPU") == std::string::npos,
                         "GGUF VLMPipeline is currently supported on CPU and GPU devices only");
         const auto models = read_gguf_multimodal(models_dir, properties);
+        const VLMInMemoryModelSource source(models.vlm_models,
+                                            models.config,
+                                            models.preprocessor_config,
+                                            models.video_preprocessor_config,
+                                            models.processor_config);
         m_pimpl = VLMPipelineImpl::create_from_models(models.language,
-                                                      models.vlm,
+                                                      source,
                                                       models.tokenizer,
                                                       models.generation_config(),
                                                       device,

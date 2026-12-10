@@ -46,20 +46,7 @@ VisionEncoder::VisionEncoder(const VLMModelSource& source, const std::string& de
         [&compiled_model]() -> ov::InferRequest {
             return compiled_model.create_infer_request();
         });
-    resolve_processor_configs(source);
-}
-
-void VisionEncoder::resolve_processor_configs(const VLMModelSource& source) {
-    const ProcessorConfig* processor_config = source.get_processor_config();
-    const VideoProcessorConfig* video_processor_config = source.get_video_processor_config();
-    OPENVINO_ASSERT(!processor_config == !video_processor_config,
-                    "VLM model source must provide both processor configs or neither");
-    if (!processor_config) {
-        resolve_processor_configs(source.get_config_dir());
-        return;
-    }
-    m_processor_config = *processor_config;
-    m_video_processor_config = *video_processor_config;
+    resolve_processor_configs(source.get_config_dir());
 }
 
 void VisionEncoder::resolve_processor_configs(const std::filesystem::path& config_dir_path) {
@@ -100,7 +87,7 @@ void VisionEncoder::resolve_processor_configs(const std::filesystem::path& confi
 }
 
 VisionEncoder::VisionEncoder(const VLMModelSource& source, ConfigOnlyTag) {
-    resolve_processor_configs(source);
+    resolve_processor_configs(source.get_config_dir());
 }
 
 ProcessorConfig VisionEncoder::get_processor_config() const {

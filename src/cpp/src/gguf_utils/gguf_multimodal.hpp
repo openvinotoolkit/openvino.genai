@@ -3,18 +3,25 @@
 
 #pragma once
 
+#include <map>
 #include <set>
+
+#include <nlohmann/json.hpp>
 
 #include "openvino/core/model.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "openvino/genai/gguf.hpp"
 #include "openvino/genai/tokenizer.hpp"
-#include "visual_language/vlm_models.hpp"
+#include "visual_language/vlm_model_source.hpp"
 
 namespace ov::genai {
 struct GGUFMultimodalModels {
     std::shared_ptr<ov::Model> language;
-    VLMModels vlm;
+    VLMModelMap vlm_models;
+    nlohmann::json config;
+    nlohmann::json preprocessor_config;
+    nlohmann::json video_preprocessor_config;
+    nlohmann::json processor_config;
     Tokenizer tokenizer;
     std::set<int64_t> stop_token_ids;
 
@@ -37,7 +44,7 @@ bool is_supported_gguf_language_projector(const std::string& architecture,
                                          const std::string& projector,
                                          bool has_audio_projector);
 
-void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& language, const VLMModels& models);
+void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& language, const VLMModelMap& models);
 
 GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language, ov::AnyMap& properties);
 }  // namespace ov::genai

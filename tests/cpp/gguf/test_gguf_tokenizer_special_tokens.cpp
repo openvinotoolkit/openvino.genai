@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <utility>
@@ -113,8 +115,22 @@ ov::genai::GGUFTokenizerParameters combining_marks_config(const std::string& pre
          {"add_bos_token", add_bos}});
 }
 
-ov::genai::VLMModels gemma4_models() {
-    ov::genai::VLMModels models;
+struct TestVLMModels {
+    ov::genai::VLMModelMap models;
+    ov::genai::VLMConfig config;
+
+    std::shared_ptr<ov::Model> find(const std::string& name) const {
+        const auto it = models.find(name);
+        return it == models.end() ? nullptr : it->second;
+    }
+
+    const std::shared_ptr<ov::Model>& at(const std::string& name) const {
+        return models.at(name);
+    }
+};
+
+TestVLMModels gemma4_models() {
+    TestVLMModels models;
     models.config.model_type = ov::genai::VLMModelType::GEMMA4;
     models.config.hidden_size = 4;
     models.config.video_token = "<|video|>";
@@ -128,6 +144,11 @@ ov::genai::VLMModels gemma4_models() {
     pixels->output(0).set_names({"pixel_values"});
     models.models["vision_embeddings"] = std::make_shared<ov::Model>(ov::OutputVector{pixels}, ov::ParameterVector{pixels});
     return models;
+}
+
+ov::genai::VLMInMemoryModelSource make_vlm_source(const TestVLMModels& models) {
+    const auto empty = nlohmann::json::object();
+    return ov::genai::VLMInMemoryModelSource(models.models, empty, empty, empty, empty);
 }
 
 constexpr char qwen35_chat_template[] =
@@ -449,7 +470,7 @@ TEST(GGUFMultimodal, PreformattedChatDoesNotDuplicateSpecialTokens) {
         using IInputsEmbedder::get_encoded_input_ids;
     };
     const auto models = gemma4_models();
-    TestEmbedder embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
+    TestEmbedder embedder(models.config, make_vlm_source(models), tokenizer, "CPU", {});
     const auto encode = [&](const std::string& prompt) {
         VLMPerfMetrics metrics;
         auto ids = embedder.get_encoded_input_ids(prompt, metrics);
@@ -476,7 +497,7 @@ TEST(GGUFMultimodal, LlavaUnknownTextTokensRemainTextEmbeddings) {
     auto models = gemma4_models();
     models.config.model_type = VLMModelType::LLAVA;
     map_gguf_image_token_for_embeddings(models.at("text_embeddings"), image_token);
-    InputsEmbedderLLaVA embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
+    InputsEmbedderLLaVA embedder(models.config, make_vlm_source(models), tokenizer, "CPU", {});
     embedder.set_prompt_formatting(PromptFormatting::Raw);
     ov::Tensor pixels(ov::element::f32, {1, 2, 4});
     std::fill_n(pixels.data<float>(), pixels.get_size(), 9.f);
@@ -509,7 +530,7 @@ TEST(GGUFMultimodal, Gemma3LiteralPadsRemainTextAfterCacheClipping) {
     for (size_t i = 0; i < pixels.get_size(); ++i)
         pixels.data<float>()[i] = float(10 + i);
     const std::vector<EncodedImage> images{{pixels}};
-    InputsEmbedderGemma3 normalizer(models.config, VLMInMemoryModelSource(models), tokenizer, "CPU", {});
+    InputsEmbedderGemma3 normalizer(models.config, make_vlm_source(models), tokenizer, "CPU", {});
     const auto normalized = normalizer.normalize_prompt("<pad>a<start_of_image>a<pad>", 0, images);
     const auto ids = tokenizer.encode(normalized.unified_prompt, add_special_tokens(false)).input_ids;
     const auto* data = ids.data<const int64_t>();
@@ -520,7 +541,7 @@ TEST(GGUFMultimodal, Gemma3LiteralPadsRemainTextAfterCacheClipping) {
     ASSERT_EQ(data[begin + 2], 7);
     for (size_t skip : {size_t(0), size_t(begin), size_t(begin + 1), size_t(begin + 2)}) {
         SCOPED_TRACE(skip);
-        InputsEmbedderGemma3 embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
+        InputsEmbedderGemma3 embedder(models.config, make_vlm_source(models), tokenizer, "CPU", {});
         embedder.set_prompt_formatting(PromptFormatting::Raw);
         embedder.set_add_special_tokens(false);
         if (skip) {
@@ -568,7 +589,7 @@ TEST(GGUFMultimodal, LlavaLongSpansAreNotTruncated) {
     auto models = gemma4_models();
     models.config.model_type = VLMModelType::LLAVA;
     map_gguf_image_token_for_embeddings(models.at("text_embeddings"), image_token);
-    TestEmbedder embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
+    TestEmbedder embedder(models.config, make_vlm_source(models), tokenizer, "CPU", {});
     embedder.set_prompt_formatting(PromptFormatting::Raw);
     VLMPerfMetrics metrics;
     const auto ids =
@@ -600,7 +621,7 @@ TEST(GGUFMultimodal, LlavaAutomaticEosFollowsAllImageSlots) {
                     auto models = gemma4_models();
                     models.config.model_type = VLMModelType::LLAVA;
                     map_gguf_image_token_for_embeddings(models.at("text_embeddings"), image_token);
-                    TestEmbedder embedder(models.config, ov::genai::VLMInMemoryModelSource(models), tokenizer, "CPU", {});
+                    TestEmbedder embedder(models.config, make_vlm_source(models), tokenizer, "CPU", {});
                     embedder.set_prompt_formatting(mode == 2 ? PromptFormatting::AlreadyTemplated
                                                              : PromptFormatting::Raw);
                     if (mode == 1)
@@ -805,23 +826,43 @@ TEST(GGUFMultimodal, ProjectorWidthsMustMatchLanguage) {
     };
     auto language = embedding(4);
     language->get_parameters()[0]->output(0).set_names({"inputs_embeds"});
-    VLMModels models;
-    models.models["text_embeddings"] = embedding(4);
-    models.models["vision_embeddings"] = embedding(4);
+    VLMModelMap models;
+    models["text_embeddings"] = embedding(4);
+    models["vision_embeddings"] = embedding(4);
     EXPECT_NO_THROW(validate_gguf_multimodal_dimensions(language, models));
     for (int64_t width : {2, 8, -1}) {
-        models.models["vision_embeddings"] = embedding(width);
+        models["vision_embeddings"] = embedding(width);
         EXPECT_THROW(validate_gguf_multimodal_dimensions(language, models), ov::Exception);
     }
-    models.models["vision_embeddings_merger"] = embedding(4);
+    models["vision_embeddings_merger"] = embedding(4);
     EXPECT_NO_THROW(validate_gguf_multimodal_dimensions(language, models));
-    models.models["vision_embeddings_merger"] = embedding(2);
+    models["vision_embeddings_merger"] = embedding(2);
     EXPECT_THROW(validate_gguf_multimodal_dimensions(language, models), ov::Exception);
-    models.models["vision_embeddings_merger"] = embedding(4);
-    models.models["audio_embeddings"] = embedding(2);
+    models["vision_embeddings_merger"] = embedding(4);
+    models["audio_embeddings"] = embedding(2);
     EXPECT_THROW(validate_gguf_multimodal_dimensions(language, models), ov::Exception);
-    models.models["audio_embeddings"] = embedding(4);
+    models["audio_embeddings"] = embedding(4);
     EXPECT_NO_THROW(validate_gguf_multimodal_dimensions(language, models));
+}
+
+TEST(VLMModelSource, InMemorySourceWritesAndCleansUpConfigDirectory) {
+    using namespace ov::genai;
+    std::filesystem::path config_dir;
+    {
+        VLMInMemoryModelSource source(
+            {},
+            {{"model_type", "gemma4"}, {"hidden_size", 4}},
+            nlohmann::json::object(),
+            nlohmann::json::object(),
+            {{"feature_extractor", {{"feature_size", 128}}}});
+        config_dir = source.get_config_dir();
+        ASSERT_TRUE(std::filesystem::is_directory(config_dir));
+        EXPECT_EQ(source.get_vlm_config().hidden_size, 4);
+        std::ifstream processor_config_file(config_dir / "processor_config.json");
+        const auto processor_config = nlohmann::json::parse(processor_config_file);
+        EXPECT_EQ(processor_config.at("feature_extractor").at("feature_size"), 128);
+    }
+    EXPECT_FALSE(std::filesystem::exists(config_dir));
 }
 
 class GGUFBpeTokenizer : public ::testing::TestWithParam<std::string> {};

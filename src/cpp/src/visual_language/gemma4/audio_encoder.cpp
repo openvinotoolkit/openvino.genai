@@ -100,8 +100,7 @@ public:
                                 const std::filesystem::path& config_dir_path,
                                 const std::string& device,
                                 const ov::AnyMap& properties)
-        : m_feature_extractor(config_dir_path.empty() ? Gemma4AudioFeatureExtractor()
-                                                    : Gemma4AudioFeatureExtractor(config_dir_path)),
+        : m_feature_extractor(config_dir_path),
           m_ireq_queue(compile_audio_model(model, device, properties)) {}
 
     ov::Tensor encode(const ov::Tensor& audio) override {
