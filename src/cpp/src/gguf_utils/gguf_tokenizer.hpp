@@ -20,6 +20,19 @@ using FactoryCreateType = ov::OutputVector (*)(const std::string& op_type,
 
 namespace ov {
 namespace genai {
+// GGUF token_type values (llama_token_type), used as stored in the file.
+enum GGUFTokenType : int32_t {
+    GGUF_TOKEN_NORMAL = 1,
+    GGUF_TOKEN_UNKNOWN = 2,
+    GGUF_TOKEN_CONTROL = 3,
+    GGUF_TOKEN_USER_DEFINED = 4,
+    GGUF_TOKEN_UNUSED = 5,
+    GGUF_TOKEN_BYTE = 6,
+};
+
+// Tokens matched as a whole during encoding instead of being split by the model.
+bool is_atomic_token(int32_t token_type);
+
 bool is_gguf_model(const std::filesystem::path& file_path);
 
 std::map<std::string, GGUFMetaData> tokenizer_config_from_meta(

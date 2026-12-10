@@ -11,7 +11,12 @@
 
 namespace ov::frontend {
 class FrontEnd;
+class FrontEndManager;
 }
+
+/// \brief Load the GGUF frontend from \p manager and register the GGUF frontend extensions on it.
+std::shared_ptr<ov::frontend::FrontEnd> load_gguf_frontend(ov::frontend::FrontEndManager& manager,
+                                                           const ov::genai::ExtensionList& extensions);
 
 /// \brief Load a .gguf file with the given GGUF frontend and adapt it to GenAI.
 ///

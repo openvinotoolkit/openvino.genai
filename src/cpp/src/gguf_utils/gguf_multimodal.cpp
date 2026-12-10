@@ -25,6 +25,24 @@
 #include "utils.hpp"
 
 namespace ov::genai {
+namespace {
+template <typename T>
+ov::Tensor append_element(const ov::Tensor& tensor, T value) {
+    ov::Tensor extended(tensor.get_element_type(), {tensor.get_size() + 1});
+    std::copy_n(tensor.data<const T>(), tensor.get_size(), extended.data<T>());
+    extended.data<T>()[tensor.get_size()] = value;
+    return extended;
+}
+
+bool is_clip_projector(const std::string& projector) {
+    return projector == "mlp" || projector == "internvl";
+}
+
+bool is_gemma4_pair(const std::string& architecture, const std::string& projector) {
+    return architecture == "gemma4" && (projector == "gemma4v" || projector == "gemma4uv");
+}
+}  // namespace
+
 size_t add_gguf_image_token(ov::AnyMap& metadata, const std::string& token) {
     auto& tokens = metadata.at("tokens").as<std::vector<std::string>>();
     auto types = metadata.at("token_type").as<ov::Tensor>();
@@ -34,23 +52,17 @@ size_t add_gguf_image_token(ov::AnyMap& metadata, const std::string& token) {
     if (existing != tokens.end()) {
         const size_t id = existing - tokens.begin();
         const int32_t type = types.data<const int32_t>()[id];
-        OPENVINO_ASSERT(type == 3 || type == 4, "GGUF image token must be a control or user-defined token: ", token);
+        OPENVINO_ASSERT(is_atomic_token(type), "GGUF image token must be a control or user-defined token: ", token);
         return id;
     }
 
     const size_t id = tokens.size();
-    ov::Tensor new_types(ov::element::i32, {id + 1});
-    std::copy_n(types.data<const int32_t>(), id, new_types.data<int32_t>());
-    new_types.data<int32_t>()[id] = 3;
-    metadata["token_type"] = new_types;
+    metadata["token_type"] = append_element<int32_t>(types, GGUF_TOKEN_CONTROL);
     if (const auto it = metadata.find("scores"); it != metadata.end()) {
         const auto scores = it->second.as<ov::Tensor>();
         OPENVINO_ASSERT(scores.get_element_type() == ov::element::f32 && scores.get_size() == id,
                         "GGUF tokenizer scores must contain one float per token");
-        ov::Tensor new_scores(ov::element::f32, {id + 1});
-        std::copy_n(scores.data<const float>(), id, new_scores.data<float>());
-        new_scores.data<float>()[id] = 0.f;
-        metadata["scores"] = new_scores;
+        metadata["scores"] = append_element(scores, 0.f);
     }
     tokens.push_back(token);
     return id;
@@ -112,15 +124,16 @@ void extend_gguf_language_logits_for_token(const std::shared_ptr<ov::Model>& mod
 bool is_supported_gguf_language_projector(const std::string& architecture,
                                           const std::string& projector,
                                           bool has_audio_projector) {
-    const bool gemma4 = architecture == "gemma4" && (projector == "gemma4v" || projector == "gemma4uv");
-    const bool clip = projector == "mlp" || projector == "internvl";
-    return (gemma4 || !has_audio_projector) &&
-           ((architecture == "gemma3" && projector == "gemma3") ||
-            ((architecture == "qwen35" || architecture == "qwen35moe") && projector == "qwen3vl_merger") ||
-            ((architecture == "qwen3vl" || architecture == "qwen3vlmoe") && projector == "qwen3vl_merger" &&
-             !has_audio_projector) ||
-            (architecture == "lfm3" && projector == "lfm3vl" && !has_audio_projector) ||
-            (architecture == "muse-glimmer" && projector == "muse-glimmer") || gemma4 || clip);
+    if (is_gemma4_pair(architecture, projector))
+        return true;
+    if (has_audio_projector)
+        return false;
+    return is_clip_projector(projector) || (architecture == "gemma3" && projector == "gemma3") ||
+           ((architecture == "qwen35" || architecture == "qwen35moe" || architecture == "qwen3vl" ||
+             architecture == "qwen3vlmoe") &&
+            projector == "qwen3vl_merger") ||
+           (architecture == "lfm3" && projector == "lfm3vl") ||
+           (architecture == "muse-glimmer" && projector == "muse-glimmer");
 }
 
 namespace {
@@ -190,7 +203,7 @@ Configs gguf_configs(const std::string& architecture,
     c.image["patch_size"] = patch;
     c.image["image_mean"] = meta.floats("clip.vision.image_mean");
     c.image["image_std"] = meta.floats("clip.vision.image_std");
-    if (projector == "mlp" || projector == "internvl") {
+    if (is_clip_projector(projector)) {
         const auto size = meta.integer("clip.vision.image_size");
         OPENVINO_ASSERT(size > 0 && patch > 0 && size % patch == 0,
                         "GGUF LLaVA and InternVL image size must be a positive patch multiple");
@@ -214,10 +227,7 @@ Configs gguf_configs(const std::string& architecture,
         if (const auto per_layer = models.vlm.find("text_embeddings_per_layer"))
             c.config["text_config"]["hidden_size_per_layer_input"] =
                 per_layer->output().get_partial_shape()[3].get_length();
-        const auto& inputs = models.language->inputs();
-        if (std::any_of(inputs.begin(), inputs.end(), [](const ov::Output<ov::Node>& input) {
-                return input.get_names().count("token_type_ids") > 0;
-            }))
+        if (utils::has_input(models.language, "token_type_ids"))
             c.config["text_config"]["use_bidirectional_attention"] = "vision";
         c.image["pooling_kernel_size"] = meta.integer("clip.vision.projector.scale_factor", 3);
         // mtmd PROJECTOR_TYPE_GEMMA4V: set_limit_image_tokens(70, 1120); Hugging Face defaults to 280.
@@ -253,10 +263,9 @@ Configs gguf_configs(const std::string& architecture,
         c.video["max_video_frame_tokens"] = 4096;
         return c;
     }
-    c.config["model_type"] = architecture == "qwen3vl" || architecture == "qwen3vlmoe" ? "qwen3_vl"
-                            : architecture == "qwen35moe"                              ? "qwen3_5_moe"
-                                                                                       : "qwen3_5";
-    if (architecture == "qwen3vl" || architecture == "qwen3vlmoe") {
+    const bool qwen3vl = architecture == "qwen3vl" || architecture == "qwen3vlmoe";
+    c.config["model_type"] = qwen3vl ? "qwen3_vl" : architecture == "qwen35moe" ? "qwen3_5_moe" : "qwen3_5";
+    if (qwen3vl) {
         const auto shape = models.vlm.at("vision_embeddings_merger")
                                ->output("deepstack_feature_lists")
                                .get_partial_shape();
@@ -320,15 +329,11 @@ void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& langu
     if (const auto audio = models.find("audio_embeddings"))
         check_width(audio->output(0), "audio_embeddings");
 
-    const auto& inputs = language->inputs();
-    const auto per_layer_input = std::find_if(inputs.begin(), inputs.end(), [](const ov::Output<ov::Node>& input) {
-        return input.get_names().count("per_layer_inputs") > 0;
-    });
     const auto per_layer = models.find("text_embeddings_per_layer");
-    OPENVINO_ASSERT(bool(per_layer) == (per_layer_input != inputs.end()),
+    OPENVINO_ASSERT(bool(per_layer) == utils::has_input(language, "per_layer_inputs"),
                     "GGUF per-layer embeddings must match language per_layer_inputs presence");
     if (per_layer) {
-        const auto& expected = per_layer_input->get_partial_shape();
+        const auto& expected = language->input("per_layer_inputs").get_partial_shape();
         const auto& actual = per_layer->output(0).get_partial_shape();
         OPENVINO_ASSERT(expected.rank().is_static() && expected.rank().get_length() == 4 && actual.rank().is_static() &&
                             actual.rank().get_length() == 4,
@@ -362,8 +367,7 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     GGUFMultimodalModels result;
     const auto frontend_extensions = utils::extract_extensions_to_core(properties, true);
     ov::frontend::FrontEndManager frontend_manager;
-    auto language_frontend = frontend_manager.load_by_framework("gguf");
-    register_gguf_extensions(*language_frontend, frontend_extensions);
+    auto language_frontend = load_gguf_frontend(frontend_manager, frontend_extensions);
     const auto language_path = language.string();
     auto language_models = convert_gguf_with_frontend(*language_frontend,
                                                       language_path,
@@ -372,12 +376,18 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     result.language->set_rt_info(ov::element::f16, {"runtime_options", ov::hint::kv_cache_precision.name()});
     auto tokenizer_metadata = take_gguf_tokenizer_metadata(result.language);
     result.stop_token_ids = gguf_stop_token_ids(tokenizer_metadata);
-    auto projector_frontend = frontend_manager.load_by_framework("gguf");
-    register_gguf_extensions(*projector_frontend, frontend_extensions);
+    auto projector_frontend = load_gguf_frontend(frontend_manager, frontend_extensions);
     auto combined = projector_frontend->convert(projector_frontend->load(mmproj));
     const MmprojMetadata meta(combined);
     const auto architecture = result.language->get_rt_info<std::string>("gguf_architecture");
     const auto projector = meta.text("vision.projector");
+    OPENVINO_ASSERT(is_supported_gguf_language_projector(architecture, projector, meta.has("audio.projector")),
+                    "Unsupported GGUF language/projector pair: ",
+                    architecture,
+                    " / ",
+                    projector);
+    const bool clip = is_clip_projector(projector);
+    const bool gemma4 = is_gemma4_pair(architecture, projector);
     std::optional<size_t> image_token_id;
     if (projector == "mlp") {
         if (const auto it = tokenizer_metadata.find("add_eos_token"); it != tokenizer_metadata.end()) {
@@ -405,7 +415,7 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
         } else {
             const auto token_types = tokenizer_metadata.at("token_type").as<ov::Tensor>();
             const auto end = token_types.data<const int32_t>() + token_types.get_size();
-            const auto unknown = std::find(token_types.data<const int32_t>(), end, 2);
+            const auto unknown = std::find(token_types.data<const int32_t>(), end, GGUF_TOKEN_UNKNOWN);
             OPENVINO_ASSERT(unknown != end, "GGUF LLaVA requires an unknown token for image padding");
         }
         image_token_id = add_gguf_image_token(tokenizer_metadata, "<image>");
@@ -421,15 +431,8 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     if (image_token_id)
         extend_gguf_language_logits_for_token(result.language, *image_token_id);
     result.tokenizer = GGUFTokenizer(GGUFTokenizerParameters(std::move(tokenizer_metadata)), properties);
-    const bool clip = projector == "mlp" || projector == "internvl";
     if (clip)
         validate_gguf_clip_language(result.language);
-    const bool gemma4 = architecture == "gemma4" && (projector == "gemma4v" || projector == "gemma4uv");
-    OPENVINO_ASSERT(is_supported_gguf_language_projector(architecture, projector, meta.has("audio.projector")),
-                    "Unsupported GGUF language/projector pair: ",
-                    architecture,
-                    " / ",
-                    projector);
 
     auto encoders = gguf::adapt_to_genai(combined);
     combined.reset();
@@ -454,19 +457,19 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     validate_gguf_multimodal_dimensions(result.language, vlm);
     const auto configs = gguf_configs(architecture, projector, meta, result);
     vlm.config = VLMConfig(configs.config);
+    const auto placeholder_id = [&](const std::string& token, const char* error) {
+        const auto ids = result.tokenizer.encode(token, add_special_tokens(false)).input_ids;
+        OPENVINO_ASSERT(ids.get_size() == 1, error);
+        return ids.data<const int64_t>()[0];
+    };
     if (architecture == "lfm3") {
-        const auto image = result.tokenizer.encode(vlm.config.image_token, add_special_tokens(false)).input_ids;
-        const auto video = result.tokenizer.encode(vlm.config.video_token, add_special_tokens(false)).input_ids;
-        OPENVINO_ASSERT(image.get_size() == 1 && video.get_size() == 1,
-                        "GGUF LFM3 requires single-token image and video placeholders");
-        vlm.config.image_token_id = image.data<const int64_t>()[0];
-        vlm.config.video_token_id = video.data<const int64_t>()[0];
+        const char* error = "GGUF LFM3 requires single-token image and video placeholders";
+        vlm.config.image_token_id = placeholder_id(vlm.config.image_token, error);
+        vlm.config.video_token_id = placeholder_id(vlm.config.video_token, error);
     }
-    if (vlm.find("audio_embeddings")) {
-        const auto token = result.tokenizer.encode(vlm.config.audio_token, add_special_tokens(false)).input_ids;
-        OPENVINO_ASSERT(token.get_size() == 1, "GGUF Gemma4 requires a single audio placeholder token");
-        vlm.config.audio_token_id = token.data<const int64_t>()[0];
-    }
+    if (vlm.find("audio_embeddings"))
+        vlm.config.audio_token_id =
+            placeholder_id(vlm.config.audio_token, "GGUF Gemma4 requires a single audio placeholder token");
     vlm.processor_config = ProcessorConfig(configs.image);
     vlm.video_processor_config = VideoProcessorConfig(configs.video);
     if (enable_save_ov_model) {

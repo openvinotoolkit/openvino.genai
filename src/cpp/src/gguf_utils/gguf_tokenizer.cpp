@@ -132,16 +132,6 @@ ov::OutputVector add_ragged_dimension(const ov::OutputVector& inputs) {
     return res;
 }
 
-// GGUF token_type values (llama_token_type), used as stored in the file.
-enum GGUFTokenType : int32_t {
-    GGUF_TOKEN_NORMAL = 1,
-    GGUF_TOKEN_UNKNOWN = 2,
-    GGUF_TOKEN_CONTROL = 3,
-    GGUF_TOKEN_USER_DEFINED = 4,
-    GGUF_TOKEN_UNUSED = 5,
-    GGUF_TOKEN_BYTE = 6,
-};
-
 // Tokens matched as a whole during encoding instead of being split by the model.
 bool is_atomic_token(int32_t token_type) {
     return token_type == GGUF_TOKEN_CONTROL || token_type == GGUF_TOKEN_USER_DEFINED;
@@ -476,7 +466,8 @@ ov::OutputVector parse_bbpe_config(const std::map<std::string, GGUFMetaData>& to
 
     if (!byte_encode) {
         // BPETokenizer's initial trie must not consume ordinary multi-character entries without merges.
-        const auto& types = std::get<ov::Tensor>(tokenizer_config.at("token_type"));
+        OPENVINO_ASSERT(token_types.get_size() == vocab.size(), "GGUF tokenizer requires one token_type per token");
+        const auto* types = token_types.data<const int32_t>();
         std::set<std::string> merged_tokens;
         std::set<uint8_t> ordinary_bytes;
         for (const auto& token : vocab_from_config) {
@@ -488,12 +479,12 @@ ov::OutputVector parse_bbpe_config(const std::map<std::string, GGUFMetaData>& to
             merged_tokens.insert(merge.substr(0, space) + merge.substr(space + 1));
         }
         for (size_t i = 0; i < vocab.size(); ++i) {
-            if (types.data<const int32_t>()[i] == 6) {
+            if (types[i] == GGUF_TOKEN_BYTE) {
                 const auto byte = byte_token_value(vocab_from_config[i]);
                 vocab[i] = {byte};
                 if (ordinary_bytes.count(byte))
                     vocab[i].clear();
-            } else if (types.data<const int32_t>()[i] == 1 &&
+            } else if (types[i] == GGUF_TOKEN_NORMAL &&
                        vocab_from_config[i].find_first_not_of('\n') != std::string::npos &&
                        split_utf8_chars(vocab_from_config[i]).size() > 1 &&
                        !merged_tokens.count(vocab_from_config[i])) {
@@ -1249,13 +1240,15 @@ std::set<int64_t> gguf_stop_token_ids(const ov::AnyMap& tokenizer_metadata) {
         "<｜end▁of▁sentence｜>", "[e~["};
     std::set<int64_t> ids;
     std::map<std::string, int64_t> found;
+    const std::vector<std::string>* tokens = nullptr;
     if (const auto it = tokenizer_metadata.find("tokens");
-        it != tokenizer_metadata.end() && it->second.is<std::vector<std::string>>()) {
-        const auto& tokens = it->second.as<std::vector<std::string>>();
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            if (eog_texts.count(tokens[i])) {
+        it != tokenizer_metadata.end() && it->second.is<std::vector<std::string>>())
+        tokens = &it->second.as<std::vector<std::string>>();
+    if (tokens) {
+        for (size_t i = 0; i < tokens->size(); ++i) {
+            if (eog_texts.count((*tokens)[i])) {
                 ids.insert(int64_t(i));
-                found.emplace(tokens[i], int64_t(i));
+                found.emplace((*tokens)[i], int64_t(i));
             }
         }
     }
@@ -1277,13 +1270,9 @@ std::set<int64_t> gguf_stop_token_ids(const ov::AnyMap& tokenizer_metadata) {
         int64_t id = -1;
         if (const auto it = tokenizer_metadata.find(key); it != tokenizer_metadata.end())
             id = read_tokenizer_id(tokenizer_config_from_rt_info({*it}), key);
-        if (const auto it = tokenizer_metadata.find("tokens");
-            it != tokenizer_metadata.end() && it->second.is<std::vector<std::string>>()) {
-            const auto& tokens = it->second.as<std::vector<std::string>>();
-            if (id < 0 || static_cast<size_t>(id) >= tokens.size()) {
-                const auto token = std::find_first_of(tokens.begin(), tokens.end(), aliases.begin(), aliases.end());
-                id = token == tokens.end() ? -1 : std::distance(tokens.begin(), token);
-            }
+        if (tokens && (id < 0 || static_cast<size_t>(id) >= tokens->size())) {
+            const auto token = std::find_first_of(tokens->begin(), tokens->end(), aliases.begin(), aliases.end());
+            id = token == tokens->end() ? -1 : std::distance(tokens->begin(), token);
         }
         if (id >= 0)
             ids.insert(id);
