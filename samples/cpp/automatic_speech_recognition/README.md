@@ -272,7 +272,7 @@ while (auto result = session.read())      // remaining audio; the last result ha
 ```sh
 asr_streaming <MODEL_DIR> <WAV_FILE> [--device DEVICE] [--chunk-size-sec SEC] [--block-ms MS]
               [--window-max-chunk-num N] [--window-rollback-chunk-num N] [--warmup-pass-num N]
-              [--context-rollback-token-num N] [--attention-backend PA|SDPA]
+              [--context-rollback-token-num N] [--streaming-max-new-tokens N] [--attention-backend PA|SDPA]
 ```
 
 For example:
@@ -288,6 +288,8 @@ Streaming options, which set the matching `ASRStreamingConfig` fields:
 - `--window-rollback-chunk-num`: chunks of already decoded audio the window is trimmed back to when it exceeds `--window-max-chunk-num`.
 - `--warmup-pass-num`: the first decode passes never commit text; the pass right after also runs prefix-free. Must be less than `--window-max-chunk-num` when the latter is nonzero.
 - `--context-rollback-token-num`: tokens at the tail of each pass treated as unstable and excluded from committed text.
+
+`--streaming-max-new-tokens` sets `max_new_tokens` of the `ASRGenerationConfig` used by the streaming session (default: 32). The offline baseline keeps the model's default.
 
 Audio is pushed to the session in blocks of `--block-ms` milliseconds (default: 500). This only sets how the sample delivers audio. Decode passes still run once `--chunk-size-sec` of new audio is buffered.
 

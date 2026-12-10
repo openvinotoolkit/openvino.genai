@@ -42,7 +42,7 @@ class StreamReport:
         )
 
 
-def transcribe(pipe, config, blocks, realtime: bool) -> StreamReport:
+def transcribe(pipe, config, generation_config, blocks, realtime: bool) -> StreamReport:
     audio_start = time.perf_counter()
     report = StreamReport(config.chunk_size_sec, audio_start)
 
@@ -56,7 +56,7 @@ def transcribe(pipe, config, blocks, realtime: bool) -> StreamReport:
             report.add(result, (time.perf_counter() - read_start) * 1000)
 
     # 1. Open a streaming session on the pipeline.
-    session = openvino_genai.ASRStreamingSession(pipe, config)
+    session = openvino_genai.ASRStreamingSession(pipe, config, generation_config)
 
     for block in blocks:
         report.audio_sec += len(block) / SAMPLE_RATE
@@ -213,6 +213,12 @@ def main():
         help="Tokens at the tail of each pass treated as unstable and excluded from committed text "
         "(default: %(default)s)",
     )
+    parser.add_argument(
+        "--streaming-max-new-tokens",
+        type=int,
+        default=32,
+        help="Maximum number of new tokens per streaming decode pass (default: %(default)s)",
+    )
     parser.add_argument("--wav", help="WAV file. If omitted, microphone input is used")
     parser.add_argument("--duration", type=float, default=10.0, help="Microphone capture duration in seconds")
     parser.add_argument("--block-ms", type=int, default=500, help="Size of pushed audio blocks in milliseconds")
@@ -228,14 +234,19 @@ def main():
     config.warmup_pass_num = args.warmup_pass_num
     config.context_rollback_token_num = args.context_rollback_token_num
 
+    # Each streaming pass transcribes a window of audio, so its output is much shorter than a whole-file transcript.
+    generation_config = pipe.get_generation_config()
+    generation_config.max_new_tokens = args.streaming_max_new_tokens
+
     block_size = max(1, args.block_ms * SAMPLE_RATE // 1000)
     if args.wav is None:
         captured = []
-        report = transcribe(pipe, config, microphone_blocks(args.duration, block_size, captured), False)
+        blocks = microphone_blocks(args.duration, block_size, captured)
+        report = transcribe(pipe, config, generation_config, blocks, False)
         audio = np.concatenate(captured)
     else:
         audio = librosa.load(args.wav, sr=SAMPLE_RATE, mono=True)[0].astype(np.float32)
-        report = transcribe(pipe, config, blocks_of(audio, block_size), True)
+        report = transcribe(pipe, config, generation_config, blocks_of(audio, block_size), True)
 
     # Offline baseline: the whole audio in one generate() call, which can only start once the speech has ended.
     offline_start = time.perf_counter()

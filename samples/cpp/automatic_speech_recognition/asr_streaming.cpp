@@ -112,6 +112,7 @@ private:
 
 StreamReport transcribe(ov::genai::ASRPipeline& pipeline,
                         const ov::genai::ASRStreamingConfig& streaming_config,
+                        const ov::genai::ASRGenerationConfig& generation_config,
                         const std::vector<float>& audio,
                         size_t block_samples) {
     const auto audio_start = Clock::now();
@@ -129,7 +130,7 @@ StreamReport transcribe(ov::genai::ASRPipeline& pipeline,
     };
 
     // 1. Open a streaming session on the pipeline.
-    ov::genai::ASRStreamingSession session(pipeline, streaming_config);
+    ov::genai::ASRStreamingSession session(pipeline, streaming_config, generation_config);
 
     for (size_t pos = 0; pos < audio.size(); pos += block_samples) {
         const size_t end = std::min(pos + block_samples, audio.size());
@@ -194,7 +195,8 @@ int main(int argc, char* argv[]) try {
         throw std::runtime_error(std::string{"Usage: "} + argv[0] +
                                  " <MODEL_DIR> <WAV_FILE> [--device DEVICE] [--chunk-size-sec SEC] [--block-ms MS] "
                                  "[--window-max-chunk-num N] [--window-rollback-chunk-num N] [--warmup-pass-num N] "
-                                 "[--context-rollback-token-num N] [--attention-backend PA|SDPA]");
+                                 "[--context-rollback-token-num N] [--streaming-max-new-tokens N] "
+                                 "[--attention-backend PA|SDPA]");
     }
 
     const std::filesystem::path models_path = argv[1];
@@ -203,6 +205,8 @@ int main(int argc, char* argv[]) try {
     size_t block_ms = 500;
     ov::AnyMap properties;
     ov::genai::ASRStreamingConfig streaming_config;
+    // Each streaming pass transcribes a window of audio, so its output is much shorter than a whole-file transcript.
+    size_t streaming_max_new_tokens = 32;
 
     for (int i = 3; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -224,6 +228,8 @@ int main(int argc, char* argv[]) try {
             streaming_config.warmup_pass_num = std::stoul(value);
         } else if (arg == "--context-rollback-token-num") {
             streaming_config.context_rollback_token_num = std::stoul(value);
+        } else if (arg == "--streaming-max-new-tokens") {
+            streaming_max_new_tokens = std::stoul(value);
         } else if (arg == "--attention-backend") {
             properties["ATTENTION_BACKEND"] = value;
         } else {
@@ -235,7 +241,10 @@ int main(int argc, char* argv[]) try {
     const ov::genai::RawSpeechInput audio = utils::audio::read_wav(wav_file);
     const size_t block_samples = std::max<size_t>(1, block_ms * SAMPLE_RATE / 1000);
 
-    const StreamReport report = transcribe(pipeline, streaming_config, audio, block_samples);
+    ov::genai::ASRGenerationConfig generation_config = pipeline.get_generation_config();
+    generation_config.max_new_tokens = streaming_max_new_tokens;
+
+    const StreamReport report = transcribe(pipeline, streaming_config, generation_config, audio, block_samples);
 
     // Offline baseline: the whole file in one generate() call, which can only start once the speech has ended.
     const auto offline_start = Clock::now();

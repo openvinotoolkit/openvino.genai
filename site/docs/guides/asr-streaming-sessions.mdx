@@ -210,6 +210,29 @@ One of the main reasons for warmup is to let an auto-detected language settle. I
     </TabItemCpp>
 </LanguageTabs>
 
+### Lower `max_new_tokens`
+
+Each pass transcribes only the audio window, so a normal pass produces far fewer tokens than the `max_new_tokens` of the model's default generation config, which is sized for whole recordings. That limit still applies to every pass, though. As a safeguard, set a lower `max_new_tokens` in the `ASRGenerationConfig` you pass to the session. It limits how much text, and how much time, a single pass can use if the model unexpectedly repeats itself. For example, the snippets below set `max_new_tokens` to 32. Increase it if you use a large window or chunk size.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        generation_config = pipe.get_generation_config()
+        generation_config.max_new_tokens = 32
+
+        session = ov_genai.ASRStreamingSession(pipe, ov_genai.ASRStreamingConfig(), generation_config)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::genai::ASRGenerationConfig generation_config = pipe.get_generation_config();
+        generation_config.max_new_tokens = 32;
+
+        ov::genai::ASRStreamingSession session(pipe, ov::genai::ASRStreamingConfig{}, generation_config);
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
 ### Trade stability for latency
 
 Committed text is never revised, so `context_rollback_token_num` sets how many of the most recent tokens are held back until later passes confirm them. A larger value commits text later, but the committed text has fewer errors. A smaller value commits sooner, but a recent word that a later pass would have changed may be committed as it was first decoded.
