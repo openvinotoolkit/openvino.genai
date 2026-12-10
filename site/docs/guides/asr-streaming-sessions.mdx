@@ -178,7 +178,7 @@ Pass 8   [7 8]         ROLLBACK
 
 `ROLLBACK` marks a pass where adding the new chunk would exceed `window_max_chunk_num`. The window is trimmed back to `window_rollback_chunk_num` chunks of already decoded audio (here 1: chunk 4, then chunk 7) plus the new chunk.
 
-With the default values (8 and 2), the window grows to 8 chunks and is trimmed back to 3.
+With the default values (8 and 3), the window grows to 8 chunks and is trimmed back to 4.
 
 Use a bounded window for streams of unknown or long duration, such as continuous dictation or meetings. An unbounded window can suit short utterances, such as voice commands, where the full context is cheap. If you do use a bounded window, make it large enough for the context you want the model to keep. For example, a window of 4 chunks with the default `chunk_size_sec` only sees at most 8 seconds of audio.
 
