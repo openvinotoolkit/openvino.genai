@@ -922,6 +922,32 @@ def test_sensevoice_npu_splits_audio_longer_than_30_seconds():
     assert len(stopped.perf_metrics.asr_raw_metrics.encode_inference_durations) == 1
 
 
+@pytest.mark.skipif(**should_skip_npuw_tests())
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_whisper_npu_pipeline_from_blob(model_descr, sample_from_dataset, tmp_path):
+    _, _, _, cpu_pipe = read_asr_model(model_descr, pipeline_type=PipelineType.ASR)
+    expected = cpu_pipe.generate(sample_from_dataset)
+
+    blob_path = tmp_path / "compiled_model.blob"
+
+    export_pipe = ov_genai.ASRPipeline(
+        model_descr[1],
+        "NPU",
+        EXPORT_BLOB="YES",
+        BLOB_PATH=str(blob_path),
+        CACHE_MODE="OPTIMIZE_SPEED",
+        **NPUW_CPU_PROPERTIES,
+    )
+    assert export_pipe.generate(sample_from_dataset).texts == expected.texts
+    del export_pipe
+
+    assert blob_path.is_file() and blob_path.stat().st_size > 0, "Blob was not exported"
+
+    import_pipe = ov_genai.ASRPipeline(model_descr[1], "NPU", BLOB_PATH=str(blob_path), **NPUW_CPU_PROPERTIES)
+    assert import_pipe.generate(sample_from_dataset).texts == expected.texts
+
+
 @pytest.mark.parametrize(
     "pipelines_fixture",
     get_model_pipeline_pair_params([("openai/whisper-tiny", PipelineType.ASR)]),
