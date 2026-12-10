@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iterator>
 
 #include "automatic_speech_recognition/models/qwen3-asr/streamer.hpp"
@@ -137,7 +138,16 @@ std::string Qwen3ASRPipelineBase::infer_streaming_chunk(const std::vector<float>
                                                        const std::string& streaming_prefix,
                                                        const ASRGenerationConfig& config,
                                                        ASRPerfMetrics& perf_metrics) {
-    const std::vector<AudioChunk> chunks{{0, 0, audio_accum, m_feature_extractor.sampling_rate, 0.0f}};
+    // Same minimum length as offline generate(), which pads short audio (see split_audio_into_chunks()). The padding
+    // is applied to a copy used for inference only, so the session's accumulated audio stays unchanged.
+    std::vector<float> wav = audio_accum;
+    const size_t sampling_rate = m_feature_extractor.sampling_rate;
+    const size_t min_samples =
+        static_cast<size_t>(std::round(MIN_ASR_INPUT_SECONDS * static_cast<float>(sampling_rate)));
+    if (wav.size() < min_samples) {
+        wav.resize(min_samples, 0.0f);
+    }
+    const std::vector<AudioChunk> chunks{{0, 0, std::move(wav), sampling_rate, 0.0f}};
     return infer(chunks, config, perf_metrics, nullptr, streaming_prefix).at(0);
 }
 
