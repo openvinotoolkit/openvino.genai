@@ -96,6 +96,9 @@ jobs:
       volumes:
         - /mount:/mount
         - ${{ github.workspace }}:${{ github.workspace }}
+    env:
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
     - uses: openvinotoolkit/openvino/.github/actions/openvino_provider@master
@@ -152,6 +155,8 @@ jobs:
       BUILD_DIR: ${{ github.workspace }}/build
       SRC_DIR: ${{ github.workspace }}/src
       MANIFEST_PATH: ${{ github.workspace }}/manifest.yml
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
     steps:
       - name: Normalize sccache Azure endpoint
         run: |
@@ -280,6 +285,8 @@ jobs:
       INSTALL_DIR: ${{ github.workspace }}/install
       WHEELS_DIR: ${{ github.workspace }}/install/wheels
       SRC_DIR: ${{ github.workspace }}/src
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Normalize sccache Azure endpoint
@@ -348,6 +355,8 @@ jobs:
       OpenVINODeveloperPackage_DIR: ${{ github.workspace }}/ov/developer_package/cmake
       # Per-Python-version cache prefix so each matrix leg keeps its own sccache entries.
       SCCACHE_AZURE_KEY_PREFIX: genai/manylinux_2_28/py${{ matrix.python-version }}
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Normalize sccache Azure endpoint
@@ -456,6 +465,8 @@ jobs:
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/build
       INSTALL_DIR: ${{ github.workspace }}/openvino.genai/src/js/bin
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
     steps:
       - name: Normalize sccache Azure endpoint
         run: |
@@ -526,6 +537,8 @@ jobs:
       MANIFEST_PATH: ${{ github.workspace }}/manifest.yml
       NODEJS_PATH: ${{ github.workspace }}/genai_nodejs_bindings
       NODEJS_PACKAGE: ${{ github.workspace }}/genai_nodejs_bindings.tar.gz
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Download genai package
@@ -623,6 +636,8 @@ jobs:
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/build
       EXTENSION_LIB_PATH: ${{ github.workspace }}/install/tests/
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Setup Variables
@@ -685,6 +700,8 @@ jobs:
       SRC_DIR: ${{ github.workspace }}/src
       NODE_VERSION: ${{ matrix.nodejs-version }}
       PY_INSTALL_DIR: ${{ github.workspace }}/install
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Setup Variables

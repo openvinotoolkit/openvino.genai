@@ -89,6 +89,9 @@ jobs:
         - /mount:/mount
         - ${{ github.workspace }}:${{ github.workspace }}
     continue-on-error: true
+    env:
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
     - uses: openvinotoolkit/openvino/.github/actions/openvino_provider@master
@@ -125,6 +128,8 @@ jobs:
       # The Release cache outgrows 500Mi, which evicts entries and lowers the hit rate.
       CCACHE_MAXSIZE: ${{ matrix.build-type == 'Release' && '1Gi' || '500Mi' }}
       MANIFEST_PATH: ${{ github.workspace }}\manifest.yml
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Clone genai
@@ -318,6 +323,8 @@ jobs:
       INSTALL_DIR: ${{ github.workspace }}\genai
       WHEELS_DIR: ${{ github.workspace }}\genai\wheels
       CCACHE_DIR: ${{ github.workspace }}\ccache
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Clone openvino.genai
@@ -330,7 +337,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-          cache: 'pip'
 
       - name: Download OpenVINO package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -426,6 +432,8 @@ jobs:
       CCACHE_NOHASHDIR: 'true'
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
       OpenVINODeveloperPackage_DIR: ${{ github.workspace }}\install\ov\developer_package\cmake
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Clone openvino.genai
@@ -438,7 +446,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
 
       - name: Download OpenVINO package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -559,6 +566,8 @@ jobs:
     env:
       WHEEL_PACKAGE: ${{ github.workspace }}/wheels
       MANIFEST_PATH: ${{ github.workspace }}/manifest.yml
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Download genai package
@@ -604,6 +613,8 @@ jobs:
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/build
       INSTALL_DIR: ${{ github.workspace }}/install/genai
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Clone openvino.genai
@@ -663,6 +674,8 @@ jobs:
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: 'true'
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Clone openvino.genai
@@ -682,7 +695,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
 
       - name: Download and install ninja
         run: |
@@ -792,6 +804,8 @@ jobs:
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/build
       EXTENSION_LIB_PATH: ${{ github.workspace }}/install/tests
+      PIP_INDEX_URL: ${{ contains(matrix.test.runner || 'aks', 'aks') && 'http://pip-proxy.pip-proxy.svc.cluster.local/simple/' || '' }}
+      PIP_TRUSTED_HOST: ${{ contains(matrix.test.runner || 'aks', 'aks') && 'pip-proxy.pip-proxy.svc.cluster.local' || '' }}
 
     steps:
       - name: Clone openvino.genai
@@ -811,7 +825,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
 
       - name: Install GenAI Wheels
         uses: ./src/.github/actions/install_wheel
@@ -839,6 +852,8 @@ jobs:
     env:
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/build
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Clone openvino.genai
@@ -851,7 +866,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
 
       - name: Configure Developer Command Prompt for Microsoft Visual C++
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
@@ -893,6 +907,8 @@ jobs:
       # The debug logging includes messages about the time it takes to read the GGUF model.
       # These messages differ from run to run, so we cannot compare the results of the CPP, Python, and JavaScript parts.
       OPENVINO_LOG_LEVEL: 1
+      PIP_INDEX_URL: ${{ contains(matrix.test.runner || 'aks', 'aks') && 'http://pip-proxy.pip-proxy.svc.cluster.local/simple/' || '' }}
+      PIP_TRUSTED_HOST: ${{ contains(matrix.test.runner || 'aks', 'aks') && 'pip-proxy.pip-proxy.svc.cluster.local' || '' }}
 
     steps:
       - name: Clone openvino.genai
@@ -921,7 +937,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
 
       - name: Install GenAI wheels
         uses: ./src/.github/actions/install_wheel
@@ -982,6 +997,8 @@ jobs:
       INSTALL_DIR: ${{ github.workspace }}/install
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/build
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Clone openvino.genai
@@ -1003,7 +1020,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
 
       - name: Install GenAI wheels
         uses: ./src/.github/actions/install_wheel
@@ -1065,6 +1081,8 @@ jobs:
       SRC_DIR: ${{ github.workspace }}/openvino.genai
       INSTALL_DIR: ${{ github.workspace }}/install
       NODE_VERSION: ${{ matrix.nodejs-version }}
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Clone openvino.genai
@@ -1096,7 +1114,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-          cache: 'pip'
 
       # JS pacakges uses the OpenVINO and OpenVINO GenAI libraries from the bin directory.
       # Here we emulate the installation of the openvino-node package from NPM. The latest
