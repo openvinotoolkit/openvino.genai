@@ -1,33 +1,6 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-// Streaming ASR with ov::genai::ASRStreamingSession (Qwen3-ASR).
-//
-// The WAV file is fed at real-time speed in --block-ms pieces, as a live microphone would deliver it. After every push
-// the available results are read and printed as a timeline. At the end the streaming latency is compared with offline
-// ASRPipeline::generate() over the same audio.
-//
-// Usage:
-//   asr_streaming <MODEL_DIR> <WAV_FILE> [--device DEVICE] [--chunk-size-sec SEC] [--block-ms MS]
-//                 [--window-max-chunk-num N] [--window-rollback-chunk-num N] [--warmup-pass-num N]
-//                 [--context-rollback-token-num N] [--attention-backend PA|SDPA]
-//
-// Streaming options, which default to the ASRStreamingConfig defaults:
-//   --chunk-size-sec SEC           Duration of new audio required before read() runs a decode pass, and the unit
-//                                  of the chunk counts below. Must be > 0.
-//   --window-max-chunk-num N       Maximum audio window decoded per pass, in chunks. 0 = unbounded. Must be 0 or
-//                                  greater than both --window-rollback-chunk-num and --warmup-pass-num.
-//   --window-rollback-chunk-num N  Chunks of already decoded audio the window is trimmed back to when it exceeds
-//                                  --window-max-chunk-num.
-//   --warmup-pass-num N            The first decode passes never commit text; the pass right after also runs
-//                                  prefix-free. Must be less than --window-max-chunk-num when the latter is
-//                                  nonzero.
-//   --context-rollback-token-num N Tokens at the tail of each pass treated as unstable and excluded from committed
-//                                  text.
-//
-// Audio is pushed to the session in blocks of --block-ms milliseconds (default: 500). This only sets how the sample
-// delivers audio. Decode passes still run once --chunk-size-sec of new audio is buffered.
-
 #include <algorithm>
 #include <chrono>
 #include <cstdio>

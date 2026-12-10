@@ -2,13 +2,6 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Streaming ASR with ASRStreamingSession (Qwen3-ASR).
-
-Audio is pushed in --block-ms pieces from the microphone, or from a WAV file at real-time speed as a live microphone
-would deliver it. After every push the available results are read and printed as a timeline. At the end the streaming
-latency is compared with offline ASRPipeline.generate() over the same audio.
-"""
-
 import argparse
 import time
 
