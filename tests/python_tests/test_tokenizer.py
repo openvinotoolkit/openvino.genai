@@ -14,7 +14,9 @@ from data.models import get_models_list
 from data.tokenizer_configs import get_tokenizer_configs
 from openvino_genai import Tokenizer, ChatHistory
 from openvino_tokenizers import convert_tokenizer
-from transformers import AutoTokenizer
+from tokenizers import Tokenizer as FastTokenizer
+from tokenizers.models import Unigram
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from huggingface_hub import snapshot_download
 
 from utils.constants import get_disabled_mmap_ov_config
@@ -54,6 +56,15 @@ def get_chat_templates():
 
 def assert_hf_equals_genai(hf_str: str, genai_str: str):
     assert hf_str == genai_str, f"HF reference:\n{hf_str}\nGenAI output:\n{genai_str}"
+
+
+def test_unigram_tokenizer_preserves_fp32_scores(tmp_path):
+    fast_tokenizer = FastTokenizer(Unigram([("<unk>", 0.0), ("a", -1.0), ("b", -1.0), ("ab", -3.0)], 0))
+    hf_tokenizer = PreTrainedTokenizerFast(tokenizer_object=fast_tokenizer, unk_token="<unk>")
+    openvino.save_model(convert_tokenizer(hf_tokenizer), tmp_path / "openvino_tokenizer.xml", compress_to_fp16=False)
+
+    actual = Tokenizer(tmp_path).encode("ab", add_special_tokens=False).input_ids.data
+    np.testing.assert_array_equal(actual, [[1, 2]])
 
 
 prompts = [
