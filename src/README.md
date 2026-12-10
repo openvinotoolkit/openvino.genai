@@ -99,6 +99,8 @@ while True:
     answer = pipe.generate(chat_history, max_new_tokens=200).texts[0]
     chat_history.append({"role": "assistant", "content": answer})
     print(answer)
+```
+
 Test to compare with Huggingface outputs
 
 ### C++
