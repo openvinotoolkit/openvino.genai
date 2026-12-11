@@ -72,15 +72,25 @@ def test_fallback_to_optimum_intel_for_non_native_models(tmp_path, monkeypatch, 
     assert full_argv == argv
 
 
-def test_native_export_reexecutes_with_pinned_transformers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("model_type, transformers_version", [("molmo2", "4.57.6"), ("minicpmv", "4.51.0")])
+def test_native_export_reexecutes_with_pinned_transformers(tmp_path, monkeypatch, model_type, transformers_version):
     calls = []
     monkeypatch.setattr(uv_env, "is_satisfied", lambda requirement: False)
     monkeypatch.setattr(uv_env, "reexec_with", lambda requirements, argv: calls.append((requirements, argv)) or 0)
-    model_dir = _checkpoint(tmp_path, "molmo2")
+    model_dir = _checkpoint(tmp_path, model_type)
     argv = ["export", "-m", str(model_dir), "--trust-remote-code", str(tmp_path / "out")]
 
     assert cli_main.main(argv) == 0
-    assert calls == [(["transformers==4.57.6"], argv)]
+    assert calls == [([f"transformers=={transformers_version}"], argv)]
+
+
+def test_minicpmv_exporter_requires_trust_remote_code(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(uv_env, "reexec_with", lambda *args: pytest.fail("must fail before re-executing"))
+    model_dir = _checkpoint(tmp_path, "minicpmv")
+    with pytest.raises(SystemExit) as error:
+        cli_main.main(["export", "-m", str(model_dir), str(tmp_path / "out")])
+    assert error.value.code == 2
+    assert "--trust-remote-code" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -477,6 +487,13 @@ def test_native_exporters_are_found_through_their_registration():
     assert get_native_exporter("molmo2", None) is Molmo2Exporter
     assert get_native_exporter("molmo2", "transformers") is Molmo2Exporter
     assert get_native_exporter("molmo2", "diffusers") is None
+    from openvino_genai._cli.exporters.minicpmv import MiniCPMVExporter
+
+    assert get_native_exporter("minicpmv", None) is MiniCPMVExporter
+    assert get_native_exporter("minicpmv", "transformers") is MiniCPMVExporter
+    assert MiniCPMVExporter.TASKS == ("image-text-to-text",)
+    assert MiniCPMVExporter.TRANSFORMERS_VERSION == "4.51.0"
+    assert MiniCPMVExporter.REQUIRES_REMOTE_CODE
     assert get_native_exporter("llama", None) is None
     assert get_native_exporter(None, None) is None
 
@@ -521,6 +538,36 @@ def test_molmo2_hub_download_includes_pytorch_weights():
     ]
     downloaded = set(filter_repo_objects(files, allow_patterns=molmo2._ALLOW_PATTERNS))
     assert downloaded == set(files) - {"model_and_optim/__0_0.distcp", "model_and_optim/.metadata", "config.yaml"}
+
+
+def test_minicpmv_hub_download_includes_tokenizer_and_remote_code():
+    from huggingface_hub.utils import filter_repo_objects
+
+    from openvino_genai._cli.exporters.minicpmv import export as minicpmv
+
+    files = [
+        "config.json",
+        "generation_config.json",
+        "preprocessor_config.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "tokenizer.json",
+        "tokenizer.model",
+        "model-00001-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "pytorch_model.bin",
+        "configuration_minicpm.py",
+        "modeling_minicpmv.py",
+        "modeling_navit_siglip.py",
+        "resampler.py",
+        "processing_minicpmv.py",
+        "image_processing_minicpmv.py",
+        "tokenization_minicpmv_fast.py",
+        "README.md",
+        "assets/demo.png",
+    ]
+    downloaded = set(filter_repo_objects(files, allow_patterns=minicpmv._ALLOW_PATTERNS))
+    assert downloaded == set(files) - {"README.md", "assets/demo.png"}
 
 
 def test_uv_resolves_requirements_without_excluded_distributions():

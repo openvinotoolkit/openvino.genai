@@ -6,7 +6,7 @@
 import openvino as ov
 import pytest
 
-from genai_cli.utils import TASK_SUBMODELS, download, export, generates_text, num_compressed_weight_nodes
+from genai_cli.utils import download, export, generates_text, num_compressed_weight_nodes, submodels
 
 # Submodel that gets the compression requested with --weight-format.
 TASK_COMPRESSED_SUBMODEL = {
@@ -18,11 +18,37 @@ INT8_SYM_SUBMODELS_WEIGHT_NODES = {
         "openvino_text_embeddings_model.xml": {"int8": 1},
         "openvino_vision_embeddings_model.xml": {"int8": 26},
     },
+    "minicpmv": {
+        "openvino_text_embeddings_model.xml": {"int8": 1},
+        "openvino_vision_embeddings_model.xml": {"int8": 14},
+        "openvino_resampler_model.xml": {"int8": 5},
+    },
 }
 
 # Compression options, the expected number of low-precision weight nodes (compressed weights, zero points and scales)
 # of the compressed submodel, and the expected parameters NNCF stores in its rt_info.
 WEIGHT_COMPRESSION_CONFIGURATIONS = [
+    (
+        "minicpmv",
+        "image-text-to-text",
+        ["--weight-format", "int8"],
+        {"int8": 30},
+        {"mode": "int8_asym"},
+    ),
+    (
+        "minicpmv",
+        "image-text-to-text",
+        ["--weight-format", "int4", "--group-size", "16"],
+        {"int8": 2, "int4": 28},
+        {"mode": "int4_asym", "group_size": "16"},
+    ),
+    (
+        "minicpmv",
+        "image-text-to-text",
+        ["--weight-format", "int4", "--sym", "--group-size", "16", "--ratio", "0.5"],
+        {"int8": 20, "int4": 5},
+        {"mode": "int4_sym", "group_size": "16", "ratio": "0.5"},
+    ),
     (
         "molmo2",
         "image-text-to-text",
@@ -106,7 +132,7 @@ def test_weight_compression(tmp_path, model_type, task, options, expected_num_we
     export(download(model_type), tmp_path, model_type, ["--task", task, *options])
     num_weight_nodes = {
         submodel: num_compressed_weight_nodes(ov.Core().read_model(tmp_path / submodel))
-        for submodel in TASK_SUBMODELS[task]
+        for submodel in submodels(model_type, task)
     }
     compressed_submodel = TASK_COMPRESSED_SUBMODEL[task]
     assert num_weight_nodes == {
