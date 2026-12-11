@@ -96,8 +96,12 @@ VLMConfig::VLMConfig(const std::filesystem::path& json_path) {
     read_json_param(parsed, "vision_config.num_position_embeddings", vision_config_num_position_embeddings);
     read_json_param(parsed, "vision_config.deepstack_visual_indexes", vision_config_deepstack_visual_indexes);
 
-    // qwen4_exp
-    if (model_type == VLMModelType::QWEN4_EXP) {
+    // qwen4
+    if (
+        model_type == VLMModelType::QWEN4 ||
+        model_type == VLMModelType::QWEN4_EXP ||
+        model_type == VLMModelType::QWEN4_MOE
+    ) {
         read_json_param(parsed, "text_config.eos_token_id", text_config_eos_token_id);
     }
 
