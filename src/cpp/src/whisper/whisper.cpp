@@ -345,6 +345,7 @@ struct AudioState {
     std::vector<int64_t> output_tokens;
     std::vector<ov::genai::Segment> segments;
     std::optional<std::vector<ov::genai::WhisperWordTiming>> words;
+    std::vector<float> avg_logprobs;
 
     bool finished() const noexcept {
         return chunk_offset >= features.n_frames;
@@ -423,6 +424,14 @@ void finalize_audio_window(const GenerationContext& ctx,
     }
 }
 
+// The denominator always counts one EOT token, even when generation stops before EOT.
+float get_avg_logprob(float sum_logprob, const std::vector<int64_t>& generated_tokens, int64_t eos_token_id) {
+    OPENVINO_ASSERT(!generated_tokens.empty(), "Whisper processing window has no generated tokens");
+    const bool ends_with_eot = generated_tokens.back() == eos_token_id;
+    const size_t num_tokens_before_eot = generated_tokens.size() - (ends_with_eot ? 1 : 0);
+    return sum_logprob / static_cast<float>(num_tokens_before_eot + 1);
+}
+
 void process_audio_window(const GenerationContext& ctx, AudioState& state) {
     const auto& feature_extractor = ctx.feature_extractor;
     auto& perf_metrics = ctx.perf_metrics;
@@ -458,6 +467,9 @@ void process_audio_window(const GenerationContext& ctx, AudioState& state) {
                                        perf_metrics.raw_metrics,
                                        perf_metrics.whisper_raw_metrics);
     ctx.decoder->reset_state();
+    if (ctx.config.return_avg_logprob) {
+        state.avg_logprobs.push_back(get_avg_logprob(decoded.scores[0], decoded.tokens[0], ctx.config.eos_token_id));
+    }
     finalize_audio_window(ctx, state, decoded.tokens[0], cancelled, encoder_hidden_state);
 
     round_guard.dismiss();
@@ -530,6 +542,9 @@ WhisperGenerateResult whisper_generate(const ov::genai::WhisperGenerationConfig&
         result.language = state.sot->language;
     }
     result.words = std::move(state.words);
+    if (config.return_avg_logprob) {
+        result.avg_logprobs = std::move(state.avg_logprobs);
+    }
 
     // if return_timestamps wasn't enabled by user
     if (!config.return_timestamps) {

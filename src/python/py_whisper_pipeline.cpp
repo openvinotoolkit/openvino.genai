@@ -66,6 +66,9 @@ auto whisper_decoded_results_docstring = R"(
     language:           detected language for the input audio, e.g. "en".
     perf_metrics:       performance metrics with tpot, ttft, etc. of type ov::genai::WhisperPerfMetrics.
     chunks:             optional chunks of resulting sequences with timestamps
+    avg_logprobs:       average log-probability of generated tokens. avg_logprobs[i] corresponds to texts[i] and holds
+                        one entry per processing window in decoding order. Set only when return_avg_logprob is True.
+                        Entries do not map directly to chunks.
 )";
 
 auto whisper_decoded_result_chunk = R"(
@@ -131,6 +134,13 @@ auto whisper_generation_config_docstring = R"(
                             When enabled word_timestamps=True property should be passed to WhisperPipeline constructor:
                             WhisperPipeline("model_path", "CPU", word_timestamps=True);
     :type word_timestamps: bool
+
+    :param return_avg_logprob: If True, report the average log-probability of the generated tokens for each
+                               processing window in WhisperDecodedResults.avg_logprobs[i]. If the window ends with the
+                               end-of-transcript (EOT) token, EOT is included in the average; otherwise the sum is
+                               divided by the number of generated tokens plus one. Not supported with beam search,
+                               stop_strings, ignore_eos, or NPU.
+    :type return_avg_logprob: bool
 
     :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
     :type alignment_heads: list[tuple[int, int]]
@@ -299,6 +309,7 @@ void init_whisper_pipeline(py::module_& m) {
         .def_readwrite("task", &WhisperGenerationConfig::task)
         .def_readwrite("return_timestamps", &WhisperGenerationConfig::return_timestamps)
         .def_readwrite("word_timestamps", &WhisperGenerationConfig::word_timestamps)
+        .def_readwrite("return_avg_logprob", &WhisperGenerationConfig::return_avg_logprob)
         .def_readwrite("alignment_heads", &WhisperGenerationConfig::alignment_heads)
         .def_readwrite("initial_prompt", &WhisperGenerationConfig::initial_prompt)
         .def_readwrite("hotwords", &WhisperGenerationConfig::hotwords)
@@ -353,6 +364,7 @@ void init_whisper_pipeline(py::module_& m) {
         .def_readonly("language", &WhisperDecodedResults::language)
         .def_readonly("chunks", &WhisperDecodedResults::chunks)
         .def_readonly("words", &WhisperDecodedResults::words)
+        .def_readonly("avg_logprobs", &WhisperDecodedResults::avg_logprobs)
         .def_readonly("perf_metrics", &WhisperDecodedResults::perf_metrics)
         .def("__str__", [](const WhisperDecodedResults& dr) -> py::str {
             auto valid_utf8_strings = pyutils::handle_utf8((std::vector<std::string>)dr);
