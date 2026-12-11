@@ -276,15 +276,14 @@ ov::Tensor InputsEmbedderLFM3VL::get_inputs_embeds(const std::string& prompt,
         }
         OPENVINO_ASSERT(static_cast<size_t>(std::count(ids, ids + input_ids.get_size(), token_id)) == num_tokens,
                         "LFM3-VL ", modality, " token count does not match the number of vision embeddings.");
-        return features.empty() ? ov::Tensor(text_embeds.get_element_type(), {0, hidden_size})
-                                : qwen2_vl_utils::concatenate_video_image_embeds({}, features);
     };
-    const auto flat_images = prepare_features(image_embeds, m_vlm_config.image_token_id, "image");
-    const auto flat_videos = prepare_features(video_embeds, m_vlm_config.video_token_id, "video");
+    prepare_features(image_embeds, m_vlm_config.image_token_id, "image");
+    prepare_features(video_embeds, m_vlm_config.video_token_id, "video");
+    // The merge reads the feature rows in place, so several images or videos are not concatenated first.
     return qwen2_vl_utils::merge_text_and_video_image_embeddings(input_ids,
                                                                  text_embeds,
-                                                                 flat_images,
-                                                                 flat_videos,
+                                                                 image_embeds,
+                                                                 video_embeds,
                                                                  m_vlm_config.image_token_id,
                                                                  m_vlm_config.video_token_id);
 }
