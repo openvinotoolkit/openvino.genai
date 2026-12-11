@@ -44,16 +44,22 @@ ov::Tensor last_hidden_row(const Sequence& sequence) {
 }  // namespace
 
 LFM3SpeechPayload::LFM3SpeechPayload(LFM3SpeechRequest request,
-                                     const OmniSpeechStreamerVariant& speech_streamer,
+                                     SpeechStreamerGuard& speech_streamer,
                                      std::shared_ptr<ThreadedStreamerWrapper> text_streamer)
     : request(std::move(request)),
       speech_streamer(speech_streamer),
       text_streamer(std::move(text_streamer)) {}
 
+void LFM3SpeechPayload::finish_generation() {
+    if (result) {
+        speech_streamer.end();
+    }
+}
+
 struct LFM3SpeechStepHook::RequestState final : StepRequestState {
     RequestState(const LFM3SpeechModelConfig& config, std::shared_ptr<LFM3SpeechPayload> payload)
         : payload(std::move(payload)),
-          speech(config, this->payload->request, this->payload->speech_streamer) {}
+          speech(config, this->payload->request, this->payload->speech_streamer.streamer()) {}
 
     std::shared_ptr<LFM3SpeechPayload> payload;
     LFM3SpeechState speech;

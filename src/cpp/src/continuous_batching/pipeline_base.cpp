@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "continuous_batching/step_hook.hpp"
 #include "visual_language/chat_history_state.hpp"
 #include "visual_language/vlm_chat_context.hpp"
 #include "visual_language/vlm_utils.hpp"
@@ -34,6 +35,14 @@ ov::genai::GenerationStatus status_from_vlm_finish_reasons(
         return ov::genai::GenerationStatus::FINISHED;
     }
     return ov::genai::GenerationStatus::RUNNING;
+}
+
+void finish_step_payloads(const std::vector<std::shared_ptr<ov::genai::StepRequestPayload>>& payloads) {
+    for (const auto& payload : payloads) {
+        if (payload) {
+            payload->finish_generation();
+        }
+    }
 }
 
 }  // namespace
@@ -552,6 +561,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
                                                           original_prompt_ids_list,
                                                           lm_extra_inputs_list,
                                                           step_payloads);
+            finish_step_payloads(step_payloads);
         } else {
             encoded_results = generate(input_embeds_list,
                                        sampling_params,
@@ -836,6 +846,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
                                                           original_prompt_ids_list,
                                                           lm_extra_inputs_list,
                                                           step_payloads);
+            finish_step_payloads(step_payloads);
         } else {
             encoded_results = generate(input_embeds_list,
                                        sampling_params,

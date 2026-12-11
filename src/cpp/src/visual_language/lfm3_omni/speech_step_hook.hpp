@@ -9,6 +9,7 @@
 
 #include "continuous_batching/step_hook.hpp"
 #include "continuous_batching/threaded_streamer.hpp"
+#include "omni/speech_streamer_utils.hpp"
 #include "visual_language/lfm3_omni/speech_core.hpp"
 
 namespace ov::genai {
@@ -16,12 +17,14 @@ namespace ov::genai {
 /// @brief Speech settings of one request, built by the caller of generate(); after_remove_request() stores the result.
 struct LFM3SpeechPayload final : StepRequestPayload {
     LFM3SpeechPayload(LFM3SpeechRequest request,
-                      const OmniSpeechStreamerVariant& speech_streamer,
+                      SpeechStreamerGuard& speech_streamer,
                       std::shared_ptr<ThreadedStreamerWrapper> text_streamer);
+
+    void finish_generation() override;
 
     const LFM3SpeechRequest request;
     /// @brief Must outlive the request.
-    const OmniSpeechStreamerVariant& speech_streamer;
+    SpeechStreamerGuard& speech_streamer;
     /// @brief Optional, started by the caller and ended by the hook in the step the request ends. Its callback runs on
     /// its own thread, so a mid-answer stop or cancel lands a step later and keeps the slots generated meanwhile.
     const std::shared_ptr<ThreadedStreamerWrapper> text_streamer;

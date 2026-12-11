@@ -1228,6 +1228,7 @@ private:
                                                                   request,
                                                                   streamer,
                                                                   speech_request.streamer);
+        speech_request.streamer_guard.end();
         // The language model has consumed every slot but the last sampled one.
         if (speech.slot_tokens.size() > 1) {
             ov::Tensor consumed(ov::element::i64, {1, speech.slot_tokens.size() - 1});

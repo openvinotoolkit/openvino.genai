@@ -754,6 +754,53 @@ def test_speech_streamer_end_is_called_once(
     assert counter.ends == 1
 
 
+@pytest.mark.parametrize("chat_history", [False, True], ids=["start_chat", "chat_history"])
+def test_speech_streamer_end_failure_leaves_chat_unchanged(
+    vlm_pipe: ov_genai.VLMPipeline, media: Media, chat_history: bool
+) -> None:
+    speech = _speech_config(2, output_mode=ov_genai.SpeechOutputMode.SPEECH_ONLY)
+
+    def new_history() -> ov_genai.ChatHistory:
+        history = ov_genai.ChatHistory()
+        history.append({"role": "user", "content": PROMPT})
+        return history
+
+    def generate(
+        prompt: str | ov_genai.ChatHistory, speech_streamer: EndCounter, images: list[ov.Tensor]
+    ) -> ov_genai.VLMDecodedResults:
+        return vlm_pipe.generate(
+            prompt,
+            images=images,
+            generation_config=_text_config(1000),
+            talker_speech_config=speech,
+            speech_streamer=speech_streamer,
+        )
+
+    if not chat_history:
+        vlm_pipe.start_chat()
+    try:
+        expected = generate(new_history() if chat_history else PROMPT, EndCounter(), [])
+    finally:
+        vlm_pipe.finish_chat()
+
+    failing_streamer = EndCounter(fail_end=True)
+    retry_streamer = EndCounter()
+    prompt = new_history() if chat_history else PROMPT
+    if not chat_history:
+        vlm_pipe.start_chat()
+    try:
+        with pytest.raises(ValueError, match="speech streamer end failure"):
+            generate(prompt, failing_streamer, [ov.Tensor(media.image[None])])
+        assert failing_streamer.ends == 1
+        actual = generate(prompt, retry_streamer, [])
+        assert retry_streamer.ends == 1
+    finally:
+        vlm_pipe.finish_chat()
+
+    assert actual.perf_metrics.get_num_input_tokens() == expected.perf_metrics.get_num_input_tokens()
+    np.testing.assert_array_equal(_waveform(actual), _waveform(expected))
+
+
 class FailingSpeechStreamer(ov_genai.OmniSpeechStreamerBase):
     def write(self, chunk: ov.Tensor) -> ov_genai.StreamingStatus:
         raise ValueError("speech chunk failure")

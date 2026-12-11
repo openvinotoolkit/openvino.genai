@@ -14,11 +14,13 @@
 
 namespace ov::genai {
 
-/// @brief Per-request input of a step hook, passed through generate() to IStepHook::before_add_request();
-/// opaque to the pipeline.
+/// @brief Per-request input passed through generate() to IStepHook::before_add_request().
 class StepRequestPayload {
 public:
     virtual ~StepRequestPayload() = default;
+
+    /// @brief Runs on the generate() caller after decoding and before chat history is committed.
+    virtual void finish_generation() {}
 };
 
 /// @brief Model-specific work inside a continuous batching step, for models whose next input is not always the
