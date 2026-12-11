@@ -98,10 +98,12 @@ VideoProcessorConfig VisionEncoder::get_video_processor_config() const {
     return m_video_processor_config;
 }
 
-VisionEncoder::Ptr VisionEncoder::create(const VLMModelSource& source,
-                                         const VLMModelType model_type,
-                                         const std::string& device,
-                                         const ov::AnyMap properties) {
+VisionEncoder::Ptr VisionEncoder::create(
+    const VLMModelSource& source,
+    const VLMModelType model_type,
+    const std::string& device,
+    const ov::AnyMap properties
+) {
     if (model_type == VLMModelType::MINICPM) {
         return std::make_shared<VisionEncoderMiniCPM>(source, device, properties);
     } else if (model_type == VLMModelType::MINICPMV4_6 || model_type == VLMModelType::MINICPM_OCR) {
@@ -128,19 +130,21 @@ VisionEncoder::Ptr VisionEncoder::create(const VLMModelSource& source,
         return std::make_shared<VisionEncoderQwen2_5_VL>(source, device, properties);
     } else if (model_type == VLMModelType::QWEN3_VL) {
         return std::make_shared<VisionEncoderQwen3VL>(source, device, properties);
-    } else if (model_type == VLMModelType::QWEN4_EXP) {
-        return std::make_shared<VisionEncoderQwen4_Exp>(source, device, properties);
     } else if (model_type == VLMModelType::QWEN3_5 || model_type == VLMModelType::QWEN3_5_MOE) {
         return std::make_shared<VisionEncoderQwen3_5>(source, device, properties);
+    } else if (
+        model_type == VLMModelType::QWEN4 ||
+        model_type == VLMModelType::QWEN4_EXP ||
+        model_type == VLMModelType::QWEN4_MOE
+    ) {
+        return std::make_shared<VisionEncoderQwen4_Exp>(source, device, properties);
     } else if (model_type == VLMModelType::QWEN3_OMNI) {
         return std::make_shared<VisionEncoderQwen3Omni>(source, device, properties);
     } else if (model_type == VLMModelType::GEMMA3) {
         return std::make_shared<VisionEncoderGemma3>(source, device, properties);
     } else if (model_type == VLMModelType::GEMMA3N) {
         return std::make_shared<VisionEncoderGemma3n>(source, device, properties);
-    } else if (model_type == VLMModelType::GEMMA4) {
-        return std::make_shared<VisionEncoderGemma4>(source, device, properties);
-    } else if (model_type == VLMModelType::GEMMA4_UNIFIED) {
+    } else if (model_type == VLMModelType::GEMMA4 || model_type == VLMModelType::GEMMA4_UNIFIED) {
         return std::make_shared<VisionEncoderGemma4>(source, device, properties);
     } else if (model_type == VLMModelType::VIDEOCHAT_FLASH_QWEN) {
         return std::make_shared<VisionEncoderVideoChatFlashQwen>(source, device, properties);
