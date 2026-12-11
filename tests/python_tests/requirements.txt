@@ -12,7 +12,7 @@ uv==0.13.13
 
 # rag requirements
 langchain_community==0.4.2
-langchain-core==1.9.1
+langchain-core==1.9.2
 
 # requirements for specific models
 # - Qwen/Qwen-7B

@@ -66,6 +66,7 @@ void WhisperGenerationConfig::update_generation_config(const ov::AnyMap& config_
     read_anymap_param(config_map, "initial_prompt", initial_prompt);
     read_anymap_param(config_map, "hotwords", hotwords);
     read_anymap_param(config_map, "word_timestamps", word_timestamps);
+    read_anymap_param(config_map, "return_avg_logprob", return_avg_logprob);
     read_anymap_param(config_map, "alignment_heads", alignment_heads);
 
     GenerationConfig::update_generation_config(config_map);
@@ -108,6 +109,12 @@ void WhisperGenerationConfig::validate() const {
 
     OPENVINO_ASSERT(!word_timestamps || !alignment_heads.empty(),
                     "'word_timestamps' can be true only when 'alignment_heads' is set and not empty.");
+
+    OPENVINO_ASSERT(!return_avg_logprob || !is_beam_search(),
+                    "'return_avg_logprob' is not supported with beam search.");
+    OPENVINO_ASSERT(!return_avg_logprob || stop_strings.empty(),
+                    "'return_avg_logprob' is not supported with 'stop_strings'.");
+    OPENVINO_ASSERT(!return_avg_logprob || !ignore_eos, "'return_avg_logprob' is not supported with 'ignore_eos'.");
 }
 }  // namespace genai
 }  // namespace ov

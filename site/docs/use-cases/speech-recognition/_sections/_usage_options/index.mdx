@@ -673,6 +673,42 @@ For longer audio, the OpenVINO GenAI ASR pipeline automatically handles Whisper 
 
 This happens automatically when you input longer audio files.
 
+#### Average Log-Probability
+
+Set `return_avg_logprob` to `True` to report the average model log-probability of the tokens generated in each Whisper processing window. Reporting is disabled by default.
+If a window ends with the end-of-transcript (EOT) token, the value is the mean log-probability of all generated tokens, including EOT. If generation stops before EOT, for example at `max_new_tokens`, the sum of the generated tokens' log-probabilities is divided by the number of generated tokens plus one.
+`WhisperPipeline` returns the values for transcription `i` in `avg_logprobs[i]`; `ASRPipeline` returns them in `metadata[i]["avg_logprobs"]`.
+
+- The values are average model log-probabilities, not calibrated confidence scores. Thresholds need calibration on your own data.
+- One score per processing window, in decoding order; scores are not mapped to timestamped `chunks`.
+- Supports greedy decoding and sampling. Scores are computed after Whisper’s token rules, before temperature scaling, sampling filters and penalties.
+- Setting `return_avg_logprob=True` raises an error with beam search, `stop_strings` or `ignore_eos`, on NPU, or for non-Whisper `ASRPipeline` models.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = ov_genai.ASRPipeline(model_path, "CPU")
+
+        result = pipe.generate(raw_speech, return_avg_logprob=True)
+        for text, metadata in zip(result.texts, result.metadata):
+            print(text, metadata["avg_logprobs"])
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::genai::ASRPipeline pipe(model_path, "CPU");
+
+        auto result = pipe.generate(raw_speech, ov::genai::return_avg_logprob(true));
+        for (size_t i = 0; i < result.texts.size(); ++i) {
+            std::cout << result.texts[i] << '\n';
+            for (float avg_logprob : result.metadata->at(i).at("avg_logprobs").as<std::vector<float>>()) {
+                std::cout << avg_logprob << '\n';
+            }
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
 #### Using Initial Prompts and Hotwords
 
 You can improve transcription quality and guide the model's output style by providing initial prompts or hotwords using the following parameters:

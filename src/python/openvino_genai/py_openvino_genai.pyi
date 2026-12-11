@@ -151,6 +151,12 @@ class ASRGenerationConfig(GenerationConfig):
                                 pre-configured ASRForcedAligner.
         :type word_timestamps: bool
     
+        :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                                   metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                                   divided by the number of generated tokens plus one. Not supported for non-Whisper
+                                   models, beam search, stop_strings, ignore_eos, or NPU.
+        :type return_avg_logprob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                 Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
@@ -198,6 +204,7 @@ class ASRGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_avg_logprob: bool
     return_timestamps: bool
     task: str | None
     use_itn: bool
@@ -416,6 +423,12 @@ class ASRPipeline:
                                     For Qwen3-ASR, ASRPipeline must be constructed with a
                                     pre-configured ASRForcedAligner.
             :type word_timestamps: bool
+        
+            :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                                       metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                                       divided by the number of generated tokens plus one. Not supported for non-Whisper
+                                       models, beam search, stop_strings, ignore_eos, or NPU.
+            :type return_avg_logprob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                     Each pair represents (layer_index, head_index).
@@ -7623,8 +7636,14 @@ class WhisperDecodedResults:
         language:           detected language for the input audio, e.g. "en".
         perf_metrics:       performance metrics with tpot, ttft, etc. of type ov::genai::WhisperPerfMetrics.
         chunks:             optional chunks of resulting sequences with timestamps
+        avg_logprobs:       average log-probability of generated tokens. avg_logprobs[i] corresponds to texts[i] and holds
+                            one entry per processing window in decoding order. Set only when return_avg_logprob is True.
+                            Entries do not map directly to chunks.
     """
     def __str__(self) -> str:
+        ...
+    @property
+    def avg_logprobs(self) -> list[list[float]] | None:
         ...
     @property
     def chunks(self) -> list[WhisperDecodedResultChunk] | None:
@@ -7702,6 +7721,13 @@ class WhisperGenerationConfig(GenerationConfig):
                                 WhisperPipeline("model_path", "CPU", word_timestamps=True);
         :type word_timestamps: bool
     
+        :param return_avg_logprob: If True, report the average log-probability of the generated tokens for each
+                                   processing window in WhisperDecodedResults.avg_logprobs[i]. If the window ends with the
+                                   end-of-transcript (EOT) token, EOT is included in the average; otherwise the sum is
+                                   divided by the number of generated tokens plus one. Not supported with beam search,
+                                   stop_strings, ignore_eos, or NPU.
+        :type return_avg_logprob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
     
@@ -7771,6 +7797,7 @@ class WhisperGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_avg_logprob: bool
     return_timestamps: bool
     task: str | None
     word_timestamps: bool
@@ -7968,6 +7995,13 @@ class WhisperPipeline:
                                     When enabled word_timestamps=True property should be passed to WhisperPipeline constructor:
                                     WhisperPipeline("model_path", "CPU", word_timestamps=True);
             :type word_timestamps: bool
+        
+            :param return_avg_logprob: If True, report the average log-probability of the generated tokens for each
+                                       processing window in WhisperDecodedResults.avg_logprobs[i]. If the window ends with the
+                                       end-of-transcript (EOT) token, EOT is included in the average; otherwise the sum is
+                                       divided by the number of generated tokens plus one. Not supported with beam search,
+                                       stop_strings, ignore_eos, or NPU.
+            :type return_avg_logprob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
             :type alignment_heads: list[tuple[int, int]]
