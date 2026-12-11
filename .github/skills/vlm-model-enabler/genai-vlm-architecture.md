@@ -140,15 +140,14 @@ public:
                                             const std::string& device,
                                             const ov::AnyMap& properties) const = 0;
     virtual const std::filesystem::path& get_config_dir() const = 0;
-    virtual VLMConfig get_vlm_config() const;  // config.json from get_config_dir() by default
 };
 ```
 
 - `VLMDirectoryModelSource` loads `openvino_<name>_model.xml` from the model directory. `compile_model()` compiles from the file path so `CACHE_DIR` can skip model reading.
 - `VLMModelsMapSource` loads from a `ModelsMap` keyed by `<name>` (LLaVA-NeXT-Video's `vision_resampler` uses the `resampler` key) and reads config files from a separate config directory.
-- `VLMInMemoryModelSource` owns in-memory models and a temporary config directory. For GGUF, the loader supplies the generated VLM and processor config JSON, which the source writes to that directory. `read_model()` returns a clone.
+- `VLMInMemoryModelSource` owns in-memory models and a temporary config directory. For GGUF, the loader writes the generated config files into that directory. `read_model()` returns a clone.
 
-Submodels are addressed by logical name (for example `"vision_embeddings"`, `"text_embeddings"`, `"resampler"`). Use `has_model()` for optional submodels, `compile_model()` when the model is compiled as is, and `read_model()` when the graph must be modified before compilation. Use `get_vlm_config()` and load processor configs from `get_config_dir()`; read other JSON configs from that directory as needed.
+Submodels are addressed by logical name (for example `"vision_embeddings"`, `"text_embeddings"`, `"resampler"`). Use `has_model()` for optional submodels, `compile_model()` when the model is compiled as is, and `read_model()` when the graph must be modified before compilation. Use `get_config_dir()` to locate the config files; VLM and processor configs are loaded from that directory by their consumers.
 
 ### EncodedImage (vision_encoder.hpp)
 
