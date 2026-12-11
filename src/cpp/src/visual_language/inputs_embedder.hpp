@@ -46,6 +46,11 @@ struct NormalizedPrompt {
 
 class InputsEmbedder {
 public:
+    InputsEmbedder(const VLMModelSource& source,
+                   const Tokenizer& tokenizer,
+                   const std::string& device,
+                   const ov::AnyMap device_config);
+
     InputsEmbedder(const std::filesystem::path& model_dir,
                    const Tokenizer& tokenizer,
                    const std::string& device,
@@ -471,11 +476,6 @@ private:
                                                 m_prev_hist_length);
         }
     };
-
-    InputsEmbedder(const VLMModelSource& source,
-                   const Tokenizer& tokenizer,
-                   const std::string& device,
-                   const ov::AnyMap device_config);
 
     std::shared_ptr<IInputsEmbedder> m_impl;
 

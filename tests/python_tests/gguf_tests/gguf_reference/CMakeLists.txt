@@ -8,8 +8,14 @@ include(FetchContent)
 
 # Keep generator and oracle on the same reviewed revision, independent of installed llama.cpp wheels.
 FetchContent_Declare(llama_cpp
-    URL https://codeload.github.com/ggml-org/llama.cpp/tar.gz/19cce6919992fdffd92e0ac152caaf1e2b8f254e
-    URL_HASH SHA256=e16c6d1076af7a2bdb351e22176dd4b302f244ac4c3822604e2ec64a8a783d44
+    URL https://codeload.github.com/ggml-org/llama.cpp/tar.gz/604cc430239c76ff636c443e3400bf552b750421
+    URL_HASH SHA256=2a8953ce354bc1c5a4a4feb03ed39c72b03c05f39fd2c57704ba67eb8c7afda2
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+
+FetchContent_Declare(llama_converter
+    URL https://codeload.github.com/ggml-org/llama.cpp/tar.gz/604cc430239c76ff636c443e3400bf552b750421
+    URL_HASH SHA256=2a8953ce354bc1c5a4a4feb03ed39c72b03c05f39fd2c57704ba67eb8c7afda2
+    SOURCE_SUBDIR conversion
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -25,7 +31,7 @@ set(GGML_CPU ON CACHE BOOL "" FORCE)
 foreach(backend BLAS CUDA HIP METAL MUSA OPENCL OPENVINO RPC SYCL VULKAN WEBGPU)
     set(GGML_${backend} OFF CACHE BOOL "" FORCE)
 endforeach()
-FetchContent_MakeAvailable(llama_cpp)
+FetchContent_MakeAvailable(llama_cpp llama_converter)
 
 add_executable(genai-gguf-generate generate.cpp)
 target_compile_features(genai-gguf-generate PRIVATE cxx_std_20)

@@ -3,8 +3,11 @@
 
 #pragma once
 
-#include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "continuous_batching/pipeline_base.hpp"
+#include "continuous_batching/pipeline_impl.hpp"
+#include "lora/helper.hpp"
+#include "openvino/genai/continuous_batching_pipeline.hpp"
+#include "prompt_lookup/prompt_lookup_impl.hpp"
 #include "utils.hpp"
 #include "visual_language/chat_history_state.hpp"
 #include "visual_language/pipeline_base.hpp"
@@ -15,6 +18,49 @@ using namespace ov::genai;
 class ov::genai::VLMPipeline::VLMContinuousBatchingAdapter : public ov::genai::VLMPipeline::VLMBackend {
 public:
     ContinuousBatchingPipeline m_impl;
+
+    // TODO Consider moving to new ContinuousBatchingPipelineFactory
+    VLMContinuousBatchingAdapter(const std::shared_ptr<ov::Model>& language_model,
+                                 const std::shared_ptr<InputsEmbedder>& embedder,
+                                 const Tokenizer& tokenizer,
+                                 const VLMConfig& config,
+                                 const SchedulerConfig& scheduler_config,
+                                 const std::string& device,
+                                 const ov::AnyMap& properties,
+                                 const GenerationConfig& generation_config)
+        : m_vlm_config(config) {
+        auto backend_properties = properties;
+        bool prompt_lookup_enabled = false;
+        if (const auto it = backend_properties.find(ov::genai::prompt_lookup.name()); it != backend_properties.end()) {
+            prompt_lookup_enabled = it->second.as<bool>();
+            backend_properties.erase(it);
+        }
+        if (prompt_lookup_enabled) {
+            // TODO(CVS-201701): Apply this Prompt Lookup + LoRA config handling to the other constructors.
+            auto effective_config = generation_config;
+            update_adapters_from_properties(utils::get_model_properties(backend_properties, "language_model", device),
+                                            effective_config.adapters);
+            if (effective_config.adapters)
+                effective_config.adapters->set_tensor_name_prefix("base_model.model.");
+            m_impl.m_impl = std::make_shared<ContinuousBatchingPipeline::PromptLookupImpl>(language_model,
+                                                                                           embedder,
+                                                                                           tokenizer,
+                                                                                           scheduler_config,
+                                                                                           device,
+                                                                                           backend_properties,
+                                                                                           generation_config);
+            m_impl.m_impl->set_config(effective_config);
+        } else {
+            m_impl.m_impl = std::make_shared<ContinuousBatchingPipeline::ContinuousBatchingImpl>(language_model,
+                                                                                                 embedder,
+                                                                                                 tokenizer,
+                                                                                                 scheduler_config,
+                                                                                                 device,
+                                                                                                 backend_properties,
+                                                                                                 generation_config);
+        }
+        set_attention_backend(PA_BACKEND);
+    }
 
     VLMContinuousBatchingAdapter(const std::filesystem::path& models_dir,
                                  const SchedulerConfig& scheduler_config,

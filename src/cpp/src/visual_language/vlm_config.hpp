@@ -137,7 +137,7 @@ public:
     /// @brief Learnable separator appended after DeepSeek-OCR-2 image features.
     std::vector<float> view_separator;
 
-    /// @brief Selects bidirectional attention scope for Gemma4 (e.g. "vision" enables
+    /// @brief Selects bidirectional attention scope for Gemma3 and Gemma4 (e.g. "vision" enables
     /// bidirectional masking for image tokens which requires `token_type_ids` as an LM input).
     std::string use_bidirectional_attention;
 
