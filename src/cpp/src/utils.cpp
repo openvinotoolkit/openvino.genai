@@ -5,11 +5,14 @@
 #include "model_desc.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <variant>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
+#include <unordered_map>
 
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
@@ -442,6 +445,11 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
         // flattened below so it must not be re-forwarded to the plugin
         // (otherwise the plugin would re-overlay it on top of MODEL_PROPERTIES).
         if (!device.empty() && property.first == ov::device::properties.name()) {
+            continue;
+        }
+        // Do not forward GPU_MEMORY_POOL_GROUP to non-GPU sub-models (e.g. CPU helper subgraphs inside a GPU VLM).
+        if (!device.empty() && property.first == "GPU_MEMORY_POOL_GROUP" &&
+            device != "GPU" && device.rfind("GPU.", 0) != 0) {
             continue;
         }
         result.insert(property);
@@ -1361,6 +1369,52 @@ std::string patch_chat_template_multiline_strings(const std::string& chat_templa
 std::string patch_chat_template_undefined_tests(const std::string& chat_template) {
     const std::regex var_is_undefined{R"((\b[\w\.]+)\s+is\s+undefined)"};
     return std::regex_replace(chat_template, var_is_undefined, "not $1 is defined");
+}
+
+std::string make_gpu_memory_pool_group_id(const char* prefix) {
+    static std::atomic<uint64_t> next_id{0};
+    return std::string(prefix != nullptr ? prefix : "genai_pipeline") + "_" + std::to_string(++next_id);
+}
+
+bool supports_gpu_memory_pool_group(const std::string& device) {
+    constexpr const char* kMemoryPoolGroupProp = "GPU_MEMORY_POOL_GROUP";
+    if (device != "GPU" && device.rfind("GPU.", 0) != 0) {
+        return false;
+    }
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, bool> support_cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        if (auto it = support_cache.find(device); it != support_cache.end()) {
+            return it->second;
+        }
+    }
+    bool supported = false;
+    try {
+        const auto props = singleton_core().get_property(device, ov::supported_properties);
+        supported = std::any_of(props.begin(), props.end(), [](const ov::PropertyName& prop) {
+            return prop == kMemoryPoolGroupProp;
+        });
+    } catch (...) {
+        supported = false;
+    }
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    support_cache[device] = supported;
+    return supported;
+}
+
+ov::AnyMap with_gpu_memory_pool_group(const std::string& device,
+                                      const ov::AnyMap& properties,
+                                      const std::string& group_id) {
+    constexpr const char* kMemoryPoolGroupProp = "GPU_MEMORY_POOL_GROUP";
+    ov::AnyMap updated = properties;
+    if (group_id.empty() || updated.find(kMemoryPoolGroupProp) != updated.end()) {
+        return updated;
+    }
+    if (supports_gpu_memory_pool_group(device)) {
+        updated[kMemoryPoolGroupProp] = group_id;
+    }
+    return updated;
 }
 
 }  // namespace utils

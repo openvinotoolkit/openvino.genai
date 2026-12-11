@@ -19,6 +19,7 @@
 #include "lora/names_mapping.hpp"
 
 #include "json_utils.hpp"
+#include "utils.hpp"
 namespace {
 
 using ov::genai::utils::get_class_name;
@@ -229,7 +230,12 @@ protected:
         return std::make_tuple(mask, masked_image_latent);
     }
 
+    ov::AnyMap with_memory_pool_group(const std::string& device, const ov::AnyMap& properties) const {
+        return utils::with_gpu_memory_pool_group(device, properties, m_gpu_memory_pool_group);
+    }
+
     PipelineType m_pipeline_type;
+    std::string m_gpu_memory_pool_group = utils::make_gpu_memory_pool_group_id("genai_diffusion");
     std::shared_ptr<IScheduler> m_scheduler;
     ImageGenerationConfig m_generation_config;
     float m_load_time_ms = 0.0f;

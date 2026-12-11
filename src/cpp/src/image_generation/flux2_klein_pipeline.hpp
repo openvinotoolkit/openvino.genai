@@ -263,9 +263,9 @@ public:
         const ov::AnyMap& base_props = *updated_properties;
         std::optional<ov::AnyMap> npu_props;
 
-        const auto get_compile_props = [&](const std::string& device) -> const ov::AnyMap& {
+        const auto get_compile_props = [&](const std::string& device) -> ov::AnyMap {
             if (device != "NPU") {
-                return base_props;
+                return with_memory_pool_group(device, base_props);
             }
 
             if (!npu_props.has_value()) {

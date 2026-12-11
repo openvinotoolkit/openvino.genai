@@ -1262,15 +1262,17 @@ VLMPipeline::VLMPipeline(
         auto language_model_path = models_dir / "openvino_language_model.xml";
         auto language_model = utils::singleton_core().read_model(
             language_model_path, {}, utils::get_model_properties(properties, "language_model"));
+        const auto compile_properties =
+            utils::with_gpu_memory_pool_group(device, properties, utils::make_gpu_memory_pool_group_id("genai_vlm"));
 
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         if (utils::explicitly_requires_paged_attention(user_properties)) {
-            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
+            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(compile_properties, utils::get_latency_oriented_scheduler_config());
             m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_dir, scheduler_config, device, plugin_properties);
         } else if (attention_backend == PA_BACKEND && !requires_sdpa(models_dir)) {
             // try to call CB adapter one more time, but with safe guard to silent exception
             try {
-                auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
+                auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(compile_properties, utils::get_latency_oriented_scheduler_config());
                 // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
                 // but cannot perform its inference later
     #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
@@ -1283,7 +1285,7 @@ VLMPipeline::VLMPipeline(
         }
 
         if (m_pimpl == nullptr) {
-            m_pimpl = std::make_shared<VLMPipelineImpl>(language_model, models_dir, device, properties);
+            m_pimpl = std::make_shared<VLMPipelineImpl>(language_model, models_dir, device, compile_properties);
         }
     }
 
@@ -1314,20 +1316,22 @@ VLMPipeline::VLMPipeline(
         utils::extract_extensions_to_core(properties);
         const auto& [model_str, weights] = utils::get_model_weights_pair(models_map, "language");
         auto language_model = utils::singleton_core().read_model(model_str, weights);
+        const auto compile_properties =
+            utils::with_gpu_memory_pool_group(device, properties, utils::make_gpu_memory_pool_group_id("genai_vlm"));
 
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         if (utils::explicitly_requires_paged_attention(user_properties)) {
-            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
+            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(compile_properties, utils::get_latency_oriented_scheduler_config());
             m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_map, tokenizer, config_dir_path, scheduler_config, device, plugin_properties, generation_config);
         } else if (attention_backend == PA_BACKEND && !requires_sdpa(config_dir_path)) {
             // try to call CB adapter one more time, but with safe guard to silent exception
             try {
-                auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
+                auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(compile_properties, utils::get_latency_oriented_scheduler_config());
                 // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
                 // but cannot perform its inference later
     #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
                 m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_map, tokenizer, config_dir_path, scheduler_config, device, plugin_properties, generation_config);
-    #endif
+#endif
             } catch (const ov::Exception& exception) {
                 utils::log_paged_attention_fallback(exception);
                 language_model = utils::singleton_core().read_model(model_str, weights);
@@ -1335,7 +1339,7 @@ VLMPipeline::VLMPipeline(
         }
 
         if (m_pimpl == nullptr) {
-            m_pimpl = std::make_shared<VLMPipelineImpl>(language_model, models_map, tokenizer, config_dir_path, device, properties, generation_config);
+            m_pimpl = std::make_shared<VLMPipelineImpl>(language_model, models_map, tokenizer, config_dir_path, device, compile_properties, generation_config);
         }
 
     }

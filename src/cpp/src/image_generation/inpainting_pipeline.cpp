@@ -43,20 +43,22 @@ InpaintingPipeline::InpaintingPipeline(const std::filesystem::path& root_dir) {
 
 InpaintingPipeline::InpaintingPipeline(const std::filesystem::path& root_dir, const std::string& device, const ov::AnyMap& properties) {
     const std::string class_name = get_class_name(root_dir);
+    const auto compile_properties =
+        utils::with_gpu_memory_pool_group(device, properties, utils::make_gpu_memory_pool_group_id("genai_diffusion"));
 
     auto start_time = std::chrono::steady_clock::now();
     if (class_name == "StableDiffusionPipeline" ||
         class_name == "LatentConsistencyModelPipeline" ||
         class_name == "StableDiffusionInpaintPipeline") {
-        m_impl = std::make_shared<StableDiffusionPipeline>(PipelineType::INPAINTING, root_dir, device, properties);
+        m_impl = std::make_shared<StableDiffusionPipeline>(PipelineType::INPAINTING, root_dir, device, compile_properties);
     } else if (class_name == "StableDiffusionXLPipeline" || class_name == "StableDiffusionXLInpaintPipeline") {
-        m_impl = std::make_shared<StableDiffusionXLPipeline>(PipelineType::INPAINTING, root_dir, device, properties);
+        m_impl = std::make_shared<StableDiffusionXLPipeline>(PipelineType::INPAINTING, root_dir, device, compile_properties);
     } else if (class_name == "FluxPipeline" || class_name == "FluxInpaintPipeline") {
-        m_impl = std::make_shared<FluxPipeline>(PipelineType::INPAINTING, root_dir, device, properties);
+        m_impl = std::make_shared<FluxPipeline>(PipelineType::INPAINTING, root_dir, device, compile_properties);
     } else if (class_name == "FluxFillPipeline") {
-        m_impl = std::make_shared<FluxFillPipeline>(PipelineType::INPAINTING, root_dir, device, properties);
+        m_impl = std::make_shared<FluxFillPipeline>(PipelineType::INPAINTING, root_dir, device, compile_properties);
     } else if (class_name == "StableDiffusion3Pipeline" || class_name == "StableDiffusion3InpaintPipeline") {
-        m_impl = std::make_shared<StableDiffusion3Pipeline>(PipelineType::INPAINTING, root_dir, device, properties);
+        m_impl = std::make_shared<StableDiffusion3Pipeline>(PipelineType::INPAINTING, root_dir, device, compile_properties);
     } else {
         OPENVINO_THROW("Unsupported inpainting pipeline '", class_name, "'");
     }

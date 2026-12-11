@@ -457,6 +457,25 @@ ov::Tensor merge_text_and_image_embeddings_llava(const ov::Tensor& input_ids, ov
 size_t get_available_gpu_memory(const std::string& device, size_t num_cache_tensors);
 
 /**
+ * @brief Generates a process-unique GPU_MEMORY_POOL_GROUP identifier for a multi-network pipeline.
+ */
+std::string make_gpu_memory_pool_group_id(const char* prefix = "genai_pipeline");
+
+/**
+ * @brief Returns true if @p device targets the OpenVINO GPU plugin directly ("GPU" or "GPU.*")
+ * and the plugin advertises support for GPU_MEMORY_POOL_GROUP.
+ */
+bool supports_gpu_memory_pool_group(const std::string& device);
+
+/**
+ * @brief Returns a copy of @p properties with GPU_MEMORY_POOL_GROUP set to @p group_id when
+ * @p device supports it and the caller did not already specify GPU_MEMORY_POOL_GROUP.
+ */
+ov::AnyMap with_gpu_memory_pool_group(const std::string& device,
+                                      const ov::AnyMap& properties,
+                                      const std::string& group_id);
+
+/**
  * @brief Extracts and removes blob import/export related properties from the provided map.
  */
 std::pair<ov::AnyMap, std::optional<std::filesystem::path>> extract_export_properties(const ov::AnyMap& external_properties);

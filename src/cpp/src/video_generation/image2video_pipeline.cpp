@@ -28,7 +28,9 @@ Image2VideoPipeline::Image2VideoPipeline(const std::filesystem::path& models_pat
                     "Image2VideoPipeline requires a 'vae_encoder' directory in ",
                     models_path,
                     ". For text-to-video generation without image conditioning, use Text2VideoPipeline.");
-    m_impl = std::make_shared<LTXPipeline>(VideoPipelineType::IMAGE_2_VIDEO, models_path, device, properties);
+    const auto compile_properties =
+        utils::with_gpu_memory_pool_group(device, properties, utils::make_gpu_memory_pool_group_id("genai_video"));
+    m_impl = std::make_shared<LTXPipeline>(VideoPipelineType::IMAGE_2_VIDEO, models_path, device, compile_properties);
 }
 
 Image2VideoPipeline::Image2VideoPipeline(std::shared_ptr<VideoPipeline> impl) : m_impl(std::move(impl)) {}
