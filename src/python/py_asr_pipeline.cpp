@@ -397,6 +397,10 @@ void init_asr_pipeline(py::module_& m) {
             chunk_length_s (int): Maximum length in seconds of an audio chunk processed by one inference.
                 Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
                 By default CPU and GPU do not split audio and NPU uses 30 seconds.
+            mask_padding (bool): Whether the NPU model masks the padding of the audio. Defaults to True.
+                Only supported for SenseVoiceSmall on NPU. Set to False to lower latency (for example, with a 5 s
+                chunk the NPU inference latency is about 17% lower and the first token latency about 11% lower), but
+                audio much shorter than chunk_length_s can be transcribed less accurately.
         )")
 
         .def(

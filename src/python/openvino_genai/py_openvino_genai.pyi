@@ -335,6 +335,10 @@ class ASRPipeline:
                     chunk_length_s (int): Maximum length in seconds of an audio chunk processed by one inference.
                         Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
                         By default CPU and GPU do not split audio and NPU uses 30 seconds.
+                    mask_padding (bool): Whether the NPU model masks the padding of the audio. Defaults to True.
+                        Only supported for SenseVoiceSmall on NPU. Set to False to lower latency (for example, with a 5 s
+                        chunk the NPU inference latency is about 17% lower and the first token latency about 11% lower), but
+                        audio much shorter than chunk_length_s can be transcribed less accurately.
         """
     def generate(self, audio_inputs: collections.abc.Sequence[typing.SupportsFloat] | collections.abc.Sequence[collections.abc.Sequence[typing.SupportsFloat]], generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> ASRDecodedResults:
         """
@@ -4353,12 +4357,24 @@ class QwenImage21Transformer2DModel:
         """
         Device on which inference will be done
         """
+    def clone(self) -> QwenImage21Transformer2DModel:
+        """
+        Creates an instance with its own infer request, and so its own prefix KV cache, on the same compiled model, e.g. for the unconditional pass of classifier-free guidance.
+        """
     def compile(self, device: str, **kwargs) -> None:
         ...
     def get_config(self) -> QwenImage21Transformer2DModel.Config:
         ...
+    def has_prefix_cache(self) -> bool:
+        """
+        Whether the graph keeps the prefix keys/values in its state. Models exported before the prefix KV cache have no state and always process the whole joint sequence.
+        """
     def infer(self, latent: openvino._pyopenvino.Tensor, timestep: openvino._pyopenvino.Tensor) -> openvino._pyopenvino.Tensor:
         ...
+    def reset_prefix_cache(self) -> None:
+        """
+        Empties the prefix KV cache, keeping the rest of the state (e.g. LoRA).
+        """
     def set_hidden_states(self, tensor_name: str, tensor: openvino._pyopenvino.Tensor) -> None:
         ...
 class QwenImageTransformer2DModel:
