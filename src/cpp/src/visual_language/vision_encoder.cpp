@@ -12,7 +12,7 @@
 #include "visual_language/qwen2_5_vl/classes.hpp"
 #include "visual_language/qwen3_vl/classes.hpp"
 #include "visual_language/qwen3_5/classes.hpp"
-#include "visual_language/qwen4_exp/classes.hpp"
+#include "visual_language/qwen4/classes.hpp"
 #include "visual_language/qwen3_omni/classes.hpp"
 #include "visual_language/phi3_vision/classes.hpp"
 #include "visual_language/phi4mm/classes.hpp"
@@ -137,7 +137,7 @@ VisionEncoder::Ptr VisionEncoder::create(
         model_type == VLMModelType::QWEN4_EXP ||
         model_type == VLMModelType::QWEN4_MOE
     ) {
-        return std::make_shared<VisionEncoderQwen4_Exp>(source, device, properties);
+        return std::make_shared<VisionEncoderQwen4>(source, device, properties);
     } else if (model_type == VLMModelType::QWEN3_OMNI) {
         return std::make_shared<VisionEncoderQwen3Omni>(source, device, properties);
     } else if (model_type == VLMModelType::GEMMA3) {

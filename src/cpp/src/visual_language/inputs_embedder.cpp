@@ -12,7 +12,7 @@
 #include "visual_language/qwen2_5_vl/classes.hpp"
 #include "visual_language/qwen3_vl/classes.hpp"
 #include "visual_language/qwen3_5/classes.hpp"
-#include "visual_language/qwen4_exp/classes.hpp"
+#include "visual_language/qwen4/classes.hpp"
 #include "visual_language/qwen3_omni/classes.hpp"
 #include "automatic_speech_recognition/models/qwen3-asr/split/inputs_embedder.hpp"
 #include "visual_language/phi3_vision/classes.hpp"
@@ -382,7 +382,7 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
         vlm_config.model_type == VLMModelType::QWEN4_EXP ||
         vlm_config.model_type == VLMModelType::QWEN4_MOE
     ) {
-        m_impl = std::make_shared<InputsEmbedderQwen4_Exp>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen4>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_OMNI) {
         m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_ASR) {
