@@ -81,11 +81,11 @@ GGUFMtpParts load_gguf_mtp_parts(const std::filesystem::path& models_path,
                                  const ov::AnyMap& tokenizer_properties) {
     auto properties = input_properties;
     strip_gguf_mtp_request(models_path, properties);
-    utils::extract_extensions_to_core(properties);
+    const auto frontend_extensions = utils::extract_extensions_to_core(properties, true);
     const auto gguf_properties = gguf_utils::extract_gguf_properties(properties);
     OPENVINO_ASSERT(!gguf_properties.legacy_reader.value_or(false), "GGUF MTP requires GGUF_READER=\"FRONTEND\".");
     OPENVINO_ASSERT(!gguf_properties.enable_save_ov_model, "Saving a GGUF MTP model is not supported.");
-    auto models = gguf_utils::read_gguf_mtp_models(models_path, gguf_properties);
+    auto models = gguf_utils::read_gguf_mtp_models(models_path, gguf_properties, frontend_extensions);
     const Tokenizer mtp_tokenizer =
         tokenizer ? *tokenizer
                   : Tokenizer(GGUFTokenizer(GGUFTokenizerParameters(take_gguf_tokenizer_metadata(models.target)),
@@ -133,9 +133,13 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
 
     utils::validate_vlm_model_properties(properties_without_draft_model);
 
-    utils::extract_extensions_to_core(properties_without_draft_model);
+    const bool gguf_frontend_registers_extensions_separately =
+        is_gguf_model(models_path) &&
+        !gguf_utils::extract_gguf_properties(properties_without_draft_model).use_legacy_reader();
+    const auto frontend_extensions =
+        utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
     auto model = utils::read_model(models_path,
-        utils::get_model_properties(properties_without_draft_model, "language_model"));
+        utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
     const auto gguf_properties = gguf_utils::extract_gguf_properties(properties_without_draft_model);
     auto properties_without_draft_model_without_gguf = gguf_properties.rest;
     properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
@@ -284,9 +288,13 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
 
     utils::validate_vlm_model_properties(properties_without_draft_model);
 
-    utils::extract_extensions_to_core(properties_without_draft_model);
+    const bool gguf_frontend_registers_extensions_separately =
+        is_gguf_model(models_path) &&
+        !gguf_utils::extract_gguf_properties(properties_without_draft_model).use_legacy_reader();
+    const auto frontend_extensions =
+        utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
     auto model = utils::read_model(models_path,
-        utils::get_model_properties(properties_without_draft_model, "language_model"));
+        utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
     auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
     properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
 

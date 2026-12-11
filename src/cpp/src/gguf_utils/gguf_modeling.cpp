@@ -14,8 +14,10 @@
 #include "openvino/opsets/opset13.hpp"
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
+#include "openvino/frontend/manager.hpp"
 
 #include "gguf_utils/building_blocks.hpp"
+#include "gguf_utils/gguf_frontend_extensions.hpp"
 #include "gguf_utils/gguf_modeling.hpp"
 #include "gguf_utils/gguf_utils.hpp"
 #include "utils.hpp"
@@ -142,12 +144,22 @@ std::shared_ptr<ov::Model> create_language_model(
 
 } // namespace
 
-ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model_path, bool include_mtp_draft) {
-    ov::frontend::gguf::FrontEnd frontend;
+ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model_path,
+                                                        const ov::genai::ExtensionList& frontend_extensions,
+                                                        bool include_mtp_draft) {
+    // The manager's frontend wrapper retains registered extensions on converted models.
+    ov::frontend::FrontEndManager manager;
+    auto frontend = manager.load_by_framework("gguf");
+    if (!frontend_extensions.empty()) {
+        std::stringstream ss;
+        ss << "Registering " << frontend_extensions.size() << " user extension(s) with the GGUF frontend";
+        ov::genai::utils::print_gguf_debug_info(ss.str());
+    }
+    ov::genai::register_gguf_extensions(*frontend, frontend_extensions);
     const auto input_model = include_mtp_draft
-                                 ? frontend.load(model_path, ov::frontend::gguf::LoadOptions{true})
-                                 : frontend.load(model_path);
-    auto converted_model = frontend.convert(input_model);
+                                 ? frontend->load(model_path, ov::frontend::gguf::LoadOptions{true})
+                                 : frontend->load(model_path);
+    auto converted_model = frontend->convert(input_model);
     OPENVINO_ASSERT(!converted_model->has_rt_info("gguf_mmproj"),
                     "GGUF file '",
                     model_path,
@@ -162,7 +174,8 @@ ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model
 
 std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
                                             bool enable_save_ov_model,
-                                            bool use_legacy_reader) {
+                                            bool use_legacy_reader,
+                                            const ov::genai::ExtensionList& frontend_extensions) {
     auto start_time = std::chrono::high_resolution_clock::now();
     std::stringstream ss;
     std::shared_ptr<ov::Model> model;
@@ -188,7 +201,7 @@ std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
         ss << "Loading and converting GGUF model via the OpenVINO GGUF frontend: " << model_path;
         ov::genai::utils::print_gguf_debug_info(ss.str());
 
-        auto models = convert_gguf_with_frontend(model_path);
+        auto models = convert_gguf_with_frontend(model_path, frontend_extensions);
         auto language = models.find("language");
         OPENVINO_ASSERT(language != models.end(),
                         "[GGUF] adaptation of decoder file '",

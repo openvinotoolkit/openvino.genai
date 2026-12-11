@@ -10,6 +10,7 @@
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/genai/extensions.hpp"
 
 namespace ov::genai {
 
@@ -30,7 +31,8 @@ struct GGUFProperties {
 
 GGUFProperties extract_gguf_properties(const ov::AnyMap& properties);
 std::shared_ptr<ov::Model> read_gguf_model(const std::filesystem::path& model_path,
-                                         const GGUFProperties& properties);
+                                         const GGUFProperties& properties,
+                                         const ov::genai::ExtensionList& frontend_extensions);
 bool has_gguf_recurrent_states(const ov::Model& model);
 struct GGUFMtpModels {
     std::shared_ptr<ov::Model> target;
@@ -38,7 +40,9 @@ struct GGUFMtpModels {
     std::shared_ptr<ov::Model> draft;
 };
 /// Converts the target, its token embeddings and its MTP draft once, with shared weight buffers.
-GGUFMtpModels read_gguf_mtp_models(const std::filesystem::path& model_path, const GGUFProperties& properties);
+GGUFMtpModels read_gguf_mtp_models(const std::filesystem::path& model_path,
+                                   const GGUFProperties& properties,
+                                   const ov::genai::ExtensionList& frontend_extensions);
 
 }  // namespace gguf_utils
 }  // namespace ov::genai

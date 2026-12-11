@@ -126,9 +126,9 @@ ov::AnyMap resolve_draft_model_request(const std::filesystem::path& models_path,
                         "'. An IR directory must contain openvino_mtp_model.xml.");
     }
 
-    // The draft is read here, so extensions must be registered first.
-    utils::extract_extensions_to_core(resolved);
+    // The draft is read here, so extensions must be registered first. The main model keeps them for its own reader.
     ov::AnyMap draft_properties = resolved;
+    utils::extract_extensions_to_core(draft_properties);
     for (const auto& name : {ov::genai::scheduler_config.name(),
                              ov::genai::prompt_lookup.name(),
                              utils::CONFIG_ARG_NAME.c_str(),

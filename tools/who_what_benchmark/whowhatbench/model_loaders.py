@@ -178,6 +178,11 @@ class GenAIModelWrapper:
         self.model_dir = model_dir
         self.model_type = model_type
         self.config = None
+        # Pipeline class name from model_index.json (diffusion models), read once at load time.
+        self.class_name = None
+        model_index = Path(model_dir) / "model_index.json" if model_dir else None
+        if model_index is not None and model_index.is_file():
+            self.class_name = get_json_config(str(model_index)).get("_class_name")
 
         # GGUF models have no HF config.json in the directory; the GenAI pipeline carries its
         # own config from the .gguf, so skip the AutoConfig load (it would raise).
@@ -278,6 +283,9 @@ def load_text_genai_pipeline(model_dir, device="CPU", ov_config=None, **kwargs):
 
     ov_config = {} if ov_config is None else ov_config
     _add_genai_draft_model_config(ov_config, device, "text", **kwargs)
+    if kwargs.get("les_predictor"):
+        logger.info(f"LES predictor: {kwargs['les_predictor']}")
+        ov_config = {**ov_config, "les_predictor": kwargs["les_predictor"]}
 
     is_continuous_batching = kwargs.get("cb_config", None) is not None
 
@@ -533,7 +541,7 @@ def load_visual_text_genai_pipeline(model_dir, device="CPU", ov_config=None, **k
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     is_continuous_batching = kwargs.get("cb_config", None) is not None
@@ -754,7 +762,7 @@ def load_image2image_genai_pipeline(model_dir, device="CPU", ov_config=None):
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     return GenAIModelWrapper(
@@ -809,7 +817,7 @@ def load_inpainting_genai_pipeline(model_dir, device="CPU", ov_config=None):
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     return GenAIModelWrapper(
@@ -844,7 +852,7 @@ def load_inpainting_model(
         try:
             model = OVPipelineForInpainting.from_pretrained(model_id, device=device, **model_kwargs)
         except ValueError as e:
-            logger.error("Failed to load inpaiting pipeline. Details:\n", e)
+            logger.error("Failed to load inpainting pipeline. Details:\n%s", e)
             model = OVPipelineForInpainting.from_pretrained(
                 model_id,
                 trust_remote_code=True,
@@ -868,7 +876,7 @@ def load_embedding_genai_pipeline(model_dir, device="CPU", ov_config=None, **kwa
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     config = openvino_genai.TextEmbeddingPipeline.Config()
@@ -933,7 +941,7 @@ def load_reranking_genai_pipeline(model_dir, device="CPU", ov_config=None, is_qw
     try:
         import openvino_genai
     except ImportError as e:
-        logger.error("Failed to import openvino_genai package. Please install it. Details:\n", e)
+        logger.error("Failed to import openvino_genai package. Please install it. Details:\n%s", e)
         exit(-1)
 
     logger.info("Using OpenVINO GenAI TextRerankPipeline API")
@@ -1399,7 +1407,7 @@ def load_model(
     ):
         sanitized_kwargs["model_type"] = model_type
         return load_visual_text_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
-    elif model_type == "image-to-image":
+    elif model_type in ("image-to-image", "multi-image-to-image"):
         return load_imagetext2image_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
     elif model_type == "image-inpainting":
         return load_inpainting_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)

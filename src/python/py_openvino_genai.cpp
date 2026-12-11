@@ -31,6 +31,7 @@ using ov::genai::Tokenizer;
 using ov::genai::get_version;
 
 void init_lora_adapter(py::module_& m);
+void init_les_predictor(py::module_& m);
 void init_perf_metrics(py::module_& m);
 void init_chat_history(py::module_& m);
 void init_tokenizer(py::module_& m);
@@ -49,6 +50,7 @@ void init_omni_pipeline(py::module_& m);
 void init_whisper_pipeline(py::module_& m);
 void init_asr_pipeline(py::module_& m);
 void init_rag_pipelines(py::module_& m);
+void init_classification_pipeline(py::module_& m);
 void init_speech_generation_pipeline(py::module_& m);
 
 namespace {
@@ -146,6 +148,7 @@ PYBIND11_MODULE(py_openvino_genai, m) {
         .def_readonly("extended_perf_metrics", &EncodedResults::extended_perf_metrics);
 
     init_lora_adapter(m);
+    init_les_predictor(m);
     init_parsers(m);
     init_generation_config(m);
     init_chat_history(m);
@@ -163,5 +166,6 @@ PYBIND11_MODULE(py_openvino_genai, m) {
     init_whisper_pipeline(m);
     init_asr_pipeline(m);
     init_rag_pipelines(m);
+    init_classification_pipeline(m);
     init_speech_generation_pipeline(m);
 }

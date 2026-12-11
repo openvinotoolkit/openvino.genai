@@ -153,6 +153,16 @@ def test_gguf_mtp_draft_path_must_name_the_target(mtp_gguf, plain_gguf):
         )
 
 
+def _raise_on_gguf_conversion(_):
+    raise RuntimeError("GGUF frontend extension was invoked")
+
+
+def test_gguf_mtp_forwards_frontend_extensions(mtp_gguf):
+    extensions = [ov.frontend.ConversionExtension("GGML_OP_MUL_MAT", _raise_on_gguf_conversion)]
+    with pytest.raises(RuntimeError, match="GGUF frontend extension was invoked"):
+        genai.ContinuousBatchingPipeline(mtp_gguf, make_scheduler(), "CPU", mtp_properties(extensions=extensions))
+
+
 def test_gguf_mtp_draft_path_must_exist(mtp_gguf, tmp_path):
     with pytest.raises(RuntimeError, match="same file"):
         genai.LLMPipeline(mtp_gguf, "CPU", draft_model_path=str(tmp_path / "missing.gguf"), GGUF_READER="FRONTEND")

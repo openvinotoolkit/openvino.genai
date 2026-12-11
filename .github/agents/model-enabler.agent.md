@@ -13,6 +13,8 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 | model-checker           | skill | `.github/skills/model-checker/SKILL.md`           |
 | model-analysis          | agent | `.github/agents/model-analysis.agent.md`          |
 | vlm-model-enabler       | skill | `.github/skills/vlm-model-enabler/SKILL.md`       |
+| update-genai-cli        | skill | `.github/skills/update-genai-cli/SKILL.md`        |
+| tiny-model-builder      | skill | `.github/skills/tiny-model-builder/SKILL.md`      |
 | update-docs             | skill | `.github/skills/update-docs/SKILL.md`             |
 | wwb-fail-analyzer       | skill | `.github/skills/wwb-fail-analyzer/SKILL.md`       |
 | llm-bench-fail-analyzer | skill | `.github/skills/llm-bench-fail-analyzer/SKILL.md` |
@@ -47,7 +49,7 @@ Read and follow the **model-checker** skill.
 Read **model-checker** step results. Depending on the results:
 
 - If all steps passed, proceed to Step 4.
-- If optimum-intel export failed or wwb results for optimum-intel below threshold, proceed to Step 5 with a summary of the failure, the analysis report path, and relevant log paths.
+- If optimum-intel export failed or wwb results for optimum-intel below threshold, proceed to Step 5 with a summary of the failure, the analysis report path, and relevant log paths. If the user wants the model exported by genai-cli instead, proceed to Step 2 and use the **update-genai-cli** skill in Step 3.
 - If GenAI inference test failed or wwb results for GenAI below threshold, proceed to Step 2.
 - If wwb or llm_bench execution failed proceed to **llm-bench-fail-analyzer** or **wwb-fail-analyzer** skill.
 
@@ -61,6 +63,8 @@ If the analysis agent reports the model is missing from the installed `transform
 
 Select the enablement skill based on the task:
 
+- **Export by genai-cli** (optimum-intel cannot export the model, the model type already has a native genai-cli exporter, or the user asked for a native export) → Read and follow the **update-genai-cli** skill first. It produces the OpenVINO IRs the pipeline consumes. Then continue with the pipeline enablement below if the pipeline also needs changes.
+- **No tiny-random model exists** for the tests → Read and follow the **tiny-model-builder** skill. Do not upload the model.
 - **`image-text-to-text`** → Read and follow the **vlm-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2.
 - Other tasks → Proceed with implementation based on the failure analysis and the analysis report from Step 2.
 
@@ -69,11 +73,12 @@ Before modifying shared model code, check backward compatibility:
 - Infer affected existing models from the code: shared implementations, enum mappings, preprocessors, loaders, benchmark paths, tests, and docs tables.
 - Preserve existing behavior. Prefer branching on explicit code-visible capabilities or model contracts instead of broad model-family checks.
 
-After enablement, re-run **model-checker** with `--skip-export` to validate the fix.
+After enablement, revalidate with **model-checker** and `--skip-export`, using the same Hugging Face model ID or local OpenVINO IR directory as in the initial validation and the work directory `.model_enabler/<model_type>/model_checker`. For a Hub model ID with `--skip-export`, model-checker reads the IR from `<work-dir>/model_ir`; a local directory is used as the IR itself. So:
 
-Revalidate with **model-checker**, passing the same Hugging Face model ID or
-local OpenVINO IR directory used during initial validation. Do not replace a
-failing local-artifact check with success from another model.
+- For a native genai-cli export of a Hub model, export with `--weight-format fp32` to `<work-dir>/model_ir` first.
+- For a local checkpoint, follow the "model-checker on a native export" section of **update-genai-cli**: the ground truth has to be created from the checkpoint with HF, because model-checker treats an existing directory as the IR.
+
+Run it in an environment with the transformers version of the exporter. Do not replace a failing local-artifact check with success from another model.
 
 ### Step 4: Documentation Update
 
@@ -94,11 +99,12 @@ Report a structured summary:
   - **Recommendations**: Actionable next steps from the analyzer
   - **Modification results**: Summary of any fixes
 - **Model Enablement Status**:
-  - **Enabled/Not Enabled** if passed all model-checker steps
+  - **Enabled/Not Enabled** if passed all model-checker steps (for a genai-cli-only model only `llm_bench_genai` and `wwb_genai_target_eval`, because the optimum-intel steps cannot pass)
   - **Details**: Provide a summary of changes. Highlight design and architectural decisions made during enablement.
+  - **Export tool**: optimum-intel or genai-cli (native exporter path, if **update-genai-cli** was used).
 - **Tests Status**:
-  - **Added/Not Added** for `tests/python_tests` coverage with the tiny-random VLM model
-  - **Tiny-random model**: `<tiny_random_model_id>` and how it was identified (optimum-intel description or HuggingFace Hub)
+  - **Added/Not Added** for `tests/python_tests` coverage with the tiny-random model
+  - **Tiny-random model**: `<tiny_random_model_id>` or the local directory from **tiny-model-builder**, and how it was identified (optimum-intel description or HuggingFace Hub) or built (`make_healthy` arguments)
   - **Validation**: pytest command and result, or blocker if not run
 - **Docs Update Status**:
   - **Updated/Not Updated** if updated the supported models docs

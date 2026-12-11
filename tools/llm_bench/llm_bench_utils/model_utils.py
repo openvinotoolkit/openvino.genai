@@ -31,8 +31,15 @@ KNOWN_PRECISIONS = [
 
 
 def get_param_from_file(args, input_key):
+    """Read the input data from args or from the --prompt_file(s).
+
+    A third value is returned too: for each entry of the data list the prompt file
+    it was read from (None when it comes from the command line). Media paths in a prompt file are
+    relative to that file, so they must be resolved against it, not against the first prompt file.
+    """
     is_json_data = False
     data_list = []
+    sources = []
     if args['prompt_file'] is None:
         if not isinstance(input_key, (list, tuple)):
             if args[input_key] is None:
@@ -117,11 +124,23 @@ def get_param_from_file(args, input_key):
                         for line in f:
                             data = json.loads(line)
                             data_list.append(data)
+                            sources.append(input_prompt)
                 else:
                     raise RuntimeError(f'== The prompt file:{input_prompt} does not exist ==')
             else:
                 raise RuntimeError(f'== The prompt file:{input_prompt} should be ended with .jsonl ==')
-    return data_list, is_json_data
+    return data_list, is_json_data, sources or [None] * len(data_list)
+
+
+def with_prompt_files(items, sources):
+    """Pair parsed prompt entries with the prompt file each was read from.
+
+    The parse_*_json_data helpers return one entry per prompt file line, in order, so *items*
+    and *sources* (get_param_from_file's third value) match one to one.
+    """
+    if len(items) != len(sources):
+        raise RuntimeError(f"== {len(items)} parsed prompts for {len(sources)} prompt file lines ==")
+    return zip(items, sources)
 
 
 def read_wav(filepath, sampling_rate):
@@ -173,6 +192,8 @@ def parse_dataset_columns(columns):
             )
         if not name:
             raise RuntimeError(f"Empty column name in --dataset_column '{item}'")
+        if DATASET_COLUMN_ROLES[role] in parsed:
+            raise RuntimeError(f"--dataset_column sets the {role} column more than once, got {columns}")
         parsed[DATASET_COLUMN_ROLES[role]] = name
     if "prompt" not in parsed:
         raise RuntimeError(f"--dataset_column must contain a text column, got {columns}")
@@ -272,6 +293,7 @@ def analyze_args(args):
     model_args['lora_alphas'] = args.lora_alphas
     model_args['lora_mode'] = args.lora_mode
     model_args["empty_lora"] = args.empty_lora
+    model_args["les_predictor"] = args.les_predictor
     model_args["taylorseer_config"] = get_config(args.taylorseer_config) if args.taylorseer_config else None
     model_args["devices"] = args.device
     model_args["prompt_index"] = [] if args.prompt_index is not None else None
@@ -390,7 +412,7 @@ def analyze_args(args):
             model_args["chat_iter"] = 1
 
     model_args["full_chat"] = args.full_chat
-    if model_args["devices"] == "NPU" and not model_args["full_chat"]:
+    if args.device.upper() == "NPU" and not model_args["full_chat"]:
         log.warning("NPU requires full chat history; enabling --full_chat.")
         model_args["full_chat"] = True
 
