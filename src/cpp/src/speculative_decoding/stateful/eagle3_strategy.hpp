@@ -467,7 +467,13 @@ private:
     /// @brief Step 5: Gathers accepted hidden states for the next iteration.
     void gather_accepted_hidden_states(const ValidationResult& validation);
 
-    /// @brief Returns false when an NPU model's KV cache cannot take another generation step.
+    /// @brief Returns false when writing `upcoming_write_count` new entries would not fit in `wrapper`'s KV cache.
+    static bool has_kv_room_for(const Eagle3InferWrapperBase& wrapper, size_t upcoming_write_count);
+
+    /// @brief Returns false when an NPU model's KV cache cannot take another speculative iteration.
+    ///
+    /// The exact candidate count is only known after the draft tree expands, so this uses the
+    /// compile-time window as a conservative upper bound for both models.
     bool has_kv_room_for_next_iteration() const;
 
     /// @brief Runs initial prompt processing (prefill) and returns the first generated token.
