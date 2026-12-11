@@ -9,6 +9,7 @@ namespace {
 
 const char* RMSNORM_PRECISION = "NPU_COMPILATION_MODE_PARAMS";
 const char* RMSNORM_VALUE = "compute-layers-with-higher-precision=Power,ReduceMean";
+const char* MAX_VARIANTS = "NPUW_BAGEL_MAX_LM_VARIANTS";
 
 }  // namespace
 
@@ -20,11 +21,15 @@ TEST(TestBagelNpuProperties, defaults) {
     EXPECT_EQ(properties.at("NPU_USE_NPUW").as<std::string>(), "YES");
     EXPECT_EQ(properties.at("NPUW_BAGEL").as<std::string>(), "YES");
     EXPECT_EQ(properties.at(RMSNORM_PRECISION).as<std::string>(), RMSNORM_VALUE);
+    EXPECT_EQ(properties.at(MAX_VARIANTS).as<std::string>(), "2");
 }
 
 TEST(TestBagelNpuProperties, caller_properties_win) {
     const ov::AnyMap properties = ov::genai::bagel::npu::compile_properties(
-        {{"NPUW_BAGEL", "NO"}, {RMSNORM_PRECISION, "compute-layers-with-higher-precision=Power"}});
+        {{"NPUW_BAGEL", "NO"},
+         {RMSNORM_PRECISION, "compute-layers-with-higher-precision=Power"},
+         {MAX_VARIANTS, "0"}});
     EXPECT_EQ(properties.at("NPUW_BAGEL").as<std::string>(), "NO");
     EXPECT_EQ(properties.at(RMSNORM_PRECISION).as<std::string>(), "compute-layers-with-higher-precision=Power");
+    EXPECT_EQ(properties.at(MAX_VARIANTS).as<std::string>(), "0");
 }
