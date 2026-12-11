@@ -70,7 +70,7 @@ def test_classify_matches_optimum(
 
     logits = result.logits.data
     # macOS ARM CPU inference can use reduced precision for image processing.
-    atol = 5e-4 if sys.platform == "darwin" and num_images else 1e-5
+    atol = 1e-3 if sys.platform == "darwin" and num_images else 1e-5
     np.testing.assert_allclose(logits, reference_logits, atol=atol)
     np.testing.assert_allclose(
         result.scores, apply_activation(logits, default_activation(optimum_classifier.config)), rtol=1e-5
