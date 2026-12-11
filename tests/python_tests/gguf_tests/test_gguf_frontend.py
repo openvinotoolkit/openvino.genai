@@ -765,7 +765,8 @@ def test_gguf_vlm_projector_layouts(tiny_gguf_vlm_model, backend, media):
 @pytest.mark.parametrize("tiny_gguf_vlm_model", ["gemma4"], indirect=True)
 def test_gguf_gemma4_bidirectional_image_default_scheduler_matches_sdpa(tiny_gguf_vlm_model):
     language, projector = tiny_gguf_vlm_model
-    properties = reference_properties()
+    # Compare scheduler behavior without reduced-precision KV cache rounding.
+    properties = {**reference_properties(), "KV_CACHE_PRECISION": "f32"}
     paged = genai.VLMPipeline(language, "CPU", mmproj_path=str(projector), ATTENTION_BACKEND="PA", **properties)
     sdpa = genai.VLMPipeline(language, "CPU", mmproj_path=str(projector), ATTENTION_BACKEND="SDPA", **properties)
     first_image = ov.Tensor(np.zeros((1, 48, 64, 3), dtype=np.uint8))
