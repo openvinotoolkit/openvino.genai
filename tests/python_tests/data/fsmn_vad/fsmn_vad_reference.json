@@ -1,0 +1,241 @@
+{
+  "source": {
+    "funasr": "1.4.16",
+    "torch": "2.14.0",
+    "torchaudio": "2.11.0",
+    "reference": "funasr.AutoModel generate(max_end_silence_time=..., dynamic_silence=False)",
+    "model": "funasr/fsmn-vad",
+    "revision": "df20e6b30c653645fa4ff125cacfcabd1020a669",
+    "model_pt_sha256": "b3be75be477f0780277f3bae0fe489f48718f585f3a6e45d7dd1fbb1a4255fc5"
+  },
+  "audio": {
+    "dataset": "hf-internal-testing/librispeech_asr_dummy",
+    "config": "clean",
+    "split": "validation",
+    "revision": "5be91486e11a2d616f4ec5db8d3fd248585ac07a",
+    "utterances": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "gap_samples": 16000,
+    "num_samples": 592880,
+    "sha256": "c95b3c844a4a1a3b07fdeb57137ea4c5c822673cee3e9b1611ad31649c788cc5"
+  },
+  "cases": [
+    {
+      "id": "defaults",
+      "first_sample": 0,
+      "num_samples": 592880,
+      "config": {},
+      "min_decision_margin": 0.0011010617017745972,
+      "segments": [
+        [
+          3840,
+          92160
+        ],
+        [
+          112640,
+          183840
+        ],
+        [
+          205920,
+          400000
+        ],
+        [
+          422240,
+          576320
+        ]
+      ]
+    },
+    {
+      "id": "max_end_silence_300",
+      "first_sample": 0,
+      "num_samples": 592880,
+      "config": {
+        "max_end_silence_time_ms": 300
+      },
+      "min_decision_margin": 0.0011010617017745972,
+      "segments": [
+        [
+          3840,
+          92160
+        ],
+        [
+          112640,
+          183840
+        ],
+        [
+          205920,
+          265760
+        ],
+        [
+          265760,
+          320160
+        ],
+        [
+          320160,
+          400000
+        ],
+        [
+          422240,
+          511840
+        ],
+        [
+          511840,
+          576320
+        ]
+      ]
+    },
+    {
+      "id": "max_single_segment_3000",
+      "first_sample": 0,
+      "num_samples": 592880,
+      "config": {
+        "max_single_segment_time_ms": 3000
+      },
+      "min_decision_margin": 0.0011010617017745972,
+      "segments": [
+        [
+          3840,
+          52000
+        ],
+        [
+          52000,
+          100160
+        ],
+        [
+          112640,
+          160800
+        ],
+        [
+          160800,
+          183840
+        ],
+        [
+          205920,
+          254080
+        ],
+        [
+          254080,
+          302240
+        ],
+        [
+          302240,
+          350400
+        ],
+        [
+          350400,
+          398560
+        ],
+        [
+          422240,
+          470400
+        ],
+        [
+          470400,
+          518560
+        ],
+        [
+          518560,
+          566720
+        ],
+        [
+          566720,
+          576320
+        ]
+      ]
+    },
+    {
+      "id": "speech_noise_threshold_0_8",
+      "first_sample": 0,
+      "num_samples": 592880,
+      "config": {
+        "speech_noise_threshold": 0.8
+      },
+      "min_decision_margin": 0.00034386664628982544,
+      "segments": [
+        [
+          4000,
+          91680
+        ],
+        [
+          113280,
+          182880
+        ],
+        [
+          206560,
+          317920
+        ],
+        [
+          322400,
+          399520
+        ],
+        [
+          422400,
+          574880
+        ]
+      ]
+    },
+    {
+      "id": "block_carry",
+      "first_sample": 153600,
+      "num_samples": 439280,
+      "config": {},
+      "min_decision_margin": 0.0011010617017745972,
+      "segments": [
+        [
+          0,
+          30240
+        ],
+        [
+          52320,
+          246400
+        ],
+        [
+          268640,
+          422720
+        ]
+      ]
+    },
+    {
+      "id": "one_frame",
+      "first_sample": 16000,
+      "num_samples": 400,
+      "config": {},
+      "min_decision_margin": 0.15011997520923615,
+      "segments": []
+    },
+    {
+      "id": "one_second",
+      "first_sample": 16000,
+      "num_samples": 16000,
+      "config": {},
+      "min_decision_margin": 0.11696913838386536,
+      "segments": [
+        [
+          0,
+          15680
+        ]
+      ]
+    },
+    {
+      "id": "open_segment_at_end",
+      "first_sample": 0,
+      "num_samples": 187920,
+      "config": {},
+      "min_decision_margin": 0.0020052939653396606,
+      "segments": [
+        [
+          3840,
+          92160
+        ],
+        [
+          112640,
+          187680
+        ]
+      ]
+    }
+  ]
+}

@@ -2,7 +2,7 @@
 # Each entry runs when any of its `components` is affected (has `.test`).
 - name: ASR
   cmd: |-
-    python -m pytest -v ./tests/python_tests/test_asr_pipeline.py -m "not transformers_lower_v5"
+    python -m pytest -v ./tests/python_tests/test_asr_pipeline.py ./tests/python_tests/test_voice_activity_detector.py -m "not transformers_lower_v5"
   timeout: 120
   components:
     - automatic_speech_recognition
