@@ -3,51 +3,9 @@
 
 #include "visual_language/vlm_model_source.hpp"
 
-#include <random>
-
-#include "logger.hpp"
 #include "utils.hpp"
 
 namespace ov::genai {
-
-class TemporaryConfigDirectory {
-public:
-    TemporaryConfigDirectory() {
-        std::random_device random;
-        const auto root = std::filesystem::temp_directory_path();
-        for (size_t attempt = 0; attempt < 10; ++attempt) {
-            const auto candidate = root / ("openvino_genai_vlm_" + std::to_string(random()) + "_" +
-                                           std::to_string(random()));
-            std::error_code error;
-            if (std::filesystem::create_directory(candidate, error)) {
-                m_path = candidate;
-                return;
-            }
-            OPENVINO_ASSERT(!error || error == std::errc::file_exists,
-                            "Failed to create VLM config directory '",
-                            candidate.string(),
-                            "': ",
-                            error.message());
-        }
-        OPENVINO_THROW("Failed to create a unique temporary VLM config directory in '", root.string(), "'");
-    }
-
-    ~TemporaryConfigDirectory() {
-        std::error_code error;
-        std::filesystem::remove_all(m_path, error);
-        if (error)
-            GENAI_WARN("Failed to remove temporary VLM config directory '%s': %s",
-                       m_path.string().c_str(),
-                       error.message().c_str());
-    }
-
-    const std::filesystem::path& path() const {
-        return m_path;
-    }
-
-private:
-    std::filesystem::path m_path;
-};
 
 namespace {
 // Logical names are directory file stems (openvino_<name>_model.xml). The ModelsMap key of the LLaVA-NeXT-Video
@@ -93,30 +51,28 @@ ov::CompiledModel VLMModelsMapSource::compile_model(const std::string& name,
     return utils::singleton_core().compile_model(model, weights, device, properties);
 }
 
-VLMInMemoryModelSource::VLMInMemoryModelSource(VLMModelMap models)
+VLMModelPtrMapSource::VLMModelPtrMapSource(OVModelPtrMap models, TemporaryDirectory config_dir)
     : m_models(std::move(models)),
-      m_config_dir(std::make_unique<TemporaryConfigDirectory>()) {}
+      m_config_dir(std::move(config_dir)) {}
 
-VLMInMemoryModelSource::~VLMInMemoryModelSource() = default;
-
-const std::filesystem::path& VLMInMemoryModelSource::get_config_dir() const {
-    return m_config_dir->path();
+const std::filesystem::path& VLMModelPtrMapSource::get_config_dir() const {
+    return m_config_dir.path();
 }
 
-bool VLMInMemoryModelSource::has_model(const std::string& name) const {
+bool VLMModelPtrMapSource::has_model(const std::string& name) const {
     return m_models.count(name) != 0;
 }
 
-std::shared_ptr<ov::Model> VLMInMemoryModelSource::read_model(const std::string& name, const ov::AnyMap&) const {
+std::shared_ptr<ov::Model> VLMModelPtrMapSource::read_model(const std::string& name, const ov::AnyMap&) const {
     // Callers may transform the returned model, so the shared in-memory model is cloned.
     const auto it = m_models.find(name);
     OPENVINO_ASSERT(it != m_models.end() && it->second, "VLM model '", name, "' is missing");
     return it->second->clone();
 }
 
-ov::CompiledModel VLMInMemoryModelSource::compile_model(const std::string& name,
-                                                        const std::string& device,
-                                                        const ov::AnyMap& properties) const {
+ov::CompiledModel VLMModelPtrMapSource::compile_model(const std::string& name,
+                                                      const std::string& device,
+                                                      const ov::AnyMap& properties) const {
     const auto it = m_models.find(name);
     OPENVINO_ASSERT(it != m_models.end() && it->second, "VLM model '", name, "' is missing");
     return utils::singleton_core().compile_model(it->second, device, properties);

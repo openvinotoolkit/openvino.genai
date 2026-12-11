@@ -116,7 +116,7 @@ ov::genai::GGUFTokenizerParameters combining_marks_config(const std::string& pre
 }
 
 struct TestVLMModels {
-    ov::genai::VLMModelMap models;
+    ov::genai::OVModelPtrMap models;
     ov::genai::VLMConfig config;
 
     std::shared_ptr<ov::Model> find(const std::string& name) const {
@@ -146,8 +146,9 @@ TestVLMModels gemma4_models() {
     return models;
 }
 
-std::unique_ptr<ov::genai::VLMInMemoryModelSource> make_vlm_source(const TestVLMModels& models) {
-    auto source = std::make_unique<ov::genai::VLMInMemoryModelSource>(models.models);
+std::unique_ptr<ov::genai::VLMModelPtrMapSource> make_vlm_source(const TestVLMModels& models) {
+    auto config_dir = ov::genai::TemporaryDirectory("openvino_genai_vlm_test_");
+    auto source = std::make_unique<ov::genai::VLMModelPtrMapSource>(models.models, std::move(config_dir));
     for (const char* name :
          {"config.json", "preprocessor_config.json", "video_preprocessor_config.json", "processor_config.json"})
         std::ofstream(source->get_config_dir() / name) << "{}";
@@ -829,7 +830,7 @@ TEST(GGUFMultimodal, ProjectorWidthsMustMatchLanguage) {
     };
     auto language = embedding(4);
     language->get_parameters()[0]->output(0).set_names({"inputs_embeds"});
-    VLMModelMap models;
+    OVModelPtrMap models;
     models["text_embeddings"] = embedding(4);
     models["vision_embeddings"] = embedding(4);
     EXPECT_NO_THROW(validate_gguf_multimodal_dimensions(language, models));
@@ -848,12 +849,13 @@ TEST(GGUFMultimodal, ProjectorWidthsMustMatchLanguage) {
     EXPECT_NO_THROW(validate_gguf_multimodal_dimensions(language, models));
 }
 
-TEST(VLMModelSource, InMemorySourceOwnsConfigDirectory) {
+TEST(VLMModelSource, ModelPtrMapSourceOwnsConfigDirectory) {
     using namespace ov::genai;
     std::filesystem::path config_dir;
     {
-        VLMInMemoryModelSource source({});
-        config_dir = source.get_config_dir();
+        TemporaryDirectory temporary_config_dir("openvino_genai_vlm_test_");
+        config_dir = temporary_config_dir.path();
+        VLMModelPtrMapSource source({}, std::move(temporary_config_dir));
         ASSERT_TRUE(std::filesystem::is_directory(config_dir));
         std::ofstream(config_dir / "config.json") << R"({"model_type": "gemma4", "hidden_size": 4})";
         EXPECT_EQ(utils::from_config_json_if_exists<VLMConfig>(config_dir, "config.json").hidden_size, 4);

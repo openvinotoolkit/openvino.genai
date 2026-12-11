@@ -15,7 +15,7 @@
 namespace ov::genai {
 struct GGUFMultimodalModels {
     std::shared_ptr<ov::Model> language;
-    std::unique_ptr<VLMInMemoryModelSource> source;
+    std::unique_ptr<VLMModelPtrMapSource> source;
     Tokenizer tokenizer;
     std::set<int64_t> stop_token_ids;
 
@@ -35,10 +35,10 @@ void map_gguf_image_token_for_embeddings(const std::shared_ptr<ov::Model>& model
 void extend_gguf_language_logits_for_token(const std::shared_ptr<ov::Model>& model, size_t token_id);
 
 bool is_supported_gguf_language_projector(const std::string& architecture,
-                                         const std::string& projector,
-                                         bool has_audio_projector);
+                                          const std::string& projector,
+                                          bool has_audio_projector);
 
-void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& language, const VLMModelMap& models);
+void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& language, const OVModelPtrMap& models);
 
 GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language, ov::AnyMap& properties);
 }  // namespace ov::genai

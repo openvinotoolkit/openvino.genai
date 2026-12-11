@@ -4,12 +4,14 @@
 #include "gguf_multimodal.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <fstream>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <sstream>
+#include <stdexcept>
 
 #include "gguf_frontend_extensions.hpp"
 #include "gguf_modeling.hpp"
@@ -173,8 +175,27 @@ public:
     std::vector<float> floats(const std::string& key) const {
         std::vector<float> values;
         std::istringstream stream(text(key));
-        for (std::string field; std::getline(stream, field, ',');)
-            values.push_back(std::stof(field));
+        for (std::string field; std::getline(stream, field, ',');) {
+            size_t parsed = 0;
+            float value = 0.0f;
+            try {
+                value = std::stof(field, &parsed);
+            } catch (const std::invalid_argument&) {
+                OPENVINO_THROW("GGUF mmproj metadata ", key, " must contain floats: ", field);
+            } catch (const std::out_of_range&) {
+                OPENVINO_THROW("GGUF mmproj metadata ", key, " float is out of range: ", field);
+            }
+            OPENVINO_ASSERT(std::all_of(field.begin() + parsed,
+                                        field.end(),
+                                        [](unsigned char ch) {
+                                            return std::isspace(ch);
+                                        }),
+                            "GGUF mmproj metadata ",
+                            key,
+                            " must contain floats: ",
+                            field);
+            values.push_back(value);
+        }
         return values;
     }
 
@@ -216,7 +237,7 @@ Configs gguf_configs(const std::string& architecture,
                      const std::string& projector,
                      const MmprojMetadata& meta,
                      const std::shared_ptr<ov::Model>& language,
-                     const VLMModelMap& vlm_models) {
+                     const OVModelPtrMap& vlm_models) {
     Configs c;
     c.config["hidden_size"] = language->input("inputs_embeds").get_partial_shape()[2].get_length();
     const auto patch = meta.integer("clip.vision.patch_size");
@@ -335,7 +356,7 @@ void validate_gguf_clip_language(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
-void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& language, const VLMModelMap& models) {
+void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& language, const OVModelPtrMap& models) {
     const auto& inputs_shape = language->input("inputs_embeds").get_partial_shape();
     OPENVINO_ASSERT(inputs_shape.rank().is_static() && inputs_shape.rank().get_length() == 3 &&
                         inputs_shape[2].is_static() && inputs_shape[2].get_length() > 0,
@@ -478,7 +499,7 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     auto encoders = gguf::adapt_to_genai(combined);
     combined.reset();
 
-    VLMModelMap vlm;
+    OVModelPtrMap vlm;
     for (auto& [name, model] : encoders) {
         if (name.rfind("vision_embeddings", 0) == 0)
             vlm[name] = std::move(model);
@@ -521,8 +542,10 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
         for (const auto& [name, model] : vlm)
             utils::save_openvino_model(model, mmproj + "." + name + ".xml", false);
     }
-    result.source = std::make_unique<VLMInMemoryModelSource>(std::move(vlm));
-    configs.write(result.source->get_config_dir());
+    vlm["language"] = std::move(result.language);
+    TemporaryDirectory config_dir("openvino_genai_vlm_");
+    configs.write(config_dir.path());
+    result.source = std::make_unique<VLMModelPtrMapSource>(std::move(vlm), std::move(config_dir));
     return result;
 }
 }  // namespace ov::genai

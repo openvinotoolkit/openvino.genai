@@ -372,8 +372,7 @@ public:
     }
 
     // TODO: Route directory and ModelsMap loading through this source-based backend selection path.
-    static std::shared_ptr<VLMBackend> create_from_models(const std::shared_ptr<ov::Model>& language_model,
-                                                          const VLMModelSource& source,
+    static std::shared_ptr<VLMBackend> create_vlm_backend(const VLMModelSource& model_source,
                                                           const Tokenizer& tokenizer,
                                                           const GenerationConfig& generation_config,
                                                           const std::string& device,
@@ -385,10 +384,12 @@ public:
         const auto& plugin_properties = scheduled.first;
         auto embedder_properties = forward_adapters_to_submodels(plugin_properties, std::nullopt);
         embedder_properties.erase(ov::genai::prompt_lookup.name());
-        auto embedder = std::make_shared<InputsEmbedder>(source, tokenizer, device, embedder_properties);
-        const auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
-        const auto paged = [&](const std::shared_ptr<ov::Model>& language) {
-            return std::make_shared<VLMContinuousBatchingAdapter>(language,
+        auto embedder = std::make_shared<InputsEmbedder>(model_source, tokenizer, device, embedder_properties);
+        const auto vlm_config =
+            utils::from_config_json_if_exists<VLMConfig>(model_source.get_config_dir(), "config.json");
+        const auto paged = [&]() {
+            const auto language_model = model_source.read_model("language");
+            return std::make_shared<VLMContinuousBatchingAdapter>(language_model,
                                                                   embedder,
                                                                   tokenizer,
                                                                   vlm_config,
@@ -398,18 +399,18 @@ public:
                                                                   generation_config);
         };
         if (utils::explicitly_requires_paged_attention(user_properties))
-            return paged(language_model);
+            return paged();
 #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
         if (attention_backend == PA_BACKEND) {
             // The paged attention conversion rewrites its model.
             try {
-                return paged(language_model->clone());
+                return paged();
             } catch (const ov::Exception& exception) {
                 utils::log_paged_attention_fallback(exception);
             }
         }
 #endif
-        return std::make_shared<VLMPipelineImpl>(language_model,
+        return std::make_shared<VLMPipelineImpl>(model_source.read_model("language"),
                                                  vlm_config,
                                                  embedder,
                                                  generation_config,
@@ -1334,8 +1335,7 @@ VLMPipeline::VLMPipeline(
         OPENVINO_ASSERT(device.find("NPU") == std::string::npos,
                         "GGUF VLMPipeline is currently supported on CPU and GPU devices only");
         const auto models = read_gguf_multimodal(models_dir, properties);
-        m_pimpl = VLMPipelineImpl::create_from_models(models.language,
-                                                      *models.source,
+        m_pimpl = VLMPipelineImpl::create_vlm_backend(*models.source,
                                                       models.tokenizer,
                                                       models.generation_config(),
                                                       device,

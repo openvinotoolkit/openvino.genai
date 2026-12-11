@@ -19,6 +19,7 @@ class ov::genai::VLMPipeline::VLMContinuousBatchingAdapter : public ov::genai::V
 public:
     ContinuousBatchingPipeline m_impl;
 
+    // TODO Consider moving to new ContinuousBatchingPipelineFactory
     VLMContinuousBatchingAdapter(const std::shared_ptr<ov::Model>& language_model,
                                  const std::shared_ptr<InputsEmbedder>& embedder,
                                  const Tokenizer& tokenizer,
