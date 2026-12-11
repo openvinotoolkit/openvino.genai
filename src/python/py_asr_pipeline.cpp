@@ -147,6 +147,12 @@ auto asr_generation_config_docstring = R"(
                             pre-configured ASRForcedAligner.
     :type word_timestamps: bool
 
+    :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                               metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                               divided by the number of generated tokens plus one. Not supported for non-Whisper
+                               models, beam search, stop_strings, ignore_eos, or NPU.
+    :type return_avg_logprob: bool
+
     :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                             Each pair represents (layer_index, head_index).
     :type alignment_heads: list[tuple[int, int]]
@@ -285,6 +291,7 @@ void init_asr_pipeline(py::module_& m) {
         .def_readwrite("task", &ASRGenerationConfig::task)
         .def_readwrite("return_timestamps", &ASRGenerationConfig::return_timestamps)
         .def_readwrite("word_timestamps", &ASRGenerationConfig::word_timestamps)
+        .def_readwrite("return_avg_logprob", &ASRGenerationConfig::return_avg_logprob)
         .def_readwrite("alignment_heads", &ASRGenerationConfig::alignment_heads)
         .def_readwrite("initial_prompt", &ASRGenerationConfig::initial_prompt)
         .def_readwrite("hotwords", &ASRGenerationConfig::hotwords)
