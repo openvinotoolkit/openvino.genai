@@ -150,8 +150,10 @@ bool is_skipped_on_decode(int32_t token_type) {
     return token_type == GGUF_TOKEN_CONTROL;
 }
 
+// No capture groups: SpecialTokensSplit falls back to the full match, and one group per token makes
+// PCRE2 matching very slow for vocabularies with thousands of special tokens.
 std::string quote_meta(const std::string& str) {
-    std::string result = "(";
+    std::string result;
     for (char c : str) {
         const auto byte = static_cast<unsigned char>(c);
         // Escaping UTF-8 bytes of non-ASCII characters would break the regex.
@@ -160,7 +162,6 @@ std::string quote_meta(const std::string& str) {
         }
         result += c;
     }
-    result += ")";
     return result;
 }
 
@@ -1225,6 +1226,10 @@ std::function<std::string(const std::string&)> gguf_chat_template_patcher(
     // Qwen3.5 templates test "enable_thinking is undefined"; reuse the Qwen3.5 VLM patch.
     if (const auto* pre = get_if_exist<std::string>(tokenizer_config, "pre"); pre && *pre == "qwen35") {
         return utils::patch_chat_template_undefined_tests;
+    }
+    // Gemma4 templates split string literals across lines; reuse the Gemma4 VLM patch.
+    if (const auto* model = get_if_exist<std::string>(tokenizer_config, "model"); model && *model == "gemma4") {
+        return utils::patch_chat_template_multiline_strings;
     }
     return {};
 }
