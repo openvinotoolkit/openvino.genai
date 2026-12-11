@@ -407,6 +407,74 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
     }
 }
 
+InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings,
+                               const Tokenizer& tokenizer,
+                               const std::string& device,
+                               const ov::AnyMap& properties) {
+    class TextInputsEmbedder : public IInputsEmbedder {
+    public:
+        TextInputsEmbedder(const Tokenizer& tokenizer, EmbeddingsModel::Ptr embedding)
+            : IInputsEmbedder(VLMConfig{}, tokenizer, std::move(embedding)) {}
+
+        std::vector<EncodedImage> encode_images(const std::vector<ov::Tensor>& images) override {
+            OPENVINO_ASSERT(images.empty(), "This text-only model does not accept images.");
+            return {};
+        }
+
+        ov::Tensor get_inputs_embeds(const std::string& prompt,
+                                     const std::vector<EncodedImage>& images,
+                                     VLMPerfMetrics& metrics,
+                                     bool,
+                                     const std::vector<size_t>&) override {
+            OPENVINO_ASSERT(images.empty(), "This text-only model does not accept images.");
+            auto ids = get_encoded_input_ids(prompt, metrics);
+            CircularBufferQueueElementGuard<EmbeddingsRequest> guard(m_embedding->get_request_queue().get());
+            auto embeddings = get_text_embedding(guard.get(), ids, metrics);
+            ov::Tensor copy(embeddings.get_element_type(), embeddings.get_shape());
+            embeddings.copy_to(copy);
+            return copy;
+        }
+
+        NormalizedPrompt normalize_prompt(const std::string& prompt,
+                                          size_t,
+                                          const std::vector<EncodedImage>& images) const override {
+            OPENVINO_ASSERT(images.empty(), "This text-only model does not accept images.");
+            return {prompt, {}, {}, {}};
+        }
+    };
+    class TextEmbeddingsSource : public VLMModelSource {
+    public:
+        explicit TextEmbeddingsSource(std::shared_ptr<ov::Model> model) : m_model(std::move(model)) {}
+
+        bool has_model(const std::string& name) const override {
+            return name == "text_embeddings";
+        }
+
+        std::shared_ptr<ov::Model> read_model(const std::string& name, const ov::AnyMap&) const override {
+            OPENVINO_ASSERT(has_model(name), "VLM model '", name, "' is missing");
+            // EmbeddingsModel merges its postprocessing into the returned model.
+            return m_model->clone();
+        }
+
+        ov::CompiledModel compile_model(const std::string& name,
+                                        const std::string& device,
+                                        const ov::AnyMap& properties) const override {
+            return utils::singleton_core().compile_model(read_model(name, {}), device, properties);
+        }
+
+        const std::filesystem::path& get_config_dir() const override {
+            return m_config_dir;
+        }
+
+    private:
+        std::shared_ptr<ov::Model> m_model;
+        std::filesystem::path m_config_dir;
+    };
+    m_impl = std::make_shared<TextInputsEmbedder>(
+        tokenizer,
+        EmbeddingsModel::create(TextEmbeddingsSource(text_embeddings), 1.0f, device, properties));
+}
+
 ov::Tensor InputsEmbedder::get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings, const std::vector<size_t>& image_sequence) {
     return m_impl->get_inputs_embeds(prompt, images, metrics, recalculate_merged_embeddings, image_sequence);
 }

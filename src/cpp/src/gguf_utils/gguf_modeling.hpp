@@ -13,8 +13,10 @@
 ///
 /// Returns the named models from ov::frontend::gguf::adapt_to_genai for a decoder GGUF.
 /// Extensions are registered with this frontend instance before loading the model.
+/// With include_mtp_draft, the result also holds "mtp_draft" and text-only embedding inputs.
 ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model_path,
-                                                        const ov::genai::ExtensionList& frontend_extensions);
+                                                        const ov::genai::ExtensionList& frontend_extensions,
+                                                        bool include_mtp_draft = false);
 
 /// \brief Convert a .gguf file into an ov::Model.
 ///
