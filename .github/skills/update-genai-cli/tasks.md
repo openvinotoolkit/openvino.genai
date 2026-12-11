@@ -50,7 +50,7 @@ The directory has a `model_index.json` with `_class_name`, a scheduler config, a
 | ------------- | --------- | ----------- |
 | `StableDiffusionPipeline`, `StableDiffusionXLPipeline`, `StableDiffusion3Pipeline`, `LatentConsistencyModelPipeline`, `FluxPipeline`, `FluxFillPipeline`, `Flux2KleinPipeline`, `QwenImagePipeline`, `QwenImage21Pipeline`, `ZImagePipeline` | Text2Image, Image2Image and Inpainting; each constructor accepts its own subset, and inpainting also `...InpaintPipeline` classes | `text_encoder` (and `_2`, `_3`), `transformer` or `unet`, `vae_encoder`, `vae_decoder` |
 | `LTXPipeline` | Text2VideoPipeline, Image2VideoPipeline | `text_encoder`, `transformer`, `vae_encoder`, `vae_decoder` |
-| `WanPipeline` (single transformer, e.g. Wan2.2 TI2V-5B) | Text2VideoPipeline | `text_encoder`, `tokenizer`, `transformer`, `vae_decoder` (`vae_encoder` for optimum-intel) |
+| `WanPipeline` (single transformer, e.g. Wan2.2 TI2V-5B) | Text2VideoPipeline | `text_encoder`, `transformer`, `vae_decoder`; `vae_encoder`|
 | `LTX2Pipeline` | Text2VideoPipeline | `text_encoder`, `connectors`, `transformer`, `vae_decoder`, `audio_vae_decoder`, `vocoder` |
 
 The pipeline accepts only the class names listed in its constructor: check `*_pipeline.cpp`. `FluxFillPipeline` loads in
