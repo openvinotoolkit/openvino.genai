@@ -2010,7 +2010,7 @@ class GenerationConfig:
             likelihood of the sequence (i.e. negative), length_penalty > 0.0 promotes longer sequences, while
             length_penalty < 0.0 encourages shorter sequences.
         num_return_sequences: the number of sequences to return for grouped beam search decoding.
-        no_repeat_ngram_size: if set to int > 0, all ngrams of that size can only occur once. Applied by beam search and by greedy and multinomial decoding, not by speculative or prompt lookup decoding.
+        no_repeat_ngram_size: if set to int > 0, all ngrams of that size can only occur once.
         stop_criteria:        controls the stopping condition for grouped beam search. It accepts the following values:
             "openvino_genai.StopCriteria.EARLY", where the generation stops as soon as there are `num_beams` complete candidates;
             "openvino_genai.StopCriteria.HEURISTIC" is applied and the generation stops when is it very unlikely to find better candidates;
@@ -3054,7 +3054,7 @@ class LLMPipeline:
                 likelihood of the sequence (i.e. negative), length_penalty > 0.0 promotes longer sequences, while
                 length_penalty < 0.0 encourages shorter sequences.
             num_return_sequences: the number of sequences to return for grouped beam search decoding.
-            no_repeat_ngram_size: if set to int > 0, all ngrams of that size can only occur once. Applied by beam search and by greedy and multinomial decoding, not by speculative or prompt lookup decoding.
+            no_repeat_ngram_size: if set to int > 0, all ngrams of that size can only occur once.
             stop_criteria:        controls the stopping condition for grouped beam search. It accepts the following values:
                 "openvino_genai.StopCriteria.EARLY", where the generation stops as soon as there are `num_beams` complete candidates;
                 "openvino_genai.StopCriteria.HEURISTIC" is applied and the generation stops when is it very unlikely to find better candidates;
@@ -3166,7 +3166,7 @@ class LLMPipeline:
                 likelihood of the sequence (i.e. negative), length_penalty > 0.0 promotes longer sequences, while
                 length_penalty < 0.0 encourages shorter sequences.
             num_return_sequences: the number of sequences to return for grouped beam search decoding.
-            no_repeat_ngram_size: if set to int > 0, all ngrams of that size can only occur once. Applied by beam search and by greedy and multinomial decoding, not by speculative or prompt lookup decoding.
+            no_repeat_ngram_size: if set to int > 0, all ngrams of that size can only occur once.
             stop_criteria:        controls the stopping condition for grouped beam search. It accepts the following values:
                 "openvino_genai.StopCriteria.EARLY", where the generation stops as soon as there are `num_beams` complete candidates;
                 "openvino_genai.StopCriteria.HEURISTIC" is applied and the generation stops when is it very unlikely to find better candidates;

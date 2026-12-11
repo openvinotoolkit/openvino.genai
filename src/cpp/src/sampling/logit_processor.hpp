@@ -18,7 +18,7 @@ protected:
 
     std::shared_ptr<std::map<int64_t, size_t>> m_unique_generated_token_ids = std::shared_ptr<std::map<int64_t, size_t>>(new std::map<int64_t, size_t>);
     std::shared_ptr<std::set<int64_t>> m_unique_prompt_token_ids = std::shared_ptr<std::set<int64_t>>(new std::set<int64_t>);
-    // Greedy and multinomial no_repeat_ngram_size; beam search applies its own
+    // Greedy and multinomial no_repeat_ngram_size, when the sampler enables it; beam search applies its own
     std::shared_ptr<LogitTransformers::NextTokensBanTransform> m_next_tokens_ban;
     size_t m_generated_tokens = 0;
 
@@ -30,7 +30,8 @@ public:
     LogitProcessor(const ov::genai::GenerationConfig& sampling_params,
                    const LogitTransformers::TokenIds& input_ids,
                    std::shared_ptr<ov::genai::StructuredOutputController> structured_output_controller = nullptr,
-                   const std::set<int64_t>& suppressed_token_ids = {}
+                   const std::set<int64_t>& suppressed_token_ids = {},
+                   bool greedy_no_repeat_ngram = false
     ) {
         for (const auto& input_id : input_ids) {
             m_unique_prompt_token_ids->insert(input_id);
@@ -48,7 +49,7 @@ public:
         }
 
         // After the snapshot above, so returned log-probabilities stay those of the raw model output
-        if (!sampling_params.is_beam_search() && sampling_params.no_repeat_ngram_size != 0 &&
+        if (greedy_no_repeat_ngram && !sampling_params.is_beam_search() && sampling_params.no_repeat_ngram_size != 0 &&
             sampling_params.no_repeat_ngram_size != std::numeric_limits<size_t>::max()) {
             m_next_tokens_ban = std::make_shared<LogitTransformers::NextTokensBanTransform>();
             m_logit_transformers.push_back(m_next_tokens_ban);

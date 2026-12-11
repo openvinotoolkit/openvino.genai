@@ -225,6 +225,10 @@ public:
      */
     void set_adapters(const std::optional<AdapterConfig>& adapters);
 
+    void set_greedy_no_repeat_ngram(bool enabled) override {
+        m_sampler->set_greedy_no_repeat_ngram(enabled);
+    }
+
     std::vector<SequenceGroup::Ptr> get_awaiting_requests();
 };
 } // namespace ov::genai

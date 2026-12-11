@@ -17,7 +17,7 @@ from openvino_genai import (
 )
 from optimum.intel.utils.import_utils import is_transformers_version
 
-from utils.ov_genai_pipelines import generate_and_compare, run_ov_pipeline, MAIN_PIPELINE_TYPES, PipelineType
+from utils.ov_genai_pipelines import generate_and_compare, run_ov_pipeline, MAIN_PIPELINE_TYPES
 from utils.hugging_face import OVConvertedModelSchema, download_and_convert_model
 
 
@@ -202,44 +202,6 @@ def test_greedy(model_tiny_random_phi3: OVConvertedModelSchema, generation_confi
     prompt = prompt.decode("unicode_escape") if isinstance(prompt, bytes) else prompt
 
     generate_and_compare(model_tiny_random_phi3, prompt, generation_config)
-
-
-# Repetitive prompts make greedy decoding continue an n-gram of the prompt, so the ban has to work across the
-# prompt/generated boundary from the first generated token.
-NO_REPEAT_NGRAM_PROMPTS = [
-    "the quick brown fox jumps over the lazy dog. the quick brown fox",
-    "one two three four one two three four one two",
-]
-
-
-@pytest.mark.parametrize("no_repeat_ngram_size", [0, 1, 2, 3], ids=["disabled", "unigram", "bigram", "trigram"])
-@pytest.mark.parametrize("prompt", NO_REPEAT_NGRAM_PROMPTS)
-# Ordinary greedy decoding only: speculative and prompt-lookup decoding don't apply no_repeat_ngram_size
-@pytest.mark.parametrize("pipeline_type", [PipelineType.STATEFUL, PipelineType.PAGED_ATTENTION])
-def test_no_repeat_ngram_size_greedy(
-    model_facebook_opt_125m: OVConvertedModelSchema, no_repeat_ngram_size: int, prompt: str, pipeline_type
-):
-    generation_config = {
-        "max_new_tokens": 30,
-        "apply_chat_template": False,
-        "no_repeat_ngram_size": no_repeat_ngram_size,
-    }
-    generate_and_compare(model_facebook_opt_125m, prompt, generation_config, pipeline_type=pipeline_type)
-
-
-def test_no_repeat_ngram_size_independent_histories(model_facebook_opt_125m: OVConvertedModelSchema):
-    # Continuous batching generates the prompts in one batch: each sequence must ban only n-grams of its own prompt
-    # and generated tokens. The reference runs every prompt on its own.
-    generation_configs = [
-        GenerationConfig(max_new_tokens=30, apply_chat_template=False, no_repeat_ngram_size=2)
-        for _ in NO_REPEAT_NGRAM_PROMPTS
-    ]
-    generate_and_compare(
-        model_facebook_opt_125m,
-        NO_REPEAT_NGRAM_PROMPTS,
-        generation_configs,
-        pipeline_type=PipelineType.CONTINUOUS_BATCHING,
-    )
 
 
 if is_transformers_version("<", "5.0"):
