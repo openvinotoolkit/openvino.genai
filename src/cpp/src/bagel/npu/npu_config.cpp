@@ -40,7 +40,11 @@ size_t pick_bucket(const std::vector<size_t>& buckets, size_t n) {
 }  // namespace
 
 ov::AnyMap compile_properties(const ov::AnyMap& properties) {
-    ov::AnyMap config{{"NPU_USE_NPUW", "YES"}, {"NPUW_BAGEL", "YES"}};
+    ov::AnyMap config{{"NPU_USE_NPUW", "YES"},
+                      {"NPUW_BAGEL", "YES"},
+                      // f16 RMSNorm overflows on the BAGEL residual stream (~1e4 outliers), which corrupts the KV
+                      // cache from the second layer on; the same default as VLMPipeline's BAGEL case.
+                      {"NPU_COMPILATION_MODE_PARAMS", "compute-layers-with-higher-precision=Power,ReduceMean"}};
     for (const auto& [key, value] : properties) {
         config[key] = value;
     }
