@@ -201,10 +201,11 @@ public:
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
         auto updated_properties = update_adapters_in_properties(properties, &FluxPipeline::derived_adapters);
-        m_clip_text_encoder->compile(text_encode_device, *updated_properties);
-        m_t5_text_encoder->compile(text_encode_device, *updated_properties);
-        m_vae->compile(vae_device, *updated_properties);
-        m_transformer->compile(denoise_device, *updated_properties);
+        const auto te_props = with_memory_pool_group(text_encode_device, *updated_properties);
+        m_clip_text_encoder->compile(text_encode_device, te_props);
+        m_t5_text_encoder->compile(text_encode_device, te_props);
+        m_vae->compile(vae_device, with_memory_pool_group(vae_device, *updated_properties));
+        m_transformer->compile(denoise_device, with_memory_pool_group(denoise_device, *updated_properties));
     }
 
     std::shared_ptr<DiffusionPipeline> clone() override {

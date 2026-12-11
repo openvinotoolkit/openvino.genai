@@ -3,22 +3,20 @@
 
 #pragma once
 
-#include <memory>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <tuple>
 
-#include "image_generation/schedulers/ischeduler.hpp"
-#include "image_generation/numpy_utils.hpp"
 #include "image_generation/image_processor.hpp"
-
-#include "openvino/genai/image_generation/generation_config.hpp"
-#include "openvino/genai/image_generation/autoencoder_kl.hpp"
-
+#include "image_generation/numpy_utils.hpp"
+#include "image_generation/schedulers/ischeduler.hpp"
+#include "json_utils.hpp"
 #include "lora/helper.hpp"
 #include "lora/names_mapping.hpp"
-
-#include "json_utils.hpp"
+#include "openvino/genai/image_generation/autoencoder_kl.hpp"
+#include "openvino/genai/image_generation/generation_config.hpp"
+#include "utils.hpp"
 namespace {
 
 using ov::genai::utils::get_class_name;
@@ -229,7 +227,12 @@ protected:
         return std::make_tuple(mask, masked_image_latent);
     }
 
+    ov::AnyMap with_memory_pool_group(const std::string& device, const ov::AnyMap& properties) const {
+        return utils::with_gpu_memory_pool_group(device, properties, m_gpu_memory_pool_group);
+    }
+
     PipelineType m_pipeline_type;
+    std::string m_gpu_memory_pool_group = utils::make_gpu_memory_pool_group_id("genai_diffusion");
     std::shared_ptr<IScheduler> m_scheduler;
     ImageGenerationConfig m_generation_config;
     float m_load_time_ms = 0.0f;

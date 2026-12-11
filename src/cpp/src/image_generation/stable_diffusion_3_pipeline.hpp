@@ -271,13 +271,14 @@ public:
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
 
-        m_clip_text_encoder_1->compile(text_encode_device, properties);
-        m_clip_text_encoder_2->compile(text_encode_device, properties);
+        const auto te_props = with_memory_pool_group(text_encode_device, properties);
+        m_clip_text_encoder_1->compile(text_encode_device, te_props);
+        m_clip_text_encoder_2->compile(text_encode_device, te_props);
         if (m_t5_text_encoder) {
-            m_t5_text_encoder->compile(text_encode_device, properties);
+            m_t5_text_encoder->compile(text_encode_device, te_props);
         }
-        m_transformer->compile(denoise_device, properties);
-        m_vae->compile(vae_device, properties);
+        m_transformer->compile(denoise_device, with_memory_pool_group(denoise_device, properties));
+        m_vae->compile(vae_device, with_memory_pool_group(vae_device, properties));
     }
 
     std::shared_ptr<DiffusionPipeline> clone() override {
