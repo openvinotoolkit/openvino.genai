@@ -174,6 +174,10 @@ public:
         return m_impl.get_tokenizer();
     }
 
+    void set_greedy_no_repeat_ngram(bool enabled) override {
+        m_impl.m_impl->set_greedy_no_repeat_ngram(enabled);
+    }
+
     void set_chat_template(const std::string& new_template) override {
         OPENVINO_THROW("Chat mode is not supported.");
     }
