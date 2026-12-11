@@ -1338,6 +1338,110 @@ def test_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type
     assert "Quilter" not in result.texts[0]
 
 
+NO_SPEECH_PROB_REFERENCE_CASES = {
+    "openai/whisper-tiny": (
+        True,
+        PipelineType.ASR,
+        {"initial_prompt": "Mr. Kwilter is known for his work.", "hotwords": "Kwilter, Quilter"},
+    ),
+    # With timestamps and no context, the start-of-transcript token is the only prompt token of an English-only model.
+    "distil-whisper/distil-small.en": (False, PipelineType.WHISPER, {"return_timestamps": True}),
+}
+
+
+def skip_if_device_unavailable(device: str):
+    if device.startswith("GPU") and not any(d.split(".")[0] == "GPU" for d in openvino.Core().available_devices):
+        pytest.skip("An Intel GPU is required")
+
+
+@pytest.mark.parametrize("device", ["CPU", "GPU"])
+@pytest.mark.parametrize("model_descr", get_whisper_models_list())
+def test_no_speech_prob_matches_reference(model_descr, device):
+    skip_if_device_unavailable(device)
+    long_form, pipeline_type, generate_kwargs = NO_SPEECH_PROB_REFERENCE_CASES[model_descr[0]]
+    audio = get_audio_dataset(long_form)[0]
+    _, path, hf_pipe, _ = read_asr_model(model_descr)
+    tokenizer, feature_extractor = hf_pipe.tokenizer, hf_pipe.feature_extractor
+    # The default inference precision is f16 or bf16 on some hosts, which is too coarse for the 1e-3 tolerance.
+    precision = {"INFERENCE_PRECISION_HINT": "f32"}
+    full_logits_model = OVModelForSpeechSeq2Seq.from_pretrained(
+        path, ov_config=precision, device=device, local_files_only=True
+    )
+    genai_pipe = get_pipeline_cls(pipeline_type)(path, device, **precision, ENABLE_MMAP=False)
+
+    # max_new_tokens=2 keeps windows 30 s apart and still runs one decoder step without the extra logits row.
+    result = genai_pipe.generate(audio, return_no_speech_prob=True, max_new_tokens=2, **generate_kwargs)
+    if pipeline_type == PipelineType.ASR:
+        no_speech_probs = [metadata["no_speech_probs"] for metadata in result.metadata]
+        default = genai_pipe.generate(audio, max_new_tokens=2, **generate_kwargs)
+        assert not default.metadata or "no_speech_probs" not in default.metadata[0]
+    else:
+        no_speech_probs = result.no_speech_probs
+
+    vocab = tokenizer.get_vocab()
+    no_speech_token_id = vocab["<|nospeech|>"] if "<|nospeech|>" in vocab else vocab["<|nocaptions|>"]
+    initial_prompt, hotwords = generate_kwargs.get("initial_prompt"), generate_kwargs.get("hotwords")
+    window_frames = feature_extractor.nb_max_frames
+    features = feature_extractor(audio, sampling_rate=16000, truncation=False, return_tensors="pt").input_features
+    expected = []
+    for offset in range(0, features.shape[-1], window_frames):
+        window = features[..., offset : offset + window_frames]
+        window = torch.nn.functional.pad(window, (0, window_frames - window.shape[-1]))
+        context = []
+        for text in (initial_prompt if offset == 0 else None, hotwords):
+            if text:
+                context += tokenizer.get_prompt_ids(text).tolist()[1:]
+        prompt = [vocab["<|startofprev|>"]] + context if context else []
+        decoder_input_ids = torch.tensor([prompt + [vocab["<|startoftranscript|>"]]])
+        logits = full_logits_model(input_features=window, decoder_input_ids=decoder_input_ids).logits
+        expected.append(torch.softmax(logits[0, -1].double(), dim=-1)[no_speech_token_id].item())
+
+    if long_form:
+        assert len(expected) > 1
+    assert len(no_speech_probs) == 1
+    assert no_speech_probs[0] == pytest.approx(expected, rel=1e-3)
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+@pytest.mark.parametrize(
+    "device,generate_kwargs",
+    [
+        pytest.param("CPU", {}, id="CPU-greedy"),
+        pytest.param(
+            "CPU",
+            {"num_beams": 2, "return_timestamps": True},
+            id="CPU-beam_search-timestamps",
+            marks=pytest.mark.xfail(
+                condition=(sys.platform == "darwin" and platform.machine() == "arm64"),
+                reason="CVS-201229: CPU MatMul failure on macOS arm64; failed inference corrupts the compiled decoder",
+                run=False,
+            ),
+        ),
+        pytest.param("GPU", {}, id="GPU-greedy"),
+        pytest.param("GPU", {"num_beams": 2, "return_timestamps": True}, id="GPU-beam_search-timestamps"),
+        pytest.param("HETERO:CPU", {}, id="HETERO:CPU-greedy"),
+    ],
+)
+def test_no_speech_prob_does_not_change_generation(model_descr, sample_from_dataset, generate_kwargs, device):
+    skip_if_device_unavailable(device)
+    genai_pipe = ov_genai.WhisperPipeline(read_asr_model(model_descr)[1], device, ENABLE_MMAP=False)
+
+    def output(result):
+        chunks = [(chunk.start_ts, chunk.end_ts, chunk.text) for chunk in result.chunks or []]
+        return result.texts, chunks, result.perf_metrics.get_num_generated_tokens()
+
+    disabled = genai_pipe.generate(sample_from_dataset, return_no_speech_prob=False, **generate_kwargs)
+    enabled = genai_pipe.generate(sample_from_dataset, return_no_speech_prob=True, **generate_kwargs)
+    default = genai_pipe.generate(sample_from_dataset, **generate_kwargs)
+
+    assert disabled.no_speech_probs is None
+    assert default.no_speech_probs is None
+    assert len(enabled.no_speech_probs) == 1
+    assert len(enabled.no_speech_probs[0]) >= 1
+    assert output(enabled) == output(disabled) == output(default)
+
+
 @pytest.mark.transformers_lower_v5(reason="CVS-185784")
 @pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)

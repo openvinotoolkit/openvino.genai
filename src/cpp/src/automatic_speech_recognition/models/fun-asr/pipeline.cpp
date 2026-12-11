@@ -148,6 +148,7 @@ void FunASR::validate_generation_config(const ASRGenerationConfig& config) const
 
     OPENVINO_ASSERT(!config.is_beam_search(), "Fun-ASR does not support beam search decoding");
     OPENVINO_ASSERT(!config.return_avg_logprob, "Fun-ASR does not support 'return_avg_logprob'");
+    OPENVINO_ASSERT(!config.return_no_speech_prob, "Fun-ASR does not support 'return_no_speech_prob'");
 }
 
 }  // namespace ov::genai

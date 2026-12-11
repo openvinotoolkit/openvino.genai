@@ -709,6 +709,41 @@ If a window ends with the end-of-transcript (EOT) token, the value is the mean l
     </TabItemCpp>
 </LanguageTabs>
 
+#### No-Speech Probability
+
+Set `return_no_speech_prob=True` to report the probability of Whisper’s no-speech token at the start-of-transcript position, before token suppression or timestamp rules. Reporting is disabled by default.
+
+Values follow processing-window order:
+- `WhisperPipeline`: `no_speech_probs[audio][window]`.
+- `ASRPipeline`: `metadata[audio]["no_speech_probs"][window]`.
+
+Whisper currently accepts one audio per call. Values are not mapped to timestamped `chunks`. They are not calibrated silence probabilities and do not change transcription or skip audio.
+
+Set the option in `generate()` or the generation config. It is not a constructor property. Requests for unsupported decoders, including the current NPU integration, or non-Whisper models raise an error.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = ov_genai.ASRPipeline(model_path, "CPU")
+
+        result = pipe.generate(raw_speech, return_no_speech_prob=True)
+        print(result.metadata[0]["no_speech_probs"])
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        int main() {
+            ov::genai::ASRPipeline pipe(model_path, "CPU");
+
+            auto result = pipe.generate(raw_speech, ov::genai::return_no_speech_prob(true));
+            for (float no_speech_prob : result.metadata->front().at("no_speech_probs").as<std::vector<float>>()) {
+                std::cout << no_speech_prob << "\n";
+            }
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
 #### Using Initial Prompts and Hotwords
 
 You can improve transcription quality and guide the model's output style by providing initial prompts or hotwords using the following parameters:
