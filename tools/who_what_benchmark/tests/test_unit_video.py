@@ -236,6 +236,7 @@ def test_video_evaluator_preserves_positional_args_and_legacy_callback(
     calls = []
 
     if include_images:
+
         def legacy_gen_video_fn(
             model,
             prompt,
@@ -254,6 +255,7 @@ def test_video_evaluator_preserves_positional_args_and_legacy_callback(
             calls.append((prompt, width, height))
             return []
     else:
+
         def legacy_gen_video_fn(
             model,
             prompt,
