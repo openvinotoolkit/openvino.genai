@@ -534,6 +534,69 @@ def load_audio_dataset(args):
     return {"prompts": ids, "audio": audios}
 
 
+def load_video_prompts(args, load_dataset_fn=None):
+    """Load prompts and metadata columns for text-to-video and image-to-video evaluation."""
+    import pandas as pd
+
+    if args.dataset is None:
+        return None
+
+    dataset_path = Path(args.dataset)
+    if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
+        base_dir = dataset_path.resolve().parent
+        df = pd.read_csv(dataset_path)
+        if "prompts" not in df.columns:
+            raise ValueError(
+                f"Local dataset CSV '{dataset_path}' must contain a 'prompts' column, got columns: {list(df.columns)}."
+            )
+
+        def _resolve_video_path(value):
+            if value is None or (isinstance(value, float) and pd.isna(value)):
+                return None
+            text = str(value).strip()
+            if text == "" or text.lower() == "none":
+                return None
+            path = Path(text)
+            if not path.is_absolute():
+                path = base_dir / path
+            return str(path)
+
+        prompts = list(df["prompts"])
+        if "videos" in df.columns:
+            videos = [_resolve_video_path(v) for v in df["videos"]]
+        else:
+            videos = [None] * len(prompts)
+
+        if "negative_prompt" in df.columns:
+            df["negative_prompt"] = df["negative_prompt"].fillna("")
+        # Image paths stay unresolved: Image2VideoEvaluator resolves them against --image-dir
+        data = df.to_dict(orient="list")
+        data["prompt"] = data.pop("prompts")
+        data["videos"] = videos
+        return data
+
+    dataset_split = args.split if args.split is not None else "validation"
+    path, separator, name = args.dataset.partition(",")
+    candidate_path = Path(path).expanduser()
+    is_json_dataset_file = path.lower().endswith((".json", ".jsonl"))
+    looks_like_local_path = (
+        candidate_path.is_absolute() or path.startswith(("./", "../", "~/")) or candidate_path.exists()
+    )
+    if is_json_dataset_file and looks_like_local_path:
+        raise ValueError(
+            "--dataset points to a local .json/.jsonl file, which is supported only for "
+            "--model-type text-agent or --model-type visual-text-agent. "
+            "For non-agent model types, pass a Hugging Face dataset id/path[,name] instead."
+        )
+    if not separator:
+        name = None
+    loader = load_dataset_fn or datasets.load_dataset
+    data = loader(path=path, name=name, split=dataset_split)
+    res = data.to_dict()
+    res["prompt"] = res.pop(args.dataset_field)
+    return res
+
+
 def read_model_json(model_id, filename):
     model_path = Path(model_id)
     if model_path.is_dir():
