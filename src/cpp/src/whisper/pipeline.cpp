@@ -88,7 +88,11 @@ public:
                 core.read_model(models_path / "openvino_encoder_model.xml", {}, std::as_const(properties_copy));
             // NB: only batch_size == 1 is supported now for NPU
             reshape_to_static_encoder(encoder_model, 1, m_feature_extractor.feature_size);
-            compiled_model = core.compile_model(encoder_model, "NPU", properties_copy);
+            // NB: BLOB_PATH and EXPORT_BLOB are handled for the decoder only (see compile_decoder_for_npu)
+            auto encoder_properties = properties_copy;
+            encoder_properties.erase("BLOB_PATH");
+            encoder_properties.erase("EXPORT_BLOB");
+            compiled_model = core.compile_model(encoder_model, "NPU", encoder_properties);
 
             // WA: Push eos_token to NPUW to stop infer() if KVcache is full
             auto eos_token = m_generation_config.eos_token_id == -1 ? m_tokenizer.get_eos_token_id()

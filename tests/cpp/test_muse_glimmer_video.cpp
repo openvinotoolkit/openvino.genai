@@ -20,7 +20,8 @@ namespace {
 
 class ConfigEncoder : public ov::genai::VisionEncoder {
 public:
-    explicit ConfigEncoder(const std::filesystem::path& directory) : VisionEncoder(directory, ConfigOnlyTag{}) {}
+    explicit ConfigEncoder(const std::filesystem::path& directory)
+        : VisionEncoder(ov::genai::VLMDirectoryModelSource{directory}, ConfigOnlyTag{}) {}
 
     ov::genai::EncodedImage encode(const ov::Tensor&, const ov::AnyMap&) override {
         return {};
@@ -104,9 +105,8 @@ protected:
         ov::genai::VLMConfig config;
         config.model_type = ov::genai::VLMModelType::MUSE_GLIMMER;
         return std::make_unique<ov::genai::InputsEmbedderMuseGlimmer>(config,
-                                                                      models,
+                                                                      ov::genai::VLMModelsMapSource{models, config_dir},
                                                                       ov::genai::Tokenizer{},
-                                                                      config_dir,
                                                                       "CPU",
                                                                       ov::AnyMap{});
     }
