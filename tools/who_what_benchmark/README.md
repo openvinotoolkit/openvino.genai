@@ -396,6 +396,25 @@ wwb --target-model ov_Kokoro-82M --gt-data kokoro_test/gt.csv --model-type speec
 
 For Kokoro, `--speech-voice` is optional. If not specified, it will default to `"af_heart"`. For *optimum* and *genai* modes, you can alternatively use `--speaker_embeddings <model>/voices/<voice>.bin`.
 
+#### Kokoro with Chinese or Japanese
+
+GenAI serves Kokoro `zh` and `ja` with `input_type="phonemes"`, so WWB runs the G2P with
+[misaki](https://github.com/hexgrad/misaki). `--speech-language zh` (or `ja`) defaults to voice `zf_xiaobei`
+(`jf_alpha`) and whisper `base`; the content score is a character error rate.
+
+```sh
+pip install "misaki[zh]" opencc                # Chinese front end; for Japanese: pip install misaki pyopenjtalk-plus
+
+wwb --base-model hexgrad/Kokoro-82M --gt-data kokoro_zh/gt.csv --model-type speech-generation --hf --speech-language zh
+wwb --target-model ov_Kokoro-82M --gt-data kokoro_zh/gt.csv --model-type speech-generation --genai \
+    --output kokoro_zh/genai --speech-language zh
+```
+
+Notes:
+* For `zh` both arms use the same misaki path and Chinese transcripts are folded to Simplified (OpenCC) before scoring.
+  For `ja`, the `--hf` arm uses Kokoro's cutlet backend (needs `unidic-lite`) and WWB uses misaki's pyopenjtalk backend.
+* Keep Latin words out of `zh` and `ja` prompts: GenAI rejects symbols outside the model vocabulary.
+
 #### Qwen3 TTS
 
 Before exporting models, install extra dependencies:

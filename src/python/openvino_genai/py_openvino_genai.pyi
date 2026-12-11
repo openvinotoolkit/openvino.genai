@@ -5065,6 +5065,11 @@ class SpeechGenerationConfig(GenerationConfig):
         :param max_phoneme_length: maximum phoneme chunk length for Kokoro preprocessing.
         :type max_phoneme_length: int
     
+        :param input_type: Kokoro input form: "text" (default, GenAI runs the G2P selected by `language`) or
+                          "phonemes" (input is already in the model's phoneme alphabet; G2P is skipped).
+                          Required for `zh` and `ja`. TTS models other than Kokoro accept only "text".
+        :type input_type: str
+    
         :param phonemize_fallback_model_dir: Optional OpenVINO fallback phonemizer model directory.
                                              This applies only to fallback during phonemize / G2P
                                              (graphemes to phonemes), before acoustic model inference.
@@ -5115,6 +5120,7 @@ class SpeechGenerationConfig(GenerationConfig):
         :type ref_codec_ids: openvino.Tensor
     
     """
+    input_type: str
     instruct: str
     language: str
     non_streaming_mode: bool
@@ -6187,6 +6193,11 @@ class Text2SpeechPipeline:
             :param max_phoneme_length: maximum phoneme chunk length for Kokoro preprocessing.
             :type max_phoneme_length: int
         
+            :param input_type: Kokoro input form: "text" (default, GenAI runs the G2P selected by `language`) or
+                              "phonemes" (input is already in the model's phoneme alphabet; G2P is skipped).
+                              Required for `zh` and `ja`. TTS models other than Kokoro accept only "text".
+            :type input_type: str
+        
             :param phonemize_fallback_model_dir: Optional OpenVINO fallback phonemizer model directory.
                                                  This applies only to fallback during phonemize / G2P
                                                  (graphemes to phonemes), before acoustic model inference.
@@ -6290,6 +6301,11 @@ class Text2SpeechPipeline:
         
             :param max_phoneme_length: maximum phoneme chunk length for Kokoro preprocessing.
             :type max_phoneme_length: int
+        
+            :param input_type: Kokoro input form: "text" (default, GenAI runs the G2P selected by `language`) or
+                              "phonemes" (input is already in the model's phoneme alphabet; G2P is skipped).
+                              Required for `zh` and `ja`. TTS models other than Kokoro accept only "text".
+            :type input_type: str
         
             :param phonemize_fallback_model_dir: Optional OpenVINO fallback phonemizer model directory.
                                                  This applies only to fallback during phonemize / G2P

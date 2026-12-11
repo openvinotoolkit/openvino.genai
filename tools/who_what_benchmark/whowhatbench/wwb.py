@@ -470,7 +470,8 @@ def parse_args():
         type=str,
         default="",
         help="Speech-generation language. For Qwen3 this can be values such as English, Chinese, or Auto. "
-        "For Kokoro this can be values such as en-us, en-gb, es, fr-fr, hi, it, pt-br, ja, or zh."
+        "For Kokoro this can be values such as en-us, en-gb, es, fr-fr, hi, it, pt-br, ja, or zh "
+        "(zh and ja are phonemized with misaki, see the README). "
         "For speech-recognition: the language forced during transcription, in the form the model expects. "
         "FunASR takes a code such as 'en', 'zh' or 'ja' and defaults to 'en'; Whisper takes a code such as 'en' "
         "and detects the language from the audio when unset; audio VLMs take a name such as "
@@ -482,7 +483,8 @@ def parse_args():
         default="",
         help="Speech-generation voice name (for example, af_heart for Kokoro or Ethan for Qwen3-Omni). \n"
         "For SpeechT5, please use --speaker_embeddings parameter to specify the voice. "
-        "If omitted, WWB uses the model-specific default speaker/voice.",
+        "If omitted, WWB uses the model-specific default speaker/voice (for Kokoro: af_heart, "
+        "zf_xiaobei for zh, jf_alpha for ja).",
     )
     parser.add_argument(
         "--speech-instruct",
@@ -505,8 +507,10 @@ def parse_args():
     parser.add_argument(
         "--tts-eval-whisper-model",
         type=str,
-        default="base.en",
-        help="whisper model name for TTS similarity content scoring.",
+        default=None,
+        help="whisper model name for TTS similarity content scoring. "
+        "Defaults to `base` for zh and ja (their content score is a character error rate, and an English-only "
+        "model cannot transcribe them) and to `base.en` otherwise.",
     )
     parser.add_argument(
         "--vocoder_path",
