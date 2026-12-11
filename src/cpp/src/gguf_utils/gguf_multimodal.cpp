@@ -267,6 +267,8 @@ Configs gguf_configs(const std::string& architecture,
     if (architecture == "gemma3") {
         const auto size = meta.integer("clip.vision.image_size");
         c.config["model_type"] = "gemma3";
+        if (utils::has_input(language, "token_type_ids"))
+            c.config["text_config"]["use_bidirectional_attention"] = "vision";
         c.image["size"] = {{"height", size}, {"width", size}};
         c.video = c.image;
         return c;

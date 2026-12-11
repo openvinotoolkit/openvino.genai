@@ -383,13 +383,20 @@ public:
             utils::from_config_json_if_exists<VLMConfig>(model_source.get_config_dir(), "config.json");
         const bool bidirectional_image_attention = vlm_config.use_bidirectional_attention == "vision";
         const auto requested_scheduler = user_properties.find(ov::genai::scheduler_config.name());
-        OPENVINO_ASSERT(!bidirectional_image_attention || requested_scheduler == user_properties.end() ||
-                            !requested_scheduler->second.as<SchedulerConfig>().enable_prefix_caching,
-                        "Prefix caching is not supported for VLMs with bidirectional image attention; "
-                        "set scheduler_config.enable_prefix_caching to false");
+        if (bidirectional_image_attention && requested_scheduler != user_properties.end()) {
+            const auto& scheduler_config = requested_scheduler->second.as<SchedulerConfig>();
+            OPENVINO_ASSERT(!scheduler_config.enable_prefix_caching,
+                            "Prefix caching is not supported for VLMs with bidirectional image attention; "
+                            "set scheduler_config.enable_prefix_caching to false");
+            OPENVINO_ASSERT(!scheduler_config.dynamic_split_fuse,
+                            "Chunked prefill is not supported for VLMs with bidirectional image attention; "
+                            "set scheduler_config.dynamic_split_fuse to false");
+        }
         auto default_scheduler = utils::get_latency_oriented_scheduler_config();
-        if (bidirectional_image_attention)
+        if (bidirectional_image_attention) {
             default_scheduler.enable_prefix_caching = false;
+            default_scheduler.dynamic_split_fuse = false;
+        }
         const auto scheduled = utils::extract_scheduler_config(properties, default_scheduler);
         const auto& plugin_properties = scheduled.first;
         auto embedder_properties = forward_adapters_to_submodels(plugin_properties, std::nullopt);
