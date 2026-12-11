@@ -370,6 +370,11 @@ def analyze_args(args):
         cb_config = get_config(args.cb_config)
     model_args["cb_config"] = cb_config
     model_args['draft_model'] = args.draft_model
+    if args.draft_model and (model_framework == "pt" or optimum):
+        raise RuntimeError(
+            "Speculative decoding (--draft_model) is supported only with OpenVINO GenAI, "
+            "it can not be used with Optimum Intel (--optimum, --from_onnx) or PyTorch (-f pt, --torch_compile_backend)"
+        )
     model_args['draft_device'] = args.draft_device
     model_args["draft_ov_config"] = {}
     if args.draft_ov_config is not None:

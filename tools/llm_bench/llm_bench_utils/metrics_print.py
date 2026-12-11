@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import logging as log
 import sys
-from llm_bench_utils.gen_output_data import get_end_to_end_token_throughput
+from llm_bench_utils.gen_output_data import SD_MODELS, get_end_to_end_token_throughput, get_sd_throughput
 
 MAX_INPUT_TXT_IN_LOG = 1024
 
@@ -165,9 +165,9 @@ def print_sd_per_model_metrics(prefix, model_name, model_metric):
     log.info(
         f"{prefix} Speculative decoding {model_name}: "
         f"generate duration: {model_metric['generate_duration']:.2f} ms, "
-        f"TTFT: {format_value('ttft', 'ms')}, "
-        f"TTST: {format_value('ttst', 'ms')}, "
-        f"TPOT: {format_value('tpot', 'ms/token')}, "
+        f"First token latency: {format_value('ttft', 'ms')}, "
+        f"second token latency: {format_value('ttst', 'ms')}, "
+        f"other token latency: {format_value('tpot', 'ms/token')}, "
         f"first infer latency: {format_value('first_infer_latency', 'ms')}, "
         f"other infers latency: {format_value('other_infers_avg_latency', 'ms/infer')}, "
         f"throughput: {format_value('throughput', 'tokens/s')}, "
@@ -458,6 +458,34 @@ def output_avg_statis_tokens(
             end_to_end_token_throughput = get_end_to_end_token_throughput(input_iter_data_list)
             if end_to_end_token_throughput is not None:
                 inputs_dict[iter_idx] += f", End-to-end token throughput: {end_to_end_token_throughput:.2f} tokens/s"
+            inputs_dict[iter_idx] += get_sd_average_str(prefix, input_iter_data_list)
+
+
+def get_sd_average_str(prefix, iter_data_list):
+    sd_iter_data_list = [data for data in iter_data_list if "sd_accepted_tokens" in data]
+    if len(sd_iter_data_list) == 0:
+        return ""
+
+    def average(key):
+        values = [data[key] for data in sd_iter_data_list if data.get(key, "") != ""]
+        return sum(values) / len(values) if len(values) > 0 else None
+
+    def format_value(value, unit):
+        return "NA" if value is None else f"{value:.2f}{unit}"
+
+    sd_str = (
+        f"\n{prefix} Speculative decoding: acceptance rate: {format_value(average('sd_acceptance_rate'), '%')}, "
+        f"miss rate: {format_value(average('sd_miss_rate'), '%')}"
+    )
+    for model in SD_MODELS:
+        other_tokens_latency = average(f"sd_{model}_other_tokens_avg_latency")
+        sd_str += (
+            f"\n{prefix} Speculative decoding {model} model: "
+            f"1st token latency: {format_value(average(f'sd_{model}_first_token_latency'), ' ms')}, "
+            f"2nd token latency: {format_value(other_tokens_latency, ' ms/token')}, "
+            f"2nd tokens throughput: {format_value(get_sd_throughput(other_tokens_latency), ' tokens/s')}"
+        )
+    return sd_str
 
 
 def print_average(
