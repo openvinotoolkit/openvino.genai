@@ -683,4 +683,11 @@ std::pair<std::string, std::vector<size_t>> InputsEmbedder::IInputsEmbedder::nor
     return normalize_media_tags(prompt, native_tag, automatic_tag, base_idx, n_visions, modality_type);
 }
 
+NormalizedPrompt normalize_text_only_prompt(const std::string& prompt) {
+    // A request that carries no media cannot resolve any media marker, so every marker --
+    // model-native or universal -- is literal user text. This lets prompts quote source code,
+    // docs or tool output that contains them (#5179).
+    return {prompt, {}, {}, {}};
+}
+
 } // namespace ov::genai

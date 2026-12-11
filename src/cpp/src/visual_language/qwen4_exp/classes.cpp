@@ -228,6 +228,19 @@ std::pair<ov::Tensor, int64_t> InputsEmbedderQwen4_Exp::create_position_ids(
     OPENVINO_ASSERT(sequence_length > 0, "Qwen4Exp prompt must contain at least one token.");
     const size_t merge_size = m_vision_encoder->get_processor_config().merge_size;
     OPENVINO_ASSERT(merge_size > 0, "Qwen4Exp spatial merge size must be positive.");
+    // A text-only prompt cannot consume a vision grid: media pad tokens in it are literal user text
+    // (source code, docs, tool output). Lay the whole prompt out as plain 1D positions on every axis
+    // instead of indexing an empty images/videos sequence.
+    if (images_sequence.empty() && videos_sequence.empty()) {
+        ov::Tensor position_ids(ov::element::i64, {4, 1, sequence_length});
+        int64_t* positions = position_ids.data<int64_t>();
+        for (size_t axis = 0; axis < 4; ++axis) {
+            std::iota(positions + axis * sequence_length,
+                      positions + (axis + 1) * sequence_length,
+                      int64_t{0});
+        }
+        return {position_ids, 0};
+    }
     const int64_t image_token_id = m_vision_token_ids.at("image_pad");
     const int64_t video_token_id = m_vision_token_ids.at("video_pad");
     const int64_t* tokens = input_ids_tensor.data<const int64_t>();

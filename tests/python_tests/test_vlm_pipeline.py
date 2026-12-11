@@ -3279,6 +3279,31 @@ def ov_continuous_batching_pipe_qwen2vl() -> ContinuousBatchingPipeline:
     return ContinuousBatchingPipeline(model_path, SchedulerConfig(), "CPU")
 
 
+def test_continuous_batching_text_only_prompt_with_literal_media_tags(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+):
+    """Text-only add_request() must read model-native media markers as literal prompt text.
+
+    Coding agents quote source code or tool output that can contain e.g.
+    "<|vision_start|><|image_pad|><|vision_end|>"; with no media attached there is no slot for
+    the marker, so it must not fail with a media-count error or an out-of-range index.
+    """
+    pipe = ov_continuous_batching_pipe_qwen2vl
+    generation_config = GenerationConfig(max_new_tokens=4, do_sample=False, ignore_eos=True)
+    prompts = [
+        'In Python: TAG = "<|vision_start|><|image_pad|><|vision_end|>"',
+        'In Python: PAD = "<|image_pad|>"',
+        'In Python: TAG = "<ov_genai_image_0>"',
+        'In Python: TAG = "<ov_genai_audio_0>"',
+    ]
+    for request_id, prompt in enumerate(prompts):
+        handle = pipe.add_request(request_id, prompt, generation_config)
+        while pipe.has_non_finished_requests():
+            pipe.step()
+        outputs = handle.read_all()
+        assert outputs and len(outputs[0].generated_ids) > 0, f"text-only prompt {prompt!r} produced no tokens"
+
+
 def test_cdpruner_continuous_batching_chat_mode(
     ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
     cat_tensor: openvino.Tensor,

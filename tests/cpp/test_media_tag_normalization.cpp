@@ -8,6 +8,7 @@
 
 using ov::genai::ModalityType;
 using ov::genai::normalize_media_tags;
+using ov::genai::normalize_text_only_prompt;
 using ov::genai::vlm_utils::rebase_media_sequence;
 
 namespace {
@@ -137,6 +138,53 @@ TEST(MediaTagNormalization, ErrorMessagesNameAllThreeModalities) {
         FAIL() << "expected a throw";
     } catch (const ov::Exception& e) {
         EXPECT_NE(std::string(e.what()).find("native media tags"), std::string::npos) << e.what();
+    }
+}
+
+// ------------------------------------------------- text-only requests must not fail on markers
+
+// Prompts can quote source code, docs or tool output containing model-native media markers. A
+// text-only request has no attachment slots, so the markers must stay literal rather than fail.
+TEST(MediaTagNormalization, TextOnlyKeepsNativeImageTagLiteral) {
+    const std::string img = "<|vision_start|><|image_pad|><|vision_end|>";
+    const std::string prompt = "In Python: TAG = \"" + img + "\"";
+    const auto normalized = normalize_text_only_prompt(prompt);
+    EXPECT_EQ(normalized.unified_prompt, prompt);
+    EXPECT_TRUE(normalized.images_sequence.empty());
+    EXPECT_TRUE(normalized.videos_sequence.empty());
+    EXPECT_TRUE(normalized.audios_sequence.empty());
+}
+
+TEST(MediaTagNormalization, TextOnlyKeepsNativeVideoTagLiteral) {
+    const std::string vid = "<|vision_start|><|video_pad|><|vision_end|>";
+    const auto normalized = normalize_text_only_prompt(vid);
+    EXPECT_EQ(normalized.unified_prompt, vid);
+    EXPECT_TRUE(normalized.videos_sequence.empty());
+}
+
+TEST(MediaTagNormalization, TextOnlyKeepsBarePadTokensLiteral) {
+    const std::string prompt = "PAD = \"<|image_pad|>\", VIDEO = \"<|video_pad|>\"";
+    const auto normalized = normalize_text_only_prompt(prompt);
+    EXPECT_EQ(normalized.unified_prompt, prompt);
+    EXPECT_TRUE(normalized.images_sequence.empty());
+    EXPECT_TRUE(normalized.videos_sequence.empty());
+}
+
+TEST(MediaTagNormalization, TextOnlyLeavesPlainPromptAlone) {
+    const auto normalized = normalize_text_only_prompt("Describe");
+    EXPECT_EQ(normalized.unified_prompt, "Describe");
+    EXPECT_TRUE(normalized.images_sequence.empty());
+}
+
+// A request that cannot carry media has no attachment slot for any marker, so universal tags are
+// literal text too: prompts can quote source code or docs that mention <ov_genai_image_0>.
+TEST(MediaTagNormalization, TextOnlyKeepsUniversalTagsLiteral) {
+    for (const std::string& prompt : {"<ov_genai_image_0>", "<ov_genai_video_3>", "<ov_genai_audio_0>"}) {
+        const auto normalized = normalize_text_only_prompt(prompt);
+        EXPECT_EQ(normalized.unified_prompt, prompt);
+        EXPECT_TRUE(normalized.images_sequence.empty());
+        EXPECT_TRUE(normalized.videos_sequence.empty());
+        EXPECT_TRUE(normalized.audios_sequence.empty());
     }
 }
 
