@@ -155,29 +155,15 @@ std::unique_ptr<AudioEncoderGemma4> create_audio_encoder(const std::shared_ptr<o
 
 }  // namespace
 
-std::unique_ptr<AudioEncoderGemma4> AudioEncoderGemma4::create(const std::filesystem::path& model_dir,
+std::unique_ptr<AudioEncoderGemma4> AudioEncoderGemma4::create(const VLMModelSource& source,
                                                                VLMModelType model_type,
                                                                const std::string& device,
                                                                const ov::AnyMap& properties) {
-    const std::filesystem::path model_path = model_dir / "openvino_audio_embeddings_model.xml";
-    if (!std::filesystem::exists(model_path)) {
+    if (!source.has_model("audio_embeddings")) {
         return nullptr;
     }
-    const std::shared_ptr<ov::Model> model = utils::singleton_core().read_model(model_path);
-    return create_audio_encoder(model, model_type, model_dir, device, properties);
-}
-
-std::unique_ptr<AudioEncoderGemma4> AudioEncoderGemma4::create(const ModelsMap& models_map,
-                                                               VLMModelType model_type,
-                                                               const std::filesystem::path& config_dir_path,
-                                                               const std::string& device,
-                                                               const ov::AnyMap& properties) {
-    if (!models_map.count("audio_embeddings")) {
-        return nullptr;
-    }
-    const auto& [model, weights] = utils::get_model_weights_pair(models_map, "audio_embeddings");
-    const std::shared_ptr<ov::Model> audio_model = utils::singleton_core().read_model(model, weights);
-    return create_audio_encoder(audio_model, model_type, config_dir_path, device, properties);
+    const std::shared_ptr<ov::Model> model = source.read_model("audio_embeddings");
+    return create_audio_encoder(model, model_type, source.get_config_dir(), device, properties);
 }
 
 }  // namespace ov::genai

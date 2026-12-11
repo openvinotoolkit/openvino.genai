@@ -96,8 +96,7 @@ jobs:
       with:
         platform: windows
         commit_packages_to_provide: wheels,openvino_node_npm_package.zip
-        # TODO: unpin after CVS-201315 (extra output tensor names regression) is resolved
-        revision: 04e92b3839a087d25153096d694c0a0fa36eb563
+        revision: latest_available_commit
         # Set specific revision and uncomment to use OV from its PR build:
         # branch_name: master
         # event_name: pull_request
@@ -786,7 +785,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-    runs-on: aks-win-16-cores-32gb-test
+    runs-on: ${{ matrix.test.runner || 'aks-win-8-cores-16gb-test' }}
     env:
       INSTALL_DIR: ${{ github.workspace }}/install
       SRC_DIR: ${{ github.workspace }}/src
@@ -861,7 +860,7 @@ jobs:
       - name: Install Misaki parity dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest kokoro==0.9.4
+          python -m pip install pytest -r "${{ env.SRC_DIR }}/tests/python_tests/deps/kokoro/requirements.txt"
 
       - name: Build and run Misaki parity tests
         working-directory: ${{ env.SRC_DIR }}
@@ -885,7 +884,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-    runs-on: ${{ matrix.test.runner }}
+    runs-on: ${{ matrix.test.runner || 'aks-win-8-cores-16gb-test' }}
     env:
       INSTALL_DIR: ${{ github.workspace }}/install
       SRC_DIR: ${{ github.workspace }}/src
