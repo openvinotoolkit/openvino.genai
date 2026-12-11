@@ -22,6 +22,7 @@ std::pair<int64_t, int64_t> get_compression_ratio(const std::filesystem::path& c
     nlohmann::json data = nlohmann::json::parse(file);
 
     std::vector<bool> spatio_temporal_scaling{true, true, true, false};
+    // Match Diffusers VAE defaults when the corresponding config keys are absent
     int64_t patch_size = 4;
     int64_t patch_size_t = 1;
     int64_t spatial_compression_ratio = 0;
