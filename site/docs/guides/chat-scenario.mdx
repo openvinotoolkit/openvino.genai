@@ -112,10 +112,25 @@ A simple chat example (with grouped beam search decoding):
             output: process.stdout,
         });
 
-        console.log('question:');
-        rl.on('line', async (prompt) => {
+        promptUser();
+
+        // Function to prompt the user for input
+        function promptUser() {
+            rl.question('question:\n', handleInput);
+        }
+
+        // Function to handle user input
+        async function handleInput(input) {
+            input = input.trim();
+
+            // Check for exit command
+            if (!input) {
+                rl.close();
+                process.exit(0);
+            }
+
             // highlight-next-line
-            chatHistory.push({ role: 'user', content: prompt });
+            chatHistory.push({ role: "user", content: input });
             // highlight-next-line
             const decodedResults = await pipe.generate(chatHistory, config);
             // Add assistant's response to chat history
@@ -124,12 +139,10 @@ A simple chat example (with grouped beam search decoding):
 
             console.log('answer:');
             console.log(decodedResults.toString());
-            console.log('\n----------\nquestion:');
-        });
+            console.log('\n----------');
 
-        rl.on('close', async () => {
-            process.exit(0);
-        });
+            if (!rl.closed) promptUser();
+        }
         ```
     </TabItemJS>
 </LanguageTabs>
