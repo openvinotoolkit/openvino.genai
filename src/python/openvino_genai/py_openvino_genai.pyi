@@ -151,6 +151,12 @@ class ASRGenerationConfig(GenerationConfig):
                                 pre-configured ASRForcedAligner.
         :type word_timestamps: bool
     
+        :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                                   metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                                   divided by the number of generated tokens plus one. Not supported for non-Whisper
+                                   models, beam search, stop_strings, ignore_eos, or NPU.
+        :type return_avg_logprob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                 Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
@@ -198,6 +204,7 @@ class ASRGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_avg_logprob: bool
     return_timestamps: bool
     task: str | None
     use_itn: bool
@@ -328,6 +335,10 @@ class ASRPipeline:
                     chunk_length_s (int): Maximum length in seconds of an audio chunk processed by one inference.
                         Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
                         By default CPU and GPU do not split audio and NPU uses 30 seconds.
+                    mask_padding (bool): Whether the NPU model masks the padding of the audio. Defaults to True.
+                        Only supported for SenseVoiceSmall on NPU. Set to False to lower latency (for example, with a 5 s
+                        chunk the NPU inference latency is about 17% lower and the first token latency about 11% lower), but
+                        audio much shorter than chunk_length_s can be transcribed less accurately.
         """
     def generate(self, audio_inputs: collections.abc.Sequence[typing.SupportsFloat] | collections.abc.Sequence[collections.abc.Sequence[typing.SupportsFloat]], generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> ASRDecodedResults:
         """
@@ -412,6 +423,12 @@ class ASRPipeline:
                                     For Qwen3-ASR, ASRPipeline must be constructed with a
                                     pre-configured ASRForcedAligner.
             :type word_timestamps: bool
+        
+            :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                                       metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                                       divided by the number of generated tokens plus one. Not supported for non-Whisper
+                                       models, beam search, stop_strings, ignore_eos, or NPU.
+            :type return_avg_logprob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                     Each pair represents (layer_index, head_index).
@@ -4340,12 +4357,24 @@ class QwenImage21Transformer2DModel:
         """
         Device on which inference will be done
         """
+    def clone(self) -> QwenImage21Transformer2DModel:
+        """
+        Creates an instance with its own infer request, and so its own prefix KV cache, on the same compiled model, e.g. for the unconditional pass of classifier-free guidance.
+        """
     def compile(self, device: str, **kwargs) -> None:
         ...
     def get_config(self) -> QwenImage21Transformer2DModel.Config:
         ...
+    def has_prefix_cache(self) -> bool:
+        """
+        Whether the graph keeps the prefix keys/values in its state. Models exported before the prefix KV cache have no state and always process the whole joint sequence.
+        """
     def infer(self, latent: openvino._pyopenvino.Tensor, timestep: openvino._pyopenvino.Tensor) -> openvino._pyopenvino.Tensor:
         ...
+    def reset_prefix_cache(self) -> None:
+        """
+        Empties the prefix KV cache, keeping the rest of the state (e.g. LoRA).
+        """
     def set_hidden_states(self, tensor_name: str, tensor: openvino._pyopenvino.Tensor) -> None:
         ...
 class QwenImageTransformer2DModel:
@@ -7607,8 +7636,14 @@ class WhisperDecodedResults:
         language:           detected language for the input audio, e.g. "en".
         perf_metrics:       performance metrics with tpot, ttft, etc. of type ov::genai::WhisperPerfMetrics.
         chunks:             optional chunks of resulting sequences with timestamps
+        avg_logprobs:       average log-probability of generated tokens. avg_logprobs[i] corresponds to texts[i] and holds
+                            one entry per processing window in decoding order. Set only when return_avg_logprob is True.
+                            Entries do not map directly to chunks.
     """
     def __str__(self) -> str:
+        ...
+    @property
+    def avg_logprobs(self) -> list[list[float]] | None:
         ...
     @property
     def chunks(self) -> list[WhisperDecodedResultChunk] | None:
@@ -7686,6 +7721,13 @@ class WhisperGenerationConfig(GenerationConfig):
                                 WhisperPipeline("model_path", "CPU", word_timestamps=True);
         :type word_timestamps: bool
     
+        :param return_avg_logprob: If True, report the average log-probability of the generated tokens for each
+                                   processing window in WhisperDecodedResults.avg_logprobs[i]. If the window ends with the
+                                   end-of-transcript (EOT) token, EOT is included in the average; otherwise the sum is
+                                   divided by the number of generated tokens plus one. Not supported with beam search,
+                                   stop_strings, ignore_eos, or NPU.
+        :type return_avg_logprob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
     
@@ -7755,6 +7797,7 @@ class WhisperGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_avg_logprob: bool
     return_timestamps: bool
     task: str | None
     word_timestamps: bool
@@ -7952,6 +7995,13 @@ class WhisperPipeline:
                                     When enabled word_timestamps=True property should be passed to WhisperPipeline constructor:
                                     WhisperPipeline("model_path", "CPU", word_timestamps=True);
             :type word_timestamps: bool
+        
+            :param return_avg_logprob: If True, report the average log-probability of the generated tokens for each
+                                       processing window in WhisperDecodedResults.avg_logprobs[i]. If the window ends with the
+                                       end-of-transcript (EOT) token, EOT is included in the average; otherwise the sum is
+                                       divided by the number of generated tokens plus one. Not supported with beam search,
+                                       stop_strings, ignore_eos, or NPU.
+            :type return_avg_logprob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
             :type alignment_heads: list[tuple[int, int]]

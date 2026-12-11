@@ -13,14 +13,17 @@ import functools
 import pytest
 import openvino
 import datasets
-from transformers import AutoProcessor, AutoTokenizer
+from transformers import AutoProcessor, AutoTokenizer, LogitsProcessor, LogitsProcessorList
 from transformers.pipelines.automatic_speech_recognition import AutomaticSpeechRecognitionPipeline
 from optimum.intel.openvino import OVModelForSpeechSeq2Seq
 import gc
 import json
 import typing
+import math
 import numpy as np
+import torch
 import pathlib
+import shutil
 import importlib.metadata as metadata
 from packaging.version import parse
 from utils.constants import (
@@ -795,6 +798,23 @@ def test_chunk_length_s_rejected_for_non_sensevoice(tmp_path, model_type):
         ov_genai.ASRPipeline(tmp_path, "CPU", chunk_length_s=10)
 
 
+@pytest.mark.parametrize("model_type", ["whisper", "qwen3_asr", "fun_asr"])
+def test_mask_padding_rejected_for_non_sensevoice(tmp_path, model_type):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    with pytest.raises(RuntimeError, match="only supported for SenseVoiceSmall"):
+        ov_genai.ASRPipeline(tmp_path, "CPU", mask_padding=False)
+
+
+@pytest.mark.sensevoice
+def test_sensevoice_unmasked_padding_rejected_on_cpu():
+    model_id = SENSEVOICE_SMALL_TINY_MODEL_ID
+    path = get_ov_cache_converted_models_dir() / model_id.split("/")[-1]
+    read_asr_model((model_id, path), pipeline_type=PipelineType.ASR)
+    ov_genai.ASRPipeline(path, "CPU", mask_padding=True, INFERENCE_PRECISION_HINT="f32", ENABLE_MMAP=False)
+    with pytest.raises(RuntimeError, match="only supported on NPU"):
+        ov_genai.ASRPipeline(path, "CPU", mask_padding=False)
+
+
 @pytest.mark.sensevoice
 def test_sensevoice_chunk_length_s():
     model_id = SENSEVOICE_SMALL_TINY_MODEL_ID
@@ -889,6 +909,99 @@ def test_sensevoice_npu_matches_cpu():
     actual = npu_pipe.generate(audios)
     assert actual.texts == expected.texts
     assert actual.metadata == expected.metadata
+
+
+def make_sensevoice_logits_probe(source_dir, probe_dir, logits_frames, frame_tokens):
+    """Copy the config and tokenizers of a SenseVoice model and replace its network with one that outputs fixed logits.
+
+    `frame_tokens` maps an encoder frame to the token it decodes to; every other frame decodes to the blank token.
+    """
+    from openvino import opset13 as ops
+
+    shutil.copytree(source_dir, probe_dir, ignore=shutil.ignore_patterns("openvino_model.*"))
+    blank_id = json.loads((probe_dir / "config.json").read_text())["blank_id"]
+    logits = np.zeros((1, logits_frames, max(blank_id, *frame_tokens.values()) + 1), np.float32)
+    logits[:, :, blank_id] = 1.0
+    for frame, token in frame_tokens.items():
+        logits[0, frame, token] = 2.0
+
+    def parameter(name, dtype, shape):
+        node = ops.parameter(shape, dtype, name=name)
+        node.output(0).get_tensor().set_names({name})
+        return node
+
+    input_features = parameter("input_features", np.float32, [-1, -1, 560])
+    speech_lengths = parameter("speech_lengths", np.int64, [-1])
+    language = parameter("language", np.int64, [-1])
+    textnorm = parameter("textnorm", np.int64, [-1])
+
+    # Keeps every input connected to the logits without changing them.
+    def zero(value):
+        return ops.multiply(ops.reduce_sum(ops.convert(value, "f32"), [0], False), ops.constant(0.0, np.float32))
+
+    connected = ops.add(ops.add(zero(ops.shape_of(input_features)), zero(language)), zero(textnorm))
+    outputs = {
+        "logits": ops.add(ops.constant(logits), connected),
+        "encoder_out_lens": ops.convert(ops.add(speech_lengths, ops.constant(4, np.int64)), "i32"),
+    }
+    results = []
+    for name, output in outputs.items():
+        result = ops.result(output)
+        result.output(0).get_tensor().set_names({name})
+        results.append(result)
+    openvino.save_model(
+        openvino.Model(results, [input_features, speech_lengths, language, textnorm]),
+        probe_dir / "openvino_model.xml",
+    )
+
+
+@pytest.mark.sensevoice
+@pytest.mark.skipif(**should_skip_npuw_tests())
+def test_sensevoice_npu_unmasked_padding(tmp_path):
+    model_id = SENSEVOICE_SMALL_TINY_MODEL_ID
+    path = get_ov_cache_converted_models_dir() / model_id.split("/")[-1]
+    read_asr_model((model_id, path), pipeline_type=PipelineType.ASR)
+    pipe = ov_genai.ASRPipeline(path, "NPU", chunk_length_s=5, mask_padding=False, **NPUW_CPU_PROPERTIES)
+
+    samples = get_audio_dataset(long_form=False)
+    short_audio = samples[0][: 3 * 16000]
+    long_audio = np.concatenate(samples[:10])
+    assert len(short_audio) < 5 * 16000 < len(long_audio)
+
+    short_result = pipe.generate(short_audio)
+    assert len(short_result.texts) == 1
+    assert len(short_result.languages) == 1
+    assert len(short_result.metadata) == 1
+
+    # Audio longer than the window is split, and each window is padded independently.
+    long_result = pipe.generate(long_audio)
+    assert len(long_result.texts) == 1
+    assert len(long_result.perf_metrics.asr_raw_metrics.encode_inference_durations) > 1
+
+    batch = pipe.generate([short_audio, long_audio])
+    assert batch.texts == [short_result.texts[0], long_result.texts[0]]
+
+    # A model with fixed logits shows where the decoding cutoff of unmasked audio falls.
+    tokenizer = ov_genai.Tokenizer(path)
+
+    # Four tokens that decode to distinct non-empty text and are not <|tags|>.
+    tokens = {}
+    for token_id in range(100, 200):
+        text = tokenizer.decode([token_id]).strip()
+        if text and not text.startswith("<") and text not in tokens:
+            tokens[text] = token_id
+    first, last_valid, tail, later_tail = list(tokens.values())[:4]
+
+    # The 5 s window has 96 encoder frames. 3 s of audio has 50 feature rows and 4 prefix tokens, so frames 0..53
+    # are valid and frame 54 is padding.
+    probe_dir = tmp_path / "probe"
+    make_sensevoice_logits_probe(
+        path, probe_dir, logits_frames=96, frame_tokens={5: first, 53: last_valid, 54: tail, 60: later_tail}
+    )
+    probe_pipe = ov_genai.ASRPipeline(probe_dir, "NPU", chunk_length_s=5, mask_padding=False, **NPUW_CPU_PROPERTIES)
+
+    result = probe_pipe.generate(make_deterministic_audio(3 * 16000))
+    assert result.texts == [tokenizer.decode([first, last_valid])]
 
 
 @pytest.mark.sensevoice
@@ -1212,8 +1325,6 @@ def test_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type
     model_id, path, hf_pipe, genai_pipe = read_asr_model(model_descr, pipeline_type=pipeline_type)
 
     result = genai_pipe.generate(sample_from_dataset)
-    if pipeline_type == PipelineType.ASR:
-        assert result.metadata is None
     assert "Kwilter" not in result.texts[0]
     assert "Quilter" in result.texts[0]
 
@@ -1265,6 +1376,145 @@ def test_random_sampling(model_descr, sample_from_dataset, pipeline_type):
     )
 
     assert genai_result.texts[0] != hf_result["text"]
+
+
+AVG_LOGPROB_TOLERANCE = 1e-3
+SAMPLING_AVG_LOGPROB_TOLERANCE = 5e-3
+EOT_LOGPROB_TOLERANCE = 5e-4
+
+
+class ScoreRecorder(LogitsProcessor):
+    def __init__(self) -> None:
+        self.scores: list[torch.Tensor] = []
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        self.scores.append(scores[0].detach().clone())
+        return scores
+
+
+def openai_avg_logprob(token_logprobs: list[float], ends_with_eot: bool) -> float:
+    return sum(token_logprobs) / (len(token_logprobs) - int(ends_with_eot) + 1)
+
+
+def teacher_forced_logprobs(hf_pipe, sample, prompt: list[int], tokens: list[int], genai_config) -> list[float]:
+    input_features = hf_pipe.feature_extractor(sample, sampling_rate=16000, return_tensors="pt").input_features
+    decoder_input_ids = torch.tensor([prompt + tokens[:-1]])
+    logits = hf_pipe.model(input_features=input_features, decoder_input_ids=decoder_input_ids).logits
+    logits = logits[0, len(prompt) - 1 :]
+    logits[:, genai_config.suppress_tokens] = -math.inf
+    logits[0, genai_config.begin_suppress_tokens] = -math.inf
+    logprobs = torch.log_softmax(logits, dim=-1)
+    return [logprobs[step, token].item() for step, token in enumerate(tokens)]
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+@pytest.mark.parametrize("streamer_for_test", ["Streamer"], indirect=True)
+@pytest.mark.parametrize(
+    "generate_kwargs,avg_logprob_tolerance",
+    [
+        pytest.param({}, AVG_LOGPROB_TOLERANCE, id="greedy"),
+        pytest.param(
+            {"do_sample": True, "temperature": 0.7, "top_p": 0.9, "rng_seed": 42},
+            SAMPLING_AVG_LOGPROB_TOLERANCE,
+            id="sampling",
+        ),
+    ],
+)
+def test_avg_logprob_matches_teacher_forced_reference(
+    model_descr, sample_from_dataset, streamer_for_test, generate_kwargs, avg_logprob_tolerance
+):
+    _, _, hf_pipe, genai_pipe = read_asr_model(model_descr)
+    genai_config = genai_pipe.get_generation_config()
+    streamer, result_handler = streamer_for_test
+
+    disabled_result = genai_pipe.generate(
+        sample_from_dataset, language="en", return_avg_logprob=False, **generate_kwargs
+    )
+    result = genai_pipe.generate(
+        sample_from_dataset, language="en", return_avg_logprob=True, streamer=streamer, **generate_kwargs
+    )
+
+    assert disabled_result.avg_logprobs is None
+    assert result.texts == disabled_result.texts
+
+    tokens = result_handler.container.copy()
+    prompt = [
+        genai_config.decoder_start_token_id,
+        genai_config.lang_to_id["<|en|>"],
+        genai_config.transcribe_token_id,
+        genai_config.no_timestamps_token_id,
+    ]
+    logprobs = teacher_forced_logprobs(hf_pipe, sample_from_dataset, prompt, tokens, genai_config)
+    ends_with_eot = tokens[-1] == genai_config.eos_token_id
+    expected = openai_avg_logprob(logprobs, ends_with_eot)
+    assert len(result.avg_logprobs) == len(result.texts) == 1
+    assert result.avg_logprobs[0] == pytest.approx([expected], abs=avg_logprob_tolerance)
+
+    if not generate_kwargs:
+        assert ends_with_eot
+        result_handler.reset()
+        truncated_result = genai_pipe.generate(
+            sample_from_dataset,
+            language="en",
+            return_avg_logprob=True,
+            streamer=streamer,
+            max_new_tokens=len(tokens) - 1,
+        )
+        assert result_handler.container == tokens[:-1]
+        truncated_expected = openai_avg_logprob(logprobs[:-1], ends_with_eot=False)
+        assert truncated_result.avg_logprobs[0] == pytest.approx([truncated_expected], abs=AVG_LOGPROB_TOLERANCE)
+
+        eot_contribution = len(tokens) * (result.avg_logprobs[0][0] - truncated_result.avg_logprobs[0][0])
+        assert logprobs[-1] < -2 * EOT_LOGPROB_TOLERANCE
+        assert eot_contribution == pytest.approx(logprobs[-1], abs=EOT_LOGPROB_TOLERANCE)
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_avg_logprob_with_timestamps_matches_hf(model_descr, sample_from_dataset):
+    _, _, hf_pipe, genai_pipe = read_asr_model(model_descr, pipeline_type=PipelineType.ASR)
+    eos_token_id = genai_pipe.get_generation_config().eos_token_id
+
+    result = genai_pipe.generate(sample_from_dataset, language="en", return_timestamps=True, return_avg_logprob=True)
+    disabled_result = genai_pipe.generate(sample_from_dataset, language="en", return_timestamps=True)
+
+    input_features = hf_pipe.feature_extractor(sample_from_dataset, sampling_rate=16000, return_tensors="pt")
+    recorder = ScoreRecorder()
+    hf_pipe.model.generate(
+        input_features.input_features,
+        language="en",
+        task="transcribe",
+        return_timestamps=True,
+        logits_processor=LogitsProcessorList([recorder]),
+    )
+    logprobs = [torch.log_softmax(scores, dim=-1).max().item() for scores in recorder.scores]
+    ends_with_eot = recorder.scores[-1].argmax().item() == eos_token_id
+
+    expected = openai_avg_logprob(logprobs, ends_with_eot)
+    assert len(result.metadata) == len(result.texts) == 1
+    assert result.metadata[0]["avg_logprobs"] == pytest.approx([expected], abs=AVG_LOGPROB_TOLERANCE)
+    assert disabled_result.texts == result.texts
+    assert disabled_result.metadata is None
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0, "long_form": True}], indirect=True)
+def test_avg_logprob_longform_has_one_entry_per_window(model_descr, sample_from_dataset, pipeline_type):
+    _, _, _, genai_pipe = read_asr_model(model_descr, pipeline_type=pipeline_type)
+
+    result = genai_pipe.generate(sample_from_dataset, language="en", return_avg_logprob=True)
+
+    if pipeline_type == PipelineType.ASR:
+        assert len(result.metadata) == len(result.texts) == 1
+        avg_logprobs = result.metadata[0]["avg_logprobs"]
+    else:
+        assert len(result.avg_logprobs) == len(result.texts) == 1
+        avg_logprobs = result.avg_logprobs[0]
+    num_windows = len(get_raw_metrics(result.perf_metrics, pipeline_type).encode_inference_durations)
+    assert num_windows > 1
+    assert len(avg_logprobs) == num_windows
+    assert all(-math.inf < avg_logprob <= 0.0 for avg_logprob in avg_logprobs)
 
 
 @pytest.mark.parametrize(
