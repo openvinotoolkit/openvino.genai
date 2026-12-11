@@ -638,7 +638,11 @@ def check_args(args):
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 
-    if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text":
+    visual_text_only_kld = (
+        args.model_type == "visual-text-only"
+        and args.metrics == [Metrics.KL_DIVERGENCY.value]
+    )
+    if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text" and not visual_text_only_kld:
         raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
 
 

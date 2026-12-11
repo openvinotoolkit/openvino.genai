@@ -109,8 +109,17 @@ class VisualTextEvaluator(TextEvaluator):
             )
         self.predictions = predictions
 
-        # Align gt_data with predictions (handles skipped prompts)
-        self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
+        if Metrics.KL_DIVERGENCY.value in self.metrics_list:
+            if len(self.gt_data) != len(predictions):
+                raise ValueError(
+                    "KLD reference and target have different sample counts: "
+                    f"{len(self.gt_data)} != {len(predictions)}"
+                )
+        else:
+            # Align gt_data with predictions (handles skipped prompts).
+            # KLD matches by row order and token IDs; long-prompt references store
+            # prompt artifact paths here rather than the prompt text.
+            self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
 
         all_metrics_per_prompt = {}
         all_metrics = {}
@@ -138,8 +147,10 @@ class VisualTextEvaluator(TextEvaluator):
 
         self.last_cmp = all_metrics_per_prompt
         self.last_cmp["prompts"] = predictions["prompts"].values
-        self.last_cmp["source_model"] = self.gt_data["answers"].values
-        self.last_cmp["optimized_model"] = predictions["answers"].values
+        if "answers" in self.gt_data:
+            self.last_cmp["source_model"] = self.gt_data["answers"].values
+        if "answers" in predictions:
+            self.last_cmp["optimized_model"] = predictions["answers"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
         self.last_cmp.rename(columns={"prompts": "prompt"}, inplace=True)
 
