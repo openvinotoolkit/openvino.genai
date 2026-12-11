@@ -16,6 +16,9 @@ SUPPORTED_ARCHITECTURES = {
     "molmo2": "optimum-intel-internal-testing/tiny-random-molmo2",
 }
 
+# Native exporters whose tasks have no GenAI pipeline in TASK_PIPELINES, tested by their own modules instead.
+DEDICATED_TEST_ARCHITECTURES = {"fsmn_vad"}
+
 # The OpenVINO GenAI pipeline and the IRs of every task the native exporters produce.
 TASK_PIPELINES = {
     "image-text-to-text": VLMPipeline,
