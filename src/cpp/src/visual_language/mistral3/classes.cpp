@@ -183,37 +183,16 @@ EncodedImage VisionEncoderMistral3::encode(const ov::Tensor& image, const ov::An
     return {std::move(image_features), grid_size};
 }
 
-InputsEmbedderMistral3::InputsEmbedderMistral3(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
-    auto compiled_model = utils::singleton_core().compile_model(
-        model_dir / "openvino_multi_modal_projector_model.xml", device,
-        utils::get_model_properties(device_config, "multi_modal_projector", device));
-    ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM multi-modal projector model");
-    m_ireq_queue_multi_modal_projector = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled_model.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled_model]() -> ov::InferRequest {
-            return compiled_model.create_infer_request();
-        });
-}
-
-InputsEmbedderMistral3::InputsEmbedderMistral3(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-    const auto& projector_model = utils::get_model_weights_pair(models_map, "multi_modal_projector").first;
-    const auto& projector_weights = utils::get_model_weights_pair(models_map, "multi_modal_projector").second;
-    auto compiled_model = utils::singleton_core().compile_model(
-        projector_model, projector_weights, device,
-        utils::get_model_properties(device_config, "multi_modal_projector", device));
+InputsEmbedderMistral3::InputsEmbedderMistral3(const VLMConfig& vlm_config,
+                                               const VLMModelSource& source,
+                                               const Tokenizer& tokenizer,
+                                               const std::string& device,
+                                               const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+    auto compiled_model =
+        source.compile_model("multi_modal_projector",
+                             device,
+                             utils::get_model_properties(device_config, "multi_modal_projector", device));
     ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM multi-modal projector model");
     m_ireq_queue_multi_modal_projector = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         compiled_model.get_property(ov::optimal_number_of_infer_requests),
