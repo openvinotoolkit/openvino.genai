@@ -1627,6 +1627,10 @@ TEST(TestScheduler, direct_scheduler_allows_multinomial_prefix_verification) {
     EXPECT_NO_THROW(scheduled_output = scheduler.schedule(requests));
     EXPECT_TRUE(scheduled_output.has_linear_attention_paging_data(running_sequence->get_id()));
 
+    // Release the scratch lease before freeing the sequence, otherwise
+    // free_sequence fails on the active cache scratch lease.
+    scheduled_output.m_linear_attention_scratch_leases.clear();
+
     for (auto& req : requests) {
         for (auto& seq : req->get_sequences()) {
             scheduler.free_sequence(seq->get_id());
