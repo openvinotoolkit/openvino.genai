@@ -5,6 +5,7 @@
 #include "visual_language/qwen2vl/classes.hpp"
 
 #include "visual_language/clip.hpp"
+#include "visual_language/recycling_allocator.hpp"
 
 #include "utils.hpp"
 #include "lora/helper.hpp"
@@ -618,6 +619,13 @@ private:
     size_t m_row = 0;
 };
 
+// The merged embeddings are a new tensor for every prompt. Fresh memory of that size is page-faulted when it is
+// written, which costs more than the copy, so the tensors take their memory from one pool.
+const ov::Allocator& merge_output_allocator() {
+    static const ov::Allocator allocator{RecyclingAllocator{}};
+    return allocator;
+}
+
 }  // namespace
 
 ov::Tensor merge_text_and_video_image_embeddings(const ov::Tensor& input_ids,
@@ -657,7 +665,7 @@ ov::Tensor merge_text_and_video_image_embeddings(const ov::Tensor& input_ids,
                     video_pad_tokens,
                     ")");
 
-    ov::Tensor merged_embeds(text_embeds.get_element_type(), text_embeds_shape);
+    ov::Tensor merged_embeds(text_embeds.get_element_type(), text_embeds_shape, merge_output_allocator());
     float* merged_embeds_data = merged_embeds.data<float>();
     const float* text_embeds_data = text_embeds.data<const float>();
 
