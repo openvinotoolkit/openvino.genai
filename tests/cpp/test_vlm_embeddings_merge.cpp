@@ -282,6 +282,36 @@ TEST(VlmEmbeddingsMerge, VideoTakesTheTokensWhenBothPadIdsAreEqual) {
     EXPECT_EQ(to_vector(merged), expected_merge(ids));
 }
 
+// The outputs come from a pool that reuses a freed block: an output that is still referenced keeps its rows while other
+// merges run, and a reused block holds no stale rows.
+TEST(VlmEmbeddingsMerge, OutputBufferIsReusedOnlyAfterItsTensorIsDestroyed) {
+    const std::vector<int64_t> kept_ids{TEXT_ID, IMAGE_ID, IMAGE_ID, TEXT_ID, VIDEO_ID, TEXT_ID, TEXT_ID, IMAGE_ID};
+    const auto merge_kept_ids = [&] {
+        return merge(kept_ids, make_embeds(IMAGE_BASE, {3}), make_embeds(VIDEO_BASE, {1}));
+    };
+    const auto kept = merge_kept_ids();
+
+    // An output of the same size takes the block of the one that was just destroyed (a temporary here), which no other
+    // allocation can take in the meantime.
+    const float* freed_block = merge_kept_ids().data<const float>();
+    const std::vector<float> same_size(kept_ids.size() * HIDDEN);
+    EXPECT_NE(same_size.data(), freed_block);
+    EXPECT_EQ(merge_kept_ids().data<const float>(), freed_block);
+
+    for (size_t round = 0; round < 6; ++round) {
+        SCOPED_TRACE("round " + std::to_string(round));
+        // From the 2nd round on this merge can reuse the block of the previous round's output.
+        const size_t image_rows = round % 2 == 0 ? 1 : 0;
+        const size_t video_rows = 1 - image_rows;
+        std::vector<int64_t> ids(4 + 3 * (round % 3), TEXT_ID);
+        ids.front() = image_rows == 1 ? IMAGE_ID : VIDEO_ID;
+        const auto merged = merge(ids, make_embeds(IMAGE_BASE, {image_rows}), make_embeds(VIDEO_BASE, {video_rows}));
+        EXPECT_NE(merged.data(), kept.data());
+        EXPECT_EQ(to_vector(merged), expected_merge(ids));
+    }
+    EXPECT_EQ(to_vector(kept), expected_merge(kept_ids));
+}
+
 // The counts are compared before the first row is copied, so too few embeddings are an error and not a read past
 // the last embedding.
 TEST(VlmEmbeddingsMerge, EmbeddingCountThatDiffersFromPadTokensIsRejected) {
