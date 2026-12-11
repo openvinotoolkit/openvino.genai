@@ -150,3 +150,48 @@ TEST(SenseVoiceSmallFeatureExtractor, RejectsIncompatibleMvnDimension) {
     const auto mvn = write_mvn("wrongdim.mvn", std::vector<float>(100, 0.0f), std::vector<float>(100, 1.0f));
     EXPECT_THROW((SenseVoiceSmallFeatureExtractor{mvn, 0.0f}), ov::Exception);
 }
+
+// Without dither: the padding noise differs between extractions otherwise.
+TEST(SenseVoiceSmallFeatureExtractor, PaddedFeaturesMatchExtractionOfSilencePaddedAudio) {
+    std::vector<float> shifts(kFeatureSize);
+    std::vector<float> scales(kFeatureSize);
+    for (size_t dim = 0; dim < kFeatureSize; ++dim) {
+        shifts[dim] = -2.0f + 0.01f * static_cast<float>(dim);
+        scales[dim] = 0.5f + 1.0f / static_cast<float>(dim + 1);
+    }
+    const SenseVoiceSmallFeatureExtractor extractor{write_mvn("padded.mvn", shifts, scales), 0.0f};
+    const std::vector<float> speech = pseudo_random_audio();
+
+    // 17 frames hold the 1 s audio entirely, 40 frames leave a silent tail of different lengths.
+    for (const size_t frames : {size_t{17}, size_t{40}}) {
+        const ov::Tensor silence = extractor.extract_silence(frames);
+        ASSERT_EQ(silence.get_shape(), (ov::Shape{1, frames, kFeatureSize}));
+        const size_t padded_samples = FunASRFeatureExtractor::max_samples_for_frames(frames);
+        for (const size_t samples : {size_t{2}, size_t{399}, size_t{1000}, size_t{4801}, speech.size()}) {
+            const std::vector<float> audio(speech.begin(), speech.begin() + samples);
+            std::vector<float> padded(padded_samples, 0.0f);
+            std::copy(audio.begin(), audio.end(), padded.begin());
+
+            const ov::Tensor expected = extractor.extract(padded);
+            const ov::Tensor actual = extractor.extract_padded(audio, silence);
+            ASSERT_EQ(actual.get_shape(), expected.get_shape()) << "frames=" << frames << " samples=" << samples;
+            const float* expected_data = expected.data<const float>();
+            const float* actual_data = actual.data<const float>();
+            for (size_t index = 0; index < expected.get_size(); ++index) {
+                ASSERT_NEAR(actual_data[index], expected_data[index], 1e-4f)
+                    << "frames=" << frames << " samples=" << samples << " index=" << index;
+            }
+        }
+    }
+}
+
+TEST(SenseVoiceSmallFeatureExtractor, PaddedFeaturesRejectAudioShorterThanTwoSamples) {
+    const auto mvn =
+        write_mvn("short.mvn", std::vector<float>(kFeatureSize, 0.0f), std::vector<float>(kFeatureSize, 1.0f));
+    const SenseVoiceSmallFeatureExtractor extractor{mvn, 0.0f};
+    const ov::Tensor silence = extractor.extract_silence(40);
+
+    EXPECT_THROW(extractor.extract_padded(std::vector<float>{}, silence), ov::Exception);
+    EXPECT_THROW(extractor.extract_padded(std::vector<float>{0.5f}, silence), ov::Exception);
+    EXPECT_NO_THROW(extractor.extract_padded(std::vector<float>{0.5f, -0.5f}, silence));
+}

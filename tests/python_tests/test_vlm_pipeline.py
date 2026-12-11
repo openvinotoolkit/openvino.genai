@@ -32,6 +32,7 @@ import utils.patch_pyav_for_servercore as patch_pyav_for_servercore
 patch_pyav_for_servercore.install_av_stub_module_for_windows()
 
 import inspect
+import io
 import json
 import shutil
 from dataclasses import dataclass
@@ -776,13 +777,15 @@ def from_cache_or_download(pytestconfig: pytest.Config, link: str, file_name: st
             image_path = pytestconfig.cache.mkdir("images") / file_name
         except AttributeError:
             # Cache is disabled with -p no:cacheprovider
-            return download_image(link)
-        if image_path.exists():
-            image: PIL.Image = PIL.Image.open(image_path)
-        else:
+            image_buffer = io.BytesIO()
+            image_format = PIL.Image.registered_extensions()[Path(file_name).suffix.lower()]
+            download_image(link).save(image_buffer, format=image_format)
+            image_buffer.seek(0)
+            return PIL.Image.open(image_buffer)
+        if not image_path.exists():
             image = download_image(link)
             image.save(image_path)
-        return image
+        return PIL.Image.open(image_path)
     return retry(implementation, PIL.UnidentifiedImageError)
 
 
@@ -2807,7 +2810,7 @@ OPTIMUM_VS_GENAI_MODEL_EXPECTED_FAIL_CASES = {
     # qwen3.5 cases that use 70x70 video (both CPP and GRAPH preprocessing)
     "*tiny-random-qwen3.5/*/video-70x70": "CVS-180070",
     # Qwen3.8-Flash-Next image cases
-    "*tiny-random-qwen38-flash-next/*/image-100x77": "CVS-180070",
+    "*tiny-random-qwen38-flash-next/*/GRAPH/image-100x77": "CVS-180070",
     "*tiny-random-qwen38-flash-next/*/image-350x350": "CVS-180070",
     # Qwen3.8-Flash-Next video cases
     "*tiny-random-qwen38-flash-next/*/video-*": "CVS-180070",
@@ -3401,9 +3404,7 @@ def test_cdpruner_continuous_batching_chat_history(
     )
 
 
-# TODO: Enable test when OV ops are merged
-# @pytest.fixture(scope="module", params=[MODEL_QWEN35_MTP, MODEL_QWEN38_FLASH_NEXT])
-@pytest.fixture(scope="module", params=[MODEL_QWEN35_MTP])
+@pytest.fixture(scope="module", params=[MODEL_QWEN35_MTP, MODEL_QWEN38_FLASH_NEXT])
 def mtp_model_path(request) -> Path:
     model_path = Path(_get_ov_model(request.param))
     assert (model_path / "openvino_mtp_model.xml").is_file(), "Qwen3.5/8 export must include the MTP draft model"

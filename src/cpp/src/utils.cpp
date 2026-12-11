@@ -7,22 +7,30 @@
 #include <algorithm>
 #include <variant>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <regex>
 
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/lora_adapter.hpp"
 #include "gguf_utils/gguf_utils.hpp"
+#ifdef ENABLE_GGUF
+#    include "gguf_utils/gguf_frontend_extensions.hpp"
+#endif
 
 
 #include "sampling/sampler.hpp"
@@ -262,12 +270,11 @@ void set_config_default(ov::AnyMap& config, const std::string& key, ov::Any valu
     }
 }
 
-bool is_npuw_enabled(const ov::AnyMap& config) {
-    constexpr const char* npu_use_npuw = "NPU_USE_NPUW";
+bool is_property_enabled(const ov::AnyMap& config, const std::string& name) {
     constexpr const char* yes = "YES";
     constexpr const char* no = "NO";
 
-    auto it = config.find(npu_use_npuw);
+    auto it = config.find(name);
     if (it == config.end()) {
         return false;
     }
@@ -286,10 +293,14 @@ bool is_npuw_enabled(const ov::AnyMap& config) {
             return false;
         }
 
-        OPENVINO_THROW("'", npu_use_npuw, "' must be '", yes, "' or '", no, "', got '", str_value, "'");
+        OPENVINO_THROW("'", name, "' must be '", yes, "' or '", no, "', got '", str_value, "'");
     }
 
-    OPENVINO_THROW("'", npu_use_npuw, "' must be bool or string, got type: ", value.type_info().name());
+    OPENVINO_THROW("'", name, "' must be bool or string, got type: ", value.type_info().name());
+}
+
+bool is_npuw_enabled(const ov::AnyMap& config) {
+    return is_property_enabled(config, "NPU_USE_NPUW");
 }
 
 ov::genai::TokenizedInputs subtract_chat_tokenized_inputs(const ov::genai::TokenizedInputs& minuend, const ov::genai::TokenizedInputs& subtrahend) {
@@ -374,6 +385,29 @@ std::tuple<std::shared_ptr<ov::Node>, int64_t> find_llm_matmul(const std::shared
         }
     }
     return std::make_tuple(matmul, slice_gather_dim);
+}
+
+std::shared_ptr<ov::Node> last_token_pooling(const ov::Output<ov::Node>& hidden_states,
+                                             const ov::Output<ov::Node>& attention_mask,
+                                             bool left_padding) {
+    auto axis_1 = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+
+    // shortcut for left padding. We can slice last token directly
+    if (left_padding) {
+        auto start = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1});
+        auto stop = std::make_shared<ov::op::v0::Constant>(ov::element::i64,
+                                                           ov::Shape{1},
+                                                           std::vector<int64_t>{std::numeric_limits<int64_t>::max()});
+        auto step = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+        auto slice = std::make_shared<ov::op::v8::Slice>(hidden_states, start, stop, step, axis_1);
+        return std::make_shared<ov::op::v15::Squeeze>(slice, axis_1);
+    }
+
+    auto reduce_sum = std::make_shared<ov::op::v1::ReduceSum>(attention_mask, axis_1);
+    auto subtract_1 = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+    auto subtract = std::make_shared<ov::op::v1::Subtract>(reduce_sum, subtract_1);
+
+    return std::make_shared<ov::op::v8::Gather>(hidden_states, subtract, axis_1, 1);
 }
 
 void apply_slice_before_matmul_transformation(std::shared_ptr<ov::Model> model) {
@@ -499,11 +533,13 @@ void save_openvino_model(const std::shared_ptr<ov::Model>& model, const std::str
     }
 }
 
-std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,  const ov::AnyMap& properties) {
+std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
+                                      const ov::AnyMap& properties,
+                                      const ExtensionList& frontend_extensions) {
     const auto gguf_props = gguf_utils::extract_gguf_properties(properties);
     const ov::AnyMap& filtered_properties = gguf_props.rest;
     if (is_gguf_model(model_dir)) {
-        return gguf_utils::read_gguf_model(model_dir, gguf_props);
+        return gguf_utils::read_gguf_model(model_dir, gguf_props, frontend_extensions);
     } else {
         std::filesystem::path model_path = model_dir;
 
@@ -515,7 +551,17 @@ std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,  c
             OPENVINO_THROW("Could not find a model in the directory '", model_dir, "'");
         }
 
-        return singleton_core().read_model(model_path, {}, filtered_properties);
+        auto model = singleton_core().read_model(model_path, {}, filtered_properties);
+        // The IR frontend records the weights file in rt_info only if its weights provider knows the file path. Device
+        // plugins use it when they read weights from the file at compile time (e.g. GPU MoE offloading with
+        // OFFLOAD_RATIO, weightless cache), so users don't have to pass the WEIGHTS_PATH property.
+        if (!model->has_rt_info("__weights_path")) {
+            const auto weights_path = std::filesystem::path(model_path).replace_extension(".bin");
+            if (std::filesystem::exists(weights_path)) {
+                model->get_rt_info()["__weights_path"] = weights_path.string();
+            }
+        }
+        return model;
     }
 }
 
@@ -597,15 +643,23 @@ KVAxesPosition get_kv_axes_pos(std::shared_ptr<const ov::Model> model) {
             continue;
         }
 
+        KVAxesPosition candidate = kv_pos;
+        bool has_seq_len_axis = false;
         for (size_t i = 0; i < shape.rank().get_length(); i++) {
             // Find axis = 0. This would be sequence length axis.
             if (shape[i] == 0) {
-                kv_pos.seq_len = i;
+                candidate.seq_len = i;
+                has_seq_len_axis = true;
             } else if (shape[i].is_dynamic()) {
                 // Dynamic axis is a batch
-                kv_pos.batch = i;
+                candidate.batch = i;
             }
         }
+        if (!has_seq_len_axis) {
+            // Rank-4 state without zero-length axis is a linear attention (ssm) state, not a KV cache
+            continue;
+        }
+        kv_pos = candidate;
         break;
     }
 
@@ -1106,14 +1160,33 @@ ExtensionList extract_extensions(ov::AnyMap& properties) {
 }
 
 void extract_extensions_to_core(ov::AnyMap& properties) {
+    extract_extensions_to_core(properties, false);
+}
+
+ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_frontend_registers_extensions_separately) {
     ExtensionList extensions = extract_extensions(properties);
+#ifdef ENABLE_GGUF
+    if (gguf_frontend_registers_extensions_separately) {
+        extensions = resolve_gguf_extensions(extensions);
+    }
+#else
+    (void)gguf_frontend_registers_extensions_separately;
+#endif
+
     for (const auto& extension : extensions) {
         if (std::holds_alternative<std::filesystem::path>(extension)) {
             singleton_core().add_extension(std::get<std::filesystem::path>(extension));
         } else {
-            singleton_core().add_extension(std::get<std::shared_ptr<ov::Extension>>(extension));
+            const auto& object = std::get<std::shared_ptr<ov::Extension>>(extension);
+#ifdef ENABLE_GGUF
+            if (gguf_frontend_registers_extensions_separately && is_gguf_frontend_extension(object)) {
+                continue;
+            }
+#endif
+            singleton_core().add_extension(object);
         }
     }
+    return extensions;
 }
 
 void log_attention_backend(const std::string& attention_backend) {
