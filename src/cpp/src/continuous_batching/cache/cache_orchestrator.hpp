@@ -23,7 +23,7 @@
 #include "continuous_batching/cache/block_manager.hpp"
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
-#include "continuous_batching/cache/plugin_managed_kv_cache_manager.hpp"
+#include "continuous_batching/cache/plugin_managed_cache_manager.hpp"
 #include "logger.hpp"
 
 namespace ov::genai {
@@ -184,7 +184,8 @@ public:
             (la_mgr ? la_mgr->get_num_cache_tensors() : 0);
         const std::string allocation_device = kv_mgr ? kv_mgr->get_device()
                                             : (la_mgr ? la_mgr->get_device() : std::string{});
-        const auto managed_available_memory = kv_mgr ? kv_mgr->get_available_memory() : std::nullopt;
+        const auto managed_available_memory = kv_mgr ? kv_mgr->get_available_memory()
+                                                     : (la_mgr ? la_mgr->get_available_memory() : std::nullopt);
         size_t total_available_memory = std::numeric_limits<size_t>::max();
         if (managed_available_memory) {
             total_available_memory = *managed_available_memory;
@@ -1111,29 +1112,36 @@ private:
      *        Validates that LA-specific config fields are not set when no LA cache is present.
      *        Returns a tuple of (kv_manager, la_manager).
      */
-    static std::tuple<std::unique_ptr<IKVCacheManager>, std::unique_ptr<LinearAttentionCacheManager>>
+    static std::tuple<std::unique_ptr<IKVCacheManager>, std::unique_ptr<ICacheManager>>
     detect_cache_managers(ov::InferRequest& infer_request, const SchedulerConfig& config) {
         ov::CompiledModel compiled_model = infer_request.get_compiled_model();
 
         std::unique_ptr<IKVCacheManager> kv_manager;
-        bool plugin_managed = false;
-        // Asked first: a plugin that manages the cache, e.g. because it splits it across devices, may report
-        // cache inputs the application cannot allocate.
-        if (auto managed_cache = PluginManagedKVCacheManager::find(compiled_model)) {
-            kv_manager = std::make_unique<PluginManagedKVCacheManager>(
-                std::move(managed_cache),
-                compiled_model.get_property(ov::execution_devices).at(0));
-            plugin_managed = true;
-        } else if (KVCacheManager::has_cache_inputs(compiled_model)) {
-            kv_manager = std::make_unique<KVCacheManager>(infer_request);
-        }
-
-        std::unique_ptr<LinearAttentionCacheManager> la_manager;
-        if (LinearAttentionCacheManager::has_cache_inputs(compiled_model)) {
+        std::unique_ptr<ICacheManager> la_manager;
+        // Asked first: a plugin that manages the caches, e.g. because it splits them across devices, may report
+        // cache inputs the application cannot allocate. Each of its groups backs one cache type.
+        if (auto managed_cache = find_plugin_managed_cache(compiled_model)) {
+            const std::string device = compiled_model.get_property(ov::execution_devices).at(0);
+            const auto groups = map_plugin_managed_groups(managed_cache.get_groups());
+            if (const auto it = groups.find(CacheType::KV_CACHE); it != groups.end()) {
+                kv_manager = std::make_unique<PluginManagedKVCacheManager>(managed_cache, it->second, device);
+            }
+            if (const auto it = groups.find(CacheType::LINEAR_ATTENTION_CACHE); it != groups.end()) {
+                la_manager =
+                    std::make_unique<PluginManagedLinearAttentionCacheManager>(managed_cache, it->second, device);
+            }
             // The plugin's estimate is the whole budget; it does not cover a cache allocated here.
-            OPENVINO_ASSERT(!plugin_managed,
-                            "A model whose KV cache the plugin manages cannot have a linear attention cache the pipeline allocates");
-            la_manager = std::make_unique<LinearAttentionCacheManager>(infer_request);
+            OPENVINO_ASSERT(kv_manager || !KVCacheManager::has_cache_inputs(compiled_model),
+                            "The plugin manages the caches of the model but not its KV cache");
+            OPENVINO_ASSERT(la_manager || !LinearAttentionCacheManager::has_cache_inputs(compiled_model),
+                            "The plugin manages the caches of the model but not its linear attention cache");
+        } else {
+            if (KVCacheManager::has_cache_inputs(compiled_model)) {
+                kv_manager = std::make_unique<KVCacheManager>(infer_request);
+            }
+            if (LinearAttentionCacheManager::has_cache_inputs(compiled_model)) {
+                la_manager = std::make_unique<LinearAttentionCacheManager>(infer_request);
+            }
         }
 
         OPENVINO_ASSERT(la_manager || config.num_linear_attention_blocks == 0,
@@ -1143,7 +1151,7 @@ private:
     }
 
     static size_t get_linear_attention_cache_interval(const IKVCacheManager* kv_manager,
-                                                      const LinearAttentionCacheManager* la_manager,
+                                                      const ICacheManager* la_manager,
                                                       const SchedulerConfig& config) {
         if (!la_manager || !config.enable_prefix_caching) {
             return 0;
@@ -1187,7 +1195,7 @@ private:
      */
     static std::tuple<size_t, size_t>
     normalize_block_counts(const IKVCacheManager* kv_manager,
-                          const LinearAttentionCacheManager* la_manager,
+                          const ICacheManager* la_manager,
                           const SchedulerConfig& config,
                           size_t cache_interval,
                           size_t total_available_memory,
@@ -1299,7 +1307,7 @@ private:
      *
      * @param requested_num_la_blocks Explicit pool ceiling before normalization, or 0 if unspecified.
      */
-    void register_linear_attention_cache(std::unique_ptr<LinearAttentionCacheManager> la_manager,
+    void register_linear_attention_cache(std::unique_ptr<ICacheManager> la_manager,
                                          const SchedulerConfig& config,
                                          size_t cache_interval,
                                          size_t requested_num_la_blocks = 0) {
