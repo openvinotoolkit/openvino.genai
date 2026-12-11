@@ -57,19 +57,8 @@ ov::Tensor stack_padded_features(const std::vector<ov::Tensor>& features,
     return batch;
 }
 
-std::vector<int64_t> ctc_greedy_decode(const ov::Tensor& logits,
-                                       const ov::Tensor& encoder_out_lens,
-                                       size_t batch_index,
-                                       int64_t blank_id) {
-    const ov::Shape shape = logits.get_shape();
-    OPENVINO_ASSERT(shape.size() == 3,
-                    "SenseVoiceSmall expects rank-3 [batch, time, vocab] 'logits', but got shape ",
-                    shape,
-                    ".");
-    const size_t batch_size = shape[0];
-    const size_t length = shape[1];
-    const size_t vocab_size = shape[2];
-
+// Number of valid frames of a batch item of a model with a length input.
+size_t encoder_output_length(const ov::Tensor& encoder_out_lens, size_t batch_size, size_t batch_index) {
     OPENVINO_ASSERT(encoder_out_lens.get_element_type() == ov::element::i32,
                     "SenseVoiceSmall expects 'encoder_out_lens' of type i32, but got ",
                     encoder_out_lens.get_element_type(),
@@ -80,8 +69,17 @@ std::vector<int64_t> ctc_greedy_decode(const ov::Tensor& logits,
                     " entries for batch size ",
                     batch_size,
                     ".");
-    const int32_t encoder_output_length = encoder_out_lens.data<const int32_t>()[batch_index];
-    const size_t valid = std::min(static_cast<size_t>(std::max(encoder_output_length, 0)), length);
+    return static_cast<size_t>(std::max(encoder_out_lens.data<const int32_t>()[batch_index], 0));
+}
+
+std::vector<int64_t> ctc_greedy_decode(const ov::Tensor& logits,
+                                       size_t valid_frames,
+                                       size_t batch_index,
+                                       int64_t blank_id) {
+    const ov::Shape shape = logits.get_shape();
+    const size_t length = shape[1];
+    const size_t vocab_size = shape[2];
+    const size_t valid = std::min(valid_frames, length);
 
     const float* data = logits.data<const float>() + batch_index * length * vocab_size;
     std::vector<int64_t> token_ids;
@@ -166,12 +164,18 @@ SenseVoiceSmall::SenseVoiceSmall(const std::filesystem::path& models_path,
         chunk_seconds = static_cast<size_t>(seconds);
     }
 
+    if (const auto value = utils::pop_option(properties_copy, mask_padding.name())) {
+        m_mask_padding = value->as<bool>();
+    }
+
     ov::Core& core = utils::singleton_core();
     const std::filesystem::path model_path = models_path / "openvino_model.xml";
     // Also matches qualified names such as NPU.0.
     const bool is_npu = device.rfind("NPU", 0) == 0;
-    ov::CompiledModel model = is_npu ? compile_sensevoice_for_npu(model_path, device, chunk_seconds, properties_copy)
-                                     : core.compile_model(model_path, device, properties_copy);
+    OPENVINO_ASSERT(m_mask_padding || is_npu, mask_padding.name(), " false is only supported on NPU.");
+    ov::CompiledModel model =
+        is_npu ? compile_sensevoice_for_npu(model_path, device, chunk_seconds, m_mask_padding, properties_copy)
+               : core.compile_model(model_path, device, properties_copy);
     const ov::PartialShape input_shape = model.input("input_features").get_partial_shape();
     if (input_shape.is_static()) {
         OPENVINO_ASSERT(input_shape.size() == 3,
@@ -190,6 +194,9 @@ SenseVoiceSmall::SenseVoiceSmall(const std::filesystem::path& models_path,
             FunASRFeatureExtractor::max_samples_for_frames(m_padded_frames) / FunASRFeatureExtractor::sampling_rate;
         OPENVINO_ASSERT(capacity_seconds >= 1, "SenseVoiceSmall requires a static input shape that fits 1 second.");
         m_max_window_samples = capacity_seconds * FunASRFeatureExtractor::sampling_rate;
+        if (!m_mask_padding) {
+            m_silence_features = m_feature_extractor.extract_silence(m_padded_frames);
+        }
     }
     if (chunk_seconds) {
         const size_t chunk_samples = *chunk_seconds * FunASRFeatureExtractor::sampling_rate;
@@ -246,7 +253,12 @@ ASRDecodedResults SenseVoiceSmall::generate(const AudiosView& audios,
         std::vector<ov::Tensor> group_features;
         group_features.reserve(count);
         for (size_t b = 0; b < count; ++b) {
-            group_features.push_back(m_feature_extractor.extract(windows[group_begin + b].samples()));
+            const std::vector<float>& samples = windows[group_begin + b].samples();
+            if (m_mask_padding) {
+                group_features.push_back(m_feature_extractor.extract(samples));
+            } else {
+                group_features.push_back(m_feature_extractor.extract_padded(samples, m_silence_features));
+            }
         }
         features_microseconds += PerfMetrics::get_microsec(std::chrono::steady_clock::now() - features_start_time);
 
@@ -258,7 +270,9 @@ ASRDecodedResults SenseVoiceSmall::generate(const AudiosView& audios,
         std::fill_n(textnorm.data<int64_t>(), count, textnorm_id);
 
         m_request.set_tensor("input_features", input_features);
-        m_request.set_tensor("speech_lengths", speech_lengths);
+        if (m_mask_padding) {
+            m_request.set_tensor("speech_lengths", speech_lengths);
+        }
         m_request.set_tensor("language", language);
         m_request.set_tensor("textnorm", textnorm);
 
@@ -270,17 +284,27 @@ ASRDecodedResults SenseVoiceSmall::generate(const AudiosView& audios,
         results.perf_metrics.asr_raw_metrics.encode_inference_durations.emplace_back(infer_ms);
 
         const ov::Tensor logits = m_request.get_tensor("logits");
+        const ov::Shape logits_shape = logits.get_shape();
+        OPENVINO_ASSERT(logits_shape.size() == 3,
+                        "SenseVoiceSmall expects rank-3 [batch, time, vocab] 'logits', but got shape ",
+                        logits_shape,
+                        ".");
         const ov::Tensor encoder_out_lens = m_request.get_tensor("encoder_out_lens");
 
         for (size_t b = 0; b < count; ++b) {
-            const std::vector<int64_t> token_ids = ctc_greedy_decode(logits, encoder_out_lens, b, m_config.blank_id);
+            const AudioWindow& window = windows[group_begin + b];
+            // Without a mask, `encoder_out_lens` is constant, so the valid frames come from the audio length.
+            const size_t valid_frames =
+                m_mask_padding
+                    ? encoder_output_length(encoder_out_lens, logits_shape[0], b)
+                    : FunASRFeatureExtractor::output_frames(window.samples().size()) + sensevoice_prefix_query_tokens;
+            const std::vector<int64_t> token_ids = ctc_greedy_decode(logits, valid_frames, b, m_config.blank_id);
 
             SenseVoiceTranscript transcript;
             const SenseVoiceRichPrefix prefix = parse_rich_prefix(m_tokenizer, token_ids, m_config.lid_dict);
             transcript.language = prefix.language;
             transcript.emotion = prefix.emotion;
             transcript.event = prefix.event;
-            const AudioWindow& window = windows[group_begin + b];
             transcript.samples = window.samples().size();
             const std::vector<int64_t> transcription_token_ids(token_ids.begin() + prefix.rich_token_count,
                                                                token_ids.end());
@@ -359,6 +383,7 @@ void SenseVoiceSmall::validate_generation_config(const ASRGenerationConfig& conf
                     "SenseVoiceSmall uses single-pass CTC greedy decoding and does not support beam search, "
                     "sampling, or tree (EAGLE) decoding. Set num_beams=1, do_sample=false, tree_depth=0.");
     OPENVINO_ASSERT(!config.is_assisting_generation(), "SenseVoiceSmall does not support assisted generation.");
+    OPENVINO_ASSERT(!config.return_avg_logprob, "SenseVoiceSmall does not support 'return_avg_logprob'.");
 }
 
 }  // namespace ov::genai

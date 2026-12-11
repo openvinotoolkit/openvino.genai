@@ -5,7 +5,7 @@ from __future__ import annotations
 import collections.abc
 import openvino._pyopenvino
 import typing
-__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
+__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ClassificationActivation', 'ClassificationPipeline', 'ClassificationResult', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
 class ASRDecodedResultChunk:
     """
     
@@ -151,6 +151,12 @@ class ASRGenerationConfig(GenerationConfig):
                                 pre-configured ASRForcedAligner.
         :type word_timestamps: bool
     
+        :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                                   metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                                   divided by the number of generated tokens plus one. Not supported for non-Whisper
+                                   models, beam search, stop_strings, ignore_eos, or NPU.
+        :type return_avg_logprob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                 Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
@@ -198,6 +204,7 @@ class ASRGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_avg_logprob: bool
     return_timestamps: bool
     task: str | None
     use_itn: bool
@@ -328,6 +335,10 @@ class ASRPipeline:
                     chunk_length_s (int): Maximum length in seconds of an audio chunk processed by one inference.
                         Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
                         By default CPU and GPU do not split audio and NPU uses 30 seconds.
+                    mask_padding (bool): Whether the NPU model masks the padding of the audio. Defaults to True.
+                        Only supported for SenseVoiceSmall on NPU. Set to False to lower latency (for example, with a 5 s
+                        chunk the NPU inference latency is about 17% lower and the first token latency about 11% lower), but
+                        audio much shorter than chunk_length_s can be transcribed less accurately.
         """
     def generate(self, audio_inputs: collections.abc.Sequence[typing.SupportsFloat] | collections.abc.Sequence[collections.abc.Sequence[typing.SupportsFloat]], generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> ASRDecodedResults:
         """
@@ -412,6 +423,12 @@ class ASRPipeline:
                                     For Qwen3-ASR, ASRPipeline must be constructed with a
                                     pre-configured ASRForcedAligner.
             :type word_timestamps: bool
+        
+            :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                                       metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                                       divided by the number of generated tokens plus one. Not supported for non-Whisper
+                                       models, beam search, stop_strings, ignore_eos, or NPU.
+            :type return_avg_logprob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                     Each pair represents (layer_index, head_index).
@@ -1311,6 +1328,115 @@ class ChatHistory:
         """
         Set the tools definitions array.
         """
+class ClassificationActivation:
+    """
+    Activation applied to the classifier logits
+    
+    Members:
+    
+      SOFTMAX : Single-label classification: scores of an item sum to 1
+    
+      SIGMOID : Multi-label classification or a single relevance logit
+    
+      NONE : Raw logits
+    """
+    NONE: typing.ClassVar[ClassificationActivation]  # value = <ClassificationActivation.NONE: 0>
+    SIGMOID: typing.ClassVar[ClassificationActivation]  # value = <ClassificationActivation.SIGMOID: 2>
+    SOFTMAX: typing.ClassVar[ClassificationActivation]  # value = <ClassificationActivation.SOFTMAX: 1>
+    __members__: typing.ClassVar[dict[str, ClassificationActivation]]  # value = {'SOFTMAX': <ClassificationActivation.SOFTMAX: 1>, 'SIGMOID': <ClassificationActivation.SIGMOID: 2>, 'NONE': <ClassificationActivation.NONE: 0>}
+    def __eq__(self, other: typing.Any) -> bool:
+        ...
+    def __getstate__(self) -> int:
+        ...
+    def __hash__(self) -> int:
+        ...
+    def __index__(self) -> int:
+        ...
+    def __init__(self, value: typing.SupportsInt) -> None:
+        ...
+    def __int__(self) -> int:
+        ...
+    def __ne__(self, other: typing.Any) -> bool:
+        ...
+    def __repr__(self) -> str:
+        ...
+    def __setstate__(self, state: typing.SupportsInt) -> None:
+        ...
+    def __str__(self) -> str:
+        ...
+    @property
+    def name(self) -> str:
+        ...
+    @property
+    def value(self) -> int:
+        ...
+class ClassificationPipeline:
+    """
+    
+    Classifies a prompt with optional images using a vision-language classification model.
+    
+    The scores are computed from the logits of the last prompt token. No text is generated, and no chat template or
+    special tokens are added: the caller builds the complete model prompt.
+    """
+    class Config:
+        """
+        
+        Structure to keep ClassificationPipeline configuration parameters.
+        
+        Attributes:
+            classification_activation (ClassificationActivation, optional):
+                Activation applied to the logits. If not set, it is selected from the model: NONE if `problem_type` in
+                config.json is `regression`; SIGMOID if it is `multi_label_classification` or if the model has a single
+                label (logits of shape [1, 1]); SOFTMAX otherwise.
+        """
+        classification_activation: openvino_genai.py_openvino_genai.ClassificationActivation | None
+        @typing.overload
+        def __init__(self) -> None:
+            ...
+        @typing.overload
+        def __init__(self, **kwargs) -> None:
+            ...
+    def __init__(self, models_path: os.PathLike | str | bytes, device: str, config: openvino_genai.py_openvino_genai.ClassificationPipeline.Config | None = None, **kwargs) -> None:
+        """
+                    ClassificationPipeline class constructor.
+                    models_path (os.PathLike): Directory with the exported model, tokenizer and config.json.
+                    device (str): Device to run the model on (e.g., CPU, GPU).
+                    config (ClassificationPipeline.Config): Pipeline configuration.
+                    kwargs: Plugin and configuration properties, e.g. CACHE_DIR=/tmp/, classification_activation=ClassificationActivation.SIGMOID.
+        """
+    def classify(self, text: str, images: collections.abc.Sequence[openvino._pyopenvino.Tensor] = []) -> ClassificationResult:
+        """
+        Classifies a prompt.
+        
+        :param text: Complete model prompt. Images are referenced by native or zero-based `<ov_genai_image_N>` tags.
+        :type text: str
+        :param images: RGB uint8 tensors [H, W, 3] or [1, H, W, 3], one image per tensor.
+        :type images: list[openvino.Tensor]
+        :return: Logits and activated scores, both in label ID order.
+        :rtype: ClassificationResult
+        """
+class ClassificationResult:
+    """
+    Result of classifying one item
+    """
+    def __init__(self) -> None:
+        ...
+    @property
+    def logits(self) -> openvino._pyopenvino.Tensor:
+        """
+        Raw logits [1, num_labels] in label ID order
+        """
+    @logits.setter
+    def logits(self, arg0: openvino._pyopenvino.Tensor) -> None:
+        ...
+    @property
+    def scores(self) -> list[list[float]]:
+        """
+        Logits after the activation. scores[0][i] is the score of label ID i
+        """
+    @scores.setter
+    def scores(self, arg0: collections.abc.Sequence[collections.abc.Sequence[typing.SupportsFloat]]) -> None:
+        ...
 class ContinuousBatchingPipeline:
     """
     This class is used for generation with LLMs with continuous batchig
@@ -3323,11 +3449,20 @@ class LTXVideoTransformer3DModel:
         """
     def get_config(self) -> LTXVideoTransformer3DModel.Config:
         ...
+    @typing.overload
     def infer(self, latent: openvino._pyopenvino.Tensor, timestep: openvino._pyopenvino.Tensor) -> openvino._pyopenvino.Tensor:
         """
                         Performs inference.
                         latent (ov.Tensor): Latent video tensor.
                         timestep (ov.Tensor): Current timestep tensor.
+                        Returns: Denoised latent tensor.
+        """
+    @typing.overload
+    def infer(self, latent: openvino._pyopenvino.Tensor, timestep: typing.SupportsFloat) -> openvino._pyopenvino.Tensor:
+        """
+                        Performs inference with one timestep shared by all tokens.
+                        latent (ov.Tensor): Packed latent video tensor [B, S, C].
+                        timestep (float): Current timestep.
                         Returns: Denoised latent tensor.
         """
     def reshape(self, batch_size: typing.SupportsInt, num_frames: typing.SupportsInt, height: typing.SupportsInt, width: typing.SupportsInt, tokenizer_model_max_length: typing.SupportsInt) -> LTXVideoTransformer3DModel:
@@ -4222,12 +4357,24 @@ class QwenImage21Transformer2DModel:
         """
         Device on which inference will be done
         """
+    def clone(self) -> QwenImage21Transformer2DModel:
+        """
+        Creates an instance with its own infer request, and so its own prefix KV cache, on the same compiled model, e.g. for the unconditional pass of classifier-free guidance.
+        """
     def compile(self, device: str, **kwargs) -> None:
         ...
     def get_config(self) -> QwenImage21Transformer2DModel.Config:
         ...
+    def has_prefix_cache(self) -> bool:
+        """
+        Whether the graph keeps the prefix keys/values in its state. Models exported before the prefix KV cache have no state and always process the whole joint sequence.
+        """
     def infer(self, latent: openvino._pyopenvino.Tensor, timestep: openvino._pyopenvino.Tensor) -> openvino._pyopenvino.Tensor:
         ...
+    def reset_prefix_cache(self) -> None:
+        """
+        Empties the prefix KV cache, keeping the rest of the state (e.g. LoRA).
+        """
     def set_hidden_states(self, tensor_name: str, tensor: openvino._pyopenvino.Tensor) -> None:
         ...
 class QwenImageTransformer2DModel:
@@ -7489,8 +7636,14 @@ class WhisperDecodedResults:
         language:           detected language for the input audio, e.g. "en".
         perf_metrics:       performance metrics with tpot, ttft, etc. of type ov::genai::WhisperPerfMetrics.
         chunks:             optional chunks of resulting sequences with timestamps
+        avg_logprobs:       average log-probability of generated tokens. avg_logprobs[i] corresponds to texts[i] and holds
+                            one entry per processing window in decoding order. Set only when return_avg_logprob is True.
+                            Entries do not map directly to chunks.
     """
     def __str__(self) -> str:
+        ...
+    @property
+    def avg_logprobs(self) -> list[list[float]] | None:
         ...
     @property
     def chunks(self) -> list[WhisperDecodedResultChunk] | None:
@@ -7568,6 +7721,13 @@ class WhisperGenerationConfig(GenerationConfig):
                                 WhisperPipeline("model_path", "CPU", word_timestamps=True);
         :type word_timestamps: bool
     
+        :param return_avg_logprob: If True, report the average log-probability of the generated tokens for each
+                                   processing window in WhisperDecodedResults.avg_logprobs[i]. If the window ends with the
+                                   end-of-transcript (EOT) token, EOT is included in the average; otherwise the sum is
+                                   divided by the number of generated tokens plus one. Not supported with beam search,
+                                   stop_strings, ignore_eos, or NPU.
+        :type return_avg_logprob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
     
@@ -7637,6 +7797,7 @@ class WhisperGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_avg_logprob: bool
     return_timestamps: bool
     task: str | None
     word_timestamps: bool
@@ -7834,6 +7995,13 @@ class WhisperPipeline:
                                     When enabled word_timestamps=True property should be passed to WhisperPipeline constructor:
                                     WhisperPipeline("model_path", "CPU", word_timestamps=True);
             :type word_timestamps: bool
+        
+            :param return_avg_logprob: If True, report the average log-probability of the generated tokens for each
+                                       processing window in WhisperDecodedResults.avg_logprobs[i]. If the window ends with the
+                                       end-of-transcript (EOT) token, EOT is included in the average; otherwise the sum is
+                                       divided by the number of generated tokens plus one. Not supported with beam search,
+                                       stop_strings, ignore_eos, or NPU.
+            :type return_avg_logprob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
             :type alignment_heads: list[tuple[int, int]]

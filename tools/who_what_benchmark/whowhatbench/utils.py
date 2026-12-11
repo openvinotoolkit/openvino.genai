@@ -19,6 +19,7 @@ import itertools
 import transformers
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import importlib.metadata
 import pyarrow.parquet as pq
@@ -612,6 +613,34 @@ def read_json_dataset(dataset_path: str):
 
     logger.info(f"Loaded {len(items)} records from JSON dataset")
     return items
+
+
+def load_reranking_csv(dataset_path):
+    # A text-reranking CSV has one row per query: a "query" column and a "passages"
+    # column holding a JSON list of strings, e.g. ["first passage", "second passage"].
+    df = pd.read_csv(dataset_path, keep_default_na=False)
+    if not {"query", "passages"} <= set(df.columns):
+        raise ValueError(
+            f"Local dataset CSV '{dataset_path}' for text-reranking must contain 'query' and 'passages' columns, "
+            f"got columns: {list(df.columns)}."
+        )
+
+    passages = []
+    for row, value in enumerate(df["passages"], start=1):
+        try:
+            docs = json.loads(value)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"Row {row} of '{dataset_path}': 'passages' must be a JSON list of strings, got {value!r}."
+            ) from e
+        if not isinstance(docs, list) or not docs or not all(isinstance(doc, str) for doc in docs):
+            raise ValueError(
+                f"Row {row} of '{dataset_path}': 'passages' must be a non-empty JSON list of strings, got {value!r}."
+            )
+        passages.append(docs)
+
+    logger.info("Reranking dataset loaded from %s: count=%d", dataset_path, len(df))
+    return {"query": [str(query) for query in df["query"]], "passages": passages}
 
 
 def patch_transformers_gguf_support():

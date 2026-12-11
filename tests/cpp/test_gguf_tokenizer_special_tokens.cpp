@@ -333,6 +333,20 @@ TEST(GGUFTokenizer, Qwen35ChatTemplateUndefinedTestsArePatched) {
     EXPECT_EQ(tokenizer.apply_chat_template(history, false, "{% if other is undefined %}call{% endif %}"), "call");
 }
 
+TEST(GGUFTokenizer, Gemma4ChatTemplateMultilineStringsArePatched) {
+    const std::string chat_template = "{%- if messages[0]['content'] == 'x' -%}{{ raise_exception(\n"
+                                      "    \"first \"\n"
+                                      "    \"second\"\n"
+                                      ") }}{%- endif -%}:{{ messages[0]['content'] }}";
+    auto config = byte_level_bpe_config("");
+    config.config["model"] = std::string("gemma4");
+    config.config["chat_template"] = chat_template;
+    ov::genai::GGUFTokenizer tokenizer(config);
+    ov::genai::ChatHistory history({{{"role", "user"}, {"content", "a"}}});
+    EXPECT_EQ(tokenizer.get_original_chat_template(), chat_template);
+    EXPECT_EQ(tokenizer.apply_chat_template(history, false), ":a");
+}
+
 TEST(GGUFTokenizer, NonQwen35ChatTemplateIsNotPatched) {
     ov::genai::GGUFTokenizer tokenizer(byte_level_bpe_config("qwen2"));
     EXPECT_EQ(tokenizer.get_chat_template(), qwen35_chat_template);
