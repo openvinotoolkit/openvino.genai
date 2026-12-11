@@ -331,6 +331,44 @@ InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
                                const ov::AnyMap device_config)
     : InputsEmbedder(VLMDirectoryModelSource(model_dir), tokenizer, device, device_config) {}
 
+// Text-only inputs: tokenize (with the chat template when needed) and look the tokens up.
+class InputsEmbedderText : public InputsEmbedder::IInputsEmbedder {
+public:
+    InputsEmbedderText(const Tokenizer& tokenizer, EmbeddingsModel::Ptr embedding)
+        : IInputsEmbedder(VLMConfig{}, tokenizer, std::move(embedding)) {}
+
+    ov::Tensor get_inputs_embeds(const std::string& prompt,
+                                 const std::vector<ov::genai::EncodedImage>& images,
+                                 ov::genai::VLMPerfMetrics& metrics,
+                                 bool /*recalculate_merged_embeddings*/,
+                                 const std::vector<size_t>& image_sequence) override {
+        OPENVINO_ASSERT(images.empty() && image_sequence.empty(), "This model takes text input only");
+        ov::Tensor input_ids = get_encoded_input_ids(prompt, metrics);
+        CircularBufferQueueElementGuard<EmbeddingsRequest> guard(m_embedding->get_request_queue().get());
+        ov::Tensor text_embeds = get_text_embedding(guard.get(), input_ids, metrics);
+        // the request owns text_embeds; return a copy
+        ov::Tensor inputs_embeds(text_embeds.get_element_type(), text_embeds.get_shape());
+        text_embeds.copy_to(inputs_embeds);
+        return inputs_embeds;
+    }
+
+    NormalizedPrompt normalize_prompt(const std::string& prompt,
+                                      size_t /*base_id*/,
+                                      const std::vector<EncodedImage>& images) const override {
+        OPENVINO_ASSERT(images.empty(), "This model takes text input only");
+        return {prompt, {}, {}, {}};
+    }
+};
+
+InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings_model,
+                               const Tokenizer& tokenizer,
+                               const std::string& device,
+                               const ov::AnyMap device_config) {
+    m_impl = std::make_shared<InputsEmbedderText>(
+        tokenizer,
+        std::make_shared<EmbeddingsModel>(text_embeddings_model, 1.0f, device, device_config));
+}
+
 InputsEmbedder::InputsEmbedder(const ModelsMap& models_map,
                                const Tokenizer& tokenizer,
                                const std::filesystem::path& config_dir_path,
