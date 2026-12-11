@@ -12,6 +12,7 @@
 #include "kokoro_tts_model.hpp"
 #include "openvino/genai/speech_generation/speech_generation_config.hpp"
 #include "speech_generation/qwen3_tts/qwen3_tts_model.hpp"
+#include "speech_generation/qwen3_tts/qwen3_tts_sync_cb_adapter.hpp"
 #include "speecht5_tts_model.hpp"
 #include "utils.hpp"
 
@@ -90,8 +91,35 @@ Text2SpeechPipeline::Text2SpeechPipeline(const std::filesystem::path& root_dir,
         auto tokenizer = ov::genai::Tokenizer(root_dir);
         m_impl = std::make_shared<SpeechT5TTSImpl>(root_dir, device, properties, tokenizer);
     } else if (backend == SpeechBackend::Qwen3TTS) {
+        const bool is_npu_requested = utils::is_npu_requested(device, properties);
+        const auto [pipeline_properties, attention_backend] = utils::extract_attention_backend(properties, is_npu_requested);
+        const bool explicitly_requires_pa = utils::explicitly_requires_paged_attention(properties, is_npu_requested);
+        OPENVINO_ASSERT(!is_npu_requested || !explicitly_requires_pa,
+                        "Qwen3-TTS PagedAttention is not supported on NPU. Use ATTENTION_BACKEND='SDPA'.");
         auto tokenizer = ov::genai::Tokenizer(root_dir);
-        m_impl = std::make_shared<Qwen3TTSImpl>(root_dir, device, properties, tokenizer);
+        if (is_npu_requested || attention_backend == SDPA_BACKEND) {
+            m_impl = std::make_shared<Qwen3TTSImpl>(root_dir, device, pipeline_properties, tokenizer);
+        } else {
+            auto default_config = utils::get_latency_oriented_scheduler_config();
+            default_config.enable_prefix_caching = false;
+            const auto [device_properties, scheduler_config] = utils::extract_scheduler_config(pipeline_properties, default_config);
+            if (explicitly_requires_pa) {
+                m_impl = make_qwen3_tts_sync_cb_adapter(
+                    root_dir, device, device_properties, scheduler_config, tokenizer);
+            } else {
+#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
+                try {
+                    m_impl = make_qwen3_tts_sync_cb_adapter(
+                        root_dir, device, device_properties, scheduler_config, tokenizer);
+                } catch (const ov::Exception& exception) {
+                    utils::log_paged_attention_fallback(exception);
+                }
+#endif
+                if (!m_impl) {
+                    m_impl = std::make_shared<Qwen3TTSImpl>(root_dir, device, pipeline_properties, tokenizer);
+                }
+            }
+        }
     } else {
         m_impl = std::make_shared<KokoroTTSImpl>(root_dir, device, properties);
     }
