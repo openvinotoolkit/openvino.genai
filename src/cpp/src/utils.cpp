@@ -7,17 +7,22 @@
 #include <algorithm>
 #include <variant>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <regex>
 
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/genai/text_streamer.hpp"
@@ -382,6 +387,29 @@ std::tuple<std::shared_ptr<ov::Node>, int64_t> find_llm_matmul(const std::shared
     return std::make_tuple(matmul, slice_gather_dim);
 }
 
+std::shared_ptr<ov::Node> last_token_pooling(const ov::Output<ov::Node>& hidden_states,
+                                             const ov::Output<ov::Node>& attention_mask,
+                                             bool left_padding) {
+    auto axis_1 = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+
+    // shortcut for left padding. We can slice last token directly
+    if (left_padding) {
+        auto start = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1});
+        auto stop = std::make_shared<ov::op::v0::Constant>(ov::element::i64,
+                                                           ov::Shape{1},
+                                                           std::vector<int64_t>{std::numeric_limits<int64_t>::max()});
+        auto step = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+        auto slice = std::make_shared<ov::op::v8::Slice>(hidden_states, start, stop, step, axis_1);
+        return std::make_shared<ov::op::v15::Squeeze>(slice, axis_1);
+    }
+
+    auto reduce_sum = std::make_shared<ov::op::v1::ReduceSum>(attention_mask, axis_1);
+    auto subtract_1 = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+    auto subtract = std::make_shared<ov::op::v1::Subtract>(reduce_sum, subtract_1);
+
+    return std::make_shared<ov::op::v8::Gather>(hidden_states, subtract, axis_1, 1);
+}
+
 void apply_slice_before_matmul_transformation(std::shared_ptr<ov::Model> model) {
     std::shared_ptr<ov::Node> matmul = nullptr;
     int64_t slice_gather_dim = -1;
@@ -523,7 +551,17 @@ std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
             OPENVINO_THROW("Could not find a model in the directory '", model_dir, "'");
         }
 
-        return singleton_core().read_model(model_path, {}, filtered_properties);
+        auto model = singleton_core().read_model(model_path, {}, filtered_properties);
+        // The IR frontend records the weights file in rt_info only if its weights provider knows the file path. Device
+        // plugins use it when they read weights from the file at compile time (e.g. GPU MoE offloading with
+        // OFFLOAD_RATIO, weightless cache), so users don't have to pass the WEIGHTS_PATH property.
+        if (!model->has_rt_info("__weights_path")) {
+            const auto weights_path = std::filesystem::path(model_path).replace_extension(".bin");
+            if (std::filesystem::exists(weights_path)) {
+                model->get_rt_info()["__weights_path"] = weights_path.string();
+            }
+        }
+        return model;
     }
 }
 
@@ -605,15 +643,23 @@ KVAxesPosition get_kv_axes_pos(std::shared_ptr<const ov::Model> model) {
             continue;
         }
 
+        KVAxesPosition candidate = kv_pos;
+        bool has_seq_len_axis = false;
         for (size_t i = 0; i < shape.rank().get_length(); i++) {
             // Find axis = 0. This would be sequence length axis.
             if (shape[i] == 0) {
-                kv_pos.seq_len = i;
+                candidate.seq_len = i;
+                has_seq_len_axis = true;
             } else if (shape[i].is_dynamic()) {
                 // Dynamic axis is a batch
-                kv_pos.batch = i;
+                candidate.batch = i;
             }
         }
+        if (!has_seq_len_axis) {
+            // Rank-4 state without zero-length axis is a linear attention (ssm) state, not a KV cache
+            continue;
+        }
+        kv_pos = candidate;
         break;
     }
 

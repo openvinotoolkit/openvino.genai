@@ -623,6 +623,98 @@ class TestImageGeneration:
             )
 
 
+# The transformer keeps the text and condition-image keys/values in its state: the first step runs the whole joint
+# sequence and the later ones only the target image's tokens. The reference is optimum-intel on the same model with
+# `use_kv_cache=False`, which runs the whole joint sequence at every step.
+# f32 on both sides, so that the comparison does not depend on the CPU's default inference precision.
+QWEN_IMAGE_21_F32_PROPERTIES = {"INFERENCE_PRECISION_HINT": "f32"}
+
+
+class TestQwenImage21PrefixKVCache:
+    PROMPT = "a red cat on a blue sofa"
+    NUM_STEPS = 4
+    SEED = 42
+
+    @staticmethod
+    def generate_genai_latents(pipe, *args, **kwargs):
+        latents = []
+
+        def callback(step, num_steps, latent):
+            latents.append(np.array(latent.data, copy=True))
+            return False
+
+        generator = ov_genai.TorchGenerator(TestQwenImage21PrefixKVCache.SEED)
+        pipe.generate(*args, generator=generator, callback=callback, **kwargs)
+        return latents[-1]
+
+    @staticmethod
+    def generate_optimum_latents(pipe, **kwargs):
+        import torch
+
+        generator = torch.Generator().manual_seed(TestQwenImage21PrefixKVCache.SEED)
+        return np.asarray(pipe(output_type="latent", use_kv_cache=False, generator=generator, **kwargs).images)
+
+    @pytest.mark.parametrize("image_generation_model", [QWEN_IMAGE_21_MODEL_ID], indirect=True)
+    @pytest.mark.parametrize(
+        "guidance_scale, num_images_per_prompt",
+        [(1.0, 1), (4.0, 1), (4.0, 2)],
+        ids=["no_cfg", "cfg", "cfg_batch2"],
+    )
+    def test_text2image_matches_full_sequence(self, image_generation_model, guidance_scale, num_images_per_prompt):
+        from optimum.intel import OVDiffusionPipeline
+
+        kwargs = {
+            "height": 64,
+            "width": 64,
+            "num_inference_steps": self.NUM_STEPS,
+            "num_images_per_prompt": num_images_per_prompt,
+        }
+        genai_kwargs, optimum_kwargs = dict(kwargs), dict(kwargs)
+        if guidance_scale > 1.0:
+            genai_kwargs.update(negative_prompt="blurry", guidance_scale=guidance_scale)
+            optimum_kwargs.update(negative_prompt="blurry", true_cfg_scale=guidance_scale)
+
+        genai_pipe = ov_genai.Text2ImagePipeline(image_generation_model, "CPU", **QWEN_IMAGE_21_F32_PROPERTIES)
+        latents = self.generate_genai_latents(genai_pipe, self.PROMPT, **genai_kwargs)
+
+        optimum_pipe = OVDiffusionPipeline.from_pretrained(
+            image_generation_model, ov_config=QWEN_IMAGE_21_F32_PROPERTIES
+        )
+        reference = self.generate_optimum_latents(optimum_pipe, prompt=self.PROMPT, **optimum_kwargs)
+
+        assert latents.shape == reference.shape
+        np.testing.assert_allclose(latents, reference, rtol=0, atol=1e-4)
+
+    @pytest.mark.parametrize("image_generation_model", [QWEN_IMAGE_21_MODEL_ID], indirect=True)
+    def test_image2image_cache(self, image_generation_model):
+        from optimum.intel import OVPipelineForImage2Image
+        from PIL import Image
+
+        image = np.random.default_rng(0).integers(0, 255, (48, 80, 3), dtype=np.uint8)
+        kwargs = {"height": 64, "width": 64, "num_inference_steps": self.NUM_STEPS, "negative_prompt": "blurry"}
+
+        genai_pipe = ov_genai.Image2ImagePipeline(image_generation_model, "CPU", **QWEN_IMAGE_21_F32_PROPERTIES)
+        latents = self.generate_genai_latents(
+            genai_pipe, self.PROMPT, ov.Tensor(image[None]), guidance_scale=4.0, **kwargs
+        )
+        # The second generation starts from an empty cache again.
+        latents_again = self.generate_genai_latents(
+            genai_pipe, self.PROMPT, ov.Tensor(image[None]), guidance_scale=4.0, **kwargs
+        )
+        np.testing.assert_array_equal(latents, latents_again)
+
+        optimum_pipe = OVPipelineForImage2Image.from_pretrained(
+            image_generation_model, ov_config=QWEN_IMAGE_21_F32_PROPERTIES
+        )
+        reference = self.generate_optimum_latents(
+            optimum_pipe, prompt=self.PROMPT, image=Image.fromarray(image), true_cfg_scale=4.0, **kwargs
+        )
+        assert latents.shape == reference.shape
+        # GenAI preprocesses the condition image differently from optimum-intel (about 5e-2 apart without the cache), so
+        # only a wrong cache, which moves the latents by much more, is caught here.
+        np.testing.assert_allclose(latents, reference, rtol=0, atol=0.1)
+
+
 @pytest.mark.xfail(reason="CVS-178687 z-image is not implemented in optimum-intel yet")
 class TestZImageGeneration:
     @pytest.mark.parametrize("image_generation_model", [ZIMAGE_MODEL_ID], indirect=True)
