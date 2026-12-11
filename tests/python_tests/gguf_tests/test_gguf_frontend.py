@@ -1318,20 +1318,22 @@ def test_gguf_vlm_gemma3_chat_cache_after_cancel(tiny_gguf_vlm_model, tmp_path):
     next_image = ov.Tensor(np.full((1, 48, 64, 3), 255, dtype=np.uint8))
 
     def generate_after_optional_cancel(cancel):
-        pipe.start_chat()
-        pipe.generate(prompt, images=[image], max_new_tokens=1, do_sample=False, ignore_eos=True)
+        history = genai.ChatHistory([{"role": "user", "content": prompt}])
+        first = pipe.generate(history, images=[image], max_new_tokens=1, do_sample=False, ignore_eos=True)
+        history.append({"role": "assistant", "content": first.texts[0]})
         if cancel:
+            history.append({"role": "user", "content": "Discard."})
             cancelled = pipe.generate(
-                "Discard.",
+                history,
                 images=[cancelled_image],
                 max_new_tokens=8,
                 ignore_eos=True,
                 streamer=lambda _: genai.StreamingStatus.CANCEL,
             )
             assert cancelled.perf_metrics.get_num_generated_tokens() < 8
-        result = pipe.generate("Next.", images=[next_image], **config)
-        pipe.finish_chat()
-        return result
+            history.pop()
+        history.append({"role": "user", "content": "Next."})
+        return pipe.generate(history, images=[next_image], **config)
 
     after_cancel = generate_after_optional_cancel(True)
     without_cancel = generate_after_optional_cancel(False)
@@ -1360,4 +1362,3 @@ def test_gguf_vlm_gemma3_chat_image_slice_metrics(tiny_gguf_vlm_model):
     history.append({"role": "user", "content": "Describe the next image."})
     third = pipe.generate(history, images=[image], **config)
     assert third.perf_metrics.vlm_raw_metrics.per_image_slice_counts == [1]
-    pipe.finish_chat()
