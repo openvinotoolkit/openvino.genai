@@ -14,6 +14,7 @@ from utils.network import retry_request
 # Tiny checkpoints of the model types genai-cli exports natively.
 SUPPORTED_ARCHITECTURES = {
     "molmo2": "optimum-intel-internal-testing/tiny-random-molmo2",
+    "minicpmv": "<hf-org>/tiny-random-minicpmv-TODO",
 }
 
 # The OpenVINO GenAI pipeline and the IRs of every task the native exporters produce.
@@ -27,6 +28,17 @@ TASK_SUBMODELS = {
         "openvino_vision_embeddings_model.xml",
     ),
 }
+
+# IRs a model type exports in addition to the ones of its task.
+MODEL_EXTRA_SUBMODELS = {
+    "minicpmv": ("openvino_resampler_model.xml",),
+}
+
+
+def submodels(model_type: str, task: str) -> tuple[str, ...]:
+    """The IRs the export of ``model_type`` for ``task`` produces (tokenizers excluded)."""
+    return (*TASK_SUBMODELS[task], *MODEL_EXTRA_SUBMODELS.get(model_type, ()))
+
 
 EXPORTS = [
     (model_type, task) for model_type in SUPPORTED_ARCHITECTURES for task in get_native_exporter(model_type, None).TASKS

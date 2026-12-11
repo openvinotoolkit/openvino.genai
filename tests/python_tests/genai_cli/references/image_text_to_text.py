@@ -16,10 +16,46 @@ import sys
 
 import torch
 from PIL import Image
-from transformers import AutoModelForImageTextToText, AutoProcessor, GenerationConfig
+from transformers import AutoConfig, AutoModel, AutoModelForImageTextToText, AutoProcessor, GenerationConfig
+
+
+def _minicpmv_generate(model_dir: str, image_path: str, prompt: str, config: GenerationConfig) -> dict:
+    """MiniCPM-V remote code has no chat template processor and its generate() always stops at the end of sequence
+    tokens: the prompt is laid out as MiniCPMV.chat does, and the language model generates from the input embeddings."""
+    model = AutoModel.from_pretrained(model_dir, trust_remote_code=True, torch_dtype=torch.float32).eval()
+    processor = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
+    # generate() takes the values left at their defaults in the passed config from the model generation config.
+    model.llm.generation_config.eos_token_id = None
+    results = {}
+    for name, images in (("text", []), ("image", [Image.open(image_path).convert("RGB")])):
+        content = "\n".join(["(<image>./</image>)"] * len(images) + [prompt])
+        text = processor.tokenizer.apply_chat_template(
+            [{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True
+        )
+        inputs = processor([text], [images], return_tensors="pt")
+        with torch.no_grad():
+            inputs_embeds, _ = model.get_vllm_embedding(inputs)
+            outputs = model.llm.generate(
+                inputs_embeds=inputs_embeds,
+                attention_mask=inputs["attention_mask"],
+                generation_config=config,
+                output_logits=True,
+                return_dict_in_generate=True,
+            )
+        # generate() from inputs_embeds returns the new tokens only.
+        tokens = outputs.sequences[0]
+        log_prob = sum(torch.log_softmax(logits[0], -1)[token].item() for logits, token in zip(outputs.logits, tokens))
+        results[name] = {"tokens": tokens.tolist(), "log_prob": log_prob}
+    return results
 
 
 def main(model_dir: str, image_path: str, prompt: str, max_new_tokens: str, output: str) -> None:
+    if AutoConfig.from_pretrained(model_dir, trust_remote_code=True).model_type == "minicpmv":
+        config = GenerationConfig(max_new_tokens=int(max_new_tokens), do_sample=False)
+        results = _minicpmv_generate(model_dir, image_path, prompt, config)
+        with open(output, "w", encoding="utf-8") as file:
+            json.dump(results, file)
+        return
     model = AutoModelForImageTextToText.from_pretrained(model_dir, trust_remote_code=True, dtype=torch.float32).eval()
     processor = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
     # generate() takes the values left at their defaults in the passed config from the model generation config.

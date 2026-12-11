@@ -336,12 +336,17 @@ def copy_model_files(src_dir: Path, output: Path) -> None:
         shutil.copyfile(src, dst)
 
 
-def convert_tokenizer(model_dir: Path, output: Path, chat_template: str | None = None) -> None:
-    """Converts the Hugging Face tokenizer to openvino_tokenizer.xml / openvino_detokenizer.xml."""
+def convert_tokenizer(
+    model_dir: Path, output: Path, chat_template: str | None = None, trust_remote_code: bool = False
+) -> None:
+    """Converts the Hugging Face tokenizer to openvino_tokenizer.xml / openvino_detokenizer.xml.
+
+    ``trust_remote_code`` is needed for tokenizer classes that are defined by code in the model repository.
+    """
     from openvino_tokenizers import convert_tokenizer as ov_convert_tokenizer
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=trust_remote_code)
     tokenizer.padding_side = "left"
     tokenizer.truncation_side = "left"
     ov_tokenizer, ov_detokenizer = ov_convert_tokenizer(tokenizer, with_detokenizer=True)

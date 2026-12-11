@@ -17,11 +17,11 @@ from genai_cli.utils import (
     EXPORTS,
     SUPPORTED_ARCHITECTURES,
     TASK_PIPELINES,
-    TASK_SUBMODELS,
     download,
     export,
     generates_text,
     num_compressed_weight_nodes,
+    submodels,
 )
 
 # Submodel holding the KV cache, which GenAI pipelines need to be stateful.
@@ -52,7 +52,7 @@ def test_every_native_exporter_is_tested():
 
 def test_export(exported_model):
     model_type, task, _, output = exported_model
-    for submodel in (*TASK_SUBMODELS[task], "openvino_tokenizer.xml", "openvino_detokenizer.xml"):
+    for submodel in (*submodels(model_type, task), "openvino_tokenizer.xml", "openvino_detokenizer.xml"):
         assert (output / submodel).is_file(), f"{submodel} was not created by the {model_type} export"
 
     stateful_model = ov.Core().read_model(output / TASK_STATEFUL_SUBMODEL[task])
@@ -62,17 +62,27 @@ def test_export(exported_model):
     assert not any(name.startswith("past_key_values") for name in input_names)
     # Without --weight-format, the tiny models keep their fp32 weights.
     assert not _has_constants_of_type(stateful_model, ov.Type.f16)
-    for submodel in TASK_SUBMODELS[task]:
+    for submodel in submodels(model_type, task):
         assert num_compressed_weight_nodes(ov.Core().read_model(output / submodel)) == {}
 
     assert generates_text(output, task)
 
 
+# Prefix an exporter adds to the chat template: MiniCPM-V's processor adds the BOS token, which VLMPipeline does not
+# add to a templated prompt.
+CHAT_TEMPLATE_PREFIX = {"minicpmv": "{{ bos_token }}"}
+
+
 def test_exported_tokenizer(exported_model):
-    _, _, model_dir, output = exported_model
+    model_type, _, model_dir, output = exported_model
     tokenizer = Tokenizer(output)
     # The processor's chat template, which also lays out the images, takes precedence over the tokenizer's one.
-    assert tokenizer.get_original_chat_template() == (model_dir / "chat_template.jinja").read_text(encoding="utf-8")
+    processor_template = model_dir / "chat_template.jinja"
+    if processor_template.is_file():
+        expected_template = processor_template.read_text(encoding="utf-8")
+    else:
+        expected_template = json.loads((model_dir / "tokenizer_config.json").read_text(encoding="utf-8"))["chat_template"]
+    assert tokenizer.get_original_chat_template() == CHAT_TEMPLATE_PREFIX.get(model_type, "") + expected_template
     # Batches are padded on the left, as GenAI pipelines expect.
     attention_mask = tokenizer.encode(["Hi", "Hello there, how are you"]).attention_mask.data
     assert attention_mask[0, 0] == 0 and attention_mask[0, -1] == 1
@@ -112,7 +122,7 @@ def test_export_fp16_model(tmp_path, model_type, task):
 @pytest.mark.parametrize("model_type, task", EXPORTS)
 def test_export_with_disable_convert_tokenizer(tmp_path, model_type, task):
     export(download(model_type), tmp_path, model_type, ["--task", task, "--disable-convert-tokenizer"])
-    for submodel in TASK_SUBMODELS[task]:
+    for submodel in submodels(model_type, task):
         assert (tmp_path / submodel).is_file()
     assert not (tmp_path / "openvino_tokenizer.xml").exists()
     assert not (tmp_path / "openvino_detokenizer.xml").exists()
