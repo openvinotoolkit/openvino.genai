@@ -4,6 +4,7 @@
 #include "model_desc.hpp"
 
 #include "gguf_utils/gguf_tokenizer.hpp"
+#include "gguf_utils/gguf_utils.hpp"
 #include "openvino/genai/llm_pipeline.hpp"
 #include "utils.hpp"
 
@@ -128,7 +129,9 @@ ov::AnyMap resolve_draft_model_request(const std::filesystem::path& models_path,
 
     // The draft is read here, so extensions must be registered first. The main model keeps them for its own reader.
     ov::AnyMap draft_properties = resolved;
-    utils::extract_extensions_to_core(draft_properties);
+    const bool gguf_frontend_registers_extensions_separately =
+        is_gguf_model(models_path) && !gguf_utils::extract_gguf_properties(resolved).use_legacy_reader();
+    utils::extract_extensions_to_core(draft_properties, gguf_frontend_registers_extensions_separately);
     for (const auto& name : {ov::genai::scheduler_config.name(),
                              ov::genai::prompt_lookup.name(),
                              utils::CONFIG_ARG_NAME.c_str(),
