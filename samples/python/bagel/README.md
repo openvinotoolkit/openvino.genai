@@ -76,11 +76,12 @@ Pass the 3 input frames, oldest first. `frames` generates the next 3 frames and 
 python bagel.py BAGEL-7B-MoT-ov-int4 CPU frames "Generate the next frame of this robot video. The task of the robot is: put the white mug on the left plate. In the next frame the robot arm lifts the white mug. Keep the camera viewpoint, the scene and all other objects unchanged." frame_0.png frame_1.png frame_2.png --steps 20
 ```
 
-On NPU, use the 3-frame export and keep the guidance on. `NPUW_BAGEL_MAX_LM_VARIANTS=2` limits the static language model
-variants NPUW keeps, as the 3 guidance contexts of `frames` otherwise compile and evict variants again and again:
+On NPU, use the 3-frame export and keep the guidance on. The pipeline caps the static language model variants NPUW keeps
+at `NPUW_BAGEL_MAX_LM_VARIANTS=2`, as the 3 guidance contexts of `frames` otherwise compile and evict variants again and
+again until the host runs out of memory; raise the cap, or set it to `0` for unlimited, with `--props`:
 
 ```sh
-python bagel.py BAGEL-7B-MoT-ov-int4 NPU frames "Generate the next frame of this robot video. The task of the robot is: put the white mug on the left plate. In the next frame the robot arm lifts the white mug. Keep the camera viewpoint, the scene and all other objects unchanged." frame_0.png frame_1.png frame_2.png --steps 20 --cfg-text 4 --cfg-img 2 --props "NPUW_BAGEL_MAX_LM_VARIANTS=2"
+python bagel.py BAGEL-7B-MoT-ov-int4 NPU frames "Generate the next frame of this robot video. The task of the robot is: put the white mug on the left plate. In the next frame the robot arm lifts the white mug. Keep the camera viewpoint, the scene and all other objects unchanged." frame_0.png frame_1.png frame_2.png --steps 20 --cfg-text 4 --cfg-img 2
 ```
 
 On an NPU 5010 host, with three 256x256 input frames, this command wrote three coherent 512x512 frames (the output is

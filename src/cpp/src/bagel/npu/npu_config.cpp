@@ -44,7 +44,12 @@ ov::AnyMap compile_properties(const ov::AnyMap& properties) {
                       {"NPUW_BAGEL", "YES"},
                       // f16 RMSNorm overflows on the BAGEL residual stream (~1e4 outliers), which corrupts the KV
                       // cache from the second layer on; the same default as VLMPipeline's BAGEL case.
-                      {"NPU_COMPILATION_MODE_PARAMS", "compute-layers-with-higher-precision=Power,ReduceMean"}};
+                      {"NPU_COMPILATION_MODE_PARAMS", "compute-layers-with-higher-precision=Power,ReduceMean"},
+                      // NPUW keeps every static language model variant it compiles. With guidance on, the
+                      // CFG contexts of edit and frames otherwise grow until the host runs out of memory and
+                      // the process is killed; cap the variants so a default run finishes. Callers may raise
+                      // the cap or disable it (0 = unlimited).
+                      {"NPUW_BAGEL_MAX_LM_VARIANTS", "2"}};
     for (const auto& [key, value] : properties) {
         config[key] = value;
     }
