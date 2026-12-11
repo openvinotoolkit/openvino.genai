@@ -91,8 +91,7 @@ jobs:
         platform: macos_14_7
         arch: 'arm64'
         commit_packages_to_provide: wheels,developer_package.tar.gz,openvino_node_npm_package.tar.gz
-        # TODO: unpin after CVS-201315 (extra output tensor names regression) is resolved
-        revision: 04e92b3839a087d25153096d694c0a0fa36eb563
+        revision: latest_available_commit
         # Set specific revision and uncomment to use OV from its PR build:
         # branch_name: master
         # event_name: pull_request
