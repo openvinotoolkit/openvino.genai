@@ -1046,7 +1046,8 @@ def genai_gen_image2image(model, prompt, image, num_inference_steps, generator=N
         **generation_kwargs,
     }
     if not multiple_images:
-        kwargs["strength"] = 0.8
+        # Qwen Image 2.1 conditions on image tokens and only accepts strength=1.0.
+        kwargs["strength"] = 1.0 if getattr(model, "class_name", None) == "QwenImage21Pipeline" else 0.8
     image_tensor = model.generate(prompt, **kwargs)
     return Image.fromarray(image_tensor.data[0])
 
