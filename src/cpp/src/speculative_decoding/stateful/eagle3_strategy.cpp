@@ -1362,11 +1362,12 @@ EncodedResults StatefulEagle3LLMPipeline::build_results(ManualTimer& generate_ti
 }
 
 bool StatefulEagle3LLMPipeline::has_kv_room_for_next_iteration() const {
-    // The past-KV extent is total - reserved, where `reserved` slots are kept free by NPUW for one step's new
-    // entries (padded up from the requested window, e.g. to a multiple of 8).
-    const auto fits = [](const Eagle3InferWrapperBase& wrapper, size_t window) {
+    // NPUW reports the effective reservation for one upcoming step (at least the compile-time window,
+    // padded up to a multiple of 8 for multi-token windows).
+    const auto fits = [](const Eagle3InferWrapperBase& wrapper, size_t compile_window) {
         const size_t total = wrapper.kv_total_size();
-        return total == 0 || wrapper.get_sequence_length() + window + wrapper.kv_reserved_slots() <= total;
+        const size_t reservation = std::max(wrapper.kv_reserved_slots(), compile_window);
+        return total == 0 || wrapper.get_sequence_length() + reservation <= total;
     };
     return fits(*m_target, m_compile_config.target_max_gen_tokens()) &&
            (!m_draft_enabled || fits(*m_draft, m_compile_config.draft_max_gen_tokens()));
@@ -1418,12 +1419,6 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
     if (!m_draft_enabled) {
         while (!eos_reached && generated_tokens < config.max_new_tokens &&
                streaming_status == ov::genai::StreamingStatus::RUNNING) {
-            if (!has_kv_room_for_next_iteration()) {
-                GENAI_WARN("Stopping generation after %zu tokens: the NPU KV cache is full. "
-                           "Increase \"MIN_RESPONSE_LEN\" to generate more tokens.",
-                           generated_tokens);
-                break;
-            }
             InferContext ctx;
             ctx.input_token_count = 1;
             const auto result = m_target->forward(ctx);
