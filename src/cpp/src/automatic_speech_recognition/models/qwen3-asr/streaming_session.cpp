@@ -8,6 +8,7 @@
 #include <chrono>
 #include <iterator>
 
+#include "automatic_speech_recognition/models/qwen3-asr/first_seen_passes.hpp"
 #include "automatic_speech_recognition/sliding_window.hpp"
 #include "pipeline_base.hpp"
 
@@ -188,6 +189,10 @@ void Qwen3ASRStreamingSessionImpl::decode_current_accum(ASRPerfMetrics& perf_met
     const std::string raw_out =
         m_pipeline->infer_streaming_chunk(m_audio_accum, prefix, m_generation_config, perf_metrics);
 
+    // The tail the previous pass left uncommitted, before this pass replaces it below. Taken after the decode, which
+    // can throw, so a failed pass leaves it untouched.
+    const std::string previous_partial_text = m_current_partial_text;
+
     const std::string full_raw = prefix + raw_out;
     auto [language, text] = m_pipeline->parse_asr_output(full_raw, m_generation_config.language);
     strip_trailing_replacement_chars(text);
@@ -195,9 +200,6 @@ void Qwen3ASRStreamingSessionImpl::decode_current_accum(ASRPerfMetrics& perf_met
     const size_t this_chunk_index = m_chunk_count;
     const bool text_repeated = this_chunk_index > 0 && text == m_current_text;
     m_repeat_pass_count = text_repeated ? m_repeat_pass_count + 1 : 0;
-    if (!text_repeated) {
-        m_last_text_change_pass = this_chunk_index;
-    }
     m_current_text = std::move(text);
 
     // candidate_full_text = tokens from THIS pass stable enough to survive into the next decode
@@ -231,18 +233,29 @@ void Qwen3ASRStreamingSessionImpl::decode_current_accum(ASRPerfMetrics& perf_met
     const bool partial_follows_committed = m_current_text.size() >= committed_len_this_pass;
     m_current_partial_text = partial_follows_committed ? m_current_text.substr(committed_len_this_pass) : m_current_text;
 
+    // The pass in which each byte of this pass's text beyond the committed prefix was first seen. The tail of the
+    // previous pass continues this one unless the previous pass's output was fully replaced, which a prefix-free pass
+    // over text that is already committed does, so there is nothing to continue then.
+    const bool tail_continues_previous = !prefix_text.empty() || m_current_committed_text.empty();
+    const std::string no_tail;
+    const std::vector<size_t> no_first_seen;
+    const std::vector<size_t> first_seen =
+        assign_first_seen_passes(tail_continues_previous ? previous_partial_text : no_tail,
+                                 tail_continues_previous ? m_partial_first_seen : no_first_seen,
+                                 delta + m_current_partial_text,
+                                 this_chunk_index);
+
     // Rollback counts unstable tokens from the end of each pass's output, so once the speech stops and no new
     // tokens follow, the tail would stay pending until its audio leaves the window and the pass over silence
     // replaces it. Decoded text that repeats unchanged across passes is stable, so its pending tail is committed.
-    size_t record_chunk_index = this_chunk_index;
+    // Its words keep the pass in which they were first seen, which is not this one.
     if (m_repeat_pass_count >= REPEATED_PASS_NUM_TO_COMMIT_TAIL &&
         this_chunk_index >= m_streaming_config.warmup_pass_num && partial_follows_committed &&
         !m_current_partial_text.empty()) {
         delta += m_current_partial_text;
         m_current_partial_text.clear();
-        // The tail is grounded in the audio of the pass that last changed the text, not in this pass's.
-        record_chunk_index = m_last_text_change_pass;
     }
+    m_partial_first_seen.assign(first_seen.begin() + static_cast<std::ptrdiff_t>(delta.size()), first_seen.end());
 
     // A pass whose prefix is empty decodes its audio independently of the committed text, so a commit that follows
     // existing committed text needs a separator. The separator is added to the reported text only: the history, and
@@ -252,7 +265,14 @@ void Qwen3ASRStreamingSessionImpl::decode_current_accum(ASRPerfMetrics& perf_met
     }
     std::string emitted = delta;
     if (!delta.empty()) {
-        m_commit_history.push_back({record_chunk_index, delta});
+        // One history entry per run of text that was first seen in the same pass.
+        size_t run_begin = 0;
+        for (size_t i = 1; i <= delta.size(); ++i) {
+            if (i == delta.size() || first_seen[i] != first_seen[run_begin]) {
+                m_commit_history.push_back({first_seen[run_begin], delta.substr(run_begin, i - run_begin)});
+                run_begin = i;
+            }
+        }
         if (m_join_pending) {
             emitted = join_to_committed(m_current_committed_text, delta);
             m_join_pending = false;
@@ -279,7 +299,6 @@ ASRStreamingResult Qwen3ASRStreamingSessionImpl::process(const std::vector<float
         std::deque<CommitRecord> saved_commit_history = m_commit_history;
         std::string saved_current_text = m_current_text;
         const size_t saved_repeat_pass_count = m_repeat_pass_count;
-        const size_t saved_last_text_change_pass = m_last_text_change_pass;
         try {
             // m_audio_accum has been fully decoded by every previous pass, so its size before the merge is
             // exactly how much audio is safe to drop.
@@ -297,7 +316,6 @@ ASRStreamingResult Qwen3ASRStreamingSessionImpl::process(const std::vector<float
             m_commit_history = std::move(saved_commit_history);
             m_current_text = std::move(saved_current_text);
             m_repeat_pass_count = saved_repeat_pass_count;
-            m_last_text_change_pass = saved_last_text_change_pass;
             throw;
         }
     }

@@ -43,11 +43,13 @@ private:
 
     std::vector<float> m_audio_accum;
 
-    // One entry per decode pass that advanced committed_text, holding just that pass's own
-    // (parsed, tag-free) contribution. bounded_prefix() rebuilds the decoder's prefix by
-    // concatenating these fresh every pass -- never a persistent chain that could silently erode.
-    // Entries are evicted in decode_current_accum() once m_total_dropped_samples has advanced past
-    // the absolute sample range that grounded that chunk's own audio, not a static chunk-count margin.
+    // Committed (parsed, tag-free) text, split into runs by the decode pass in which each run was first seen in the
+    // decoder's output (see assign_first_seen_passes()). That pass's newest chunk holds the audio the words were
+    // spoken in, while the pass that committed them can be later, because the last tokens of every pass are held back
+    // as unstable. bounded_prefix() rebuilds the decoder's prefix by concatenating these fresh every pass -- never a
+    // persistent chain that could silently erode. Entries are evicted in decode_current_accum() once
+    // m_total_dropped_samples has advanced past the absolute sample range of the chunk they were first seen in, so a
+    // prefix does not contain text whose audio left the window.
     struct CommitRecord {
         size_t chunk_index;
         std::string text_delta;
@@ -67,10 +69,11 @@ private:
     std::string m_current_new_committed_text;
     std::string m_current_partial_text;
 
-    // Consecutive decode passes whose decoded text equalled the previous pass's, and the index of the latest pass
-    // whose text differed from its predecessor's.
+    // Consecutive decode passes whose decoded text equalled the previous pass's.
     size_t m_repeat_pass_count = 0;
-    size_t m_last_text_change_pass = 0;
+
+    // The decode pass in which each byte of m_current_partial_text was first seen.
+    std::vector<size_t> m_partial_first_seen;
 
     // True while the next committed text follows existing committed text but was decoded without a prefix, because
     // every history entry was evicted with its audio.
