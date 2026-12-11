@@ -59,25 +59,41 @@ def _build_parser() -> ArgumentParser:
     return parser
 
 
-def _read_model_config(model: str, cache_dir: str | None) -> dict | None:
-    """Reads config.json of a local or Hub model as plain JSON (no remote code is run)."""
+def _read_json_file(model: str, filename: str, cache_dir: str | None) -> dict | None:
+    """Reads ``filename`` of a local or Hub model as plain JSON, None if the model has no such file."""
     path = Path(model)
     if path.is_dir():
-        config_path = path / "config.json"
-        if not config_path.is_file():
+        file_path = path / filename
+        if not file_path.is_file():
             return None
     else:
         from huggingface_hub import hf_hub_download
         from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
 
         try:
-            config_path = Path(hf_hub_download(model, "config.json", cache_dir=cache_dir))
+            file_path = Path(hf_hub_download(model, filename, cache_dir=cache_dir))
         except (EntryNotFoundError, HfHubHTTPError, OSError, ValueError) as error:
-            # No config.json (e.g. a diffusers repository), offline or not a valid repository id: let
-            # optimum_fallback.export_with_optimum_intel handle the model and report the problem.
-            logger.debug(f"Cannot download config.json of {model}: {error}")
+            # No such file, offline or not a valid repository id: let optimum_fallback.export_with_optimum_intel
+            # handle the model and report the problem.
+            logger.debug(f"Cannot download {filename} of {model}: {error}")
             return None
-    return json.loads(config_path.read_text(encoding="utf-8"))
+    return json.loads(file_path.read_text(encoding="utf-8"))
+
+
+def _read_model_config(model: str, cache_dir: str | None) -> dict | None:
+    """Reads config.json of a local or Hub model as plain JSON (no remote code is run), or model_index.json for a
+    diffusers pipeline, which has no config.json."""
+    config = _read_json_file(model, "config.json", cache_dir)
+    if config is None:
+        config = _read_json_file(model, "model_index.json", cache_dir)
+    return config
+
+
+def _model_type(config: dict | None) -> str | None:
+    """``model_type`` of config.json, or the pipeline class (``_class_name``) of a diffusers model_index.json."""
+    if not config:
+        return None
+    return config.get("model_type") or config.get("_class_name")
 
 
 def native_exporter_for_model(model: str, library: str | None = None, cache_dir: str | None = None):
@@ -89,12 +105,12 @@ def native_exporter_for_model(model: str, library: str | None = None, cache_dir:
 def _native_exporter_for_config(config: dict | None, library: str | None):
     from openvino_genai._cli.exporters import get_native_exporter
 
-    model_type = config.get("model_type") if config else None
+    model_type = _model_type(config)
     return model_type, get_native_exporter(model_type, library)
 
 
 def _export_openvino(parser: ArgumentParser, args, argv: list[str], export_argv: list[str]) -> int:
-    from openvino_genai._cli.uv_env import installed_version, is_satisfied, reexec_with
+    from openvino_genai._cli.uv_env import is_satisfied, reexec_with
 
     config = _read_model_config(args.model, args.cache_dir)
     model_type, exporter_cls = _native_exporter_for_config(config, args.library)
@@ -107,19 +123,25 @@ def _export_openvino(parser: ArgumentParser, args, argv: list[str], export_argv:
         exporter_cls.validate_args(args)
     except ValueError as error:
         parser.error(str(error))
-    transformers_requirement = f"transformers=={exporter_cls.TRANSFORMERS_VERSION}"
-    if not is_satisfied(transformers_requirement):
-        logger.info(
-            f"`{model_type}` is exported with {transformers_requirement}, "
-            f"transformers {installed_version('transformers')} is installed."
-        )
-        return reexec_with([transformers_requirement], argv)
+    requirements = exporter_cls.requirements()
+    missing = [requirement for requirement in requirements if not is_satisfied(requirement)]
+    if missing:
+        logger.info(f"`{model_type}` is exported with {', '.join(missing)}, installed: {_installed_versions(missing)}.")
+        return reexec_with(missing, argv)
 
-    logger.info(
-        f"Exporting `{model_type}` with the native genai-cli exporter (transformers {installed_version('transformers')})"
-    )
+    logger.info(f"Exporting `{model_type}` with the native genai-cli exporter ({_installed_versions(requirements)})")
     exporter_cls(args).export()
     return 0
+
+
+def _installed_versions(requirements: list[str]) -> str:
+    """``name version`` of the installed distributions the requirements select, e.g. ``transformers 4.57.6``."""
+    from packaging.requirements import Requirement
+
+    from openvino_genai._cli.uv_env import installed_version
+
+    names = [Requirement(requirement).name for requirement in requirements]
+    return ", ".join(f"{name} {installed_version(name)}" for name in names)
 
 
 def main(argv: list[str] | None = None) -> int:

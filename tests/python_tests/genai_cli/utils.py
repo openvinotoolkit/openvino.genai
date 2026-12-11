@@ -5,20 +5,22 @@ from pathlib import Path
 
 import openvino as ov
 from huggingface_hub import snapshot_download
-from openvino_genai import VLMPipeline
+from openvino_genai import Text2VideoPipeline, VLMPipeline
 from openvino_genai._cli.exporters import get_native_exporter
 
 from utils.export import export_with_genai_cli, native_genai_cli_model_type
 from utils.network import retry_request
 
-# Tiny checkpoints of the model types genai-cli exports natively.
+# Tiny checkpoints of the model types genai-cli exports natively (the pipeline class of a diffusers model_index.json).
 SUPPORTED_ARCHITECTURES = {
     "molmo2": "optimum-intel-internal-testing/tiny-random-molmo2",
+    "WanPipeline": "optimum-intel-internal-testing/tiny-random-wan2.2-ti2v",
 }
 
 # The OpenVINO GenAI pipeline and the IRs of every task the native exporters produce.
 TASK_PIPELINES = {
     "image-text-to-text": VLMPipeline,
+    "text-to-video": Text2VideoPipeline,
 }
 TASK_SUBMODELS = {
     "image-text-to-text": (
@@ -26,11 +28,30 @@ TASK_SUBMODELS = {
         "openvino_text_embeddings_model.xml",
         "openvino_vision_embeddings_model.xml",
     ),
+    "text-to-video": (
+        "text_encoder/openvino_model.xml",
+        "transformer/openvino_model.xml",
+        "vae_decoder/openvino_model.xml",
+        "vae_encoder/openvino_model.xml",
+    ),
 }
+# The largest submodel, which gets the compression requested with --weight-format.
+TASK_MAIN_SUBMODEL = {
+    "image-text-to-text": "openvino_language_model.xml",
+    "text-to-video": "transformer/openvino_model.xml",
+}
+# The directory of the converted tokenizer in the export.
+TASK_TOKENIZER_DIR = {
+    "image-text-to-text": ".",
+    "text-to-video": "tokenizer",
+}
+# Tasks whose pipelines generate text with a stateful language model.
+TEXT_GENERATION_TASKS = ("image-text-to-text",)
 
 EXPORTS = [
     (model_type, task) for model_type in SUPPORTED_ARCHITECTURES for task in get_native_exporter(model_type, None).TASKS
 ]
+TEXT_GENERATION_EXPORTS = [(model_type, task) for model_type, task in EXPORTS if task in TEXT_GENERATION_TASKS]
 
 
 def download(model_type: str) -> Path:
@@ -72,3 +93,15 @@ def num_compressed_weight_nodes(ov_model: ov.Model) -> dict[str, int]:
 def generates_text(output: Path, task: str) -> bool:
     result = TASK_PIPELINES[task](output, "CPU").generate("Hello", max_new_tokens=3, do_sample=False)
     return len(result.texts) == 1
+
+
+def runs_pipeline(output: Path, task: str) -> bool:
+    """Whether the GenAI pipeline of ``task`` loads the export and generates an output of the expected size."""
+    if task == "text-to-video":
+        video = (
+            TASK_PIPELINES[task](output, "CPU")
+            .generate("a cat", height=32, width=64, num_frames=5, num_inference_steps=2, max_sequence_length=16)
+            .video
+        )
+        return list(video.shape) == [1, 5, 32, 64, 3]
+    return generates_text(output, task)

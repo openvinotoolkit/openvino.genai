@@ -14,6 +14,7 @@ import openvino as ov
 import openvino_genai as ov_genai
 
 from utils.constants import get_ov_cache_converted_models_dir
+from utils.export import export_command
 from utils.atomic_download import AtomicDownloadManager
 from utils.network import retry_request
 
@@ -54,18 +55,12 @@ def video_generation_model(request) -> str:
 
     def convert_model(temp_path: Path) -> None:
         source = _model_source(model_id)
-        command = [
-            "optimum-cli",
-            "export",
-            "openvino",
-            "--model",
-            source,
-            "--trust-remote-code",
-            str(temp_path),
-        ]
+        options = ["--trust-remote-code"]
         # optimum-cli can read the task off a Hub repo's metadata but not off a local directory
         if Path(source).is_dir():
-            command[-1:-1] = ["--task", "text-to-video"]
+            options += ["--task", "text-to-video"]
+        # genai-cli for the pipelines it converts natively (Wan), optimum-cli for the others
+        command = export_command(source, temp_path, options)
         logger.info(f"Conversion command: {' '.join(command)}")
         retry_request(lambda: subprocess.run(command, check=True, text=True, encoding="utf-8", capture_output=True))
 

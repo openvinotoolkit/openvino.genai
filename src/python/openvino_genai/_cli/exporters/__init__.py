@@ -15,6 +15,8 @@ from openvino_genai._cli.exporters.base import NativeExporter, registered_export
 
 # Modules of this package that hold the exporter infrastructure, not exporters.
 _INFRASTRUCTURE_MODULES = {"base", "common"}
+# The libraries native exporters load checkpoints with.
+_NATIVE_LIBRARIES = ("transformers", "diffusers")
 
 
 def _import_exporter_modules() -> None:
@@ -25,7 +27,12 @@ def _import_exporter_modules() -> None:
 
 
 def get_native_exporter(model_type: str | None, library: str | None) -> type[NativeExporter] | None:
-    if library not in (None, "transformers"):
+    """The exporter of ``model_type`` (config.json ``model_type`` or model_index.json ``_class_name``), None if the
+    model is exported through optimum-intel. With ``library`` (``--library``), only an exporter for that library."""
+    if library not in (None, *_NATIVE_LIBRARIES):
         return None
     _import_exporter_modules()
-    return registered_exporters().get(model_type)
+    exporter = registered_exporters().get(model_type)
+    if exporter is None or library not in (None, exporter.LIBRARY):
+        return None
+    return exporter
