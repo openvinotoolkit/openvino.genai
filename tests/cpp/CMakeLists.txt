@@ -49,7 +49,7 @@ if(TARGET openvino::runtime::dev)
     target_link_libraries(${TEST_TARGET_NAME} PRIVATE openvino::runtime::dev openvino::core::dev)
     add_dependencies(${TEST_TARGET_NAME} openvino_mock_plugin_managed_cache)
     target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
-        MOCK_PLUGIN_MANAGED_CACHE_PATH="$<TARGET_FILE:openvino_mock_plugin_managed_cache>")
+        MOCK_PLUGIN_MANAGED_CACHE_FILENAME="$<TARGET_FILE_NAME:openvino_mock_plugin_managed_cache>")
 endif()
 
 # Add OpenCL support if enabled via OpenVINO configuration (consistent with main library)

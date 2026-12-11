@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <list>
 #include <map>
@@ -15,6 +16,15 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#elif defined(__APPLE__)
+#    include <mach-o/dyld.h>
+#endif
 
 #include "continuous_batching/cache/cache_orchestrator.hpp"
 #include "continuous_batching/cache/plugin_managed_cache_manager.hpp"
@@ -230,11 +240,41 @@ std::shared_ptr<ov::Model> make_dummy_cache_inputs_model(bool with_kv_inputs, bo
     return std::make_shared<ov::Model>(outputs, params, "MockCacheInputsModel");
 }
 
+std::filesystem::path resolve_mock_plugin_path() {
+    std::filesystem::path exe_dir;
+#if defined(_WIN32)
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        OPENVINO_ASSERT(len > 0, "GetModuleFileNameW failed");
+        if (len < buf.size()) {
+            buf.resize(len);
+            exe_dir = std::filesystem::path(buf).parent_path();
+            break;
+        }
+        buf.resize(buf.size() * 2);
+    }
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string buf(size, '\0');
+    OPENVINO_ASSERT(_NSGetExecutablePath(buf.data(), &size) == 0, "_NSGetExecutablePath failed");
+    exe_dir = std::filesystem::weakly_canonical(buf.c_str()).parent_path();
+#else
+    exe_dir = std::filesystem::read_symlink("/proc/self/exe").parent_path();
+#endif
+    const auto plugin_path = exe_dir / MOCK_PLUGIN_MANAGED_CACHE_FILENAME;
+    OPENVINO_ASSERT(std::filesystem::exists(plugin_path),
+                    "Mock plugin not found next to test executable: ",
+                    plugin_path.string());
+    return plugin_path;
+}
+
 ov::InferRequest compile_mock_request(const std::shared_ptr<ov::Model>& model,
                                       const std::shared_ptr<MockPluginManagedCache>& mock_cache,
                                       const std::vector<std::string>& execution_devices = {"GPU.0", "GPU.1"}) {
     ov::Core core;
-    core.register_plugin(MOCK_PLUGIN_MANAGED_CACHE_PATH, "MOCK_MP");
+    core.register_plugin(resolve_mock_plugin_path().string(), "MOCK_MP");
     ov::AnyMap props{{"MOCK_EXECUTION_DEVICES", execution_devices}};
     if (mock_cache) {
         props["MOCK_PLUGIN_MANAGED_CACHE"] = ov::PluginManagedCache(mock_cache);
@@ -393,6 +433,10 @@ TEST(TestPluginManagedCacheManagers, ValidationRejectsInvalidConstruction) {
 
     EXPECT_THROW(PluginManagedKVCacheManager(facade, 2, "GPU.0"), std::out_of_range);
     EXPECT_THROW(PluginManagedLinearAttentionCacheManager(facade, 2, "GPU.0"), std::out_of_range);
+
+    // Mismatched CacheKind for the chosen group index throws ov::Exception.
+    EXPECT_THROW(PluginManagedKVCacheManager(facade, 1, "GPU.0"), ov::Exception);
+    EXPECT_THROW(PluginManagedLinearAttentionCacheManager(facade, 0, "GPU.0"), ov::Exception);
 
     // Group mapping rejects duplicate and unsupported CacheKind values.
     EXPECT_THROW(map_plugin_managed_groups({la_group, la_group}), ov::Exception);

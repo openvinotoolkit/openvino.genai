@@ -193,8 +193,8 @@ private:
         const std::string& device,
         const ov::AnyMap& properties
     ) {
-        m_is_npu = device.find("NPU") != std::string::npos;
-        m_is_mp = device.rfind("MP:", 0) == 0;
+        m_is_mp = utils::is_mp_device(device);
+        m_is_npu = !m_is_mp && device.find("NPU") != std::string::npos;
 
         utils::validate_vlm_model_properties(properties);
 
@@ -286,8 +286,8 @@ private:
         const std::string& device,
         const ov::AnyMap& properties
     ) {
-        m_is_npu = device.find("NPU") != std::string::npos;
-        m_is_mp = device.rfind("MP:", 0) == 0;
+        m_is_mp = utils::is_mp_device(device);
+        m_is_npu = !m_is_mp && device.find("NPU") != std::string::npos;
         OPENVINO_ASSERT(!m_is_npu,
             "VLMPipeline initialization from string isn't supported for NPU device");
 

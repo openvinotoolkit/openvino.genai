@@ -182,10 +182,11 @@ extern const std::string PER_MODEL_PROPERTIES;
 /// is never mistaken for it and still reaches the plugin.
 extern const std::string FORWARDED_ADAPTERS_PROPERTY;
 
-/// @brief Resolve properties for @p model_role by merging three layers (priority low to high):
+/// @brief Resolve properties for @p model_role by merging layers (priority low to high):
 ///        1. global (top-level keys, excluding meta keys PER_MODEL_PROPERTIES,
 ///           FORWARDED_ADAPTERS_PROPERTY and DEVICE_PROPERTIES if device is specified)
-///        2. DEVICE_PROPERTIES[device] (only when @p device is non-empty)
+///        2. DEVICE_PROPERTIES[device_family] (e.g. "GPU" for "GPU.0") and DEVICE_PROPERTIES[device]
+///           (only when @p device is non-empty; exact device overrides device family)
 ///        3. PER_MODEL_PROPERTIES[model_role]
 ///        MODEL_PROPERTIES wins over DEVICE_PROPERTIES wins
 ///        over globals.
@@ -203,6 +204,10 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
 /// non-empty. Otherwise (non-MP devices, bare "MP", or malformed empty first entry such as "MP:" or
 /// "MP: ,GPU.1"), returns @p device unchanged so the target plugin reports its standard error.
 std::string extract_mp_primary_device(const std::string& device);
+
+/// @brief Return true when @p device is a valid Model Parallel device specification ("MP:<dev0>,...")
+/// with a non-empty primary device entry.
+bool is_mp_device(const std::string& device);
 
 /// @brief Return a copy of @p properties with all Model Parallel ("MP_*") properties removed.
 /// Strips top-level keys starting with "MP_", removes "MP" / "MP:*" entries (and any nested "MP_*"

@@ -13,3 +13,10 @@ endif()
 target_link_libraries(openvino_mock_plugin_managed_cache PRIVATE openvino::runtime openvino::runtime::dev)
 target_compile_features(openvino_mock_plugin_managed_cache PRIVATE cxx_std_20)
 target_compile_definitions(openvino_mock_plugin_managed_cache PRIVATE IMPLEMENT_OPENVINO_RUNTIME_PLUGIN)
+
+install(TARGETS openvino_mock_plugin_managed_cache
+        COMPONENT tests
+        LIBRARY DESTINATION tests/
+        RUNTIME DESTINATION tests/
+        ARCHIVE DESTINATION tests/
+        EXCLUDE_FROM_ALL)

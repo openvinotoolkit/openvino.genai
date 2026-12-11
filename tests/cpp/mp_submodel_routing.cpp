@@ -193,12 +193,15 @@ TEST(TestMPSubmodelRouting, PreservesDevicePropertiesForRank0AndStripsMPEntries)
     ASSERT_EQ(gpu0_dp.count("INFERENCE_PRECISION_HINT"), 1u);
     EXPECT_EQ(gpu0_dp.at("INFERENCE_PRECISION_HINT").as<std::string>(), "f16");
 
-    // Verify composition with get_model_properties for sub-model compilation on GPU.0
+    // Verify composition with get_model_properties for sub-model compilation on GPU.0:
+    // device-family ("GPU") overrides apply and exact device ("GPU.0") overrides family.
     const auto vision_props = get_model_properties(embedder_props, "vision_embeddings", embedder_device);
     EXPECT_EQ(vision_props.count(ov::device::properties.name()), 0u);
     EXPECT_EQ(vision_props.count("MP_PARALLELISM"), 0u);
     EXPECT_EQ(vision_props.at("CACHE_DIR").as<std::string>(), "/tmp/global");
     EXPECT_EQ(vision_props.at("INFERENCE_PRECISION_HINT").as<std::string>(), "f16");
+    ASSERT_EQ(vision_props.count("NUM_STREAMS"), 1u);
+    EXPECT_EQ(vision_props.at("NUM_STREAMS").as<std::string>(), "4");
 }
 
 TEST(TestMPSubmodelRouting, OmitsDevicePropertiesWhenOnlyMPEntriesPresent) {
@@ -255,6 +258,69 @@ TEST(TestMPSubmodelRouting, PreservesModelPropertiesRoleOverridesAndStripsNested
     EXPECT_EQ(text_resolved.count("MP_PARALLELISM"), 0u);
     EXPECT_EQ(text_resolved.at("CACHE_DIR").as<std::string>(), "/tmp/global");
     EXPECT_EQ(text_resolved.at("NUM_STREAMS").as<std::string>(), "1");
+}
+
+TEST(TestMPSubmodelRouting, StripsNestedDevicePropertiesInsideModelPropertiesAndAppliesFamilyPrecedence) {
+    const ov::AnyMap props = {
+        {"MP_PARALLELISM", std::string("TENSOR")},
+        {"CACHE_DIR", std::string("/tmp/global")},
+        {ov::device::properties.name(), ov::AnyMap{
+            {"GPU", ov::AnyMap{
+                {"NUM_STREAMS", std::string("4")},
+                {"INFERENCE_PRECISION_HINT", std::string("f32")},
+            }},
+            {"GPU.0", ov::AnyMap{
+                {"INFERENCE_PRECISION_HINT", std::string("f16")},
+            }},
+        }},
+        {PER_MODEL_PROPERTIES, ov::AnyMap{
+            {"vision_embeddings", ov::AnyMap{
+                {"MP_COMMUNICATION_BACKEND", std::string("L0_P2P")},
+                {ov::device::properties.name(), ov::AnyMap{
+                    {"MP", ov::AnyMap{{"MP_PARALLELISM", std::string("TENSOR")}}},
+                    {"GPU.0", ov::AnyMap{
+                        {"MP_PARALLELISM", std::string("TENSOR")},
+                        {"PERFORMANCE_HINT", std::string("LATENCY")},
+                    }},
+                }},
+            }},
+        }},
+    };
+
+    const auto [embedder_device, embedder_props] =
+        resolve_embedder_device_and_properties("MP:GPU.0,GPU.1", props);
+    EXPECT_EQ(embedder_device, "GPU.0");
+
+    // Nested DEVICE_PROPERTIES inside MODEL_PROPERTIES["vision_embeddings"] must have MP entries stripped.
+    const auto& model_props = embedder_props.at(PER_MODEL_PROPERTIES).as<ov::AnyMap>();
+    const auto& vision_role = model_props.at("vision_embeddings").as<ov::AnyMap>();
+    EXPECT_EQ(vision_role.count("MP_COMMUNICATION_BACKEND"), 0u);
+    ASSERT_EQ(vision_role.count(ov::device::properties.name()), 1u);
+    const auto& nested_dp = vision_role.at(ov::device::properties.name()).as<ov::AnyMap>();
+    EXPECT_EQ(nested_dp.count("MP"), 0u);
+    ASSERT_EQ(nested_dp.count("GPU.0"), 1u);
+    const auto& nested_gpu0 = nested_dp.at("GPU.0").as<ov::AnyMap>();
+    EXPECT_EQ(nested_gpu0.count("MP_PARALLELISM"), 0u);
+    EXPECT_EQ(nested_gpu0.at("PERFORMANCE_HINT").as<std::string>(), "LATENCY");
+
+    // Verify precedence: global < GPU family < GPU.0 exact.
+    const auto text_resolved = get_model_properties(embedder_props, "text_embeddings", embedder_device);
+    EXPECT_EQ(text_resolved.at("CACHE_DIR").as<std::string>(), "/tmp/global");
+    EXPECT_EQ(text_resolved.at("NUM_STREAMS").as<std::string>(), "4");
+    EXPECT_EQ(text_resolved.at("INFERENCE_PRECISION_HINT").as<std::string>(), "f16");
+}
+
+TEST(TestMPSubmodelRouting, IsMpDeviceMatchesExtractPrimaryDevice) {
+    EXPECT_TRUE(is_mp_device("MP:GPU.0,GPU.1"));
+    EXPECT_TRUE(is_mp_device("MP:NPU.0,NPU.1"));
+    EXPECT_TRUE(is_mp_device("MP: GPU.0 "));
+    EXPECT_FALSE(is_mp_device("MP"));
+    EXPECT_FALSE(is_mp_device("MP:"));
+    EXPECT_FALSE(is_mp_device("MP:   "));
+    EXPECT_FALSE(is_mp_device("MP: ,GPU.1"));
+    EXPECT_FALSE(is_mp_device("GPU.0"));
+    EXPECT_FALSE(is_mp_device("NPU"));
+    EXPECT_FALSE(is_mp_device("AUTO:GPU.0,CPU"));
 }
 
 // ============================================================================
@@ -518,16 +584,20 @@ void build_synthetic_tokenizer_files(const std::filesystem::path& bundle_dir) {
         candidates.emplace_back(env_path);
     }
     candidates.emplace_back("libopenvino_tokenizers.so");
+    std::string last_error;
     for (const auto& candidate : candidates) {
         try {
             tok_so = ov::genai::load_shared_object(candidate);
             if (tok_so) {
                 break;
             }
-        } catch (...) {
+        } catch (const std::exception& ex) {
+            last_error = ex.what();
         }
     }
-    OPENVINO_ASSERT(tok_so != nullptr, "Could not load libopenvino_tokenizers.so");
+    OPENVINO_ASSERT(tok_so != nullptr,
+                    "Could not load libopenvino_tokenizers.so",
+                    last_error.empty() ? "" : (": " + last_error));
 
     std::vector<std::string> vocab = {
         "<|endoftext|>",     // 0 (eos)

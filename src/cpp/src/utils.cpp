@@ -449,17 +449,23 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
         result.insert(property);
     }
 
-    // Layer 2: DEVICE_PROPERTIES[device] over globals.
+    // Layer 2: DEVICE_PROPERTIES[device_family] then DEVICE_PROPERTIES[device] over globals.
     if (!device.empty()) {
         auto dp_it = properties.find(ov::device::properties.name());
         if (dp_it != properties.end()) {
             const auto& dp_map = dp_it->second.as<ov::AnyMap>();
-            auto dev_it = dp_map.find(device);
-            if (dev_it != dp_map.end()) {
-                for (const auto& property : dev_it->second.as<ov::AnyMap>()) {
-                    result.insert_or_assign(property.first, property.second);
+            auto apply_device_map = [&](const std::string& dev_key) {
+                auto dev_it = dp_map.find(dev_key);
+                if (dev_it != dp_map.end()) {
+                    for (const auto& property : dev_it->second.as<ov::AnyMap>()) {
+                        result.insert_or_assign(property.first, property.second);
+                    }
                 }
+            };
+            if (const size_t dot_pos = device.find('.'); dot_pos != std::string::npos && dot_pos > 0) {
+                apply_device_map(device.substr(0, dot_pos));
             }
+            apply_device_map(device);
         }
     }
 
@@ -481,7 +487,7 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
 
 namespace {
 
-std::string trim_ascii_whitespace(const std::string& str) {
+std::string trim_ascii_whitespace(std::string_view str) {
     size_t start = 0;
     while (start < str.size() && std::isspace(static_cast<unsigned char>(str[start]))) {
         ++start;
@@ -490,26 +496,15 @@ std::string trim_ascii_whitespace(const std::string& str) {
     while (end > start && std::isspace(static_cast<unsigned char>(str[end - 1]))) {
         --end;
     }
-    return str.substr(start, end - start);
+    return std::string(str.substr(start, end - start));
 }
 
-bool is_mp_property_key(const std::string& key) {
+bool is_mp_property_key(std::string_view key) {
     return key.rfind("MP_", 0) == 0;
 }
 
-bool is_mp_device_key(const std::string& key) {
+bool is_mp_device_key(std::string_view key) {
     return key == "MP" || key.rfind("MP:", 0) == 0;
-}
-
-ov::AnyMap strip_mp_keys_from_map(const ov::AnyMap& map) {
-    ov::AnyMap cleaned;
-    for (const auto& [key, val] : map) {
-        if (is_mp_property_key(key)) {
-            continue;
-        }
-        cleaned.emplace(key, val);
-    }
-    return cleaned;
 }
 
 }  // namespace
@@ -521,14 +516,19 @@ std::string extract_mp_primary_device(const std::string& device) {
     }
     const size_t list_start = mp_prefix.size();
     const size_t comma_pos = device.find(',', list_start);
-    const std::string first_entry = (comma_pos == std::string::npos)
-        ? device.substr(list_start)
-        : device.substr(list_start, comma_pos - list_start);
+    const std::string_view device_view(device);
+    const std::string_view first_entry = (comma_pos == std::string::npos)
+        ? device_view.substr(list_start)
+        : device_view.substr(list_start, comma_pos - list_start);
     const std::string trimmed = trim_ascii_whitespace(first_entry);
     if (trimmed.empty()) {
         return device;
     }
     return trimmed;
+}
+
+bool is_mp_device(const std::string& device) {
+    return extract_mp_primary_device(device) != device;
 }
 
 ov::AnyMap strip_mp_properties(const ov::AnyMap& properties) {
@@ -545,7 +545,7 @@ ov::AnyMap strip_mp_properties(const ov::AnyMap& properties) {
                 }
                 if (dev_val.is<ov::AnyMap>()) {
                     const auto& orig_dev_map = dev_val.as<ov::AnyMap>();
-                    auto cleaned_dev = strip_mp_keys_from_map(orig_dev_map);
+                    auto cleaned_dev = strip_mp_properties(orig_dev_map);
                     if (!cleaned_dev.empty() || orig_dev_map.empty()) {
                         filtered_dp.emplace(dev_key, std::move(cleaned_dev));
                     }
@@ -563,7 +563,7 @@ ov::AnyMap strip_mp_properties(const ov::AnyMap& properties) {
             for (const auto& [role_key, role_val] : val.as<ov::AnyMap>()) {
                 if (role_val.is<ov::AnyMap>()) {
                     const auto& orig_role_map = role_val.as<ov::AnyMap>();
-                    auto cleaned_role = strip_mp_keys_from_map(orig_role_map);
+                    auto cleaned_role = strip_mp_properties(orig_role_map);
                     if (!cleaned_role.empty() || orig_role_map.empty()) {
                         filtered_models.emplace(role_key, std::move(cleaned_role));
                     }

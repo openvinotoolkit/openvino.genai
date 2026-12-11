@@ -64,13 +64,13 @@ inline std::map<CacheType, size_t> map_plugin_managed_groups(const std::vector<o
  * and answers in model-level terms -- block sizes, shapes and free memory as if the model were not split -- so
  * the scheduler keeps seeing the caches it knows. Every operation addresses the group by its index.
  */
-template <class CacheManagerInterface>
+template <class CacheManagerInterface, ov::CacheKind ExpectedKind>
 class PluginManagedCacheManager : public CacheManagerInterface {
 public:
     PluginManagedCacheManager(ov::PluginManagedCache cache, size_t index, std::string device)
         : m_cache(std::move(cache)),
           m_index(index),
-          m_group(m_cache.get_groups().at(index)),
+          m_group(validated_group(m_cache, index)),
           m_device(std::move(device)) {
         std::set<size_t> layers;
         for (const auto& tensor : m_group.tensors) {
@@ -139,6 +139,20 @@ protected:
     }
 
 private:
+    static ov::CacheGroupInfo validated_group(const ov::PluginManagedCache& cache, size_t index) {
+        OPENVINO_ASSERT(cache, "PluginManagedCache must not be empty");
+        const auto groups = cache.get_groups();
+        const auto& group = groups.at(index);
+        OPENVINO_ASSERT(group.kind == ExpectedKind,
+                        "Plugin-managed cache group ",
+                        index,
+                        " has kind ",
+                        static_cast<int>(group.kind),
+                        ", expected ",
+                        static_cast<int>(ExpectedKind));
+        return group;
+    }
+
     ov::PluginManagedCache m_cache;
     size_t m_index;
     ov::CacheGroupInfo m_group;
@@ -147,7 +161,8 @@ private:
 };
 
 /// The KEY_VALUE group: key_cache.N / value_cache.N.
-class PluginManagedKVCacheManager final : public PluginManagedCacheManager<IKVCacheManager> {
+class PluginManagedKVCacheManager final
+    : public PluginManagedCacheManager<IKVCacheManager, ov::CacheKind::KEY_VALUE> {
 public:
     using PluginManagedCacheManager::PluginManagedCacheManager;
 
@@ -155,6 +170,12 @@ public:
         const auto name = "value_cache." + std::to_string(layer_id);
         for (const auto& tensor : group().tensors) {
             if (tensor.name == name) {
+                OPENVINO_ASSERT(tensor.shape.rank().is_static() && tensor.shape.size() >= 4 &&
+                                    tensor.shape[3].is_static(),
+                                "The plugin-managed cache tensor ",
+                                name,
+                                " must have a static head dimension at axis 3, got ",
+                                tensor.shape);
                 return tensor.shape[3].get_length();
             }
         }
@@ -168,7 +189,8 @@ public:
 };
 
 /// The LINEAR_ATTENTION_STATE group: <prefix>_state_table.N, one block per sequence.
-class PluginManagedLinearAttentionCacheManager final : public PluginManagedCacheManager<ICacheManager> {
+class PluginManagedLinearAttentionCacheManager final
+    : public PluginManagedCacheManager<ICacheManager, ov::CacheKind::LINEAR_ATTENTION_STATE> {
 public:
     using PluginManagedCacheManager::PluginManagedCacheManager;
 };
