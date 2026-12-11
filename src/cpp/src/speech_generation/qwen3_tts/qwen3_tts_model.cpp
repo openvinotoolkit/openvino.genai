@@ -21,7 +21,11 @@
 #include <nlohmann/json.hpp>
 
 #include <openvino/openvino.hpp>
+#include <openvino/core/parallel.hpp>
 #include <openvino/opsets/opset15.hpp>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #include "json_utils.hpp"
 #include "openvino/genai/perf_metrics.hpp"
@@ -43,12 +47,230 @@ constexpr const char* CODE_PREDICTOR_NAME = "openvino_code_predictor_model.xml";
 constexpr const char* CODEC_ENCODER_NAME = "openvino_codec_encoder.xml";
 
 // Constants used for static-window decoder chunking (NPU/GPU).
+constexpr int64_t DECODER_SHORT_WINDOW_LEN = 64; // short static window for utterances <= 64 frames
 constexpr int64_t DECODER_CHUNK_SIZE = 231;      // effective (non-overlapping) codes fed per chunk
 constexpr int64_t DECODER_LEFT_CONTEXT = 25;     // prior-chunk codes prepended for continuity
 constexpr int64_t DECODER_WINDOW_LEN = DECODER_CHUNK_SIZE + DECODER_LEFT_CONTEXT;  // static decoder window
 constexpr int64_t DECODER_BLEND_FRAMES = 13;      // middle region of DECODER_LEFT_CONTEXT that is cross-faded.
 static_assert(DECODER_LEFT_CONTEXT >= DECODER_BLEND_FRAMES,
               "DECODER_LEFT_CONTEXT must be >= DECODER_BLEND_FRAMES");
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2,fma")))
+void compute_int8_lm_head_avx2_range(const float* x,
+                                     const int8_t* w,
+                                     const float* scale,
+                                     size_t v_begin,
+                                     size_t v_end,
+                                     size_t hidden,
+                                     float* out) {
+    for (size_t v = v_begin; v < v_end; ++v) {
+        const int8_t* wrow = w + v * hidden;
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps();
+        __m256 acc3 = _mm256_setzero_ps();
+        size_t k = 0;
+        for (; k + 32 <= hidden; k += 32) {
+            __m128i w0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow + k));
+            __m128i w1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wrow + k + 16));
+            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w0)), _mm256_loadu_ps(x + k), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w0, 8))), _mm256_loadu_ps(x + k + 8), acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w1)), _mm256_loadu_ps(x + k + 16), acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w1, 8))), _mm256_loadu_ps(x + k + 24), acc3);
+        }
+        __m256 s8 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        __m128 hi = _mm256_extractf128_ps(s8, 1);
+        __m128 lo = _mm256_castps256_ps128(s8);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        float sum = _mm_cvtss_f32(s1);
+        for (; k < hidden; ++k) {
+            sum += x[k] * static_cast<float>(wrow[k]);
+        }
+        out[v] = sum * scale[v];
+    }
+}
+#endif
+
+// Fast parallel host int8 matvec: out[v] = scale[v] * sum_k(x[k] * W[v, k]) for code_predictor lm_head.
+void compute_int8_lm_head(const float* x,
+                          const int8_t* w,
+                          const float* scale,
+                          size_t vocab,
+                          size_t hidden,
+                          float* out) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+        constexpr size_t kBlock = 128;
+        const size_t nblocks = (vocab + kBlock - 1) / kBlock;
+        ov::parallel_for(nblocks, [&](size_t b) {
+            const size_t v0 = b * kBlock;
+            const size_t v1 = std::min(v0 + kBlock, vocab);
+            compute_int8_lm_head_avx2_range(x, w, scale, v0, v1, hidden, out);
+        });
+        return;
+    }
+#endif
+    for (size_t v = 0; v < vocab; ++v) {
+        const int8_t* wrow = w + v * hidden;
+        float sum = 0.0f;
+        for (size_t k = 0; k < hidden; ++k) {
+            sum += x[k] * static_cast<float>(wrow[k]);
+        }
+        out[v] = sum * scale[v];
+    }
+}
+
+// Extract an int8 + f16-scale embedding table from a simple Gather embedding IR.
+bool extract_int8_embed_table(const std::filesystem::path& xml_path,
+                              size_t expected_hidden,
+                              std::vector<int8_t>& out_w,
+                              std::vector<float>& out_s,
+                              size_t& out_rows) {
+    auto model = ov::genai::utils::singleton_core().read_model(xml_path);
+    std::shared_ptr<ov::op::v0::Constant> w_const;
+    std::shared_ptr<ov::op::v0::Constant> s_const;
+    for (const auto& op : model->get_ordered_ops()) {
+        auto c = std::dynamic_pointer_cast<ov::op::v0::Constant>(op);
+        if (!c) {
+            continue;
+        }
+        const auto& sh = c->get_shape();
+        if (c->get_element_type() == ov::element::i8 && sh.size() == 2 && sh[1] == expected_hidden) {
+            w_const = c;
+        } else if ((c->get_element_type() == ov::element::f16 || c->get_element_type() == ov::element::f32) &&
+                   sh.size() == 2 && sh[1] == 1 && sh[0] >= 1024) {
+            s_const = c;
+        }
+    }
+    if (!w_const || !s_const || w_const->get_shape()[0] != s_const->get_shape()[0]) {
+        return false;
+    }
+    out_rows = w_const->get_shape()[0];
+    const int8_t* wp = w_const->get_data_ptr<int8_t>();
+    out_w.assign(wp, wp + out_rows * expected_hidden);
+    out_s.resize(out_rows);
+    if (s_const->get_element_type() == ov::element::f16) {
+        const ov::float16* sp = s_const->get_data_ptr<ov::float16>();
+        for (size_t i = 0; i < out_rows; ++i) {
+            out_s[i] = static_cast<float>(sp[i]);
+        }
+    } else {
+        const float* sp = s_const->get_data_ptr<float>();
+        std::copy_n(sp, out_rows, out_s.data());
+    }
+    return true;
+}
+
+// Strip the 15-head Gather+MatMul lm_head from code_predictor_model for NPU execution
+// and extract its int8 weights + scales to host memory.
+bool strip_predictor_lm_head(const std::shared_ptr<ov::Model>& model,
+                             size_t hidden,
+                             std::vector<int8_t>& out_w,
+                             std::vector<float>& out_s,
+                             size_t& out_heads,
+                             size_t& out_vocab) {
+    std::shared_ptr<ov::Node> norm_out;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (op->get_friendly_name() == "aten::linear/MatMul") {
+            norm_out = op->input_value(0).get_node_shared_ptr();
+            break;
+        }
+    }
+    if (!norm_out) {
+        return false;
+    }
+    std::shared_ptr<ov::op::v0::Constant> w_const;
+    std::shared_ptr<ov::op::v0::Constant> s_const;
+    for (const auto& op : model->get_ordered_ops()) {
+        auto c = std::dynamic_pointer_cast<ov::op::v0::Constant>(op);
+        if (!c) {
+            continue;
+        }
+        const auto& sh = c->get_shape();
+        if (c->get_element_type() == ov::element::i8 && sh.size() == 3 && sh[2] == hidden) {
+            w_const = c;
+        } else if ((c->get_element_type() == ov::element::f16 || c->get_element_type() == ov::element::f32) &&
+                   sh.size() >= 2 && sh[0] >= 1 && sh[0] <= 64 &&
+                   (sh.size() == 3 ? (sh[2] == 1) : true) &&
+                   c->get_byte_size() < 1024 * 1024) {
+            if (w_const && sh[0] == w_const->get_shape()[0]) {
+                s_const = c;
+            }
+        }
+    }
+    if (!w_const) {
+        return false;
+    }
+    if (!s_const) {
+        // Re-scan in case scale appeared before weight in topological order.
+        for (const auto& op : model->get_ordered_ops()) {
+            auto c = std::dynamic_pointer_cast<ov::op::v0::Constant>(op);
+            if (!c) {
+                continue;
+            }
+            const auto& sh = c->get_shape();
+            if ((c->get_element_type() == ov::element::f16 || c->get_element_type() == ov::element::f32) &&
+                sh.size() >= 2 && sh[0] == w_const->get_shape()[0]) {
+                s_const = c;
+                break;
+            }
+        }
+    }
+    if (!s_const) {
+        return false;
+    }
+    out_heads = w_const->get_shape()[0];
+    out_vocab = w_const->get_shape()[1];
+    const int8_t* wp = w_const->get_data_ptr<int8_t>();
+    out_w.assign(wp, wp + out_heads * out_vocab * hidden);
+    out_s.resize(out_heads * out_vocab);
+    const size_t s_per_head = s_const->get_shape()[1];
+    for (size_t h = 0; h < out_heads; ++h) {
+        for (size_t v = 0; v < out_vocab; ++v) {
+            const size_t idx = h * s_per_head + (s_per_head == 1 ? 0 : v);
+            if (s_const->get_element_type() == ov::element::f16) {
+                out_s[h * out_vocab + v] = static_cast<float>(s_const->get_data_ptr<ov::float16>()[idx]);
+            } else {
+                out_s[h * out_vocab + v] = s_const->get_data_ptr<float>()[idx];
+            }
+        }
+    }
+
+    auto old_logits = std::dynamic_pointer_cast<ov::op::v0::Result>(model->output("logits").get_node_shared_ptr());
+    if (!old_logits) {
+        return false;
+    }
+    auto new_res = std::make_shared<ov::opset15::Result>(norm_out->output(0));
+    new_res->output(0).get_tensor().set_names({"last_hidden_state"});
+    model->remove_result(old_logits);
+    model->add_results({new_res});
+    if (ov::genai::utils::has_input(model, "step")) {
+        auto old_step = std::dynamic_pointer_cast<ov::op::v0::Parameter>(model->input("step").get_node_shared_ptr());
+        if (old_step) {
+            model->remove_parameter(old_step);
+        }
+    }
+    model->validate_nodes_and_infer_types();
+    return true;
+}
+
+std::shared_ptr<ov::Model> add_f16_io_ppp(std::shared_ptr<ov::Model> model) {
+    ov::preprocess::PrePostProcessor ppp(model);
+    for (size_t i = 0; i < model->inputs().size(); ++i) {
+        if (model->inputs()[i].get_element_type() == ov::element::f32) {
+            ppp.input(i).tensor().set_element_type(ov::element::f16);
+        }
+    }
+    for (size_t i = 0; i < model->outputs().size(); ++i) {
+        if (model->outputs()[i].get_element_type() == ov::element::f32) {
+            ppp.output(i).tensor().set_element_type(ov::element::f16);
+        }
+    }
+    return ppp.build();
+}
 
 // Component roles used for per-component device routing. Each Qwen3-TTS
 // submodel is a separate IR, so (mirroring the VLM pipeline) the pipeline can
@@ -334,6 +556,13 @@ Qwen3TTSImpl::Qwen3TTSImpl(const std::filesystem::path& models_path,
     }
 
     m_talker_embedding = compile_for(models_path / TALKER_EMBEDDINGS_NAME, roles::TALKER_EMBEDDING);
+    if (extract_int8_embed_table(models_path / TALKER_EMBEDDINGS_NAME,
+                                 m_talker_hidden_size,
+                                 m_talker_emb_table.weight,
+                                 m_talker_emb_table.scale,
+                                 m_talker_emb_table.rows)) {
+        m_talker_emb_table.hidden = m_talker_hidden_size;
+    }
     m_talker_text_embedding = compile_for(models_path / TEXT_EMBEDDINGS_NAME, roles::TALKER_TEXT_EMBEDDING);
     {
         auto [predictor_device, predictor_properties] =
@@ -349,28 +578,75 @@ Qwen3TTSImpl::Qwen3TTSImpl(const std::filesystem::path& models_path,
         auto predictor_model = ov::genai::utils::singleton_core().read_model(predictor_path);
         const bool predictor_on_npu = predictor_device.find("NPU") != std::string::npos;
         if (predictor_on_npu) {
-            // NPU path for code predictor: expose step as [1], convert to stateless,
-            // then freeze to static so explicit KV tensors can be host-managed.
-            expose_scalar_input_as_vector1(predictor_model, "step");
+            size_t lm_heads = 0;
+            size_t lm_vocab = 0;
+            m_predictor_no_head = strip_predictor_lm_head(predictor_model,
+                                                          m_talker_hidden_size,
+                                                          m_pred_lm_w,
+                                                          m_pred_lm_s,
+                                                          lm_heads,
+                                                          lm_vocab);
+            if (!m_predictor_no_head) {
+                expose_scalar_input_as_vector1(predictor_model, "step");
+            }
             ov::pass::StatefulToStateless().run_on_model(predictor_model);
             predictor_model->validate_nodes_and_infer_types();
+
+            // Build M=2 first-step prefill variant (past_len=0) before reshaping to M=1.
+            std::shared_ptr<ov::Model> prefill_model;
+            if (m_predictor_no_head) {
+                prefill_model = predictor_model->clone();
+                std::map<std::string, ov::PartialShape> pf_shapes;
+                for (const auto& in : prefill_model->inputs()) {
+                    const auto name = in.get_any_name();
+                    if (name == "inputs_embeds") {
+                        pf_shapes[name] = ov::PartialShape{1, 2, static_cast<int64_t>(m_talker_hidden_size)};
+                    } else if (name == "attention_mask") {
+                        pf_shapes[name] = ov::PartialShape{1, 1, 2, 2};
+                    } else if (name == "position_ids") {
+                        pf_shapes[name] = ov::PartialShape{1, 2};
+                    } else if (name == "beam_idx") {
+                        pf_shapes[name] = ov::PartialShape{1};
+                    } else if (name.rfind("past_key_values.", 0) == 0) {
+                        const auto& ps = in.get_partial_shape();
+                        pf_shapes[name] = ov::PartialShape{1, ps[1], 0, ps[3]};
+                    }
+                }
+                prefill_model->reshape(pf_shapes);
+                prefill_model = add_f16_io_ppp(prefill_model);
+            }
+
             reshape_predictor_to_static(predictor_model);
             m_predictor_static = true;
             init_static_predictor_meta(predictor_model);
+            if (m_predictor_no_head) {
+                m_pred_num_heads = lm_heads;
+                m_pred_vocab = lm_vocab;
+                m_pred_logits_f32 = ov::Tensor(ov::element::f32, ov::Shape{1, 1, m_pred_vocab});
+                predictor_model = add_f16_io_ppp(predictor_model);
+                m_predictor_f16_io = true;
+            }
 
             m_talker_code_predictor = compile_request(predictor_model,
                                                       roles::CODE_PREDICTOR,
                                                       predictor_device,
                                                       predictor_properties);
+            if (prefill_model) {
+                m_talker_code_predictor_prefill = compile_request(prefill_model,
+                                                                  std::string(roles::CODE_PREDICTOR) + "_prefill",
+                                                                  predictor_device,
+                                                                  predictor_properties);
+            }
 
-            // Cache KV tensors infer request.
+            // Cache KV tensors from infer request.
+            const ov::element::Type expected_kv_type = m_predictor_f16_io ? ov::element::f16 : ov::element::f32;
             for (size_t i = 0; i < m_pred_num_layers; ++i) {
                 m_pred_past_k.emplace_back(m_talker_code_predictor.get_tensor("past_key_values." + std::to_string(i) + ".key"));
                 m_pred_past_v.emplace_back(m_talker_code_predictor.get_tensor("past_key_values." + std::to_string(i) + ".value"));
-                OPENVINO_ASSERT(m_pred_past_k.back().get_element_type() == ov::element::f32,
-                                "Static code predictor past_key_values.", i, ".key must be f32");
-                OPENVINO_ASSERT(m_pred_past_v.back().get_element_type() == ov::element::f32,
-                                "Static code predictor past_key_values.", i, ".value must be f32");
+                OPENVINO_ASSERT(m_pred_past_k.back().get_element_type() == expected_kv_type,
+                                "Static code predictor past_key_values.", i, ".key type mismatch");
+                OPENVINO_ASSERT(m_pred_past_v.back().get_element_type() == expected_kv_type,
+                                "Static code predictor past_key_values.", i, ".value type mismatch");
             }
             m_pred_attn = m_talker_code_predictor.get_tensor("attention_mask");
             m_pred_pos = m_talker_code_predictor.get_tensor("position_ids");
@@ -394,10 +670,20 @@ Qwen3TTSImpl::Qwen3TTSImpl(const std::filesystem::path& models_path,
             ov::Tensor beam_idx(ov::element::i32, ov::Shape{1});
             beam_idx.data<int32_t>()[0] = 0;
             m_talker_code_predictor.set_tensor("beam_idx", beam_idx);
+            if (m_talker_code_predictor_prefill) {
+                m_talker_code_predictor_prefill.set_tensor("beam_idx", beam_idx);
+            }
         }
     }
     m_talker_code_predictor_embedding = compile_for(models_path / CODE_PREDICTOR_EMBEDDINGS_NAME,
                                                     roles::CODE_PREDICTOR_EMBEDDING);
+    if (extract_int8_embed_table(models_path / CODE_PREDICTOR_EMBEDDINGS_NAME,
+                                 m_talker_hidden_size,
+                                 m_pred_emb_table.weight,
+                                 m_pred_emb_table.scale,
+                                 m_pred_emb_table.rows)) {
+        m_pred_emb_table.hidden = m_talker_hidden_size;
+    }
 
     // Bind fixed-shape input tensors for the code-predictor embedding once. Unlike
     // the code predictor (reshaped to static), this embedding model may be dynamic,
@@ -424,15 +710,23 @@ Qwen3TTSImpl::Qwen3TTSImpl(const std::filesystem::path& models_path,
                                         decoder_device.find("GPU") != std::string::npos;
         if (use_static_decoder) {
             auto decoder_model = ov::genai::utils::singleton_core().read_model(decoder_path);
+            auto short_decoder_model = decoder_model->clone();
             const ov::PartialShape static_codes{1,
                                                 static_cast<int64_t>(m_decoder_num_quantizers),
                                                 static_cast<int64_t>(DECODER_WINDOW_LEN)};
-
             decoder_model->reshape({{"audio_codes", static_codes}});
             m_speech_tokenizer_decoder = compile_request(decoder_model,
                                                          roles::SPEECH_TOKENIZER_DECODER,
                                                          decoder_device,
                                                          decoder_properties);
+            const ov::PartialShape short_codes{1,
+                                               static_cast<int64_t>(m_decoder_num_quantizers),
+                                               static_cast<int64_t>(DECODER_SHORT_WINDOW_LEN)};
+            short_decoder_model->reshape({{"audio_codes", short_codes}});
+            m_speech_tokenizer_decoder_short = compile_request(short_decoder_model,
+                                                               std::string(roles::SPEECH_TOKENIZER_DECODER) + "_short",
+                                                               decoder_device,
+                                                               decoder_properties);
             m_decoder_static = true;
         } else {
             m_speech_tokenizer_decoder = compile_request(decoder_path,
@@ -446,6 +740,10 @@ Qwen3TTSImpl::Qwen3TTSImpl(const std::filesystem::path& models_path,
     const auto speaker_encoder_path = models_path / SPEAKER_ENCODER_NAME;
     if (std::filesystem::exists(speaker_encoder_path)) {
         m_speaker_encoder = compile_for(speaker_encoder_path, roles::SPEAKER_ENCODER);
+        if (device.find("NPU") != std::string::npos) {
+            m_speaker_encoder_npu_props = ov::genai::utils::get_model_properties(base_properties, roles::SPEAKER_ENCODER, device);
+            m_speaker_encoder_npu_props.emplace("NPU_TURBO", "YES");
+        }
         m_has_speaker_encoder = true;
 
         auto mel_model = build_qwen3_mel_preprocess_model(m_speaker_encoder_mel_dim);
@@ -651,9 +949,20 @@ ov::Tensor Qwen3TTSImpl::extract_qwen3_speaker_embedding_from_audio(const ov::Te
                     "], got ",
                     shape_to_string(mels.get_shape()));
 
-    auto req = m_speaker_encoder;
+    ov::InferRequest req = m_speaker_encoder;
+    if (m_device.find("NPU") != std::string::npos) {
+        const size_t mel_frames = mels.get_shape()[1];
+        if (!m_speaker_encoder_npu || m_speaker_encoder_npu_frames != mel_frames) {
+            auto spk_model = ov::genai::utils::singleton_core().read_model(m_models_path / SPEAKER_ENCODER_NAME);
+            spk_model->reshape({{"mel_features", ov::PartialShape{1, static_cast<int64_t>(mel_frames), static_cast<int64_t>(m_speaker_encoder_mel_dim)}}});
+            m_speaker_encoder_npu = compile_request(spk_model, roles::SPEAKER_ENCODER, m_device, m_speaker_encoder_npu_props);
+            m_speaker_encoder_npu_frames = mel_frames;
+            m_perf_device[roles::SPEAKER_ENCODER] = m_device;
+        }
+        req = m_speaker_encoder_npu;
+    }
     req.set_input_tensor(0, mels);
-     run_and_time([&]{ req.infer(); }, roles::SPEAKER_ENCODER, m_perf_ms, m_perf_calls);
+    run_and_time([&]{ req.infer(); }, roles::SPEAKER_ENCODER, m_perf_ms, m_perf_calls);
 
     const ov::Tensor raw_out = req.get_output_tensor(0);
     OPENVINO_ASSERT(raw_out.get_element_type() == ov::element::f32,
@@ -714,6 +1023,27 @@ ov::Tensor Qwen3TTSImpl::infer_embedding(ov::InferRequest& request, int64_t toke
 }
 
 ov::Tensor Qwen3TTSImpl::infer_embedding_seq(ov::InferRequest& request, const std::vector<int64_t>& token_ids) {
+    if (&request == &m_talker_embedding && m_talker_emb_table.valid()) {
+        const size_t h = m_talker_emb_table.hidden;
+        ov::Tensor out(ov::element::f32, ov::Shape{1, token_ids.size(), h});
+        float* dst = out.data<float>();
+        run_and_time([&] {
+            for (size_t i = 0; i < token_ids.size(); ++i) {
+                const int64_t tid = token_ids[i];
+                OPENVINO_ASSERT(tid >= 0 && static_cast<size_t>(tid) < m_talker_emb_table.rows,
+                                "Talker embedding token_id out of range: ", tid);
+                const size_t row = static_cast<size_t>(tid);
+                const int8_t* w = m_talker_emb_table.weight.data() + row * h;
+                const float s = m_talker_emb_table.scale[row];
+                float* row_dst = dst + i * h;
+                for (size_t j = 0; j < h; ++j) {
+                    row_dst[j] = static_cast<float>(w[j]) * s;
+                }
+            }
+        }, roles::TALKER_EMBEDDING, m_perf_ms, m_perf_calls);
+        return out;
+    }
+
     ov::Tensor ids(ov::element::i64, ov::Shape{1, token_ids.size()});
     std::copy(token_ids.begin(), token_ids.end(), ids.data<int64_t>());
     request.set_input_tensor(ids);
@@ -947,33 +1277,49 @@ ov::Tensor Qwen3TTSImpl::infer_predictor(const ov::Tensor& inputs_embeds, bool r
                     "Static code predictor exceeded its KV window (position ",
                     p, " >= kv_len ", m_pred_kv_len, ")");
 
-    m_talker_code_predictor.set_tensor("inputs_embeds", inputs_embeds);
-
-    // Update attention_mask data in-place (tensor already set on infer request).
-    // Valid kv slots are the p real past tokens (slots 0..p-1) plus the current
-    // token, which the graph appends at slot index past_len.
-    const auto& attn_shape = m_pred_attn.get_shape();
-    OPENVINO_ASSERT(attn_shape.size() == 4,
-                    "Unsupported static code predictor attention_mask rank: ",
-                    attn_shape.size());
-    OPENVINO_ASSERT(m_pred_attn.get_element_type() == ov::element::f32,
-                    "Static code predictor attention_mask must be f32");
-    float* attn_ptr = m_pred_attn.data<float>();
-    const float neg_inf = -std::numeric_limits<float>::infinity();
-    std::fill_n(attn_ptr, m_pred_kv_len, neg_inf);
-    for (size_t j = 0; j < p; ++j) {
-        attn_ptr[j] = 0.0f;
+    if (m_predictor_f16_io) {
+        auto in_t = m_talker_code_predictor.get_tensor("inputs_embeds");
+        ov::float16* dst = in_t.data<ov::float16>();
+        const float* src = inputs_embeds.data<const float>();
+        const size_t n = inputs_embeds.get_size();
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = ov::float16(src[i]);
+        }
+        ov::float16* attn_ptr = m_pred_attn.data<ov::float16>();
+        const ov::float16 neg_inf(-std::numeric_limits<float>::infinity());
+        const ov::float16 zero(0.0f);
+        std::fill_n(attn_ptr, m_pred_kv_len, neg_inf);
+        for (size_t j = 0; j < p; ++j) {
+            attn_ptr[j] = zero;
+        }
+        attn_ptr[m_pred_past_len] = zero;
+    } else {
+        m_talker_code_predictor.set_tensor("inputs_embeds", inputs_embeds);
+        const auto& attn_shape = m_pred_attn.get_shape();
+        OPENVINO_ASSERT(attn_shape.size() == 4,
+                        "Unsupported static code predictor attention_mask rank: ",
+                        attn_shape.size());
+        OPENVINO_ASSERT(m_pred_attn.get_element_type() == ov::element::f32,
+                        "Static code predictor attention_mask must be f32");
+        float* attn_ptr = m_pred_attn.data<float>();
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        std::fill_n(attn_ptr, m_pred_kv_len, neg_inf);
+        for (size_t j = 0; j < p; ++j) {
+            attn_ptr[j] = 0.0f;
+        }
+        attn_ptr[m_pred_past_len] = 0.0f;  // current token slot (= kv_len - 1)
     }
-    attn_ptr[m_pred_past_len] = 0.0f;  // current token slot (= kv_len - 1)
 
     // Update position_ids data in-place (tensor already set on infer request).
     m_pred_pos.data<int64_t>()[0] = static_cast<int64_t>(p);
 
-    auto step_tensor = m_talker_code_predictor.get_tensor("step");
-    const auto& step_shape = step_tensor.get_shape();
-    OPENVINO_ASSERT(step_shape.empty() || (step_shape.size() == 1 && step_shape[0] == 1),
-                    "Unsupported static code predictor step shape: ", step_shape);
-    step_tensor.data<int64_t>()[0] = step;
+    if (!m_predictor_no_head) {
+        auto step_tensor = m_talker_code_predictor.get_tensor("step");
+        const auto& step_shape = step_tensor.get_shape();
+        OPENVINO_ASSERT(step_shape.empty() || (step_shape.size() == 1 && step_shape[0] == 1),
+                        "Unsupported code predictor step shape: ", step_shape);
+        step_tensor.data<int64_t>()[0] = step;
+    }
     if (m_predictor_has_beam_idx) {
         auto beam_idx = m_talker_code_predictor.get_tensor("beam_idx");
         beam_idx.data<int32_t>()[0] = 0;
@@ -989,44 +1335,74 @@ ov::Tensor Qwen3TTSImpl::infer_predictor(const ov::Tensor& inputs_embeds, bool r
     // ([1,n_kv,1,head_dim]); deriving the slot count from the tensor shape
     // supports both -- we only ever read that last slot regardless.
     if (p < m_pred_past_len) {
-        const size_t row = m_pred_head_dim;                 // floats per (head, slot)
-        const size_t slot_stride = m_pred_past_len * row;   // host past: [.,.,past_len,head_dim]
+        const size_t row = m_pred_head_dim;
+        const size_t slot_stride = m_pred_past_len * row;
+        const size_t elem_bytes = m_predictor_f16_io ? sizeof(ov::float16) : sizeof(float);
         for (size_t i = 0; i < m_pred_num_layers; ++i) {
             const auto& pk = m_talker_code_predictor.get_tensor("present." + std::to_string(i) + ".key");
             const auto& pv = m_talker_code_predictor.get_tensor("present." + std::to_string(i) + ".value");
-            OPENVINO_ASSERT(pk.get_element_type() == ov::element::f32,
-                            "Static code predictor present.", i, ".key must be f32");
-            OPENVINO_ASSERT(pv.get_element_type() == ov::element::f32,
-                            "Static code predictor present.", i, ".value must be f32");
-            OPENVINO_ASSERT(pk.get_element_type() == m_pred_past_k[i].get_element_type(),
-                            "Element type mismatch between present.", i, ".key and past_key_values.", i, ".key");
-            OPENVINO_ASSERT(pv.get_element_type() == m_pred_past_v[i].get_element_type(),
-                            "Element type mismatch between present.", i, ".value and past_key_values.", i, ".value");
-            const size_t present_slots = pk.get_shape()[2];          // kv_len (full) or 1 (sliced)
+            const size_t present_slots = pk.get_shape()[2];
             OPENVINO_ASSERT(present_slots > 0,
                             "Static code predictor present.", i, " must contain at least one KV slot");
             const size_t present_slot_stride = present_slots * row;
-            const size_t src_slot = present_slots - 1;               // new token = last slot
-            const float* pk_ptr = pk.data<const float>();
-            const float* pv_ptr = pv.data<const float>();
-            float* dk_ptr = m_pred_past_k[i].data<float>();
-            float* dv_ptr = m_pred_past_v[i].data<float>();
+            const size_t src_slot = present_slots - 1;
+            const auto* pk_ptr = static_cast<const uint8_t*>(pk.data());
+            const auto* pv_ptr = static_cast<const uint8_t*>(pv.data());
+            auto* dk_ptr = static_cast<uint8_t*>(m_pred_past_k[i].data());
+            auto* dv_ptr = static_cast<uint8_t*>(m_pred_past_v[i].data());
             for (size_t h = 0; h < m_pred_n_kv; ++h) {
-                std::memcpy(dk_ptr + h * slot_stride + p * row,
-                            pk_ptr + h * present_slot_stride + src_slot * row,
-                            row * sizeof(float));
-                std::memcpy(dv_ptr + h * slot_stride + p * row,
-                            pv_ptr + h * present_slot_stride + src_slot * row,
-                            row * sizeof(float));
+                std::memcpy(dk_ptr + (h * slot_stride + p * row) * elem_bytes,
+                            pk_ptr + (h * present_slot_stride + src_slot * row) * elem_bytes,
+                            row * elem_bytes);
+                std::memcpy(dv_ptr + (h * slot_stride + p * row) * elem_bytes,
+                            pv_ptr + (h * present_slot_stride + src_slot * row) * elem_bytes,
+                            row * elem_bytes);
             }
         }
     }
     ++m_pred_position;
 
+    if (m_predictor_no_head) {
+        OPENVINO_ASSERT(step >= 0 && static_cast<size_t>(step) < m_pred_num_heads,
+                        "Code predictor step out of range: ", step);
+        const auto hidden_t = m_talker_code_predictor.get_tensor("last_hidden_state");
+        std::vector<float> hidden_f32(m_talker_hidden_size);
+        const ov::float16* hp = hidden_t.data<const ov::float16>();
+        for (size_t i = 0; i < m_talker_hidden_size; ++i) {
+            hidden_f32[i] = static_cast<float>(hp[i]);
+        }
+        const size_t head = static_cast<size_t>(step);
+        compute_int8_lm_head(hidden_f32.data(),
+                             m_pred_lm_w.data() + head * m_pred_vocab * m_talker_hidden_size,
+                             m_pred_lm_s.data() + head * m_pred_vocab,
+                             m_pred_vocab,
+                             m_talker_hidden_size,
+                             m_pred_logits_f32.data<float>());
+        return m_pred_logits_f32;
+    }
+
     return m_talker_code_predictor.get_tensor("logits");  // static: [1,1,V]
 }
 
 ov::Tensor Qwen3TTSImpl::infer_predictor_embedding(int64_t token_id, int64_t generation_step) {
+    if (m_pred_emb_table.valid()) {
+        const size_t h = m_pred_emb_table.hidden;
+        const size_t vocab_per_step = m_pred_vocab > 0 ? m_pred_vocab : 2048;
+        const size_t row = static_cast<size_t>(generation_step) * vocab_per_step + static_cast<size_t>(token_id);
+        OPENVINO_ASSERT(generation_step >= 0 && token_id >= 0 && row < m_pred_emb_table.rows,
+                        "Code predictor embedding index out of range: step=", generation_step, " id=", token_id);
+        ov::Tensor out(ov::element::f32, ov::Shape{1, 1, h});
+        float* dst = out.data<float>();
+        run_and_time([&] {
+            const int8_t* w = m_pred_emb_table.weight.data() + row * h;
+            const float s = m_pred_emb_table.scale[row];
+            for (size_t j = 0; j < h; ++j) {
+                dst[j] = static_cast<float>(w[j]) * s;
+            }
+        }, roles::CODE_PREDICTOR_EMBEDDING, m_perf_ms, m_perf_calls);
+        return out;
+    }
+
     // Update pre-allocated id tensors in-place (tensors already set on infer request).
     m_pred_emb_ids.data<int64_t>()[0] = token_id;
     m_pred_emb_step.data<int64_t>()[0] = generation_step;
@@ -1248,24 +1624,77 @@ std::vector<int64_t> Qwen3TTSImpl::generate_codec_groups(const ov::Tensor& past_
     const size_t hidden = ph_shape[2];
     const size_t prefill_tokens = ph_shape[1] + hid_shape[1];  // talker context + first-id (normally 2)
 
-    auto feed_token = [&](const float* src, bool reset) -> ov::Tensor {
-        // Use pre-allocated inputs_embeds tensor from infer_request,
-        // instead of allocating our own unaligned memory. Copy data directly into it.
-        ov::Tensor tok = m_talker_code_predictor.get_tensor("inputs_embeds");
-        std::memcpy(tok.data(), src, hidden * sizeof(float));
-        return infer_predictor(tok, reset);
-    };
-
     // Prefill: feed each context token, resetting the KV cache on the first one. Only the
     // logits from the LAST prefill token (which sees the full context) predict group 1.
     const float* ph_ptr = past_hidden.data<const float>();
     const float* hid_ptr = first_id_hidden.data<const float>();
     ov::Tensor logits;
-    for (size_t t = 0; t < prefill_tokens; ++t) {
-        const bool is_last_ctx = (t + 1 == ph_shape[1]);  // last talker-context token
-        const float* src = (t < ph_shape[1]) ? (ph_ptr + t * hidden) : hid_ptr;
-        logits = feed_token(src, /*reset=*/t == 0);
-        (void)is_last_ctx;
+    if (m_predictor_no_head && m_talker_code_predictor_prefill && prefill_tokens == 2 && ph_shape[1] == 1) {
+        reset_predictor_state();
+        auto pf_emb = m_talker_code_predictor_prefill.get_tensor("inputs_embeds");
+        ov::float16* ep = pf_emb.data<ov::float16>();
+        for (size_t i = 0; i < hidden; ++i) {
+            ep[i] = ov::float16(ph_ptr[i]);
+            ep[hidden + i] = ov::float16(hid_ptr[i]);
+        }
+        auto pf_attn = m_talker_code_predictor_prefill.get_tensor("attention_mask");
+        ov::float16* ap = pf_attn.data<ov::float16>();
+        const ov::float16 zero(0.0f);
+        const ov::float16 neg_inf(-std::numeric_limits<float>::infinity());
+        ap[0] = zero; ap[1] = neg_inf;
+        ap[2] = zero; ap[3] = zero;
+        auto pf_pos = m_talker_code_predictor_prefill.get_tensor("position_ids");
+        int64_t* pp = pf_pos.data<int64_t>();
+        pp[0] = 0; pp[1] = 1;
+        if (m_predictor_has_beam_idx) {
+            m_talker_code_predictor_prefill.get_tensor("beam_idx").data<int32_t>()[0] = 0;
+        }
+        run_and_time([&]{ m_talker_code_predictor_prefill.infer(); }, roles::CODE_PREDICTOR, m_perf_ms, m_perf_calls);
+
+        const size_t row = m_pred_head_dim;
+        const size_t slot_stride = m_pred_past_len * row;
+        for (size_t i = 0; i < m_pred_num_layers; ++i) {
+            const auto& pk = m_talker_code_predictor_prefill.get_tensor("present." + std::to_string(i) + ".key");
+            const auto& pv = m_talker_code_predictor_prefill.get_tensor("present." + std::to_string(i) + ".value");
+            const ov::float16* pk_ptr = pk.data<const ov::float16>();
+            const ov::float16* pv_ptr = pv.data<const ov::float16>();
+            ov::float16* dk_ptr = m_pred_past_k[i].data<ov::float16>();
+            ov::float16* dv_ptr = m_pred_past_v[i].data<ov::float16>();
+            for (size_t h = 0; h < m_pred_n_kv; ++h) {
+                std::memcpy(dk_ptr + h * slot_stride, pk_ptr + h * 2 * row, 2 * row * sizeof(ov::float16));
+                std::memcpy(dv_ptr + h * slot_stride, pv_ptr + h * 2 * row, 2 * row * sizeof(ov::float16));
+            }
+        }
+        m_pred_position = 2;
+
+        const auto hidden_t = m_talker_code_predictor_prefill.get_tensor("last_hidden_state");
+        const ov::float16* hp = hidden_t.data<const ov::float16>() + hidden;  // token 1
+        std::vector<float> hidden_f32(hidden);
+        for (size_t i = 0; i < hidden; ++i) {
+            hidden_f32[i] = static_cast<float>(hp[i]);
+        }
+        compute_int8_lm_head(hidden_f32.data(),
+                             m_pred_lm_w.data(),
+                             m_pred_lm_s.data(),
+                             m_pred_vocab,
+                             hidden,
+                             m_pred_logits_f32.data<float>());
+        logits = m_pred_logits_f32;
+    } else {
+        auto feed_token = [&](const float* src, bool reset) -> ov::Tensor {
+            if (m_predictor_f16_io) {
+                ov::Tensor tok(ov::element::f32, ov::Shape{1, 1, hidden});
+                std::memcpy(tok.data<float>(), src, hidden * sizeof(float));
+                return infer_predictor(tok, reset);
+            }
+            ov::Tensor tok = m_talker_code_predictor.get_tensor("inputs_embeds");
+            std::memcpy(tok.data(), src, hidden * sizeof(float));
+            return infer_predictor(tok, reset);
+        };
+        for (size_t t = 0; t < prefill_tokens; ++t) {
+            const float* src = (t < ph_shape[1]) ? (ph_ptr + t * hidden) : hid_ptr;
+            logits = feed_token(src, /*reset=*/t == 0);
+        }
     }
 
     std::vector<int64_t> generated;
@@ -1351,8 +1780,8 @@ Text2SpeechDecodedResults Qwen3TTSImpl::decode_from_prefill(const ov::Tensor& ta
                             "Code predictor residual embedding shape mismatch. Expected [1, 1, ",
                             token_embed.get_shape()[2], "], got ", pred_emb.get_shape());
             const float* pred_ptr = pred_emb.data<const float>();
-            for (size_t h_i = 0; h_i < token_embed.get_shape()[2]; ++h_i) {
-                token_embed_ptr[h_i] += pred_ptr[h_i];
+            for (size_t h = 0; h < token_embed.get_shape()[2]; ++h) {
+                token_embed_ptr[h] += pred_ptr[h];
             }
         }
         if (generation_config.non_streaming_mode) {
@@ -1548,6 +1977,28 @@ std::vector<float> Qwen3TTSImpl::decode_speech_tokenizer(const std::vector<int64
                         "Speech tokenizer decoder output is expected to be f32");
         const float* out_ptr = out.data<const float>();
         return std::vector<float>(out_ptr, out_ptr + out.get_size());
+    }
+
+    if (m_decoder_static && num_frames <= static_cast<size_t>(DECODER_SHORT_WINDOW_LEN) && m_speech_tokenizer_decoder_short) {
+        const size_t padded_len = static_cast<size_t>(DECODER_SHORT_WINDOW_LEN);
+        ov::Tensor audio_codes(ov::element::i64, ov::Shape{1, m_decoder_num_quantizers, padded_len});
+        int64_t* dst = audio_codes.data<int64_t>();
+        std::fill_n(dst, m_decoder_num_quantizers * padded_len, int64_t{0});
+        for (size_t t = 0; t < num_frames; ++t) {
+            for (size_t q = 0; q < m_decoder_num_quantizers; ++q) {
+                dst[q * padded_len + t] = codes[t * m_decoder_num_quantizers + q];
+            }
+        }
+        m_speech_tokenizer_decoder_short.set_tensor("audio_codes", audio_codes);
+        run_and_time([&]{ m_speech_tokenizer_decoder_short.infer(); }, roles::SPEECH_TOKENIZER_DECODER, m_perf_ms, m_perf_calls);
+        const auto out = m_speech_tokenizer_decoder_short.get_tensor("waveform");
+        OPENVINO_ASSERT(out.get_element_type() == ov::element::f32,
+                        "Speech tokenizer decoder output is expected to be f32");
+        const size_t valid_samples = num_frames * m_decoder_upsample;
+        OPENVINO_ASSERT(valid_samples <= out.get_size(),
+                        "Short speech tokenizer decoder produced fewer samples than expected");
+        const float* out_ptr = out.data<const float>();
+        return std::vector<float>(out_ptr, out_ptr + valid_samples);
     }
 
     std::vector<float> chunks_audio;

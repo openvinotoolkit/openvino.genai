@@ -157,6 +157,12 @@ private:
     // Static all-heads code predictor state. The loaded predictor IR must expose
     // explicit past_key_values inputs (a non-static model is rejected at
     // construction); the host drives the KV cache, see infer_predictor.
+    ov::InferRequest m_talker_code_predictor_prefill;  // M=2 first-step prefill request (NPU fast path)
+    bool m_predictor_no_head = false;                  // true when 15-head Gather+MatMul runs on host
+    bool m_predictor_f16_io = false;                   // true when static predictor I/O & KV use f16
+    std::vector<int8_t> m_pred_lm_w;                   // [num_heads, vocab, hidden] int8 lm_head weights
+    std::vector<float> m_pred_lm_s;                    // [num_heads, vocab] f32 lm_head scales
+    ov::Tensor m_pred_logits_f32;                      // reusable [1, 1, vocab] f32 logits buffer
     size_t m_pred_num_layers = 0;
     size_t m_pred_n_kv = 0;
     size_t m_pred_head_dim = 0;
@@ -173,10 +179,24 @@ private:
     // Pre-allocated reusable tensors for infer_predictor_embedding (avoid repeated allocations)
     ov::Tensor m_pred_emb_ids;  // token ids input, reused across calls
     ov::Tensor m_pred_emb_step;  // generation_steps input, reused across calls
+    // Direct host embedding tables (avoid per-token InferRequest overhead)
+    struct Int8EmbedTable {
+        std::vector<int8_t> weight;
+        std::vector<float> scale;
+        size_t rows = 0;
+        size_t hidden = 0;
+        bool valid() const { return rows > 0 && hidden > 0; }
+    };
+    Int8EmbedTable m_pred_emb_table;
+    Int8EmbedTable m_talker_emb_table;
     ov::InferRequest m_speech_tokenizer_decoder;
+    ov::InferRequest m_speech_tokenizer_decoder_short;  // short static window (64 frames) for NPU/GPU
     bool m_decoder_static = false;  // true when reshaped to a fixed DECODER_WINDOW_LEN window (NPU/GPU)
     ov::InferRequest m_qwen3_mel_preprocess;
     ov::InferRequest m_speaker_encoder;
+    mutable ov::InferRequest m_speaker_encoder_npu;
+    mutable size_t m_speaker_encoder_npu_frames = 0;
+    ov::AnyMap m_speaker_encoder_npu_props;
     ov::InferRequest m_speech_tokenizer_encoder;
 
     uint32_t m_output_sample_rate = 24000;
