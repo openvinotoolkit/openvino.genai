@@ -8,8 +8,6 @@
 
 #include <openvino/runtime/properties.hpp>
 
-#include "openvino/genai/visibility.hpp"
-
 namespace ov::genai {
 
 enum class VLMModelType {
@@ -28,7 +26,9 @@ enum class VLMModelType {
     QWEN3_VL,
     QWEN3_5,
     QWEN3_5_MOE,
+    QWEN4,
     QWEN4_EXP,
+    QWEN4_MOE,
     GEMMA3,
     GEMMA3N,
     GEMMA4,
