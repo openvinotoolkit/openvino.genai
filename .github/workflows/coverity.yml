@@ -113,9 +113,18 @@ jobs:
           restore-keys: coverity-${{ runner.os }}
 
       - name: Download coverity tool
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          COVERITY_SECRET_TOKEN: ${{ secrets.COVERITY_SECRET_TOKEN }}
         run: |
-          wget -q https://scan.coverity.com/download/linux64 --post-data "token=${{ secrets.COVERITY_SECRET_TOKEN }}&project=openvino.genai" -O coverity_tool.tgz
+          if [[ -x ${{ env.COV_TOOL_DIR }}/bin/cov-configure ]]; then
+            echo "Coverity tool is restored from cache"
+            exit 0
+          fi
+          if [[ -z "$COVERITY_SECRET_TOKEN" ]]; then
+            echo "::error::Coverity tool cache is missing and COVERITY_SECRET_TOKEN is unavailable (fork PR). Rerun after the scheduled Coverity workflow repopulates the cache."
+            exit 1
+          fi
+          wget -q https://scan.coverity.com/download/linux64 --post-data "token=${COVERITY_SECRET_TOKEN}&project=openvino.genai" -O coverity_tool.tgz
           mkdir -p ${{ env.COV_TOOL_DIR }}
           pigz -dc coverity_tool.tgz | tar --strip-components=1 -xf - -C ${{ env.COV_TOOL_DIR }}
 
