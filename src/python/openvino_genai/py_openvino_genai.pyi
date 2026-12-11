@@ -6949,9 +6949,10 @@ class VLMPipeline(VLMPipelineBase):
     def __init__(self, models_path: os.PathLike | str | bytes, device: str, **kwargs) -> None:
         """
                     VLMPipeline class constructor.
-                    models_path (os.PathLike): Path to the folder with exported model files.
+                    models_path (os.PathLike): Path to an exported model directory or a GGUF language-model file.
+                    For GGUF input, pass `mmproj_path` in kwargs with the matching GGUF projector file.
                     device (str): Device to run the model on (e.g., CPU, GPU). Default is 'CPU'.
-                    kwargs: Device properties
+                    kwargs: Pipeline properties, including `mmproj_path` for GGUF input.
         """
     @typing.overload
     def __init__(self, models: collections.abc.Mapping[str, tuple[str, openvino._pyopenvino.Tensor]], tokenizer: Tokenizer, config_dir_path: os.PathLike | str | bytes, device: str, generation_config: openvino_genai.py_openvino_genai.GenerationConfig | None = None, **kwargs) -> None:

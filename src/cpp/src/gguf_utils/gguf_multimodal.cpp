@@ -420,7 +420,9 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     auto gguf_properties = gguf_utils::extract_gguf_properties(properties);
     OPENVINO_ASSERT(!gguf_properties.legacy_reader.value_or(false),
                     "GGUF multimodal generation requires GGUF_READER=FRONTEND");
-    const auto enable_save_ov_model = gguf_properties.enable_save_ov_model;
+    OPENVINO_ASSERT(!gguf_properties.enable_save_ov_model,
+                    "enable_save_ov_model is not supported for GGUF VLMPipeline because it does not create a "
+                    "reloadable VLM model directory");
     properties = std::move(gguf_properties.rest);
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
@@ -434,14 +436,14 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     auto language_models = convert_gguf_with_frontend(*language_frontend,
                                                       language_path,
                                                       {gguf::pass::AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS});
-    result.language = get_gguf_language_model(language_models, language_path);
-    result.language->set_rt_info(ov::element::f16, {"runtime_options", ov::hint::kv_cache_precision.name()});
-    auto tokenizer_metadata = take_gguf_tokenizer_metadata(result.language);
+    auto language_model = get_gguf_language_model(language_models, language_path);
+    language_model->set_rt_info(ov::element::f16, {"runtime_options", ov::hint::kv_cache_precision.name()});
+    auto tokenizer_metadata = take_gguf_tokenizer_metadata(language_model);
     result.stop_token_ids = gguf_stop_token_ids(tokenizer_metadata);
     auto projector_frontend = load_gguf_frontend(frontend_manager, frontend_extensions);
     auto combined = projector_frontend->convert(projector_frontend->load(mmproj));
     const MmprojMetadata meta(combined);
-    const auto architecture = result.language->get_rt_info<std::string>("gguf_architecture");
+    const auto architecture = language_model->get_rt_info<std::string>("gguf_architecture");
     const auto projector = meta.text("vision.projector");
     OPENVINO_ASSERT(is_supported_gguf_language_projector(architecture, projector, meta.has("audio.projector")),
                     "Unsupported GGUF language/projector pair: ",
@@ -491,10 +493,10 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
         tokenizer_metadata["eos_token_id"] = eos;
     }
     if (image_token_id)
-        extend_gguf_language_logits_for_token(result.language, *image_token_id);
+        extend_gguf_language_logits_for_token(language_model, *image_token_id);
     result.tokenizer = GGUFTokenizer(GGUFTokenizerParameters(std::move(tokenizer_metadata)), properties);
     if (clip)
-        validate_gguf_clip_language(result.language);
+        validate_gguf_clip_language(language_model);
 
     auto encoders = gguf::adapt_to_genai(combined);
     combined.reset();
@@ -522,8 +524,8 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     if (const auto it = language_models.find("text_embeddings_per_layer"); it != language_models.end())
         vlm["text_embeddings_per_layer"] = it->second;
 
-    validate_gguf_multimodal_dimensions(result.language, vlm);
-    auto configs = gguf_configs(architecture, projector, meta, result.language, vlm);
+    validate_gguf_multimodal_dimensions(language_model, vlm);
+    auto configs = gguf_configs(architecture, projector, meta, language_model, vlm);
     const auto placeholder_id = [&](const std::string& token, const char* error) {
         const auto ids = result.tokenizer.encode(token, add_special_tokens(false)).input_ids;
         OPENVINO_ASSERT(ids.get_size() == 1, error);
@@ -537,12 +539,7 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     if (vlm.find("audio_embeddings") != vlm.end())
         configs.config["audio_token_id"] =
             placeholder_id(VLMConfig{}.audio_token, "GGUF Gemma4 requires a single audio placeholder token");
-    if (enable_save_ov_model) {
-        utils::save_openvino_model(result.language, language.string() + ".language.xml", false);
-        for (const auto& [name, model] : vlm)
-            utils::save_openvino_model(model, mmproj + "." + name + ".xml", false);
-    }
-    vlm["language"] = std::move(result.language);
+    vlm["language"] = std::move(language_model);
     TemporaryDirectory config_dir("openvino_genai_vlm_");
     configs.write(config_dir.path());
     result.source = std::make_unique<VLMModelPtrMapSource>(std::move(vlm), std::move(config_dir));

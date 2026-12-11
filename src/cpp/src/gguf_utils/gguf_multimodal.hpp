@@ -14,7 +14,6 @@
 
 namespace ov::genai {
 struct GGUFMultimodalModels {
-    std::shared_ptr<ov::Model> language;
     std::unique_ptr<VLMModelPtrMapSource> source;
     Tokenizer tokenizer;
     std::set<int64_t> stop_token_ids;

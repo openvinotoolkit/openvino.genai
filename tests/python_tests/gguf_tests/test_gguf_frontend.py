@@ -750,10 +750,50 @@ def test_gguf_vlm_projector_layouts(tiny_gguf_vlm_model, backend, media):
     elif media == "audio":
         inputs = {"audios": [ov.Tensor(np.zeros(16000, dtype=np.float32))]}
     options = {"max_new_tokens": 2, "do_sample": False, "ignore_eos": True}
+    text_only = pipeline.generate("Describe.", **options) if media != "text" else None
     result = pipeline.generate("Describe.", **inputs, **options)
     assert result.perf_metrics.get_num_generated_tokens() == 2
-    assert result.perf_metrics.get_num_input_tokens() > 0
+    if text_only is not None:
+        assert result.perf_metrics.get_num_input_tokens() > text_only.perf_metrics.get_num_input_tokens(), (
+            f"{media} preprocessing must expand the prompt"
+        )
+    if media == "audio":
+        assert result.perf_metrics.vlm_raw_metrics.audio_encoding_durations
     assert pipeline.generate("Describe.", **inputs, **options).texts == result.texts
+
+
+@pytest.mark.parametrize("tiny_gguf_vlm_model", ["gemma4"], indirect=True)
+def test_gguf_gemma4_bidirectional_image_prefix_cache_matches_sdpa(tiny_gguf_vlm_model):
+    language, projector = tiny_gguf_vlm_model
+    properties = reference_properties()
+    scheduler = genai.SchedulerConfig()
+    scheduler.enable_prefix_caching = True
+    with pytest.raises(RuntimeError, match="bidirectional image attention"):
+        genai.VLMPipeline(language, "CPU", mmproj_path=str(projector), scheduler_config=scheduler, **properties)
+
+    paged = genai.VLMPipeline(language, "CPU", mmproj_path=str(projector), ATTENTION_BACKEND="PA", **properties)
+    sdpa = genai.VLMPipeline(language, "CPU", mmproj_path=str(projector), ATTENTION_BACKEND="SDPA", **properties)
+    first_image = ov.Tensor(np.zeros((1, 48, 64, 3), dtype=np.uint8))
+    next_image = ov.Tensor(np.full((1, 48, 64, 3), 255, dtype=np.uint8))
+    options = dict(max_new_tokens=2, do_sample=False, ignore_eos=True, logprobs=1)
+    paged.generate("Describe.", images=[first_image], **options)
+    actual = paged.generate("Describe.", images=[next_image], **options)
+    expected = sdpa.generate("Describe.", images=[next_image], **options)
+    assert actual.texts == expected.texts
+    np.testing.assert_allclose(actual.scores, expected.scores, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("tiny_gguf_vlm_model", ["gemma3"], indirect=True)
+def test_gguf_vlm_rejects_enable_save_ov_model(tiny_gguf_vlm_model):
+    language, projector = tiny_gguf_vlm_model
+    with pytest.raises(RuntimeError, match="enable_save_ov_model is not supported"):
+        genai.VLMPipeline(
+            language,
+            "CPU",
+            mmproj_path=str(projector),
+            enable_save_ov_model=True,
+            **reference_properties(),
+        )
 
 
 @pytest.mark.parametrize("tiny_gguf_vlm_model", ["lfm3"], indirect=True)
