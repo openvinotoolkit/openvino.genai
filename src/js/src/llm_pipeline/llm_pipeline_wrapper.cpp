@@ -15,9 +15,7 @@ Napi::Function LLMPipelineWrapper::get_class(Napi::Env env) {
                         InstanceMethod("generate", &LLMPipelineWrapper::generate),
                         InstanceMethod("getTokenizer", &LLMPipelineWrapper::get_tokenizer),
                         InstanceMethod("getGenerationConfig", &LLMPipelineWrapper::get_generation_config),
-                        InstanceMethod("setGenerationConfig", &LLMPipelineWrapper::set_generation_config),
-                        InstanceMethod("startChat", &LLMPipelineWrapper::start_chat),
-                        InstanceMethod("finishChat", &LLMPipelineWrapper::finish_chat)});
+                        InstanceMethod("setGenerationConfig", &LLMPipelineWrapper::set_generation_config)});
 }
 
 Napi::Value LLMPipelineWrapper::init(const Napi::CallbackInfo& info) {
@@ -63,45 +61,6 @@ Napi::Value LLMPipelineWrapper::generate(const Napi::CallbackInfo& info) {
         };
         start_inference(info, info[3].As<Napi::Function>(), std::move(context));
         return env.Undefined();
-    });
-}
-
-Napi::Value LLMPipelineWrapper::start_chat(const Napi::CallbackInfo& info) {
-    return with_pipeline_errors(info, [&]() -> Napi::Value {
-        const auto env = info.Env();
-        OPENVINO_ASSERT(pipe, "LLMPipeline is not initialized");
-        auto operation =
-            std::make_shared<PipelineOperationGuard>(state, PipelineOperation::ACCESS, "Pipeline is busy");
-        VALIDATE_ARGS_COUNT(info, 2, "startChat()");
-        auto system_message = js_to_cpp<std::string>(env, info[0]);
-        OPENVINO_ASSERT(info[1].IsFunction(), "startChat callback is not a function");
-        queue_pipeline_worker(info,
-                              info[1].As<Napi::Function>(),
-                              std::move(operation),
-                              [pipe = pipe, system_message = std::move(system_message)] {
-                                  pipe->start_chat(system_message);
-                                  return [](Napi::Env env) -> Napi::Value {
-                                      return env.Undefined();
-                                  };
-                              });
-        return env.Undefined();
-    });
-}
-
-Napi::Value LLMPipelineWrapper::finish_chat(const Napi::CallbackInfo& info) {
-    return with_pipeline_errors(info, [&]() -> Napi::Value {
-        OPENVINO_ASSERT(pipe, "LLMPipeline is not initialized");
-        auto operation =
-            std::make_shared<PipelineOperationGuard>(state, PipelineOperation::ACCESS, "Pipeline is busy");
-        VALIDATE_ARGS_COUNT(info, 1, "finishChat()");
-        OPENVINO_ASSERT(info[0].IsFunction(), "finishChat callback is not a function");
-        queue_pipeline_worker(info, info[0].As<Napi::Function>(), std::move(operation), [pipe = pipe] {
-            pipe->finish_chat();
-            return [](Napi::Env env) -> Napi::Value {
-                return env.Undefined();
-            };
-        });
-        return info.Env().Undefined();
     });
 }
 

@@ -16,7 +16,7 @@ enum class PipelineOperation {
     INITIALIZE,
     GENERATE,  // Holds the pipeline through generation, including image step callbacks.
     DECODE,    // Separately tracked latent-to-image decode, allowed while idle or inside an image step callback.
-    ACCESS,    // Other exclusive calls: config, metrics, chat, embeddings and reranking.
+    ACCESS,    // Other exclusive calls: config, metrics, chat template, embeddings and reranking.
 };
 
 struct PipelineState {

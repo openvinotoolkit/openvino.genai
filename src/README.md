@@ -89,14 +89,16 @@ pipe = ov_genai.LLMPipeline(models_path)
 config = {'max_new_tokens': 100, 'num_beam_groups': 3, 'num_beams': 15, 'diversity_penalty': 1.5}
 pipe.set_generation_config(config)
 
-pipe.start_chat()
+chat_history = ov_genai.ChatHistory()
 while True:
-    print('question:')
-    prompt = input()
+    print('question:')
+    prompt = input()
     if prompt == 'Stop!':
-        break
-    print(pipe(prompt, max_new_tokens=200))
-pipe.finish_chat()
+        break
+    chat_history.append({"role": "user", "content": prompt})
+    answer = pipe.generate(chat_history, max_new_tokens=200).texts[0]
+    chat_history.append({"role": "assistant", "content": answer})
+    print(answer)
 ```
 
 Test to compare with Huggingface outputs
@@ -151,18 +153,19 @@ int main(int argc, char* argv[]) {
     config.num_beams = 15;
     config.diversity_penalty = 1.0f;
 
-    pipe.start_chat();
-    for (;;;) {
+    ov::genai::ChatHistory chat_history;
+    for (;;) {
         std::cout << "question:\n";
         std::getline(std::cin, prompt);
         if (prompt == "Stop!")
             break;
 
+        chat_history.push_back({{"role", "user"}, {"content", prompt}});
         std::cout << "answer:\n";
-        auto answer = pipe(prompt, config);
+        auto answer = pipe.generate(chat_history, config).texts[0];
+        chat_history.push_back({{"role", "assistant"}, {"content", answer}});
         std::cout << answer << std::endl;
     }
-    pipe.finish_chat();
 }
 ```
 

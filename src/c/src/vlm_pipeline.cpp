@@ -306,30 +306,6 @@ ov_status_e ov_genai_vlm_pipeline_generate_with_history(ov_genai_vlm_pipeline* p
     }
 }
 
-ov_status_e ov_genai_vlm_pipeline_start_chat(ov_genai_vlm_pipeline* pipe) {
-    if (!pipe || !(pipe->object)) {
-        return ov_status_e::INVALID_C_PARAM;
-    }
-    try {
-        pipe->object->start_chat();
-    } catch (...) {
-        return ov_status_e::UNKNOW_EXCEPTION;
-    }
-    return ov_status_e::OK;
-}
-
-ov_status_e ov_genai_vlm_pipeline_finish_chat(ov_genai_vlm_pipeline* pipe) {
-    if (!pipe || !(pipe->object)) {
-        return ov_status_e::INVALID_C_PARAM;
-    }
-    try {
-        pipe->object->finish_chat();
-    } catch (...) {
-        return ov_status_e::UNKNOW_EXCEPTION;
-    }
-    return ov_status_e::OK;
-}
-
 ov_status_e ov_genai_vlm_pipeline_get_generation_config(const ov_genai_vlm_pipeline* pipe,
                                                         ov_genai_generation_config** config) {
     if (!pipe || !(pipe->object) || !config) {

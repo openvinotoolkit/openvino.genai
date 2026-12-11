@@ -2517,13 +2517,16 @@ def audio_conversation(
     turns: list[tuple[str, list[openvino.Tensor]]],
     max_new_tokens: int = AUDIO_MAX_NEW_TOKENS,
 ) -> list:
-    """Run a multi-turn chat, always leaving chat mode even if a turn raises."""
+    """Run a multi-turn chat, appending each reply to the history before the next turn."""
     config = GenerationConfig(max_new_tokens=max_new_tokens, do_sample=False, ignore_eos=True)
-    pipe.start_chat()
-    try:
-        return [pipe.generate(prompt, audios=audios, generation_config=config) for prompt, audios in turns]
-    finally:
-        pipe.finish_chat()
+    history = ChatHistory()
+    results = []
+    for prompt, audios in turns:
+        history.append({"role": "user", "content": prompt})
+        result = pipe.generate(history, audios=audios, generation_config=config)
+        history.append({"role": "assistant", "content": result.texts[0]})
+        results.append(result)
+    return results
 
 
 def audio_history_run(pipe: VLMPipeline, messages: list[dict], audios: list[openvino.Tensor]):
