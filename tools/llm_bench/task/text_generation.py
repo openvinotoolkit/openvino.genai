@@ -446,6 +446,29 @@ def genai_generation_config_setup(model: object, max_gen_tokens: int, args: dict
     return gen_config
 
 
+def _permute_input_data(input_data, tokenizer, num):
+    """Permute a non-BOS token of tokenized input_data to vary benchmark iterations."""
+    from openvino_genai import TokenizedInputs
+    import openvino as ov
+
+    input_ids = input_data.input_ids.data
+    if tokenizer.get_bos_token_id() == -1:
+        input_ids[:, 0] = num + 1
+    elif input_ids.shape[1] < 2:
+        log.warning(
+            "Prompt tokenizes to a single token; skipping input permutation for this iteration. "
+            "Use --disable_prompt_permutation to suppress this warning."
+        )
+        return input_data
+    else:
+        if tokenizer.get_eos_token_id() != num + 1:
+            input_ids[:, 1] = num + 1
+        else:
+            input_ids[:, 1] = num + 3
+    attention_mask = input_data.attention_mask
+    return TokenizedInputs(input_ids=ov.Tensor(input_ids), attention_mask=attention_mask)
+
+
 def run_text_generation_genai(
     input_text,
     num,
@@ -484,19 +507,7 @@ def run_text_generation_genai(
             "Enabled input prompt permutations. It means that generated results may vary on different steps. "
             "If it is not expected, please specify --disable_prompt_permutation in your benchmarking command to disable this behavior"
         )
-        from openvino_genai import TokenizedInputs
-        import openvino as ov
-
-        input_ids = input_data.input_ids.data
-        if tokenizer.get_bos_token_id() == -1:
-            input_ids[:, 0] = num + 1
-        else:
-            if tokenizer.get_eos_token_id() != num + 1:
-                input_ids[:, 1] = num + 1
-            else:
-                input_ids[:, 1] = num + 3
-        attention_mask = input_data.attention_mask
-        input_data = TokenizedInputs(input_ids=ov.Tensor(input_ids), attention_mask=attention_mask)
+        input_data = _permute_input_data(input_data, tokenizer, num)
 
     target_prefill_tokens = args.get("num_prefill_tokens", None)
     if target_prefill_tokens is not None:
