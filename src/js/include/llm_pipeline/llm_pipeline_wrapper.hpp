@@ -16,8 +16,6 @@ public:
 
     Napi::Value init(const Napi::CallbackInfo& info);
     Napi::Value generate(const Napi::CallbackInfo& info);
-    Napi::Value start_chat(const Napi::CallbackInfo& info);
-    Napi::Value finish_chat(const Napi::CallbackInfo& info);
     Napi::Value get_tokenizer(const Napi::CallbackInfo& info);
     Napi::Value get_generation_config(const Napi::CallbackInfo& info);
     Napi::Value set_generation_config(const Napi::CallbackInfo& info);
