@@ -1298,7 +1298,9 @@ def test_qwen35_mtp_sampled_streaming(qwen35_mtp_model_path: Path):
     assert metrics.get_num_accepted_tokens() <= metrics.get_num_draft_tokens()
 
 
-def test_qwen35_mtp_sampling_rejects_prefix_caching(qwen35_mtp_model_path: Path):
+def test_qwen35_mtp_sampling_with_prefix_caching(qwen35_mtp_model_path: Path):
+    # Multinomial sampling with MTP speculative decoding and prefix caching on a hybrid linear-attention
+    # target is supported: the sampled draft proposals are verified with speculative sampling.
     mtp_pipe = create_ov_cb_pipeline(
         qwen35_mtp_model_path,
         pipeline_type=PipelineType.SPECULATIVE_DECODING,
@@ -1306,8 +1308,10 @@ def test_qwen35_mtp_sampling_rejects_prefix_caching(qwen35_mtp_model_path: Path)
     )
     generation_config = GenerationConfig(do_sample=True, max_new_tokens=8, num_assistant_tokens=3)
 
-    with pytest.raises(RuntimeError, match="set enable_prefix_caching to false"):
-        mtp_pipe.generate(["OpenVINO is"], [generation_config])
+    result = mtp_pipe.generate(["OpenVINO is"], [generation_config])[0]
+    metrics = result.extended_perf_metrics
+    assert metrics is not None
+    assert metrics.get_num_draft_tokens() > 0
 
 
 @pytest.mark.parametrize(
