@@ -754,9 +754,9 @@ def test_gguf_vlm_projector_layouts(tiny_gguf_vlm_model, backend, media):
     result = pipeline.generate("Describe.", **inputs, **options)
     assert result.perf_metrics.get_num_generated_tokens() == 2
     if text_only is not None:
-        assert (
-            result.perf_metrics.get_num_input_tokens() > text_only.perf_metrics.get_num_input_tokens()
-        ), f"{media} preprocessing must expand the prompt"
+        assert result.perf_metrics.get_num_input_tokens() > text_only.perf_metrics.get_num_input_tokens(), (
+            f"{media} preprocessing must expand the prompt"
+        )
     if media == "audio":
         assert result.perf_metrics.vlm_raw_metrics.audio_encoding_durations
     assert pipeline.generate("Describe.", **inputs, **options).texts == result.texts
