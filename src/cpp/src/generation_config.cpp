@@ -321,6 +321,7 @@ void GenerationConfig::validate() const {
         return stop_token_id < 0;
     });
     OPENVINO_ASSERT(stop_token_ids_it == stop_token_ids.end(), "'stop_token_ids' must be non-negative, but it contains a value ", *stop_token_ids_it);
+    OPENVINO_ASSERT(stop_strings.find("") == stop_strings.end(), "'stop_strings' must not contain an empty string");
 
     OPENVINO_ASSERT(!ignore_eos || max_new_tokens != SIZE_MAX || max_length != SIZE_MAX,
                     "ignore_eos is true, in this case either 'max_new_tokens', or 'max_length' should be defined.");
