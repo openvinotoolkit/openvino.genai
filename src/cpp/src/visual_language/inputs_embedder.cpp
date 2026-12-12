@@ -548,6 +548,14 @@ void InputsEmbedder::finish_chat() {
     m_impl->finish_chat();
 }
 
+void InputsEmbedder::release_request_prompt_history() {
+    m_impl->release_request_prompt_history();
+}
+
+bool InputsEmbedder::requires_request_prompt_ids() const {
+    return m_impl->requires_request_prompt_ids();
+}
+
 void InputsEmbedder::set_vision_token_pruning_config(size_t pruning_ratio, float relevance_weight) {
     m_impl->set_vision_token_pruning_config(pruning_ratio, relevance_weight);
 }

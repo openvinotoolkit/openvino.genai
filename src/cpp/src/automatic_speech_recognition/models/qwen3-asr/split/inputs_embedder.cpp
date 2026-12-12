@@ -255,4 +255,8 @@ void InputsEmbedderQwen3ASR::start_chat(const std::string& system_message) {
     OPENVINO_THROW("Qwen3-ASR does not support chat mode");
 }
 
+void InputsEmbedderQwen3ASR::release_request_prompt_history() {
+    m_cache_state.reset_state();
+}
+
 }  // namespace ov::genai

@@ -1,5 +1,6 @@
 type SpeechRecognitionModelType = {
   architecture: string;
+  streaming: boolean;
   models: Array<{
     name: string;
     links: string[];
@@ -9,6 +10,7 @@ type SpeechRecognitionModelType = {
 export const SPEECH_RECOGNITION_MODELS: SpeechRecognitionModelType[] = [
   {
     architecture: 'FunASRNano',
+    streaming: false,
     models: [
       {
         name: 'Fun-ASR-Nano',
@@ -18,6 +20,7 @@ export const SPEECH_RECOGNITION_MODELS: SpeechRecognitionModelType[] = [
   },
   {
     architecture: 'Qwen3ASRForConditionalGeneration',
+    streaming: true,
     models: [
       {
         name: 'Qwen3-ASR',
@@ -30,6 +33,7 @@ export const SPEECH_RECOGNITION_MODELS: SpeechRecognitionModelType[] = [
   },
   {
     architecture: 'SenseVoiceSmall',
+    streaming: false,
     models: [
       {
         name: 'SenseVoice-Small',
@@ -39,6 +43,7 @@ export const SPEECH_RECOGNITION_MODELS: SpeechRecognitionModelType[] = [
   },
   {
     architecture: 'WhisperForConditionalGeneration',
+    streaming: false,
     models: [
       {
         name: 'Whisper',
