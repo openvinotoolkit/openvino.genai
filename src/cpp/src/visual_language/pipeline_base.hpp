@@ -28,8 +28,11 @@ protected:
 
     /// @brief Speech output requested in the AnyMap generate(), decoded in the language model stream (LFM3-Omni).
     struct SpeechRequest {
+        SpeechRequest(OmniTalkerSpeechConfig config, OmniSpeechStreamerVariant streamer);
+
         OmniTalkerSpeechConfig config;
-        OmniSpeechStreamerVariant streamer;
+        const OmniSpeechStreamerVariant streamer;
+        mutable SpeechStreamerGuard streamer_guard;
     };
 
     /// @brief Throws unless the language model emits speech frames itself, this backend decodes them, and the
@@ -58,8 +61,7 @@ protected:
     GenerationConfig resolve_generation_config(const ov::AnyMap& config_map);
 
 private:
-    /// @brief Reads talker_speech_config and, when it requests audio, speech_streamer from AnyMap. A request for audio
-    /// is validated by check_speech_request(), so the caller already guards the streamer when the config is rejected.
+    /// @brief Creates the guarded speech request before validation so a rejected config still ends the streamer.
     static std::optional<SpeechRequest> read_speech_request(const ov::AnyMap& config_map);
     void check_speech_request(const SpeechRequest& speech_request) const;
 
