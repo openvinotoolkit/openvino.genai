@@ -74,7 +74,7 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
         from importlib.resources import files
 
         data_path = files("whowhatbench.prompts").joinpath("image_to_video_prompts.json")
-        with open(data_path) as input_file:
+        with open(data_path, encoding="utf-8") as input_file:
             prompts = json.load(input_file)
 
         num = self.num_samples if self.num_samples is not None else len(prompts)
