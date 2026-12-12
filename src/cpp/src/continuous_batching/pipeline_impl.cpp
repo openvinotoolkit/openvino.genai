@@ -235,7 +235,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 
     if (cache_orchestrator->has_kv_cache()) {
-        const auto& kv_cache_manager = static_cast<const KVCacheManager&>(cache_orchestrator->get_cache_manager(CacheType::KV_CACHE));
+        const auto& kv_cache_manager = static_cast<const IKVCacheManager&>(cache_orchestrator->get_cache_manager(CacheType::KV_CACHE));
         // Sparse attention selects KV blocks by logical index, so blocks can't be evicted or skipped.
         OPENVINO_ASSERT(!kv_cache_manager.has_qsa_index_caches()
             || (!normalized_config.use_cache_eviction && !normalized_config.use_sparse_attention),
@@ -273,7 +273,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                                                        is_use_xattention,
                                                        is_use_adaptive_rkv);
         if (eviction_config.apply_rotation) {
-            const auto& kv_mgr = static_cast<const KVCacheManager&>(cache_orchestrator->get_cache_manager(CacheType::KV_CACHE));
+            const auto& kv_mgr = static_cast<const IKVCacheManager&>(cache_orchestrator->get_cache_manager(CacheType::KV_CACHE));
             _prepare_rotation_data_storage(normalized_config, kv_mgr.get_v_head_size(0));
         }
     } else {

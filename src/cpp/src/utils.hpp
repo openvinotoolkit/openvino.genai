@@ -188,10 +188,11 @@ extern const std::string PER_MODEL_PROPERTIES;
 /// is never mistaken for it and still reaches the plugin.
 extern const std::string FORWARDED_ADAPTERS_PROPERTY;
 
-/// @brief Resolve properties for @p model_role by merging three layers (priority low to high):
+/// @brief Resolve properties for @p model_role by merging layers (priority low to high):
 ///        1. global (top-level keys, excluding meta keys PER_MODEL_PROPERTIES,
 ///           FORWARDED_ADAPTERS_PROPERTY and DEVICE_PROPERTIES if device is specified)
-///        2. DEVICE_PROPERTIES[device] (only when @p device is non-empty)
+///        2. DEVICE_PROPERTIES[device_family] (e.g. "GPU" for "GPU.0") and DEVICE_PROPERTIES[device]
+///           (only when @p device is non-empty; exact device overrides device family)
 ///        3. PER_MODEL_PROPERTIES[model_role]
 ///        MODEL_PROPERTIES wins over DEVICE_PROPERTIES wins
 ///        over globals.
@@ -203,6 +204,32 @@ extern const std::string FORWARDED_ADAPTERS_PROPERTY;
 /// @return A new ov::AnyMap with the merged result. The input map is left
 ///         untouched so callers may continue using the meta keys.
 ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string& model_role, const std::string& device = "");
+
+/// @brief Extract rank 0's device from a Model Parallel device specification ("MP:<dev0>,<dev1>,...").
+/// Returns the trimmed first device entry when @p device starts with "MP:" and its first entry is
+/// non-empty. Otherwise (non-MP devices, bare "MP", or malformed empty first entry such as "MP:" or
+/// "MP: ,GPU.1"), returns @p device unchanged so the target plugin reports its standard error.
+std::string extract_mp_primary_device(const std::string& device);
+
+/// @brief Return true when @p device is a valid Model Parallel device specification ("MP:<dev0>,...")
+/// with a non-empty primary device entry.
+bool is_mp_device(const std::string& device);
+
+/// @brief Return a copy of @p properties with all Model Parallel ("MP_*") properties removed.
+/// Strips top-level keys starting with "MP_", removes "MP" / "MP:*" entries (and any nested "MP_*"
+/// keys) from ov::device::properties, and strips any nested "MP_*" keys inside MODEL_PROPERTIES
+/// while preserving all non-MP global, per-device, and per-model properties.
+ov::AnyMap strip_mp_properties(const ov::AnyMap& properties);
+
+/// @brief Resolve the (device, properties) pair used to compile non-decoder VLM sub-models
+/// (InputsEmbedder: text embeddings, vision encoder/merger/pos, etc.).
+/// When @p device is a valid "MP:<dev0>,..." specification, routes sub-models to <dev0> with all
+/// MP_* properties stripped while preserving non-MP global, per-device, and MODEL_PROPERTIES overrides.
+/// When @p device is not an MP specification or has an empty first entry, returns {device, properties}
+/// unchanged.
+std::pair<std::string, ov::AnyMap> resolve_embedder_device_and_properties(
+    const std::string& device,
+    const ov::AnyMap& properties);
 
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);
 

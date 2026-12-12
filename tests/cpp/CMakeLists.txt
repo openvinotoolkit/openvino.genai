@@ -25,6 +25,9 @@ if(NOT ENABLE_GGUF)
     file(GLOB gguf_tests_src "test_gguf_*.cpp")
     list(REMOVE_ITEM tests_src ${gguf_tests_src})
 endif()
+if(NOT TARGET openvino::runtime::dev)
+    list(REMOVE_ITEM tests_src "${CMAKE_CURRENT_SOURCE_DIR}/plugin_managed_cache.cpp")
+endif()
 
 set(TEST_TARGET_NAME "tests_continuous_batching")
 
@@ -33,12 +36,21 @@ add_executable(tests_cache_allocation_failure allocation_failure/prepared_cache.
                $<TARGET_OBJECTS:openvino_genai_obj>)
 
 add_subdirectory(custom_op)
+if(TARGET openvino::runtime::dev)
+    add_subdirectory(mock_plugin_managed_cache)
+endif()
 
 if(ENABLE_GGUF)
     target_compile_definitions(${TEST_TARGET_NAME} PRIVATE ENABLE_GGUF)
 endif()
 
 target_link_libraries(${TEST_TARGET_NAME} PRIVATE $<TARGET_PROPERTY:openvino::genai,LINK_LIBRARIES> gtest_main gmock_main)
+if(TARGET openvino::runtime::dev)
+    target_link_libraries(${TEST_TARGET_NAME} PRIVATE openvino::runtime::dev openvino::core::dev)
+    add_dependencies(${TEST_TARGET_NAME} openvino_mock_plugin_managed_cache)
+    target_compile_definitions(${TEST_TARGET_NAME} PRIVATE
+        MOCK_PLUGIN_MANAGED_CACHE_FILENAME="$<TARGET_FILE_NAME:openvino_mock_plugin_managed_cache>")
+endif()
 
 # Add OpenCL support if enabled via OpenVINO configuration (consistent with main library)
 if(ENABLE_SYSTEM_OPENCL)
