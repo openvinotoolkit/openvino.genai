@@ -10,17 +10,25 @@
 #include <numeric>
 #include <set>
 #include "openvino/runtime/core.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "sequence_group.hpp"
 #include "continuous_batching/scheduler.hpp"
+#include "continuous_batching/model_runner.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/cache/cache_orchestrator.hpp"
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
+#include "sampling/sampler.hpp"
+#include "speculative_decoding/continuous_batching/eagle3_strategy.hpp"
+#include "speculative_decoding/continuous_batching/fast_draft_strategy.hpp"
 #include "helper.hpp"
 #include "scheduler_test_utils.hpp"
 #include "utils.hpp"
@@ -3968,3 +3976,433 @@ TEST_P(ValidationWindowSchedulerTest, recompute_runs_its_validation_window_after
 }
 
 INSTANTIATE_TEST_SUITE_P(WithAndWithoutDynamicSplitFuse, ValidationWindowSchedulerTest, ::testing::Bool());
+
+namespace {
+
+std::shared_ptr<ModelRunner> create_dummy_capacity_model_runner(size_t block_size) {
+    ov::ParameterVector parameters;
+    const auto add_input = [&parameters](const std::string& name,
+                                         const ov::element::Type& type,
+                                         const ov::PartialShape& shape) {
+        auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        parameter->output(0).get_tensor().set_names({name});
+        parameters.push_back(parameter);
+    };
+    add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+    add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+    add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+    add_input("sampled_tokens_indices", ov::element::i64, ov::PartialShape::dynamic(1));
+    const auto indices_f32 = std::make_shared<ov::op::v0::Convert>(parameters.back(), ov::element::f32);
+    const auto reshape_pattern = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, 1, 1});
+    const auto reshaped_indices = std::make_shared<ov::op::v1::Reshape>(indices_f32, reshape_pattern, false);
+    const auto eps_scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 1}, std::vector<float>{1e-20f});
+    const auto scaled_rows = std::make_shared<ov::op::v1::Multiply>(reshaped_indices, eps_scale);
+    const auto logits_bias = ov::op::v0::Constant::create(ov::element::f32,
+                                                          ov::Shape{1, 1, 8},
+                                                          std::vector<float>{0, 0, 0, 0, 0, 0, 0, 1});
+    const auto logits = std::make_shared<ov::op::v1::Add>(scaled_rows, logits_bias);
+    logits->output(0).get_tensor().set_names({"logits"});
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
+    ov::InferRequest request = ov::Core().compile_model(model, "CPU").create_infer_request();
+    return std::make_shared<ModelRunner>(request, block_size, 1);
+}
+
+}  // namespace
+
+class ContinuousBatchingPipelineTestHelper : public ContinuousBatchingPipeline {
+public:
+    class ImplTestHelper : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
+    public:
+        explicit ImplTestHelper(std::shared_ptr<ContinuousBatchingScheduler> scheduler,
+                                std::shared_ptr<ModelRunner> model_runner = nullptr) {
+            m_generation_config.set_eos_token_id(2);
+            m_scheduler = std::move(scheduler);
+            if (model_runner) {
+                m_sampler = std::make_shared<Sampler>();
+                m_model_runner = std::move(model_runner);
+            }
+        }
+    };
+
+    class SpeculativeChildHelper : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
+    public:
+        explicit SpeculativeChildHelper(std::shared_ptr<ContinuousBatchingScheduler> scheduler) {
+            m_generation_config.set_eos_token_id(2);
+            m_scheduler = std::move(scheduler);
+            m_sampler = std::make_shared<Sampler>();
+        }
+    };
+
+    class SpeculativeImplHelper : public ContinuousBatchingPipeline::SpeculativeDecodingImpl {
+    public:
+        SpeculativeImplHelper(std::shared_ptr<SpeculativeChildHelper> main_pipeline,
+                              std::shared_ptr<SpeculativeChildHelper> draft_pipeline) {
+            m_main_pipeline = std::move(main_pipeline);
+            m_draft_pipeline = std::move(draft_pipeline);
+        }
+    };
+
+    class Eagle3ImplHelper : public ContinuousBatchingPipeline::Eagle3DecodingImpl {
+    public:
+        Eagle3ImplHelper(std::shared_ptr<SpeculativeChildHelper> main_pipeline,
+                         std::shared_ptr<SpeculativeChildHelper> draft_pipeline) {
+            m_main_pipeline = std::move(main_pipeline);
+            m_draft_pipeline = std::move(draft_pipeline);
+        }
+    };
+
+    explicit ContinuousBatchingPipelineTestHelper(std::shared_ptr<ContinuousBatchingScheduler> scheduler,
+                                                  std::shared_ptr<ModelRunner> model_runner = nullptr) {
+        m_impl = std::make_shared<ImplTestHelper>(std::move(scheduler), std::move(model_runner));
+    }
+};
+
+using ContinuousBatchingImplTestHelper = ContinuousBatchingPipelineTestHelper;
+
+TEST(TestScheduler, SchedulerExposesMaxRequestTokens) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.num_kv_blocks = 8;
+    scheduler_config.enable_prefix_caching = false;
+
+    auto orchestrator = init_cache_orchestrator(scheduler_config, TEST_BLOCK_SIZE);
+    ContinuousBatchingScheduler scheduler(orchestrator, scheduler_config);
+
+    const auto max_tokens = scheduler.get_max_request_tokens();
+    ASSERT_TRUE(max_tokens.has_value());
+    EXPECT_EQ(*max_tokens, 8 * TEST_BLOCK_SIZE);
+}
+
+TEST(TestScheduler, DynamicSchedulerReturnsNulloptMaxRequestTokens) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.num_kv_blocks = 0;
+    scheduler_config.cache_size = 0;
+
+    auto orchestrator = init_cache_orchestrator(scheduler_config, TEST_BLOCK_SIZE);
+    ContinuousBatchingScheduler scheduler(orchestrator, scheduler_config);
+
+    EXPECT_FALSE(scheduler.get_max_request_tokens().has_value());
+}
+
+TEST(TestScheduler, PromptLengthAtCapacityBoundary) {
+    SchedulerConfig scheduler_config;
+    constexpr size_t num_kv_blocks = 8;
+    scheduler_config.num_kv_blocks = num_kv_blocks;
+    scheduler_config.enable_prefix_caching = false;
+
+    auto orchestrator = init_cache_orchestrator(scheduler_config, TEST_BLOCK_SIZE);
+    auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
+
+    ContinuousBatchingPipelineTestHelper pipeline(scheduler);
+
+    const auto max_tokens = pipeline.get_max_request_tokens();
+    ASSERT_TRUE(max_tokens.has_value());
+    const size_t capacity = *max_tokens;
+    EXPECT_EQ(capacity, num_kv_blocks * TEST_BLOCK_SIZE);
+
+    GenerationConfig config = utils::get_greedy_config();
+    GenerationConfig config_one_token = utils::get_greedy_config();
+    config_one_token.max_new_tokens = 1;
+    GenerationConfig config_max_length_one_token = utils::get_greedy_config();
+    config_max_length_one_token.max_new_tokens = std::numeric_limits<size_t>::max();
+    config_max_length_one_token.max_length = capacity + 1;
+    GenerationConfig config_two_tokens = utils::get_greedy_config();
+    config_two_tokens.max_new_tokens = 2;
+    GenerationConfig config_echo_only = utils::get_greedy_config();
+    config_echo_only.max_new_tokens = 0;
+    config_echo_only.echo = true;
+
+    // Case A: Prompt length equal to capacity - 1 fits for both max_new_tokens=1 and > 1
+    std::vector<int64_t> tokens_fitting(capacity - 1, 1);
+    ov::Tensor input_fitting(ov::element::i64, {1, capacity - 1}, tokens_fitting.data());
+    EXPECT_NO_THROW(pipeline.add_request(1, input_fitting, config));
+    EXPECT_NO_THROW(pipeline.add_request(2, input_fitting, config_one_token));
+
+    // Case B1: Prompt length equal to exact capacity fits when max_new_tokens <= 1
+    // (the single generated token is sampled directly from the final prefill logits)
+    std::vector<int64_t> tokens_at_capacity(capacity, 1);
+    ov::Tensor input_at_capacity(ov::element::i64, {1, capacity}, tokens_at_capacity.data());
+    EXPECT_NO_THROW(pipeline.add_request(3, input_at_capacity, config_one_token));
+    EXPECT_NO_THROW(pipeline.add_request(4, input_at_capacity, config_max_length_one_token));
+    EXPECT_NO_THROW(pipeline.add_request(5, input_at_capacity, config_echo_only));
+
+    // Case B2: Prompt length equal to exact capacity with max_new_tokens > 1 (or unbounded) is rejected
+    // before prefill because the first decode step requires an additional cache slot
+    for (const auto& multi_token_config : {config, config_two_tokens}) {
+        try {
+            pipeline.add_request(6, input_at_capacity, multi_token_config);
+            FAIL() << "Expected ov::Exception for prompt length equal to capacity with max_new_tokens > 1";
+        } catch (const ov::Exception& e) {
+            const std::string message(e.what());
+            EXPECT_NE(message.find("exceeds the maximum token capacity"), std::string::npos) << message;
+            EXPECT_NE(message.find(std::to_string(capacity)), std::string::npos) << message;
+        }
+    }
+
+    // Case B3: Prompt length exceeding capacity by 1 token is rejected regardless of max_new_tokens
+    std::vector<int64_t> tokens_over_capacity(capacity + 1, 1);
+    ov::Tensor input_over_capacity(ov::element::i64, {1, capacity + 1}, tokens_over_capacity.data());
+    for (const auto& test_config : {config_one_token, config_two_tokens}) {
+        try {
+            pipeline.add_request(7, input_over_capacity, test_config);
+            FAIL() << "Expected ov::Exception for prompt length exceeding capacity";
+        } catch (const ov::Exception& e) {
+            const std::string message(e.what());
+            EXPECT_NE(message.find("exceeds the maximum token capacity"), std::string::npos) << message;
+            EXPECT_NE(message.find(std::to_string(capacity + 1)), std::string::npos) << message;
+            EXPECT_NE(message.find(std::to_string(capacity)), std::string::npos) << message;
+        }
+    }
+
+    // Case C: Dynamic allocation has no fixed limit and accepts requests without capacity rejection
+    SchedulerConfig dynamic_config;
+    dynamic_config.num_kv_blocks = 0;
+    dynamic_config.cache_size = 0;
+
+    auto dynamic_orchestrator = init_cache_orchestrator(dynamic_config, TEST_BLOCK_SIZE);
+    auto dynamic_scheduler = std::make_shared<ContinuousBatchingScheduler>(dynamic_orchestrator, dynamic_config);
+
+    ContinuousBatchingPipelineTestHelper dynamic_pipeline(dynamic_scheduler);
+    EXPECT_FALSE(dynamic_pipeline.get_max_request_tokens().has_value());
+
+    std::vector<int64_t> long_tokens(capacity + 10, 1);
+    ov::Tensor dynamic_input(ov::element::i64, {1, long_tokens.size()}, long_tokens.data());
+    EXPECT_NO_THROW(dynamic_pipeline.add_request(8, dynamic_input, config));
+}
+
+TEST(TestScheduler, ExactCapacityPromptWithMaxNewTokensOneCompletesGeneration) {
+    SchedulerConfig scheduler_config;
+    constexpr size_t num_kv_blocks = 2;
+    scheduler_config.num_kv_blocks = num_kv_blocks;
+    scheduler_config.max_num_batched_tokens = 16;
+    scheduler_config.max_num_seqs = 1;
+    scheduler_config.enable_prefix_caching = false;
+    scheduler_config.dynamic_split_fuse = false;
+
+    auto orchestrator = init_cache_orchestrator(scheduler_config, TEST_BLOCK_SIZE);
+    auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
+    ContinuousBatchingPipelineTestHelper pipeline(scheduler, create_dummy_capacity_model_runner(TEST_BLOCK_SIZE));
+
+    const auto max_tokens = pipeline.get_max_request_tokens();
+    ASSERT_TRUE(max_tokens.has_value());
+    const size_t capacity = *max_tokens;
+    EXPECT_EQ(capacity, num_kv_blocks * TEST_BLOCK_SIZE);
+
+    std::vector<int64_t> tokens_at_capacity(capacity, 1);
+    ov::Tensor input_at_capacity(ov::element::i64, {1, capacity}, tokens_at_capacity.data());
+
+    GenerationConfig one_token_config = utils::get_greedy_config();
+    one_token_config.max_new_tokens = 1;
+    auto results = pipeline.generate({input_at_capacity}, {one_token_config}, std::monostate{});
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].m_status, GenerationStatus::FINISHED);
+    EXPECT_EQ(results[0].m_finish_reasons, std::vector<GenerationFinishReason>{GenerationFinishReason::LENGTH});
+    EXPECT_EQ(results[0].m_generation_ids, (std::vector<std::vector<int64_t>>{{7}}));
+    EXPECT_FALSE(pipeline.has_non_finished_requests());
+    EXPECT_EQ(orchestrator->num_free_blocks(), num_kv_blocks);
+
+    // Same completion when max_new_tokens=1 is expressed via max_length = capacity + 1.
+    GenerationConfig max_length_config = utils::get_greedy_config();
+    max_length_config.max_new_tokens = std::numeric_limits<size_t>::max();
+    max_length_config.max_length = capacity + 1;
+    auto max_length_results = pipeline.generate({input_at_capacity}, {max_length_config}, std::monostate{});
+    ASSERT_EQ(max_length_results.size(), 1u);
+    EXPECT_EQ(max_length_results[0].m_status, GenerationStatus::FINISHED);
+    EXPECT_EQ(max_length_results[0].m_generation_ids, (std::vector<std::vector<int64_t>>{{7}}));
+    EXPECT_EQ(orchestrator->num_free_blocks(), num_kv_blocks);
+
+    // Same completion when max_new_tokens=0 (echo-only, no decode step).
+    GenerationConfig echo_only_config = utils::get_greedy_config();
+    echo_only_config.max_new_tokens = 0;
+    echo_only_config.echo = true;
+    auto echo_results = pipeline.generate({input_at_capacity}, {echo_only_config}, std::monostate{});
+    ASSERT_EQ(echo_results.size(), 1u);
+    EXPECT_EQ(echo_results[0].m_status, GenerationStatus::FINISHED);
+    EXPECT_EQ(echo_results[0].m_finish_reasons, std::vector<GenerationFinishReason>{GenerationFinishReason::NONE});
+    EXPECT_EQ(echo_results[0].m_generation_ids, (std::vector<std::vector<int64_t>>{tokens_at_capacity}));
+    EXPECT_EQ(orchestrator->num_free_blocks(), num_kv_blocks);
+
+    // Prompt of capacity - 1 with max_new_tokens = 2 uses the last slot in a subsequent decode step.
+    std::vector<int64_t> tokens_fitting(capacity - 1, 1);
+    ov::Tensor input_fitting(ov::element::i64, {1, capacity - 1}, tokens_fitting.data());
+    GenerationConfig two_token_config = utils::get_greedy_config();
+    two_token_config.max_new_tokens = 2;
+    auto two_token_results = pipeline.generate({input_fitting}, {two_token_config}, std::monostate{});
+    ASSERT_EQ(two_token_results.size(), 1u);
+    EXPECT_EQ(two_token_results[0].m_status, GenerationStatus::FINISHED);
+    EXPECT_EQ(two_token_results[0].m_generation_ids, (std::vector<std::vector<int64_t>>{{7, 7}}));
+    EXPECT_EQ(orchestrator->num_free_blocks(), num_kv_blocks);
+}
+
+TEST(TestScheduler, BatchedGenerateExceedingCapacityLeavesPipelineClean) {
+    SchedulerConfig scheduler_config;
+    constexpr size_t num_kv_blocks = 8;
+    scheduler_config.num_kv_blocks = num_kv_blocks;
+    scheduler_config.enable_prefix_caching = false;
+
+    auto orchestrator = init_cache_orchestrator(scheduler_config, TEST_BLOCK_SIZE);
+    auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
+
+    ContinuousBatchingPipelineTestHelper pipeline(scheduler);
+    const auto max_tokens = pipeline.get_max_request_tokens();
+    ASSERT_TRUE(max_tokens.has_value());
+    const size_t capacity = *max_tokens;
+
+    GenerationConfig config = utils::get_greedy_config();
+    GenerationConfig one_token_config = utils::get_greedy_config();
+    one_token_config.max_new_tokens = 1;
+
+    // Prepare a batch where prompt 0 fits (at capacity with max_new_tokens=1),
+    // but prompt 1 equals capacity with max_new_tokens > 1 (cannot fit decode).
+    std::vector<int64_t> tokens_at_capacity(capacity, 1);
+    ov::Tensor input_at_capacity(ov::element::i64, {1, capacity}, tokens_at_capacity.data());
+
+    std::vector<ov::Tensor> batch_inputs = {input_at_capacity, input_at_capacity};
+    std::vector<GenerationConfig> batch_configs = {one_token_config, config};
+
+    // Calling generate should throw an exception due to prompt 1
+    EXPECT_THROW(pipeline.generate(batch_inputs, batch_configs, std::monostate{}), ov::Exception);
+
+    // Verify that the pipeline has no pending / awaiting requests leaked from prompt 0
+    EXPECT_FALSE(pipeline.has_non_finished_requests());
+
+    // Subsequent valid call succeeds without hitting "already in running state"
+    std::vector<int64_t> tokens_fitting(capacity - 1, 1);
+    ov::Tensor input_fitting(ov::element::i64, {1, capacity - 1}, tokens_fitting.data());
+    EXPECT_NO_THROW(pipeline.add_request(10, input_fitting, config));
+}
+
+TEST(TestScheduler, Eagle3ZeroAssistantTokensUsesMainCacheCapacity) {
+    SchedulerConfig main_config;
+    constexpr size_t main_blocks = 8;  // 32 tokens
+    main_config.num_kv_blocks = main_blocks;
+    main_config.enable_prefix_caching = false;
+
+    SchedulerConfig draft_config;
+    constexpr size_t draft_blocks = 4;  // 16 tokens (smaller than main cache)
+    draft_config.num_kv_blocks = draft_blocks;
+    draft_config.enable_prefix_caching = false;
+
+    auto main_orchestrator = init_cache_orchestrator(main_config, TEST_BLOCK_SIZE);
+    auto draft_orchestrator = init_cache_orchestrator(draft_config, TEST_BLOCK_SIZE);
+    auto main_scheduler = std::make_shared<ContinuousBatchingScheduler>(main_orchestrator, main_config);
+    auto draft_scheduler = std::make_shared<ContinuousBatchingScheduler>(draft_orchestrator, draft_config);
+
+    auto main_child = std::make_shared<ContinuousBatchingPipelineTestHelper::SpeculativeChildHelper>(main_scheduler);
+    auto draft_child = std::make_shared<ContinuousBatchingPipelineTestHelper::SpeculativeChildHelper>(draft_scheduler);
+    ContinuousBatchingPipelineTestHelper::Eagle3ImplHelper eagle3(main_child, draft_child);
+
+    const size_t main_cap = main_blocks * TEST_BLOCK_SIZE;
+    const size_t draft_cap = draft_blocks * TEST_BLOCK_SIZE;
+    ASSERT_EQ(eagle3.get_max_request_tokens(), std::optional<size_t>(draft_cap));
+
+    GenerationConfig zero_assist_cfg = utils::get_greedy_config();
+    zero_assist_cfg.num_assistant_tokens = 0;
+    zero_assist_cfg.max_new_tokens = 4;
+
+    GenerationConfig zero_assist_one_tok_cfg = utils::get_greedy_config();
+    zero_assist_one_tok_cfg.num_assistant_tokens = 0;
+    zero_assist_one_tok_cfg.max_new_tokens = 1;
+
+    GenerationConfig draft_enabled_cfg = utils::get_greedy_config();
+    draft_enabled_cfg.num_assistant_tokens = 3;
+    draft_enabled_cfg.max_new_tokens = 4;
+
+    GenerationConfig draft_enabled_one_tok_cfg = utils::get_greedy_config();
+    draft_enabled_one_tok_cfg.num_assistant_tokens = 3;
+    draft_enabled_one_tok_cfg.max_new_tokens = 1;
+
+    EXPECT_EQ(eagle3.get_max_request_tokens_for_config(zero_assist_cfg), std::optional<size_t>(main_cap));
+    EXPECT_EQ(eagle3.get_max_request_tokens_for_config(draft_enabled_cfg), std::optional<size_t>(draft_cap));
+
+    // Request larger than draft cache (24 > 16) but within main cache (24 < 32):
+    // Rejected when assistant tokens are enabled, without enqueueing into draft or main.
+    std::vector<int64_t> tokens_24(24, 1);
+    ov::Tensor input_24(ov::element::i64, {1, 24}, tokens_24.data());
+    EXPECT_THROW(eagle3.add_request(1, input_24, draft_enabled_cfg), ov::Exception);
+    EXPECT_FALSE(draft_child->has_non_finished_requests());
+    EXPECT_FALSE(main_child->has_non_finished_requests());
+
+    // Batch generation with draft-exceeding request also rejects upfront and leaves both queues clean,
+    // including a mixed batch where request 0 has num_assistant_tokens=0 and request 1 uses the draft cache.
+    EXPECT_THROW(eagle3.generate({input_24}, {draft_enabled_cfg}, std::monostate{}), ov::Exception);
+    EXPECT_FALSE(draft_child->has_non_finished_requests());
+    EXPECT_FALSE(main_child->has_non_finished_requests());
+
+    EXPECT_THROW(eagle3.generate({input_24, input_24}, {zero_assist_cfg, draft_enabled_cfg}, std::monostate{}), ov::Exception);
+    EXPECT_FALSE(draft_child->has_non_finished_requests());
+    EXPECT_FALSE(main_child->has_non_finished_requests());
+
+    // Same request with num_assistant_tokens=0 runs main-only and is admitted without touching draft.
+    EXPECT_NO_THROW(eagle3.add_request(2, input_24, zero_assist_cfg));
+    EXPECT_TRUE(main_child->has_non_finished_requests());
+    EXPECT_FALSE(draft_child->has_non_finished_requests());
+
+    // Main-only capacity boundaries with num_assistant_tokens=0:
+    // main_cap is accepted iff max_new_tokens == 1; rejected when max_new_tokens > 1 or prompt > main_cap.
+    std::vector<int64_t> tokens_main_cap(main_cap, 1);
+    ov::Tensor input_main_cap(ov::element::i64, {1, main_cap}, tokens_main_cap.data());
+    EXPECT_NO_THROW(eagle3.add_request(3, input_main_cap, zero_assist_one_tok_cfg));
+    EXPECT_THROW(eagle3.add_request(4, input_main_cap, zero_assist_cfg), ov::Exception);
+
+    std::vector<int64_t> tokens_over_main(main_cap + 1, 1);
+    ov::Tensor input_over_main(ov::element::i64, {1, main_cap + 1}, tokens_over_main.data());
+    EXPECT_THROW(eagle3.add_request(5, input_over_main, zero_assist_one_tok_cfg), ov::Exception);
+    EXPECT_FALSE(draft_child->has_non_finished_requests());
+
+    // Assistant-enabled boundary at draft_cap:
+    // draft_cap is rejected when max_new_tokens > 1, accepted when max_new_tokens == 1.
+    std::vector<int64_t> tokens_draft_cap(draft_cap, 1);
+    ov::Tensor input_draft_cap(ov::element::i64, {1, draft_cap}, tokens_draft_cap.data());
+    EXPECT_THROW(eagle3.add_request(6, input_draft_cap, draft_enabled_cfg), ov::Exception);
+    EXPECT_FALSE(draft_child->has_non_finished_requests());
+    EXPECT_NO_THROW(eagle3.add_request(7, input_draft_cap, draft_enabled_one_tok_cfg));
+    EXPECT_TRUE(draft_child->has_non_finished_requests());
+}
+
+TEST(TestScheduler, SpeculativeDecodingExactBoundaryRespectsMaxNewTokensOne) {
+    SchedulerConfig main_config;
+    main_config.num_kv_blocks = 8;  // 32 tokens
+    main_config.enable_prefix_caching = false;
+
+    SchedulerConfig draft_config;
+    draft_config.num_kv_blocks = 4;  // 16 tokens
+    draft_config.enable_prefix_caching = false;
+
+    auto main_orchestrator = init_cache_orchestrator(main_config, TEST_BLOCK_SIZE);
+    auto draft_orchestrator = init_cache_orchestrator(draft_config, TEST_BLOCK_SIZE);
+    auto main_scheduler = std::make_shared<ContinuousBatchingScheduler>(main_orchestrator, main_config);
+    auto draft_scheduler = std::make_shared<ContinuousBatchingScheduler>(draft_orchestrator, draft_config);
+
+    auto main_child = std::make_shared<ContinuousBatchingPipelineTestHelper::SpeculativeChildHelper>(main_scheduler);
+    auto draft_child = std::make_shared<ContinuousBatchingPipelineTestHelper::SpeculativeChildHelper>(draft_scheduler);
+    ContinuousBatchingPipelineTestHelper::SpeculativeImplHelper spec(main_child, draft_child);
+
+    const size_t effective_cap = 4 * TEST_BLOCK_SIZE;
+    ASSERT_EQ(spec.get_max_request_tokens(), std::optional<size_t>(effective_cap));
+
+    GenerationConfig one_tok_cfg = utils::get_greedy_config();
+    one_tok_cfg.num_assistant_tokens = 2;
+    one_tok_cfg.max_new_tokens = 1;
+
+    GenerationConfig multi_tok_cfg = utils::get_greedy_config();
+    multi_tok_cfg.num_assistant_tokens = 2;
+    multi_tok_cfg.max_new_tokens = 4;
+
+    std::vector<int64_t> tokens_at_cap(effective_cap, 1);
+    ov::Tensor input_at_cap(ov::element::i64, {1, effective_cap}, tokens_at_cap.data());
+    EXPECT_THROW(spec.add_request(1, input_at_cap, multi_tok_cfg), ov::Exception);
+    EXPECT_FALSE(draft_child->has_non_finished_requests());
+    EXPECT_FALSE(main_child->has_non_finished_requests());
+
+    EXPECT_NO_THROW(spec.add_request(2, input_at_cap, one_tok_cfg));
+    EXPECT_TRUE(draft_child->has_non_finished_requests());
+    EXPECT_TRUE(main_child->has_non_finished_requests());
+
+    std::vector<int64_t> tokens_fitting(effective_cap - 1, 1);
+    ov::Tensor input_fitting(ov::element::i64, {1, effective_cap - 1}, tokens_fitting.data());
+    EXPECT_NO_THROW(spec.add_request(3, input_fitting, multi_tok_cfg));
+}
