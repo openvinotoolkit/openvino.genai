@@ -136,7 +136,9 @@ MatchStopStringResult match_stop_string(Tokenizer& tokenizer,
                       bool is_include_to_output,
                       size_t draft_generated_tokens = 0) {
     MatchStopStringResult result;
-    if (generated_tokens.size() >= stop_strings.first) {
+    // A stop string can be completed before the sequence is as long as the longest encoded stop string, for example
+    // by the first generated token, so a shorter sequence is checked as a whole instead of being skipped.
+    if (!generated_tokens.empty()) {
         // draft_generated_tokens is to handle case with >= 1 generated tokens per step. It counts the validated
         // candidates, so after a rejection it can exceed the number of generated tokens.
         const size_t window = draft_generated_tokens + stop_strings.first;
