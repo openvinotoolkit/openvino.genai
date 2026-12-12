@@ -10,21 +10,6 @@
 
 namespace ov::genai {
 
-namespace {
-std::filesystem::path resolve_ov_tokenizers_path() {
-#ifdef _WIN32
-    const wchar_t* p = _wgetenv(ScopedVar::ENVIRONMENT_VARIABLE_NAME_W);
-    OPENVINO_ASSERT(p != nullptr, "Environment variable for tokenizer path is not set");
-    return std::filesystem::path(std::wstring(p));
-#else
-    const char* p = getenv(ScopedVar::ENVIRONMENT_VARIABLE_NAME);
-    OPENVINO_ASSERT(p != nullptr, "Environment variable for tokenizer path is not set");
-    return std::filesystem::path(p);
-#endif
-}
-
-}  // namespace
-
 GGUFTokenizerParameters GGUFTokenizerParameters::from_model(const std::shared_ptr<ov::Model>& model) {
     return GGUFTokenizerParameters(gguf_tokenizer_metadata_from_model(model));
 }
