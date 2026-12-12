@@ -21,6 +21,7 @@
 
 #include "utils.hpp"
 #include "json_utils.hpp"
+#include "video_generation/models/vae_video_post_processing.hpp"
 #include "lora/helper.hpp"
 
 using namespace ov::genai;
@@ -347,29 +348,5 @@ size_t AutoencoderKLLTXVideo::get_vae_scale_factor() const {  // TODO: compare w
 }
 
 void AutoencoderKLLTXVideo::merge_vae_video_post_processing() const {
-    ov::preprocess::PrePostProcessor ppp(m_decoder_model);
-
-    if (m_config.scaling_factor != 1.0f)
-        ppp.input().preprocess().scale(m_config.scaling_factor);
-
-    // (x / 2 + 0.5) -> clamp(0..1) -> *255 -> round() -> u8
-    ppp.output().postprocess().custom([](const ov::Output<ov::Node>& port) {
-        auto c_0_5  = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1}, 0.5f);
-        auto c_255  = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1}, 255.0f);
-
-        auto scaled = std::make_shared<ov::op::v1::Multiply>(port, c_0_5);
-        auto shifted = std::make_shared<ov::op::v1::Add>(scaled, c_0_5);
-        auto clamped = std::make_shared<ov::op::v0::Clamp>(shifted, 0.0f, 1.0f);
-
-        auto scaled_255 = std::make_shared<ov::op::v1::Multiply>(clamped, c_255);
-        return std::make_shared<ov::op::v5::Round>(scaled_255, ov::op::v5::Round::RoundMode::HALF_TO_EVEN);
-    });
-
-    ppp.output().postprocess().convert_element_type(ov::element::u8);
-
-    // [B, C, F, H, W] -> [B, F, H, W, C]
-    ppp.output().model().set_layout("NCDHW");
-    ppp.output().tensor().set_layout("NDHWC");
-
-    ppp.build();
+    video_generation_utils::merge_vae_video_post_processing(m_decoder_model, m_config.scaling_factor);
 }

@@ -1,3 +1,4 @@
+import inspect
 import os
 from typing import Any, Union
 
@@ -12,6 +13,32 @@ import openvino_genai
 from .registry import register_evaluator, BaseEvaluator
 
 from .whowhat_metrics import VideoSimilarity
+
+
+def filter_supported_call_kwargs(pipeline, kwargs: dict) -> dict:
+    """Keep only the generation kwargs accepted by the pipeline ``__call__``.
+
+    Video pipelines expose different generation parameters (e.g. LTX-Video accepts
+    ``frame_rate``/``guidance_rescale`` while Wan does not). Unsupported optional
+    parameters are dropped so the same evaluator can drive any diffusers/Optimum
+    video pipeline. Pipelines accepting ``**kwargs`` receive everything unchanged.
+    """
+    # Optimum-Intel pipelines wrap ``__call__(*args, **kwargs)`` and forward the call to the
+    # underlying diffusers pipeline exposed as ``auto_model_class``; inspect that signature too.
+    candidates = [pipeline.__call__]
+    auto_model_class = getattr(pipeline, "auto_model_class", None)
+    if auto_model_class is not None and callable(getattr(auto_model_class, "__call__", None)):
+        candidates.append(auto_model_class.__call__)
+
+    for call in candidates:
+        try:
+            params = inspect.signature(call).parameters
+        except (TypeError, ValueError):
+            return kwargs
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            continue
+        return {name: value for name, value in kwargs.items() if name in params}
+    return kwargs
 
 
 @register_evaluator("text-to-video")
@@ -129,21 +156,23 @@ class Text2VideoEvaluator(BaseEvaluator):
             generator=None,
             empty_adapters=False,
         ):
-            kwargs = {"negative_prompt": negative_prompt} if guidance_scale > 1 else {}
+            kwargs = {
+                "prompt": prompt,
+                "num_inference_steps": num_inference_steps,
+                "width": width,
+                "height": height,
+                "num_frames": num_frames,
+                "frame_rate": frame_rate,
+                "guidance_scale": guidance_scale,
+                "guidance_rescale": guidance_rescale,
+                "generator": generator,
+                "max_sequence_length": 256,
+            }
+            if guidance_scale > 1:
+                kwargs["negative_prompt"] = negative_prompt
+            kwargs = filter_supported_call_kwargs(model, kwargs)
             with torch.no_grad():
-                output = model(
-                    prompt=prompt,
-                    num_inference_steps=num_inference_steps,
-                    width=width,
-                    height=height,
-                    num_frames=num_frames,
-                    frame_rate=frame_rate,
-                    guidance_scale=guidance_scale,
-                    guidance_rescale=guidance_rescale,
-                    generator=generator,
-                    max_sequence_length=256,
-                    **kwargs,
-                )
+                output = model(**kwargs)
             return output.frames[0]
 
         generation_fn = gen_video_fn or default_gen_video_fn

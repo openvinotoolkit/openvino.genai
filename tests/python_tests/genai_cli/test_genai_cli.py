@@ -273,6 +273,23 @@ def test_copy_model_files_skips_weights_and_in_place_export(tmp_path):
     assert (model_dir / "tokenizer.json").exists()
 
 
+def test_copy_model_files_skips_the_index_of_sharded_weights(tmp_path):
+    model_dir = tmp_path / "transformer"
+    model_dir.mkdir()
+    for name in (
+        "config.json",
+        "diffusion_pytorch_model-00001-of-00002.safetensors",
+        "diffusion_pytorch_model.safetensors.index.json",
+        "model.safetensors.index.json",
+        "pytorch_model.bin.index.json",
+    ):
+        (model_dir / name).write_text("{}")
+    output = tmp_path / "out"
+    output.mkdir()
+    copy_model_files(model_dir, output)
+    assert [path.name for path in output.iterdir()] == ["config.json"]
+
+
 def test_copy_model_files_keeps_new_irs_over_irs_of_a_previous_export(tmp_path):
     model_dir = _checkpoint(tmp_path, "molmo2")
     (model_dir / "openvino_language_model.xml").write_text("<previous export/>")
@@ -521,6 +538,115 @@ def test_molmo2_hub_download_includes_pytorch_weights():
     ]
     downloaded = set(filter_repo_objects(files, allow_patterns=molmo2._ALLOW_PATTERNS))
     assert downloaded == set(files) - {"model_and_optim/__0_0.distcp", "model_and_optim/.metadata", "config.yaml"}
+
+
+def _diffusers_checkpoint(tmp_path: Path, class_name: str, **model_index) -> Path:
+    model_dir = tmp_path / "pipeline"
+    model_dir.mkdir()
+    (model_dir / "model_index.json").write_text(json.dumps({"_class_name": class_name, **model_index}))
+    return model_dir
+
+
+def test_diffusers_pipelines_are_recognised_by_their_class_name(tmp_path):
+    """A diffusers repository has no config.json: the pipeline class of model_index.json selects the exporter."""
+    from openvino_genai._cli.exporters.wan import WanExporter
+
+    model_dir = _diffusers_checkpoint(tmp_path, "WanPipeline")
+    assert cli_main.native_exporter_for_model(str(model_dir)) == ("WanPipeline", WanExporter)
+    assert cli_main.native_exporter_for_model(str(model_dir), "diffusers") == ("WanPipeline", WanExporter)
+    assert cli_main.native_exporter_for_model(str(model_dir), "transformers") == ("WanPipeline", None)
+
+
+def test_native_exporters_are_found_for_their_library():
+    from openvino_genai._cli.exporters import get_native_exporter
+    from openvino_genai._cli.exporters.wan import WanExporter
+
+    assert get_native_exporter("WanPipeline", None) is WanExporter
+    assert get_native_exporter("WanPipeline", "diffusers") is WanExporter
+    assert get_native_exporter("WanPipeline", "transformers") is None
+    assert get_native_exporter("LTXPipeline", "diffusers") is None
+    assert get_native_exporter("WanPipeline", "sentence_transformers") is None
+
+
+def test_diffusers_pipeline_without_native_exporter_falls_back_to_optimum_intel(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(optimum_fallback, "export_with_optimum_intel", lambda *args: calls.append(args) or 0)
+    model_dir = _diffusers_checkpoint(tmp_path, "LTXPipeline")
+    argv = ["export", "-m", str(model_dir), str(tmp_path / "out")]
+
+    assert cli_main.main(argv) == 0
+    model_config, task, export_argv, _ = calls[0]
+    # model_index.json has no model_type, so optimum-intel narrows no transformers version for it.
+    assert (model_config, task, export_argv) == ({"_class_name": "LTXPipeline"}, "auto", argv[1:])
+
+
+def test_native_export_reexecutes_with_every_pinned_requirement(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(uv_env, "is_satisfied", lambda requirement: not requirement.startswith("diffusers"))
+    monkeypatch.setattr(uv_env, "reexec_with", lambda requirements, argv: calls.append((requirements, argv)) or 0)
+    argv = ["export", "-m", str(_diffusers_checkpoint(tmp_path, "WanPipeline")), str(tmp_path / "out")]
+
+    assert cli_main.main(argv) == 0
+    # Only the requirement the environment does not satisfy is overlaid.
+    assert calls == [(["diffusers==0.41.0"], argv)]
+
+
+def test_wan_requirements_pin_transformers_and_diffusers():
+    from openvino_genai._cli.exporters.wan import WanExporter
+
+    assert WanExporter.requirements() == ["transformers==5.15.1", "diffusers==0.41.0"]
+
+
+@pytest.mark.parametrize(
+    "model_index, message",
+    [
+        # Wan2.2 A14B switches to a second transformer.
+        ({"transformer_2": ["diffusers", "WanTransformer3DModel"], "boundary_ratio": 0.875}, "transformer_2"),
+        ({"vae": ["diffusers", "AutoencoderKL"]}, "AutoencoderKL"),
+    ],
+)
+def test_wan_exporter_rejects_unsupported_pipelines(model_index, message):
+    from openvino_genai._cli.exporters.wan import export as wan
+
+    supported = {
+        "_class_name": "WanPipeline",
+        "text_encoder": ["transformers", "UMT5EncoderModel"],
+        "transformer": ["diffusers", "WanTransformer3DModel"],
+        "transformer_2": [None, None],
+        "vae": ["diffusers", "AutoencoderKLWan"],
+    }
+    wan._check_supported_pipeline(supported)
+    with pytest.raises(ValueError, match=message):
+        wan._check_supported_pipeline({**supported, **model_index})
+
+
+def test_wan_hub_download_skips_repository_assets():
+    from huggingface_hub.utils import filter_repo_objects
+
+    from openvino_genai._cli.exporters.wan import export as wan
+
+    # The files of Wan-AI/Wan2.2-TI2V-5B-Diffusers.
+    files = [
+        ".gitattributes",
+        "README.md",
+        "assets/vae.png",
+        "examples/i2v_input.JPG",
+        "model_index.json",
+        "scheduler/scheduler_config.json",
+        "text_encoder/config.json",
+        "text_encoder/model-00001-of-00003.safetensors",
+        "text_encoder/model.safetensors.index.json",
+        "tokenizer/spiece.model",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "transformer/config.json",
+        "transformer/diffusion_pytorch_model-00001-of-00005.safetensors",
+        "transformer/diffusion_pytorch_model.safetensors.index.json",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+    ]
+    downloaded = set(filter_repo_objects(files, allow_patterns=wan._ALLOW_PATTERNS))
+    assert downloaded == set(files) - {".gitattributes", "README.md", "assets/vae.png", "examples/i2v_input.JPG"}
 
 
 def test_uv_resolves_requirements_without_excluded_distributions():

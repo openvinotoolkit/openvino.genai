@@ -14,6 +14,7 @@ import openvino as ov
 import openvino_genai as ov_genai
 
 from utils.constants import get_ov_cache_converted_models_dir
+from utils.export import export_command
 from utils.atomic_download import AtomicDownloadManager
 from utils.network import retry_request
 
@@ -22,11 +23,13 @@ logger = logging.getLogger(__name__)
 LTX_VIDEO_MODEL_ID = "tiny-random-ltx-video"
 LTX2_MODEL_ID = "tiny-random-ltx2"
 LTX2_3_MODEL_ID = "tiny-random-ltx2.3"
+WAN2_2_TI2V_MODEL_ID = "tiny-random-wan2.2-ti2v"
 
 VIDEO_GEN_MODELS = {
     LTX_VIDEO_MODEL_ID: "optimum-intel-internal-testing/tiny-random-ltx-video",
     LTX2_MODEL_ID: "optimum-intel-internal-testing/tiny-random-ltx2",
     LTX2_3_MODEL_ID: "optimum-intel-internal-testing/tiny-random-ltx2.3",
+    WAN2_2_TI2V_MODEL_ID: "optimum-intel-internal-testing/tiny-random-wan2.2-ti2v",
 }
 
 
@@ -52,18 +55,12 @@ def video_generation_model(request) -> str:
 
     def convert_model(temp_path: Path) -> None:
         source = _model_source(model_id)
-        command = [
-            "optimum-cli",
-            "export",
-            "openvino",
-            "--model",
-            source,
-            "--trust-remote-code",
-            str(temp_path),
-        ]
+        options = ["--trust-remote-code"]
         # optimum-cli can read the task off a Hub repo's metadata but not off a local directory
         if Path(source).is_dir():
-            command[-1:-1] = ["--task", "text-to-video"]
+            options += ["--task", "text-to-video"]
+        # genai-cli for the pipelines it converts natively (Wan), optimum-cli for the others
+        command = export_command(source, temp_path, options)
         logger.info(f"Conversion command: {' '.join(command)}")
         retry_request(lambda: subprocess.run(command, check=True, text=True, encoding="utf-8", capture_output=True))
 
@@ -121,14 +118,18 @@ class TestVideoGenerationConfig:
 
 class TestVideoGenerationPipelines:
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_constructor_path_only(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model)
         assert pipe is not None
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_constructor_with_device(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -136,7 +137,7 @@ class TestVideoGenerationPipelines:
 
     @pytest.mark.parametrize(
         ("video_generation_model", "audio_sample_rate"),
-        [(LTX_VIDEO_MODEL_ID, 0), (LTX2_MODEL_ID, 24000), (LTX2_3_MODEL_ID, 48000)],
+        [(LTX_VIDEO_MODEL_ID, 0), (LTX2_MODEL_ID, 24000), (LTX2_3_MODEL_ID, 48000), (WAN2_2_TI2V_MODEL_ID, 0)],
         indirect=["video_generation_model"],
     )
     def test_generate_basic(self, video_generation_model, audio_sample_rate):
@@ -206,7 +207,9 @@ class TestVideoGenerationPipelines:
         assert ("ignores negative prompt" in result.stdout + result.stderr) == warns
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_generate_with_negative_prompt(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -247,7 +250,9 @@ class TestVideoGenerationPipelines:
         assert not np.array_equal(run(0.0), run(0.7))
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_generate_with_callback(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -262,7 +267,9 @@ class TestVideoGenerationPipelines:
         assert callback_calls == [(0, 2), (1, 2)]
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_generate_callback_early_stop(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -274,7 +281,9 @@ class TestVideoGenerationPipelines:
         assert len(list(result.video.shape)) == 0
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_generate_deterministic_with_seed(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -354,7 +363,9 @@ class TestVideoGenerationPipelines:
         assert np.array_equal(first.audio.data, second.audio.data)
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_num_videos_per_prompt(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -364,7 +375,9 @@ class TestVideoGenerationPipelines:
             assert list(result.audio.shape)[0] == 2
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_num_frames_floored_with_matching_audio(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -374,7 +387,9 @@ class TestVideoGenerationPipelines:
         assert result.audio.shape == reference.audio.shape
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_get_generation_config(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -382,7 +397,9 @@ class TestVideoGenerationPipelines:
         assert isinstance(config, ov_genai.VideoGenerationConfig)
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_set_generation_config(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -589,7 +606,9 @@ class TestVideoGenerationPipelines:
             ov_genai.Image2VideoPipeline(video_generation_model)
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_cpp_std_generator(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
@@ -597,7 +616,9 @@ class TestVideoGenerationPipelines:
         assert result.video.shape == [1, 9, 32, 32, 3]
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_reshape(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model)
@@ -608,7 +629,9 @@ class TestVideoGenerationPipelines:
         assert result.video.shape == [1, 9, 32, 32, 3]
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_reshape_multiple_videos_with_cfg(self, video_generation_model):
         """Widest timestep shape: batch is num_videos_per_prompt * 2 when CFG is enabled."""
@@ -620,7 +643,9 @@ class TestVideoGenerationPipelines:
         assert result.video.shape == [2, 9, 32, 32, 3]
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_generate_without_cfg_default_compile(self, video_generation_model):
         """Regression test: direct-compile constructor should work with guidance_scale <= 1."""
@@ -699,7 +724,9 @@ class TestVideoGenerationPipelines:
         assert not np.array_equal(off, modality), "Modality isolation was skipped after a static reshape"
 
     @pytest.mark.parametrize(
-        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID], indirect=True
+        "video_generation_model",
+        [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, LTX2_3_MODEL_ID, WAN2_2_TI2V_MODEL_ID],
+        indirect=True,
     )
     def test_generate_with_cfg_after_reshape_without_cfg(self, video_generation_model):
         """Regression test: reshape without CFG then generate with CFG triggers rebuild."""
@@ -1219,3 +1246,91 @@ class TestImage2VideoPipeline:
         image = self._make_image()
         result = pipe.generate(image, "test prompt", **self.GENERATE_KWARGS, adapters=adapter_config)
         assert result.video is not None
+
+
+@pytest.mark.parametrize("video_generation_model", [WAN2_2_TI2V_MODEL_ID], indirect=True)
+class TestWanPipeline:
+    WAN_KWARGS = dict(height=32, width=64, num_frames=9, num_inference_steps=3, guidance_scale=3.0, max_sequence_length=16)
+
+    def test_default_config(self, video_generation_model):
+        """'expand_timesteps' in model_index.json selects the Wan2.2 TI2V-5B model card defaults."""
+        config = ov_genai.Text2VideoPipeline(video_generation_model).get_generation_config()
+        assert config.guidance_scale == pytest.approx(5.0)
+        assert (config.height, config.width) == (704, 1280)
+        assert config.num_frames == 121
+        assert config.num_inference_steps == 50
+        assert config.max_sequence_length == 512
+        assert config.frame_rate == pytest.approx(24.0)
+
+    def test_generate_shape_and_seed(self, video_generation_model):
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
+
+        def run(seed):
+            return pipe.generate(
+                "a cat", negative_prompt="blurry", generator=ov_genai.TorchGenerator(seed), **self.WAN_KWARGS
+            )
+
+        first, second, other = run(42), run(42), run(7)
+        assert first.video.shape == [1, 9, 32, 64, 3]
+        assert first.audio.size == 0
+        assert np.array_equal(first.video.data, second.video.data)
+        assert not np.array_equal(first.video.data, other.video.data)
+
+    def test_num_videos_per_prompt_without_cfg(self, video_generation_model):
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
+        kwargs = dict(self.WAN_KWARGS, guidance_scale=1.0, num_videos_per_prompt=2)
+        result = pipe.generate("a cat", generator=ov_genai.TorchGenerator(42), **kwargs)
+        assert result.video.shape == [2, 9, 32, 64, 3]
+
+    def test_sizes_are_rounded(self, video_generation_model):
+        """Like diffusers, sizes round down to the VAE x patch multiple (32) and frames to 4k + 1."""
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
+        kwargs = dict(self.WAN_KWARGS, height=48, num_frames=11)
+        result = pipe.generate("a cat", generator=ov_genai.TorchGenerator(42), **kwargs)
+        assert result.video.shape == [1, 9, 32, 64, 3]
+
+    def test_static_reshape_matches_dynamic(self, video_generation_model):
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model)
+        # reshape() fixes the text encoder's sequence length from the generation config
+        config = pipe.get_generation_config()
+        config.max_sequence_length = self.WAN_KWARGS["max_sequence_length"]
+        pipe.set_generation_config(config)
+        pipe.reshape(1, 9, 32, 64, 3.0)
+        pipe.compile("CPU")
+        reshaped = pipe.generate("a cat", generator=ov_genai.TorchGenerator(42), **self.WAN_KWARGS)
+        dynamic = ov_genai.Text2VideoPipeline(video_generation_model, "CPU").generate(
+            "a cat", generator=ov_genai.TorchGenerator(42), **self.WAN_KWARGS
+        )
+        assert reshaped.video.shape == [1, 9, 32, 64, 3]
+        assert np.abs(reshaped.video.data.astype(np.int16) - dynamic.video.data.astype(np.int16)).max() <= 1
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("guidance_rescale", 0.7), ("audio_guidance_scale", 5.0), ("stg_scale", 1.0), ("modality_scale", 3.0)],
+    )
+    def test_unsupported_fields_rejected(self, video_generation_model, field, value):
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
+        with pytest.raises(RuntimeError, match="not supported by Wan pipelines"):
+            pipe.generate("a cat", **dict(self.WAN_KWARGS, **{field: value}))
+
+    def test_matches_optimum_intel(self, video_generation_model):
+        """GenAI and optimum-intel run the same IRs, so the host code must reproduce the video up to rounding."""
+        optimum_intel = pytest.importorskip("optimum.intel")
+        if not hasattr(optimum_intel, "OVWanPipeline"):
+            pytest.skip("installed optimum-intel cannot run Wan pipelines")
+        torch = pytest.importorskip("torch")
+        ov_config = {"INFERENCE_PRECISION_HINT": "f32"}
+        prompt, negative_prompt = "A cat walks on the grass,   realistic style.", "blurry, low quality"
+
+        reference = optimum_intel.OVWanPipeline.from_pretrained(video_generation_model, ov_config=ov_config)(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            generator=torch.Generator().manual_seed(42),
+            output_type="np",
+            **self.WAN_KWARGS,
+        ).frames
+        result = ov_genai.Text2VideoPipeline(video_generation_model, "CPU", **ov_config).generate(
+            prompt, negative_prompt=negative_prompt, generator=ov_genai.TorchGenerator(42), **self.WAN_KWARGS
+        )
+        reference = np.round(np.asarray(reference) * 255.0)
+        assert np.abs(result.video.data.astype(np.float32) - reference).max() <= 1.0
