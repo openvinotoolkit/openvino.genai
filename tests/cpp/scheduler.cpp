@@ -2,40 +2,44 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "continuous_batching/scheduler.hpp"
+
 #include <gtest/gtest.h>
+
 #include <algorithm>
 #include <chrono>
 #include <future>
 #include <iterator>
 #include <numeric>
 #include <set>
-#include "openvino/runtime/core.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/concat.hpp"
-#include "openvino/genai/continuous_batching_pipeline.hpp"
-#include "openvino/genai/generation_config.hpp"
-#include "sequence_group.hpp"
-#include "continuous_batching/scheduler.hpp"
-#include "continuous_batching/pipeline_impl.hpp"
+
 #include "continuous_batching/cache/cache_orchestrator.hpp"
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
+#include "continuous_batching/pipeline_impl.hpp"
 #include "helper.hpp"
+#include "openvino/genai/continuous_batching_pipeline.hpp"
+#include "openvino/genai/generation_config.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
+#include "sequence_group.hpp"
 #include "utils.hpp"
 
 using namespace ov::genai;
 
 void clear_finished_sequences(std::vector<SequenceGroup::Ptr>& requests) {
-    auto new_end = std::remove_if(requests.begin(), requests.end(), [] (SequenceGroup::CPtr seq_group) -> bool {
-            return seq_group->has_finished();
+    auto new_end = std::remove_if(requests.begin(), requests.end(), [](SequenceGroup::CPtr seq_group) -> bool {
+        return seq_group->has_finished();
     });
     requests.erase(new_end, requests.end());
 }
 
 static constexpr size_t TEST_NUM_DECODER_LAYERS = 12;
-static constexpr size_t TEST_DEFAULT_CACHE_INTERVAL = TEST_BLOCK_SIZE * DEFAULT_LINEAR_ATTENTION_CACHE_INTERVAL_MULTIPLIER;
+static constexpr size_t TEST_DEFAULT_CACHE_INTERVAL =
+    TEST_BLOCK_SIZE * DEFAULT_LINEAR_ATTENTION_CACHE_INTERVAL_MULTIPLIER;
 static constexpr size_t TEST_CUSTOM_CACHE_INTERVAL_MULTIPLIER = 16;
 static constexpr size_t TEST_CUSTOM_CACHE_INTERVAL = TEST_BLOCK_SIZE * TEST_CUSTOM_CACHE_INTERVAL_MULTIPLIER;
 
@@ -43,11 +47,17 @@ size_t get_test_cache_interval(const SchedulerConfig& scheduler_config, size_t k
     return scheduler_config.get_cache_interval(kv_block_size);
 }
 
-std::shared_ptr<CacheOrchestrator> init_cache_orchestrator(SchedulerConfig scheduler_config, size_t block_size, size_t num_layers) {
+std::shared_ptr<CacheOrchestrator> init_cache_orchestrator(SchedulerConfig scheduler_config,
+                                                           size_t block_size,
+                                                           size_t num_layers) {
     ov::Core core = ov::Core();
-    ov::InferRequest request = core.compile_model(get_dummy_model(core, TEST_NUM_DECODER_LAYERS)).create_infer_request();
+    ov::InferRequest request =
+        core.compile_model(get_dummy_model(core, TEST_NUM_DECODER_LAYERS)).create_infer_request();
     auto cache_manager = std::make_unique<KVCacheManager>(request);
-    auto block_manager = std::make_unique<BlockManager>(scheduler_config.num_kv_blocks, scheduler_config.enable_prefix_caching, block_size, num_layers);
+    auto block_manager = std::make_unique<BlockManager>(scheduler_config.num_kv_blocks,
+                                                        scheduler_config.enable_prefix_caching,
+                                                        block_size,
+                                                        num_layers);
     auto orchestrator = std::make_shared<CacheOrchestrator>();
     orchestrator->register_cache_type(CacheType::KV_CACHE, std::move(cache_manager), std::move(block_manager));
     return orchestrator;
@@ -55,12 +65,13 @@ std::shared_ptr<CacheOrchestrator> init_cache_orchestrator(SchedulerConfig sched
 
 // cap_la_pool mirrors an explicitly configured LA block ceiling.
 std::shared_ptr<CacheOrchestrator> init_hybrid_cache_orchestrator(SchedulerConfig scheduler_config,
-                                                                   size_t kv_block_size,
-                                                                   size_t kv_num_layers,
-                                                                   size_t la_num_layers,
-                                                                   bool cap_la_pool) {
+                                                                  size_t kv_block_size,
+                                                                  size_t kv_num_layers,
+                                                                  size_t la_num_layers,
+                                                                  bool cap_la_pool) {
     ov::Core core = ov::Core();
-    ov::InferRequest request = core.compile_model(get_dummy_hybrid_model(core, kv_num_layers, la_num_layers)).create_infer_request();
+    ov::InferRequest request =
+        core.compile_model(get_dummy_hybrid_model(core, kv_num_layers, la_num_layers)).create_infer_request();
 
     auto kv_cache_manager = std::make_unique<KVCacheManager>(request);
     auto kv_block_manager = std::make_unique<BlockManager>(scheduler_config.num_kv_blocks,
@@ -71,13 +82,14 @@ std::shared_ptr<CacheOrchestrator> init_hybrid_cache_orchestrator(SchedulerConfi
     auto la_cache_manager = std::make_unique<LinearAttentionCacheManager>(request);
     std::unique_ptr<BlockManager> la_block_manager;
     if (scheduler_config.enable_prefix_caching) {
-        la_block_manager = std::make_unique<BlockManager>(scheduler_config.num_linear_attention_blocks,
-                                                          true,
-                                                          get_test_cache_interval(scheduler_config, kv_block_size),
-                                                          1,
-                                                          0,
-                                                          true,
-                                                          cap_la_pool ? scheduler_config.num_linear_attention_blocks : 0);
+        la_block_manager =
+            std::make_unique<BlockManager>(scheduler_config.num_linear_attention_blocks,
+                                           true,
+                                           get_test_cache_interval(scheduler_config, kv_block_size),
+                                           1,
+                                           0,
+                                           true,
+                                           cap_la_pool ? scheduler_config.num_linear_attention_blocks : 0);
     } else {
         const size_t num_la_blocks = scheduler_config.num_linear_attention_blocks > 0
                                          ? scheduler_config.num_linear_attention_blocks
@@ -102,18 +114,15 @@ std::shared_ptr<CacheOrchestrator> init_hybrid_cache_orchestrator(SchedulerConfi
     return orchestrator;
 }
 
-
 std::shared_ptr<CacheOrchestrator> init_linear_attention_cache_orchestrator(SchedulerConfig scheduler_config,
                                                                             size_t la_num_layers = 1) {
     ov::Core core = ov::Core();
-    ov::InferRequest request = core.compile_model(get_dummy_hybrid_model(core, 0, la_num_layers)).create_infer_request();
+    ov::InferRequest request =
+        core.compile_model(get_dummy_hybrid_model(core, 0, la_num_layers)).create_infer_request();
 
     auto la_cache_manager = std::make_unique<LinearAttentionCacheManager>(request);
-    auto la_block_manager = std::make_unique<BlockManager>(scheduler_config.num_linear_attention_blocks,
-                                                           false,
-                                                           1,
-                                                           1,
-                                                           1);
+    auto la_block_manager =
+        std::make_unique<BlockManager>(scheduler_config.num_linear_attention_blocks, false, 1, 1, 1);
 
     auto orchestrator = std::make_shared<CacheOrchestrator>();
     orchestrator->register_cache_type(CacheType::LINEAR_ATTENTION_CACHE,
@@ -131,7 +140,8 @@ struct HybridCreateContext {
 
 HybridCreateContext create_hybrid_create_context(size_t kv_num_layers = 1, size_t la_num_layers = 1) {
     ov::Core core;
-    ov::InferRequest request = core.compile_model(get_dummy_hybrid_model(core, kv_num_layers, la_num_layers)).create_infer_request();
+    ov::InferRequest request =
+        core.compile_model(get_dummy_hybrid_model(core, kv_num_layers, la_num_layers)).create_infer_request();
     auto kv_cache_manager = std::make_shared<KVCacheManager>(request);
     auto la_cache_manager = std::make_shared<LinearAttentionCacheManager>(request);
     return {
@@ -147,7 +157,7 @@ ov::Tensor embeds_matrix_to_tensor(std::vector<std::vector<float>> vec) {
     ov::Tensor res = ov::Tensor(ov::element::f32, {1, vec.size(), hidden_size});
     auto res_data = res.data<float>();
     size_t pos = 0;
-    for (size_t i = 0; i < vec.size(); i ++) {
+    for (size_t i = 0; i < vec.size(); i++) {
         for (size_t j = 0; j < hidden_size; j++) {
             res_data[pos++] = vec[i][j];
         }
@@ -187,7 +197,8 @@ TEST(TestScheduler, output_keeps_shared_kv_global_data_alive) {
     mutable_global_data.reset();
     global_data.reset();
 
-    const ContinuousBatchingScheduler::KVPagedAttentionGlobalData& output_global_data = output.get_kv_paged_attention_global_data();
+    const ContinuousBatchingScheduler::KVPagedAttentionGlobalData& output_global_data =
+        output.get_kv_paged_attention_global_data();
     EXPECT_EQ(output_global_data.xattention_block_size, 17);
     EXPECT_EQ(output_global_data.xattention_stride, 5);
     EXPECT_EQ(output_global_data.adaptive_rkv_start_size, 3);
@@ -203,21 +214,28 @@ TEST(TestScheduler, general_test) {
     configs.at(1).num_kv_blocks = 6;
     configs.at(1).dynamic_split_fuse = true;
     configs.at(1).max_num_seqs = 5;
-    for (auto scheduler_config: configs) {
-        std::vector<uint64_t> tokens = {0,1,2,3,4,5,6,7};
-        SequenceGroup::Ptr sequence_group1 = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                utils::get_greedy_config());
+    for (auto scheduler_config : configs) {
+        std::vector<uint64_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7};
+        SequenceGroup::Ptr sequence_group1 =
+            std::make_shared<SequenceGroup>(0,
+                                            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                            utils::get_greedy_config());
         auto idx0 = (*sequence_group1)[0]->get_id();
-        SequenceGroup::Ptr sequence_group2 = std::make_shared<SequenceGroup>(1, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                utils::get_greedy_config());
+        SequenceGroup::Ptr sequence_group2 =
+            std::make_shared<SequenceGroup>(1,
+                                            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                            utils::get_greedy_config());
         auto idx1 = (*sequence_group2)[0]->get_id();
-        SequenceGroup::Ptr sequence_group3 = std::make_shared<SequenceGroup>(1, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                utils::get_greedy_config());
+        SequenceGroup::Ptr sequence_group3 =
+            std::make_shared<SequenceGroup>(1,
+                                            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                            utils::get_greedy_config());
         auto idx2 = (*sequence_group3)[0]->get_id();
         std::vector<SequenceGroup::Ptr> requests = {sequence_group1, sequence_group2, sequence_group3};
 
         // schedule 3 sequence groups that use 6 kv blocks
-        ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+        ContinuousBatchingScheduler scheduler =
+            ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
         auto out1 = scheduler.schedule(requests);
 
         std::vector<uint64_t> ref_ids = {0, 1, 2};
@@ -229,7 +247,7 @@ TEST(TestScheduler, general_test) {
         EXPECT_EQ(out1.m_total_num_scheduled_tokens, tokens.size() * 3);
         EXPECT_EQ(out1.is_prompt, !scheduler_config.dynamic_split_fuse);
 
-        for (auto seq: requests) {
+        for (auto seq : requests) {
             std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
             // prompt phase
             seq->finish_iteration();
@@ -240,7 +258,7 @@ TEST(TestScheduler, general_test) {
         // sequence_group3 should be evicted
         auto out3 = scheduler.schedule(requests);
 
-        for (auto seq: requests) {
+        for (auto seq : requests) {
             std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
             // generate phase, append a token to each sequence
             running_sequences[0]->append_token(16, 0.9);
@@ -264,7 +282,6 @@ TEST(TestScheduler, general_test) {
         clear_finished_sequences(requests);
         // KV blocks 0,1,5 are free now
 
-
         auto out4 = scheduler.schedule(requests);
 
         // check that sequence_group3 is fully scheduled
@@ -284,7 +301,58 @@ TEST(TestScheduler, general_test) {
             }
         }
     }
+}
 
+TEST(TestScheduler, dynamic_split_fuse_enforces_max_num_seqs) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.max_num_batched_tokens = 32;
+    scheduler_config.num_kv_blocks = 8;
+    scheduler_config.dynamic_split_fuse = true;
+    scheduler_config.max_num_seqs = 1;
+
+    const std::vector<uint64_t> tokens = {0, 1, 2, 3};
+    SequenceGroup::Ptr seq_group1 = std::make_shared<SequenceGroup>(
+        0,
+        ov::Tensor(ov::element::i64, {tokens.size()}, const_cast<uint64_t*>(tokens.data())),
+        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group2 = std::make_shared<SequenceGroup>(
+        1,
+        ov::Tensor(ov::element::i64, {tokens.size()}, const_cast<uint64_t*>(tokens.data())),
+        utils::get_greedy_config());
+    const uint64_t seq_id1 = seq_group1->get_running_sequences()[0]->get_id();
+    const uint64_t seq_id2 = seq_group2->get_running_sequences()[0]->get_id();
+    std::vector<SequenceGroup::Ptr> requests = {seq_group1, seq_group2};
+
+    ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+
+    const auto prompt_out = scheduler.schedule(requests);
+    EXPECT_EQ(prompt_out.m_scheduled_sequence_groups_ids, std::vector<uint64_t>({0}));
+    EXPECT_EQ(prompt_out.m_total_num_scheduled_tokens, tokens.size());
+    EXPECT_TRUE(scheduler.has_block_table(seq_id1));
+    EXPECT_FALSE(scheduler.has_block_table(seq_id2));
+    EXPECT_EQ(seq_group2->get_num_processed_tokens(), 0u);
+
+    seq_group1->get_running_sequences()[0]->append_token(42, 0.9f);
+    seq_group1->finish_iteration();
+
+    const auto mixed_out = scheduler.schedule(requests);
+    EXPECT_EQ(mixed_out.m_scheduled_sequence_groups_ids, std::vector<uint64_t>({0}));
+    EXPECT_EQ(mixed_out.m_total_num_scheduled_tokens, 1u);
+    EXPECT_TRUE(mixed_out.get_kv_paged_attention_data(seq_id1).num_processed_tokens_before > 0);
+    EXPECT_FALSE(scheduler.has_block_table(seq_id2));
+    EXPECT_EQ(seq_group2->get_num_processed_tokens(), 0u);
+
+    seq_group1->get_running_sequences()[0]->append_token(43, 0.9f);
+    seq_group1->finish_iteration();
+    seq_group1->get_running_sequences()[0]->set_status(SequenceStatus::FINISHED);
+    scheduler.free_sequence(seq_id1);
+
+    const auto next_out = scheduler.schedule(requests);
+    EXPECT_EQ(next_out.m_scheduled_sequence_groups_ids, std::vector<uint64_t>({1}));
+    EXPECT_EQ(next_out.m_total_num_scheduled_tokens, tokens.size());
+    EXPECT_TRUE(scheduler.has_block_table(seq_id2));
+
+    scheduler.free_sequence(seq_id2);
 }
 
 TEST(TestScheduler, hybrid_output_fills_linear_attention_block_table_in_prompt_and_generate) {
@@ -296,12 +364,14 @@ TEST(TestScheduler, hybrid_output_fills_linear_attention_block_table_in_prompt_a
     scheduler_config.max_num_seqs = 8;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group1 = std::make_shared<SequenceGroup>(0,
-                                                                     ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                     utils::get_greedy_config());
-    SequenceGroup::Ptr seq_group2 = std::make_shared<SequenceGroup>(1,
-                                                                     ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                     utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto seq_id1 = seq_group1->get_running_sequences()[0]->get_id();
     auto seq_id2 = seq_group2->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group1, seq_group2};
@@ -322,9 +392,11 @@ TEST(TestScheduler, hybrid_output_fills_linear_attention_block_table_in_prompt_a
     EXPECT_TRUE(prompt_out.has_linear_attention_paging_data(seq_id1));
     EXPECT_TRUE(prompt_out.has_linear_attention_paging_data(seq_id2));
     EXPECT_EQ(prompt_out.get_linear_attention_paging_data(seq_id1).block_indices.size(), 2);
-    EXPECT_EQ(prompt_out.get_linear_attention_paging_data(seq_id1).block_indices[0], prompt_out.get_linear_attention_paging_data(seq_id1).block_indices[1]);
+    EXPECT_EQ(prompt_out.get_linear_attention_paging_data(seq_id1).block_indices[0],
+              prompt_out.get_linear_attention_paging_data(seq_id1).block_indices[1]);
     EXPECT_EQ(prompt_out.get_linear_attention_paging_data(seq_id2).block_indices.size(), 2);
-    EXPECT_EQ(prompt_out.get_linear_attention_paging_data(seq_id2).block_indices[0], prompt_out.get_linear_attention_paging_data(seq_id2).block_indices[1]);
+    EXPECT_EQ(prompt_out.get_linear_attention_paging_data(seq_id2).block_indices[0],
+              prompt_out.get_linear_attention_paging_data(seq_id2).block_indices[1]);
     EXPECT_EQ(orchestrator->get_linear_attention_block_table(seq_id1).size(), 1);
     EXPECT_EQ(orchestrator->get_linear_attention_block_table(seq_id2).size(), 1);
 
@@ -338,9 +410,11 @@ TEST(TestScheduler, hybrid_output_fills_linear_attention_block_table_in_prompt_a
     EXPECT_TRUE(gen_out.has_linear_attention_paging_data(seq_id1));
     EXPECT_TRUE(gen_out.has_linear_attention_paging_data(seq_id2));
     EXPECT_EQ(gen_out.get_linear_attention_paging_data(seq_id1).block_indices.size(), 2);
-    EXPECT_EQ(gen_out.get_linear_attention_paging_data(seq_id1).block_indices[0], gen_out.get_linear_attention_paging_data(seq_id1).block_indices[1]);
+    EXPECT_EQ(gen_out.get_linear_attention_paging_data(seq_id1).block_indices[0],
+              gen_out.get_linear_attention_paging_data(seq_id1).block_indices[1]);
     EXPECT_EQ(gen_out.get_linear_attention_paging_data(seq_id2).block_indices.size(), 2);
-    EXPECT_EQ(gen_out.get_linear_attention_paging_data(seq_id2).block_indices[0], gen_out.get_linear_attention_paging_data(seq_id2).block_indices[1]);
+    EXPECT_EQ(gen_out.get_linear_attention_paging_data(seq_id2).block_indices[0],
+              gen_out.get_linear_attention_paging_data(seq_id2).block_indices[1]);
     EXPECT_EQ(orchestrator->get_linear_attention_block_table(seq_id1).size(), 1);
     EXPECT_EQ(orchestrator->get_linear_attention_block_table(seq_id2).size(), 1);
 
@@ -365,10 +439,10 @@ TEST(TestScheduler, hybrid_prefix_linear_attention_verify_retains_next_window_he
         scheduler_config.max_num_seqs = 4;
 
         std::vector<uint64_t> tokens = {0, 1, 2, 3};
-        SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(
-            0,
-            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-            utils::get_greedy_config());
+        SequenceGroup::Ptr sequence_group =
+            std::make_shared<SequenceGroup>(0,
+                                            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                            utils::get_greedy_config());
         const uint64_t seq_id = sequence_group->get_running_sequences()[0]->get_id();
         std::vector<SequenceGroup::Ptr> requests = {sequence_group};
 
@@ -403,8 +477,8 @@ TEST(TestScheduler, hybrid_prefix_linear_attention_verify_retains_next_window_he
         EXPECT_FALSE(la_block_manager.has_temporary_blocks(seq_id));
         EXPECT_EQ(la_block_manager.get_num_sequences_with_temporary_blocks(), 0u);
         EXPECT_EQ(la_block_manager.num_free_blocks(), 1u);
-        auto competitor = std::make_shared<SequenceGroup>(
-            1, std::vector<int64_t>{7, 8, 9, 10}, utils::get_greedy_config());
+        auto competitor =
+            std::make_shared<SequenceGroup>(1, std::vector<int64_t>{7, 8, 9, 10}, utils::get_greedy_config());
         competitor->schedule_tokens(4);
         la_block_manager.append_slots(competitor);
         EXPECT_EQ(la_block_manager.num_free_blocks(), 0u);
@@ -428,10 +502,10 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_returns_aliased_read_writ
     scheduler_config.max_num_seqs = 8;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -457,7 +531,8 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_returns_aliased_read_writ
     }
 }
 
-TEST(TestScheduler, hybrid_non_prefix_linear_attention_speculative_window_is_atomic_or_deferred_under_megabatch_pressure) {
+TEST(TestScheduler,
+     hybrid_non_prefix_linear_attention_speculative_window_is_atomic_or_deferred_under_megabatch_pressure) {
     // The megabatch fits one full validation window; the second must defer rather than run partially.
     constexpr size_t N = 3;
     constexpr size_t WINDOW = N + 1;  // 4
@@ -471,14 +546,14 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_speculative_window_is_ato
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group_a = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
-    SequenceGroup::Ptr seq_group_b = std::make_shared<SequenceGroup>(
-        1,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group_a =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group_b =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id_a = seq_group_a->get_running_sequences()[0]->get_id();
     const auto seq_id_b = seq_group_b->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group_a, seq_group_b};
@@ -556,10 +631,10 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_speculative_window_too_la
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -596,14 +671,14 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_uses_full_preemption_for_
     scheduler_config.max_num_seqs = 8;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group1 = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
-    SequenceGroup::Ptr seq_group2 = std::make_shared<SequenceGroup>(
-        1,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id1 = seq_group1->get_running_sequences()[0]->get_id();
     const auto seq_id2 = seq_group2->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group1, seq_group2};
@@ -646,12 +721,14 @@ TEST(TestScheduler, hybrid_admission_when_la_pool_is_bottleneck) {
     scheduler_config.max_num_seqs = 8;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group1 = std::make_shared<SequenceGroup>(0,
-                                                                     ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                     utils::get_greedy_config());
-    SequenceGroup::Ptr seq_group2 = std::make_shared<SequenceGroup>(1,
-                                                                     ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                     utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto seq_id1 = seq_group1->get_running_sequences()[0]->get_id();
     auto seq_id2 = seq_group2->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group1, seq_group2};
@@ -680,12 +757,14 @@ TEST(TestScheduler, hybrid_initialize_cache_grows_fixed_size_by_total_concurrent
     scheduler_config.max_num_seqs = 8;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group1 = std::make_shared<SequenceGroup>(0,
-                                                                     ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                     utils::get_greedy_config());
-    SequenceGroup::Ptr seq_group2 = std::make_shared<SequenceGroup>(1,
-                                                                     ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                     utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests = {seq_group1, seq_group2};
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -713,10 +792,9 @@ TEST(TestScheduler, initialize_cache_uses_sequence_aware_block_rounding) {
     std::vector<SequenceGroup::Ptr> requests;
     for (size_t request_id = 0; request_id < 4; ++request_id) {
         std::vector<uint64_t> tokens = {request_id};
-        requests.push_back(std::make_shared<SequenceGroup>(
-            request_id,
-            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-            utils::get_greedy_config()));
+        requests.push_back(std::make_shared<SequenceGroup>(request_id,
+                                                           ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                                           utils::get_greedy_config()));
     }
 
     auto orchestrator = init_cache_orchestrator(scheduler_config);
@@ -750,9 +828,10 @@ TEST(TestScheduler, dynamic_alloc_reserves_full_capacity_for_later_larger_prompt
 
     // Round 1: a small prompt sizes the cache for itself.
     std::vector<int64_t> small_tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr small = std::make_shared<SequenceGroup>(
-        0, ov::Tensor(ov::element::i64, {small_tokens.size()}, small_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr small =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {small_tokens.size()}, small_tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> round1 = {small};
     std::ignore = scheduler.schedule(round1);
     for (auto& seq : small->get_sequences()) {
@@ -763,9 +842,10 @@ TEST(TestScheduler, dynamic_alloc_reserves_full_capacity_for_later_larger_prompt
     const size_t large_prompt_len = 600;
     std::vector<int64_t> large_tokens(large_prompt_len);
     std::iota(large_tokens.begin(), large_tokens.end(), 0);
-    SequenceGroup::Ptr large = std::make_shared<SequenceGroup>(
-        1, ov::Tensor(ov::element::i64, {large_tokens.size()}, large_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr large =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {large_tokens.size()}, large_tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> round2 = {large};
     std::ignore = scheduler.schedule(round2);
 
@@ -795,9 +875,10 @@ TEST(TestScheduler, dynamic_alloc_reserves_capacity_for_new_prompt_on_top_of_run
 
     // Round 1: a small sequence is prefilled and advanced into the generate phase (running).
     std::vector<int64_t> small_tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr small = std::make_shared<SequenceGroup>(
-        0, ov::Tensor(ov::element::i64, {small_tokens.size()}, small_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr small =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {small_tokens.size()}, small_tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> running = {small};
     std::ignore = scheduler.schedule(running);
     small->get_running_sequences()[0]->append_token(42, 0.9f);
@@ -808,9 +889,10 @@ TEST(TestScheduler, dynamic_alloc_reserves_capacity_for_new_prompt_on_top_of_run
     const size_t large_prompt_len = 600;
     std::vector<int64_t> large_tokens(large_prompt_len);
     std::iota(large_tokens.begin(), large_tokens.end(), 0);
-    SequenceGroup::Ptr large = std::make_shared<SequenceGroup>(
-        1, ov::Tensor(ov::element::i64, {large_tokens.size()}, large_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr large =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {large_tokens.size()}, large_tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> both = {small, large};
     std::ignore = scheduler.schedule(both);
 
@@ -841,9 +923,10 @@ TEST(TestScheduler, linear_attention_only_initializes_fixed_size_capacity) {
     scheduler_config.max_num_seqs = 8;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(0,
-                                                                    ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                    utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -870,9 +953,10 @@ TEST(TestScheduler, hybrid_runtime_arrival_beyond_initial_fixed_capacity_schedul
     scheduler_config.max_num_seqs = 8;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group1 = std::make_shared<SequenceGroup>(0,
-                                                                     ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                     utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto seq_id1 = seq_group1->get_running_sequences()[0]->get_id();
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -886,9 +970,10 @@ TEST(TestScheduler, hybrid_runtime_arrival_beyond_initial_fixed_capacity_schedul
     running[0]->append_token(42, 0.9f);
     seq_group1->finish_iteration();
 
-    SequenceGroup::Ptr seq_group2 = std::make_shared<SequenceGroup>(1,
-                                                                     ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                     utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto seq_id2 = seq_group2->get_running_sequences()[0]->get_id();
     requests.push_back(seq_group2);
 
@@ -920,10 +1005,10 @@ TEST(TestScheduler, hybrid_prefix_caching_prefill_requires_read_and_interval_wri
     // Prompt length 260 => write blocks = ceil((0 + 260) / 32) = 9, plus one read block => 10 total.
     std::vector<uint64_t> tokens(260);
     std::iota(tokens.begin(), tokens.end(), 0);
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -959,10 +1044,10 @@ TEST(TestScheduler, hybrid_prefix_caching_prefill_uses_scheduler_config_cache_in
 
     std::vector<uint64_t> tokens(96);
     std::iota(tokens.begin(), tokens.end(), 0);
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -997,10 +1082,10 @@ TEST(TestScheduler, hybrid_prefix_caching_reuses_active_complete_linear_attentio
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> producer_tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr producer_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {producer_tokens.size()}, producer_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr producer_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {producer_tokens.size()}, producer_tokens.data()),
+                                        utils::get_greedy_config());
     const auto producer_seq_id = producer_group->get_running_sequences()[0]->get_id();
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -1010,20 +1095,23 @@ TEST(TestScheduler, hybrid_prefix_caching_reuses_active_complete_linear_attentio
     producer_group->finish_iteration();
 
     ASSERT_EQ(orchestrator->get_linear_attention_block_table(producer_seq_id).size(), 1);
-    const auto shared_checkpoint_idx = orchestrator->get_linear_attention_block_table(producer_seq_id).at(0)->get_index();
+    const auto shared_checkpoint_idx =
+        orchestrator->get_linear_attention_block_table(producer_seq_id).at(0)->get_index();
 
     std::vector<uint64_t> consumer_tokens = {0, 1, 2, 3, 4};
-    SequenceGroup::Ptr consumer_group = std::make_shared<SequenceGroup>(
-        1,
-        ov::Tensor(ov::element::i64, {consumer_tokens.size()}, consumer_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr consumer_group =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {consumer_tokens.size()}, consumer_tokens.data()),
+                                        utils::get_greedy_config());
     const auto consumer_seq_id = consumer_group->get_running_sequences()[0]->get_id();
 
     scheduler.restore_cached_blocks(consumer_group);
     ASSERT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).size(), 1);
-    EXPECT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).at(0)->get_index(), shared_checkpoint_idx);
+    EXPECT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).at(0)->get_index(),
+              shared_checkpoint_idx);
     EXPECT_EQ(orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE)
-                  .get_linear_attention_live_state(consumer_seq_id).endpoint,
+                  .get_linear_attention_live_state(consumer_seq_id)
+                  .endpoint,
               producer_tokens.size());
     EXPECT_EQ(consumer_group->get_num_processed_tokens(), producer_tokens.size());
 
@@ -1039,9 +1127,12 @@ TEST(TestScheduler, hybrid_prefix_caching_reuses_active_complete_linear_attentio
     EXPECT_EQ(paging_data.block_indices[0], shared_checkpoint_idx);
     EXPECT_NE(paging_data.block_indices[1], shared_checkpoint_idx);
     ASSERT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).size(), 2);
-    EXPECT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).at(0)->get_index(), shared_checkpoint_idx);
-    EXPECT_NE(orchestrator->get_linear_attention_block_table(consumer_seq_id).at(1)->get_index(), shared_checkpoint_idx);
-    EXPECT_EQ(orchestrator->get_linear_attention_block_table(producer_seq_id).at(0)->get_index(), shared_checkpoint_idx);
+    EXPECT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).at(0)->get_index(),
+              shared_checkpoint_idx);
+    EXPECT_NE(orchestrator->get_linear_attention_block_table(consumer_seq_id).at(1)->get_index(),
+              shared_checkpoint_idx);
+    EXPECT_EQ(orchestrator->get_linear_attention_block_table(producer_seq_id).at(0)->get_index(),
+              shared_checkpoint_idx);
 
     scheduler.free_sequence(producer_seq_id);
     scheduler.free_sequence(consumer_seq_id);
@@ -1059,10 +1150,10 @@ TEST(TestScheduler, hybrid_prefix_caching_restored_exact_checkpoint_writes_priva
 
     std::vector<uint64_t> producer_tokens(12);
     std::iota(producer_tokens.begin(), producer_tokens.end(), 0);
-    SequenceGroup::Ptr producer_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {producer_tokens.size()}, producer_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr producer_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {producer_tokens.size()}, producer_tokens.data()),
+                                        utils::get_greedy_config());
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
     ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(orchestrator, scheduler_config);
@@ -1075,10 +1166,10 @@ TEST(TestScheduler, hybrid_prefix_caching_restored_exact_checkpoint_writes_priva
 
     std::vector<uint64_t> consumer_tokens(14);
     std::iota(consumer_tokens.begin(), consumer_tokens.end(), 0);
-    SequenceGroup::Ptr consumer_group = std::make_shared<SequenceGroup>(
-        1,
-        ov::Tensor(ov::element::i64, {consumer_tokens.size()}, consumer_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr consumer_group =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {consumer_tokens.size()}, consumer_tokens.data()),
+                                        utils::get_greedy_config());
     scheduler.restore_cached_blocks(consumer_group);
     const uint64_t consumer_seq_id = consumer_group->get_running_sequences()[0]->get_id();
     EXPECT_EQ(consumer_group->get_num_processed_tokens(), 12);
@@ -1092,17 +1183,20 @@ TEST(TestScheduler, hybrid_prefix_caching_restored_exact_checkpoint_writes_priva
     EXPECT_EQ(paging_data.block_indices[0], canonical_checkpoint);
     EXPECT_NE(paging_data.block_indices[0], paging_data.block_indices[1]);
 
-    SequenceGroup::Ptr restore_group = std::make_shared<SequenceGroup>(
-        2,
-        ov::Tensor(ov::element::i64, {producer_tokens.size()}, producer_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr restore_group =
+        std::make_shared<SequenceGroup>(2,
+                                        ov::Tensor(ov::element::i64, {producer_tokens.size()}, producer_tokens.data()),
+                                        utils::get_greedy_config());
     scheduler.restore_cached_blocks(restore_group);
     EXPECT_EQ(restore_group->get_num_processed_tokens(), 8);
-    EXPECT_EQ(orchestrator->get_linear_attention_block_table(
-                  restore_group->get_running_sequences()[0]->get_id()).back()->get_index(),
+    EXPECT_EQ(orchestrator->get_linear_attention_block_table(restore_group->get_running_sequences()[0]->get_id())
+                  .back()
+                  ->get_index(),
               orchestrator->get_linear_attention_block_table(producer_seq_id).at(1)->get_index());
     EXPECT_EQ(orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE)
-                  .get_linear_attention_live_state(restore_group->get_running_sequences()[0]->get_id()).endpoint, 8u);
+                  .get_linear_attention_live_state(restore_group->get_running_sequences()[0]->get_id())
+                  .endpoint,
+              8u);
 
     scheduler.free_sequence(producer_seq_id);
     scheduler.free_sequence(consumer_seq_id);
@@ -1120,10 +1214,10 @@ TEST(TestScheduler, hybrid_prefix_caching_reuses_active_incomplete_linear_attent
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3, 4, 5};
-    SequenceGroup::Ptr producer_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr producer_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto producer_seq_id = producer_group->get_running_sequences()[0]->get_id();
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -1138,22 +1232,25 @@ TEST(TestScheduler, hybrid_prefix_caching_reuses_active_incomplete_linear_attent
         producer_group->get_num_processed_tokens());
 
     ASSERT_EQ(orchestrator->get_linear_attention_block_table(producer_seq_id).size(), 2);
-    const auto complete_checkpoint_idx = orchestrator->get_linear_attention_block_table(producer_seq_id).at(0)->get_index();
-    const auto incomplete_checkpoint_idx = orchestrator->get_linear_attention_block_table(producer_seq_id).at(1)->get_index();
+    const auto complete_checkpoint_idx =
+        orchestrator->get_linear_attention_block_table(producer_seq_id).at(0)->get_index();
+    const auto incomplete_checkpoint_idx =
+        orchestrator->get_linear_attention_block_table(producer_seq_id).at(1)->get_index();
     EXPECT_EQ(orchestrator->get_linear_attention_latest_row(producer_seq_id), incomplete_checkpoint_idx);
     EXPECT_NE(orchestrator->get_linear_attention_latest_row(producer_seq_id), complete_checkpoint_idx);
     EXPECT_FALSE(orchestrator->is_linear_attention_latest_row_shared(producer_seq_id));
 
     tokens.push_back(6);
-    SequenceGroup::Ptr consumer_group = std::make_shared<SequenceGroup>(
-        1,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr consumer_group =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto consumer_seq_id = consumer_group->get_running_sequences()[0]->get_id();
 
     scheduler.restore_cached_blocks(consumer_group);
     ASSERT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).size(), 1);
-    EXPECT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).at(0)->get_index(), incomplete_checkpoint_idx);
+    EXPECT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).at(0)->get_index(),
+              incomplete_checkpoint_idx);
     EXPECT_EQ(orchestrator->get_linear_attention_block_table_logical_start(consumer_seq_id), 1);
     EXPECT_EQ(orchestrator->get_linear_attention_latest_row(consumer_seq_id), incomplete_checkpoint_idx);
     EXPECT_TRUE(orchestrator->is_linear_attention_latest_row_shared(producer_seq_id));
@@ -1180,8 +1277,10 @@ TEST(TestScheduler, hybrid_prefix_caching_reuses_active_incomplete_linear_attent
     EXPECT_EQ(orchestrator->get_linear_attention_latest_row(consumer_seq_id), consumer_write_row_idx);
     EXPECT_FALSE(orchestrator->is_linear_attention_latest_row_shared(consumer_seq_id));
     EXPECT_EQ(orchestrator->get_linear_attention_block_table_logical_start(consumer_seq_id), 1);
-    EXPECT_EQ(orchestrator->get_linear_attention_block_table(producer_seq_id).at(0)->get_index(), complete_checkpoint_idx);
-    EXPECT_EQ(orchestrator->get_linear_attention_block_table(producer_seq_id).at(1)->get_index(), incomplete_checkpoint_idx);
+    EXPECT_EQ(orchestrator->get_linear_attention_block_table(producer_seq_id).at(0)->get_index(),
+              complete_checkpoint_idx);
+    EXPECT_EQ(orchestrator->get_linear_attention_block_table(producer_seq_id).at(1)->get_index(),
+              incomplete_checkpoint_idx);
     EXPECT_EQ(orchestrator->get_linear_attention_latest_row(producer_seq_id), incomplete_checkpoint_idx);
     EXPECT_EQ(orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE).num_free_blocks(),
               free_rows_before - 1);
@@ -1201,10 +1300,10 @@ TEST(TestScheduler, hybrid_prefix_caching_republishes_cow_only_after_accepted_bo
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> source_tokens = {0, 1, 2, 3, 4, 5};
-    SequenceGroup::Ptr producer_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {source_tokens.size()}, source_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr producer_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {source_tokens.size()}, source_tokens.data()),
+                                        utils::get_greedy_config());
     const uint64_t producer_seq_id = producer_group->get_running_sequences()[0]->get_id();
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -1231,8 +1330,7 @@ TEST(TestScheduler, hybrid_prefix_caching_republishes_cow_only_after_accepted_bo
     ASSERT_FALSE(paging_data.is_speculative);
     EXPECT_EQ(paging_data.num_processed_tokens_before, source_tokens.size());
 
-    const CacheBlock::Ptr cow_row =
-        orchestrator->get_linear_attention_block_table(consumer_seq_id).back();
+    const CacheBlock::Ptr cow_row = orchestrator->get_linear_attention_block_table(consumer_seq_id).back();
     ASSERT_FALSE(cow_row->has_published_hash());
     orchestrator->publish_completed_blocks(consumer_sequence,
                                            paging_data.num_processed_tokens_before,
@@ -1254,8 +1352,8 @@ TEST(TestScheduler, hybrid_prefix_caching_republishes_cow_only_after_accepted_bo
         ov::Tensor(ov::element::i64, {completed_tokens.size()}, completed_tokens.data()),
         utils::get_greedy_config());
     const uint64_t restored_seq_id = restored_group->get_running_sequences()[0]->get_id();
-    ASSERT_TRUE(orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE)
-                    .restore_cached_blocks(restored_group));
+    ASSERT_TRUE(
+        orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE).restore_cached_blocks(restored_group));
     ASSERT_EQ(restored_group->get_num_processed_tokens(), completed_tokens.size() - 1);
     EXPECT_EQ(orchestrator->get_linear_attention_block_table(restored_seq_id).back()->get_index(),
               cow_row->get_index());
@@ -1273,10 +1371,10 @@ TEST(TestScheduler, hybrid_prefix_caching_republishes_cow_when_prefill_crosses_b
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> source_tokens = {0, 1, 2, 3, 4, 5};
-    SequenceGroup::Ptr producer_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {source_tokens.size()}, source_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr producer_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {source_tokens.size()}, source_tokens.data()),
+                                        utils::get_greedy_config());
     const uint64_t producer_seq_id = producer_group->get_running_sequences()[0]->get_id();
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -1286,10 +1384,10 @@ TEST(TestScheduler, hybrid_prefix_caching_republishes_cow_when_prefill_crosses_b
     producer_group->finish_iteration();
 
     std::vector<uint64_t> consumer_tokens = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-    SequenceGroup::Ptr consumer_group = std::make_shared<SequenceGroup>(
-        1,
-        ov::Tensor(ov::element::i64, {consumer_tokens.size()}, consumer_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr consumer_group =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {consumer_tokens.size()}, consumer_tokens.data()),
+                                        utils::get_greedy_config());
     const Sequence::Ptr consumer_sequence = consumer_group->get_running_sequences()[0];
     const uint64_t consumer_seq_id = consumer_sequence->get_id();
     scheduler.restore_cached_blocks(consumer_group);
@@ -1302,8 +1400,7 @@ TEST(TestScheduler, hybrid_prefix_caching_republishes_cow_when_prefill_crosses_b
     ASSERT_FALSE(paging_data.is_speculative);
     EXPECT_EQ(paging_data.num_processed_tokens_before, source_tokens.size());
     ASSERT_EQ(orchestrator->get_linear_attention_block_table(consumer_seq_id).size(), 2);
-    const CacheBlock::Ptr completed_cow_row =
-        orchestrator->get_linear_attention_block_table(consumer_seq_id).front();
+    const CacheBlock::Ptr completed_cow_row = orchestrator->get_linear_attention_block_table(consumer_seq_id).front();
     const CacheBlock::Ptr completed_kv_cow_row =
         orchestrator->get_block_manager(CacheType::KV_CACHE).get_block_tables(consumer_seq_id)[0][1];
     ASSERT_FALSE(completed_cow_row->has_published_hash());
@@ -1321,13 +1418,13 @@ TEST(TestScheduler, hybrid_prefix_caching_republishes_cow_when_prefill_crosses_b
 
     std::vector<uint64_t> boundary_tokens(8);
     std::iota(boundary_tokens.begin(), boundary_tokens.end(), 0);
-    SequenceGroup::Ptr restored_group = std::make_shared<SequenceGroup>(
-        2,
-        ov::Tensor(ov::element::i64, {boundary_tokens.size()}, boundary_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr restored_group =
+        std::make_shared<SequenceGroup>(2,
+                                        ov::Tensor(ov::element::i64, {boundary_tokens.size()}, boundary_tokens.data()),
+                                        utils::get_greedy_config());
     const uint64_t restored_seq_id = restored_group->get_running_sequences()[0]->get_id();
-    ASSERT_TRUE(orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE)
-                    .restore_cached_blocks(restored_group));
+    ASSERT_TRUE(
+        orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE).restore_cached_blocks(restored_group));
     EXPECT_EQ(orchestrator->get_linear_attention_block_table(restored_seq_id).back()->get_index(),
               completed_cow_row->get_index());
     scheduler.free_sequence(restored_seq_id);
@@ -1344,10 +1441,10 @@ TEST(TestScheduler, hybrid_prefix_caching_default_prefill_cows_active_incomplete
     ASSERT_TRUE(scheduler_config.dynamic_split_fuse);
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3, 4, 5};
-    SequenceGroup::Ptr producer_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr producer_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto producer_seq_id = producer_group->get_running_sequences()[0]->get_id();
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -1361,10 +1458,10 @@ TEST(TestScheduler, hybrid_prefix_caching_default_prefill_cows_active_incomplete
         orchestrator->get_linear_attention_block_table(producer_seq_id).at(1)->get_index();
 
     tokens.push_back(6);
-    SequenceGroup::Ptr consumer_group = std::make_shared<SequenceGroup>(
-        1,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr consumer_group =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto consumer_seq_id = consumer_group->get_running_sequences()[0]->get_id();
 
     scheduler.restore_cached_blocks(consumer_group);
@@ -1400,10 +1497,10 @@ TEST(TestScheduler, hybrid_prefix_caching_default_prefill_cows_active_incomplete
         orchestrator->get_linear_attention_block_table(consumer_seq_id).at(0)->get_index();
     scheduler.free_sequence(consumer_seq_id);
 
-    SequenceGroup::Ptr second_consumer_group = std::make_shared<SequenceGroup>(
-        2,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr second_consumer_group =
+        std::make_shared<SequenceGroup>(2,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto second_consumer_seq_id = second_consumer_group->get_running_sequences()[0]->get_id();
     scheduler.restore_cached_blocks(second_consumer_group);
     ASSERT_EQ(orchestrator->get_linear_attention_block_table(second_consumer_seq_id).size(), 1);
@@ -1427,10 +1524,10 @@ TEST(TestScheduler, hybrid_prefix_caching_restore_uses_minimum_common_prefix_acr
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> first_tokens = {0, 1, 2, 3, 4, 5, 6, 7};
-    SequenceGroup::Ptr first_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {first_tokens.size()}, first_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr first_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {first_tokens.size()}, first_tokens.data()),
+                                        utils::get_greedy_config());
     const auto first_seq_id = first_group->get_running_sequences()[0]->get_id();
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -1441,19 +1538,19 @@ TEST(TestScheduler, hybrid_prefix_caching_restore_uses_minimum_common_prefix_acr
     scheduler.free_sequence(first_seq_id);
 
     std::vector<uint64_t> pressure_tokens = {10, 11, 12, 13, 14, 15, 16, 17};
-    SequenceGroup::Ptr pressure_group = std::make_shared<SequenceGroup>(
-        1,
-        ov::Tensor(ov::element::i64, {pressure_tokens.size()}, pressure_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr pressure_group =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {pressure_tokens.size()}, pressure_tokens.data()),
+                                        utils::get_greedy_config());
     const auto pressure_seq_id = pressure_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> pressure_requests = {pressure_group};
     std::ignore = scheduler.schedule(pressure_requests);
     pressure_group->finish_iteration();
 
-    SequenceGroup::Ptr restored_group = std::make_shared<SequenceGroup>(
-        2,
-        ov::Tensor(ov::element::i64, {first_tokens.size()}, first_tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr restored_group =
+        std::make_shared<SequenceGroup>(2,
+                                        ov::Tensor(ov::element::i64, {first_tokens.size()}, first_tokens.data()),
+                                        utils::get_greedy_config());
     const auto restored_seq_id = restored_group->get_running_sequences()[0]->get_id();
 
     scheduler.restore_cached_blocks(restored_group);
@@ -1476,10 +1573,10 @@ TEST(TestScheduler, hybrid_prefix_caching_prefill_exactly_interval_uses_single_w
 
     std::vector<uint64_t> tokens(64);
     std::iota(tokens.begin(), tokens.end(), 0);
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -1514,10 +1611,10 @@ TEST(TestScheduler, hybrid_prefix_caching_prefill_interval_plus_one_uses_next_wr
 
     std::vector<uint64_t> tokens(65);
     std::iota(tokens.begin(), tokens.end(), 0);
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -1553,10 +1650,10 @@ TEST(TestScheduler, hybrid_prefix_caching_chunked_prefill_crossing_interval_adds
 
     std::vector<uint64_t> tokens(96);
     std::iota(tokens.begin(), tokens.end(), 0);
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -1602,10 +1699,10 @@ TEST(TestScheduler, direct_scheduler_rejects_non_greedy_prefix_verification) {
     auto generation_config = utils::get_greedy_config();
     generation_config.do_sample = true;
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        generation_config);
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        generation_config);
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -1641,10 +1738,10 @@ TEST(TestScheduler, hybrid_prefix_caching_cache_interval_multiplier_one_allocate
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> tokens = {0, 1, 2};
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -1680,10 +1777,10 @@ TEST(TestScheduler, hybrid_prefix_caching_dynamic_allocation_honors_custom_cache
 
     std::vector<uint64_t> tokens(96);
     std::iota(tokens.begin(), tokens.end(), 0);
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -1727,7 +1824,8 @@ TEST(TestScheduler, scheduler_config_zero_cache_interval_multiplier_requires_dis
 
 TEST(TestScheduler, scheduler_config_custom_cache_interval_multiplier_is_ignored_for_kv_only_model) {
     ov::Core core;
-    ov::InferRequest request = core.compile_model(get_dummy_model(core, TEST_NUM_DECODER_LAYERS)).create_infer_request();
+    ov::InferRequest request =
+        core.compile_model(get_dummy_model(core, TEST_NUM_DECODER_LAYERS)).create_infer_request();
     auto get_available_memory = [](const std::string&, size_t) {
         return std::numeric_limits<size_t>::max();
     };
@@ -1769,7 +1867,8 @@ TEST(TestScheduler, hybrid_create_explicit_kv_blocks_derives_single_fixed_linear
     EXPECT_EQ(orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE).get_total_block_count(), 1);
 }
 
-TEST(TestScheduler, hybrid_create_explicit_kv_blocks_derives_fixed_linear_attention_capacity_from_max_num_seqs_for_bounded_batching) {
+TEST(TestScheduler,
+     hybrid_create_explicit_kv_blocks_derives_fixed_linear_attention_capacity_from_max_num_seqs_for_bounded_batching) {
     HybridCreateContext context = create_hybrid_create_context();
     auto get_available_memory = [](const std::string&, size_t) {
         return std::numeric_limits<size_t>::max();
@@ -1871,8 +1970,8 @@ TEST(TestScheduler, hybrid_prefix_linear_attention_ceiling_defers_without_unrela
         const auto published_hash = published->get_hash();
         const size_t references_before = published->get_references_count();
         const size_t kv_blocks_before = kv_manager.get_total_block_count();
-        auto consumer = std::make_shared<SequenceGroup>(
-            1, TokenIds(context.kv_block_size, 2), utils::get_greedy_config());
+        auto consumer =
+            std::make_shared<SequenceGroup>(1, TokenIds(context.kv_block_size, 2), utils::get_greedy_config());
         const uint64_t consumer_id = consumer->get_sequences().front()->get_id();
         requests = {consumer};
 
@@ -1911,8 +2010,7 @@ TEST(TestScheduler, hybrid_prefix_linear_attention_ceiling_allows_partial_prefil
     config.max_num_seqs = 1;
     auto orchestrator = CacheOrchestrator::create(context.request, config, get_available_memory);
     ContinuousBatchingScheduler scheduler(orchestrator, config);
-    auto group = std::make_shared<SequenceGroup>(
-        0, TokenIds(2 * context.kv_block_size, 1), utils::get_greedy_config());
+    auto group = std::make_shared<SequenceGroup>(0, TokenIds(2 * context.kv_block_size, 1), utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests{group};
     const auto output = scheduler.schedule(requests);
     EXPECT_EQ(output.m_total_num_scheduled_tokens, context.kv_block_size);
@@ -2014,7 +2112,8 @@ TEST(TestScheduler, hybrid_create_zero_budget_keeps_all_cache_pools_dynamic) {
 
 TEST(TestScheduler, scheduler_config_explicit_linear_attention_blocks_require_linear_attention_model) {
     ov::Core core;
-    ov::InferRequest request = core.compile_model(get_dummy_model(core, TEST_NUM_DECODER_LAYERS)).create_infer_request();
+    ov::InferRequest request =
+        core.compile_model(get_dummy_model(core, TEST_NUM_DECODER_LAYERS)).create_infer_request();
     auto get_available_memory = [](const std::string&, size_t) {
         return std::numeric_limits<size_t>::max();
     };
@@ -2038,14 +2137,15 @@ TEST(TestScheduler, hybrid_prefix_caching_generation_finishing_interval_reuses_s
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_hybrid_cache_orchestrator(scheduler_config), scheduler_config);
+    ContinuousBatchingScheduler scheduler =
+        ContinuousBatchingScheduler(init_hybrid_cache_orchestrator(scheduler_config), scheduler_config);
 
     // Prime cache/tables with prompt scheduling.
     std::ignore = scheduler.schedule(requests);
@@ -2089,10 +2189,10 @@ TEST(TestScheduler, hybrid_prefix_caching_generation_after_completed_interval_sw
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
@@ -2137,14 +2237,15 @@ TEST(TestScheduler, hybrid_prefix_caching_generation_inside_interval_reuses_same
     scheduler_config.max_num_seqs = 4;
 
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
-    SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr seq_group =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     const auto seq_id = seq_group->get_running_sequences()[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {seq_group};
 
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_hybrid_cache_orchestrator(scheduler_config), scheduler_config);
+    ContinuousBatchingScheduler scheduler =
+        ContinuousBatchingScheduler(init_hybrid_cache_orchestrator(scheduler_config), scheduler_config);
 
     // Prime cache/tables with prompt scheduling.
     std::ignore = scheduler.schedule(requests);
@@ -2201,16 +2302,18 @@ HybridPreemptionStep run_hybrid_prefix_caching_generate_step_under_kv_pressure(s
     // Distinct token ids keep the two prompts from sharing prefix-cached blocks.
     std::vector<uint64_t> victim_tokens(victim_prompt_len);
     std::iota(victim_tokens.begin(), victim_tokens.end(), 100);
-    auto target = std::make_shared<SequenceGroup>(
-        0,
-        ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()),
-        utils::get_greedy_config());
-    auto victim = std::make_shared<SequenceGroup>(
-        1,
-        ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()),
-        victim_config);
+    auto target =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()),
+                                        utils::get_greedy_config());
+    auto victim =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()),
+                                        victim_config);
 
-    HybridPreemptionStep step{init_hybrid_cache_orchestrator(scheduler_config, TEST_BLOCK_SIZE, 1, 1, true), {target, victim}, {}};
+    HybridPreemptionStep step{init_hybrid_cache_orchestrator(scheduler_config, TEST_BLOCK_SIZE, 1, 1, true),
+                              {target, victim},
+                              {}};
     ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(step.orchestrator, scheduler_config);
 
     auto prompt_out = scheduler.schedule(step.requests);
@@ -2273,10 +2376,14 @@ TEST(TestScheduler, hybrid_prefix_caching_partial_preemption_counts_shared_physi
     auto victim_config = utils::get_greedy_config();
     victim_config.do_sample = true;
     victim_config.num_return_sequences = 2;
-    auto target = std::make_shared<SequenceGroup>(
-        0, ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()), utils::get_greedy_config());
-    auto victim = std::make_shared<SequenceGroup>(
-        1, ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()), victim_config);
+    auto target =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()),
+                                        utils::get_greedy_config());
+    auto victim =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()),
+                                        victim_config);
     std::vector<SequenceGroup::Ptr> requests = {target, victim};
     auto orchestrator = init_hybrid_cache_orchestrator(config);
     ContinuousBatchingScheduler scheduler(orchestrator, config);
@@ -2319,10 +2426,14 @@ TEST(TestScheduler, hybrid_prefix_caching_preemption_rejects_inexact_restored_ch
     std::vector<uint64_t> target_tokens = {0, 1, 2, 3};
     std::vector<uint64_t> victim_tokens(16);
     std::iota(victim_tokens.begin(), victim_tokens.end(), 100);
-    auto target = std::make_shared<SequenceGroup>(
-        0, ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()), utils::get_greedy_config());
-    auto victim = std::make_shared<SequenceGroup>(
-        1, ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()), utils::get_greedy_config());
+    auto target =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()),
+                                        utils::get_greedy_config());
+    auto victim =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()),
+                                        utils::get_greedy_config());
 
     target->schedule_tokens(target_tokens.size());
     kv_mgr.append_slots(target);
@@ -2333,15 +2444,19 @@ TEST(TestScheduler, hybrid_prefix_caching_preemption_rejects_inexact_restored_ch
     victim->finish_iteration();
 
     std::vector<uint64_t> partial_tokens(victim_tokens.begin(), victim_tokens.begin() + 7);
-    auto partial_producer = std::make_shared<SequenceGroup>(
-        2, ov::Tensor(ov::element::i64, {partial_tokens.size()}, partial_tokens.data()), utils::get_greedy_config());
+    auto partial_producer =
+        std::make_shared<SequenceGroup>(2,
+                                        ov::Tensor(ov::element::i64, {partial_tokens.size()}, partial_tokens.data()),
+                                        utils::get_greedy_config());
     partial_producer->schedule_tokens(partial_tokens.size());
     la_mgr.append_slots(partial_producer);
     partial_producer->finish_iteration();
     la_mgr.free_sequence(partial_producer->get_running_sequences().front()->get_id());
 
-    auto full_producer = std::make_shared<SequenceGroup>(
-        3, ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()), utils::get_greedy_config());
+    auto full_producer =
+        std::make_shared<SequenceGroup>(3,
+                                        ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()),
+                                        utils::get_greedy_config());
     full_producer->schedule_tokens(victim_tokens.size());
     la_mgr.append_slots(full_producer);
     full_producer->finish_iteration();
@@ -2379,10 +2494,14 @@ TEST(TestScheduler, hybrid_prefix_caching_partial_preemption_requires_sufficient
     auto victim_config = utils::get_greedy_config();
     victim_config.do_sample = true;
     victim_config.num_return_sequences = 2;
-    auto target = std::make_shared<SequenceGroup>(
-        0, ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()), utils::get_greedy_config());
-    auto victim = std::make_shared<SequenceGroup>(
-        1, ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()), victim_config);
+    auto target =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()),
+                                        utils::get_greedy_config());
+    auto victim =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()),
+                                        victim_config);
     std::vector<SequenceGroup::Ptr> requests = {target, victim};
     auto orchestrator = init_hybrid_cache_orchestrator(config);
     ContinuousBatchingScheduler scheduler(orchestrator, config);
@@ -2420,12 +2539,18 @@ TEST(TestScheduler, hybrid_prefix_caching_partial_preemption_skips_blocks_held_b
     auto victim_config = utils::get_greedy_config();
     victim_config.do_sample = true;
     victim_config.num_return_sequences = 2;
-    auto target = std::make_shared<SequenceGroup>(
-        0, ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()), utils::get_greedy_config());
-    auto victim = std::make_shared<SequenceGroup>(
-        1, ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()), victim_config);
-    auto other = std::make_shared<SequenceGroup>(
-        2, ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()), utils::get_greedy_config());
+    auto target =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()),
+                                        utils::get_greedy_config());
+    auto victim =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()),
+                                        victim_config);
+    auto other =
+        std::make_shared<SequenceGroup>(2,
+                                        ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests = {target, victim};
     auto orchestrator = init_hybrid_cache_orchestrator(config);
     ContinuousBatchingScheduler scheduler(orchestrator, config);
@@ -2471,11 +2596,12 @@ TEST(TestScheduler, hybrid_prefix_caching_beam_search_victim_is_fully_preempted)
     free_all_sequences(*step.orchestrator, step.requests);
 }
 
-SchedulerConfig get_scheduler_config(size_t max_num_batched_tokens,
-                                     size_t num_kv_blocks,
-                                     bool dynamic_split_fuse,
-                                     size_t max_num_seqs,
-                                     std::optional<ov::genai::CacheEvictionConfig> cache_eviction_config = std::nullopt) {
+SchedulerConfig get_scheduler_config(
+    size_t max_num_batched_tokens,
+    size_t num_kv_blocks,
+    bool dynamic_split_fuse,
+    size_t max_num_seqs,
+    std::optional<ov::genai::CacheEvictionConfig> cache_eviction_config = std::nullopt) {
     auto retval = SchedulerConfig();
     retval.max_num_batched_tokens = max_num_batched_tokens;
     retval.num_kv_blocks = num_kv_blocks;
@@ -2488,27 +2614,32 @@ SchedulerConfig get_scheduler_config(size_t max_num_batched_tokens,
     return retval;
 }
 
-const ov::genai::CacheEvictionConfig LONG_EVICTION_CONFIG = ov::genai::CacheEvictionConfig(32, 32, 128, ov::genai::AggregationMode::NORM_SUM);
-
+const ov::genai::CacheEvictionConfig LONG_EVICTION_CONFIG =
+    ov::genai::CacheEvictionConfig(32, 32, 128, ov::genai::AggregationMode::NORM_SUM);
 
 using AppendSlotsSchedulerTest = ::testing::TestWithParam<SchedulerConfig>;
 const std::vector<SchedulerConfig> APPEND_SLOTS_TEST_CASES = {
-        get_scheduler_config(32, 5, false, 5),
-        get_scheduler_config(32, 5, true, 5),
+    get_scheduler_config(32, 5, false, 5),
+    get_scheduler_config(32, 5, true, 5),
 };
 
 TEST_P(AppendSlotsSchedulerTest, test_append_slots_considers_all_sequences) {
     auto scheduler_config = GetParam();
-    std::vector<uint64_t> tokens = {0,1,2,3,4,5,6,7};
-    SequenceGroup::Ptr sequence_group1 = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                            utils::get_greedy_config());
+    std::vector<uint64_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7};
+    SequenceGroup::Ptr sequence_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto idx0 = (*sequence_group1)[0]->get_id();
-    SequenceGroup::Ptr sequence_group2 = std::make_shared<SequenceGroup>(1, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                            utils::get_greedy_config());
+    SequenceGroup::Ptr sequence_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto idx1 = (*sequence_group2)[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {sequence_group1, sequence_group2};
 
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+    ContinuousBatchingScheduler scheduler =
+        ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
     auto out1 = scheduler.schedule(requests);
 
     std::vector<uint64_t> ref_ids = {0, 1};
@@ -2525,7 +2656,7 @@ TEST_P(AppendSlotsSchedulerTest, test_append_slots_considers_all_sequences) {
     EXPECT_EQ(out1.get_kv_block_tables(idx1)[0][1]->get_index(), 3);
     EXPECT_EQ(out1.m_total_num_scheduled_tokens, tokens.size() * 2);
     EXPECT_EQ(out1.is_prompt, !scheduler_config.dynamic_split_fuse);
-    for (auto seq: requests) {
+    for (auto seq : requests) {
         std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
         // prompt phase
         seq->finish_iteration();
@@ -2555,47 +2686,51 @@ TEST_P(AppendSlotsSchedulerTest, test_append_slots_considers_all_sequences) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(VariousSchedulerConfigs, AppendSlotsSchedulerTest,
+INSTANTIATE_TEST_SUITE_P(VariousSchedulerConfigs,
+                         AppendSlotsSchedulerTest,
                          ::testing::ValuesIn(APPEND_SLOTS_TEST_CASES));
 
 using PartialPreemptionSchedulerTest = ::testing::TestWithParam<SchedulerConfig>;
 const std::vector<SchedulerConfig> PARTIAL_PREEMPTION_TEST_CASES = {
-        get_scheduler_config(32, 6, false, 5),
-        get_scheduler_config(32, 6, true, 5),
+    get_scheduler_config(32, 6, false, 5),
+    get_scheduler_config(32, 6, true, 5),
 
-        // Cache eviction should not impact preemption for cache eviction's max_cache_size larger than the sequence lengths at preemption time
-        get_scheduler_config(32, 6, false, 5, LONG_EVICTION_CONFIG),
-        get_scheduler_config(32, 6, true, 5, LONG_EVICTION_CONFIG)
-};
+    // Cache eviction should not impact preemption for cache eviction's max_cache_size larger than the sequence lengths
+    // at preemption time
+    get_scheduler_config(32, 6, false, 5, LONG_EVICTION_CONFIG),
+    get_scheduler_config(32, 6, true, 5, LONG_EVICTION_CONFIG)};
 
 TEST_P(PartialPreemptionSchedulerTest, test_partial_preemption) {
     auto scheduler_config = GetParam();
-    std::vector<uint64_t> tokens1 = {0,1,2,3,4,5,6,7,8,9,10};
-    SequenceGroup::Ptr sequence_group1 = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens1.size()}, tokens1.data()),
-                                                                            utils::get_greedy_config());
-    std::vector<uint64_t> tokens2 = {0,1,2,3,4,5,6,7};
+    std::vector<uint64_t> tokens1 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    SequenceGroup::Ptr sequence_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens1.size()}, tokens1.data()),
+                                        utils::get_greedy_config());
+    std::vector<uint64_t> tokens2 = {0, 1, 2, 3, 4, 5, 6, 7};
     auto idx0 = (*sequence_group1)[0]->get_id();
-    SequenceGroup::Ptr sequence_group2 = std::make_shared<SequenceGroup>(1, ov::Tensor(ov::element::i64, {tokens2.size()}, tokens2.data()),
-                                                                            utils::get_greedy_config());
+    SequenceGroup::Ptr sequence_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens2.size()}, tokens2.data()),
+                                        utils::get_greedy_config());
     auto idx1 = (*sequence_group2)[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {sequence_group1, sequence_group2};
 
-
     // schedule 2 sequence groups that use 5 kv blocks
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+    ContinuousBatchingScheduler scheduler =
+        ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
     auto out0 = scheduler.schedule(requests);
 
-    for (auto seq: requests) {
+    for (auto seq : requests) {
         std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
         // prompt phase
         seq->finish_iteration();
     }
 
-
     // schedule generate, all 6 kv blocks are used.
     auto out1 = scheduler.schedule(requests);
 
-    for (auto seq: requests) {
+    for (auto seq : requests) {
         std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
         // generate phase
         running_sequences[0]->append_token(16, 0.9);
@@ -2661,12 +2796,14 @@ TEST(TestScheduler, ActiveScratchLeaseDefersCachePressureWithoutPreemptingVictim
 
     std::vector<uint64_t> victim_tokens = {0, 1, 2, 3, 4, 5, 6, 7};
     std::vector<uint64_t> target_tokens = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-    auto target = std::make_shared<SequenceGroup>(0,
-        ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()),
-        utils::get_greedy_config());
-    auto victim = std::make_shared<SequenceGroup>(1,
-        ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()),
-        utils::get_greedy_config());
+    auto target =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {target_tokens.size()}, target_tokens.data()),
+                                        utils::get_greedy_config());
+    auto victim =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {victim_tokens.size()}, victim_tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests = {target, victim};
 
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);
@@ -2709,7 +2846,8 @@ TEST(TestScheduler, ActiveScratchLeaseDefersCachePressureWithoutPreemptingVictim
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(VariousSchedulerConfigs, PartialPreemptionSchedulerTest ,
+INSTANTIATE_TEST_SUITE_P(VariousSchedulerConfigs,
+                         PartialPreemptionSchedulerTest,
                          ::testing::ValuesIn(PARTIAL_PREEMPTION_TEST_CASES));
 
 TEST(TestScheduler, test_partial_preemption_beam_search) {
@@ -2718,19 +2856,22 @@ TEST(TestScheduler, test_partial_preemption_beam_search) {
     configs.at(0).dynamic_split_fuse = false;
     configs.at(1).num_kv_blocks = 10;
     configs.at(1).dynamic_split_fuse = true;
-    for (auto scheduler_config: configs) {
-        std::vector<uint64_t> tokens = {0,1,2,3};
+    for (auto scheduler_config : configs) {
+        std::vector<uint64_t> tokens = {0, 1, 2, 3};
         int64_t token = 4;
 
         // create beam search group
-        SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                utils::get_beam_search_config());
+        SequenceGroup::Ptr sequence_group =
+            std::make_shared<SequenceGroup>(0,
+                                            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                            utils::get_beam_search_config());
         std::vector<SequenceGroup::Ptr> requests = {sequence_group};
         EXPECT_NO_THROW(requests[0]->get_running_sequences()[0]->get_sequence_group_ptr());
 
-        ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+        ContinuousBatchingScheduler scheduler =
+            ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
         auto out = scheduler.schedule(requests);
-        for (auto sequence: sequence_group->get_not_finished_sequences()) {
+        for (auto sequence : sequence_group->get_not_finished_sequences()) {
             sequence->append_token(token, 0.7);
         }
         sequence_group->finish_iteration();
@@ -2746,7 +2887,7 @@ TEST(TestScheduler, test_partial_preemption_beam_search) {
         // generate 4 tokens
         for (size_t i = 0; i < num_scheduled_tokens; i++) {
             scheduler.schedule(requests);
-            for (auto sequence: sequence_group->get_not_finished_sequences()) {
+            for (auto sequence : sequence_group->get_not_finished_sequences()) {
                 token += 3;
                 sequence->append_token(token, 0.5);
             }
@@ -2763,7 +2904,7 @@ TEST(TestScheduler, test_partial_preemption_beam_search) {
         // generate 4 tokens
         for (size_t i = 0; i < num_scheduled_tokens; i++) {
             scheduler.schedule(requests);
-            for (auto sequence: sequence_group->get_not_finished_sequences()) {
+            for (auto sequence : sequence_group->get_not_finished_sequences()) {
                 token += 3;
                 sequence->append_token(token, 0.5);
             }
@@ -2772,8 +2913,10 @@ TEST(TestScheduler, test_partial_preemption_beam_search) {
         // currently sequence occupies 9 blocks (4 blocks previously created + 5 blocks for each sequence)
 
         // create group, which requires 1 block
-        SequenceGroup::Ptr sequence_group_greedy = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                utils::get_greedy_config());
+        SequenceGroup::Ptr sequence_group_greedy =
+            std::make_shared<SequenceGroup>(0,
+                                            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                            utils::get_greedy_config());
 
         // set greedy group at the beginning of list to make it higher priority
         std::vector<SequenceGroup::Ptr> new_requests = {sequence_group_greedy, sequence_group};
@@ -2833,21 +2976,26 @@ TEST(TestScheduler, test_partially_preempted_prompt) {
     configs.at(1).num_kv_blocks = 6;
     configs.at(1).dynamic_split_fuse = true;
     configs.at(1).max_num_seqs = 5;
-    for (auto scheduler_config: configs) {
-        std::vector<uint64_t> tokens = {0,1,2,3,4,5,6,7,8,9,10,11};
-        SequenceGroup::Ptr sequence_group1 = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                utils::get_greedy_config());
+    for (auto scheduler_config : configs) {
+        std::vector<uint64_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+        SequenceGroup::Ptr sequence_group1 =
+            std::make_shared<SequenceGroup>(0,
+                                            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                            utils::get_greedy_config());
         auto idx0 = (*sequence_group1)[0]->get_id();
-        SequenceGroup::Ptr sequence_group2 = std::make_shared<SequenceGroup>(1, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                utils::get_greedy_config());
+        SequenceGroup::Ptr sequence_group2 =
+            std::make_shared<SequenceGroup>(1,
+                                            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                            utils::get_greedy_config());
         auto idx1 = (*sequence_group2)[0]->get_id();
         std::vector<SequenceGroup::Ptr> requests = {sequence_group1, sequence_group2};
 
         // schedule 2 sequence groups that use all available 2*3 kv blocks, we used all available kv-blocks.
-        ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+        ContinuousBatchingScheduler scheduler =
+            ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
         auto out1 = scheduler.schedule(requests);
 
-        for (auto seq: requests) {
+        for (auto seq : requests) {
             std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
             // prompt phase
             seq->finish_iteration();
@@ -2878,14 +3026,14 @@ TEST(TestScheduler, test_partially_preempted_prompt) {
             // for dynamic_split_fuse sequence_group2 is preempted partially, part of prompt is left
             EXPECT_TRUE(scheduler.has_block_table(idx1));
             auto block_table2 = scheduler.get_kv_block_tables(*(*sequence_group2)[0])[0];
-            EXPECT_EQ(block_table2.size(), 2); // full prompt requires 3 blocks, 2 are left in scheduler
+            EXPECT_EQ(block_table2.size(), 2);  // full prompt requires 3 blocks, 2 are left in scheduler
 
         } else {
             // for vllm case sequence_group2 is fully preempted
             EXPECT_FALSE(scheduler.has_block_table(idx1));
         }
 
-        for (auto seq: requests) {
+        for (auto seq : requests) {
             std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
             seq->finish_iteration();
         }
@@ -2902,8 +3050,7 @@ TEST(TestScheduler, test_partially_preempted_prompt) {
         if (scheduler_config.dynamic_split_fuse) {
             // remaining part of prompt should be scheduled
             EXPECT_EQ(out3.m_total_num_scheduled_tokens, 4);
-        }
-        else {
+        } else {
             // prompt should be fully scheduled
             EXPECT_EQ(out3.m_total_num_scheduled_tokens, 12);
         }
@@ -2940,19 +3087,22 @@ TEST(TestScheduler, prefix_caching_test) {
     configs.at(1).dynamic_split_fuse = true;
     configs.at(1).max_num_seqs = 5;
     configs.at(1).enable_prefix_caching = true;
-    for (auto scheduler_config: configs) {
-        std::vector<uint64_t> prompt_tokens = {0,1,2,3,4,5,6,7};
+    for (auto scheduler_config : configs) {
+        std::vector<uint64_t> prompt_tokens = {0, 1, 2, 3, 4, 5, 6, 7};
         std::vector<uint64_t> history_tokens = {};
         // schedule prompt
-        ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+        ContinuousBatchingScheduler scheduler =
+            ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
 
         size_t chat_iterations = 10;
 
         for (size_t chat_iteration = 0; chat_iteration < chat_iterations; chat_iteration++) {
             std::vector<uint64_t> tokens = history_tokens;
             tokens.insert(tokens.end(), prompt_tokens.begin(), prompt_tokens.end());
-            SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                    utils::get_greedy_config());
+            SequenceGroup::Ptr sequence_group =
+                std::make_shared<SequenceGroup>(0,
+                                                ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                                utils::get_greedy_config());
             scheduler.restore_cached_blocks(sequence_group);
             std::vector<SequenceGroup::Ptr> requests = {sequence_group};
 
@@ -2961,7 +3111,7 @@ TEST(TestScheduler, prefix_caching_test) {
                 EXPECT_EQ(out1.m_total_num_scheduled_tokens, prompt_tokens.size());
             else
                 EXPECT_EQ(out1.m_total_num_scheduled_tokens, prompt_tokens.size() + 1);
-            for (auto seq: requests) {
+            for (auto seq : requests) {
                 std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
                 running_sequences[0]->append_token(23, 0.7);
                 seq->finish_iteration();
@@ -2972,7 +3122,7 @@ TEST(TestScheduler, prefix_caching_test) {
             for (size_t i = 0; i < num_generate_tokens; i++) {
                 auto out2 = scheduler.schedule(requests);
                 EXPECT_EQ(out2.m_total_num_scheduled_tokens, 1);
-                for (auto seq: requests) {
+                for (auto seq : requests) {
                     std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
                     running_sequences[0]->append_token(16, 0.9);
                     seq->finish_iteration();
@@ -2997,7 +3147,6 @@ TEST(TestScheduler, prefix_caching_test) {
             }
         }
     }
-
 }
 
 TEST(TestScheduler, prefix_caching_test_two_identical_sequences) {
@@ -3008,25 +3157,30 @@ TEST(TestScheduler, prefix_caching_test_two_identical_sequences) {
     configs.at(1).num_kv_blocks = 100;
     configs.at(1).dynamic_split_fuse = true;
     configs.at(1).enable_prefix_caching = true;
-    for (auto scheduler_config: configs) {
-        std::vector<uint64_t> prompt_tokens = {0,1,2,3,4,5,6,7};
+    for (auto scheduler_config : configs) {
+        std::vector<uint64_t> prompt_tokens = {0, 1, 2, 3, 4, 5, 6, 7};
         std::vector<uint64_t> history_tokens = {};
         // schedule prompt
-        ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+        ContinuousBatchingScheduler scheduler =
+            ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
 
         size_t chat_iterations = 10;
 
         for (size_t chat_iteration = 0; chat_iteration < chat_iterations; chat_iteration++) {
             std::vector<uint64_t> tokens = history_tokens;
             tokens.insert(tokens.end(), prompt_tokens.begin(), prompt_tokens.end());
-            SequenceGroup::Ptr sequence_group1 = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                    utils::get_greedy_config());
+            SequenceGroup::Ptr sequence_group1 =
+                std::make_shared<SequenceGroup>(0,
+                                                ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                                utils::get_greedy_config());
 
-            SequenceGroup::Ptr sequence_group2 = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                                    utils::get_greedy_config());
+            SequenceGroup::Ptr sequence_group2 =
+                std::make_shared<SequenceGroup>(0,
+                                                ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                                utils::get_greedy_config());
             std::vector<SequenceGroup::Ptr> requests = {sequence_group1, sequence_group2};
             // restore cached blocks
-            for (auto request: requests) {
+            for (auto request : requests) {
                 scheduler.restore_cached_blocks(request);
             }
 
@@ -3036,7 +3190,7 @@ TEST(TestScheduler, prefix_caching_test_two_identical_sequences) {
                 EXPECT_EQ(out1.m_total_num_scheduled_tokens, prompt_tokens.size() * 2);
             else
                 EXPECT_EQ(out1.m_total_num_scheduled_tokens, (prompt_tokens.size() + 1) * 2);
-            for (auto seq: requests) {
+            for (auto seq : requests) {
                 std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
                 running_sequences[0]->append_token(23, 0.7);
                 seq->finish_iteration();
@@ -3047,14 +3201,14 @@ TEST(TestScheduler, prefix_caching_test_two_identical_sequences) {
             for (size_t i = 0; i < num_generate_tokens; i++) {
                 auto out2 = scheduler.schedule(requests);
                 EXPECT_EQ(out2.m_total_num_scheduled_tokens, 2);
-                for (auto request: requests) {
+                for (auto request : requests) {
                     std::vector<Sequence::Ptr> running_sequences = request->get_running_sequences();
                     running_sequences[0]->append_token(16, 0.9);
                     request->finish_iteration();
                 }
             }
 
-            for (auto request: requests) {
+            for (auto request : requests) {
                 // finish sequences
                 auto sequence = request->get_running_sequences()[0];
                 sequence->set_status(SequenceStatus::FINISHED);
@@ -3067,9 +3221,7 @@ TEST(TestScheduler, prefix_caching_test_two_identical_sequences) {
             history_tokens.insert(history_tokens.end(), generated_ids.begin(), generated_ids.end());
         }
     }
-
 }
-
 
 TEST(TestScheduler, prefix_caching_with_max_new_tokens_equal_1) {
     std::array<SchedulerConfig, 2> configs = {SchedulerConfig(), SchedulerConfig()};
@@ -3079,20 +3231,23 @@ TEST(TestScheduler, prefix_caching_with_max_new_tokens_equal_1) {
     configs.at(1).num_kv_blocks = 10;
     configs.at(1).dynamic_split_fuse = true;
     configs.at(1).enable_prefix_caching = true;
-    for (auto scheduler_config: configs) {
-        std::vector<uint64_t> prompt_tokens = {0,1,2,3,4,5,6,7};
+    for (auto scheduler_config : configs) {
+        std::vector<uint64_t> prompt_tokens = {0, 1, 2, 3, 4, 5, 6, 7};
         // schedule prompt
-        ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config, 32), scheduler_config);
+        ContinuousBatchingScheduler scheduler =
+            ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config, 32), scheduler_config);
 
         size_t chat_iterations = 2;
 
         for (size_t chat_iteration = 0; chat_iteration < chat_iterations; chat_iteration++) {
-            SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {prompt_tokens.size()}, prompt_tokens.data()),
-                                                                                    utils::get_greedy_config());
+            SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(
+                0,
+                ov::Tensor(ov::element::i64, {prompt_tokens.size()}, prompt_tokens.data()),
+                utils::get_greedy_config());
 
             std::vector<SequenceGroup::Ptr> requests = {sequence_group};
             // restore cached blocks
-            for (auto request: requests) {
+            for (auto request : requests) {
                 scheduler.restore_cached_blocks(request);
             }
 
@@ -3102,7 +3257,7 @@ TEST(TestScheduler, prefix_caching_with_max_new_tokens_equal_1) {
                 EXPECT_EQ(out1.m_total_num_scheduled_tokens, prompt_tokens.size());
             else
                 EXPECT_EQ(out1.m_total_num_scheduled_tokens, 1);
-            for (auto seq: requests) {
+            for (auto seq : requests) {
                 std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
                 running_sequences[0]->append_token(23, 0.7);
                 seq->finish_iteration();
@@ -3110,7 +3265,7 @@ TEST(TestScheduler, prefix_caching_with_max_new_tokens_equal_1) {
 
             // In case max_new_tokens == 1 no generate phase happens
 
-            for (auto request: requests) {
+            for (auto request : requests) {
                 // finish sequences
                 auto sequence = request->get_running_sequences()[0];
                 sequence->set_status(SequenceStatus::FINISHED);
@@ -3119,7 +3274,6 @@ TEST(TestScheduler, prefix_caching_with_max_new_tokens_equal_1) {
             }
         }
     }
-
 }
 
 TEST(TestScheduler, test_partially_preempted_prompt_not_allowed) {
@@ -3129,18 +3283,24 @@ TEST(TestScheduler, test_partially_preempted_prompt_not_allowed) {
     scheduler_config.dynamic_split_fuse = false;
     scheduler_config.max_num_seqs = 5;
 
-    std::vector<uint64_t> tokens = {0,1,2,3,4,5,6,7,8,9,10,11};
-    SequenceGroup::Ptr sequence_group1 = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                            utils::get_greedy_config());
+    std::vector<uint64_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    SequenceGroup::Ptr sequence_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto idx0 = (*sequence_group1)[0]->get_id();
-    SequenceGroup::Ptr sequence_group2 = std::make_shared<SequenceGroup>(1, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                            utils::get_greedy_config());
+    SequenceGroup::Ptr sequence_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto idx1 = (*sequence_group2)[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {sequence_group1, sequence_group2};
 
     // schedule 2 sequence groups that use all available 2*3 kv blocks, we used all available kv-blocks.
     const bool can_use_partial_preemption = false;
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config, can_use_partial_preemption);
+    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config),
+                                                                        scheduler_config,
+                                                                        can_use_partial_preemption);
     auto out1 = scheduler.schedule(requests);
 
     for (auto req : requests)
@@ -3212,33 +3372,39 @@ TEST(TestScheduler, test_partially_preempted_prompt_not_allowed2) {
     scheduler_config.dynamic_split_fuse = false;
     scheduler_config.max_num_seqs = 5;
 
-    std::vector<uint64_t> tokens = {0,1,2,3,4,5,6,7,8,9};
-    SequenceGroup::Ptr sequence_group1 = std::make_shared<SequenceGroup>(0, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                            utils::get_greedy_config());
+    std::vector<uint64_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    SequenceGroup::Ptr sequence_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto idx0 = (*sequence_group1)[0]->get_id();
-    SequenceGroup::Ptr sequence_group2 = std::make_shared<SequenceGroup>(1, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-                                                                            utils::get_greedy_config());
+    SequenceGroup::Ptr sequence_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     auto idx1 = (*sequence_group2)[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {sequence_group1, sequence_group2};
 
     // schedule 2 sequence groups that use all available 2*3 kv blocks, we used all available kv-blocks.
     const bool can_use_partial_preemption = false;
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config, can_use_partial_preemption);
+    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config),
+                                                                        scheduler_config,
+                                                                        can_use_partial_preemption);
     scheduler.schedule(requests);
-    for (auto req: requests)
+    for (auto req : requests)
         req->finish_iteration();
 
     scheduler.schedule(requests);
-    for (auto req: requests)
+    for (auto req : requests)
         req->finish_iteration();
 
     scheduler.schedule(requests);
-    for (auto req: requests)
+    for (auto req : requests)
         req->finish_iteration();
 
     // sequence_group2 should be fully preempted
     scheduler.schedule(requests);
-    for (auto req: requests)
+    for (auto req : requests)
         req->finish_iteration();
 
     auto out2 = scheduler.schedule(requests);
@@ -3263,7 +3429,7 @@ TEST(TestScheduler, test_partially_preempted_prompt_not_allowed2) {
     // for vllm case sequence_group2 is fully preempted
     EXPECT_FALSE(scheduler.has_block_table(idx1));
 
-    for (auto req: requests)
+    for (auto req : requests)
         req->finish_iteration();
 
     // finish first sequence
@@ -3299,7 +3465,6 @@ TEST(TestScheduler, test_partially_preempted_prompt_not_allowed2) {
     }
 }
 
-
 std::vector<size_t> _get_indices(const std::vector<CacheBlock::Ptr>& block_table_for_layer) {
     std::vector<size_t> retval(block_table_for_layer.size());
     for (size_t i = 0; i < block_table_for_layer.size(); i++) {
@@ -3308,7 +3473,9 @@ std::vector<size_t> _get_indices(const std::vector<CacheBlock::Ptr>& block_table
     return retval;
 }
 
-ContinuousBatchingScheduler::Output _schedule_one_mock_generation_token_for_each_sequence_group(ContinuousBatchingScheduler& scheduler, std::vector<SequenceGroup::Ptr>& requests) {
+ContinuousBatchingScheduler::Output _schedule_one_mock_generation_token_for_each_sequence_group(
+    ContinuousBatchingScheduler& scheduler,
+    std::vector<SequenceGroup::Ptr>& requests) {
     auto out = scheduler.schedule(requests);
     for (auto& req : requests) {
         std::vector<Sequence::Ptr> running_sequences = req->get_running_sequences();
@@ -3319,9 +3486,9 @@ ContinuousBatchingScheduler::Output _schedule_one_mock_generation_token_for_each
 }
 
 TEST(TestScheduler, FullyPreemptsCacheEvictedSequences) {
-    // NB: only eviction at prompt phase is tested here. Eviction during generation would happen only for beam search/parallel sampling cases
-    // (since greedy sampling doesn't exceed the max cache size at generation phase), but should currently execute the same code path as
-    // the preemption at prompt stage anyway
+    // NB: only eviction at prompt phase is tested here. Eviction during generation would happen only for beam
+    // search/parallel sampling cases (since greedy sampling doesn't exceed the max cache size at generation phase), but
+    // should currently execute the same code path as the preemption at prompt stage anyway
     SchedulerConfig scheduler_config;
 
     scheduler_config.max_num_batched_tokens = 32;
@@ -3329,25 +3496,39 @@ TEST(TestScheduler, FullyPreemptsCacheEvictedSequences) {
     scheduler_config.dynamic_split_fuse = false;
     scheduler_config.max_num_seqs = 5;
     scheduler_config.use_cache_eviction = true;
-    scheduler_config.cache_eviction_config = ov::genai::CacheEvictionConfig(2, 2, 6, ov::genai::AggregationMode::NORM_SUM);
+    scheduler_config.cache_eviction_config =
+        ov::genai::CacheEvictionConfig(2, 2, 6, ov::genai::AggregationMode::NORM_SUM);
 
     std::vector<uint64_t> tokens1 = {0, 1};  // 1 full block
-    SequenceGroup::Ptr sequence_group1 = std::make_shared<SequenceGroup>(0,
-                                                                         ov::Tensor(ov::element::i64, {tokens1.size()},
-                                                                                    tokens1.data()),
-                                                                         utils::get_greedy_config());
-    std::vector<uint64_t> tokens2 = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}; // 5 full blocks, larger than eviction arena size (3 blocks) - will start evicting already at prompt stage
+    SequenceGroup::Ptr sequence_group1 =
+        std::make_shared<SequenceGroup>(0,
+                                        ov::Tensor(ov::element::i64, {tokens1.size()}, tokens1.data()),
+                                        utils::get_greedy_config());
+    std::vector<uint64_t> tokens2 = {
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9};  // 5 full blocks, larger than eviction arena size (3 blocks) - will start evicting already at prompt stage
     auto idx1 = (*sequence_group1)[0]->get_id();
-    SequenceGroup::Ptr sequence_group2 = std::make_shared<SequenceGroup>(1, ov::Tensor(ov::element::i64, {tokens2.size()}, tokens2.data()),
-                                                                         utils::get_greedy_config());
+    SequenceGroup::Ptr sequence_group2 =
+        std::make_shared<SequenceGroup>(1,
+                                        ov::Tensor(ov::element::i64, {tokens2.size()}, tokens2.data()),
+                                        utils::get_greedy_config());
     auto idx2 = (*sequence_group2)[0]->get_id();
     std::vector<SequenceGroup::Ptr> requests = {sequence_group1, sequence_group2};
 
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config, 2), scheduler_config);
+    ContinuousBatchingScheduler scheduler =
+        ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config, 2), scheduler_config);
     // prompt phase - schedules 1 block for seq 1, 5 blocks for seq 2
     auto out = scheduler.schedule(requests);
 
-    for (auto seq: requests) {
+    for (auto seq : requests) {
         std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
         seq->finish_iteration();
     }
@@ -3360,7 +3541,7 @@ TEST(TestScheduler, FullyPreemptsCacheEvictedSequences) {
     // 4 blocks are taken up at this stage
 
     // mock-generate 4 more tokens in the 1-st sequence group so that the remaining 2 blocks are filled up
-    std::vector<SequenceGroup::Ptr> first_seq_group_only = { requests[0] };
+    std::vector<SequenceGroup::Ptr> first_seq_group_only = {requests[0]};
     for (size_t i = 0; i < 4; i++) {
         // Since eviction arena size is less than the cache_size - BLOCK_SIZE, no preemption is expected to occur yet
         // - tokens are added 1 by 1 and once a new block fills, an older one is evicted automatically
@@ -3383,7 +3564,10 @@ TEST(TestScheduler, FullyPreemptsCacheEvictedSequences) {
 
     block_table1 = _get_indices(scheduler.get_kv_block_tables(*(*sequence_group1)[0])[0]);
 
-    const std::vector<size_t> ref_block_table1_after_preemption{0, 1, 2, 3};  // 3 was the first to be freed after preemption
+    const std::vector<size_t> ref_block_table1_after_preemption{0,
+                                                                1,
+                                                                2,
+                                                                3};  // 3 was the first to be freed after preemption
     EXPECT_EQ(block_table1, ref_block_table1_after_preemption);
     EXPECT_FALSE(scheduler.has_block_table(idx2));
 
@@ -3399,7 +3583,12 @@ TEST(TestScheduler, FullyPreemptsCacheEvictedSequences) {
     EXPECT_FALSE(scheduler.has_block_table(idx1));
     EXPECT_TRUE(scheduler.has_block_table(idx2));
     block_table2 = _get_indices(scheduler.get_kv_block_tables(*(*sequence_group2)[0])[0]);
-    const std::vector<size_t> ref_block_table2_after_recompute{4, 5, 0, 1, 2};  // should restore the old state before first eviction in terms of block count
+    const std::vector<size_t> ref_block_table2_after_recompute{
+        4,
+        5,
+        0,
+        1,
+        2};  // should restore the old state before first eviction in terms of block count
     EXPECT_EQ(block_table2, ref_block_table2_after_recompute);
 
     for (auto& req : requests) {
@@ -3424,7 +3613,7 @@ TEST(TestScheduler, prefix_caching_embeddings_test) {
     configs.at(1).dynamic_split_fuse = true;
     configs.at(1).max_num_seqs = 5;
     configs.at(1).enable_prefix_caching = true;
-    for (auto scheduler_config: configs) {
+    for (auto scheduler_config : configs) {
         size_t hidden_size = 300;
         std::vector<std::vector<float>> prompt_embeddings;
         for (size_t i = 0; i < 8; i++) {
@@ -3435,31 +3624,32 @@ TEST(TestScheduler, prefix_caching_embeddings_test) {
         }
         std::vector<std::vector<float>> history_embeddings = {};
         // schedule prompt
-        ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+        ContinuousBatchingScheduler scheduler =
+            ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
 
         size_t chat_iterations = 10;
 
         for (size_t chat_iteration = 0; chat_iteration < chat_iterations; chat_iteration++) {
             std::vector<std::vector<float>> embeddings = history_embeddings;
             embeddings.insert(embeddings.end(), prompt_embeddings.begin(), prompt_embeddings.end());
-            SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(0, embeds_matrix_to_tensor(embeddings), utils::get_greedy_config());
+            SequenceGroup::Ptr sequence_group =
+                std::make_shared<SequenceGroup>(0, embeds_matrix_to_tensor(embeddings), utils::get_greedy_config());
             scheduler.restore_cached_blocks(sequence_group);
             std::vector<SequenceGroup::Ptr> requests = {sequence_group};
 
             auto out1 = scheduler.schedule(requests);
             if (chat_iteration == 0)
                 EXPECT_EQ(out1.m_total_num_scheduled_tokens, prompt_embeddings.size());
-            else
-            {
+            else {
                 EXPECT_EQ(out1.m_total_num_scheduled_tokens, prompt_embeddings.size() + 1);
             }
-            for (auto seq: requests) {
+            for (auto seq : requests) {
                 std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
                 running_sequences[0]->append_token(chat_iteration, 0.7);
 
                 std::vector<float> embed(hidden_size);
                 for (size_t i = 0; i < hidden_size; i++) {
-                    embed[i] = chat_iteration + i * hidden_size + (float)i * 0.05; 
+                    embed[i] = chat_iteration + i * hidden_size + (float)i * 0.05;
                 }
                 running_sequences[0]->append_generated_ids_embeds(embeds_matrix_to_tensor({embed}));
                 seq->finish_iteration();
@@ -3470,12 +3660,12 @@ TEST(TestScheduler, prefix_caching_embeddings_test) {
             for (size_t i = 0; i < num_generate_tokens; i++) {
                 auto out2 = scheduler.schedule(requests);
                 EXPECT_EQ(out2.m_total_num_scheduled_tokens, 1);
-                for (auto seq: requests) {
+                for (auto seq : requests) {
                     std::vector<Sequence::Ptr> running_sequences = seq->get_running_sequences();
                     running_sequences[0]->append_token(16 + chat_iteration, 0.9);
                     std::vector<float> embed(hidden_size);
                     for (size_t i = 0; i < hidden_size; i++) {
-                        embed[i] = chat_iteration + i * hidden_size + (float)i * 0.05; 
+                        embed[i] = chat_iteration + i * hidden_size + (float)i * 0.05;
                     }
                     running_sequences[0]->append_generated_ids_embeds(embeds_matrix_to_tensor({embed}));
                     seq->finish_iteration();
@@ -3490,7 +3680,9 @@ TEST(TestScheduler, prefix_caching_embeddings_test) {
             auto generated_embeddings = sequence->get_generated_ids_embeds();
 
             history_embeddings.insert(history_embeddings.end(), prompt_embeddings.begin(), prompt_embeddings.end());
-            history_embeddings.insert(history_embeddings.end(), generated_embeddings.begin(), generated_embeddings.end());
+            history_embeddings.insert(history_embeddings.end(),
+                                      generated_embeddings.begin(),
+                                      generated_embeddings.end());
 
             for (auto& seq : sequence_group->get_sequences()) {
                 if (seq->get_id() == idx0) {
@@ -3498,7 +3690,7 @@ TEST(TestScheduler, prefix_caching_embeddings_test) {
                 }
                 scheduler.free_sequence(seq->get_id());
             }
-         }
+        }
     }
 }
 
@@ -3511,13 +3703,14 @@ TEST(TestScheduler, expected_num_scheduled_tokens_overrides_default_schedule) {
 
     std::vector<int64_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
     const uint64_t request_id = 42;
-    SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(
-        request_id,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr sequence_group =
+        std::make_shared<SequenceGroup>(request_id,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests = {sequence_group};
 
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+    ContinuousBatchingScheduler scheduler =
+        ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
 
     scheduler.set_expected_num_scheduled_tokens(request_id, 5);
     EXPECT_EQ(scheduler.get_expected_num_scheduled_tokens(request_id), 5);
@@ -3542,13 +3735,14 @@ TEST(TestScheduler, expected_num_scheduled_tokens_does_not_override_if_greater_t
 
     std::vector<int64_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
     const uint64_t request_id = 43;
-    SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(
-        request_id,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr sequence_group =
+        std::make_shared<SequenceGroup>(request_id,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests = {sequence_group};
 
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+    ContinuousBatchingScheduler scheduler =
+        ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
 
     // Available tokens for the request are 12; expected value above it must be ignored.
     scheduler.set_expected_num_scheduled_tokens(request_id, 13);
@@ -3573,13 +3767,14 @@ TEST(TestScheduler, clear_expected_num_scheduled_tokens_restores_default_schedul
 
     std::vector<int64_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
     const uint64_t request_id = 44;
-    SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(
-        request_id,
-        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
-        utils::get_greedy_config());
+    SequenceGroup::Ptr sequence_group =
+        std::make_shared<SequenceGroup>(request_id,
+                                        ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                        utils::get_greedy_config());
     std::vector<SequenceGroup::Ptr> requests = {sequence_group};
 
-    ContinuousBatchingScheduler scheduler = ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+    ContinuousBatchingScheduler scheduler =
+        ContinuousBatchingScheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
 
     scheduler.set_expected_num_scheduled_tokens(request_id, 5);
     auto out1 = scheduler.schedule(requests);
@@ -3728,9 +3923,12 @@ void start_validation_windows(ContinuousBatchingScheduler& scheduler,
                               size_t num_sequences = 1) {
     for (;;) {
         std::vector<SequenceGroup::Ptr> prompts;
-        std::copy_if(requests.begin(), requests.end(), std::back_inserter(prompts), [](const SequenceGroup::Ptr& request) {
-            return request->get_num_processed_tokens() < request->get_prompt_len();
-        });
+        std::copy_if(requests.begin(),
+                     requests.end(),
+                     std::back_inserter(prompts),
+                     [](const SequenceGroup::Ptr& request) {
+                         return request->get_num_processed_tokens() < request->get_prompt_len();
+                     });
         if (prompts.empty()) {
             break;
         }
@@ -3827,7 +4025,8 @@ TEST_P(ValidationWindowBudgetSchedulerTest, validation_windows_of_all_sequences_
     scheduler_config.max_num_seqs = 4;
 
     ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
-    std::vector<SequenceGroup::Ptr> requests = {make_validating_request(0, get_validation_sampling_config(num_sequences))};
+    std::vector<SequenceGroup::Ptr> requests = {
+        make_validating_request(0, get_validation_sampling_config(num_sequences))};
     start_validation_windows(scheduler, requests, num_candidates, num_sequences);
 
     const auto out = scheduler.schedule(requests);
@@ -3850,7 +4049,8 @@ TEST_P(ValidationWindowBudgetSchedulerTest, validation_windows_larger_than_the_t
     scheduler_config.max_num_seqs = 4;
 
     ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
-    std::vector<SequenceGroup::Ptr> requests = {make_validating_request(0, get_validation_sampling_config(num_sequences))};
+    std::vector<SequenceGroup::Ptr> requests = {
+        make_validating_request(0, get_validation_sampling_config(num_sequences))};
     start_validation_windows(scheduler, requests, num_candidates, num_sequences);
 
     EXPECT_THROW(std::ignore = scheduler.schedule(requests), ov::Exception);
