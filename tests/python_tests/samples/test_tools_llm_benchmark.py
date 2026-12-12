@@ -1684,6 +1684,20 @@ class TestBenchmarkLLM:
             parse_dataset_columns(dataset_columns)
 
     @pytest.mark.samples
+    def test_python_tool_llm_benchmark_output_file_nested_dir_and_utf8(self, monkeypatch, tmp_path):
+        monkeypatch.syspath_prepend(str(SAMPLES_PY_DIR / "llm_bench"))
+        from llm_bench_utils.output_file import get_file_path, save_text_to_file
+
+        nested_dir = tmp_path / "nested" / "run1"
+        text = "Hello — world 中文"
+        save_text_to_file(text, "out.txt", {"output_dir": str(nested_dir)})
+
+        out_file = nested_dir / "out.txt"
+        assert out_file.read_text(encoding="utf-8") == text
+        assert get_file_path(str(nested_dir), "second.txt") == os.path.join(str(nested_dir), "second.txt")
+        assert get_file_path(None, "local.txt") == os.path.join(".", "local.txt")
+
+    @pytest.mark.samples
     @pytest.mark.parametrize("download_test_content", ["cat.png"], indirect=True)
     @pytest.mark.parametrize(
         "convert_model, sample_args",
