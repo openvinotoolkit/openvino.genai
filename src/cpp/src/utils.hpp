@@ -161,6 +161,16 @@ bool is_property_enabled(const ov::AnyMap& config, const std::string& name);
 // Returns true when NPUW is enabled via NPU_USE_NPUW.
 bool is_npuw_enabled(const ov::AnyMap& config);
 
+// True when the language model on NPU requests the NPUW PA front-end with NPUW_PA=YES, which runs under
+// continuous batching. Explicit PA requests on NPU without NPUW_PA are rejected instead of ignored.
+bool use_npuw_pa(const std::string& device,
+                 const ov::AnyMap& user_properties,
+                 const ov::AnyMap& properties,
+                 const std::string& attention_backend);
+
+// Runs the models compiled on AUTO on the CPU. With the language model on NPU, the VLM embedding models use it.
+void npu_auto_default_properties(ov::AnyMap& device_properties);
+
 ov::genai::TokenizedInputs subtract_chat_tokenized_inputs(const ov::genai::TokenizedInputs& minuend, const ov::genai::TokenizedInputs& subtrahend);
 
 void apply_slice_before_matmul_transformation(std::shared_ptr<ov::Model> model);

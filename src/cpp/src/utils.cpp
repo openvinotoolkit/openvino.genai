@@ -12,6 +12,7 @@
 #include <memory>
 #include <regex>
 
+#include "openvino/runtime/auto/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -301,6 +302,47 @@ bool is_property_enabled(const ov::AnyMap& config, const std::string& name) {
 
 bool is_npuw_enabled(const ov::AnyMap& config) {
     return is_property_enabled(config, "NPU_USE_NPUW");
+}
+
+// With the main model on NPU, NPUW_PA=YES selects the NPU PA front-end, which runs under continuous batching.
+// It is read from the language model's compile properties, the ones continuous batching compiles with.
+// Without it the NPU runs the stateful pipeline, so explicit PA requests are rejected instead of ignored.
+bool use_npuw_pa(const std::string& device,
+                 const ov::AnyMap& user_properties,
+                 const ov::AnyMap& properties,
+                 const std::string& attention_backend) {
+    if (device != "NPU") {
+        return false;
+    }
+    const auto model_properties = get_model_properties(properties, "language_model", device);
+    if (!is_property_enabled(model_properties, "NPUW_PA")) {
+        const bool pa_backend_requested =
+            user_properties.count("ATTENTION_BACKEND") > 0 && attention_backend == PA_BACKEND;
+        OPENVINO_ASSERT(!pa_backend_requested,
+                        "ATTENTION_BACKEND=PA on NPU needs NPUW_PA=YES. Set NPUW_PA=YES, or remove ATTENTION_BACKEND "
+                        "to use the stateful NPU pipeline.");
+        OPENVINO_ASSERT(user_properties.count(ov::genai::scheduler_config.name()) == 0,
+                        "A scheduler config on NPU needs NPUW_PA=YES. Set NPUW_PA=YES, or remove the scheduler "
+                        "config to use the stateful NPU pipeline.");
+        return false;
+    }
+    OPENVINO_ASSERT(properties.count(DRAFT_MODEL_ARG_NAME) == 0,
+                    "NPUW_PA=YES does not support speculative decoding. Remove the draft model or NPUW_PA.");
+    OPENVINO_ASSERT(model_properties.count("NPU_USE_NPUW") == 0 || is_npuw_enabled(model_properties),
+                    "NPUW_PA=YES runs on NPUW, but NPU_USE_NPUW is NO. Remove NPU_USE_NPUW or NPUW_PA.");
+    OPENVINO_ASSERT(attention_backend == PA_BACKEND,
+                    "NPUW_PA=YES needs ATTENTION_BACKEND=PA, but ATTENTION_BACKEND is '",
+                    attention_backend,
+                    "'. Remove ATTENTION_BACKEND or set it to PA.");
+    return true;
+}
+
+void npu_auto_default_properties(ov::AnyMap& device_properties) {
+    auto auto_properties = pop_or_default<ov::AnyMap>(device_properties, "AUTO", {});
+    auto_properties.insert(ov::device::priorities("CPU"));
+    auto_properties.insert(ov::intel_auto::enable_startup_fallback(false));
+
+    device_properties["AUTO"] = auto_properties;
 }
 
 ov::genai::TokenizedInputs subtract_chat_tokenized_inputs(const ov::genai::TokenizedInputs& minuend, const ov::genai::TokenizedInputs& subtrahend) {

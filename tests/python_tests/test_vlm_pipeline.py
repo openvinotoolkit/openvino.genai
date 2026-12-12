@@ -1831,6 +1831,55 @@ def test_vlm_npu_auto_config(cat_tensor):
     ov_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=generation_config)
 
 
+# The NPU PA front-end on CPU. NPUW_PA routes VLMPipeline on NPU to the continuous batching pipeline, whose
+# PA model the front-end runs, and reaches the language model only. NPU_USE_NPUW defaults to YES there.
+NPUW_PA_DEVICE_CONFIG: dict = {"NPUW_DEVICES": "CPU", "NPUW_F16IC": "NO"}
+
+
+@pytest.mark.skipif(**should_skip_npuw_tests())
+@pytest.mark.parametrize(
+    "npuw_pa_config",
+    [
+        pytest.param({"NPUW_PA": "YES", "DEVICE_PROPERTIES": {"NPU": NPUW_PA_DEVICE_CONFIG}}, id="top_level"),
+        pytest.param({"DEVICE_PROPERTIES": {"NPU": NPUW_PA_DEVICE_CONFIG | {"NPUW_PA": "YES"}}}, id="device_properties"),
+        pytest.param(
+            {"MODEL_PROPERTIES": {"language_model": NPUW_PA_DEVICE_CONFIG | {"NPUW_PA": "YES"}}}, id="model_properties"
+        ),
+    ],
+)
+def test_vlm_npuw_pa_runs_through_continuous_batching(npuw_pa_config: dict, cat_tensor: openvino.Tensor):
+    models_path = _get_ov_model(NPU_SUPPORTED_MODELS[0])
+    # Only the continuous batching route takes a scheduler config on NPU.
+    npu_pipe = VLMPipeline(models_path, "NPU", config=npuw_pa_config | {"scheduler_config": SchedulerConfig()})
+    cpu_pipe = VLMPipeline(models_path, "CPU")
+
+    npu_config = _setup_generation_config(npu_pipe, max_new_tokens=8, do_sample=False)
+    cpu_config = _setup_generation_config(cpu_pipe, max_new_tokens=8, do_sample=False)
+    npu_out = npu_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=npu_config)
+    cpu_out = cpu_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=cpu_config)
+
+    assert npu_out.texts == cpu_out.texts
+
+
+@pytest.mark.skipif(**should_skip_npuw_tests())
+@pytest.mark.parametrize(
+    "properties, message",
+    [
+        pytest.param({"ATTENTION_BACKEND": "PA"}, "ATTENTION_BACKEND=PA on NPU needs NPUW_PA=YES", id="pa_backend"),
+        pytest.param(
+            {"scheduler_config": SchedulerConfig()}, "scheduler config on NPU needs NPUW_PA=YES", id="scheduler_config"
+        ),
+        pytest.param(
+            {"NPUW_PA": "YES", "ATTENTION_BACKEND": "SDPA"}, "NPUW_PA=YES needs ATTENTION_BACKEND=PA", id="sdpa_backend"
+        ),
+    ],
+)
+def test_vlm_npuw_pa_rejects_conflicting_properties(properties: dict, message: str):
+    models_path = _get_ov_model(NPU_SUPPORTED_MODELS[0])
+    with pytest.raises(RuntimeError, match=message):
+        VLMPipeline(models_path, "NPU", config=DEFAULT_NPUW_PROPERTIES | properties)
+
+
 @parametrize_one_model_npu
 @pytest.mark.skipif(**should_skip_npuw_tests())
 def test_vlm_npu_multiple_images(
