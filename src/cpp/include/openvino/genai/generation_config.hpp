@@ -680,7 +680,7 @@ struct OPENVINO_GENAI_EXPORTS ReasoningConfig {
  *        unchanged, and with the same OmniTalkerSpeechConfig::rng_seed so is the waveform, unless the
  *        thinker generates an <|im_start|> token.
  *        Interaction with stop_strings: a token reaches the talker only once no stop string can
- *        remove it, which delays speech by the token length of the longest stop string.
+ *        remove it, which delays speech by as many tokens as the longest stop string has bytes.
  *        Has no effect on LFM3-Omni: it has no talker and decodes speech together with the text.
  */
 class OPENVINO_GENAI_EXPORTS GenerationConfig {

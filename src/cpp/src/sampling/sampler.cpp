@@ -129,6 +129,17 @@ struct MatchStopStringResult {
     bool is_matched = false;
 };
 
+// A stop string can take more tokens in the generated text than when encoded alone, for example when the model merges
+// its first character with a preceding space. Every token that overlaps a stop string holds at least one of its bytes,
+// so as many tokens as the longest stop string has bytes always cover it.
+size_t stop_string_window(const std::pair<size_t, std::set<std::string>>& stop_strings) {
+    size_t window = stop_strings.first;
+    for (const auto& stop_string : stop_strings.second) {
+        window = std::max(window, stop_string.size());
+    }
+    return window;
+}
+
 // Return number of last tokens that match one of the stop_strings. If there's no match 0 is returned.
 MatchStopStringResult match_stop_string(Tokenizer& tokenizer,
                       const TokenIds& generated_tokens,
@@ -139,7 +150,7 @@ MatchStopStringResult match_stop_string(Tokenizer& tokenizer,
     if (generated_tokens.size() >= stop_strings.first) {
         // draft_generated_tokens is to handle case with >= 1 generated tokens per step. It counts the validated
         // candidates, so after a rejection it can exceed the number of generated tokens.
-        const size_t window = draft_generated_tokens + stop_strings.first;
+        const size_t window = draft_generated_tokens + stop_string_window(stop_strings);
         const size_t offset = generated_tokens.size() > window ? generated_tokens.size() - window : 0;
         TokenIds buffer(generated_tokens.begin() + offset, generated_tokens.end());
         std::string decoded_buffer = tokenizer.decode(buffer);
@@ -1898,7 +1909,7 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
         if (!sampling_params.stop_strings.empty() && ctx.stop_strings.second.empty()) {
             OPENVINO_ASSERT(m_tokenizer.m_pimpl != nullptr, "Stop strings require a valid tokenizer");
             ctx.stop_strings = process_stop_strings(sampling_params.stop_strings, m_tokenizer);
-            sequence_group->set_stream_window_size(ctx.stop_strings.first);
+            sequence_group->set_stream_window_size(stop_string_window(ctx.stop_strings));
         }
         const void * sequence_group_logits_data = logits_data + vocab_size * currently_processed_tokens;
         ov::Tensor sequence_group_logits(ov::element::f32, ov::Shape{num_running_sequences, output_seq_len, vocab_size}, (void *)sequence_group_logits_data);
