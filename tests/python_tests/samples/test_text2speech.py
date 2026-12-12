@@ -21,6 +21,10 @@ from utils.kokoro_test_assets import prepare_tiny_kokoro_model_path
 from utils.kokoro_test_assets import prepare_tiny_kokoro_ov_path
 
 rng = np.random.default_rng(34231)
+SKIP_KOKORO_ON_MACOS = pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="CVS-201390: Kokoro TTS produces all NaN on MacOS",
+)
 
 
 def compare_speech_audio(cpp_output: Path, python_output: Path, c_output: Path, sample_rate: int, deterministic: bool):
@@ -160,6 +164,7 @@ class TestTextToSpeechSample:
             "JS sample text2speech must be successfully completed"
         )
 
+    @SKIP_KOKORO_ON_MACOS
     @pytest.mark.speech_generation
     @pytest.mark.samples
     @pytest.mark.parametrize("input_prompt", ["Hello, and welcome to speech generation using OpenVINO GenAI."])
@@ -219,6 +224,7 @@ class TestTextToSpeechSample:
             "Python Kokoro text2speech sample must be successfully completed"
         )
 
+    @SKIP_KOKORO_ON_MACOS
     @pytest.mark.speech_generation
     @pytest.mark.samples
     def test_c_batch_text_to_speech_kokoro(
@@ -254,6 +260,7 @@ class TestTextToSpeechSample:
             waveforms.append(audio)
         assert waveforms[0].shape != waveforms[1].shape or not np.array_equal(*waveforms)
 
+    @SKIP_KOKORO_ON_MACOS
     @pytest.mark.speech_generation
     @pytest.mark.samples
     def test_sample_kokoro_phonemize_fallback(
