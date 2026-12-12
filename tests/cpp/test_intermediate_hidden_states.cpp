@@ -113,6 +113,50 @@ TEST(HiddenStateCache, WriteToReturnedRowDoesNotChangeStoredRow) {
     EXPECT_EQ(first_values(cache.get_prefix({1})), (std::vector<float>{10.f, 11.f}));
 }
 
+TEST(HiddenStateCache, GetPrefixKeepsRowTypeAndShape) {
+    auto cache = make_cache();
+    cache.put(1, make_block(10.f));
+
+    const auto rows = cache.get_prefix({1});
+
+    ASSERT_EQ(rows.size(), kBlockSize);
+    for (size_t i = 0; i < kBlockSize; ++i) {
+        EXPECT_EQ(rows[i].get_element_type(), ov::element::f32);
+        EXPECT_EQ(rows[i].get_shape(), (ov::Shape{1, kHiddenSize}));
+        const float* data = rows[i].data<const float>();
+        EXPECT_TRUE(std::all_of(data, data + kHiddenSize, [&](float v) {
+            return v == 10.f + static_cast<float>(i);
+        }));
+    }
+}
+
+TEST(HiddenStateCache, PutCopiesNonContiguousRows) {
+    // Each row is a column ROI of a [hidden, block] tensor, so its elements are not contiguous in memory.
+    ov::Tensor wide(ov::element::f32, {kHiddenSize, kBlockSize});
+    for (size_t h = 0; h < kHiddenSize; ++h) {
+        for (size_t r = 0; r < kBlockSize; ++r) {
+            wide.data<float>()[h * kBlockSize + r] = 10.f + static_cast<float>(r);
+        }
+    }
+    std::vector<ov::Tensor> rows;
+    for (size_t r = 0; r < kBlockSize; ++r) {
+        rows.emplace_back(wide, ov::Coordinate{0, r}, ov::Coordinate{kHiddenSize, r + 1});
+    }
+    ASSERT_FALSE(rows[0].is_continuous());
+    auto cache = make_cache();
+
+    cache.put(1, rows);
+
+    const auto restored = cache.get_prefix({1});
+    ASSERT_EQ(restored.size(), kBlockSize);
+    for (size_t r = 0; r < kBlockSize; ++r) {
+        const float* data = restored[r].data<const float>();
+        EXPECT_TRUE(std::all_of(data, data + kHiddenSize, [&](float v) {
+            return v == 10.f + static_cast<float>(r);
+        }));
+    }
+}
+
 TEST(HiddenStateCache, BlockLargerThanCapacityIsNotStored) {
     auto cache = make_cache(kBlockSize - 1);
 

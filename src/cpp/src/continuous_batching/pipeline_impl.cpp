@@ -1,6 +1,9 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#ifdef __linux__
+#    include <malloc.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <optional>
@@ -1366,6 +1369,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_requests() {
+    bool freed_any = false;
     std::vector<SequenceGroup::Ptr>::iterator requests_iterator = m_requests.begin();
     while (requests_iterator != m_requests.end()) {
         const auto& request = *requests_iterator;
@@ -1390,10 +1394,19 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
             }
             m_sampler->clear_request_info(request->get_request_id());
             requests_iterator = m_requests.erase(requests_iterator);
+            freed_any = true;
         } else {
             requests_iterator++;
         }
     }
+#ifdef __GLIBC__
+    // A request leaves many per-token allocations (embeddings, position ids, hidden states) in the arenas of the
+    // threads that served it. glibc keeps those pages, so a long-running server grows by GBs. Give them back once
+    // the pipeline is idle, where the cost of trimming does not delay a step.
+    if (freed_any && m_requests.empty()) {
+        malloc_trim(0);
+    }
+#endif
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_commit_perf_metrics(const SequenceGroup::Ptr& request) {

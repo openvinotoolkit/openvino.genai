@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <list>
 #include <mutex>
@@ -49,17 +50,16 @@ public:
         if (hidden_states.size() > capacity) {
             return;
         }
-        std::vector<ov::Tensor> copies;
-        copies.reserve(hidden_states.size());
-        for (const ov::Tensor& hidden_state : hidden_states) {
-            copies.push_back(copy_tensor(hidden_state));
-        }
+        // One contiguous tensor per block instead of a tensor per token: a block is large enough for malloc to
+        // mmap it, so eviction returns the memory to the OS instead of leaving per-token holes in glibc arenas.
+        Entry entry = pack(hidden_states);
         m_lru.push_front(hash);
-        m_entries.emplace(hash, Entry{std::move(copies), m_lru.begin()});
+        entry.lru_it = m_lru.begin();
+        m_entries.emplace(hash, std::move(entry));
         m_used_tokens += hidden_states.size();
         while (m_used_tokens > capacity) {
             const auto victim = m_entries.find(m_lru.back());
-            m_used_tokens -= victim->second.hidden_states.size();
+            m_used_tokens -= victim->second.num_tokens;
             m_entries.erase(victim);
             m_lru.pop_back();
         }
@@ -76,9 +76,7 @@ public:
                 break;
             }
             m_lru.splice(m_lru.begin(), m_lru, it->second.lru_it);
-            for (const ov::Tensor& hidden_state : it->second.hidden_states) {
-                hidden_states.push_back(copy_tensor(hidden_state));
-            }
+            unpack(it->second, hidden_states);
         }
         return hidden_states;
     }
@@ -91,16 +89,53 @@ public:
 private:
     // Hidden states reach callers through public results, so a write there must not change what later
     // requests replay.
-    static ov::Tensor copy_tensor(const ov::Tensor& tensor) {
-        ov::Tensor copy(tensor.get_element_type(), tensor.get_shape());
-        tensor.copy_to(copy);
-        return copy;
+    struct Entry {
+        ov::Tensor block;  ///< [num_tokens * token_size] bytes: the tokens' hidden states back to back.
+        std::list<uint64_t>::iterator lru_it;
+        size_t num_tokens = 0;
+        ov::element::Type token_type;
+        ov::Shape token_shape;
+    };
+
+    static Entry pack(const std::vector<ov::Tensor>& hidden_states) {
+        Entry entry;
+        entry.num_tokens = hidden_states.size();
+        if (hidden_states.empty()) {
+            return entry;
+        }
+        entry.token_type = hidden_states.front().get_element_type();
+        entry.token_shape = hidden_states.front().get_shape();
+        const size_t token_bytes = hidden_states.front().get_byte_size();
+        entry.block = ov::Tensor(ov::element::u8, ov::Shape{hidden_states.size() * token_bytes});
+        auto* dst = static_cast<uint8_t*>(entry.block.data());
+        for (const ov::Tensor& hidden_state : hidden_states) {
+            OPENVINO_ASSERT(
+                hidden_state.get_element_type() == entry.token_type && hidden_state.get_shape() == entry.token_shape,
+                "HiddenStateCache: hidden states of one block differ in type or shape");
+            if (hidden_state.is_continuous()) {
+                std::memcpy(dst, hidden_state.data(), token_bytes);
+            } else {
+                ov::Tensor tmp(entry.token_type, entry.token_shape, dst);
+                hidden_state.copy_to(tmp);
+            }
+            dst += token_bytes;
+        }
+        return entry;
     }
 
-    struct Entry {
-        std::vector<ov::Tensor> hidden_states;
-        std::list<uint64_t>::iterator lru_it;
-    };
+    // Hands out copies: callers may write to them.
+    static void unpack(const Entry& entry, std::vector<ov::Tensor>& out) {
+        if (entry.num_tokens == 0) {
+            return;
+        }
+        const size_t token_bytes = entry.block.get_byte_size() / entry.num_tokens;
+        const auto* src = static_cast<const uint8_t*>(entry.block.data());
+        for (size_t i = 0; i < entry.num_tokens; ++i) {
+            ov::Tensor copy(entry.token_type, entry.token_shape);
+            std::memcpy(copy.data(), src + i * token_bytes, token_bytes);
+            out.push_back(std::move(copy));
+        }
+    }
 
     const std::function<size_t()> m_capacity_tokens;
     size_t m_used_tokens = 0;
