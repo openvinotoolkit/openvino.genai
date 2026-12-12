@@ -220,6 +220,45 @@ Similar to [text generation](/docs/use-cases/text-generation/#use-different-gene
   </LanguageTabs>
 </BasicGenerationConfiguration>
 
+### LFM3-VL Vision Encoder on NPU {#lfm3-vl-npu-vision}
+
+`VLMPipeline` on NPU runs the vision encoder on CPU by default. To run the LFM3-VL vision encoder on NPU, set
+`MULTI_DEVICE_PRIORITIES` to `NPU` for the `vision_embeddings` model:
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = openvino_genai.VLMPipeline(
+            models_path,
+            "NPU",
+            CACHE_DIR="vlm_cache",
+            MODEL_PROPERTIES={"vision_embeddings": {"MULTI_DEVICE_PRIORITIES": "NPU"}},
+        )
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::AnyMap vision_properties{{"MULTI_DEVICE_PRIORITIES", "NPU"}};
+        ov::AnyMap properties{{"CACHE_DIR", "vlm_cache"},
+                              {"MODEL_PROPERTIES", ov::AnyMap{{"vision_embeddings", vision_properties}}}};
+        ov::genai::VLMPipeline pipe(models_path, "NPU", properties);
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+NPU compiles only static shapes, so the vision encoder is compiled for fixed patch grids of 16x16 pixel patches.
+The default is one 64x64 grid (1024x1024 pixels). Each image keeps its own size and aspect ratio and is padded into the
+smallest grid that holds it; the padding does not change the image tokens. An image larger than every grid is resized
+down to fit, so it gets fewer tokens than on CPU or GPU.
+
+- `STATIC_VISION_GRIDS` in the `vision_embeddings` properties sets the grids as patch counts, for example
+  `"32x32,64x64,86x48"`. Sides must be even, and a grid can have at most 8192 patches on NPU. Small images run faster
+  on a smaller grid; an 86x48 grid keeps a 750x1334 phone screenshot at its own size.
+- Each grid is compiled when the pipeline is created, which takes minutes per grid. Set `CACHE_DIR` so that later runs
+  load the compiled grids from the cache.
+- LFM3-Omni uses the same vision encoder, so the same settings apply to it, but this path has not been run on NPU with
+  LFM3-Omni.
+
 ### Video Metadata and Sampling
 
 When a video is provided as an input, video metadata can be passed along with the video to control the sampling of video frames.
