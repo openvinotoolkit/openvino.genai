@@ -303,6 +303,44 @@ wwb --target-model ltx-video-model --gt-data video_gen_test/gt.csv --model-type 
 wwb --target-model ltx-video-model --gt-data video_gen_test/gt.csv --model-type text-to-video --genai --output ltx_video_genai
 ```
 
+#### LTX-2.5 models
+
+An LTX-2.5 pipeline, such as `Lightricks/LTX-2.5-Diffusers` or its OpenVINO export, is recognized by its transformer
+config (`use_keyframes_abs_pos_embedding`) and evaluated in its own way, with no extra options:
+
+- Its transformer is distilled, so it is sampled with the fixed sigma schedule it was distilled for
+  (diffusers' `DISTILLED_SIGMA_VALUES`) and with CFG, STG and modality guidance off for video and audio.
+  `--num-inference-steps` is ignored. This works with Diffusers (`--hf`) and Optimum Intel models, not with `--genai`,
+  whose pipeline takes no sigma schedule.
+- The prompts come from `whowhatbench/prompts/text_to_video_ltx2_5_prompts.json`. These are the default prompts, each
+  with its `width`, `height` and `num_frames`: 1024x512 and 129 frames. ViViT's views tile those videos without
+  overlap (see below). `--video-frames-num` still sets one frame count for every prompt.
+
+```sh
+optimum-cli export openvino -m Lightricks/LTX-2.5-Diffusers ltx25-model
+wwb --base-model Lightricks/LTX-2.5-Diffusers --gt-data ltx25_test/gt.csv --model-type text-to-video --hf --torch-dtype bf16
+wwb --target-model ltx25-model --gt-data ltx25_test/gt.csv --model-type text-to-video --output ltx25_optimum
+```
+
+The target run must use the same `--video-frames-num` and `--seed` as the reference run. Videos of different sizes
+cannot be compared. When the frame counts differ, only the common frames are compared and a warning is printed.
+
+#### Video similarity metrics
+
+`similarity` is the cosine similarity of the ViViT embeddings of the target and the base video of each prompt. SSIM,
+LPIPS and tLPIPS (LPIPS of frame differences, i.e. motion) are reported per video next to it. All four use every frame
+of the videos. SSIM, LPIPS and tLPIPS use the frames at full size.
+
+ViViT takes 32 frames of 224x224. Each video is split into the fewest 32-frame clips that cover all frames, and the
+fewest 224x224 crops that cover the whole frame once its shorter side is resized to 224. The cosine similarity is
+averaged over those views. Clips and crops are spread evenly, so neighbours overlap when the frame count or the
+resized longer side is not a multiple of 32 or 224. A single leftover last frame is dropped rather than given a clip of
+its own: LTX videos have 8k + 1 frames, and 32m + 1 frames give m clips before the last frame. The views tile a video
+without overlap at an aspect ratio of 1:1, 2:1 or 3:1 and with 32m or 32m + 1 frames. A 1024x512 video of 129 frames
+(the LTX-2.5 prompts) gives 4 clips x 2 crops without overlap. A 960x544 video of 121 frames also gives 4 clips x 2
+crops, but they share 7 frames and 53 of the 395 columns. Videos of fewer than 32 frames are stretched to 32 for ViViT
+by repeating frames.
+
 ### Compare Text-to-video models with LoRA (LTX-Video)
 
 Community LoRA adapters for LTX-Video are available on [HuggingFace](https://huggingface.co/models?other=base_model:adapter:Lightricks/LTX-Video).
