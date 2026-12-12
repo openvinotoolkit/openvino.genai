@@ -1159,6 +1159,31 @@ def test_npu_fallback(emb_model, dataset_documents, config, dataset_embeddings_g
     validate_embedding_results(refs_to_validate, result)
 
 
+@pytest.mark.parametrize("emb_model", ["mixedbread-ai/mxbai-embed-xsmall-v1"], indirect=True)
+@pytest.mark.parametrize(
+    "config",
+    [
+        TextEmbeddingPipeline.Config(),
+        TextEmbeddingPipeline.Config(pooling_type=TextEmbeddingPipeline.PoolingType.MEAN),
+        TextEmbeddingPipeline.Config(pooling_type=TextEmbeddingPipeline.PoolingType.LAST_TOKEN),
+    ],
+)
+@pytest.mark.skipif(**should_skip_npuw_tests())
+def test_npu_dynamic_shape_multiple_documents(emb_model, dataset_documents, config):
+    # Without batch_size the NPU model stays dynamic and is post-processed on CPU.
+    # Several documents of different lengths must give the same embeddings as on CPU.
+    models_path = emb_model.models_path
+    assert len(dataset_documents) > 1
+
+    refs = run_text_embedding_genai(models_path, dataset_documents, config, "embed_documents")
+
+    pipeline = TextEmbeddingPipeline(models_path, "NPU", config, **NPUW_CPU_PROPERTIES)
+    result = pipeline.embed_documents(dataset_documents)
+
+    assert len(result) == len(dataset_documents)
+    validate_embedding_results(refs, result)
+
+
 @pytest.mark.parametrize("rerank_model", [RERANK_TEST_MODELS[0]], indirect=True)
 def test_rerank_constructors(rerank_model):
     models_path = rerank_model.models_path

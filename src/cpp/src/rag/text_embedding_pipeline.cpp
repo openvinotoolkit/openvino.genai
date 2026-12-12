@@ -176,29 +176,38 @@ private:
         }
 
         const auto input_shape = input.get_shape();
+        const size_t batch_size = input_shape[0];
         const size_t sequence_length = input_shape[1];
-        const size_t original_mask_size = m_attention_mask.get_size();
-        OPENVINO_ASSERT(sequence_length >= original_mask_size,
+        const auto mask_shape = m_attention_mask.get_shape();
+        OPENVINO_ASSERT(mask_shape.size() == 2 && mask_shape[0] == batch_size,
+                        "Attention mask batch mismatch: expected ",
+                        batch_size,
+                        " rows, but got shape ",
+                        mask_shape);
+        const size_t original_sequence_length = mask_shape[1];
+        OPENVINO_ASSERT(sequence_length >= original_sequence_length,
                         "Attention mask size mismatch: expected at least ",
-                        original_mask_size,
+                        original_sequence_length,
                         " elements, but got ",
                         sequence_length);
 
         // Create attention mask tensor matching the embedding output shape
-        ov::Tensor attention_mask_tensor{ov::element::i64, {1, sequence_length}};
-
-        // Copy original attention mask
-        std::copy_n(m_attention_mask.data<int64_t>(), original_mask_size, attention_mask_tensor.data<int64_t>());
+        ov::Tensor attention_mask_tensor{ov::element::i64, {batch_size, sequence_length}};
+        int64_t* attention_mask_data = attention_mask_tensor.data<int64_t>();
 
         // When prefill-chunk is enabled, the input sequence length is aligned to the chunk size.
         // For example, if the input sequence length is 3800 and the chunk size is 1024, the input
-        // sequence length will be reset to 4096. In this case, the attention_mask_tensor size is 4096,
-        // which is greater than the original m_attention_mask size of 3800. We need to zero-fill
-        // the remaining elements in the attention_mask_tensor to ensure correct masking behavior.
-        if (sequence_length > original_mask_size) {
-            std::fill_n(attention_mask_tensor.data<int64_t>() + original_mask_size,
-                        sequence_length - original_mask_size,
-                        0);
+        // sequence length will be reset to 4096. In this case, each row of attention_mask_tensor has
+        // 4096 elements, which is more than the original 3800. The remaining elements of every row
+        // are zero-filled to ensure correct masking behavior.
+        std::fill_n(attention_mask_data, attention_mask_tensor.get_size(), 0);
+
+        // Copy original attention mask row by row
+        const int64_t* original_mask_data = m_attention_mask.data<const int64_t>();
+        for (size_t batch = 0; batch < batch_size; ++batch) {
+            std::copy_n(original_mask_data + batch * original_sequence_length,
+                        original_sequence_length,
+                        attention_mask_data + batch * sequence_length);
         }
 
         // Run post-processing inference
