@@ -90,6 +90,11 @@ export type TextEmbeddingConfig = {
   pooling_type?: PoolingType;
   /** If 'true', L2 normalization is applied to embeddings */
   normalize?: boolean;
+  /**
+   * Number of leading embedding dimensions to keep (Matryoshka truncation).
+   * Applied after pooling and before normalization. Should not exceed the model hidden size.
+   */
+  matryoshka_size?: number;
   /** Instruction to use for embedding a query */
   query_instruction?: string;
   /** Instruction to use for embedding a document */

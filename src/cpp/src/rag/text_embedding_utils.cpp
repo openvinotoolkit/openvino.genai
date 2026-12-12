@@ -70,9 +70,9 @@ std::shared_ptr<op::Op> get_mean_pooling_op(const ov::Output<ov::Node>& last_hid
     return std::make_shared<op::v1::Divide>(sum_hidden_state, max_expanded_mask);
 }
 
-std::shared_ptr<ov::Node> create_post_ops(const ov::Output<ov::Node>& input,
-                                          const ov::Output<ov::Node>& attention_mask,
-                                          const TextEmbeddingPipeline::Config& config) {
+std::shared_ptr<ov::Node> create_pooling_op(const ov::Output<ov::Node>& input,
+                                            const ov::Output<ov::Node>& attention_mask,
+                                            const TextEmbeddingPipeline::Config& config) {
     if (config.pooling_type == TextEmbeddingPipeline::PoolingType::CLS) {
         return get_cls_pooling_op(input);
     } else if (config.pooling_type == TextEmbeddingPipeline::PoolingType::MEAN) {
@@ -94,6 +94,52 @@ std::shared_ptr<op::Op> create_normalize_ops(const ov::Output<ov::Node>& input,
     return std::dynamic_pointer_cast<op::Op>(input.get_node_shared_ptr());
 }
 
+/**
+ * Matryoshka truncation keeps the first matryoshka_size elements of the hidden_size dimension
+ * [batch_size, hidden_size] -> [batch_size, matryoshka_size]
+ * [10, 768] -> [10, 256]
+ */
+std::shared_ptr<op::Op> get_matryoshka_slice_op(const ov::Output<ov::Node>& pooled_node, size_t matryoshka_size) {
+    auto start = std::make_shared<op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0});
+    auto stop = std::make_shared<op::v0::Constant>(ov::element::i64,
+                                                   ov::Shape{1},
+                                                   std::vector<int64_t>{static_cast<int64_t>(matryoshka_size)});
+    auto step = std::make_shared<op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+    auto axis = std::make_shared<op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+
+    return std::make_shared<op::v8::Slice>(pooled_node, start, stop, step, axis);
+}
+
+void validate_matryoshka_size(const ov::PartialShape& hidden_state_shape, const TextEmbeddingPipeline::Config& config) {
+    if (!config.matryoshka_size.has_value() || hidden_state_shape.rank().is_dynamic()) {
+        return;
+    }
+    const auto& hidden_size = hidden_state_shape[hidden_state_shape.size() - 1];
+    if (hidden_size.is_static()) {
+        OPENVINO_ASSERT(*config.matryoshka_size <= static_cast<size_t>(hidden_size.get_length()),
+                        "matryoshka_size (",
+                        *config.matryoshka_size,
+                        ") should not exceed the model hidden size (",
+                        hidden_size.get_length(),
+                        ")");
+    }
+}
+
+/**
+ * Pooling, then Matryoshka truncation if config.matryoshka_size is set.
+ * [batch_size, seq_len, hidden_size] -> [batch_size, hidden_size or matryoshka_size]
+ */
+std::shared_ptr<ov::Node> create_post_ops(const ov::Output<ov::Node>& input,
+                                          const ov::Output<ov::Node>& attention_mask,
+                                          const TextEmbeddingPipeline::Config& config) {
+    auto pooled = create_pooling_op(input, attention_mask, config);
+    if (!config.matryoshka_size.has_value()) {
+        return pooled;
+    }
+    validate_matryoshka_size(input.get_partial_shape(), config);
+    return get_matryoshka_slice_op(pooled, *config.matryoshka_size);
+}
+
 }  // namespace
 
 namespace ov {
@@ -108,6 +154,7 @@ static const std::vector<std::string>& get_config_properties_names() {
         batch_size.name(),
         pooling_type.name(),
         normalize.name(),
+        matryoshka_size.name(),
         embed_instruction.name(),
         query_instruction.name(),
         padding_side.name(),

@@ -6405,6 +6405,9 @@ class TextEmbeddingPipeline:
                 Pooling strategy applied to the model output tensor. Defaults to PoolingType.CLS.
             normalize (bool, optional):
                 If True, L2 normalization is applied to embeddings. Defaults to True.
+            matryoshka_size (int, optional):
+                Number of leading embedding dimensions to keep (Matryoshka truncation).
+                Applied after pooling and before normalization. Should not exceed the model hidden size.
             query_instruction (str, optional):
                 Instruction to use for embedding a query.
             embed_instruction (str, optional):
@@ -6433,6 +6436,12 @@ class TextEmbeddingPipeline:
             ...
         @batch_size.setter
         def batch_size(self, arg0: typing.SupportsInt | None) -> None:
+            ...
+        @property
+        def matryoshka_size(self) -> int | None:
+            ...
+        @matryoshka_size.setter
+        def matryoshka_size(self, arg0: typing.SupportsInt | None) -> None:
             ...
         @property
         def max_length(self) -> int | None:
