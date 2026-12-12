@@ -69,18 +69,27 @@ void SpeechGenerationConfig::update_generation_config(const ov::AnyMap& config_m
 }
 
 void SpeechGenerationConfig::validate() const {
-    OPENVINO_ASSERT(speed > 0.0f, "speed must be positive");
-    OPENVINO_ASSERT(minlenratio >= 0.0f, "minlenratio must be non-negative");
-    OPENVINO_ASSERT(maxlenratio > minlenratio, "maxlenratio must be greater than minlenratio");
-    OPENVINO_ASSERT(0.0f <= threshold && threshold <= 1.0f, "threshold must be in the range [0; 1]");
-    OPENVINO_ASSERT(max_phoneme_length > 0, "max_phoneme_length must be positive");
+        OPENVINO_ASSERT(speed > 0.0f, "speed must be positive, but got ", speed);
+    OPENVINO_ASSERT(minlenratio >= 0.0f, "minlenratio must be non-negative, but got ", minlenratio);
+    OPENVINO_ASSERT(maxlenratio > minlenratio,
+                    "maxlenratio must be greater than minlenratio, but got maxlenratio=",
+                    maxlenratio,
+                    " and minlenratio=",
+                    minlenratio);
+    OPENVINO_ASSERT(0.0f <= threshold && threshold <= 1.0f,
+                    "threshold must be in the range [0; 1], but got ",
+                    threshold);
+    OPENVINO_ASSERT(max_phoneme_length > 0, "max_phoneme_length must be positive, but got ", max_phoneme_length);
     OPENVINO_ASSERT(!phonemize_fallback_model_dir.has_value() || !phonemize_fallback_model_dir->empty(),
                     "phonemize_fallback_model_dir must be unset or a non-empty path");
     if (subtalker_dosample) {
-        OPENVINO_ASSERT(subtalker_top_k > 0, "subtalker_top_k must be positive");
+        OPENVINO_ASSERT(subtalker_top_k > 0, "subtalker_top_k must be positive, but got ", subtalker_top_k);
         OPENVINO_ASSERT(0.0f <= subtalker_top_p && subtalker_top_p <= 1.0f,
-                        "subtalker_top_p must be in the range [0; 1]");
-        OPENVINO_ASSERT(subtalker_temperature > 0.0f, "subtalker_temperature must be positive");
+                        "subtalker_top_p must be in the range [0; 1], but got ",
+                        subtalker_top_p);
+        OPENVINO_ASSERT(subtalker_temperature > 0.0f,
+                        "subtalker_temperature must be positive, but got ",
+                        subtalker_temperature);
     }
 
     if (is_multinomial()) {
