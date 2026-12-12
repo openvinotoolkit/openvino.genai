@@ -18,6 +18,7 @@ struct MtpRTInfo {
 
 MtpRTInfo extract_mtp_info_from_config(ov::AnyMap& config);
 
+// Sets properties["mtp_mode"] when the model has the `mtp_mode` rt_info flag or a Gemma4 MTP `full_attention_key` input.
 void apply_mtp_rt_info(const std::shared_ptr<ov::Model>& model, ov::AnyMap& properties);
 
 ov::Output<ov::Node> extract_tied_lm_head_weight(const std::shared_ptr<ov::Model>& main_model,
