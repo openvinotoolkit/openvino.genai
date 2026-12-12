@@ -13,7 +13,7 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 # Weight formats the native exporters implement (a subset of the ones optimum-intel accepts).
-WEIGHT_FORMATS = ("fp32", "fp16", "int8", "int4", "mxfp4", "nf4", "cb4")
+WEIGHT_FORMATS = ("fp32", "fp16", "int8", "mxfp8", "int4", "mxfp4", "nf4", "cb4")
 
 
 def _default_cache_dir() -> str:
