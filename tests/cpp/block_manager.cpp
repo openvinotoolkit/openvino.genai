@@ -4,12 +4,15 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <limits>
 #include <numeric>
+#include <thread>
 
 #include "continuous_batching/scheduler.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "openvino/runtime/core.hpp"
+#include "prefix_digest_registry.hpp"
 #include "sequence_group.hpp"
 #include "utils.hpp"
 
@@ -632,6 +635,92 @@ TEST(TestBlockManager, SequenceHashRollbackAndForkMatchFreshSequences) {
     EXPECT_EQ(sequence->get_hash(12, 3), fresh_original->get_hash(12, 3));
 }
 
+TEST(TestBlockManager, SequenceDigestChainsThePrefixAndDoesNotDependOnTheCallOrder) {
+    auto group_a = create_sequence_group({0, 1, 2, 3, 4, 5, 6, 7}, 31);
+    auto group_same = create_sequence_group({0, 1, 2, 3, 4, 5, 6, 7}, 32);
+    auto group_other_prefix = create_sequence_group({9, 9, 9, 9, 4, 5, 6, 7}, 33);
+    auto a = group_a->get_running_sequences().at(0);
+    auto same = group_same->get_running_sequences().at(0);
+    auto other_prefix = group_other_prefix->get_running_sequences().at(0);
+
+    // The second block holds the same tokens in both sequences, so only the chained prefix can tell them apart.
+    EXPECT_NE(a->get_digest(8, 4), other_prefix->get_digest(8, 4));
+    EXPECT_NE(a->get_digest(4, 4), other_prefix->get_digest(4, 4));
+    // A partial block has its own digest.
+    EXPECT_NE(a->get_digest(6, 4), a->get_digest(8, 4));
+    EXPECT_NE(a->get_digest(5, 4), a->get_digest(6, 4));
+
+    // Asking for the last block first, then the first one, gives what a fresh sequence gives block by block.
+    EXPECT_EQ(same->get_digest(8, 4), a->get_digest(8, 4));
+    EXPECT_EQ(same->get_digest(4, 4), a->get_digest(4, 4));
+    EXPECT_EQ(same->get_digest(6, 4), a->get_digest(6, 4));
+    EXPECT_EQ(a->get_digest(8, 4), a->get_digest(8, 4));
+
+    // Block sizes do not share digests.
+    EXPECT_NE(a->get_digest(6, 3), a->get_digest(6, 2));
+    EXPECT_THROW(a->get_digest(0, 4), ov::Exception);
+    EXPECT_THROW(a->get_digest(1, 0), ov::Exception);
+}
+
+TEST(TestBlockManager, SequenceDigestRollbackAndForkMatchFreshSequences) {
+    const std::vector<int64_t> prompt = {0, 1, 2, 3};
+    const std::vector<int64_t> original_suffix = {4, 5, 6, 7, 8, 9, 10, 11};
+    const std::vector<int64_t> divergent_suffix = {40, 41, 42, 43, 44};
+    auto sequence_group = create_sequence_group(prompt, 34);
+    auto sequence = sequence_group->get_running_sequences().at(0);
+    for (const int64_t token : original_suffix) {
+        sequence->append_token(token, 0.0f);
+    }
+    const ov::genai::ContentHash original_digest = sequence->get_digest(12, 4);
+    auto forked_sequence = sequence_group->fork_sequence(sequence);
+
+    forked_sequence->remove_last_tokens(5);
+    for (const int64_t token : divergent_suffix) {
+        forked_sequence->append_token(token, 0.0f);
+    }
+
+    std::vector<int64_t> divergent_identity(prompt);
+    divergent_identity.insert(divergent_identity.end(), original_suffix.begin(), original_suffix.begin() + 3);
+    divergent_identity.insert(divergent_identity.end(), divergent_suffix.begin(), divergent_suffix.end());
+    auto fresh_divergent_group = create_sequence_group(divergent_identity, 35);
+    auto fresh_divergent = fresh_divergent_group->get_running_sequences().at(0);
+
+    EXPECT_EQ(forked_sequence->get_digest(12, 4), fresh_divergent->get_digest(12, 4));
+    EXPECT_EQ(forked_sequence->get_digest(12, 3), fresh_divergent->get_digest(12, 3));
+    EXPECT_NE(forked_sequence->get_digest(12, 4), original_digest);
+    EXPECT_EQ(sequence->get_digest(12, 4), original_digest);
+}
+
+TEST(TestBlockManager, PrefixDigestsAreRecordedOnlyWhileALeaseExistsAndNeverChangeTheHash) {
+    // Tokens no other test uses, so that nothing else can have recorded these hashes.
+    const std::vector<int64_t> tokens = {70011, 70012, 70013, 70014, 70015, 70016, 70017, 70018};
+    auto group_without = create_sequence_group(tokens, 36);
+    auto group_with = create_sequence_group(tokens, 37);
+    auto without_lease = group_without->get_running_sequences().at(0);
+    auto with_lease = group_with->get_running_sequences().at(0);
+    auto& registry = ov::genai::PrefixDigestRegistry::instance();
+
+    ASSERT_FALSE(ov::genai::PrefixDigestRegistry::enabled());
+    const size_t hash = without_lease->get_hash(8, 4);
+    EXPECT_FALSE(registry.find(hash).has_value());
+
+    {
+        ov::genai::PrefixDigestRegistry::Lease lease;
+        EXPECT_TRUE(ov::genai::PrefixDigestRegistry::enabled());
+        EXPECT_EQ(with_lease->get_hash(8, 4), hash) << "the in-memory hash must not depend on digest recording";
+        EXPECT_EQ(registry.find(hash), with_lease->get_digest(8, 4));
+        const auto partial_hash = with_lease->get_hash(6, 4);
+        EXPECT_EQ(registry.find(partial_hash), with_lease->get_digest(6, 4));
+
+        const auto found = registry.find_many({hash, partial_hash, 12345});
+        ASSERT_EQ(found.size(), 3u);
+        EXPECT_EQ(found[0], with_lease->get_digest(8, 4));
+        EXPECT_EQ(found[1], with_lease->get_digest(6, 4));
+        EXPECT_FALSE(found[2].has_value());
+    }
+    EXPECT_FALSE(ov::genai::PrefixDigestRegistry::enabled());
+}
+
 TEST(TestBlockManager, SequenceHashEmbeddingRollbackMatchesFreshSequence) {
     std::vector<std::vector<float>> embeddings;
     for (size_t token = 0; token < 12; ++token) {
@@ -673,6 +762,66 @@ TEST(TestBlockManager, SequenceHashEmbeddingRollbackMatchesFreshSequence) {
     EXPECT_EQ(sequence->get_hash(12, 4), fresh_sequence->get_hash(12, 4));
 }
 
+TEST(TestBlockManager, EmbeddingDigestCoversEveryValueWhileTheHashSamplesFew) {
+    // Two prompts whose embeddings agree on every value the in-process hash samples (every 50th) and differ elsewhere,
+    // like two images that share a few pixels' worth of features.
+    std::vector<std::vector<float>> first(4, std::vector<float>(200, 1.0f));
+    auto second = first;
+    second[2][1] = 2.0f;
+    auto first_group = create_embedding_sequence_group(first, 41);
+    auto second_group = create_embedding_sequence_group(second, 42);
+    auto same_group = create_embedding_sequence_group(first, 43);
+    auto first_sequence = first_group->get_running_sequences().at(0);
+    auto second_sequence = second_group->get_running_sequences().at(0);
+    auto same_sequence = same_group->get_running_sequences().at(0);
+
+    EXPECT_EQ(first_sequence->get_hash(4, 4), second_sequence->get_hash(4, 4));
+    EXPECT_NE(first_sequence->get_digest(4, 4), second_sequence->get_digest(4, 4));
+    EXPECT_EQ(first_sequence->get_digest(4, 4), same_sequence->get_digest(4, 4));
+}
+
+TEST(TestBlockManager, EmbeddingHashCoversEveryValueWhileADigestLeaseIsAlive) {
+    std::vector<std::vector<float>> first(4, std::vector<float>(200, 1.0f));
+    auto second = first;
+    second[2][1] = 2.0f;
+    ov::genai::PrefixDigestRegistry::Lease lease;
+    auto first_group = create_embedding_sequence_group(first, 44);
+    auto second_group = create_embedding_sequence_group(second, 45);
+    auto same_group = create_embedding_sequence_group(first, 46);
+    auto first_sequence = first_group->get_running_sequences().at(0);
+    auto second_sequence = second_group->get_running_sequences().at(0);
+    auto same_sequence = same_group->get_running_sequences().at(0);
+
+    // The in-process hash no longer lets one image take the digest recorded for another.
+    EXPECT_NE(first_sequence->get_hash(4, 4), second_sequence->get_hash(4, 4));
+    EXPECT_EQ(first_sequence->get_hash(4, 4), same_sequence->get_hash(4, 4));
+    EXPECT_EQ(ov::genai::PrefixDigestRegistry::instance().find(first_sequence->get_hash(4, 4)), first_sequence->get_digest(4, 4));
+    EXPECT_EQ(ov::genai::PrefixDigestRegistry::instance().find(second_sequence->get_hash(4, 4)), second_sequence->get_digest(4, 4));
+}
+
+TEST(TestBlockManager, EmbeddingHashUnderADigestLeaseChainsThePrefix) {
+    std::vector<std::vector<float>> first(8, std::vector<float>(8, 1.0f));
+    auto other = first;
+    other[0][0] = 2.0f;  // only the first block differs; the second block holds the same values in both
+    ov::genai::PrefixDigestRegistry::Lease lease;
+    auto first_group = create_embedding_sequence_group(first, 47);
+    auto other_group = create_embedding_sequence_group(other, 48);
+    auto fresh_group = create_embedding_sequence_group(first, 49);
+    auto first_sequence = first_group->get_running_sequences().at(0);
+    auto other_sequence = other_group->get_running_sequences().at(0);
+    auto fresh_sequence = fresh_group->get_running_sequences().at(0);
+
+    const size_t last_block = first_sequence->get_hash(8, 4);
+    const size_t partial_block = first_sequence->get_hash(6, 4);
+    EXPECT_NE(last_block, other_sequence->get_hash(8, 4));
+    EXPECT_NE(partial_block, other_sequence->get_hash(6, 4));
+    EXPECT_NE(last_block, partial_block);
+    // Asking for the last block first gives what asking block by block gives.
+    EXPECT_EQ(fresh_sequence->get_hash(4, 4), first_sequence->get_hash(4, 4));
+    EXPECT_EQ(fresh_sequence->get_hash(8, 4), last_block);
+    EXPECT_EQ(fresh_sequence->get_hash(6, 4), partial_block);
+}
+
 TEST(TestBlockManager, TemporaryReservationReclaimsOldestCheckpointFirst) {
     for (size_t num_layers : {1u, 2u}) {
         ov::genai::BlockManager manager(4, true, 4, num_layers, 0, true, 4);
@@ -711,6 +860,52 @@ TEST(TestBlockManager, TemporaryReservationReclaimsOldestCheckpointFirst) {
         manager.free_sequence(consumer_id);
         manager.free_sequence(active_id);
         EXPECT_EQ(manager.num_free_blocks(), 4u);
+    }
+}
+
+// Blocks released back to back must be evicted in release order. The steady clock often returns the same value for
+// consecutive calls, so ordering by its raw timestamps leaves the choice to the hash table's iteration order, which
+// differs from run to run. Repeated with different tokens, so each round lands in a different hash table layout.
+TEST(TestBlockManager, PrefixCacheEvictsBlocksInReleaseOrderEvenWhenReleasedBackToBack) {
+    constexpr size_t block_size = 4;
+    constexpr size_t num_rounds = 64;
+    for (size_t round = 0; round < num_rounds; ++round) {
+        const int64_t base = static_cast<int64_t>(round) * 100;
+        ov::genai::BlockManager manager(3, true, block_size);
+
+        std::vector<ov::genai::SequenceGroup::Ptr> cached_groups;
+        std::vector<uint64_t> cached_ids;
+        for (int64_t i = 0; i < 3; ++i) {
+            auto group = create_sequence_group({base + i * 4, base + i * 4 + 1, base + i * 4 + 2, base + i * 4 + 3},
+                                               static_cast<uint64_t>(1000 + round * 10 + i));
+            group->schedule_tokens(block_size);
+            manager.append_slots(group);
+            group->finish_iteration();
+            cached_ids.push_back(group->get_running_sequences().front()->get_id());
+            cached_groups.push_back(group);
+        }
+        // Released immediately one after the other, oldest first; with no time passing between the calls.
+        for (const uint64_t id : cached_ids) {
+            manager.free_sequence(id);
+        }
+
+        auto newcomer = create_sequence_group({base + 90, base + 91, base + 92, base + 93}, 5000 + round);
+        newcomer->schedule_tokens(block_size);
+        manager.append_slots(newcomer);
+        newcomer->finish_iteration();
+
+        // Only the oldest released block may have been overwritten; the two newer ones must still be restorable.
+        auto probe_oldest = create_sequence_group({base, base + 1, base + 2, base + 3, base + 50}, 6000 + round);
+        auto probe_middle = create_sequence_group({base + 4, base + 5, base + 6, base + 7, base + 50}, 7000 + round);
+        auto probe_newest = create_sequence_group({base + 8, base + 9, base + 10, base + 11, base + 50}, 8000 + round);
+        EXPECT_FALSE(manager.restore_cached_blocks(probe_oldest)) << "round " << round;
+        EXPECT_TRUE(manager.restore_cached_blocks(probe_middle)) << "round " << round;
+        EXPECT_TRUE(manager.restore_cached_blocks(probe_newest)) << "round " << round;
+
+        for (const auto& probe : {probe_middle, probe_newest}) {
+            manager.free_sequence(probe->get_running_sequences().front()->get_id());
+        }
+        manager.free_sequence(newcomer->get_running_sequences().front()->get_id());
     }
 }
 
@@ -763,6 +958,30 @@ TEST(TestBlockManager, PrefixCachingRollbackUnregistersInvalidatedBoundaryBefore
 
     block_manager.free_sequence(sequence->get_id());
     block_manager.free_sequence(divergent_restore_group->get_running_sequences().front()->get_id());
+}
+
+TEST(TestBlockManager, PublishingCompletedBlocksIgnoresPublishedBlocksPastATrimmedSequence) {
+    struct IgnoringObserver : ov::genai::IOverwrittenBlockObserver {
+        void on_blocks_overwritten(size_t, const ov::genai::BlocksPerLayer&) override {}
+    } observer;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(8, true, block_size);
+    block_manager.set_overwritten_block_observer(&observer);
+
+    auto sequence_group = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3}, 60);
+    const auto sequence = sequence_group->get_running_sequences().front();
+    for (const int64_t token : std::vector<int64_t>{4, 5, 6, 7}) {
+        sequence->append_token(token, 0.0f);
+    }
+    sequence_group->schedule_tokens(8);
+    block_manager.append_slots(sequence_group);
+    sequence_group->finish_iteration();
+
+    // A stop-string trim leaves the second block past the positions that get_hash() can identify.
+    sequence->remove_last_tokens(4);
+    EXPECT_NO_THROW(block_manager.publish_completed_blocks(sequence, 4, 8));
+
+    block_manager.free_sequence(sequence->get_id());
 }
 
 TEST(TestBlockManager, PrefixCachingRollbackPreservesIdentityBackedBySharedOwner) {
@@ -1917,4 +2136,316 @@ TEST(TestBlockManager, PrefixRestoreStalePlanReturnsFalseWithoutRestoring) {
 
     EXPECT_FALSE(block_manager.restore_cached_blocks(consumer_group, stale_plan));
     EXPECT_FALSE(block_manager.has_block_table(consumer_group->get_running_sequences().at(0)->get_id()));
+}
+
+namespace {
+
+class PrefixCacheEvictionOrder {
+public:
+    explicit PrefixCacheEvictionOrder(size_t num_blocks) : m_manager(num_blocks, true, 4, 1) {}
+
+    /// Runs a request whose prompt is @p tokens through prefill and returns its sequence id.
+    uint64_t run(const std::vector<int64_t>& tokens) {
+        auto group = create_sequence_group(tokens, m_next_request_id++);
+        m_manager.restore_cached_blocks(group);
+        group->schedule_tokens(tokens.size() - group->get_num_processed_tokens());
+        m_manager.append_slots(group);
+        group->finish_iteration();
+        m_groups.push_back(group);
+        return group->get_running_sequences().front()->get_id();
+    }
+
+    void finish(uint64_t seq_id, const std::optional<ov::genai::CacheRetentionConfig>& retention) {
+        m_manager.free_sequence(seq_id, retention);
+    }
+
+    /// @return Number of prompt tokens a new request with @p tokens plus one more token restores from the cache.
+    size_t restorable_tokens(std::vector<int64_t> tokens) {
+        tokens.push_back(999);
+        auto group = create_sequence_group(tokens, m_next_request_id++);
+        m_manager.restore_cached_blocks(group);
+        m_groups.push_back(group);
+        return group->get_num_processed_tokens();
+    }
+
+    ~PrefixCacheEvictionOrder() {
+        for (const auto& group : m_groups) {
+            const uint64_t seq_id = group->get_running_sequences().front()->get_id();
+            if (m_manager.has_block_table(seq_id)) {
+                m_manager.free_sequence(seq_id);
+            }
+        }
+    }
+
+private:
+    ov::genai::BlockManager m_manager;
+    std::vector<ov::genai::SequenceGroup::Ptr> m_groups;
+    uint64_t m_next_request_id = 100;
+};
+
+std::vector<int64_t> token_range(int64_t start, size_t count) {
+    std::vector<int64_t> tokens(count);
+    std::iota(tokens.begin(), tokens.end(), start);
+    return tokens;
+}
+
+}  // namespace
+
+TEST(TestBlockManager, PrefixCacheEvictsLeastRecentlyReleasedChainFromItsEnd) {
+    PrefixCacheEvictionOrder cache(4);
+    const uint64_t a = cache.run(token_range(0, 8));
+    const uint64_t b = cache.run(token_range(100, 8));
+    cache.finish(b, std::nullopt);
+    cache.finish(a, std::nullopt);
+
+    cache.run(token_range(200, 4));
+
+    // b was released first, so its last block is overwritten; a keeps its whole chain.
+    EXPECT_EQ(cache.restorable_tokens(token_range(0, 8)), 8);
+    EXPECT_EQ(cache.restorable_tokens(token_range(100, 8)), 4);
+}
+
+TEST(TestBlockManager, PrefixCacheRetentionPriorityOrdersEvictionBeforeReleaseOrder) {
+    PrefixCacheEvictionOrder cache(4);
+    const uint64_t a = cache.run(token_range(0, 8));
+    const uint64_t b = cache.run(token_range(100, 8));
+    cache.finish(a, ov::genai::CacheRetentionConfig{5});
+    cache.finish(b, ov::genai::CacheRetentionConfig{});
+
+    cache.run(token_range(200, 8));
+
+    EXPECT_EQ(cache.restorable_tokens(token_range(0, 8)), 8);
+    EXPECT_EQ(cache.restorable_tokens(token_range(100, 8)), 0);
+}
+
+TEST(TestBlockManager, PrefixCacheNegativeRetentionIsEvictedBeforeUnhintedBlocks) {
+    PrefixCacheEvictionOrder cache(4);
+    const uint64_t a = cache.run(token_range(0, 8));
+    const uint64_t b = cache.run(token_range(100, 8));
+    cache.finish(a, ov::genai::CacheRetentionConfig{});
+    cache.finish(b, ov::genai::CacheRetentionConfig{-1});
+
+    cache.run(token_range(200, 4));
+
+    EXPECT_EQ(cache.restorable_tokens(token_range(0, 8)), 8);
+    EXPECT_EQ(cache.restorable_tokens(token_range(100, 8)), 4);
+}
+
+TEST(TestBlockManager, PrefixCacheExpiredRetentionFallsBackToReleaseOrder) {
+    PrefixCacheEvictionOrder cache(4);
+    const uint64_t a = cache.run(token_range(0, 8));
+    const uint64_t b = cache.run(token_range(100, 8));
+    cache.finish(a, ov::genai::CacheRetentionConfig{5, std::chrono::milliseconds(1)});
+    cache.finish(b, ov::genai::CacheRetentionConfig{});
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    cache.run(token_range(200, 4));
+
+    EXPECT_EQ(cache.restorable_tokens(token_range(0, 8)), 4);
+    EXPECT_EQ(cache.restorable_tokens(token_range(100, 8)), 8);
+}
+
+TEST(TestBlockManager, PrefixCacheSharedBlockKeepsHighestRetention) {
+    std::vector<int64_t> a_tokens = token_range(0, 8);
+    std::vector<int64_t> b_tokens = token_range(0, 4);
+    const std::vector<int64_t> b_suffix = token_range(100, 4);
+    b_tokens.insert(b_tokens.end(), b_suffix.begin(), b_suffix.end());
+
+    // a and b share their first block. b finishes without a hint, then a finishes with an "evict first" hint.
+    const auto restorable_after_pressure = [&](size_t pressure_tokens) {
+        PrefixCacheEvictionOrder cache(3);
+        const uint64_t a = cache.run(a_tokens);
+        const uint64_t b = cache.run(b_tokens);
+        cache.finish(b, ov::genai::CacheRetentionConfig{});
+        cache.finish(a, ov::genai::CacheRetentionConfig{-1});
+        cache.run(token_range(200, pressure_tokens));
+        return std::make_pair(cache.restorable_tokens(a_tokens), cache.restorable_tokens(b_tokens));
+    };
+
+    // a's private block goes first although a was released last.
+    EXPECT_EQ(restorable_after_pressure(4), std::make_pair(size_t{4}, size_t{8}));
+    // Then b's private block: the shared block keeps b's priority 0, not a's -1.
+    EXPECT_EQ(restorable_after_pressure(8), std::make_pair(size_t{4}, size_t{4}));
+}
+
+TEST(TestBlockManager, BlockRetentionKeepsHighestUnexpiredHold) {
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::steady_clock::now();
+    ov::genai::BlockRetention retention;
+    EXPECT_EQ(retention.get_priority(now), 0);
+
+    retention.add(-1, std::nullopt, now);
+    EXPECT_EQ(retention.get_priority(now), -1);
+    retention.add(5, now + 10s, now);
+    retention.add(3, std::nullopt, now);
+    EXPECT_EQ(retention.get_priority(now), 5);
+    EXPECT_EQ(retention.get_priority(now + 11s), 3);
+
+    // A lower hold that expires earlier than a higher one changes nothing.
+    retention.add(4, now + 5s, now);
+    EXPECT_EQ(retention.get_priority(now + 11s), 3);
+
+    ov::genai::CacheBlock block(0);
+    block.set_hash(1);
+    block.get_retention().add(7, std::nullopt, now);
+    block.set_hash(1);
+    EXPECT_EQ(block.get_retention().get_priority(now), 7);
+    block.set_hash(2);
+    EXPECT_EQ(block.get_retention().get_priority(now), 0);
+}
+
+TEST(TestBlockManager, OffloadObserverSeesOnlyOverwrittenBlocksWhoseTokensAreComputed) {
+    struct RecordingObserver : ov::genai::IOverwrittenBlockObserver {
+        std::vector<size_t> hashes;
+        void on_blocks_overwritten(size_t hash, const ov::genai::BlocksPerLayer&) override {
+            hashes.push_back(hash);
+        }
+    } observer;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(2, true, block_size);
+    block_manager.enable_computed_token_tracking();
+    block_manager.set_overwritten_block_observer(&observer);
+
+    // Released after the forward pass that computed its first block, before the one that computes its second.
+    auto released_group = create_sequence_group(token_range(0, 8), 70);
+    const auto released = released_group->get_running_sequences().front();
+    released_group->schedule_tokens(8);
+    block_manager.append_slots(released_group);
+    block_manager.mark_computed_tokens(released, 0, block_size);
+    block_manager.free_sequence(released->get_id());
+
+    // Takes both cached blocks.
+    auto next_group = create_sequence_group(token_range(100, 8), 71);
+    next_group->schedule_tokens(8);
+    block_manager.append_slots(next_group);
+
+    ASSERT_EQ(observer.hashes.size(), 1);
+    EXPECT_EQ(observer.hashes.front(), released->get_hash(block_size, block_size));
+    block_manager.free_sequence(next_group->get_running_sequences().front()->get_id());
+}
+
+TEST(TestBlockManager, OffloadObserverReceivesTheTailOfTheLeastRecentlyReleasedChain) {
+    struct RecordingObserver : ov::genai::IOverwrittenBlockObserver {
+        std::vector<size_t> hashes;
+        void on_blocks_overwritten(size_t hash, const ov::genai::BlocksPerLayer&) override {
+            hashes.push_back(hash);
+        }
+    } observer;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(4, true, block_size);
+    block_manager.set_overwritten_block_observer(&observer);
+
+    const auto prefill = [&](const std::vector<int64_t>& tokens, uint64_t request_id) {
+        auto group = create_sequence_group(tokens, request_id);
+        group->schedule_tokens(tokens.size());
+        block_manager.append_slots(group);
+        group->finish_iteration();
+        return group;
+    };
+    const auto a = prefill(token_range(0, 8), 80);
+    const auto b = prefill(token_range(100, 8), 81);
+    const auto b_sequence = b->get_running_sequences().front();
+    block_manager.free_sequence(b_sequence->get_id());
+    block_manager.free_sequence(a->get_running_sequences().front()->get_id());
+
+    const auto next = prefill(token_range(200, 4), 82);
+
+    // b was released first and is released last block first, so the store gets the end of its chain.
+    ASSERT_EQ(observer.hashes.size(), 1);
+    EXPECT_EQ(observer.hashes.front(), b_sequence->get_hash(2 * block_size, block_size));
+    block_manager.free_sequence(next->get_running_sequences().front()->get_id());
+}
+
+namespace {
+
+struct OffloadHookRecorder : ov::genai::IOverwrittenBlockObserver {
+    std::vector<size_t> overwritten;
+    std::vector<size_t> published;
+    std::vector<size_t> retained;
+    void on_blocks_overwritten(size_t hash, const ov::genai::BlocksPerLayer&) override {
+        overwritten.push_back(hash);
+    }
+    void on_blocks_published(size_t hash, const ov::genai::BlocksPerLayer&) override {
+        published.push_back(hash);
+    }
+    void on_blocks_retained(size_t hash, const ov::genai::BlocksPerLayer&) override {
+        retained.push_back(hash);
+    }
+};
+
+ov::genai::SequenceGroup::Ptr prefill_with_retention(ov::genai::BlockManager& block_manager,
+                                                     const std::vector<int64_t>& tokens,
+                                                     uint64_t request_id,
+                                                     const std::optional<ov::genai::CacheRetentionConfig>& retention) {
+    ov::genai::GenerationConfig config = ov::genai::utils::get_greedy_config();
+    config.cache_retention = retention;
+    auto group = std::make_shared<ov::genai::SequenceGroup>(
+        request_id, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()), config);
+    group->schedule_tokens(tokens.size());
+    block_manager.append_slots(group);
+    group->finish_iteration();
+    return group;
+}
+
+}  // namespace
+
+TEST(TestBlockManager, OffloadObserverDoesNotGetOverwrittenBlocksThatAreEvictedFirst) {
+    OffloadHookRecorder recorder;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(4, true, block_size);
+    block_manager.set_overwritten_block_observer(&recorder);
+
+    const auto evicted_first = prefill_with_retention(block_manager, token_range(0, 8), 90, std::nullopt);
+    const auto unhinted = prefill_with_retention(block_manager, token_range(100, 8), 91, std::nullopt);
+    const auto unhinted_sequence = unhinted->get_running_sequences().front();
+    block_manager.free_sequence(evicted_first->get_running_sequences().front()->get_id(),
+                                ov::genai::CacheRetentionConfig{-1});
+    block_manager.free_sequence(unhinted_sequence->get_id(), ov::genai::CacheRetentionConfig{});
+
+    // Takes all four cached blocks.
+    const auto next = prefill_with_retention(block_manager, token_range(200, 16), 92, std::nullopt);
+
+    std::sort(recorder.overwritten.begin(), recorder.overwritten.end());
+    std::vector<size_t> expected{unhinted_sequence->get_hash(block_size, block_size),
+                                 unhinted_sequence->get_hash(2 * block_size, block_size)};
+    std::sort(expected.begin(), expected.end());
+    EXPECT_EQ(recorder.overwritten, expected);
+    block_manager.free_sequence(next->get_running_sequences().front()->get_id());
+}
+
+TEST(TestBlockManager, OffloadObserverStoresTheWholeBlocksOfARequestKeptWithPositiveRetention) {
+    OffloadHookRecorder recorder;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(8, true, block_size);
+    block_manager.set_overwritten_block_observer(&recorder);
+
+    // Two whole blocks and a partly filled third one.
+    const auto kept = prefill_with_retention(block_manager, token_range(0, 10), 93, std::nullopt);
+    const auto kept_sequence = kept->get_running_sequences().front();
+    const auto unhinted = prefill_with_retention(block_manager, token_range(100, 8), 94, std::nullopt);
+    block_manager.free_sequence(kept_sequence->get_id(), ov::genai::CacheRetentionConfig{10});
+    block_manager.free_sequence(unhinted->get_running_sequences().front()->get_id(), ov::genai::CacheRetentionConfig{});
+
+    const std::vector<size_t> expected{kept_sequence->get_hash(block_size, block_size),
+                                       kept_sequence->get_hash(2 * block_size, block_size)};
+    EXPECT_EQ(recorder.retained, expected);
+}
+
+TEST(TestBlockManager, OffloadObserverDoesNotGetPublishedBlocksOfARequestEvictedFirst) {
+    OffloadHookRecorder recorder;
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(8, true, block_size);
+    block_manager.set_overwritten_block_observer(&recorder);
+
+    const auto evicted_first =
+        prefill_with_retention(block_manager, token_range(0, 8), 95, ov::genai::CacheRetentionConfig{-1});
+    block_manager.publish_completed_blocks(evicted_first->get_running_sequences().front(), 0, 8);
+    EXPECT_TRUE(recorder.published.empty());
+
+    const auto unhinted = prefill_with_retention(block_manager, token_range(100, 8), 96, std::nullopt);
+    block_manager.publish_completed_blocks(unhinted->get_running_sequences().front(), 0, 8);
+    EXPECT_EQ(recorder.published.size(), 2);
+
+    block_manager.free_sequence(evicted_first->get_running_sequences().front()->get_id());
+    block_manager.free_sequence(unhinted->get_running_sequences().front()->get_id());
 }

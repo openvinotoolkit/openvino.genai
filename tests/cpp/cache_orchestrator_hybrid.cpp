@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <limits>
 
@@ -344,6 +345,112 @@ TEST(TestCacheOrchestratorHybrid, CreateAcceptsCacheIntervalMultiplierForHybridM
                                               [](const std::string&, size_t) {
                                                   return std::numeric_limits<size_t>::max();
                                               }));
+}
+
+// Checkpoints at message boundaries live outside the LA block manager, so the offload tier gets them from
+// LinearAttentionCheckpointCache: a new orchestrator on the same store restores the prefix from it.
+TEST(TestCacheOrchestratorHybrid, MessageCheckpointsComeBackFromTheOffloadStoreAfterARestart) {
+    const auto store_dir = std::filesystem::temp_directory_path() / "ov_genai_message_checkpoint_offload_test";
+    std::filesystem::remove_all(store_dir);
+    std::filesystem::create_directories(store_dir);
+    ov::Core core;
+    auto request = core.compile_model(get_dummy_hybrid_model(core, 1, 1), "CPU").create_infer_request();
+    SchedulerConfig config;
+    config.num_kv_blocks = 8;
+    config.cache_interval_multiplier = 4;
+    config.enable_prefix_caching = true;
+    config.linear_attention_checkpoint_mode = LinearAttentionCheckpointMode::MESSAGE_BOUNDARY;
+    config.cache_offload = CacheOffloadConfig{};
+    config.cache_offload->ssd_cache_capacity_gb = 1.0 / 1024;
+    config.cache_offload->kv_cache_dir = store_dir.string();
+    config.cache_offload->write_policy = CacheOffloadWritePolicy::WRITE_THROUGH;
+    const auto unlimited_memory = [](const std::string&, size_t) {
+        return std::numeric_limits<size_t>::max();
+    };
+    const auto make_group = [](uint64_t id, size_t length) {
+        std::vector<int64_t> tokens(length, 10);
+        return std::make_shared<SequenceGroup>(
+            id, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()), utils::get_greedy_config());
+    };
+
+    size_t block_size = 0;
+    {
+        SchedulerConfig writer_config = config;
+        auto orchestrator = CacheOrchestrator::create(request, writer_config, unlimited_memory, 0, "test-model");
+        block_size = orchestrator->get_block_size(CacheType::KV_CACHE);
+        const auto writer = make_group(1, block_size * 2);
+        const auto sequence = writer->get_running_sequences().front();
+        writer->schedule_tokens(block_size);
+        orchestrator->allocate_tokens(sequence, writer, block_size, writer->get_prompt_len());
+        // A pipeline step allocates the device cache the offload tiers copy from.
+        orchestrator->allocate_cache_if_needed();
+        orchestrator->make_linear_attention_step_paging(writer,
+                                                        sequence->get_id(),
+                                                        orchestrator->get_linear_attention_block_table(sequence->get_id()),
+                                                        0);
+        orchestrator->mark_computed_tokens(sequence, 0, block_size);
+        orchestrator->publish_completed_blocks(sequence, 0, block_size);
+        orchestrator->free_sequence(sequence->get_id());
+        // Destroying the orchestrator writes out what its offload tiers queued.
+    }
+
+    SchedulerConfig reader_config = config;
+    auto orchestrator = CacheOrchestrator::create(request, reader_config, unlimited_memory, 0, "test-model");
+    const auto reader = make_group(2, block_size * 2);
+    orchestrator->restore_cached_blocks(reader);
+    EXPECT_EQ(reader->get_num_processed_tokens(), block_size);
+    const auto statistics = orchestrator->get_offload_coordinator().get_statistics();
+    EXPECT_EQ(statistics.la.num_loaded, 1u);
+    orchestrator->free_sequence(reader->get_running_sequences().front()->get_id());
+    orchestrator.reset();
+    std::filesystem::remove_all(store_dir);
+}
+
+TEST(TestCacheOrchestratorHybrid, MessageCheckpointRestoreDoesNotCommitKVWithoutLACapacity) {
+    ov::Core core;
+    auto request = core.compile_model(get_dummy_hybrid_model(core, 1, 1)).create_infer_request();
+    SchedulerConfig config;
+    config.num_kv_blocks = 8;
+    config.cache_interval_multiplier = 4;
+    config.enable_prefix_caching = true;
+    config.linear_attention_checkpoint_mode = LinearAttentionCheckpointMode::MESSAGE_BOUNDARY;
+    auto orchestrator = CacheOrchestrator::create(
+        request, config, [](const std::string&, size_t) { return std::numeric_limits<size_t>::max(); });
+    const size_t block_size = orchestrator->get_block_size(CacheType::KV_CACHE);
+    const auto make_group = [&](uint64_t id, int64_t token) {
+        std::vector<int64_t> tokens(block_size * 2, token);
+        return std::make_shared<SequenceGroup>(
+            id, ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()), utils::get_greedy_config());
+    };
+
+    const auto writer = make_group(1, 10);
+    const auto writer_sequence = writer->get_running_sequences().front();
+    const uint64_t writer_id = writer_sequence->get_id();
+    writer->schedule_tokens(block_size);
+    orchestrator->allocate_tokens(writer_sequence, writer, block_size, writer->get_prompt_len());
+    const auto paging = orchestrator->make_linear_attention_step_paging(
+        writer, writer_id, orchestrator->get_linear_attention_block_table(writer_id), 0);
+    ASSERT_EQ(paging.block_indices.size(), 2);
+    ASSERT_NE(paging.block_indices.front(), paging.block_indices.back());
+    orchestrator->mark_computed_tokens(writer_sequence, 0, block_size);
+    orchestrator->publish_completed_blocks(writer_sequence, 0, block_size);
+    orchestrator->free_sequence(writer_id);
+
+    const auto holder = make_group(2, 20);
+    const auto holder_sequence = holder->get_running_sequences().front();
+    orchestrator->allocate_tokens(holder_sequence, holder, 1, holder->get_prompt_len());
+    const auto reader = make_group(3, 10);
+    const uint64_t reader_id = reader->get_running_sequences().front()->get_id();
+    // The saved state and the holder's live slot fill the two-block LA pool.
+    orchestrator->restore_cached_blocks(reader);
+    EXPECT_EQ(reader->get_num_processed_tokens(), 0);
+    EXPECT_FALSE(orchestrator->has_block_table(reader_id));
+
+    orchestrator->free_sequence(holder_sequence->get_id());
+    orchestrator->restore_cached_blocks(reader);
+    EXPECT_EQ(reader->get_num_processed_tokens(), block_size);
+    EXPECT_TRUE(orchestrator->has_block_table(reader_id));
+    orchestrator->free_sequence(reader_id);
 }
 
 TEST(TestCacheOrchestratorHybrid, AdaptiveCacheIntervalMultiplierScalesWithStateSize) {

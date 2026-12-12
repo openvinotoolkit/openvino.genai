@@ -9,6 +9,7 @@
 #include <pybind11/functional.h>
 
 #include "openvino/genai/cache_eviction.hpp"
+#include "openvino/genai/cache_offload.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/sparse_attention.hpp"
 #include "tokenizer/tokenizers_path.hpp"
@@ -21,6 +22,9 @@ namespace pyutils = ov::genai::pybind::utils;
 using ov::genai::AggregationMode;
 using ov::genai::SparseAttentionMode;
 using ov::genai::CacheEvictionConfig;
+using ov::genai::CacheOffloadConfig;
+using ov::genai::CacheOffloadWritePolicy;
+using ov::genai::CacheStorePluginConfig;
 using ov::genai::SparseAttentionConfig;
 using ov::genai::ContinuousBatchingPipeline;
 using ov::genai::GenerationResult;
@@ -30,6 +34,7 @@ using ov::genai::GenerationOutput;
 using ov::genai::GenerationFinishReason;
 using ov::genai::GenerationStatus;
 using ov::genai::SchedulerConfig;
+using ov::genai::LinearAttentionCheckpointMode;
 using ov::genai::PipelineMetrics;
 using ov::genai::KVCrushAnchorPointMode;
 using ov::genai::KVCrushConfig;
@@ -104,6 +109,64 @@ auto sparse_attention_config_docstring = R"(
      M time to be calculated, then the importance score calculation would be taking `M / xattention_stride` time as overhead.
     :type xattention_stride: int
 )";
+auto cache_offload_config_docstring = R"(
+    Configuration of the tiered KV / linear attention cache offload. Setting SchedulerConfig.cache_offload enables it.
+
+    Offloaded blocks are rediscovered through the prefix-cache block hash, so offload requires
+    SchedulerConfig.enable_prefix_caching and is currently not supported together with
+    SchedulerConfig.use_cache_eviction, SchedulerConfig.use_sparse_attention, or models whose
+    sparse attention keeps index caches per block (QSA). A model with linear attention layers offloads those too,
+    out of the same budget.
+
+    The built-in host DRAM tier is not implemented yet: dram_cache_capacity_gb is only honored by a plugin that
+    advertises OV_KVCACHE_CAP_DRAM_TIER, and is otherwise ignored with a warning when an SSD tier is configured.
+
+    The properties plugin and SchedulerConfig.cache_offload return a copy: assign the edited copy back to change them.
+
+    Parameters:
+    :param write_policy: when blocks are written to the store: ON_EVICT (default) writes the blocks that are about to be
+        overwritten in device memory, WRITE_THROUGH also writes every block right after the forward pass that completed it.
+    :type write_policy: openvino_genai.CacheOffloadWritePolicy
+
+    :param dram_cache_capacity_gb: upper bound of the DRAM tier in GiB (fractions allowed). 0 disables the tier.
+    :type dram_cache_capacity_gb: float
+
+    :param ssd_cache_capacity_gb: upper bound of the SSD tier in GiB (fractions allowed). 0 disables the tier.
+    :type ssd_cache_capacity_gb: float
+
+    :param kv_cache_dir: existing, writable directory of the SSD tier. Required when ssd_cache_capacity_gb is greater than
+        0 and must be empty otherwise.
+    :type kv_cache_dir: str
+
+    :param reuse_ssd_cache: whether the cache an earlier run left in kv_cache_dir for the same model is loaded (True,
+        default) or purged when the store is opened (False).
+    :type reuse_ssd_cache: bool
+
+    :param plugin: a third-party store plugin; None uses the in-tree store.
+    :type plugin: openvino_genai.CacheStorePluginConfig | None
+)";
+
+auto cache_store_plugin_config_docstring = R"(
+    A third-party KV cache store plugin. Setting CacheOffloadConfig.plugin with a non-empty library_path is the explicit
+    opt-in to load that library. A failure to load, handshake, open or purge it raises when the pipeline is created.
+
+    Parameters:
+    :param library_path: path to the plugin shared library. Must not be empty.
+    :type library_path: str
+
+    :param provider_name: provider to select from the plugin module. Empty uses the module's first provider.
+    :type provider_name: str
+
+    :param debug_log_path: directory for the debug logs of the plugin. Empty: none.
+    :type debug_log_path: str
+
+    :param timeout_ms: longest wait for one asynchronous batch of the plugin, in milliseconds. A batch that is not done
+        by then is cancelled and counted as a cache miss. Must be greater than 0.
+    :type timeout_ms: int
+
+    :param properties: plugin-specific settings handed to the plugin when it opens a store.
+    :type properties: dict[str, str]
+)";
 auto scheduler_config_docstring = R"(
     SchedulerConfig to construct ContinuousBatchingPipeline
 
@@ -123,6 +186,11 @@ auto scheduler_config_docstring = R"(
                                 prefix-cache reuse.
                                 For models without linear attention cache inputs, this parameter is ignored.
                                 0 is valid only when prefix caching is disabled.
+                                With linear_attention_checkpoint_mode MESSAGE_BOUNDARY the interval sets the memory
+                                for saved states instead of their positions: one saved state per interval of KV cache capacity.
+    linear_attention_checkpoint_mode: where hybrid (linear-attention) models save their linear-attention state for
+                                prefix caching, LinearAttentionCheckpointMode.INTERVAL (default) or MESSAGE_BOUNDARY.
+                                MESSAGE_BOUNDARY requires enable_prefix_caching.
     dynamic_split_fuse:         whether to split prompt / generate to different scheduling phases.
 
     vLLM-like settings:
@@ -133,6 +201,10 @@ auto scheduler_config_docstring = R"(
         This results in more RAM usage, maximum RAM usage is determined by cache_size or num_kv_blocks parameters.
         When turned off only KV-cache required for batch calculation is kept in memory and
         when a sequence has finished generation its cache is released.
+    share_in_flight_prefix:     Compute a shared prompt prefix once for requests that run at the same time.
+        A new request whose next prompt blocks are being computed by another running request waits, without
+        taking token budget or KV blocks, and reuses those blocks from the prefix cache as they are computed.
+        Requires enable_prefix_caching.
     use_cache_eviction:         Whether to use cache eviction during generation.
     cache_eviction_config       Cache eviction configuration struct.
     use_sparse_attention        Whether to use sparse attention during prefill.
@@ -182,6 +254,24 @@ auto pipeline_metrics_docstring = R"(
       This value represents reserved/allocated memory for the cache and does not
       distinguish between used and unused portions in dynamic cache configurations.
     :type cache_size_in_bytes: int
+
+    :param la_peak_pool_blocks: High-water mark of the linear-attention pool size, including free blocks.
+    :type la_peak_pool_blocks: int
+
+    :param offload_kv_blocks_stored: KV cache offload: KV blocks written to the store since the pipeline started.
+    :type offload_kv_blocks_stored: int
+
+    :param offload_kv_blocks_loaded: KV cache offload: KV blocks read back from the store into device memory.
+    :type offload_kv_blocks_loaded: int
+
+    :param offload_la_blocks_stored: KV cache offload: linear-attention states written to the store.
+    :type offload_la_blocks_stored: int
+
+    :param offload_la_blocks_loaded: KV cache offload: linear-attention states read back from the store.
+    :type offload_la_blocks_loaded: int
+
+    :param offload_blocks_dropped: KV cache offload: blocks and states not written because the staging buffer was full.
+    :type offload_blocks_dropped: int
 )";
 
 std::ostream& operator << (std::ostream& stream, const GenerationResult& generation_result) {
@@ -434,6 +524,73 @@ void init_continuous_batching_pipeline(py::module_& m) {
             .def_readwrite("xattention_stride", &SparseAttentionConfig::xattention_stride)
             .def("to_string", &SparseAttentionConfig::to_string);
 
+    py::enum_<LinearAttentionCheckpointMode>(m, "LinearAttentionCheckpointMode",
+                            R"(Defines where a hybrid (linear-attention) model saves its linear-attention state for prefix caching.
+                               A request can continue a cached prefix only from a position where this state was saved.
+                               :param LinearAttentionCheckpointMode.INTERVAL: Save the state every KV cache block size * cache_interval_multiplier tokens.
+                               :param LinearAttentionCheckpointMode.MESSAGE_BOUNDARY: Save the state at message boundaries: where the prompt's generation prompt starts, at the end of each request and, for requests sharing a prefix, where a request's KV prefix cache hit ends. Positions are rounded down to a KV cache block. Fits multi-turn chats and agents, which resend the conversation with a new message appended.
+)")
+            .value("INTERVAL", LinearAttentionCheckpointMode::INTERVAL)
+            .value("MESSAGE_BOUNDARY", LinearAttentionCheckpointMode::MESSAGE_BOUNDARY);
+    py::enum_<CacheOffloadWritePolicy>(m, "CacheOffloadWritePolicy", "Controls when blocks are written to the offload store.")
+            .value("ON_EVICT", CacheOffloadWritePolicy::ON_EVICT)
+            .value("WRITE_THROUGH", CacheOffloadWritePolicy::WRITE_THROUGH);
+
+    py::class_<CacheStorePluginConfig>(m, "CacheStorePluginConfig", cache_store_plugin_config_docstring)
+            .def(py::init([](const std::string& library_path, const std::string& provider_name,
+                             const std::string& debug_log_path, std::uint32_t timeout_ms,
+                             const std::map<std::string, std::string>& properties) {
+                CacheStorePluginConfig config;
+                config.library_path = library_path;
+                config.provider_name = provider_name;
+                config.debug_log_path = debug_log_path;
+                config.timeout_ms = timeout_ms;
+                config.properties = properties;
+                return config; }),
+                 py::arg("library_path") = std::string{},
+                 py::arg("provider_name") = std::string{},
+                 py::arg("debug_log_path") = std::string{},
+                 py::arg("timeout_ms") = CacheStorePluginConfig::DEFAULT_TIMEOUT_MS,
+                 py::arg("properties") = std::map<std::string, std::string>{})
+            .def_readwrite("library_path", &CacheStorePluginConfig::library_path)
+            .def_readwrite("provider_name", &CacheStorePluginConfig::provider_name)
+            .def_readwrite("debug_log_path", &CacheStorePluginConfig::debug_log_path)
+            .def_readwrite("timeout_ms", &CacheStorePluginConfig::timeout_ms)
+            .def_readwrite("properties", &CacheStorePluginConfig::properties);
+
+    py::class_<CacheOffloadConfig>(m, "CacheOffloadConfig", cache_offload_config_docstring)
+            .def(py::init([](CacheOffloadWritePolicy write_policy, double dram_cache_capacity_gb,
+                             double ssd_cache_capacity_gb, const std::string& kv_cache_dir, bool reuse_ssd_cache,
+                             const std::optional<CacheStorePluginConfig>& plugin) {
+                CacheOffloadConfig config;
+                config.write_policy = write_policy;
+                config.dram_cache_capacity_gb = dram_cache_capacity_gb;
+                config.ssd_cache_capacity_gb = ssd_cache_capacity_gb;
+                config.kv_cache_dir = kv_cache_dir;
+                config.reuse_ssd_cache = reuse_ssd_cache;
+                config.plugin = plugin;
+                return config; }),
+                 py::arg("write_policy") = CacheOffloadWritePolicy::ON_EVICT,
+                 py::arg("dram_cache_capacity_gb") = 0.0,
+                 py::arg("ssd_cache_capacity_gb") = 0.0,
+                 py::arg("kv_cache_dir") = std::string{},
+                 py::arg("reuse_ssd_cache") = true,
+                 py::arg("plugin") = py::none())
+            .def_readwrite("write_policy", &CacheOffloadConfig::write_policy)
+            .def_readwrite("dram_cache_capacity_gb", &CacheOffloadConfig::dram_cache_capacity_gb)
+            .def_readwrite("ssd_cache_capacity_gb", &CacheOffloadConfig::ssd_cache_capacity_gb)
+            .def_readwrite("kv_cache_dir", &CacheOffloadConfig::kv_cache_dir)
+            .def_readwrite("reuse_ssd_cache", &CacheOffloadConfig::reuse_ssd_cache)
+            // A copy, not a reference into the optional: a reference would dangle once the member is reset. Edit the
+            // copy and assign it back, `config.plugin = edited`.
+            .def_property("plugin",
+                          [](const CacheOffloadConfig& self) { return self.plugin; },
+                          [](CacheOffloadConfig& self, const std::optional<CacheStorePluginConfig>& plugin) {
+                              self.plugin = plugin;
+                          })
+            .def("validate", &CacheOffloadConfig::validate)
+            .def("to_string", &CacheOffloadConfig::to_string);
+
     py::class_<SchedulerConfig>(m, "SchedulerConfig", scheduler_config_docstring)
         .def(py::init<>())
         .def_readwrite("max_num_batched_tokens", &SchedulerConfig::max_num_batched_tokens)
@@ -441,13 +598,22 @@ void init_continuous_batching_pipeline(py::module_& m) {
         .def_readwrite("cache_size", &SchedulerConfig::cache_size)
         .def_readwrite("num_linear_attention_blocks", &SchedulerConfig::num_linear_attention_blocks)
         .def_readwrite("cache_interval_multiplier", &SchedulerConfig::cache_interval_multiplier)
+        .def_readwrite("linear_attention_checkpoint_mode", &SchedulerConfig::linear_attention_checkpoint_mode)
         .def_readwrite("dynamic_split_fuse", &SchedulerConfig::dynamic_split_fuse)
         .def_readwrite("max_num_seqs", &SchedulerConfig::max_num_seqs)
         .def_readwrite("enable_prefix_caching", &SchedulerConfig::enable_prefix_caching)
+        .def_readwrite("share_in_flight_prefix", &SchedulerConfig::share_in_flight_prefix)
         .def_readwrite("use_cache_eviction", &SchedulerConfig::use_cache_eviction)
         .def_readwrite("cache_eviction_config", &SchedulerConfig::cache_eviction_config)
         .def_readwrite("use_sparse_attention", &SchedulerConfig::use_sparse_attention)
         .def_readwrite("sparse_attention_config", &SchedulerConfig::sparse_attention_config)
+        // A copy, not a reference into the optional: a reference would dangle once the member is reset. Edit the
+        // copy and assign it back, `scheduler_config.cache_offload = edited`.
+        .def_property("cache_offload",
+                      [](const SchedulerConfig& self) { return self.cache_offload; },
+                      [](SchedulerConfig& self, const std::optional<CacheOffloadConfig>& cache_offload) {
+                          self.cache_offload = cache_offload;
+                      })
         .def("to_string", &SchedulerConfig::to_string);
 
     py::class_<PipelineMetrics>(m, "PipelineMetrics", pipeline_metrics_docstring)
@@ -459,7 +625,12 @@ void init_continuous_batching_pipeline(py::module_& m) {
             .def_readonly("cache_size_in_bytes", &PipelineMetrics::cache_size_in_bytes)
             .def_property_readonly("kv_cache_size_in_bytes", [](const PipelineMetrics& self) { return self.kv_cache_size_in_bytes; })
             .def_readonly("max_cache_usage", &PipelineMetrics::max_cache_usage)
-            .def_readonly("la_peak_pool_blocks", &PipelineMetrics::la_peak_pool_blocks);
+            .def_readonly("la_peak_pool_blocks", &PipelineMetrics::la_peak_pool_blocks)
+            .def_readonly("offload_kv_blocks_stored", &PipelineMetrics::offload_kv_blocks_stored)
+            .def_readonly("offload_kv_blocks_loaded", &PipelineMetrics::offload_kv_blocks_loaded)
+            .def_readonly("offload_la_blocks_stored", &PipelineMetrics::offload_la_blocks_stored)
+            .def_readonly("offload_la_blocks_loaded", &PipelineMetrics::offload_la_blocks_loaded)
+            .def_readonly("offload_blocks_dropped", &PipelineMetrics::offload_blocks_dropped);
 
     py::class_<ContinuousBatchingPipeline>(m, "ContinuousBatchingPipeline", "This class is used for generation with LLMs with continuous batchig")
         .def(py::init([](const std::filesystem::path& models_path, const SchedulerConfig& scheduler_config, const std::string& device, const std::map<std::string, py::object>& llm_plugin_config,
@@ -506,6 +677,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const py::kwargs& kwargs
             ) -> std::shared_ptr<GenerationHandleImpl> {
                 const auto videos_metadata = pyutils::get_videos_metadata_from_kwargs(kwargs);
+                py::gil_scoped_release rel;
                 return pipe.add_request(
                     request_id,
                     prompt,
@@ -530,6 +702,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const ov::Tensor& input_ids,
                const ov::genai::GenerationConfig& generation_config
             ) -> std::shared_ptr<GenerationHandleImpl> {
+                py::gil_scoped_release rel;
                 return pipe.add_request(request_id, input_ids, generation_config);
             },
             py::arg("request_id"),
@@ -543,6 +716,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const std::string& prompt,
                const ov::genai::GenerationConfig& generation_config
             ) -> std::shared_ptr<GenerationHandleImpl> {
+                py::gil_scoped_release rel;
                 return pipe.add_request(request_id, prompt, generation_config);
             },
             py::arg("request_id"),
@@ -560,6 +734,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const py::kwargs& kwargs
             ) -> std::shared_ptr<GenerationHandleImpl> {
                 const auto videos_metadata = pyutils::get_videos_metadata_from_kwargs(kwargs);
+                py::gil_scoped_release rel;
                 return pipe.add_request(
                     request_id,
                     prompt,
@@ -583,6 +758,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const std::vector<ov::Tensor>& images,
                const ov::genai::GenerationConfig& generation_config
             ) -> std::shared_ptr<GenerationHandleImpl> {
+                py::gil_scoped_release rel;
                 return pipe.add_request(request_id, prompt, images, generation_config);
             },
             py::arg("request_id"),

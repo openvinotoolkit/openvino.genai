@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <future>
 #include <optional>
+#include <random>
 #include <thread>
 #include <utility>
 
@@ -19,11 +21,15 @@
 
 #include "continuous_batching/cache/cache_orchestrator.hpp"
 #include "continuous_batching/cache/cache_state_dumper.hpp"
+#include "continuous_batching/cache/default_file_store.hpp"
+#include "continuous_batching/cache/model_identity.hpp"
+#include "continuous_batching/cache/model_identity_memo.hpp"
 #include "continuous_batching/paged_attention_transformations.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "lora/helper.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
+#include "logger.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -62,6 +68,26 @@ size_t get_available_cpu_memory() {
     return std::numeric_limits<size_t>::max();
 }
 
+// Returns the tokens the chat template appends to start a reply, or none when the tokenizer has no chat template.
+std::vector<int64_t> get_generation_prompt_tokens(ov::genai::Tokenizer tokenizer) {
+    if (tokenizer.get_chat_template().empty()) {
+        return {};
+    }
+    const ov::genai::ChatHistory history({{{"role", "user"}, {"content", "x"}}});
+    const std::string with_generation_prompt = tokenizer.apply_chat_template(history, true);
+    const std::string without_generation_prompt = tokenizer.apply_chat_template(history, false);
+    if (with_generation_prompt.size() <= without_generation_prompt.size() ||
+        with_generation_prompt.compare(0, without_generation_prompt.size(), without_generation_prompt) != 0) {
+        return {};
+    }
+    const ov::Tensor ids = tokenizer
+                               .encode(with_generation_prompt.substr(without_generation_prompt.size()),
+                                       {ov::genai::add_special_tokens(false)})
+                               .input_ids;
+    const int64_t* data = ids.data<int64_t>();
+    return std::vector<int64_t>(data, data + ids.get_size());
+}
+
 // Returns 0 when the model does not export intermediate hidden states.
 size_t get_hidden_state_bytes_per_token(const ov::CompiledModel& compiled_model) {
     for (const auto& output : compiled_model.outputs()) {
@@ -75,6 +101,15 @@ size_t get_hidden_state_bytes_per_token(const ov::CompiledModel& compiled_model)
         return static_cast<size_t>(shape[shape.size() - 1].get_length()) * output.get_element_type().size();
     }
     return 0;
+}
+
+/// @return The retention hold that @p request adds to its cached blocks when it finishes
+/// (GenerationConfig::cache_retention): its hint, or priority 0 without one. A cancelled request adds none.
+std::optional<ov::genai::CacheRetentionConfig> get_retention_on_finish(const ov::genai::SequenceGroup::Ptr& request) {
+    if (request->handle_cancelled()) {
+        return std::nullopt;
+    }
+    return request->get_sampling_parameters().cache_retention.value_or(ov::genai::CacheRetentionConfig{});
 }
 
 }  // namespace
@@ -149,6 +184,9 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::ContinuousBatchingImpl(
 }
 
 ContinuousBatchingPipeline::ContinuousBatchingImpl::~ContinuousBatchingImpl() {
+    // Its jobs use the scheduler and the requests, so it stops before anything else goes.
+    m_prefix_fetch_worker.reset();
+
     // manually release all blocks, which can re-initialize OpenVINO plugins during destruction
     if (m_model_runner) {
         try {
@@ -177,10 +215,19 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std::shared_ptr<ov::Model> model,
                                                                              const SchedulerConfig& scheduler_config,
                                                                              const std::string& device,
-                                                                             const ov::AnyMap& properties) {
+                                                                             const ov::AnyMap& all_properties) {
     m_device = device;
+    ov::AnyMap properties = all_properties;
+    const bool model_read_from_directory = properties.erase(MODEL_READ_FROM_DIRECTORY_PROPERTY) != 0;
     SchedulerConfig normalized_config = scheduler_config;
     normalized_config.validate();
+    m_scheduler_trace = SchedulerTrace::create_from_env();
+
+    // Offloaded blocks stay in the SSD tier after this pipeline (a plugin or the in-tree store), so the namespaces
+    // they are stored under need to tell models apart.
+    std::string model_identity;
+    bool model_identity_is_run_private = false;
+    const bool offload_requested = normalized_config.cache_offload.has_value();
 
     // Resolve per-role MODEL_PROPERTIES overlay for the language model and
     // strip the GenAI-only MODEL_PROPERTIES meta key before reaching the OV plugin.
@@ -188,6 +235,71 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
 
     // apply LoRA
     auto filtered_properties = extract_adapters_from_properties(language_model_properties, &m_generation_config.adapters);
+    // The namespace a plugin-backed store opens under is derived from the base model's weights alone (see
+    // compute_model_identity), computed before any adapter is applied below. A pipeline configured with a static
+    // LoRA adapter would therefore share that namespace with the same base model under a different adapter (or
+    // none), silently reusing KV blocks computed under the wrong weights. Until adapters are folded into cache
+    // identity, reject the combination instead of risking that.
+    OPENVINO_ASSERT(!offload_requested || !m_generation_config.adapters,
+                    "KV cache offload is not supported together with LoRA adapters yet, since the store namespace "
+                    "does not distinguish adapters from the base model. Remove cache_offload or the adapters to proceed.");
+
+    // The weights are digested while the device compiles the model. The graph is walked and the constants are collected
+    // here, before compile_model(): only the constants are read on the other thread, since a model must not be used by
+    // two threads at once. A store, the in-tree one or a plugin, opens under the identity only after the compile, so it
+    // never runs under a provisional name; the wait is a memo lookup of milliseconds or the rest of the hashing.
+    struct ModelIdentityTask {
+        std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+        std::future<std::string> weights_digest;
+        std::optional<std::string> structure_digest;
+        std::optional<std::string> failure;
+        // A failed compile must not wait for the hashing to finish.
+        ~ModelIdentityTask() {
+            if (weights_digest.valid()) {
+                cancel->store(true);
+                weights_digest.wait();
+            }
+        }
+    } identity_task;
+    if (offload_requested) {
+        try {
+            identity_task.structure_digest = compute_structure_digest(model);
+            // A model read from a directory remembers its weights digest in the offload directory, so a later run
+            // checks a few pages of the files instead of hashing every weight.
+            std::optional<std::filesystem::path> model_directory;
+            std::filesystem::path memo_directory;
+            if (const auto path_property = properties.find(ov::cache_model_path.name());
+                model_read_from_directory && path_property != properties.end()) {
+                if (path_property->second.is<std::filesystem::path>()) {
+                    model_directory = path_property->second.as<std::filesystem::path>();
+                } else if (path_property->second.is<std::string>()) {
+                    model_directory = std::filesystem::path(path_property->second.as<std::string>());
+                }
+            }
+            const std::string& kv_cache_dir = normalized_config.cache_offload->kv_cache_dir;
+            std::error_code directory_error;
+            if (model_directory.has_value() && !kv_cache_dir.empty() && std::filesystem::is_directory(kv_cache_dir, directory_error)) {
+                memo_directory = std::filesystem::path(kv_cache_dir) / default_file_store_detail::ROOT_DIRECTORY_NAME / ".identity";
+            }
+            identity_task.weights_digest = std::async(
+                std::launch::async,
+                [constants = collect_constants(*model), model_directory, memo_directory, cancel = identity_task.cancel] {
+                    const auto identity_start = std::chrono::steady_clock::now();
+                    bool memo_hit = false;
+                    const std::string digest = model_directory.has_value() && !memo_directory.empty()
+                                                   ? compute_weights_digest_memoized(constants, *model_directory, memo_directory, memo_hit, cancel.get())
+                                                   : compute_weights_digest(constants, cancel.get());
+                    GENAI_DEBUG("Model weights digested in %lld ms, memo %s",
+                                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::steady_clock::now() - identity_start)
+                                                           .count()),
+                                memo_hit ? "hit" : "miss");
+                    return digest;
+                });
+        } catch (const std::exception& error) {
+            identity_task.failure = error.what();
+        }
+    }
     if (m_generation_config.adapters) {
         m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
         set_foreign_tensor_name_prefix(*m_generation_config.adapters,
@@ -218,6 +330,23 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                     "Continuous batching: execution device is expected to be single CPU / single GPU / multi GPUs");
     const std::string execution_device = execution_devices[0];
 
+    if (offload_requested) {
+        try {
+            OPENVINO_ASSERT(!identity_task.failure.has_value(), *identity_task.failure);
+            model_identity = combine_model_identity(*identity_task.structure_digest, identity_task.weights_digest.get()) + '|' +
+                             compute_numerics_fingerprint(compiled_model, utils::singleton_core());
+        } catch (const std::exception& error) {
+            // A model that cannot be told apart from another gets a store of its own for this run: the default store
+            // deletes it on exit, and a plugin gets a namespace that no later run will open.
+            GENAI_WARN("KV cache offload cannot identify the model, so its blocks are not reused by a later run: %s", error.what());
+            if (normalized_config.cache_offload->plugin.has_value()) {
+                std::random_device random_device;
+                model_identity = "run_private_" + std::to_string(random_device()) + "_" + std::to_string(random_device());
+                model_identity_is_run_private = true;
+            }
+        }
+    }
+
     ov::genai::utils::print_compiled_model_properties(compiled_model, "LLM with Paged Attention");
     ov::InferRequest infer_request = compiled_model.create_infer_request();
 
@@ -230,9 +359,16 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     };
     const size_t hidden_state_bytes_per_token =
         normalized_config.enable_prefix_caching ? get_hidden_state_bytes_per_token(compiled_model) : 0;
-    auto cache_orchestrator =
-        CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
+    auto cache_orchestrator = CacheOrchestrator::create(infer_request,
+                                                        normalized_config,
+                                                        get_available_memory,
+                                                        hidden_state_bytes_per_token,
+                                                        model_identity,
+                                                        model_identity_is_run_private);
+    cache_orchestrator->set_execution_mutex(&m_execution_mutex);
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
+    // _publish_completed_cache_blocks() reports every forward pass.
+    cache_orchestrator->enable_computed_token_tracking();
 
     if (cache_orchestrator->has_kv_cache()) {
         const auto& kv_cache_manager = static_cast<const KVCacheManager&>(cache_orchestrator->get_cache_manager(CacheType::KV_CACHE));
@@ -292,6 +428,17 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         m_hidden_state_cache = std::make_unique<HiddenStateCache>([cache_orchestrator, kv_block_size] {
             return cache_orchestrator->get_block_manager(CacheType::KV_CACHE).get_total_block_count() * kv_block_size;
         });
+    }
+
+    // A released request reads its prefix back from the store on the worker, off the steps. Speculative decoding
+    // doesn't release requests by priority (priority scheduling rejects it).
+    if (normalized_config.cache_offload.has_value() && !is_speculative_decoding_component()) {
+        m_prefix_fetch_worker = std::make_unique<PrefixFetchWorker>();
+        m_scheduler->enable_store_reads_for_resumed_requests();
+    }
+
+    if (m_scheduler->linear_attention_checkpoints_need_prompt_ids()) {
+        m_scheduler->set_linear_attention_generation_prompt(get_generation_prompt_tokens(m_tokenizer));
     }
 
     m_sampler = std::make_shared<Sampler>(m_tokenizer, sampler_num_threads);
@@ -356,6 +503,11 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     if (sampling_params_copy.eos_token_id == -1)
         sampling_params_copy.set_eos_token_id(m_generation_config.eos_token_id);
     sampling_params_copy.validate();
+    // The main and the draft model each have an offload store; keeping the same prefixes in both is not done yet.
+    OPENVINO_ASSERT(!sampling_params_copy.cache_retention.has_value() ||
+                        !m_scheduler->get_config().cache_offload.has_value() || !is_speculative_decoding_component(),
+                    "GenerationConfig cache_retention is not supported yet with speculative decoding when "
+                    "SchedulerConfig cache_offload is set");
     // Beam search selects tokens without the LogitProcessor, so it would sample suppressed ids
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
@@ -409,12 +561,31 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
-        initialize_prefix_cache(sequence_group);
-        sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
+    }
+    // Restoring may read from a slow store, and step() waits for the awaiting-requests lock, so it runs outside it.
+    // It runs here and not on the fetch worker, so a request added right before step() runs in that step.
+    initialize_prefix_cache(sequence_group);
+    sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
+    {
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        _throw_if_failed();
         m_awaiting_requests.push_back(sequence_group);
     }
 
     return std::make_shared<GenerationHandleImpl>(sequence_group->get_generation_stream(), sampling_params_copy);
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_read_resumed_prefix(const SequenceGroup::Ptr& sequence_group,
+                                                                             size_t max_processed_tokens) noexcept {
+    try {
+        m_scheduler->warm_prefix(sequence_group, max_processed_tokens);
+        // The blocks just read back are the first ones the cache overwrites, so the request takes them before a step
+        // can run.
+        const auto execution_lock = m_scheduler->lock_execution();
+        m_scheduler->complete_store_read(sequence_group);
+    } catch (...) {
+        _fail_pipeline(std::current_exception());
+    }
 }
 
 GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request(
@@ -515,6 +686,13 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reserve_linear_attenti
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_publish_linear_attention_pool_metric() {
     m_pipeline_metrics.la_peak_pool_blocks = m_scheduler->get_linear_attention_pool_blocks_high_water();
+    if (const auto offload = m_scheduler->get_offload_statistics()) {
+        m_pipeline_metrics.offload_kv_blocks_stored = offload->kv.num_stored;
+        m_pipeline_metrics.offload_kv_blocks_loaded = offload->kv.num_loaded;
+        m_pipeline_metrics.offload_la_blocks_stored = offload->la.num_stored;
+        m_pipeline_metrics.offload_la_blocks_loaded = offload->la.num_loaded;
+        m_pipeline_metrics.offload_blocks_dropped = offload->kv.num_dropped_no_buffer + offload->la.num_dropped_no_buffer;
+    }
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_linear_attention_borrowed_rows(
@@ -539,6 +717,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_publish_completed_cach
         const size_t processed_after = sequence_group->get_num_processed_tokens();
         for (const Sequence::Ptr& sequence : sequence_group->get_sequences()) {
             const uint64_t seq_id = sequence->get_id();
+            if (const auto kv_data = scheduler_output.m_kv_paged_attention_data.find(seq_id);
+                kv_data != scheduler_output.m_kv_paged_attention_data.end()) {
+                m_scheduler->mark_computed_tokens(sequence, kv_data->second.num_processed_tokens_before, processed_after);
+            }
             size_t processed_before = 0;
             if (scheduler_output.has_linear_attention_paging_data(seq_id)) {
                 const auto& paging_data = scheduler_output.get_linear_attention_paging_data(seq_id);
@@ -717,7 +899,26 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::step() {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
     }
+    // The only requests have their prefix read from the store before they resume: wait for one instead of running
+    // empty steps. Outside the execution lock, which the read needs. m_requests changes only in steps of this thread.
+    const bool all_reading_store =
+        m_prefix_fetch_worker && !m_requests.empty() &&
+        std::all_of(m_requests.begin(), m_requests.end(), [this](const SequenceGroup::Ptr& request) {
+            return m_scheduler->waits_for_store_read(request);
+        });
+    if (all_reading_store) {
+        m_prefix_fetch_worker->wait_for_progress(std::chrono::milliseconds(10));
+    }
+    // A warm-up that waits to write the device cache goes first: it holds the lock for a block copy, while the steps of
+    // a generation loop follow each other at once and would keep taking it. Bounded, so a step is never held long.
+    if (m_prefix_fetch_worker) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        while (m_scheduler->has_device_cache_writers_waiting() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+    }
 
+    const std::lock_guard<std::recursive_mutex> execution_lock{m_execution_mutex};
     try {
         _step();
     } catch (...) {
@@ -744,6 +945,15 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         scheduler_output = m_scheduler->schedule(m_requests);
         scheduling_timer.end();
 
+        if (m_prefix_fetch_worker) {
+            for (const auto& [sequence_group, max_processed_tokens] : m_scheduler->take_store_reads()) {
+                m_prefix_fetch_worker->submit(sequence_group->get_sampling_parameters().priority,
+                                              [this, sequence_group = sequence_group, max_processed_tokens = max_processed_tokens] {
+                                                  _read_resumed_prefix(sequence_group, max_processed_tokens);
+                                              });
+            }
+        }
+
         m_pipeline_metrics.cache_size_in_bytes = scheduler_output.m_cache_size_in_bytes;
         m_pipeline_metrics.scheduled_requests = scheduler_output.m_scheduled_sequence_groups_ids.size();
         m_pipeline_metrics.cache_usage = scheduler_output.m_cache_usage;
@@ -752,6 +962,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         _register_step_cache_usage(scheduler_output.m_cache_usage);
         m_pipeline_metrics.avg_cache_usage = _get_current_running_average_cache_usage();
         _publish_linear_attention_pool_metric();
+
+        if (m_scheduler_trace) {
+            m_scheduler_trace->record(m_requests, scheduler_output, *m_scheduler);
+        }
 
         const auto& sched_config = m_scheduler->get_config();
         if (sched_config.use_cache_eviction) {
@@ -764,10 +978,16 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     }
 
     // if no tokens were scheduled, we are out of memory => free all requests and return
+    // Only requests of the first scheduled class are failed; requests of later classes keep their state
+    // and run once that class becomes terminal.
     if (scheduler_output.m_total_num_scheduled_tokens == 0) {
         for (size_t i = 0; i < m_requests.size(); ++i) {
             SequenceGroup::Ptr sequence_group = m_requests[i];
-            if (!sequence_group->is_waiting()) {
+            // A released request that waits for its store read or for room to resume runs once that is done.
+            if (m_scheduler->waits_for_store_read(sequence_group) || m_scheduler->waits_to_resume(sequence_group)) {
+                continue;
+            }
+            if (!sequence_group->is_waiting() && scheduler_output.m_first_class.contains(sequence_group)) {
                 _commit_perf_metrics(sequence_group);
                 sequence_group->set_out_of_memory();
                 sequence_group->notify_handle_oom();
@@ -895,8 +1115,24 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
                 m_scheduler->fork_sequence(parent_id, child_id);
         }
 
-        for (auto seq_id : sampler_output.m_dropped_sequences)
-            m_scheduler->free_sequence(seq_id);
+        // A sequence that finished keeps its request's retention hint; a pruned beam is no longer in its group.
+        std::map<uint64_t, SequenceGroup::Ptr> finished_sequence_requests;
+        if (!sampler_output.m_dropped_sequences.empty()) {
+            for (const SequenceGroup::Ptr& request : m_requests) {
+                for (const Sequence::Ptr& sequence : request->get_sequences()) {
+                    if (sequence->has_finished()) {
+                        finished_sequence_requests.emplace(sequence->get_id(), request);
+                    }
+                }
+            }
+        }
+        for (auto seq_id : sampler_output.m_dropped_sequences) {
+            const auto finished = finished_sequence_requests.find(seq_id);
+            m_scheduler->free_sequence(seq_id,
+                                       finished != finished_sequence_requests.end()
+                                           ? get_retention_on_finish(finished->second)
+                                           : std::nullopt);
+        }
 
         free_fork_timer.end();
     }
@@ -946,6 +1182,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         clean_up_requests_timer.end();
     }
 
+    if (m_scheduler_trace) {
+        m_scheduler_trace->complete_step(m_pipeline_metrics.inference_duration, m_pipeline_metrics.sampling_duration);
+    }
     step_timer.end();
 }
 
@@ -1383,10 +1622,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
                 }
             }
 
+            const std::optional<CacheRetentionConfig> retention = get_retention_on_finish(request);
             for (const auto& sequence : request->get_sequences()) {
-                if (m_scheduler->has_block_table(sequence->get_id())) {
-                    m_scheduler->free_sequence(sequence->get_id());
-                }
+                m_scheduler->free_sequence(sequence->get_id(), retention);
             }
             m_sampler->clear_request_info(request->get_request_id());
             requests_iterator = m_requests.erase(requests_iterator);
@@ -1424,9 +1662,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reset_cache_usage_stat
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
     for (const std::shared_ptr<ov::genai::SequenceGroup> request : m_requests) {
         for (const auto& sequence : request->get_sequences()) {
-            if (m_scheduler->has_block_table(sequence->get_id())) {
-                m_scheduler->free_sequence(sequence->get_id());
-            }
+            m_scheduler->free_sequence(sequence->get_id());
         }
         m_sampler->clear_request_info(request->get_request_id());
     }
@@ -1458,9 +1694,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
         for (const auto& sequence : request->get_sequences()) {
             bool sequence_released = true;
             try {
-                if (m_scheduler->has_block_table(sequence->get_id())) {
-                    m_scheduler->free_sequence(sequence->get_id());
-                }
+                m_scheduler->abort_sequence(sequence->get_id());
             } catch (...) {
                 sequence_released = false;
                 released = false;

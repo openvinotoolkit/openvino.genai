@@ -17,6 +17,7 @@
 
 #include "openvino/genai/generation_handle.hpp"
 #include "openvino/genai/generation_config.hpp"
+#include "content_hash.hpp"
 #include "generation_stream.hpp"
 #include "logger.hpp"
 #include "sampling/draft_proposal.hpp"
@@ -78,7 +79,11 @@ class Sequence {
     GenerationFinishReason m_finish_reason = GenerationFinishReason::NONE;
     float m_cumulative_log_prob = 0.0f;
     std::unordered_map<size_t, std::vector<int64_t>> m_prefix_hashes;
+    // Digest chain parallel to m_prefix_hashes, filled only while a digest-keyed consumer asks for it.
+    std::unordered_map<size_t, std::vector<ContentHash>> m_prefix_digests;
     size_t m_prefix_publication_limit = std::numeric_limits<size_t>::max();
+    // Whether the hash covers every embedding value; fixed at the first hash so a chain never mixes both ways.
+    std::optional<bool> m_exact_embedding_hash;
     std::function<size_t(size_t, size_t)> m_prefix_hash_provider;
     SequenceGroup* m_sequence_group = nullptr;
     static std::mutex m_counter_mutex;
@@ -94,9 +99,16 @@ class Sequence {
     static constexpr size_t m_embeddings_hash_calculation_stride = 50; // the stride with which values are taken from embeddings vector
 
     size_t _make_hash(size_t content_length, size_t block_size);
+    size_t _make_prefix_hash(size_t content_length, size_t block_size);
+    ContentHash _make_digest(size_t content_length, size_t block_size);
+    void record_digest(size_t hash, size_t content_length, size_t block_size);
+    /// @param exact_embeddings Whether an embedding enters the content with all its values (the digest, which a store
+    /// that outlives the process keys blocks by) or with a few sampled ones (the in-process hash).
+    void _append_block_content(std::vector<int64_t>& content, size_t block_start_idx, size_t content_length, bool exact_embeddings);
     void truncate_prefix_hashes();
 
     static std::vector<int64_t> _reduce_embedding(const std::vector<float>& embedding);
+    static std::vector<int64_t> _exact_embedding(const std::vector<float>& embedding);
 
     explicit Sequence(const uint64_t id, const SequenceGroupType type, const size_t hidden_size) : m_grouped_id(id), m_type(type), m_hidden_size(hidden_size) {}
 
@@ -113,7 +125,9 @@ class Sequence {
         m_status(seq.m_status),
         m_cumulative_log_prob(seq.m_cumulative_log_prob),
         m_prefix_hashes(seq.m_prefix_hashes),
+        m_prefix_digests(seq.m_prefix_digests),
         m_prefix_publication_limit(seq.m_prefix_publication_limit),
+        m_exact_embedding_hash(seq.m_exact_embedding_hash),
         m_prefix_hash_provider(seq.m_prefix_hash_provider),
         m_sequence_group(seq.m_sequence_group),
         m_generated_ids_embeds(seq.m_generated_ids_embeds),
@@ -459,6 +473,10 @@ public:
     size_t get_hash(size_t content_length, size_t block_size);
     size_t get_hash(size_t block_size);
 
+    /// @return The 128-bit digest of the same prefix get_hash() identifies, a reproducible function of the prefix
+    /// content alone. It is independent of the size_t hash, which std::hash makes implementation-defined.
+    ContentHash get_digest(size_t content_length, size_t block_size);
+
     /// @return Number of leading positions get_hash() can identify. A stop-string trim can make it smaller
     /// than the number of processed tokens.
     size_t get_prefix_identity_length() const;
@@ -544,6 +562,8 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
 
     size_t m_num_streamed_tokens = 0, m_stream_window_size = 0;
     bool m_terminal_notification_sent = false;
+    // Prompt tokens of the last prefix-cache restore that read the offload store and came from the store.
+    size_t m_num_offload_hit_tokens = 0;
     TimePoint m_start_time = std::chrono::steady_clock::now();
     PerfMetrics m_perf_metrics;
 
@@ -1078,6 +1098,17 @@ public:
 
     size_t get_num_prefix_cache_hit_tokens() const {
         return m_perf_metrics.num_prefix_cache_hit_tokens;
+    }
+
+    /// @return Prompt tokens of the last prefix-cache restore that read the KV cache offload store
+    /// (SchedulerConfig::cache_offload) and that came from the store; they are included in
+    /// get_num_prefix_cache_hit_tokens(). Restores from device memory only leave it unchanged.
+    size_t get_num_offload_hit_tokens() const {
+        return m_num_offload_hit_tokens;
+    }
+
+    void set_num_offload_hit_tokens(size_t num_offload_hit_tokens) {
+        m_num_offload_hit_tokens = num_offload_hit_tokens;
     }
 
     void update_perf_metrics(MicroSeconds inference_duration,
