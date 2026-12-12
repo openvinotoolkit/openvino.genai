@@ -24,8 +24,15 @@ def _import_exporter_modules() -> None:
             importlib.import_module(f"{__name__}.{module.name}")
 
 
-def get_native_exporter(model_type: str | None, library: str | None) -> type[NativeExporter] | None:
+def get_native_exporter(
+    model_type: str | None, library: str | None, config: dict | None = None
+) -> type[NativeExporter] | None:
+    """The native exporter of ``model_type`` or, for a config.json without ``model_type``, the exporter that claims the
+    config (see NativeExporter.matches_config)."""
     if library not in (None, "transformers"):
         return None
     _import_exporter_modules()
-    return registered_exporters().get(model_type)
+    exporters = registered_exporters()
+    if model_type is None and config:
+        return next((exporter for exporter in exporters.values() if exporter.matches_config(config)), None)
+    return exporters.get(model_type)
