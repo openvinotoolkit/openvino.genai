@@ -1755,6 +1755,72 @@ def test_vlm_npu_no_exception(ov_npu_pipe_model: VlmModelInfo, cat_tensor):
     ov_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=generation_config)
 
 
+# Qwen3-VL is xfailed on SDPA by ov_pipe_model; the regression is in
+# the stateful SDPA/NPU pipeline, not the paged-attention pipeline.
+VLM_RECOVERY_MODEL = "optimum-intel-internal-testing/tiny-random-qwen2.5-vl"
+VLM_RECOVERY_MAX_PROMPT_LEN = 2048
+
+
+@pytest.mark.skipif(is_transformers_version("<", "5.0"), reason="Qwen2.5-VL export requires Transformers 5.0+")
+@pytest.mark.parametrize("ov_pipe_model", [(VLM_RECOVERY_MODEL, "SDPA")], indirect=True)
+def test_vlm_recovery_after_streaming_validation_error(ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor):
+    pipe = ov_pipe_model.pipeline
+    prompt = PROMPTS[0]
+    generation_config = _setup_generation_config(pipe, max_new_tokens=8, do_sample=False, ignore_eos=True)
+    baseline = pipe.generate(prompt, images=[cat_tensor], generation_config=generation_config)
+
+    # Use a longer prompt so a stale cache belongs to observably different input.
+    # The invalid combination is beam search with streaming, not the prompt.
+    long_prompt = "word " * 1024
+    assert pipe.get_tokenizer().encode(long_prompt).input_ids.size > baseline.perf_metrics.get_num_input_tokens()
+    beam_config = _setup_generation_config(pipe, max_new_tokens=8, do_sample=False)
+    beam_config.num_beams = 2
+
+    for _ in range(2):
+        # Streaming validation happens after embeddings have populated the token cache.
+        with pytest.raises(RuntimeError, match="Currently streaming is possible only with batch size=1"):
+            pipe.generate(long_prompt, images=[cat_tensor], generation_config=beam_config, streamer=lambda _: False)
+
+        for _ in range(2):
+            recovered = pipe.generate(prompt, images=[cat_tensor], generation_config=generation_config)
+            assert recovered.texts == baseline.texts
+            assert recovered.perf_metrics.get_num_input_tokens() == baseline.perf_metrics.get_num_input_tokens()
+
+
+@pytest.mark.skipif(is_transformers_version("<", "5.0"), reason="Qwen2.5-VL export requires Transformers 5.0+")
+@pytest.mark.skipif(**should_skip_npuw_tests())
+@_parametrize_npu_models(
+    VLM_RECOVERY_MODEL,
+    {
+        "DEVICE_PROPERTIES": {
+            "NPU": {
+                "NPUW_DEVICES": "CPU",
+                "NPUW_ONLINE_PIPELINE": "NONE",
+                "MAX_PROMPT_LEN": VLM_RECOVERY_MAX_PROMPT_LEN,
+            }
+        }
+    },
+    "limited_prompt",
+)
+def test_vlm_npu_recovery_after_prompt_length_error(ov_npu_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor):
+    pipe = ov_npu_pipe_model.pipeline
+    prompt = PROMPTS[0]
+    generation_config = _setup_generation_config(pipe, max_new_tokens=8, do_sample=False, ignore_eos=True)
+    baseline = pipe.generate(prompt, images=[cat_tensor], generation_config=generation_config)
+
+    over_limit_prompt = "word " * (2 * VLM_RECOVERY_MAX_PROMPT_LEN)
+    assert pipe.get_tokenizer().encode(over_limit_prompt).input_ids.size > VLM_RECOVERY_MAX_PROMPT_LEN
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="VLM pipeline on NPU may only process input embeddings up to"):
+            pipe.generate(over_limit_prompt, images=[cat_tensor], generation_config=generation_config)
+
+        for _ in range(2):
+            recovered = pipe.generate(prompt, images=[cat_tensor], generation_config=generation_config)
+            assert recovered.texts == baseline.texts
+            assert recovered.perf_metrics.get_num_input_tokens() == baseline.perf_metrics.get_num_input_tokens()
+
+
 @pytest.fixture(
     scope="module",
     params=[
