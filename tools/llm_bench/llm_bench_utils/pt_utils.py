@@ -176,9 +176,11 @@ def create_image_gen_model(model_path, device, memory_data_collector, **kwargs):
     else:
         raise RuntimeError('==Failure ==: no device to load')
 
-    if kwargs['torch_compile_backend']:
-        backend = kwargs['torch_compile_backend']
-        compiled_model = run_torch_compile(pipe, backend, memory_data_collector if kwargs.get("mem_consumption") else None)
+    if kwargs["torch_compile_backend"]:
+        backend = kwargs["torch_compile_backend"]
+        compiled_model = run_torch_compile(
+            pipe, backend, memory_data_collector=memory_data_collector if kwargs.get("mem_consumption") else None
+        )
         pipe = compiled_model
     return pipe, from_pretrain_time, False, None
 
@@ -531,9 +533,11 @@ def create_text_2_speech_model(model_path, device, memory_data_collector, **kwar
     else:
         raise RuntimeError('==Failure ==: no device to load')
 
-    if kwargs['torch_compile_backend']:
-        backend = kwargs['torch_compile_backend']
-        compiled_model = run_torch_compile(pipe, backend, memory_data_collector if kwargs.get("mem_consumption") else None)
+    if kwargs["torch_compile_backend"]:
+        backend = kwargs["torch_compile_backend"]
+        compiled_model = run_torch_compile(
+            pipe, backend, memory_data_collector=memory_data_collector if kwargs.get("mem_consumption") else None
+        )
         pipe = compiled_model
 
     return pipe, processor, vocoder, from_pretrain_time, False
@@ -572,9 +576,11 @@ def create_ldm_super_resolution_model(model_path, device, memory_data_collector,
     else:
         raise RuntimeError('==Failure ==: no device to load')
 
-    if kwargs['torch_compile_backend']:
-        backend = kwargs['torch_compile_backend']
-        compiled_model = run_torch_compile(pipe, backend, memory_data_collector if kwargs.get("mem_consumption") else None)
+    if kwargs["torch_compile_backend"]:
+        backend = kwargs["torch_compile_backend"]
+        compiled_model = run_torch_compile(
+            pipe, backend, memory_data_collector=memory_data_collector if kwargs.get("mem_consumption") else None
+        )
         pipe = compiled_model
     return pipe, from_pretrain_time
 
@@ -618,9 +624,11 @@ def create_text_reranker_model(model_path: Path, device: str, memory_monitor, **
 
     pipe.to(device)
 
-    if kwargs['torch_compile_backend']:
-        backend = kwargs['torch_compile_backend']
-        compiled_model = run_torch_compile(pipe, backend, memory_monitor if kwargs.get("mem_consumption") else None)
+    if kwargs["torch_compile_backend"]:
+        backend = kwargs["torch_compile_backend"]
+        compiled_model = run_torch_compile(
+            pipe, backend, memory_data_collector=memory_monitor if kwargs.get("mem_consumption") else None
+        )
         pipe = compiled_model
 
     return pipe, processor, from_pretrain_time, None, False
@@ -669,7 +677,7 @@ def create_video_gen_model(model_path, device, memory_data_collector, **kwargs):
     if kwargs["torch_compile_backend"]:
         backend = kwargs["torch_compile_backend"]
         compiled_model = run_torch_compile(
-            pipe, backend, memory_data_collector if kwargs.get("mem_consumption") else None
+            pipe, backend, memory_data_collector=memory_data_collector if kwargs.get("mem_consumption") else None
         )
         pipe = compiled_model
 
