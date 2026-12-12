@@ -55,6 +55,8 @@ struct clip_image_f32 {
 ov::Tensor clip_image_f32_to_tensor(const clip_image_f32& image);
 
 void bicubic_resize(const clip_image_u8& img, clip_image_u8& dst, int target_width, int target_height);
+/// @brief Same as above, reading a u8 [1, height, width, 3] tensor without copying it first.
+void bicubic_resize(const ov::Tensor& image, clip_image_u8& dst, int target_width, int target_height);
 void bilinear_resize(const clip_image_u8& src, clip_image_u8& dst, int target_width, int target_height);
 void lanczos_resize(const clip_image_u8& src, clip_image_u8& dst, int target_width, int target_height);
 
