@@ -3,17 +3,122 @@
 
 #include "visual_language/lfm3_vl/classes.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <sstream>
 
 #include "openvino/genai/visual_language/perf_metrics.hpp"
 #include "visual_language/clip.hpp"
+#include "visual_language/lfm3_vl/npu/static_model.hpp"
 #include "visual_language/qwen2vl/classes.hpp"
 #include "visual_language/qwen3_vl/classes.hpp"
 
 namespace ov::genai {
+
+namespace {
+
+std::unique_ptr<CircularBufferQueue<ov::InferRequest>> create_requests(ov::CompiledModel& compiled_model) {
+    return std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+        compiled_model.get_property(ov::optimal_number_of_infer_requests),
+        [&compiled_model]() -> ov::InferRequest {
+            return compiled_model.create_infer_request();
+        });
+}
+
+bool fits(const ImageSize& grid, const ImageSize& size, size_t patch_size) {
+    return size.height <= grid.height * patch_size && size.width <= grid.width * patch_size;
+}
+
+}  // namespace
+
+ImageSize lfm3_vl_smart_resize(size_t height,
+                               size_t width,
+                               size_t factor,
+                               size_t num_frames,
+                               size_t temporal_factor,
+                               double min_pixels,
+                               double max_pixels) {
+    const size_t rounded_frames =
+        static_cast<size_t>(std::nearbyint(static_cast<double>(num_frames) / temporal_factor)) * temporal_factor;
+    ImageSize target{
+        static_cast<size_t>(std::nearbyint(static_cast<double>(height) / factor)) * factor,
+        static_cast<size_t>(std::nearbyint(static_cast<double>(width) / factor)) * factor,
+    };
+    if (rounded_frames * target.height * target.width > max_pixels) {
+        const double beta = std::sqrt(static_cast<double>(num_frames) * height * width / max_pixels);
+        target.height = std::max(factor, static_cast<size_t>(std::floor(height / beta / factor)) * factor);
+        target.width = std::max(factor, static_cast<size_t>(std::floor(width / beta / factor)) * factor);
+    } else if (rounded_frames * target.height * target.width < min_pixels) {
+        const double beta = std::sqrt(min_pixels / (static_cast<double>(num_frames) * height * width));
+        target.height = static_cast<size_t>(std::ceil(height * beta / factor)) * factor;
+        target.width = static_cast<size_t>(std::ceil(width * beta / factor)) * factor;
+    }
+    return target;
+}
+
+std::pair<size_t, ImageSize> lfm3_vl_fit_static_grid(size_t height,
+                                                     size_t width,
+                                                     size_t factor,
+                                                     size_t patch_size,
+                                                     const ImageSize& target,
+                                                     const std::vector<ImageSize>& grids) {
+    OPENVINO_ASSERT(!grids.empty(), "LFM3-VL static grid list is empty.");
+    for (size_t index = 0; index < grids.size(); ++index) {
+        if (fits(grids[index], target, patch_size)) {
+            return {index, target};
+        }
+    }
+    // Larger than every grid: resize as the processor would with a lower max_pixels, and take the grid that keeps the
+    // most patches. The budget keeps both sides inside the grid after the downscale branch.
+    const ImageSize rounded = lfm3_vl_smart_resize(height, width, factor, 1, 1, 0, std::numeric_limits<double>::max());
+    std::pair<size_t, ImageSize> best{grids.size(), {}};
+    for (size_t index = 0; index < grids.size(); ++index) {
+        const double grid_height = static_cast<double>(grids[index].height * patch_size);
+        const double grid_width = static_cast<double>(grids[index].width * patch_size);
+        double max_pixels = std::min({grid_height * grid_width,
+                                      width * grid_height * grid_height / height,
+                                      height * grid_width * grid_width / width});
+        if (!fits(grids[index], rounded, patch_size)) {
+            // Plain rounding overflows the grid: force the downscale branch, which rounds down.
+            max_pixels = std::min(max_pixels, rounded.height * rounded.width - 1.0);
+        }
+        const ImageSize capped = lfm3_vl_smart_resize(height, width, factor, 1, 1, 0, max_pixels);
+        if (best.first == grids.size() || capped.height * capped.width > best.second.height * best.second.width) {
+            best = {index, capped};
+        }
+    }
+    OPENVINO_ASSERT(fits(grids[best.first], best.second, patch_size),
+                    "LFM3-VL image does not fit the vision model's static grid.");
+    return best;
+}
+
+VisionEncoderLFM3VL::VisionEncoderLFM3VL(const VLMModelSource& source,
+                                         const std::string& device,
+                                         const ov::AnyMap properties)
+    : VisionEncoder(source, ConfigOnlyTag{}) {
+    auto model_properties = utils::get_model_properties(properties, "vision_embeddings", device);
+    const auto grids = pop_lfm3_vl_static_grids(model_properties, device, m_processor_config.merge_size);
+    if (grids.empty()) {
+        auto compiled_model = source.compile_model("vision_embeddings", device, model_properties);
+        utils::print_compiled_model_properties(compiled_model, "VLM vision embeddings model");
+        m_ireq_queue_vision_encoder = create_requests(compiled_model);
+        return;
+    }
+    const auto model = source.read_model("vision_embeddings");
+    for (const ImageSize& grid : grids) {
+        auto compiled_model = utils::singleton_core().compile_model(make_lfm3_vl_static_vision_model(model, grid),
+                                                                    device,
+                                                                    model_properties);
+        utils::print_compiled_model_properties(
+            compiled_model,
+            ("VLM vision embeddings model " + std::to_string(grid.height) + "x" + std::to_string(grid.width)).c_str());
+        m_static_grids.push_back({grid, create_requests(compiled_model)});
+    }
+}
 
 EncodedImage VisionEncoderLFM3VL::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
     const ProcessorConfig config = ProcessorConfig::from_any_map(config_map, m_processor_config);
@@ -53,20 +158,17 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
     // Image limits are spatial; video limits cover all temporally padded frames.
     const size_t temporal_factor = is_video ? config.temporal_patch_size : 1;
     const size_t num_frames = std::max(frames.size(), temporal_factor);
-    const size_t rounded_frames =
-        static_cast<size_t>(std::nearbyint(static_cast<double>(num_frames) / temporal_factor)) * temporal_factor;
-    ImageSize target{
-        static_cast<size_t>(std::nearbyint(static_cast<double>(height) / factor)) * factor,
-        static_cast<size_t>(std::nearbyint(static_cast<double>(width) / factor)) * factor,
-    };
-    if (rounded_frames * target.height * target.width > config.max_pixels) {
-        const double beta = std::sqrt(static_cast<double>(num_frames) * height * width / config.max_pixels);
-        target.height = std::max(factor, static_cast<size_t>(std::floor(height / beta / factor)) * factor);
-        target.width = std::max(factor, static_cast<size_t>(std::floor(width / beta / factor)) * factor);
-    } else if (rounded_frames * target.height * target.width < config.min_pixels) {
-        const double beta = std::sqrt(config.min_pixels / (static_cast<double>(num_frames) * height * width));
-        target.height = static_cast<size_t>(std::ceil(height * beta / factor)) * factor;
-        target.width = static_cast<size_t>(std::ceil(width * beta / factor)) * factor;
+    ImageSize target =
+        lfm3_vl_smart_resize(height, width, factor, num_frames, temporal_factor, config.min_pixels, config.max_pixels);
+    const StaticGrid* static_grid = nullptr;
+    if (!m_static_grids.empty()) {
+        std::vector<ImageSize> grids;
+        for (const StaticGrid& grid : m_static_grids) {
+            grids.push_back(grid.grid);
+        }
+        const auto [index, fitted] = lfm3_vl_fit_static_grid(height, width, factor, config.patch_size, target, grids);
+        static_grid = &m_static_grids[index];
+        target = fitted;
     }
     std::vector<clip_image_u8> resized_frames;
     resized_frames.reserve(frames.size());
@@ -82,12 +184,17 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
     const size_t grid_w = target.width / config.patch_size;
     const size_t patch_dim = 3 * config.temporal_patch_size * config.patch_size * config.patch_size;
     const size_t num_groups = (frames.size() + config.temporal_patch_size - 1) / config.temporal_patch_size;
-    ov::Tensor pixel_values(ov::element::f32, {num_groups, grid_h, grid_w, patch_dim});
-    float* dst = pixel_values.data<float>();
+    const ImageSize padded = static_grid ? static_grid->grid : ImageSize{grid_h, grid_w};
+    ov::Tensor pixel_values(ov::element::f32, {num_groups, padded.height, padded.width, patch_dim});
+    if (static_grid) {
+        std::fill_n(pixel_values.data<float>(), pixel_values.get_size(), 0.0f);
+    }
     // Optimum undoes Qwen's merge-block ordering before invoking the exported vision model.
     for (size_t group = 0; group < num_groups; ++group) {
         for (size_t row = 0; row < grid_h; ++row) {
             for (size_t col = 0; col < grid_w; ++col) {
+                float* dst =
+                    pixel_values.data<float>() + ((group * padded.height + row) * padded.width + col) * patch_dim;
                 for (size_t channel = 0; channel < 3; ++channel) {
                     // Match Torchvision's fused rescaling and normalization.
                     const float mean = config.image_mean[channel] * 255.0f;
@@ -107,22 +214,63 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
             }
         }
     }
-    CircularBufferQueueElementGuard<ov::InferRequest> guard(m_ireq_queue_vision_encoder.get());
-    ov::InferRequest& encoder = guard.get();
-    encoder.set_tensor("pixel_values", pixel_values);
-    encoder.infer();
-    const ov::Tensor output = encoder.get_output_tensor();
     const size_t num_tokens = grid_h * grid_w / (config.merge_size * config.merge_size);
-    OPENVINO_ASSERT(output.get_shape().size() == 3 && output.get_shape()[0] == num_groups &&
-                        output.get_shape()[1] == num_tokens,
-                    "LFM3-VL vision output shape does not match the temporal and spatial patch grid.");
     EncodedVideo result;
     result.frame_num = num_groups;
     result.num_video_tokens = num_groups * num_tokens;
     result.resized_source_size = {grid_h, grid_w};
-    result.video_features = ov::Tensor(output.get_element_type(), output.get_shape());
-    output.copy_to(result.video_features);
-    result.video_features.set_shape({1, result.num_video_tokens, output.get_shape()[2]});
+    if (!static_grid) {
+        CircularBufferQueueElementGuard<ov::InferRequest> guard(m_ireq_queue_vision_encoder.get());
+        ov::InferRequest& encoder = guard.get();
+        encoder.set_tensor("pixel_values", pixel_values);
+        encoder.infer();
+        const ov::Tensor output = encoder.get_output_tensor();
+        OPENVINO_ASSERT(output.get_shape().size() == 3 && output.get_shape()[0] == num_groups &&
+                            output.get_shape()[1] == num_tokens,
+                        "LFM3-VL vision output shape does not match the temporal and spatial patch grid.");
+        result.video_features = ov::Tensor(output.get_element_type(), output.get_shape());
+        output.copy_to(result.video_features);
+        result.video_features.set_shape({1, result.num_video_tokens, output.get_shape()[2]});
+        return result;
+    }
+    ov::Tensor mask(ov::element::i64, {1, padded.height, padded.width});
+    int64_t* mask_data = mask.data<int64_t>();
+    for (size_t row = 0; row < padded.height; ++row) {
+        for (size_t col = 0; col < padded.width; ++col) {
+            mask_data[row * padded.width + col] = row < grid_h && col < grid_w;
+        }
+    }
+    const size_t merged_rows = grid_h / config.merge_size;
+    const size_t merged_cols = grid_w / config.merge_size;
+    const size_t padded_merged_cols = padded.width / config.merge_size;
+    CircularBufferQueueElementGuard<ov::InferRequest> guard(static_grid->requests.get());
+    ov::InferRequest& encoder = guard.get();
+    encoder.set_tensor(lfm3_vl_pixel_attention_mask, mask);
+    for (size_t group = 0; group < num_groups; ++group) {
+        const size_t group_size = padded.height * padded.width * patch_dim;
+        encoder.set_tensor("pixel_values",
+                           ov::Tensor(ov::element::f32,
+                                      {1, padded.height, padded.width, patch_dim},
+                                      pixel_values.data<float>() + group * group_size));
+        encoder.infer();
+        const ov::Tensor output = encoder.get_output_tensor();
+        const ov::Shape& shape = output.get_shape();
+        OPENVINO_ASSERT(
+            shape.size() == 3 && shape[0] == 1 && shape[1] == padded.height / config.merge_size * padded_merged_cols,
+            "LFM3-VL vision output shape does not match the static patch grid.");
+        if (!result.video_features) {
+            result.video_features = ov::Tensor(output.get_element_type(), {1, result.num_video_tokens, shape[2]});
+        }
+        // The output holds the padded grid after the merge in row-major order; keep the tokens of the real region.
+        const size_t token_bytes = shape[2] * output.get_element_type().size();
+        const auto* src = static_cast<const uint8_t*>(output.data());
+        auto* dst = static_cast<uint8_t*>(result.video_features.data()) + group * num_tokens * token_bytes;
+        for (size_t row = 0; row < merged_rows; ++row) {
+            std::memcpy(dst + row * merged_cols * token_bytes,
+                        src + row * padded_merged_cols * token_bytes,
+                        merged_cols * token_bytes);
+        }
+    }
     return result;
 }
 
