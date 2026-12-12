@@ -1798,6 +1798,102 @@ def test_qwen3_asr_split_multi_chunk_audio(pipelines_fixture, device):
             assert result.perf_metrics.get_num_generated_tokens() == 8
 
 
+@pytest.mark.qwen3_asr_split_export
+@pytest.mark.skipif(**should_skip_npuw_tests())
+@pytest.mark.parametrize("device", [pytest.param("NPU", id="qwen3-asr-split-NPU")])
+def test_qwen3_asr_split_npu_prompt_buckets(device, capfd, monkeypatch):
+    model_path = qwen3_asr_split_model_path()
+    monkeypatch.setenv("OPENVINO_LOG_LEVEL", "3")
+    model_log = "Model: VLM language model"
+    bucket_prefix = f"{model_log} (prompt capacity "
+
+    def compiled_models():
+        return [line for line in capfd.readouterr().out.splitlines() if line.startswith(model_log)]
+
+    device_properties = {device: NPUW_CPU_PROPERTIES}
+    fixed = ov_genai.ASRPipeline(model_path, device, DEVICE_PROPERTIES=device_properties)
+    assert compiled_models() == [model_log]
+    bucketed = ov_genai.ASRPipeline(
+        model_path, device, DEVICE_PROPERTIES=device_properties, NPU_PROMPT_BUCKETS=True, EXPORT_BLOB=False, BLOB_PATH=""
+    )
+    assert not compiled_models()
+    options = dict(language="English", max_new_tokens=4, ignore_eos=True)
+    capacities = []
+    for seconds in (1, 15, 1):
+        audio = make_deterministic_audio(seconds * 16000)
+        expected = fixed.generate(audio, **options)
+        assert not compiled_models()
+        result = bucketed.generate(audio, **options)
+        assert result.texts == expected.texts
+        assert result.languages == expected.languages
+        assert result.perf_metrics.get_num_generated_tokens() == expected.perf_metrics.get_num_generated_tokens() == 4
+        compiled = compiled_models()
+        if len(capacities) == 2:
+            assert not compiled
+        else:
+            assert len(compiled) == 1 and compiled[0].startswith(bucket_prefix)
+            capacities.append(int(compiled[0].removeprefix(bucket_prefix).removesuffix(")")))
+    assert capacities[0] < capacities[1]
+    assert all(capacity in (64, 128, 256, 512) for capacity in capacities)
+
+
+@pytest.mark.qwen3_asr_split_export
+@pytest.mark.skipif(**should_skip_npuw_tests())
+@pytest.mark.parametrize("device", [pytest.param("NPU", id="qwen3-asr-split-NPU")])
+def test_qwen3_asr_split_npu_history_prompt_budget(device, capfd, monkeypatch):
+    model_path = qwen3_asr_split_model_path()
+    monkeypatch.setenv("OPENVINO_LOG_LEVEL", "3")
+    model_log = "Model: VLM language model"
+
+    def compiled_models():
+        return [line for line in capfd.readouterr().out.splitlines() if line.startswith(model_log)]
+
+    pipeline = ov_genai.VLMPipeline(
+        model_path,
+        device,
+        ATTENTION_BACKEND="SDPA",
+        DEVICE_PROPERTIES={device: NPUW_CPU_PROPERTIES},
+        NPU_PROMPT_BUCKETS=True,
+    )
+    pipeline.finish_chat()
+    assert not compiled_models()
+
+    audio = openvino.Tensor(make_deterministic_audio(16000))
+    history = ov_genai.ChatHistory([{"role": "user", "content": "Transcribe this audio."}])
+    with pytest.raises(RuntimeError, match="Qwen3-ASR does not support chat mode"):
+        pipeline.generate(history, audios=[audio], generation_config=ov_genai.GenerationConfig(max_new_tokens=4))
+    pipeline.finish_chat()
+    assert not compiled_models()
+
+    prompt = (
+        "<|im_start|>system\n<|im_end|>\n"
+        "<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_end|><|im_end|>\n"
+        "<|im_start|>assistant\nlanguage English<asr_text>"
+    )
+
+    def generate(max_new_tokens):
+        config = ov_genai.GenerationConfig(max_new_tokens=max_new_tokens, ignore_eos=True, apply_chat_template=False)
+        result = pipeline.generate(prompt, audios=[audio], generation_config=config)
+        assert result.perf_metrics.get_num_generated_tokens() == max_new_tokens
+        return result
+
+    capacities = (64, 128, 256, 512, 1024)
+    low = generate(4)
+    prompt_len = low.perf_metrics.get_num_input_tokens()
+    low_capacity = next(capacity for capacity in capacities if capacity >= prompt_len)
+    assert compiled_models() == [f"{model_log} (prompt capacity {low_capacity})"]
+
+    high_budget = 128 + low_capacity - prompt_len + 1
+    high_capacity = next(capacity for capacity in capacities if capacity > low_capacity)
+    high = generate(high_budget)
+    assert high.perf_metrics.get_num_input_tokens() == prompt_len
+    assert compiled_models() == [f"{model_log} (prompt capacity {high_capacity})"]
+
+    repeated = generate(high_budget)
+    assert repeated.texts == high.texts
+    assert not compiled_models()
+
+
 @pytest.mark.parametrize("model_id", ["openai/whisper-tiny", QWEN3_ASR_MODEL_ID])
 def test_attention_backend_without_paged_attention(model_id):
     _, path, _, _ = read_asr_model(

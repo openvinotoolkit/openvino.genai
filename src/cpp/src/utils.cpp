@@ -833,8 +833,8 @@ void get_npu_model_config(ov::AnyMap& properties,
         kv_desc.min_response_len = pop_int_and_cast(properties, "MIN_RESPONSE_LEN").value_or(444u);
         update_npu_config_whisper(properties, kv_pos, kv_desc);
     } else {
-        kv_desc.max_prompt_len = pop_int_and_cast(properties, "MAX_PROMPT_LEN").value_or(1024u);
-        kv_desc.min_response_len = pop_int_and_cast(properties, "MIN_RESPONSE_LEN").value_or(128u);
+        kv_desc.max_prompt_len = pop_int_and_cast(properties, "MAX_PROMPT_LEN").value_or(DEFAULT_NPU_MAX_PROMPT_LEN);
+        kv_desc.min_response_len = pop_int_and_cast(properties, "MIN_RESPONSE_LEN").value_or(DEFAULT_NPU_MIN_RESPONSE_LEN);
         update_npu_config(properties, kv_pos, kv_desc);
     }
 }
