@@ -22,6 +22,8 @@ using ov::genai::fsmn_vad::LFR_WINDOW;
 // Frame counts and energy alignment assume one LFR frame per filter-bank frame.
 static_assert(LFR_STRIDE == 1);
 
+constexpr size_t LFR_CONTEXT = (LFR_WINDOW - 1) / 2;
+
 constexpr ov::genai::audio_processing::lfr::Layout LFR_LAYOUT{.feature_size = MEL_BINS,
                                                               .window = LFR_WINDOW,
                                                               .stride = LFR_STRIDE};
@@ -88,6 +90,46 @@ void FSMNVADFeatureExtractor::extract(const std::span<const float> audio,
     for (size_t row = 0; row < count; ++row) {
         decibels[row] = frame_decibel(audio.subspan((first_frame + row) * FRAME_SHIFT).first<FRAME_LENGTH>());
     }
+}
+
+VADStreamingFeatureExtractor::VADStreamingFeatureExtractor(const FSMNVADFeatureExtractor& extractor)
+    : m_extractor(extractor) {}
+
+FeatureRows VADStreamingFeatureExtractor::push(const std::span<const float> audio) {
+    OPENVINO_ASSERT(!m_finished, "FSMN-VAD audio pushed after the recording finished");
+    m_audio.insert(m_audio.end(), audio.begin(), audio.end());
+    const size_t received_frames = m_audio_first_frame + FSMNVADFeatureExtractor::frame_count(m_audio.size());
+    FeatureRows rows = extract_until(received_frames > LFR_CONTEXT ? received_frames - LFR_CONTEXT : 0);
+    const size_t first_needed_frame = m_next_frame > LFR_CONTEXT ? m_next_frame - LFR_CONTEXT : 0;
+    if (first_needed_frame > m_audio_first_frame) {
+        m_audio.erase(
+            m_audio.begin(),
+            m_audio.begin() + static_cast<std::ptrdiff_t>((first_needed_frame - m_audio_first_frame) * FRAME_SHIFT));
+        m_audio_first_frame = first_needed_frame;
+    }
+    return rows;
+}
+
+FeatureRows VADStreamingFeatureExtractor::finish() {
+    OPENVINO_ASSERT(!m_finished, "FSMN-VAD recording already finished");
+    m_finished = true;
+    FeatureRows rows = extract_until(m_audio_first_frame + FSMNVADFeatureExtractor::frame_count(m_audio.size()));
+    m_audio.clear();
+    return rows;
+}
+
+FeatureRows VADStreamingFeatureExtractor::extract_until(const size_t end_frame) {
+    FeatureRows rows;
+    rows.first_frame = m_next_frame;
+    if (end_frame <= m_next_frame) {
+        return rows;
+    }
+    const size_t count = end_frame - m_next_frame;
+    rows.features.resize(count * FEATURE_SIZE);
+    rows.energy_db.resize(count);
+    m_extractor.extract(m_audio, m_next_frame - m_audio_first_frame, rows.features, rows.energy_db);
+    m_next_frame = end_frame;
+    return rows;
 }
 
 }  // namespace ov::genai::fsmn_vad

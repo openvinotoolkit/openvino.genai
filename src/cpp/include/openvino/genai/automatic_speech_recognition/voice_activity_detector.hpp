@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -65,7 +66,7 @@ public:
      * openvino_model.xml, openvino_model.bin and am.mvn.
      * @param device OpenVINO device, e.g. "CPU".
      * @param properties OpenVINO compile properties. Inference precision defaults to f32 unless set.
-     * Segmentation properties are rejected here; pass them to get_speech_timestamps().
+     * Set segmentation properties when calling get_speech_timestamps() or creating a VADStreamingSession.
      */
     VAD(const std::filesystem::path& models_path, const std::string& device, const ov::AnyMap& properties = {});
 
@@ -75,6 +76,9 @@ public:
         : VAD(models_path, device, ov::AnyMap{std::forward<Properties>(properties)...}) {}
 
     ~VAD();
+
+    VAD(const VAD&) = delete;
+    VAD& operator=(const VAD&) = delete;
 
     /**
      * @brief Detects speech in one recording.
@@ -94,6 +98,86 @@ public:
         Properties&&... properties) {
         return get_speech_timestamps(audio, ov::AnyMap{std::forward<Properties>(properties)...});
     }
+
+private:
+    friend class VADStreamingSession;
+
+    class Impl;
+    std::shared_ptr<Impl> m_impl;
+};
+
+/**
+ * @brief A confirmed speech piece or the final result of a recording.
+ */
+struct OPENVINO_GENAI_EXPORTS VADStreamingResult {
+    /// Unmodified input audio; empty for the final result.
+    std::vector<float> samples;
+    /// Piece interval in seconds on the original recording timeline.
+    /// The final result uses {T, T}, where T is the total duration of the pushed audio.
+    SpeechTimestamp timestamp;
+    /// True for the first piece of a speech segment.
+    bool is_speech_start = false;
+    /// True for the last piece of a speech segment. A piece can be both first and last.
+    bool is_speech_end = false;
+    /// True for the single empty result returned after all speech pieces.
+    bool is_final = false;
+};
+
+/**
+ * @brief Detects speech as mono 16 kHz audio arrives.
+ *
+ * Returns confirmed speech audio before a segment ends.
+ * Pieces within a segment are nonempty and contiguous; segments do not overlap.
+ * Uses the same segmentation rules as get_speech_timestamps().
+ * Floating-point differences between inference block sizes can affect decisions near a threshold.
+ *
+ * The VAD object may be destroyed after constructing the session.
+ * Calls on the same session must be sequential.
+ * Separate sessions have independent state and may run concurrently.
+ */
+class OPENVINO_GENAI_EXPORTS VADStreamingSession {
+public:
+    /**
+     * @param vad Detector supplying the compiled model and feature extractor.
+     * @param properties Segmentation properties accepted by VAD::get_speech_timestamps().
+     * @throws ov::Exception if properties are unsupported or invalid.
+     */
+    explicit VADStreamingSession(const VAD& vad, const ov::AnyMap& properties = {});
+
+    template <typename... Properties,
+              typename std::enable_if<ov::util::StringAny<Properties...>::value, bool>::type = true>
+    VADStreamingSession(const VAD& vad, Properties&&... properties)
+        : VADStreamingSession(vad, ov::AnyMap{std::forward<Properties>(properties)...}) {}
+
+    ~VADStreamingSession();
+
+    /// Move-only; push(), end() and read() throw on a moved-from session.
+    VADStreamingSession(VADStreamingSession&&) noexcept;
+    VADStreamingSession& operator=(VADStreamingSession&&) noexcept;
+
+    /**
+     * @brief Buffers mono 16 kHz float PCM for processing by read().
+     * Empty blocks have no effect while input is open.
+     * @throws ov::Exception if input is closed, samples are non-finite, or the session has failed.
+     * A block containing non-finite samples is rejected without changing the session.
+     */
+    void push(const std::vector<float>& audio);
+
+    /**
+     * @brief Marks the end of the recording and permanently closes input.
+     * Call read() to drain the remaining speech pieces and the final result.
+     * @throws ov::Exception if input is already closed or the session has failed.
+     */
+    void end();
+
+    /**
+     * @brief Returns the next result, processing buffered audio synchronously as needed.
+     * @return std::nullopt when no result can be produced yet, or after the final result.
+     *
+     * A processing error permanently fails the session; later push(), end() and read() calls throw.
+     * Previously returned results remain valid.
+     */
+    std::optional<VADStreamingResult> read();
 
 private:
     class Impl;

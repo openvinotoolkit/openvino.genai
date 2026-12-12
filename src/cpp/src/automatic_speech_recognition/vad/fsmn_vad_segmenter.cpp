@@ -158,6 +158,24 @@ std::vector<SpeechSegment> FSMNVADSegmenter::segments() const {
     return segments;
 }
 
+bool FSMNVADSegmenter::is_last_segment_open() const {
+    return !m_segments.empty() && m_state == VadState::in_speech_segment;
+}
+
+size_t FSMNVADSegmenter::pending_audio_start() const {
+    return static_cast<size_t>(m_data_buf_start_frame) * FRAME_SAMPLES;
+}
+
+void FSMNVADSegmenter::discard_closed_segments(const size_t count) {
+    OPENVINO_ASSERT(count == 0 || count < m_segments.size(),
+                    "Cannot discard ",
+                    count,
+                    " of ",
+                    m_segments.size(),
+                    " FSMN-VAD segments; the last segment is kept");
+    m_segments.erase(m_segments.begin(), m_segments.begin() + static_cast<std::ptrdiff_t>(count));
+}
+
 bool FSMNVADSegmenter::is_speech_frame(const double silence_probability, const double decibel) {
     if (decibel < DECIBEL_THRESHOLD) {
         return false;

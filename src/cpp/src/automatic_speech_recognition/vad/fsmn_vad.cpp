@@ -23,7 +23,8 @@ static_assert(ov::genai::fsmn_vad::FRAME_SAMPLES == ov::genai::audio_processing:
 static_assert(ov::genai::VAD_SAMPLE_RATE == ov::genai::audio_processing::kaldi_fbank::SAMPLING_RATE);
 static_assert(FEATURE_SIZE == 400);
 
-constexpr size_t CACHE_COUNT = 4;
+using ov::genai::fsmn_vad::CACHE_COUNT;
+
 constexpr size_t OUTPUT_SIZE = 248;
 const ov::Shape CACHE_SHAPE{1, 128, 19, 1};
 const std::array<std::string, CACHE_COUNT> INPUT_CACHE_NAMES{"in_cache0", "in_cache1", "in_cache2", "in_cache3"};
@@ -72,14 +73,20 @@ void validate_io_contract(const std::shared_ptr<const ov::Model>& model, const s
     }
 }
 
-ov::genai::fsmn_vad::SegmentationConfig get_config(const ov::AnyMap& properties) {
+}  // namespace
+
+namespace ov::genai::fsmn_vad {
+
+bool is_segmentation_property(const std::string& name) {
+    return name == max_end_silence_time_ms.name() || name == max_single_segment_time_ms.name() ||
+           name == speech_noise_threshold.name();
+}
+
+SegmentationConfig segmentation_config(const ov::AnyMap& properties) {
     for (const auto& [name, value] : properties) {
-        OPENVINO_ASSERT(ov::genai::fsmn_vad::is_segmentation_property(name),
-                        "Unsupported FSMN-VAD property '",
-                        name,
-                        "'");
+        OPENVINO_ASSERT(is_segmentation_property(name), "Unsupported FSMN-VAD property '", name, "'");
     }
-    ov::genai::fsmn_vad::SegmentationConfig config;
+    SegmentationConfig config;
     ov::genai::utils::read_anymap_param(properties,
                                         ov::genai::max_end_silence_time_ms.name(),
                                         config.max_end_silence_time_ms);
@@ -90,15 +97,6 @@ ov::genai::fsmn_vad::SegmentationConfig get_config(const ov::AnyMap& properties)
                                         ov::genai::speech_noise_threshold.name(),
                                         config.speech_noise_threshold);
     return config;
-}
-
-}  // namespace
-
-namespace ov::genai::fsmn_vad {
-
-bool is_segmentation_property(const std::string& name) {
-    return name == max_end_silence_time_ms.name() || name == max_single_segment_time_ms.name() ||
-           name == speech_noise_threshold.name();
 }
 
 FSMNVAD::FSMNVAD(const std::filesystem::path& models_path, const std::string& device, const ov::AnyMap& properties)
@@ -115,7 +113,7 @@ FSMNVAD::FSMNVAD(const std::filesystem::path& models_path, const std::string& de
 }
 
 std::vector<SpeechSegment> FSMNVAD::get_speech_segments(const std::vector<float>& audio, const ov::AnyMap& properties) {
-    FSMNVADSegmenter segmenter(get_config(properties));
+    FSMNVADSegmenter segmenter(segmentation_config(properties));
     infer_frame_scores(
         audio,
         [&](const float* silence_probabilities,
@@ -142,44 +140,61 @@ void FSMNVAD::infer_frame_scores(const std::vector<float>& audio, const BlockCal
     }
 
     const size_t buffer_frames = std::min(BLOCK_FRAMES, total_frames);
-    // Keep features alive until the request that wraps them is destroyed.
     std::vector<float> features(buffer_frames * FEATURE_SIZE);
     std::vector<float> decibels(buffer_frames);
     std::vector<float> silence_probabilities(buffer_frames);
 
-    ov::InferRequest request = m_compiled_model.create_infer_request();
-    std::array<ov::Tensor, CACHE_COUNT> caches;
-    for (size_t cache = 0; cache < CACHE_COUNT; ++cache) {
-        caches[cache] = ov::Tensor(ov::element::f32, CACHE_SHAPE);
-        std::fill_n(caches[cache].data<float>(), caches[cache].get_size(), 0.0f);
-        request.set_tensor(INPUT_CACHE_NAMES[cache], caches[cache]);
-    }
-
+    VADInference inference(m_compiled_model);
     for (size_t first = 0; first < total_frames; first += buffer_frames) {
         const size_t count = std::min(buffer_frames, total_frames - first);
         m_feature_extractor.extract(audio,
                                     first,
                                     std::span(features).first(count * FEATURE_SIZE),
                                     std::span(decibels).first(count));
-        request.set_tensor("speech", ov::Tensor(ov::element::f32, {1, count, FEATURE_SIZE}, features.data()));
-        request.infer();
-
-        const ov::Tensor probabilities = request.get_tensor("probabilities");
-        OPENVINO_ASSERT(probabilities.get_shape() == ov::Shape({1, count, OUTPUT_SIZE}),
-                        "FSMN-VAD model returned probabilities of shape ",
-                        probabilities.get_shape(),
-                        " for ",
-                        count,
-                        " frames");
-        // Class 0 is silence.
-        const float* values = probabilities.data<const float>();
-        for (size_t row = 0; row < count; ++row) {
-            silence_probabilities[row] = values[row * OUTPUT_SIZE];
-        }
-        for (size_t cache = 0; cache < CACHE_COUNT; ++cache) {
-            request.get_tensor(OUTPUT_CACHE_NAMES[cache]).copy_to(caches[cache]);
-        }
+        inference.infer(std::span(features).first(count * FEATURE_SIZE), std::span(silence_probabilities).first(count));
         on_block(silence_probabilities.data(), decibels.data(), count, first + count == total_frames);
+    }
+}
+
+VADInference::VADInference(ov::CompiledModel& compiled_model) : m_request(compiled_model.create_infer_request()) {
+    for (size_t cache = 0; cache < CACHE_COUNT; ++cache) {
+        m_caches[cache] = ov::Tensor(ov::element::f32, CACHE_SHAPE);
+        std::fill_n(m_caches[cache].data<float>(), m_caches[cache].get_size(), 0.0f);
+        m_request.set_tensor(INPUT_CACHE_NAMES[cache], m_caches[cache]);
+    }
+}
+
+void VADInference::infer(const std::span<const float> features, const std::span<float> silence_probabilities) {
+    const size_t count = silence_probabilities.size();
+    OPENVINO_ASSERT(features.size() == count * FEATURE_SIZE,
+                    "FSMN-VAD inference got ",
+                    features.size(),
+                    " feature values for ",
+                    count,
+                    " rows of ",
+                    FEATURE_SIZE);
+    if (count == 0) {
+        return;
+    }
+    ov::Tensor speech = m_request.get_tensor("speech");
+    speech.set_shape({1, count, FEATURE_SIZE});
+    std::copy(features.begin(), features.end(), speech.data<float>());
+    m_request.infer();
+
+    const ov::Tensor probabilities = m_request.get_tensor("probabilities");
+    OPENVINO_ASSERT(probabilities.get_shape() == ov::Shape({1, count, OUTPUT_SIZE}),
+                    "FSMN-VAD model returned probabilities of shape ",
+                    probabilities.get_shape(),
+                    " for ",
+                    count,
+                    " frames");
+    // Class 0 is silence.
+    const float* values = probabilities.data<const float>();
+    for (size_t row = 0; row < count; ++row) {
+        silence_probabilities[row] = values[row * OUTPUT_SIZE];
+    }
+    for (size_t cache = 0; cache < CACHE_COUNT; ++cache) {
+        m_request.get_tensor(OUTPUT_CACHE_NAMES[cache]).copy_to(m_caches[cache]);
     }
 }
 

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <span>
+#include <vector>
 
 #include "audio_processing/cmvn.hpp"
 #include "audio_processing/kaldi_fbank.hpp"
@@ -50,6 +51,46 @@ public:
 
 private:
     audio_processing::CMVN m_cmvn;
+};
+
+/**
+ * Feature rows and energies in dB, indexed from the start of the recording.
+ */
+struct FeatureRows {
+    size_t first_frame = 0;
+    std::vector<float> features;
+    std::vector<float> energy_db;
+};
+
+/**
+ * Extracts FSMN-VAD features as audio arrives.
+ * Concatenating push() and finish() results matches extraction of the complete recording.
+ * The supplied FSMNVADFeatureExtractor must outlive this object.
+ */
+class VADStreamingFeatureExtractor {
+public:
+    explicit VADStreamingFeatureExtractor(const FSMNVADFeatureExtractor& extractor);
+
+    /**
+     * Appends audio and returns rows with both future context frames available.
+     * @throws ov::Exception if finish() has been called.
+     */
+    FeatureRows push(std::span<const float> audio);
+
+    /**
+     * Flushes remaining rows, repeating the last filter-bank frame for missing right context.
+     * @throws ov::Exception if called more than once.
+     */
+    FeatureRows finish();
+
+private:
+    FeatureRows extract_until(size_t end_frame);
+
+    const FSMNVADFeatureExtractor& m_extractor;
+    std::vector<float> m_audio;
+    size_t m_audio_first_frame = 0;
+    size_t m_next_frame = 0;
+    bool m_finished = false;
 };
 
 }  // namespace ov::genai::fsmn_vad

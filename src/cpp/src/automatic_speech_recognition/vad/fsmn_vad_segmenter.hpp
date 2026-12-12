@@ -46,9 +46,29 @@ public:
     void push(float silence_probability, float decibel, bool is_final_frame);
 
     /**
-     * Segments detected so far; complete once the final frame has been pushed.
+     * Returns retained speech intervals in original-recording sample indices.
+     * Segment starts are fixed; the current segment's end can only advance.
+     * Pruned intervals are omitted.
      */
     std::vector<SpeechSegment> segments() const;
+
+    /**
+     * True if a segment exists and its end has not been detected.
+     * A segment first detected on the final frame remains marked open.
+     */
+    bool is_last_segment_open() const;
+
+    /**
+     * Sample index where audio that may still be added to a speech segment begins.
+     */
+    size_t pending_audio_start() const;
+
+    /**
+     * Removes the first count closed-segment records without changing detection state.
+     * Consume their output first; the last record is always retained.
+     * @throws ov::Exception if count exceeds the record count or would remove the last record.
+     */
+    void discard_closed_segments(size_t count);
 
 private:
     enum class VadState { start_point_not_detected, in_speech_segment, end_point_detected };
