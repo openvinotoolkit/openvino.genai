@@ -89,6 +89,29 @@ def test_score_rejects_invalid_predictions(tmp_path, columns, error):
         evaluator.score(str(target))
 
 
+@pytest.mark.parametrize("prediction_count", [0, 1, 2])
+def test_score_rejects_short_predictions_with_sample_limit(tmp_path, prediction_count):
+    prompts = ["a", "b", "c"]
+    answers = ["one", "two", "three"]
+    gt = _csv(tmp_path, "gt.csv", prompts, answers)
+    target = _csv(tmp_path, "target.csv", prompts[:prediction_count], answers[:prediction_count])
+    evaluator = SpeechRecognitionEvaluator(gt_data=gt, num_samples=3)
+
+    with pytest.raises(ValueError, match="differ in length"):
+        evaluator.score(target)
+
+
+def test_score_truncates_predictions_before_checking_length(tmp_path):
+    gt = _csv(tmp_path, "gt.csv", ["a", "b"], ["one", "two"])
+    target = _csv(tmp_path, "target.csv", ["a", "b", "c"], ["one", "two", "three"])
+    evaluator = SpeechRecognitionEvaluator(gt_data=gt, num_samples=2)
+
+    per_prompt, aggregate = evaluator.score(target)
+
+    assert per_prompt["similarity"].tolist() == [1.0, 1.0]
+    assert aggregate["similarity"].iloc[0] == 1.0
+
+
 class _FakeTranscriber:
     def __init__(self, transcripts):
         self.transcripts = list(transcripts)
