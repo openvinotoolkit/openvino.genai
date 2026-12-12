@@ -642,3 +642,119 @@ def test_fallback_installs_optimum_intel_on_demand(tmp_path):
     assert (output / "openvino_tokenizer.xml").is_file()
     result = LLMPipeline(output, "CPU").generate("Hello, my name is", GenerationConfig(max_new_tokens=4))
     assert isinstance(result, str)
+
+
+def _internvl_chat_config(architecture: str = "Qwen3ForCausalLM", **overrides) -> dict:
+    return {
+        "model_type": "internvl_chat",
+        "llm_config": {"architectures": [architecture], "model_type": "qwen3"},
+        "vision_config": {"model_type": "intern_vit_6b"},
+        "ps_version": "v2",
+        "select_layer": -1,
+        **overrides,
+    }
+
+
+def test_internvl_chat_exporter_attributes():
+    from openvino_genai._cli.exporters import get_native_exporter
+    from openvino_genai._cli.exporters.internvl_chat import InternVLChatExporter
+
+    assert get_native_exporter("internvl_chat", None) is InternVLChatExporter
+    assert get_native_exporter("internvl_chat", "transformers") is InternVLChatExporter
+    assert get_native_exporter("internvl_chat", "diffusers") is None
+    assert InternVLChatExporter.TASKS == ("image-text-to-text",)
+    # The checkpoint weights are loaded into native transformers classes: the remote code is not run.
+    assert not InternVLChatExporter.REQUIRES_REMOTE_CODE
+
+
+@pytest.mark.parametrize(
+    "config, native",
+    [
+        (_internvl_chat_config(), True),
+        # InternVL2 / 2.5 / 3 checkpoints with other language models are exported by optimum-intel.
+        (_internvl_chat_config("InternLM2ForCausalLM"), False),
+        (_internvl_chat_config("Qwen2ForCausalLM"), False),
+        (_internvl_chat_config(ps_version="v1"), False),
+        (_internvl_chat_config(select_layer=-4), False),
+    ],
+)
+def test_internvl_chat_checkpoints_without_native_support_fall_back_to_optimum_intel(tmp_path, config, native):
+    model_dir = tmp_path / "checkpoint"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(config))
+    model_type, exporter = cli_main.native_exporter_for_model(str(model_dir))
+    assert model_type == "internvl_chat"
+    assert (exporter is not None) == native
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        (["--task", "text-generation-with-past"], "Task `text-generation-with-past` is not supported"),
+        (["--disable-stateful"], "--disable-stateful is not supported"),
+        (["--weight-format", "int4", "--dataset", "contextual"], "Data-aware compression"),
+    ],
+)
+def test_internvl_chat_exporter_rejects_unsupported_options(tmp_path, options, message):
+    from openvino_genai._cli.exporters.internvl_chat import InternVLChatExporter
+
+    args = _export_args("-m", str(tmp_path), *options, str(tmp_path / "out"))
+    with pytest.raises(ValueError, match=message):
+        InternVLChatExporter.validate_args(args)
+
+
+def test_internvl_chat_hub_download_includes_remote_code_referenced_by_auto_map():
+    from huggingface_hub.utils import filter_repo_objects
+
+    from openvino_genai._cli.exporters.internvl_chat import export as internvl_chat
+
+    files = [
+        "config.json",
+        "model.safetensors",
+        "model-00001-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "pytorch_model.bin",
+        "chat_template.jinja",
+        "merges.txt",
+        "vocab.json",
+        "configuration_internvl_chat.py",
+        "modeling_internvl_chat.py",
+        "README.md",
+        "examples/image1.jpg",
+    ]
+    # The remote code is not run by the export, but the exported config.json refers to it through auto_map, so it has
+    # to be downloaded (and copied next to the IRs) even with a cold Hub cache.
+    downloaded = set(filter_repo_objects(files, allow_patterns=internvl_chat._ALLOW_PATTERNS))
+    assert downloaded == set(files) - {"README.md", "examples/image1.jpg"}
+
+
+def test_internvl_chat_weights_are_renamed_to_native_transformers_names():
+    import torch
+
+    from openvino_genai._cli.exporters.internvl_chat.export import convert_state_dict
+
+    qkv = torch.arange(12.0).reshape(6, 2)
+    converted = convert_state_dict(
+        {
+            "vision_model.encoder.layers.0.attn.qkv.weight": qkv,
+            "vision_model.embeddings.class_embedding": torch.zeros(1),
+            "mlp1.3.bias": torch.zeros(1),
+            "language_model.model.layers.0.self_attn.q_norm.weight": torch.zeros(1),
+            "language_model.lm_head.weight": torch.zeros(1),
+        }
+    )
+    prefix = "model.vision_tower.encoder.layer.0.attention"
+    assert torch.equal(converted[f"{prefix}.q_proj.weight"], qkv[:2])
+    assert torch.equal(converted[f"{prefix}.k_proj.weight"], qkv[2:4])
+    assert torch.equal(converted[f"{prefix}.v_proj.weight"], qkv[4:])
+    assert set(converted) == {
+        f"{prefix}.q_proj.weight",
+        f"{prefix}.k_proj.weight",
+        f"{prefix}.v_proj.weight",
+        "model.vision_tower.embeddings.cls_token",
+        "model.multi_modal_projector.linear_2.bias",
+        "model.language_model.layers.0.self_attn.q_norm.weight",
+        "lm_head.weight",
+    }
+    with pytest.raises(ValueError, match="Unexpected weight"):
+        convert_state_dict({"vision_model.unknown": torch.zeros(1)})
