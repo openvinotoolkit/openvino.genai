@@ -767,3 +767,46 @@ def test_eagle3_switch_from_zero_to_speculative(target_model, draft_model, promp
     speculative_metrics = speculative_results.extended_perf_metrics
     assert speculative_metrics is not None
     assert speculative_metrics.draft_model_metrics.get_num_generated_tokens() > 0
+
+
+@pytest.mark.parametrize("num_assistant_tokens,branching_factor,tree_depth", [(0, 0, 0), (4, 2, 2)])
+def test_eagle3_kv_cache_full_stops_without_crashing(num_assistant_tokens, branching_factor, tree_depth):
+    """A tiny NPU KV cache must stop generation gracefully, in both target-only and speculative modes,
+    rather than crash once the cache cannot hold another step (the original 'KV slice out of range' bug)."""
+    target_model_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3-layer10").models_path
+    draft_model_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3-eagle3").models_path
+
+    # MAX_PROMPT_LEN + MIN_RESPONSE_LEN gives a tiny total KV cache so a large max_new_tokens
+    # request is guaranteed to exhaust it well before EOS (which ignore_eos disables anyway).
+    tiny_cache_config = {"MAX_PROMPT_LEN": 64, "MIN_RESPONSE_LEN": 64}
+
+    draft_config = get_npu_llm_properties_for_test()
+    draft_config.update(tiny_cache_config)
+    if num_assistant_tokens > 0:
+        draft_config.update({
+            "MAX_TREE_DEPTH": tree_depth,
+            "MAX_BRANCHING_FACTOR": branching_factor,
+            "MAX_ASSISTANT_TOKENS": num_assistant_tokens,
+        })
+    ov_draft_model = ov_genai.draft_model(draft_model_path, "NPU", **draft_config)
+
+    target_config = get_npu_llm_properties_for_test()
+    target_config.update(tiny_cache_config)
+    ov_pipe = ov_genai.LLMPipeline(target_model_path, "NPU", target_config, draft_model=ov_draft_model)
+
+    generation_config = ov_genai.GenerationConfig(
+        do_sample=False,
+        max_new_tokens=200,
+        ignore_eos=True,
+        num_assistant_tokens=num_assistant_tokens,
+    )
+    if num_assistant_tokens > 0:
+        generation_config.branching_factor = branching_factor
+        generation_config.tree_depth = tree_depth
+
+    # Must return normally: no "KV slice ... out of range" / "KV-Cache is full" exception.
+    results = ov_pipe.generate(["Hello"], generation_config)
+    num_generated_tokens = results.perf_metrics.get_num_generated_tokens()
+
+    # The tiny cache cannot hold max_new_tokens, so generation must have stopped early.
+    assert 0 < num_generated_tokens < generation_config.max_new_tokens

@@ -140,6 +140,16 @@ public:
         return 0;
     }
 
+    /// @brief NPUW KV-cache size (MAX_PROMPT_LEN + MIN_RESPONSE_LEN); 0 when the device is not NPU.
+    size_t kv_total_size() const {
+        return m_kv_total_size;
+    }
+
+    /// @brief KV-cache slots NPUW keeps free for one step's new entries.
+    size_t kv_reserved_slots() const {
+        return m_kv_reserved_slots;
+    }
+
     /// @brief Returns generated token ids for sequence 0.
     ///
     /// Intended for the target wrapper (which always holds a single sequence).
@@ -254,6 +264,8 @@ protected:
     mutable ov::InferRequest m_request;
     ov::genai::utils::KVAxesPosition m_kv_axes_pos;
     size_t m_max_prompt_len = 0;
+    size_t m_kv_total_size = 0;
+    size_t m_kv_reserved_slots = 0;
 
     ov::element::Type m_eagle_tree_mask_type;
     ov::element::Type m_hidden_output_type;
@@ -454,6 +466,15 @@ private:
 
     /// @brief Step 5: Gathers accepted hidden states for the next iteration.
     void gather_accepted_hidden_states(const ValidationResult& validation);
+
+    /// @brief Returns false when writing `upcoming_write_count` new entries would not fit in `wrapper`'s KV cache.
+    static bool has_kv_room_for(const Eagle3InferWrapperBase& wrapper, size_t upcoming_write_count);
+
+    /// @brief Returns false when an NPU model's KV cache cannot take another speculative iteration.
+    ///
+    /// The exact candidate count is only known after the draft tree expands, so this uses the
+    /// compile-time window as a conservative upper bound for both models.
+    bool has_kv_room_for_next_iteration() const;
 
     /// @brief Runs initial prompt processing (prefill) and returns the first generated token.
     int64_t run_prefill();
