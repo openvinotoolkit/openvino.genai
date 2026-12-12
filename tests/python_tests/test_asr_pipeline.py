@@ -1930,19 +1930,26 @@ def test_asr_streaming_redecode_chunk_shorter_than_minimum_model_input(pipelines
 
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-@pytest.mark.parametrize("option", [{"repetition_penalty": 1.1}, {"echo": True}], ids=["repetition_penalty", "echo"])
-def test_asr_streaming_redecode_supports_options_that_need_prompt_ids(pipelines_fixture, sample_from_dataset, option):
-    # The repetition penalty covers prompt tokens and echo returns them, so a streaming decode pass must hand the
-    # request's prompt ids, including the committed prefix, to the engine. Without them, echo indexed an empty
-    # vector. Only completion is checked: with echo the transcript also contains the echoed prompt.
+def test_asr_streaming_redecode_supports_repetition_penalty(pipelines_fixture, sample_from_dataset):
+    # The repetition penalty covers prompt tokens, so a streaming decode pass must hand the request's prompt ids,
+    # including the committed prefix, to the engine.
     _, genai_pipe, model_id, _ = pipelines_fixture
     audio = audio_of_length(sample_from_dataset, 2 * STREAMING_CHUNK_SAMPLES)
     generation_config = make_streaming_generation_config(model_id, max_new_tokens=16)
-    for name, value in option.items():
-        setattr(generation_config, name, value)
+    generation_config.repetition_penalty = 1.1
     results = stream_audio(genai_pipe, audio, make_redecode_streaming_config(), generation_config)
     assert results
     assert results[-1].is_final
+
+
+@pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
+def test_asr_streaming_redecode_rejects_echo(pipelines_fixture):
+    # Echo would put the prompt in the decoder output, which streaming commits and feeds back as prefix.
+    _, genai_pipe, model_id, _ = pipelines_fixture
+    generation_config = make_streaming_generation_config(model_id, max_new_tokens=16)
+    generation_config.echo = True
+    with pytest.raises(RuntimeError, match="echo"):
+        ov_genai.ASRStreamingSession(genai_pipe, make_redecode_streaming_config(), generation_config)
 
 
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_ASR_PARAMS, indirect=True)

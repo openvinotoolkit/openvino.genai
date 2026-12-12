@@ -130,8 +130,11 @@ std::string Qwen3ASRPipelineBase::build_text_prompt(const ASRGenerationConfig& c
 std::unique_ptr<ASRStreamingSessionImpl> Qwen3ASRPipelineBase::create_streaming_session_impl(
     const ASRStreamingConfig& streaming_config,
     const ASRGenerationConfig& generation_config) {
-    return std::make_unique<Qwen3ASRStreamingSessionImpl>(
-        this, streaming_config, resolve_generation_config(generation_config));
+    const ASRGenerationConfig resolved_config = resolve_generation_config(generation_config);
+    // With echo, the decoder output starts with the prompt. Streaming would commit it and feed it back in the prefix of
+    // every later pass.
+    OPENVINO_ASSERT(!resolved_config.echo, "echo is not supported for streaming sessions.");
+    return std::make_unique<Qwen3ASRStreamingSessionImpl>(this, streaming_config, resolved_config);
 }
 
 std::string Qwen3ASRPipelineBase::infer_streaming_chunk(const std::vector<float>& audio_accum,
