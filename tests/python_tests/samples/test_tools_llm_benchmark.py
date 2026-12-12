@@ -251,6 +251,70 @@ LTX2_OPTIMUM = pytest.mark.skipif(not optimum_supports_ltx2(), reason="optimum-i
 class TestBenchmarkLLM:
 
     @pytest.mark.samples
+    @pytest.mark.parametrize("opened", [False, True])
+    def test_video_tensor_rejects_unreadable_input(self, monkeypatch, tmp_path, opened):
+        from unittest.mock import Mock
+
+        monkeypatch.syspath_prepend(str(SAMPLES_PY_DIR / "llm_bench"))
+        from llm_bench_utils import prompt_utils
+
+        video = tmp_path / "input.mp4"
+        video.touch()
+        capture = Mock()
+        capture.isOpened.return_value = opened
+        capture.read.return_value = (False, None)
+        factory = Mock(return_value=capture)
+        monkeypatch.setattr(prompt_utils.cv2, "VideoCapture", factory)
+
+        error = "No decodable frames" if opened else "Cannot open video"
+        with pytest.raises(ValueError, match=error):
+            prompt_utils.make_video_tensor(video, None, False)
+
+        factory.assert_called_once_with(str(video))
+        capture.release.assert_called_once_with()
+
+    @pytest.mark.samples
+    def test_video_tensor_releases_capture_on_read_error(self, monkeypatch, tmp_path):
+        from unittest.mock import Mock
+
+        monkeypatch.syspath_prepend(str(SAMPLES_PY_DIR / "llm_bench"))
+        from llm_bench_utils import prompt_utils
+
+        video = tmp_path / "input.mp4"
+        video.touch()
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.read.side_effect = RuntimeError("decoder error")
+        monkeypatch.setattr(prompt_utils.cv2, "VideoCapture", Mock(return_value=capture))
+
+        with pytest.raises(RuntimeError, match="decoder error"):
+            prompt_utils.make_video_tensor(video, None, False)
+
+        capture.release.assert_called_once_with()
+
+    @pytest.mark.samples
+    def test_video_tensor_preserves_decimation_and_rgb_conversion(self, monkeypatch, tmp_path):
+        from unittest.mock import Mock
+        import numpy as np
+
+        monkeypatch.syspath_prepend(str(SAMPLES_PY_DIR / "llm_bench"))
+        from llm_bench_utils import prompt_utils
+
+        video = tmp_path / "input.mp4"
+        video.touch()
+        frames = [np.full((2, 2, 3), [i, 10, 20], dtype=np.uint8) for i in range(4)]
+        capture = Mock()
+        capture.isOpened.return_value = True
+        capture.read.side_effect = [(True, frame) for frame in frames] + [(False, None)]
+        monkeypatch.setattr(prompt_utils.cv2, "VideoCapture", Mock(return_value=capture))
+
+        result = prompt_utils.make_video_tensor(video, 2, False)
+
+        expected = np.stack([frames[0][..., ::-1], frames[2][..., ::-1]])
+        np.testing.assert_array_equal(result, expected)
+        capture.release.assert_called_once_with()
+
+    @pytest.mark.samples
     @pytest.mark.parametrize("download_model, sample_args", [
         pytest.param("tiny-dummy-qwen2", ["-d", "cpu", "-n", "1", "-f", "pt", "-ic", "20"]),
     ], indirect=["download_model"])
