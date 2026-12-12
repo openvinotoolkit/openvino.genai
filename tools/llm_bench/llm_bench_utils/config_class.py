@@ -105,6 +105,13 @@ class UseCaseSpeech2Text(UseCase):
 
 
 @dataclass
+class UseCaseForcedAlignment(UseCase):
+    task = "forced_alignment"
+    ov_cls: type | None = OVModelForSpeechSeq2Seq
+    pt_cls: type | None = None
+
+
+@dataclass
 class UseCaseTextGen(UseCase):
     task = "text_gen"
     ov_cls: type | None = OVModelForCausalLM
@@ -222,6 +229,7 @@ USE_CASES = {
         UseCaseVLMSpeech2Text(["gemma4"]),
         UseCaseVLMSpeech2Text(["qwen3-omni"], ov_cls=OVModelForMultimodalLM),
     ],
+    "forced_alignment": [UseCaseForcedAlignment(["qwen3-forced-aligner"])],
     "image_cls": [UseCaseImageCls(["vit"])],
     "code_gen": [
         UseCaseCodeGen(["codegen", "codegen2", "stable-code"]),

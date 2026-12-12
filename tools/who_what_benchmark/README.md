@@ -507,6 +507,46 @@ and `ja`). WWB defaults to `en`.
 
 > **NOTE**: when overriding the default, pass the same `--speech-language` to the baseline and to the targets.
 
+### Compare Forced-alignment models
+
+`forced-alignment` compares word-level timestamps that a forced aligner, for example
+[Qwen/Qwen3-ForcedAligner-0.6B](https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B), predicts for the reference
+transcript of each audio sample. The audio and the transcript come from `--dataset` (default `google/fleurs,en_us`);
+the transcript column is detected automatically (`raw_transcription`, `transcription`, `text`, `sentence` or
+`normalized_text`).
+
+Words are compared by position, and each word has a start and an end boundary. The metrics are:
+
+* `similarity` - share of boundaries whose word text matches and whose time, rounded to whole milliseconds, differs
+  from `--base-model` by at most 1 ms. Missing, extra, or different words count as unmatched. The best is 1.0, higher-better.
+* `mean_boundary_error_ms` and `max_boundary_error_ms` - absolute boundary time difference over words with
+  matching text. The best is 0, lower-better. Qwen3-ForcedAligner predicts timestamps in steps of 80 ms.
+
+The OpenVINO backends need the split export of optimum-intel>=2.3.0. The `qwen-asr` package provides the `--hf`
+reference and the pre- and post-processing for the Optimum backend. `qwen-asr==0.0.6` pins `transformers==4.57.6` and
+lists `gradio`, which only its CLI demos use, so install its runtime dependencies with the `qwen3_forced_aligner` extra
+and the package itself without dependencies, as CI does:
+
+```sh
+pip install ".[qwen3_forced_aligner]"
+pip install --no-deps qwen-asr==0.0.6
+
+# Collect ground truth from the PyTorch model
+wwb --base-model Qwen/Qwen3-ForcedAligner-0.6B --gt-data gt.csv --model-type forced-alignment --hf
+
+# Convert the model; OpenVINO GenAI ASRForcedAligner requires this split export
+optimum-cli export openvino -m Qwen/Qwen3-ForcedAligner-0.6B --task automatic-speech-recognition-with-past \
+    --trust-remote-code --weight-format int8 qwen3-forced-aligner-int8
+
+# Measure similarity with the Optimum-OpenVINO inference backend
+wwb --target-model qwen3-forced-aligner-int8 --gt-data gt.csv --model-type forced-alignment
+
+# Measure similarity with the OpenVINO GenAI inference backend
+wwb --target-model qwen3-forced-aligner-int8 --gt-data gt.csv --model-type forced-alignment --genai
+```
+
+`--speech-language` sets the transcript language name, for example `English` (default) or `Chinese`.
+
 ### API
 The API provides a way to access to investigate the worst generated text examples.
 

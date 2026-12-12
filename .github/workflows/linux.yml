@@ -926,7 +926,7 @@ jobs:
           # Needed for kokoro tts llm_bench tests
           python -m pip install -r "${{ env.SRC_DIR }}/tests/python_tests/deps/kokoro/requirements.txt"
           python -m pip install --no-deps "git+https://github.com/huggingface/optimum-intel.git@afc4d9709dea2ace2e7b74faa9b434b917ce189b#egg=optimum-intel"
-          python -m pytest -vs ${{ env.SRC_DIR }}/tests/python_tests/samples/test_tools_llm_benchmark.py -m "samples and not transformers_lower_v5 and not transformers_higher_v5_1 and not llm_bench_qwen3_tts and not sensevoice" -k "not image2video and not gemma4_speech_to_text"
+          python -m pytest -vs ${{ env.SRC_DIR }}/tests/python_tests/samples/test_tools_llm_benchmark.py -m "samples and not transformers_lower_v5 and not transformers_higher_v5_1 and not llm_bench_qwen3_tts and not sensevoice and not qwen3_forced_aligner" -k "not image2video and not gemma4_speech_to_text"
         env:
           SAMPLES_PY_DIR: "${{ env.SRC_DIR }}/tools"
       - name: Test LLM Benchmark Tools transformers under 5.0
@@ -963,6 +963,16 @@ jobs:
           python -m pip install funasr==1.4.1
           python -m pip install --no-deps "git+https://github.com/huggingface/optimum-intel.git@350430ea50e2ee3eed0532555889e4f241aaf90c#egg=optimum-intel"
           python -m pytest -vs ${{ env.SRC_DIR }}/tests/python_tests/samples/test_tools_llm_benchmark.py -m "samples and sensevoice"
+        env:
+          SAMPLES_PY_DIR: "${{ env.SRC_DIR }}/tools"
+      - name: Test LLM Benchmark Tools with Qwen3-ForcedAligner model
+        if: ${{ fromJSON(needs.smart_ci.outputs.affected_components).llm_bench }}
+        run: |
+          source ${{ env.INSTALL_DIR }}/setupvars.sh
+          python -m pip install transformers==4.57.6 accelerate==1.12.0 nagisa==0.2.11 soynlp==0.0.493 "optimum-intel[nncf]>=2.3.0"
+          # TODO(CVS-198293): Install qwen-asr with its dependencies when Qwen supports a Gradio release with Pillow 13.
+          python -m pip install --no-deps qwen-asr==0.0.6
+          python -m pytest -vs ${{ env.SRC_DIR }}/tests/python_tests/samples/test_tools_llm_benchmark.py -m "samples and qwen3_forced_aligner"
         env:
           SAMPLES_PY_DIR: "${{ env.SRC_DIR }}/tools"
       - name: Test LLM Benchmark Tools with Gemma4 audio

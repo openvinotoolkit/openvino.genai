@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import platform
+import re
 import sys
 
 import pytest
@@ -14,6 +15,7 @@ FUNASR_MODEL = "optimum-intel-internal-testing/tiny-random-fun-asr"
 FUNASR_LANGUAGE = "en"
 QWEN3_ASR_MODEL = "optimum-intel-internal-testing/tiny-random-qwen3-asr"
 WHISPER_MODEL = "openai/whisper-tiny"
+FORCED_ALIGNER_MODEL = "optimum-intel-internal-testing/tiny-random-qwen3-forced-aligner"
 
 
 def _common_args(gt_file):
@@ -131,3 +133,68 @@ def test_asr_whisper_genai(tmp_path, whisper_ground_truth):
 
     assert genai_similarity >= 0.90
     assert reproduced == genai_similarity
+
+
+def _get_alignment_similarity(output: str) -> float:
+    # The metrics row is "0   <similarity>   <mean_boundary_error_ms>   <max_boundary_error_ms>".
+    header = output.rindex("similarity  mean_boundary_error_ms")
+    return float(re.search(r"^\s*0\s+([-+]?\d*\.\d+)", output[header:].split("\n", 1)[1]).group(1))
+
+
+@pytest.fixture(scope="module")
+def forced_alignment_dataset(tmp_path_factory):
+    # A local dataset keeps the forced-alignment tests independent of Hugging Face Hub access.
+    import io
+
+    import numpy as np
+    import pandas as pd
+    import soundfile as sf
+
+    dataset_dir = tmp_path_factory.mktemp("forced_alignment_dataset")
+    rows = []
+    for seed, transcript in enumerate(["how are you doing today", "hello world"]):
+        audio = (np.random.default_rng(seed).standard_normal(16000) * 0.01).astype(np.float32)
+        wav = io.BytesIO()
+        sf.write(wav, audio, 16000, format="WAV")
+        rows.append({"audio": {"bytes": wav.getvalue(), "path": f"{seed}.wav"}, "transcription": transcript})
+    pd.DataFrame(rows).to_parquet(dataset_dir / "train.parquet")
+    return dataset_dir
+
+
+def _forced_alignment_args(gt_file, dataset):
+    return [
+        "--dataset",
+        dataset,
+        "--split",
+        "train",
+        "--gt-data",
+        gt_file,
+        "--device",
+        "CPU",
+        "--model-type",
+        "forced-alignment",
+    ]
+
+
+@pytest.fixture(scope="module")
+def forced_alignment_ground_truth(tmp_path_factory, forced_alignment_dataset):
+    gt_file = tmp_path_factory.mktemp("forced_alignment_ground_truth") / "gt.csv"
+    run_wwb(["--base-model", FORCED_ALIGNER_MODEL, *_forced_alignment_args(gt_file, forced_alignment_dataset), "--hf"])
+    return gt_file
+
+
+@pytest.mark.parametrize("backend", [[], ["--genai"]], ids=["optimum", "genai"])
+def test_forced_alignment(tmp_path, forced_alignment_dataset, forced_alignment_ground_truth, backend):
+    common = _forced_alignment_args(forced_alignment_ground_truth, forced_alignment_dataset)
+
+    model_path = convert_model(FORCED_ALIGNER_MODEL)
+    # Pin f32 compute: CPUs with bf16 support would otherwise default to bf16 and perturb the logits.
+    f32 = ["--ov-config", '{"INFERENCE_PRECISION_HINT": "f32"}']
+    similarity = _get_alignment_similarity(
+        run_wwb(["--target-model", model_path, *common, *backend, *f32, "--output", tmp_path])
+    )
+    reproduced = _get_alignment_similarity(run_wwb(["--target-data", tmp_path / "target.csv", *common]))
+
+    # The OpenVINO backends reuse the qwen-asr text processing, so the tiny model timestamps match exactly.
+    assert similarity == 1.0
+    assert reproduced == similarity

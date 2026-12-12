@@ -9,7 +9,10 @@ import shutil
 import sys
 import wave
 import numpy as np
+import importlib.util
+import types
 from pathlib import Path
+from unittest.mock import Mock
 
 from test_utils import run_sample
 from data.models import GGUF_MODEL_LIST
@@ -668,6 +671,37 @@ class TestBenchmarkLLM:
             "--media", media_path,
         ] + sample_args
         run_sample(benchmark_py_command)
+
+    @pytest.mark.samples
+    @pytest.mark.qwen3_forced_aligner
+    @pytest.mark.parametrize("sample_args", [["-d", "cpu", "-n", "1"], ["-d", "cpu", "-n", "1", "--optimum"]])
+    @pytest.mark.parametrize("convert_model", ["tiny-random-qwen3-forced-aligner"], indirect=True)
+    @pytest.mark.parametrize("download_test_content", ["how_are_you_doing_today.wav"], indirect=True)
+    def test_python_tool_llm_benchmark_qwen3_forced_aligner(
+        self, convert_model, download_test_content, sample_args, tmp_path
+    ):
+        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
+        report_json = tmp_path / "report.json"
+        benchmark_py_command = [
+            sys.executable,
+            benchmark_script,
+            "-m",
+            convert_model,
+            "--media",
+            download_test_content,
+            "--prompt",
+            "how are you doing today",
+            "--report_json",
+            report_json,
+        ] + sample_args
+        result = run_sample(benchmark_py_command)
+        assert "use_case: forced_alignment" in result.stdout
+        assert "Output size: 5 words" in result.stdout
+        assert any("[Average]" in line and "RTF: " in line for line in result.stdout.splitlines())
+        report = json.loads(report_json.read_text())
+        measured = [data for data in report["perfdata"]["results"] if data["iteration"] > 0]
+        assert measured and all(data["output_size"] == 5 and data["rtf"] > 0 for data in measured)
+        assert report["perfdata"]["results_averaged"]["audio_duration"] > 0
 
     @pytest.mark.samples
     @pytest.mark.sensevoice
@@ -1895,3 +1929,71 @@ class TestBenchmarkLLM:
         benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
         benchmark_py_command = [sys.executable, benchmark_script, "-m", convert_model, *prompt_args] + sample_args
         run_sample(benchmark_py_command)
+
+
+def _load_forced_aligner_wrapper():
+    # Load by path: llm_bench is a script directory, not an installed package.
+    path = SAMPLES_PY_DIR / "llm_bench" / "wrappers" / "forced_aligner.py"
+    spec = importlib.util.spec_from_file_location("llm_bench_forced_aligner_wrapper", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _split_export_model():
+    model = Mock()
+    model.language_model.embed_tokens.return_value = np.zeros((1, 3, 4))
+    model._process_audio_inputs.return_value = ("audio_features", "audio_lens")
+    model._merge_audio_embeddings.return_value = "merged_embeddings"
+    model._get_prefill_positions.return_value = ("positions", "rope_deltas")
+    model.forward.return_value = "logits_output"
+    return model
+
+
+@pytest.mark.samples
+@pytest.mark.qwen3_forced_aligner
+def test_optimum_thinker_prefill_call_sequence():
+    model = _split_export_model()
+    input_ids = np.array([[1, 2, 3]])
+    attention_mask = np.ones_like(input_ids)
+
+    output = _load_forced_aligner_wrapper()._OptimumThinker(model)(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        input_features="features",
+        feature_attention_mask="feature_mask",
+        ignored_processor_output=None,
+    )
+
+    assert output == "logits_output"
+    model.language_model.embed_tokens.assert_called_once_with(input_ids)
+    model._process_audio_inputs.assert_called_once_with("features", "feature_mask")
+    merge_args = model._merge_audio_embeddings.call_args.args
+    assert merge_args[0] is input_ids
+    assert merge_args[2:] == ("audio_features", "audio_lens")
+    model._get_prefill_positions.assert_called_once_with(attention_mask)
+    model.forward.assert_called_once_with(
+        inputs_embeds="merged_embeddings", attention_mask=attention_mask, position_ids="positions"
+    )
+
+
+@pytest.mark.samples
+@pytest.mark.qwen3_forced_aligner
+def test_check_optimum_split_export_requires_split_export_and_private_methods():
+    with pytest.raises(RuntimeError, match=r"requires the split export.*optimum-intel>=2.3.0"):
+        _load_forced_aligner_wrapper().check_optimum_split_export(types.SimpleNamespace())
+
+    incomplete = types.SimpleNamespace(audio_encoder=object(), _process_audio_inputs=lambda: None)
+    with pytest.raises(RuntimeError, match=r"lacks _merge_audio_embeddings, _get_prefill_positions"):
+        _load_forced_aligner_wrapper().check_optimum_split_export(incomplete)
+
+    _load_forced_aligner_wrapper().check_optimum_split_export(_split_export_model())
+
+
+@pytest.mark.samples
+@pytest.mark.qwen3_forced_aligner
+def test_forced_aligner_missing_qwen_asr_points_to_supported_install(monkeypatch):
+    monkeypatch.setitem(sys.modules, "qwen_asr.inference.qwen3_forced_aligner", None)
+
+    with pytest.raises(ImportError, match=r"--no-deps qwen-asr==0\.0\.6"):
+        _load_forced_aligner_wrapper().import_qwen_asr_aligner()

@@ -24,6 +24,7 @@ from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
 from whowhatbench.utils import get_json_config, load_audio_dataset, resolve_json_dataset_path, read_json_dataset
 from whowhatbench.utils import load_reranking_csv
 from whowhatbench.artifacts_manager import Metrics
+from whowhatbench.whowhat_metrics import parse_alignment
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -162,6 +163,7 @@ def parse_args():
             "video-embedding",
             "text-reranking",
             "speech-recognition",
+            "forced-alignment",
         ],
         default="text",
         help="Indicates the model type:\n"
@@ -185,7 +187,9 @@ def parse_args():
         "video-embedding - for creation of embedding for a list of texts and videos, \n"
         "speech-generation - for text to speech generation, \n"
         "speech-recognition - for speech to text generation, with native ASR models (FunASR, Whisper) "
-        "or audio-capable multimodal models",
+        "or audio-capable multimodal models, \n"
+        "forced-alignment - for word-level timestamps of a reference transcript with forced aligner models "
+        "(Qwen3-ForcedAligner)",
     )
     parser.add_argument(
         "--data-encoder",
@@ -212,7 +216,7 @@ def parse_args():
         default=None,
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
         "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
-        "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
+        "and to the audio column for speech-recognition and forced-alignment. Will be used only if dataset is defined. "
         "Ignored for text-agent/visual-text-agent JSON datasets.",
     )
     parser.add_argument(
@@ -474,7 +478,8 @@ def parse_args():
         "For speech-recognition: the language forced during transcription, in the form the model expects. "
         "FunASR takes a code such as 'en', 'zh' or 'ja' and defaults to 'en'; Whisper takes a code such as 'en' "
         "and detects the language from the audio when unset; audio VLMs take a name such as "
-        "'English' or 'Japanese' and default to 'English'.",
+        "'English' or 'Japanese' and default to 'English'. "
+        "For forced-alignment: the transcript language name, such as 'English' or 'Chinese' (default: 'English').",
     )
     parser.add_argument(
         "--speech-voice",
@@ -637,7 +642,7 @@ def check_args(args):
     if args.llamacpp_chat and not args.llamacpp:
         raise ValueError("--llamacpp-chat requires --llamacpp")
 
-    if args.dataset_field is None and args.model_type != "speech-recognition":
+    if args.dataset_field is None and args.model_type not in ("speech-recognition", "forced-alignment"):
         args.dataset_field = "text"
 
     if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text":
@@ -1362,7 +1367,7 @@ def create_evaluator(base_model, args):
         def get_prompts():
             nonlocal prompts
             if prompts is None:
-                prompts = load_prompts(args) if task != "speech-recognition" else None
+                prompts = load_prompts(args) if task not in ("speech-recognition", "forced-alignment") else None
             return prompts
 
         if task == "text":
@@ -1646,6 +1651,15 @@ def create_evaluator(base_model, args):
                 num_samples=args.num_samples,
                 speech_language=args.speech_language,
             )
+        elif task == "forced-alignment":
+            needs_audio = args.base_model is not None or args.target_model is not None
+            return EvaluatorCLS(
+                base_model=base_model,
+                gt_data=args.gt_data,
+                test_data=load_audio_dataset(args, with_transcripts=True) if needs_audio else None,
+                num_samples=args.num_samples,
+                speech_language=args.speech_language,
+            )
         else:
             raise ValueError(f"Unsupported task: {task}")
     except KeyError as e:
@@ -1782,6 +1796,22 @@ def _log_speech_metrics_summary(all_metrics: pd.DataFrame) -> None:
 
 def _format_metrics_summary(all_metrics: pd.DataFrame) -> str:
     return all_metrics.to_string(index=True, float_format=lambda value: f"{value:.7f}")
+
+
+def print_alignment_results(evaluator):
+    worst_examples = evaluator.worst_examples(top_k=5, metric="similarity")
+    logger.info("TOP WORST RESULTS")
+    for i, e in enumerate(worst_examples):
+        logger.info(
+            "======================================================================================================="
+        )
+        logger.info("## Prompt %d:\n%s\n", i + 1, e["prompt"])
+        logger.info("## similarity: %s", _format_score(e["similarity"]))
+        logger.info("## mean boundary error, ms: %s", _format_score(e["mean_boundary_error_ms"]))
+        logger.info("## max boundary error, ms: %s", _format_score(e["max_boundary_error_ms"]))
+        pairs = zip_longest(parse_alignment(e["source_model"]), parse_alignment(e["optimized_model"]))
+        for ref, actual in [pair for pair in pairs if pair[0] != pair[1]][:10]:
+            logger.info("## Reference word: %s, actual word: %s", ref, actual)
 
 
 def print_speech_results(evaluator):
@@ -2027,6 +2057,8 @@ def main():
             "visual-text-only",
         ]:
             print_text_results(evaluator)
+        elif args.model_type == "forced-alignment":
+            print_alignment_results(evaluator)
         elif args.model_type in ["text"]:
             for metrcis in args.metrics:
                 print_text_results_metrics_list(evaluator, metrcis)

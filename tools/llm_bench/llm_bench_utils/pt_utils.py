@@ -676,3 +676,25 @@ def create_video_gen_model(model_path, device, memory_data_collector, **kwargs):
     bench_hook = None
     use_genai = False
     return pipe, pipe.tokenizer, from_pretrain_time, bench_hook, use_genai
+
+
+def create_forced_alignment_model(model_path, device, memory_data_collector, **kwargs):
+    """Create a qwen-asr forced aligner exposing align(audio, transcript, language) -> [(text, start_s, end_s), ...]."""
+    from wrappers.forced_aligner import Qwen3ForcedAlignerQwenASR, check_qwen3_forced_aligner
+
+    model_path = Path(model_path)
+    check_qwen3_forced_aligner(model_path)
+    dtype = torch.bfloat16 if kwargs["config"].get("PREC_BF16") is True else torch.float32
+    log.info(f"Load forced aligner model from model path: {model_path}")
+    if kwargs.get("mem_consumption"):
+        memory_data_collector.start()
+    start = time.perf_counter()
+    aligner = Qwen3ForcedAlignerQwenASR.from_pretrained(
+        model_path, dtype=dtype, device_map=_select_torch_device(device)
+    )
+    from_pretrain_time = time.perf_counter() - start
+    if kwargs.get("mem_consumption"):
+        memory_data_collector.stop_and_collect_data("pretrained")
+        memory_data_collector.log_data(compilation=True)
+    log.info(f"Model path:{model_path}, from pretrained time: {from_pretrain_time:.2f}s")
+    return aligner, from_pretrain_time, False

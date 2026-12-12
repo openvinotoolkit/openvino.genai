@@ -74,6 +74,15 @@ setup(
         "gguf": [
             "llama-cpp-python>=0.3.0",
         ],
+        # Install qwen-asr itself with `pip install --no-deps qwen-asr==0.0.6`: it also requires gradio and other packages
+        # that only its CLI demos use, and gradio conflicts with the pinned pillow (CVS-198293).
+        "qwen3_forced_aligner": [
+            "transformers==4.57.6",
+            "accelerate==1.12.0",
+            "nagisa==0.2.11",
+            "soynlp==0.0.493",
+            "optimum-intel[nncf]>=2.3.0",
+        ],
         "qwen3_tts": [
             "qwen-tts",
             "transformers==4.57.3",
