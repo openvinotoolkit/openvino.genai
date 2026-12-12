@@ -144,6 +144,24 @@ generation_config.set_eos_token_id(pipe.get_tokenizer().get_eos_token_id())
 
 Apply https://huggingface.co/microsoft/Phi-4-multimodal-instruct/discussions/78/files to fix the model export for `transformers>=4.50`
 
+The model repository includes `vision-lora` and `speech-lora` adapters for the language model.
+The original model applies `vision-lora` to image inputs, `speech-lora` to audio inputs, and no adapter to text-only inputs.
+`optimum-cli` exports the language model without the adapters.
+To get the original model's results for image inputs, pass `vision-lora/adapter_model.safetensors` with `adapters`.
+Set `alpha` to `lora_alpha / r` from `vision-lora/adapter_config.json`, which is `2.0`:
+
+```python
+import openvino_genai as ov_genai
+
+vision_lora = ov_genai.Adapter("Phi-4-multimodal-instruct/vision-lora/adapter_model.safetensors")
+# Register the adapter at construction time to be able to switch it per generate() call.
+pipe = ov_genai.VLMPipeline(models_path, "CPU", adapters=ov_genai.AdapterConfig(vision_lora, 2.0))
+# Image input: apply vision-lora.
+pipe.generate("Describe this image.", images=[image], adapters=ov_genai.AdapterConfig(vision_lora, 2.0), max_new_tokens=100)
+# Text-only input: disable the adapters.
+pipe.generate("What is the capital of France?", adapters=ov_genai.AdapterConfig(), max_new_tokens=100)
+```
+
 #### VideoChat-Flash {#videochat-flash-notes}
 
 1. The current implementation supports text and video inputs only; image inference is not supported for this model type.
