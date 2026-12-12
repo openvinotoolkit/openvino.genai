@@ -1895,3 +1895,78 @@ class TestBenchmarkLLM:
         benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
         benchmark_py_command = [sys.executable, benchmark_script, "-m", convert_model, *prompt_args] + sample_args
         run_sample(benchmark_py_command)
+
+
+@pytest.mark.samples
+def test_python_tool_llm_benchmark_json_ignores_negative_latency_sentinels(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SAMPLES_PY_DIR / "llm_bench"))
+
+    from llm_bench_utils.gen_output_data import gen_iterate_data
+    from llm_bench_utils.output_json import write_result
+
+    model_args = {"num_beams": 1, "batch_size": 1}
+
+    def make_row(iter_idx, prompt_idx, second_latency):
+        row = gen_iterate_data(
+            iter_idx=iter_idx,
+            prompt_idx=prompt_idx,
+            out_size=1 if second_latency < 0 else 2,
+        )
+        row["first_token_latency"] = 50.0
+        row["other_tokens_avg_latency"] = second_latency
+        return row
+
+    # Case 1: Reproducer from #5202 — single missing (-1) and single valid (10.0 ms) response
+    mixed_report = tmp_path / "mixed.json"
+    write_result(
+        mixed_report,
+        "example",
+        "ov",
+        "CPU",
+        model_args,
+        [make_row(1, 0, -1), make_row(1, 1, 10.0)],
+        0.0,
+        "FP32",
+        {},
+        None,
+    )
+    mixed_perf = json.loads(mixed_report.read_text())["perfdata"]
+    assert [r["second_avg_latency"] for r in mixed_perf["results"]] == [-1, 10.0]
+    assert mixed_perf["results_averaged"]["second_avg_latency"] == pytest.approx(10.0)
+    assert mixed_perf["results_averaged"]["second_token_throughput"] == pytest.approx(100.0)
+
+    # Case 2: Warm-up (iteration 0) and -1 sentinel excluded when averaging multiple valid samples
+    multi_report = tmp_path / "multi.json"
+    write_result(
+        multi_report,
+        "example",
+        "ov",
+        "CPU",
+        model_args,
+        [make_row(0, 0, 99.0), make_row(1, 0, -1), make_row(1, 1, 10.0), make_row(1, 2, 20.0)],
+        0.0,
+        "FP32",
+        {},
+        None,
+    )
+    multi_perf = json.loads(multi_report.read_text())["perfdata"]
+    assert multi_perf["results_averaged"]["second_avg_latency"] == pytest.approx(15.0)
+    assert multi_perf["results_averaged"]["second_token_throughput"] == pytest.approx(66.66667)
+
+    # Case 3: All measured responses missing second-token latency (-1)
+    missing_report = tmp_path / "missing.json"
+    write_result(
+        missing_report,
+        "example",
+        "ov",
+        "CPU",
+        model_args,
+        [make_row(1, 0, -1), make_row(1, 1, -1)],
+        0.0,
+        "FP32",
+        {},
+        None,
+    )
+    missing_perf = json.loads(missing_report.read_text())["perfdata"]
+    assert "second_avg_latency" not in missing_perf["results_averaged"]
+    assert "second_token_throughput" not in missing_perf["results_averaged"]
