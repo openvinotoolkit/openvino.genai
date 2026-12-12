@@ -12,6 +12,7 @@
 #include "openvino/genai/automatic_speech_recognition/generation_config.hpp"
 #include "openvino/genai/automatic_speech_recognition/perf_metrics.hpp"
 #include "openvino/genai/automatic_speech_recognition/pipeline.hpp"
+#include "openvino/genai/automatic_speech_recognition/voice_activity_detector.hpp"
 #include "py_utils.hpp"
 #include "tokenizer/tokenizers_path.hpp"
 
@@ -26,9 +27,11 @@ using ov::genai::ASRRawPerfMetrics;
 using ov::genai::AudioInputs;
 using ov::genai::GenerationConfig;
 using ov::genai::PerfMetrics;
+using ov::genai::SpeechTimestamp;
 using ov::genai::StreamerBase;
 using ov::genai::StreamerVariant;
 using ov::genai::Tokenizer;
+using ov::genai::VAD;
 
 namespace pyutils = ov::genai::pybind::utils;
 namespace common_utils = ov::genai::common_bindings::utils;
@@ -472,5 +475,83 @@ void init_asr_pipeline(py::module_& m) {
             R"(
             Aligns a transcript to audio and returns word-level timestamps relative to the audio start.
             Returns list[ASRDecodedResultChunk].
+        )");
+
+    py::class_<SpeechTimestamp>(m,
+                                "SpeechTimestamp",
+                                "Speech interval on the input audio timeline in seconds, [start_ts, end_ts).")
+        .def_readonly("start_ts", &SpeechTimestamp::start_ts)
+        .def_readonly("end_ts", &SpeechTimestamp::end_ts);
+
+    py::class_<VAD, std::shared_ptr<VAD>>(m, "VAD", "Standalone voice activity detector for mono 16 kHz audio.")
+        .def(
+            py::init([](const std::filesystem::path& models_path, const std::string& device, const py::kwargs& kwargs) {
+                const ov::AnyMap properties = pyutils::kwargs_to_any_map(kwargs);
+                py::gil_scoped_release rel;
+                return std::make_shared<VAD>(models_path, device, properties);
+            }),
+            py::arg("models_path"),
+            py::arg("device"),
+            R"(
+            VAD class constructor.
+            models_path (os.PathLike): Directory containing an FSMN-VAD model exported by genai-cli: config.json
+            with model_type "fsmn_vad", openvino_model.xml, openvino_model.bin and am.mvn.
+            device (str): Device to run the model on (e.g., CPU).
+
+            Keyword arguments: OpenVINO compile properties. INFERENCE_PRECISION_HINT defaults to f32 unless set.
+            Segmentation options are rejected here; pass them to get_speech_timestamps().
+
+            The caller must supply mono 16 kHz audio; the detector does not resample it.
+
+            Concurrent get_speech_timestamps() calls on the same instance are not supported; use one instance per
+            thread.
+        )")
+        .def(
+            "get_speech_timestamps",
+            [](VAD& detector,
+               const std::vector<float>& audio,
+               const std::optional<size_t>& max_end_silence_time_ms,
+               const std::optional<size_t>& max_single_segment_time_ms,
+               const std::optional<double>& speech_noise_threshold) {
+                ov::AnyMap properties;
+                if (max_end_silence_time_ms.has_value()) {
+                    properties.insert(ov::genai::max_end_silence_time_ms(*max_end_silence_time_ms));
+                }
+                if (max_single_segment_time_ms.has_value()) {
+                    properties.insert(ov::genai::max_single_segment_time_ms(*max_single_segment_time_ms));
+                }
+                if (speech_noise_threshold.has_value()) {
+                    properties.insert(ov::genai::speech_noise_threshold(*speech_noise_threshold));
+                }
+                py::gil_scoped_release rel;
+                return detector.get_speech_timestamps(audio, properties);
+            },
+            py::arg("audio"),
+            py::kw_only(),
+            py::arg("max_end_silence_time_ms") = std::nullopt,
+            py::arg("max_single_segment_time_ms") = std::nullopt,
+            py::arg("speech_noise_threshold") = std::nullopt,
+            R"(
+            Returns list[list[SpeechTimestamp]] with one entry for the input recording.
+            Intervals are sorted, non-overlapping and in seconds, not rounded.
+            The entry is empty when no speech is detected.
+            audio (list[float]): Mono 16 kHz float PCM samples.
+
+            Segmentation follows FunASR FsmnVADStreaming offline segmentation with fixed end-silence detection
+            (dynamic_silence=False), the behavior FunASR AutoModel uses when max_end_silence_time is passed.
+            Omitted options use their defaults.
+            max_end_silence_time_ms (int): Nominal silence duration in milliseconds used to end a speech segment.
+            A rolling 200 ms window determines the speech/silence state. Silence is counted in 10 ms frames after
+            the state switches to silence. Must not exceed 2^63 - 1. Default: 800.
+            max_single_segment_time_ms (int): Nominal maximum speech segment duration in milliseconds. A segment is
+            cut on the first 10 ms frame past the limit, but not before its start is confirmed, so segments can be
+            longer than the limit. Speech after a cut is reported only if it is detected again, so a short tail can
+            be dropped. Must not exceed 2^63 - 1. Default: 60000.
+            speech_noise_threshold (float): Probability margin used to classify each frame. A frame passes the
+            probability test when its speech probability is at least its silence probability plus this margin.
+            Must be finite. Default: 0.6.
+
+            Raises an exception for non-finite audio, invalid segmentation options, invalid model output, or
+            inference failures.
         )");
 }

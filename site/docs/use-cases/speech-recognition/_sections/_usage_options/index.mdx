@@ -763,6 +763,78 @@ Such prompts can be used to steer the model to use particular spellings or style
 For the ASR API, refer to the [ASR Generation Config API](https://docs.openvino.ai/2026/api/genai_api/_autosummary/openvino_genai.ASRGenerationConfig.html).
 :::
 
+### Voice Activity Detection
+
+`VAD` is a standalone class that finds speech regions in mono 16 kHz audio with [FunASR FSMN-VAD](https://huggingface.co/funasr/fsmn-vad). `get_speech_timestamps()` returns a list containing one list of `SpeechTimestamp` values for the input recording. Intervals are sorted, non-overlapping and in seconds (end exclusive). The input audio must already be mono 16 kHz float PCM; the detector does not resample it.
+
+#### Preparing the Model
+
+Export the official FunASR checkpoint with `genai-cli`:
+
+```sh
+genai-cli export --model funasr/fsmn-vad fsmn-vad-ov
+```
+
+The output directory contains `openvino_model.xml`, `openvino_model.bin`, `am.mvn` and a `config.json` with `"model_type": "fsmn_vad"`, which `VAD` requires.
+
+In the examples below, `vad_model_path` is that directory and `raw_speech` holds the application's mono 16 kHz float PCM samples.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        import openvino_genai as ov_genai
+
+        vad = ov_genai.VAD(vad_model_path, "CPU")
+        results = vad.get_speech_timestamps(raw_speech)
+        for timestamp in results[0]:
+            print(f"[{timestamp.start_ts:.2f}, {timestamp.end_ts:.2f}]")
+
+        # Cut speech segments longer than 10 seconds
+        timestamps = vad.get_speech_timestamps(
+            raw_speech,
+            max_end_silence_time_ms=800,
+            max_single_segment_time_ms=10000,
+            speech_noise_threshold=0.6,
+        )[0]
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        #include <iostream>
+
+        #include "openvino/genai/automatic_speech_recognition/voice_activity_detector.hpp"
+
+        int main() {
+            ov::genai::VAD vad(vad_model_path, "CPU");
+            const auto results = vad.get_speech_timestamps(raw_speech);
+            for (const auto& timestamp : results.front()) {
+                std::cout << "[" << timestamp.start_ts << ", " << timestamp.end_ts << "]\n";
+            }
+
+            // Cut speech segments longer than 10 seconds
+            const auto cut_results = vad.get_speech_timestamps(
+                raw_speech,
+                ov::genai::max_end_silence_time_ms(800),
+                ov::genai::max_single_segment_time_ms(10000),
+                ov::genai::speech_noise_threshold(0.6));
+            const auto& timestamps = cut_results.front();
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+Constructor properties are OpenVINO compile properties; inference precision defaults to f32 unless `INFERENCE_PRECISION_HINT` is set. The segmentation options below are passed per call to `get_speech_timestamps()` as keyword arguments (Python) or properties (C++); the constructor rejects them.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `max_end_silence_time_ms` | 800 | Nominal silence duration in milliseconds used to end a speech segment. A rolling 200 ms window determines the speech/silence state. Silence is counted in 10 ms frames after the state switches to silence. Must not exceed 2^63 - 1. |
+| `max_single_segment_time_ms` | 60000 | Nominal maximum speech segment duration in milliseconds. A segment is cut on the first 10 ms frame past the limit, but not before its start is confirmed, so segments can be longer than the limit. Speech after a cut is reported only if it is detected again, so a short tail can be dropped. Must not exceed 2^63 - 1. |
+| `speech_noise_threshold` | 0.6 | Probability margin used to classify each frame. A frame passes the probability test when its speech probability is at least its silence probability plus this margin. Must be finite. |
+
+Segmentation follows FunASR 1.4.16 fixed mode, which differs from `AutoModel`’s default dynamic mode. Inputs shorter than 400 samples return no intervals. Silence probabilities of exactly 0 or 1 are accepted. Each call processes an independent recording. Calls on the same instance must be sequential.
+
+Validated against FunASR 1.4.16 fixed mode using an FP32 export and f32 inference on Linux x86-64 CPU.
+
 ### Performance Metrics
 
 `ASRPipeline` returns `ASRDecodedResults` with a `perf_metrics` field of type `ASRPerfMetrics`, which extends [`PerfMetrics`](/docs/guides/performance-metrics).
