@@ -70,6 +70,24 @@ struct Qwen3OmniSpeechConfig {
     static Qwen3OmniSpeechConfig from_vlm_config(const VLMConfig& config);
 };
 
+/// @brief Whether code2wav runs at bucketed frame counts (code2wav_bucket_frames()) on @p execution_devices.
+/// On GPU, code2wav's convolutions run on oneDNN primitives that are created for each input shape, which
+/// takes seconds per new frame count, and streaming with the default settings gives code2wav a new frame
+/// count in each of its first 8 chunks.
+bool code2wav_uses_frame_buckets(const std::vector<std::string>& execution_devices);
+
+/// @brief Frame count that code2wav runs at for @p frames frames: the smallest power of two that is at
+/// least 32 and at least @p frames.
+/// Every streamed chunk with the default settings (up to 25 frames of left context plus 4) maps to 32.
+size_t code2wav_bucket_frames(size_t frames);
+
+/// @brief Copy @p codes [1, groups, frames] into @p padded as [1, groups, bucket], repeating the last frame.
+/// code2wav is causal, so the padded frames change only the samples after those of the real frames.
+void pad_code2wav_codes(const ov::Tensor& codes, size_t bucket, ov::Tensor& padded);
+
+/// @brief Copy of the code2wav @p waveform without its last @p padded_samples samples.
+ov::Tensor trim_code2wav_waveform(const ov::Tensor& waveform, size_t padded_samples);
+
 /// @brief Speech generation pipeline for Qwen3-Omni.
 /// Runs Talker + CodePredictor + Code2Wav after the Thinker completes text generation.
 class Qwen3OmniSpeechPipeline {
@@ -190,6 +208,9 @@ private:
     std::vector<float> m_talker_buf;
     ov::Tensor m_cp_embed_sum;
     ov::Tensor m_stack_codes_buf;
+
+    // Scratch buffer for code2wav inputs padded to a bucketed frame count (see codes_to_wav()).
+    ov::Tensor m_code2wav_padded_codes;
 
     // Constant embeddings pre-computed at pipeline construction. TTS specials are in
     // talker space (thinker embed -> text projection). Codec specials and speaker IDs
@@ -324,7 +345,15 @@ private:
                                                               float cp_temperature,
                                                               size_t cp_top_k);
 
-    /// @brief Convert codec codes to waveform.
+    /// @brief Whether code2wav runs at bucketed frame counts right now, see code2wav_uses_frame_buckets().
+    /// Asked again for every decode instead of once at load: with an AUTO device, the execution device
+    /// can be the CPU at load and change to the GPU later.
+    bool code2wav_runs_bucketed();
+
+    /// @brief Convert codec codes [1, num_code_groups, frames] to waveform.
+    /// With code2wav_runs_bucketed(), the frames are padded to a bucketed count and the samples of
+    /// the padded frames are trimmed. code2wav is causal, so the result is the unpadded decode up to
+    /// the numeric differences between input shapes.
     ov::Tensor codes_to_wav(const ov::Tensor& codes);
 
     /// @brief Stack frames [begin, end) of codes into m_stack_codes_buf.
