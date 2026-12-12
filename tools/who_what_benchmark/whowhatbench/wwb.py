@@ -202,6 +202,7 @@ def parse_args():
         help="Dataset source. For non-agent model types, this is passed to datasets.load_dataset "
         "as path,name (for example wikitext,wikitext-2-v1) and must follow Hugging Face datasets semantics. "
         "Image-to-image model types also accept a local .json/.jsonl manifest. "
+        "Text and text-to-image model types also accept a local .csv or .json/.jsonl file. "
         "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
         "messages/tools records. For text-reranking, this can be a local .csv file with 'query' and 'passages' "
         "columns, where 'passages' is a JSON list of strings. If not provided, built-in defaults are used.",
@@ -211,7 +212,8 @@ def parse_args():
         type=str,
         default=None,
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
-        "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
+        "(for example question or context in squad), or column name in a local CSV/JSON dataset. "
+        "Defaults to 'text' for prompt-based tasks (a local file falls back to 'prompts') "
         "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
         "Ignored for text-agent/visual-text-agent JSON datasets.",
     )
@@ -667,7 +669,8 @@ def load_prompts(args):
     # contain "images" and "videos" columns (paths or None). Image paths are
     # resolved relative to the CSV file location when not absolute.
     dataset_path = Path(args.dataset)
-    if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
+    is_text_model = getattr(args, "model_type", None) in ("text", "text-to-image")
+    if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file() and not is_text_model:
         from transformers.image_utils import load_image
 
         base_dir = dataset_path.resolve().parent
@@ -712,19 +715,22 @@ def load_prompts(args):
     path, separator, name = args.dataset.partition(",")
     candidate_path = Path(path).expanduser()
     is_json_dataset_file = path.lower().endswith((".json", ".jsonl"))
+    is_csv_dataset_file = path.lower().endswith(".csv")
     looks_like_local_path = (
         candidate_path.is_absolute() or path.startswith(("./", "../", "~/")) or candidate_path.exists()
     )
+    is_local_dataset_file = (is_json_dataset_file or is_csv_dataset_file) and looks_like_local_path
     is_image_to_image = getattr(args, "model_type", None) in ("image-to-image", "multi-image-to-image")
-    if is_json_dataset_file and looks_like_local_path:
-        if not is_image_to_image:
+    if is_local_dataset_file:
+        if not (is_image_to_image or is_text_model):
             raise ValueError(
                 "--dataset points to a local .json/.jsonl file, which is supported only for "
                 "--model-type text-agent or --model-type visual-text-agent. "
                 "For non-agent model types, pass a Hugging Face dataset id/path[,name] instead."
             )
         dataset_split = args.split if args.split is not None else "train"
-        data = load_dataset("json", data_files=str(candidate_path), split=dataset_split)
+        data_format = "csv" if is_csv_dataset_file else "json"
+        data = load_dataset(data_format, data_files=str(candidate_path), split=dataset_split)
     else:
         if not separator:
             name = None
@@ -733,7 +739,17 @@ def load_prompts(args):
     if is_image_to_image:
         return prepare_image_to_image_prompts(data, args)
 
-    res = data[args.dataset_field]
+    dataset_field = args.dataset_field
+    if is_local_dataset_file:
+        # Local files use --dataset-field when present, otherwise the "prompts" column.
+        if dataset_field not in data.column_names:
+            dataset_field = "prompts"
+        if dataset_field not in data.column_names:
+            raise ValueError(
+                f"Local dataset '{candidate_path}' must contain the '{args.dataset_field}' or 'prompts' field, "
+                f"got: {data.column_names}. Use --dataset-field to choose the prompt field."
+            )
+    res = data[dataset_field]
     prompts = {"prompts": list(res)}
     logger.info("Prompts source path %s name %s split %s: count=%d", path, name, dataset_split, len(res))
     return prompts
