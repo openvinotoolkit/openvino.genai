@@ -134,6 +134,8 @@ std::unique_ptr<ASRStreamingSessionImpl> Qwen3ASRPipelineBase::create_streaming_
     // With echo, the decoder output starts with the prompt. Streaming would commit it and feed it back in the prefix of
     // every later pass.
     OPENVINO_ASSERT(!resolved_config.echo, "echo is not supported for streaming sessions.");
+    // Alignment runs on a finished transcript, but a streaming session only produces committed and partial text.
+    OPENVINO_ASSERT(!resolved_config.word_timestamps, "word_timestamps is not supported for streaming sessions.");
     return std::make_unique<Qwen3ASRStreamingSessionImpl>(this, streaming_config, resolved_config);
 }
 
