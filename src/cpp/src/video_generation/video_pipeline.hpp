@@ -9,6 +9,7 @@
 
 #include "generation_config_utils.hpp"
 #include "logger.hpp"
+#include "utils.hpp"
 #include "openvino/genai/video_generation/generation_config.hpp"
 #include "openvino/genai/video_generation/text2video_pipeline.hpp"
 
@@ -125,6 +126,11 @@ protected:
         return batch_size_multiplier;
     }
 
+    ov::AnyMap with_memory_pool_group(const std::string& device, const ov::AnyMap& properties) const {
+        return utils::with_gpu_memory_pool_group(device, properties, m_gpu_memory_pool_group);
+    }
+
+    std::string m_gpu_memory_pool_group = utils::make_gpu_memory_pool_group_id("genai_video");
     VideoGenerationConfig m_generation_config;
     VideoGenerationPerfMetrics m_perf_metrics;
     Ms m_load_time{};

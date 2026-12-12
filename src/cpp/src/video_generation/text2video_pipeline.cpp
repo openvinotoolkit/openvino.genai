@@ -25,10 +25,12 @@ Text2VideoPipeline::Text2VideoPipeline(const std::filesystem::path& models_dir,
                                        const std::string& device,
                                        const AnyMap& properties) {
     const std::string class_name = utils::get_class_name(models_dir);
+    const auto compile_properties =
+        utils::with_gpu_memory_pool_group(device, properties, utils::make_gpu_memory_pool_group_id("genai_video"));
     if (class_name == "LTXPipeline") {
-        m_impl = std::make_shared<LTXPipeline>(VideoPipelineType::TEXT_2_VIDEO, models_dir, device, properties);
+        m_impl = std::make_shared<LTXPipeline>(VideoPipelineType::TEXT_2_VIDEO, models_dir, device, compile_properties);
     } else if (class_name == "LTX2Pipeline") {
-        m_impl = std::make_shared<LTX2Pipeline>(models_dir, device, properties);
+        m_impl = std::make_shared<LTX2Pipeline>(models_dir, device, compile_properties);
     } else {
         OPENVINO_THROW("Unsupported text to video generation pipeline '", class_name, "'");
     }
