@@ -125,6 +125,21 @@ def test_stop_strings_facebook_opt(
     generate_and_compare(model_facebook_opt_125m, prompts, generation_config, pipeline_type=pipeline_type)
 
 
+@pytest.mark.parametrize("stop_strings", [{"sun.\n"}, {"\n"}], ids=["ends_with_new_line", "new_line"])
+@pytest.mark.parametrize("pipeline_type", MAIN_PIPELINE_TYPES)
+def test_stop_string_with_trailing_new_line_include_to_output(
+    model_facebook_opt_125m: OVConvertedModelSchema, stop_strings: set[str], pipeline_type
+):
+    # The generation is " it's the sun.\n...", where "\n" is a separate token that must stay in the output.
+    prompts = ["The Sun is yellow because"]
+    generation_config = {
+        "max_new_tokens": 30,
+        "stop_strings": stop_strings,
+        "include_stop_str_in_output": True,
+    }
+    generate_and_compare(model_facebook_opt_125m, prompts, generation_config, pipeline_type=pipeline_type)
+
+
 @pytest.mark.parametrize("include_stop_str_in_output", [True, False])
 @pytest.mark.parametrize("pipeline_type", MAIN_PIPELINE_TYPES)
 def test_stop_strings_in_first_validation_window(
