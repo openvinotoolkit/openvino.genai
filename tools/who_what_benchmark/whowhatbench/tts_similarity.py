@@ -155,11 +155,10 @@ def relative_diff(a: Optional[float], b: Optional[float]) -> Optional[float]:
 def dtw_mean_distance(seq_a: np.ndarray, seq_b: np.ndarray) -> Optional[float]:
     if seq_a.size == 0 or seq_b.size == 0:
         return None
-    D, _ = librosa.sequence.dtw(X=seq_a, Y=seq_b, metric="euclidean")
-    if D.size == 0:
+    D, warping_path = librosa.sequence.dtw(X=seq_a, Y=seq_b, metric="euclidean")
+    if D.size == 0 or len(warping_path) == 0:
         return None
-    path_len = max(1, D.shape[0] + D.shape[1])
-    return float(D[-1, -1] / path_len)
+    return float(D[-1, -1] / len(warping_path))
 
 
 class TTSSimilarityEvaluator:
