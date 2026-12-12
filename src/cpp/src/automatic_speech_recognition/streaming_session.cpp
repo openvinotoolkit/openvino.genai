@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -90,6 +91,16 @@ ASRStreamingResult ASRStreamingSessionImpl::process(const std::vector<float>& au
 }
 
 void ASRStreamingSessionImpl::push(const std::vector<float>& pcm16k) {
+    // Checked before buffering: a NaN or Inf in the buffer would fail every later decode pass, and the audio would
+    // stay buffered. The caller can drop a rejected block and keep using the session.
+    const auto non_finite = std::find_if(pcm16k.begin(), pcm16k.end(), [](float sample) {
+        return !std::isfinite(sample);
+    });
+    OPENVINO_ASSERT(non_finite == pcm16k.end(),
+                    "ASRStreamingSession::push() received a non-finite sample (NaN or Inf) at index ",
+                    non_finite - pcm16k.begin(),
+                    ". The block was not buffered.");
+
     const std::lock_guard<std::mutex> lock{m_input_mutex};
     OPENVINO_ASSERT(!m_ended, "ASRStreamingSession::push() called after end().");
     m_buffer.insert(m_buffer.end(), pcm16k.begin(), pcm16k.end());

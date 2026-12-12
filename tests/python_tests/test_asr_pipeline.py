@@ -1977,6 +1977,29 @@ def test_asr_streaming_session_input_contract(pipelines_fixture):
         del session
 
 
+@pytest.mark.parametrize("pipelines_fixture", STREAMING_ASR_PARAMS, indirect=True)
+@pytest.mark.parametrize("bad_sample", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
+def test_asr_streaming_session_rejects_non_finite_samples(pipelines_fixture, bad_sample):
+    # A rejected block is not buffered, so the session stays usable and its decode passes don't fail.
+    _, genai_pipe, model_id, _ = pipelines_fixture
+    session = ov_genai.ASRStreamingSession(
+        genai_pipe, make_redecode_streaming_config(), make_streaming_generation_config(model_id, max_new_tokens=16)
+    )
+    try:
+        block = make_deterministic_audio(1600).tolist()
+        block[len(block) // 2] = bad_sample
+        with pytest.raises(RuntimeError, match="non-finite"):
+            session.push(block)
+
+        session.push(make_deterministic_audio(1600).tolist())
+        session.end()
+        results = drain_reads(session)
+        assert results
+        assert results[-1].is_final
+    finally:
+        del session
+
+
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
 def test_asr_streaming_redecode_results_carry_pass_metrics(pipelines_fixture, sample_from_dataset):
