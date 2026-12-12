@@ -501,12 +501,10 @@ class VideoSimilarity:
             diff = video[i + 1].astype(np.float32) - video[i].astype(np.float32)
             differences.append(diff)
 
-        # Convert to tensor [-1, 1] range as LPIPS expects
-        differences = torch.Tensor(np.array(differences))
-        max_diff = differences.abs().max()
-        # if no changes occurred, max_diff will be 0; no normalization is required
-        if max_diff.item() != 0.0:
-            differences = differences / max_diff
+        # Convert to tensor [-1, 1] range as LPIPS expects.
+        # Differences of uint8 frames are in [-255, 255], so divide by the fixed range
+        # instead of each video's own max: gold and prediction stay on the same scale.
+        differences = torch.Tensor(np.array(differences)) / 255.0
         return differences.permute(0, 3, 1, 2)
 
     def get_temporal_lpips(self, gold_video: np.ndarray, pred_video: np.ndarray):
