@@ -515,6 +515,13 @@ public:
                 m_has_mrope_position_ids = shape.size() == 2;
             }
         }
+
+        // On a single GPU the hidden_states input of a draft is a device tensor, see _get_hidden_state_input(). A
+        // model split over several devices (HETERO) keeps host tensors.
+        const std::vector<std::string> execution_devices = compiled_model.get_property(ov::execution_devices);
+        if (execution_devices.size() == 1 && execution_devices[0].find("GPU") != std::string::npos) {
+            m_hidden_state_remote_context = compiled_model.get_context();
+        }
     }
 
     /**
@@ -669,13 +676,8 @@ public:
         size_t hidden_state_size = m_has_next_hidden_states_output && m_hidden_state_input_size ? m_hidden_state_input_size
                                                                                                 : hidden_size;
         ov::Tensor hidden_state_input = m_dflash_draft
-                                            ? _make_zeroed_hidden_state_input(total_num_tokens, m_dflash_hidden_state_size)
+                                            ? _get_hidden_state_input(total_num_tokens, m_dflash_hidden_state_size)
                                             : _prepare_hidden_state_input(total_num_tokens, hidden_state_size);
-
-        float* hidden_state_data = nullptr;
-        if (hidden_state_input) {
-            hidden_state_data = hidden_state_input.data<float>();
-        }
 
         ov::Tensor generated_ids_embeds;
         float *generated_ids_embeds_data = nullptr;
@@ -872,25 +874,26 @@ public:
                     // fill the draft model hidden state input with the target hidden state
                     _copy_roi_between_tensors(stored_hidden_state, 0, stored_seq_len, hidden_state_input, current_token_idx);
                 } else if (_is_hs_internal()) {
-                    // fill hidden_state_data with m_hidden_states
-                    if (hidden_state_data) {
+                    // fill the row with the last row of the sequence's hidden state, or zeros if it has none
+                    if (hidden_state_input) {
                         OPENVINO_ASSERT(num_scheduled_tokens == 1,
                                         "Unexpected num_scheduled_tokens in speculative hidden-state drafting stage.");
-                        std::memset(hidden_state_data + current_token_idx * hidden_state_size,
-                                    0,
-                                    num_scheduled_tokens * hidden_state_size * sizeof(float));
                         auto hidden_state = running_sequences[seq_idx]->get_hidden_state();
-                        if (hidden_state && hidden_state.get_size() > 0) {
-                            auto shape = hidden_state.get_shape();
-                            if (shape.size() >= 2 && shape[shape.size() - 1] == hidden_state_size) {
-                                size_t seq_len = shape[0];
-                                size_t copy_length = std::min(seq_len, num_scheduled_tokens);
-
-                                size_t src_start_idx = seq_len >= copy_length ? seq_len - copy_length : 0;
-                                auto target_shape = ov::Shape{num_scheduled_tokens, 1, hidden_state_size};
-                                ov::Tensor target_base(ov::element::f32, target_shape, hidden_state_data + current_token_idx * hidden_state_size);
-                                _copy_roi_between_tensors(hidden_state, src_start_idx, copy_length, target_base, 0);
-                            }
+                        const bool has_row = hidden_state && hidden_state.get_size() > 0 &&
+                                             hidden_state.get_shape().size() >= 2 &&
+                                             hidden_state.get_shape().back() == hidden_state_size;
+                        if (has_row) {
+                            _copy_roi_between_tensors(hidden_state,
+                                                      hidden_state.get_shape()[0] - 1,
+                                                      1,
+                                                      hidden_state_input,
+                                                      current_token_idx);
+                        } else {
+                            _copy_roi_between_tensors(_get_zero_rows(1, hidden_state_size),
+                                                      0,
+                                                      1,
+                                                      hidden_state_input,
+                                                      current_token_idx);
                         }
                     }
                 } else if (m_dflash_draft) {
@@ -1071,9 +1074,6 @@ public:
             if (ngram_embeddings_context.has_ngram_embeddings && !m_cached_ngram_embeddings) {
                 m_request.set_tensor("ngram_embeddings", ngram_embeddings);
             }
-        }
-        if (hidden_state_input && hidden_state_input.get_size() > 0) {
-            m_request.set_tensor("hidden_states", hidden_state_input);
         }
         if (_is_hs_export_only() && m_has_qq_bias_input) {
             _set_query_to_query_tensors(sequence_groups, scheduler_output);
@@ -1299,10 +1299,77 @@ private:
     bool m_dflash_draft = false;
     size_t m_dflash_candidate_position_offset = 1;
     size_t m_dflash_hidden_state_size = 0;
+    // The kept hidden_states input of a draft and, on GPU, the context its memory comes from.
+    ov::RemoteContext m_hidden_state_remote_context;
+    ov::Tensor m_hidden_state_input;
+    size_t m_hidden_state_input_cap_rows = 0;
+    // Zero rows copied into the input rows a step reads as zeros, in the input's memory, see _get_zero_rows().
+    ov::Tensor m_zero_rows;
+
+    // Reuses `tensor` across steps, growing when needed and reclaiming buffers over 32 MiB when a step shrinks by
+    // more than 10x (matching the GPU plugin's dynamic-output reclaim rule). Returns true when reallocated.
+    bool _resize_hidden_state_tensor(ov::Tensor& tensor,
+                                     size_t& cap_rows,
+                                     const ov::Shape& shape,
+                                     ov::element::Type et) {
+        static constexpr size_t kReclaimMinBytes = 32 * 1024 * 1024;
+        const size_t req_rows = shape[0];
+        size_t row_bytes = et.size();
+        for (size_t i = 1; i < shape.size(); ++i) {
+            row_bytes *= shape[i];
+        }
+        bool trailing_changed = !tensor || tensor.get_shape().size() != shape.size() || tensor.get_element_type() != et;
+        for (size_t i = 1; !trailing_changed && i < shape.size(); ++i) {
+            trailing_changed = tensor.get_shape()[i] != shape[i];
+        }
+        if (trailing_changed || req_rows > cap_rows ||
+            (req_rows * 10 < cap_rows && cap_rows * row_bytes > kReclaimMinBytes)) {
+            tensor = m_hidden_state_remote_context ? m_hidden_state_remote_context.create_tensor(et, shape)
+                                                   : ov::Tensor(et, shape);
+            cap_rows = req_rows;
+            return true;
+        }
+        if (tensor.get_shape() != shape) {
+            tensor.set_shape(shape);
+        }
+        return false;
+    }
+
+    // Returns the hidden_states input of a draft step of `total_num_tokens` rows, binding it on reallocation. On GPU
+    // it is a device tensor, which the plugin reads as is. The rows hold what earlier steps left: forward() writes
+    // every row of the step.
+    ov::Tensor _get_hidden_state_input(size_t total_num_tokens, size_t hidden_size) {
+        if (total_num_tokens == 0) {
+            return {};
+        }
+        if (_resize_hidden_state_tensor(m_hidden_state_input,
+                                         m_hidden_state_input_cap_rows,
+                                         {total_num_tokens, 1, hidden_size},
+                                         ov::element::f32)) {
+            m_request.set_tensor("hidden_states", m_hidden_state_input);
+        }
+        return m_hidden_state_input;
+    }
+
+    // Returns at least `rows` zero rows of `hidden_size` to copy into the hidden_states input, whose rows hold what
+    // earlier steps left. Kept filled once in the input's memory so on GPU the copy stays on the device.
+    ov::Tensor _get_zero_rows(size_t rows, size_t hidden_size) {
+        if (!m_zero_rows || m_zero_rows.get_shape()[0] < rows || m_zero_rows.get_shape()[2] != hidden_size) {
+            ov::Tensor zeros(ov::element::f32, {rows, 1, hidden_size});
+            std::memset(zeros.data<float>(), 0, zeros.get_byte_size());
+            if (m_hidden_state_remote_context) {
+                m_zero_rows = m_hidden_state_remote_context.create_tensor(ov::element::f32, zeros.get_shape());
+                zeros.copy_to(m_zero_rows);
+            } else {
+                m_zero_rows = zeros;
+            }
+        }
+        return m_zero_rows;
+    }
 
     // Fills the rows of one DFlash draft window starting at `first_row`: the request's stored target hidden
     // states go to the leading rows (token type 0) and the rest is the block (token type 1, hidden state
-    // left zero). `token_type_ids_data` points at the window's first row. Returns the number of block rows
+    // zero). `token_type_ids_data` points at the window's first row. Returns the number of block rows
     // after the first `candidate_position_offset` ones; they are the window's last rows, so the gather keeps
     // them, and a window cut before them has none.
     size_t _fill_dflash_draft_rows(uint64_t request_id,
@@ -1320,6 +1387,13 @@ private:
         std::fill_n(token_type_ids_data + context_rows, block_rows, 1);
         if (context_rows > 0) {
             _copy_roi_between_tensors(target_hidden_states, 0, context_rows, hidden_state_input, first_row);
+        }
+        if (block_rows > 0) {
+            _copy_roi_between_tensors(_get_zero_rows(block_rows, m_dflash_hidden_state_size),
+                                      0,
+                                      block_rows,
+                                      hidden_state_input,
+                                      first_row + context_rows);
         }
         const size_t first_candidate = context_rows + m_dflash_candidate_position_offset;
         return num_scheduled_tokens > first_candidate ? num_scheduled_tokens - first_candidate : 0;
@@ -1496,7 +1570,7 @@ private:
      *
      * This function checks if hidden state input is required based on the internal flags.
      * If required, it determines the hidden size from the initial hidden states if not already provided.
-     * It then creates and returns a tensor of shape [total_num_tokens, 1, hidden_size] initialized to zeros.
+     * It then returns the kept tensor of shape [total_num_tokens, 1, hidden_size], see _get_hidden_state_input().
      *
      * @param total_num_tokens The total number of tokens for which the hidden state tensor is to be created.
      * @param hidden_size [in/out] The size of the hidden state. If set to 0, it will be inferred from the initial hidden states.
@@ -1524,13 +1598,7 @@ private:
             return {};
         }
 
-        return _make_zeroed_hidden_state_input(total_num_tokens, hidden_size);
-    }
-
-    static ov::Tensor _make_zeroed_hidden_state_input(size_t total_num_tokens, size_t hidden_size) {
-        ov::Tensor hs(ov::element::f32, {total_num_tokens, 1, hidden_size});
-        std::memset(hs.data<float>(), 0, hs.get_byte_size());
-        return hs;
+        return _get_hidden_state_input(total_num_tokens, hidden_size);
     }
 
     // Common helper to copy a contiguous slice (first-dim range) from src to dst using ROI tensors.
