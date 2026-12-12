@@ -120,6 +120,7 @@ SpeechGenerationConfig Text2SpeechPipeline::get_generation_config() const {
 }
 
 void Text2SpeechPipeline::set_generation_config(const SpeechGenerationConfig& new_config) {
+    new_config.validate();
     m_speech_gen_config = new_config;
 }
 

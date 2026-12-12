@@ -336,6 +336,17 @@ class TestKokoroPipeline:
             "as an explicitly pre-updated generation_config"
         )
 
+    def test_set_generation_config_rejects_invalid_config(self, tiny_kokoro_ov_path: Path):
+        pipe = ov_genai.Text2SpeechPipeline(str(tiny_kokoro_ov_path), "CPU")
+        config = pipe.get_generation_config()
+        original_speed = config.speed
+        config.speed = -1.0
+
+        with pytest.raises(RuntimeError, match="speed must be positive"):
+            pipe.set_generation_config(config)
+
+        assert pipe.get_generation_config().speed == original_speed
+
 
 @pytest.mark.speech_generation
 class TestKokoroFallback:
