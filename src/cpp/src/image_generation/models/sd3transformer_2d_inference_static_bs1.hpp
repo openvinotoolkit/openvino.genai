@@ -72,6 +72,12 @@ public:
         }
     }
 
+    virtual void release_memory() override {
+        if (!m_requests.empty() && m_requests.front()) {
+            m_requests.front().get_compiled_model().release_memory();
+        }
+    }
+
     virtual void set_hidden_states(const std::string& tensor_name, ov::Tensor encoder_hidden_states) override {
         OPENVINO_ASSERT(m_native_batch_size && m_native_batch_size == m_requests.size(),
                         "Transformer model must be compiled first");

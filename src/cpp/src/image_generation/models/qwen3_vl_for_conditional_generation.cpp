@@ -701,6 +701,18 @@ void Qwen3VLForConditionalGeneration::set_adapters(const std::optional<AdapterCo
     }
 }
 
+void Qwen3VLForConditionalGeneration::release_memory() {
+    if (m_request) {
+        m_request.get_compiled_model().release_memory();
+    }
+    if (m_vision_request) {
+        m_vision_request.get_compiled_model().release_memory();
+    }
+    if (m_i2i_request) {
+        m_i2i_request.get_compiled_model().release_memory();
+    }
+}
+
 const Qwen3VLForConditionalGeneration::Config& Qwen3VLForConditionalGeneration::get_config() const {
     return m_config;
 }

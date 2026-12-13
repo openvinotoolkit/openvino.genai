@@ -140,6 +140,12 @@ void CLIPTextModel::set_adapters(const std::optional<AdapterConfig>& adapters) {
     }
 }
 
+void CLIPTextModel::release_memory() {
+    if (m_request) {
+        m_request.get_compiled_model().release_memory();
+    }
+}
+
 ov::Tensor CLIPTextModel::infer(const std::string& pos_prompt, const std::string& neg_prompt, bool do_classifier_free_guidance) {
     OPENVINO_ASSERT(m_request, "CLIP text encoder model must be compiled first. Cannot infer non-compiled model");
 

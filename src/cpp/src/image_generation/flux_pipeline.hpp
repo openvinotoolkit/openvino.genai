@@ -105,17 +105,21 @@ public:
         set_scheduler(Scheduler::from_config(root_dir / "scheduler/scheduler_config.json"));
 
         auto updated_properties = update_adapters_in_properties(properties, &FluxPipeline::derived_adapters);
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(*updated_properties);
+        m_release_memory_between_phases = release_mem;
 
         const std::string text_encoder = data["text_encoder"][1].get<std::string>();
         if (text_encoder == "CLIPTextModel") {
-            m_clip_text_encoder = std::make_shared<CLIPTextModel>(root_dir / "text_encoder", device, *updated_properties);
+            m_clip_text_encoder =
+                std::make_shared<CLIPTextModel>(root_dir / "text_encoder", device, cleaned_properties);
         } else {
             OPENVINO_THROW("Unsupported '", text_encoder, "' text encoder type");
         }
 
         const std::string t5_text_encoder = data["text_encoder_2"][1].get<std::string>();
         if (t5_text_encoder == "T5EncoderModel") {
-            m_t5_text_encoder = std::make_shared<T5EncoderModel>(root_dir / "text_encoder_2", device, *updated_properties);
+            m_t5_text_encoder =
+                std::make_shared<T5EncoderModel>(root_dir / "text_encoder_2", device, cleaned_properties);
         } else {
             OPENVINO_THROW("Unsupported '", t5_text_encoder, "' text encoder type");
         }
@@ -123,9 +127,12 @@ public:
         const std::string vae = data["vae"][1].get<std::string>();
         if (vae == "AutoencoderKL") {
             if (m_pipeline_type == PipelineType::TEXT_2_IMAGE)
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, *updated_properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, cleaned_properties);
             else if (m_pipeline_type == PipelineType::IMAGE_2_IMAGE || m_pipeline_type == PipelineType::INPAINTING) {
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder", root_dir / "vae_decoder", device, *updated_properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder",
+                                                        root_dir / "vae_decoder",
+                                                        device,
+                                                        cleaned_properties);
             } else {
                 OPENVINO_ASSERT("Unsupported pipeline type");
             }
@@ -135,7 +142,8 @@ public:
 
         const std::string transformer = data["transformer"][1].get<std::string>();
         if (transformer == "FluxTransformer2DModel") {
-            m_transformer = std::make_shared<FluxTransformer2DModel>(root_dir / "transformer", device, *updated_properties);
+            m_transformer =
+                std::make_shared<FluxTransformer2DModel>(root_dir / "transformer", device, cleaned_properties);
         } else {
             OPENVINO_THROW("Unsupported '", transformer, "' Transformer type");
         }
@@ -177,6 +185,7 @@ public:
         m_transformer = std::make_shared<FluxTransformer2DModel>(*pipe.m_transformer);
 
         m_pipeline_type = pipeline_type;
+        m_release_memory_between_phases = pipe.m_release_memory_between_phases;
         initialize_generation_config("FluxPipeline");
 
         OPENVINO_ASSERT(!is_inpainting_model(), "inpainting model is not currently supported by Flux InpaintingPipeline. Please, contact OpenVINO GenAI developers.");
@@ -201,10 +210,12 @@ public:
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
         auto updated_properties = update_adapters_in_properties(properties, &FluxPipeline::derived_adapters);
-        m_clip_text_encoder->compile(text_encode_device, *updated_properties);
-        m_t5_text_encoder->compile(text_encode_device, *updated_properties);
-        m_vae->compile(vae_device, *updated_properties);
-        m_transformer->compile(denoise_device, *updated_properties);
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(*updated_properties);
+        m_release_memory_between_phases = release_mem;
+        m_clip_text_encoder->compile(text_encode_device, cleaned_properties);
+        m_t5_text_encoder->compile(text_encode_device, cleaned_properties);
+        m_vae->compile(vae_device, cleaned_properties);
+        m_transformer->compile(denoise_device, cleaned_properties);
     }
 
     std::shared_ptr<DiffusionPipeline> clone() override {
@@ -221,6 +232,7 @@ public:
                                                               *vae);
 
         pipeline->m_root_dir = m_root_dir;
+        pipeline->m_release_memory_between_phases = m_release_memory_between_phases;
         pipeline->set_scheduler(Scheduler::from_config(m_root_dir / "scheduler/scheduler_config.json"));
         pipeline->set_generation_config(m_generation_config);
         return pipeline;
@@ -413,7 +425,11 @@ public:
             callback_ptr->start();
         }
 
-        compute_hidden_states(positive_prompt, m_custom_generation_config);
+        {
+            utils::ScopedReleaseMemory clip_release(*m_clip_text_encoder, m_release_memory_between_phases);
+            utils::ScopedReleaseMemory t5_release(*m_t5_text_encoder, m_release_memory_between_phases);
+            compute_hidden_states(positive_prompt, m_custom_generation_config);
+        }
 
         size_t image_seq_len = (m_custom_generation_config.height / vae_scale_factor / 2) *
                                (m_custom_generation_config.width / vae_scale_factor / 2);
@@ -425,7 +441,11 @@ public:
 
         // Prepare latent variables
         ov::Tensor latents, processed_image, image_latent, noise;
-        std::tie(latents, processed_image, image_latent, noise) = prepare_latents(initial_image, m_custom_generation_config);
+        {
+            utils::ScopedReleaseMemory vae_enc_release(*m_vae, m_release_memory_between_phases);
+            std::tie(latents, processed_image, image_latent, noise) =
+                prepare_latents(initial_image, m_custom_generation_config);
+        }
 
         // Prepare mask latents
         ov::Tensor mask, masked_image_latent;
@@ -487,12 +507,19 @@ public:
             callback_ptr->end();
         }
 
+        if (m_release_memory_between_phases) {
+            m_transformer->release_memory();
+        }
+
         latents = unpack_latents(latents, m_custom_generation_config.height, m_custom_generation_config.width, vae_scale_factor);
         const auto decode_start = std::chrono::steady_clock::now();
         auto image = m_vae->decode(latents);
         m_perf_metrics.vae_decoder_inference_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - decode_start)
                 .count();
+        if (m_release_memory_between_phases) {
+            m_vae->release_memory();
+        }
         m_perf_metrics.generate_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start).count();
         return image;
@@ -626,6 +653,7 @@ protected:
     ImageGenerationConfig m_custom_generation_config;
 
     float m_latent_timestep = -1;
+    bool m_release_memory_between_phases = false;
 };
 
 }  // namespace genai

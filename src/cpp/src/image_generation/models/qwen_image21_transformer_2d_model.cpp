@@ -106,6 +106,12 @@ void QwenImage21Transformer2DModel::set_adapters(const std::optional<AdapterConf
     }
 }
 
+void QwenImage21Transformer2DModel::release_memory() {
+    if (m_request) {
+        m_request.get_compiled_model().release_memory();
+    }
+}
+
 ov::Tensor QwenImage21Transformer2DModel::infer(const ov::Tensor latent, const ov::Tensor timestep) {
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first. Cannot infer non-compiled model");
 

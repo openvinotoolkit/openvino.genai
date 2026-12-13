@@ -174,6 +174,8 @@ public:
 
     size_t get_vae_scale_factor() const;
 
+    void release_memory();
+
     /**
      * @brief Exports compiled models to a specified directory.
      * @param export_path A path to a directory to export compiled models to

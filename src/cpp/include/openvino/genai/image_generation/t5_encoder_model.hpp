@@ -78,6 +78,8 @@ public:
 
     ov::Tensor get_prompt_attention_mask() const;
 
+    void release_memory();
+
 private:
     AdapterController m_adapter_controller;
     ov::InferRequest m_request;

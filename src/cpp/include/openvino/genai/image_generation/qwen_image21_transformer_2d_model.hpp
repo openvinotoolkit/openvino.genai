@@ -71,6 +71,8 @@ public:
 
     void set_adapters(const std::optional<AdapterConfig>& adapters);
 
+    void release_memory();
+
     /// @brief Denoises the tokens selected by the bound joint-sequence inputs.
     /// @return The transformer output over the processed tokens, of shape (batch, processed_length, out_channels).
     ov::Tensor infer(const ov::Tensor latent, const ov::Tensor timestep);

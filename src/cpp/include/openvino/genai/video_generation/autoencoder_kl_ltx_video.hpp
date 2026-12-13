@@ -60,6 +60,8 @@ public:
 
     size_t get_vae_scale_factor() const;
 
+    void release_memory();
+
     AutoencoderKLLTXVideo& reshape(int64_t batch_size, int64_t num_frames, int64_t height, int64_t width);
 
 private:

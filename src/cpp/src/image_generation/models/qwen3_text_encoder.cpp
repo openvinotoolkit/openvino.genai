@@ -239,6 +239,12 @@ void Qwen3TextEncoder::set_adapters(const std::optional<AdapterConfig>& adapters
     }
 }
 
+void Qwen3TextEncoder::release_memory() {
+    if (m_request) {
+        m_request.get_compiled_model().release_memory();
+    }
+}
+
 const Qwen3TextEncoder::Config& Qwen3TextEncoder::get_config() const {
     return m_config;
 }

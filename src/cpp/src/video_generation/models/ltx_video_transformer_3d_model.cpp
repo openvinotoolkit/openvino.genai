@@ -122,6 +122,12 @@ void LTXVideoTransformer3DModel::set_adapters(const std::optional<AdapterConfig>
     }
 }
 
+void LTXVideoTransformer3DModel::release_memory() {
+    if (m_request) {
+        m_request.get_compiled_model().release_memory();
+    }
+}
+
 ov::Tensor LTXVideoTransformer3DModel::infer(const ov::Tensor& latent_model_input, const ov::Tensor& timestep) {
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first. Cannot infer non-compiled model");
 

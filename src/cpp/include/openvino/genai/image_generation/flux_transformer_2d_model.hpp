@@ -80,6 +80,8 @@ public:
 
     void set_adapters(const std::optional<AdapterConfig>& adapters);
 
+    void release_memory();
+
     ov::Tensor infer(const ov::Tensor latent, const ov::Tensor timestep);
 
 private:
