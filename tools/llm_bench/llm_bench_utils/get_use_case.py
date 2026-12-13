@@ -37,8 +37,8 @@ DIFFUSERS_PIPELINE_TYPES = {
     "ZImagePipeline",
 }
 
-IMAGE_GEN_TASKS = set(UseCaseImageGen.TASK.keys()) | {v["name"] for v in UseCaseImageGen.TASK.values()}
-VIDEO_GEN_TASKS = set(UseCaseVideoGen.TASK.keys()) | {v["name"] for v in UseCaseVideoGen.TASK.values()}
+IMAGE_GEN_TASKS = {v["name"] for v in UseCaseImageGen.TASK.values()}
+VIDEO_GEN_TASKS = {v["name"] for v in UseCaseVideoGen.TASK.values()}
 
 
 # --- 2. Helper function to reduce repetition (DRY Principle) ---
