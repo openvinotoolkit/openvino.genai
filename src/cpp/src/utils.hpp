@@ -524,6 +524,12 @@ std::string patch_chat_template_multiline_strings(const std::string& chat_templa
  */
 std::string patch_chat_template_undefined_tests(const std::string& chat_template);
 
+/**
+ * @brief Rewrites Inkling 2 chat template constructs that minja does not support (trailing dict commas,
+ * the `| float` filter, and unsupported keyword arguments to `tojson` and `dictsort`).
+ */
+std::string patch_chat_template_inkling2(const std::string& chat_template);
+
 }  // namespace utils
 }  // namespace genai
 }  // namespace ov
