@@ -1708,14 +1708,7 @@ class MemoryMarkerHandler:
 
     @staticmethod
     def background_worker(conn, pid, interval, path, mode, cooldown, s_event, sampler_type="base"):
-        try:
-            mmm = MemoryMarkerMonitor(conn, pid, interval, path, sampler_type)
-        except Exception:
-            print("Error in background worker:", file=sys.stderr)
-            traceback.print_exc()
-            sys.stderr.flush()
-            s_event.set()
-            return  # prevent UnboundLocalError below if MemoryMarkerMonitor.__init__ raises
+        mmm = MemoryMarkerMonitor(conn, pid, interval, path, sampler_type)
 
         metadata = {
             "mode": mode,
