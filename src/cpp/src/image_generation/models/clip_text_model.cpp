@@ -36,26 +36,36 @@ CLIPTextModel::Config::Config(const std::filesystem::path& config_path) {
     read_json_param(data, "num_hidden_layers", num_hidden_layers);
 }
 
-CLIPTextModel::CLIPTextModel(const std::filesystem::path& root_dir) :
-    m_clip_tokenizer(get_tokenizer_path_by_text_encoder(root_dir)),
-    m_config(root_dir / "config.json") {
-    m_model = utils::singleton_core().read_model(root_dir / "openvino_model.xml");
+CLIPTextModel::CLIPTextModel(const std::filesystem::path& root_dir)
+    : m_clip_tokenizer(get_tokenizer_path_by_text_encoder(root_dir)),
+      m_config(root_dir / "config.json"),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    m_model = utils::singleton_core().read_model(m_model_xml);
 }
 
 CLIPTextModel::CLIPTextModel(const std::filesystem::path& root_dir,
                              const std::string& device,
                              const ov::AnyMap& properties)
     : m_clip_tokenizer(get_tokenizer_path_by_text_encoder(root_dir)),
-      m_config(root_dir / "config.json") {
-    const auto [properties_without_blob, blob_path] = utils::extract_export_properties(properties);
+      m_config(root_dir / "config.json"),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    auto [props_no_seq, sequential] = utils::extract_sequential_model_loading(properties);
+    const auto [properties_without_blob, blob_path] = utils::extract_export_properties(props_no_seq);
 
     if (blob_path.has_value()) {
         import_model(*blob_path, device, properties_without_blob);
         return;
     }
 
-    m_model = utils::singleton_core().read_model(root_dir / "openvino_model.xml");
-    compile(device, properties);
+    if (sequential) {
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, properties_without_blob);
+        m_sequential_loading = true;
+        return;
+    }
+
+    m_model = utils::singleton_core().read_model(m_model_xml);
+    compile(device, props_no_seq);
 }
 
 CLIPTextModel::CLIPTextModel(const std::string& model,
@@ -88,13 +98,14 @@ CLIPTextModel::CLIPTextModel(const Tensor& blob_tensor,
 CLIPTextModel::CLIPTextModel(const CLIPTextModel&) = default;
 
 std::shared_ptr<CLIPTextModel> CLIPTextModel::clone() {
-    OPENVINO_ASSERT((m_model != nullptr) ^ static_cast<bool>(m_request), "CLIPTextModel must have exactly one of m_model or m_request initialized");
+    OPENVINO_ASSERT(m_sequential_loading || ((m_model != nullptr) ^ static_cast<bool>(m_request)),
+                    "CLIPTextModel must have exactly one of m_model or m_request initialized");
 
     std::shared_ptr<CLIPTextModel> cloned = std::make_shared<CLIPTextModel>(*this);
 
     if (m_model) {
         cloned->m_model = m_model->clone();
-    } else {
+    } else if (m_request) {
         cloned->m_request = m_request.get_compiled_model().create_infer_request();
     }
 
@@ -113,14 +124,27 @@ CLIPTextModel& CLIPTextModel::reshape(int batch_size) {
     input_shape[1] = m_config.max_position_embeddings;
     std::map<size_t, ov::PartialShape> idx_to_shape{{0, input_shape}};
     m_model->reshape(idx_to_shape);
+    m_is_reshaped = true;
 
     return *this;
 }
 
 CLIPTextModel& CLIPTextModel::compile(const std::string& device, const ov::AnyMap& properties) {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        OPENVINO_ASSERT(!m_request, "Model has been already compiled. Cannot re-compile already compiled model");
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        if (!m_is_reshaped && !m_model_xml.empty()) {
+            m_model.reset();
+        }
+        return *this;
+    }
+
     OPENVINO_ASSERT(m_model, "Model has been already compiled. Cannot re-compile already compiled model");
     std::optional<AdapterConfig> adapters;
-    auto filtered_properties = extract_adapters_from_properties(properties, &adapters);
+    auto filtered_properties = extract_adapters_from_properties(cleaned_properties, &adapters);
     if (adapters) {
         adapters->set_tensor_name_prefix(adapters->get_tensor_name_prefix().value_or("lora_te"));
         m_adapter_controller = AdapterController(m_model, *adapters, device);
@@ -134,13 +158,55 @@ CLIPTextModel& CLIPTextModel::compile(const std::string& device, const ov::AnyMa
     return *this;
 }
 
+void CLIPTextModel::unload() {
+    if (!m_sequential_loading) {
+        return;
+    }
+    m_request = {};
+}
+
+void CLIPTextModel::reload() {
+    if (!m_sequential_loading || m_request) {
+        return;
+    }
+    OPENVINO_ASSERT(!m_device.empty(), "Cannot reload CLIPTextModel before compile");
+    std::optional<AdapterConfig> adapters;
+    auto filtered_properties = extract_adapters_from_properties(m_compile_properties, &adapters);
+    ov::CompiledModel compiled_model;
+    if (adapters) {
+        auto model = m_model ? m_model->clone() : utils::singleton_core().read_model(m_model_xml);
+        adapters->set_tensor_name_prefix(adapters->get_tensor_name_prefix().value_or("lora_te"));
+        m_adapter_controller = AdapterController(model, *adapters, m_device);
+        compiled_model = utils::singleton_core().compile_model(model, m_device, *filtered_properties);
+    } else if (!m_is_reshaped && !m_model_xml.empty()) {
+        compiled_model = utils::singleton_core().compile_model(m_model_xml, m_device, *filtered_properties);
+    } else {
+        OPENVINO_ASSERT(m_model, "Cannot reload CLIPTextModel without IR path or model");
+        compiled_model = utils::singleton_core().compile_model(m_model, m_device, *filtered_properties);
+    }
+    ov::genai::utils::print_compiled_model_properties(compiled_model, "Clip Text model");
+    m_request = compiled_model.create_infer_request();
+    if (m_pending_adapters) {
+        m_adapter_controller.apply(m_request, *m_pending_adapters);
+    }
+}
+
 void CLIPTextModel::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    if (m_sequential_loading) {
+        m_pending_adapters = adapters;
+        if (!m_request) {
+            return;
+        }
+    }
     if (adapters) {
         m_adapter_controller.apply(m_request, *adapters);
     }
 }
 
 ov::Tensor CLIPTextModel::infer(const std::string& pos_prompt, const std::string& neg_prompt, bool do_classifier_free_guidance) {
+    if (!m_request && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_request, "CLIP text encoder model must be compiled first. Cannot infer non-compiled model");
 
     const int32_t pad_token_id = m_clip_tokenizer.get_pad_token_id();

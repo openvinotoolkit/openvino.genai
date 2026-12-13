@@ -50,29 +50,41 @@ LTXVideoTransformer3DModel::Config::Config(const std::filesystem::path& config_p
 }
 
 LTXVideoTransformer3DModel::LTXVideoTransformer3DModel(const std::filesystem::path& root_dir)
-    : m_config(root_dir / "config.json") {
-    m_model = utils::singleton_core().read_model(root_dir / "openvino_model.xml");
+    : m_config(root_dir / "config.json"),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    m_model = utils::singleton_core().read_model(m_model_xml);
     std::tie(m_spatial_compression_ratio, m_temporal_compression_ratio) = get_compression_ratio(root_dir.parent_path() / "vae_decoder" / "config.json");
 }
 
 LTXVideoTransformer3DModel::LTXVideoTransformer3DModel(const std::filesystem::path& root_dir,
-                                             const std::string& device,
-                                             const ov::AnyMap& properties)
-    : LTXVideoTransformer3DModel(root_dir) {
-    compile(device, properties);
+                                                       const std::string& device,
+                                                       const ov::AnyMap& properties)
+    : m_config(root_dir / "config.json"),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    std::tie(m_spatial_compression_ratio, m_temporal_compression_ratio) =
+        get_compression_ratio(root_dir.parent_path() / "vae_decoder" / "config.json");
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        return;
+    }
+    m_model = utils::singleton_core().read_model(m_model_xml);
+    compile(device, cleaned_properties);
 }
 
 LTXVideoTransformer3DModel::LTXVideoTransformer3DModel(const LTXVideoTransformer3DModel&) = default;
 
 LTXVideoTransformer3DModel LTXVideoTransformer3DModel::clone() {
-    OPENVINO_ASSERT((m_model != nullptr) ^ static_cast<bool>(m_request),
+    OPENVINO_ASSERT(m_sequential_loading || ((m_model != nullptr) ^ static_cast<bool>(m_request)),
                     "LTXVideoTransformer3DModel must have exactly one of m_model or m_request initialized");
 
     LTXVideoTransformer3DModel cloned = *this;
 
     if (m_model) {
         cloned.m_model = m_model->clone();
-    } else {
+    } else if (m_request) {
         cloned.m_request = m_request.get_compiled_model().create_infer_request();
     }
 
@@ -84,9 +96,25 @@ const LTXVideoTransformer3DModel::Config& LTXVideoTransformer3DModel::get_config
 }
 
 LTXVideoTransformer3DModel& LTXVideoTransformer3DModel::compile(const std::string& device, const ov::AnyMap& properties) {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        OPENVINO_ASSERT(!m_request, "Model has been already compiled. Cannot re-compile already compiled model");
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        if (m_model) {
+            const auto& input_shape = m_model->input(0).get_partial_shape();
+            m_expected_batch_size = input_shape.is_static() ? input_shape[0].get_length() : 0;
+        }
+        if (!m_is_reshaped && !m_model_xml.empty()) {
+            m_model.reset();
+        }
+        return *this;
+    }
+
     OPENVINO_ASSERT(m_model, "Model has been already compiled. Cannot re-compile already compiled model");
     std::optional<AdapterConfig> adapters;
-    auto filtered_properties = extract_adapters_from_properties(properties, &adapters);
+    auto filtered_properties = extract_adapters_from_properties(cleaned_properties, &adapters);
     if (adapters) {
         m_lora_prefix = adapters->get_tensor_name_prefix().value_or(detect_lora_prefix(*adapters));
         adapters->set_tensor_name_prefix(m_lora_prefix);
@@ -104,12 +132,63 @@ LTXVideoTransformer3DModel& LTXVideoTransformer3DModel::compile(const std::strin
     return *this;
 }
 
+void LTXVideoTransformer3DModel::unload() {
+    if (!m_sequential_loading) {
+        return;
+    }
+    m_request = {};
+    m_pending_hidden_states.clear();
+}
+
+void LTXVideoTransformer3DModel::reload() {
+    if (!m_sequential_loading || m_request) {
+        return;
+    }
+    OPENVINO_ASSERT(!m_device.empty(), "Cannot reload LTXVideoTransformer3DModel before compile");
+    std::optional<AdapterConfig> adapters;
+    auto filtered_properties = extract_adapters_from_properties(m_compile_properties, &adapters);
+    ov::CompiledModel compiled_model;
+    if (adapters) {
+        auto model = m_model ? m_model->clone() : utils::singleton_core().read_model(m_model_xml);
+        m_lora_prefix = adapters->get_tensor_name_prefix().value_or(detect_lora_prefix(*adapters));
+        adapters->set_tensor_name_prefix(m_lora_prefix);
+        m_adapter_controller = AdapterController(model, *adapters, m_device);
+        compiled_model = utils::singleton_core().compile_model(model, m_device, *filtered_properties);
+    } else if (!m_is_reshaped && !m_model_xml.empty()) {
+        compiled_model = utils::singleton_core().compile_model(m_model_xml, m_device, *filtered_properties);
+    } else {
+        OPENVINO_ASSERT(m_model, "Cannot reload LTXVideoTransformer3DModel without IR path or model");
+        compiled_model = utils::singleton_core().compile_model(m_model, m_device, *filtered_properties);
+    }
+    ov::genai::utils::print_compiled_model_properties(compiled_model, "LTX Video Transformer 3D model");
+    m_request = compiled_model.create_infer_request();
+    const auto& input_shape = compiled_model.input(0).get_partial_shape();
+    m_expected_batch_size = input_shape.is_static() ? input_shape[0].get_length() : 0;
+    for (const auto& [name, tensor] : m_pending_hidden_states) {
+        m_request.set_tensor(name, tensor);
+    }
+    m_pending_hidden_states.clear();
+    if (m_pending_adapters) {
+        set_adapters(m_pending_adapters);
+    }
+}
+
 void LTXVideoTransformer3DModel::set_hidden_states(const std::string& tensor_name, const ov::Tensor& encoder_hidden_states) {
+    if (m_sequential_loading && !m_request) {
+        m_pending_hidden_states[tensor_name] = utils::detach_tensor(encoder_hidden_states);
+        return;
+    }
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first");
     m_request.set_tensor(tensor_name, encoder_hidden_states);
 }
 
 void LTXVideoTransformer3DModel::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    if (m_sequential_loading) {
+        m_pending_adapters = adapters;
+        if (!m_request) {
+            return;
+        }
+    }
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first");
     if (adapters) {
         if (*adapters && !adapters->get_tensor_name_prefix().has_value()) {
@@ -123,6 +202,9 @@ void LTXVideoTransformer3DModel::set_adapters(const std::optional<AdapterConfig>
 }
 
 ov::Tensor LTXVideoTransformer3DModel::infer(const ov::Tensor& latent_model_input, const ov::Tensor& timestep) {
+    if (!m_request && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first. Cannot infer non-compiled model");
 
     m_request.set_tensor("hidden_states", latent_model_input);
@@ -148,11 +230,17 @@ size_t LTXVideoTransformer3DModel::get_request_input_batch() {
 }
 
 size_t LTXVideoTransformer3DModel::get_timestep_rank() {
+    if (!m_request && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first. Cannot query non-compiled model");
     return m_request.get_compiled_model().input("timestep").get_partial_shape().rank().get_length();
 }
 
 ov::Tensor LTXVideoTransformer3DModel::infer(const ov::Tensor& latent_model_input, float timestep) {
+    if (!m_request && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first. Cannot infer non-compiled model");
 
     // Legacy exports condition the whole video with a single rank-1 [B] timestep. Current ones take a
@@ -225,6 +313,7 @@ LTXVideoTransformer3DModel& LTXVideoTransformer3DModel::reshape(int64_t batch_si
     }
 
     m_model->reshape(name_to_shape);
+    m_is_reshaped = true;
 
     return *this;
 }

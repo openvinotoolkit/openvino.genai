@@ -4,15 +4,16 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "openvino/core/any.hpp"
+#include "openvino/genai/lora_adapter.hpp"
+#include "openvino/genai/visibility.hpp"
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
-#include "openvino/genai/visibility.hpp"
-#include "openvino/genai/lora_adapter.hpp"
 
 namespace ov {
 namespace genai {
@@ -81,6 +82,10 @@ public:
 
     void set_hidden_states(const std::string& tensor_name, ov::Tensor encoder_hidden_states);
 
+    void unload();
+
+    void reload();
+
     ov::Tensor infer(const ov::Tensor latent, const ov::Tensor timestep);
 
 private:
@@ -92,6 +97,13 @@ private:
     std::shared_ptr<ov::Model> m_model;
     size_t m_vae_scale_factor;
     AdapterController m_adapter_controller;
+    std::filesystem::path m_model_xml;
+    std::string m_device;
+    ov::AnyMap m_compile_properties;
+    bool m_sequential_loading = false;
+    bool m_is_reshaped = false;
+    std::map<std::string, ov::Tensor> m_pending_hidden_states;
+    std::optional<AdapterConfig> m_pending_adapters;
 
     class InferenceDynamic;
     class InferenceStaticBS1;

@@ -78,6 +78,10 @@ public:
 
     ov::Tensor get_prompt_attention_mask() const;
 
+    void unload();
+
+    void reload();
+
 private:
     AdapterController m_adapter_controller;
     ov::InferRequest m_request;
@@ -86,6 +90,11 @@ private:
     ov::Tensor m_prompt_attention_mask;
 
     Tokenizer m_tokenizer;
+    std::filesystem::path m_model_xml;
+    std::string m_device;
+    ov::AnyMap m_compile_properties;
+    bool m_sequential_loading = false;
+    bool m_is_reshaped = false;
 };
 
 } // namespace genai

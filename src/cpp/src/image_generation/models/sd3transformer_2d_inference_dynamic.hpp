@@ -26,6 +26,14 @@ public:
         m_request = compiled_model.create_infer_request();
     }
 
+    virtual void compile(const std::filesystem::path& model_xml,
+                         const std::string& device,
+                         const ov::AnyMap& properties) override {
+        ov::CompiledModel compiled_model = utils::singleton_core().compile_model(model_xml, device, properties);
+        ov::genai::utils::print_compiled_model_properties(compiled_model, "SD3 Transformer 2D model");
+        m_request = compiled_model.create_infer_request();
+    }
+
     virtual void set_adapters(AdapterController& m_adapter_controller, const AdapterConfig& adapters) override {
         OPENVINO_ASSERT(m_request, "Transformer model must be compiled first");
         m_adapter_controller.apply(m_request, adapters);

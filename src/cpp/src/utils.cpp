@@ -2,32 +2,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "utils.hpp"
-#include "model_desc.hpp"
 
 #include <algorithm>
-#include <variant>
 #include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <regex>
+#include <variant>
 
-#include "openvino/runtime/properties.hpp"
+#include "gguf_utils/gguf_utils.hpp"
+#include "logger.hpp"
+#include "model_desc.hpp"
+#include "openvino/genai/lora_adapter.hpp"
+#include "openvino/genai/text_streamer.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
-#include "openvino/op/multiply.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
-#include "openvino/genai/text_streamer.hpp"
-#include "openvino/genai/lora_adapter.hpp"
-#include "gguf_utils/gguf_utils.hpp"
+#include "openvino/runtime/properties.hpp"
 #ifdef ENABLE_GGUF
 #    include "gguf_utils/gguf_frontend_extensions.hpp"
 #endif
@@ -1300,6 +1301,119 @@ std::pair<ov::AnyMap, std::optional<std::filesystem::path>> extract_export_prope
     }
 
     return {properties, blob_path};
+}
+
+std::pair<ov::AnyMap, bool> extract_sequential_model_loading(const ov::AnyMap& external_properties) {
+    ov::AnyMap properties = external_properties;
+    bool enabled = false;
+
+    auto it = properties.find(ov::genai::sequential_model_loading.name());
+    if (it != properties.end()) {
+        enabled = it->second.as<bool>();
+        properties.erase(it);
+    }
+
+    return {std::move(properties), enabled};
+}
+
+namespace {
+
+bool has_non_empty_cache_dir_in_map(const ov::AnyMap& props) {
+    auto it = props.find(ov::cache_dir.name());
+    if (it == props.end()) {
+        return false;
+    }
+    try {
+        return !it->second.as<std::string>().empty();
+    } catch (...) {
+        return !it->second.empty();
+    }
+}
+
+bool has_cache_dir_for_device(const ov::AnyMap& properties, const std::string& device) {
+    if (has_non_empty_cache_dir_in_map(properties)) {
+        return true;
+    }
+    auto dev_props_it = properties.find(ov::device::properties.name());
+    if (dev_props_it != properties.end()) {
+        try {
+            const auto& dev_map = dev_props_it->second.as<ov::AnyMap>();
+            for (const auto& [dev_key, val] : dev_map) {
+                if (dev_key == device || (device.rfind("GPU", 0) == 0 && dev_key == "GPU")) {
+                    if (has_non_empty_cache_dir_in_map(val.as<ov::AnyMap>())) {
+                        return true;
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+    return false;
+}
+
+bool has_explicit_property_for_device(const ov::AnyMap& properties,
+                                      const std::string& device,
+                                      const std::string& prop_name) {
+    if (properties.find(prop_name) != properties.end()) {
+        return true;
+    }
+    auto dev_props_it = properties.find(ov::device::properties.name());
+    if (dev_props_it != properties.end()) {
+        try {
+            const auto& dev_map = dev_props_it->second.as<ov::AnyMap>();
+            for (const auto& [dev_key, val] : dev_map) {
+                if (dev_key == device || (device.rfind("GPU", 0) == 0 && dev_key == "GPU")) {
+                    const auto& sub_map = val.as<ov::AnyMap>();
+                    if (sub_map.find(prop_name) != sub_map.end()) {
+                        return true;
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+    return false;
+}
+
+bool supports_gpu_property(const std::string& device, const std::string& prop_name) {
+    try {
+        auto supported = utils::singleton_core().get_property(device, ov::supported_properties);
+        return std::any_of(supported.begin(), supported.end(), [&](const ov::PropertyName& p) {
+            return p == prop_name;
+        });
+    } catch (...) {
+        return false;
+    }
+}
+
+}  // namespace
+
+ov::AnyMap prepare_sequential_compile_properties(const std::string& device, const ov::AnyMap& external_properties) {
+    auto [properties, _] = extract_sequential_model_loading(external_properties);
+
+    const bool cache_dir_set = has_cache_dir_for_device(properties, device);
+    if (!cache_dir_set) {
+        GENAI_WARN("sequential_model_loading is enabled for device '%s' without CACHE_DIR; "
+                   "sub-models will be recompiled from IR on each reload. Set CACHE_DIR to import from cache blobs.",
+                   device.c_str());
+    } else if (device.rfind("GPU", 0) == 0) {
+        constexpr const char* kZeroCopyProp = "GPU_ENABLE_ZERO_COPY_CACHE_LOAD";
+        if (!has_explicit_property_for_device(properties, device, kZeroCopyProp) &&
+            supports_gpu_property(device, kZeroCopyProp)) {
+            properties[kZeroCopyProp] = true;
+        }
+    }
+
+    return properties;
+}
+
+ov::Tensor detach_tensor(const ov::Tensor& source) {
+    if (!source) {
+        return {};
+    }
+    ov::Tensor detached(source.get_element_type(), source.get_shape());
+    source.copy_to(detached);
+    return detached;
 }
 
 ov::CompiledModel import_model(const std::filesystem::path& blob_path,

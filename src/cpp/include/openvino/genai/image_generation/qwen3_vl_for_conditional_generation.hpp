@@ -65,6 +65,12 @@ public:
                                     const std::filesystem::path& text_encoder_i2i_path);
 
     Qwen3VLForConditionalGeneration(const std::filesystem::path& root_dir,
+                                    const std::filesystem::path& vision_encoder_path,
+                                    const std::filesystem::path& text_encoder_i2i_path,
+                                    const std::string& device,
+                                    const ov::AnyMap& properties = {});
+
+    Qwen3VLForConditionalGeneration(const std::filesystem::path& root_dir,
                                     const std::string& device,
                                     const ov::AnyMap& properties = {});
 
@@ -115,6 +121,10 @@ public:
 
     void set_adapters(const std::optional<AdapterConfig>& adapters);
 
+    void unload();
+
+    void reload();
+
     const Config& get_config() const;
 
     const VisionConfig& get_vision_config() const;
@@ -146,6 +156,11 @@ private:
     size_t m_system_prefix_length;
     ov::Tensor m_image_pad_mask;
     VisionOutputs m_vision_outputs;
+    std::filesystem::path m_model_xml, m_vision_model_xml, m_i2i_model_xml;
+    std::string m_device;
+    ov::AnyMap m_compile_properties;
+    bool m_sequential_loading = false;
+    std::optional<AdapterConfig> m_pending_adapters;
 };
 
 }  // namespace genai

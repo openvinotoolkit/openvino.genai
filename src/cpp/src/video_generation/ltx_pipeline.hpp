@@ -87,6 +87,7 @@ class LTXPipeline : public VideoPipeline {
     VideoPipelineType m_pipeline_type = VideoPipelineType::TEXT_2_VIDEO;
     std::shared_ptr<ImageResizer> m_image_resizer = nullptr;
     std::shared_ptr<ImageProcessor> m_image_processor = nullptr;
+    bool m_sequential_model_loading = false;
 
     // Builds the initial packed latent noise. For image-to-video, pass the encoded
     // conditioning image to anchor the first frame; leave empty for text-to-video.
@@ -315,16 +316,20 @@ public:
           m_t5_text_encoder{std::make_shared<T5EncoderModel>(models_dir / "text_encoder", device, properties)},
           m_transformer{std::make_shared<LTXVideoTransformer3DModel>(models_dir / "transformer", device, properties)},
           m_pipeline_type{pipeline_type} {
+        auto [vae_properties, sequential] = utils::extract_sequential_model_loading(properties);
+        m_sequential_model_loading = sequential;
         m_generation_config = LTX_VIDEO_DEFAULT_CONFIG;
         if (pipeline_type == VideoPipelineType::IMAGE_2_VIDEO) {
-            m_vae = std::make_shared<AutoencoderKLLTXVideo>(
-                models_dir / "vae_encoder", models_dir / "vae_decoder", device, properties);
+            m_vae = std::make_shared<AutoencoderKLLTXVideo>(models_dir / "vae_encoder",
+                                                            models_dir / "vae_decoder",
+                                                            device,
+                                                            vae_properties);
             m_image_resizer = std::make_shared<ImageResizer>(
                 device, ov::element::u8, "NHWC",
                 ov::op::v11::Interpolate::InterpolateMode::BICUBIC_PILLOW);
             m_image_processor = std::make_shared<ImageProcessor>(device, true);
         } else {
-            m_vae = std::make_shared<AutoencoderKLLTXVideo>(models_dir / "vae_decoder", device, properties);
+            m_vae = std::make_shared<AutoencoderKLLTXVideo>(models_dir / "vae_decoder", device, vae_properties);
         }
         m_models_dir = models_dir;
         m_vae_device = device;
@@ -416,10 +421,16 @@ public:
         m_latent_height = merged_generation_config.height / spatial_compression_ratio;
         m_latent_width  = merged_generation_config.width  / spatial_compression_ratio;
 
-        compute_hidden_states(positive_prompt,
-                              merged_generation_config.negative_prompt.value_or(""),
-                              merged_generation_config,
-                              use_classifier_free_guidance);
+        if (m_sequential_model_loading) {
+            m_transformer->unload();
+        }
+        {
+            utils::ScopedModelLoad t5_guard(*m_t5_text_encoder, m_sequential_model_loading);
+            compute_hidden_states(positive_prompt,
+                                  merged_generation_config.negative_prompt.value_or(""),
+                                  merged_generation_config,
+                                  use_classifier_free_guidance);
+        }
 
         ov::Tensor image_latent_packed = preprocess_and_encode_image(image, merged_generation_config);
 
@@ -453,118 +464,131 @@ public:
             (m_latent_height / transformer_spatial_patch_size) *
             (m_latent_width  / transformer_spatial_patch_size);
         ov::Shape latent_shape_cfg = latent.get_shape();
-        latent_shape_cfg[0] *= batch_size_multiplier;
-        ov::Tensor latent_cfg(ov::element::f32, latent_shape_cfg);
+        {
+            utils::ScopedModelLoad transformer_guard(*m_transformer, m_sequential_model_loading);
+            latent_shape_cfg[0] *= batch_size_multiplier;
+            ov::Tensor latent_cfg(ov::element::f32, latent_shape_cfg);
 
-        TaylorSeerState ts_state(merged_generation_config.taylorseer_config, timesteps.size());
+            TaylorSeerState ts_state(merged_generation_config.taylorseer_config, timesteps.size());
 
-        const size_t B_ts = latent_shape_cfg[0];
-        // Frame-0 conditioning needs a per-token timestep. Legacy exports have a rank-1 timestep.
-        OPENVINO_ASSERT(m_transformer->get_timestep_rank() == 2,
-                        "Image-to-video requires a rank-2 [B, S] timestep input, but this model has a "
-                        "legacy rank-1 timestep. Please re-export the model.");
-        ov::Tensor timestep(ov::element::f32, {B_ts, video_sequence_length});
-        float* timestep_data = timestep.data<float>();
-        for (size_t b = 0; b < B_ts; ++b) {
-            std::fill_n(timestep_data + b * video_sequence_length, tokens_per_frame, 0.0f);
-        }
-
-        ov::Tensor noisy_residual_tensor(ov::element::f32, {});
-        for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
-            auto step_start = std::chrono::steady_clock::now();
-            if (batch_size_multiplier > 1) {
-                numpy_utils::batch_copy(latent, latent_cfg, 0, 0, merged_generation_config.num_videos_per_prompt);
-                numpy_utils::batch_copy(latent,
-                                        latent_cfg,
-                                        0,
-                                        merged_generation_config.num_videos_per_prompt,
-                                        merged_generation_config.num_videos_per_prompt);
-            } else {
-                latent_cfg = latent;
-            }
-            // batch_size_multiplier already incorporates m_transformer->get_expected_batch_size()
-            // (see the override above), so latent_cfg's batch can never fall short of it here.
-            // Tripwire: latent_cfg must stay in sync with the B_ts-sized timestep tensor.
-            OPENVINO_ASSERT(latent_cfg.get_shape()[0] == B_ts,
-                            "latent batch (", latent_cfg.get_shape()[0],
-                            ") must match timestep batch (", B_ts, ")");
-
-            const float t = timesteps[inference_step];
+            const size_t B_ts = latent_shape_cfg[0];
+            // Frame-0 conditioning needs a per-token timestep. Legacy exports have a rank-1 timestep.
+            OPENVINO_ASSERT(m_transformer->get_timestep_rank() == 2,
+                            "Image-to-video requires a rank-2 [B, S] timestep input, but this model has a "
+                            "legacy rank-1 timestep. Please re-export the model.");
+            ov::Tensor timestep(ov::element::f32, {B_ts, video_sequence_length});
+            float* timestep_data = timestep.data<float>();
             for (size_t b = 0; b < B_ts; ++b) {
-                std::fill_n(timestep_data + b * video_sequence_length + tokens_per_frame,
-                            video_sequence_length - tokens_per_frame, t);
+                std::fill_n(timestep_data + b * video_sequence_length, tokens_per_frame, 0.0f);
             }
 
-            // Use TaylorSeer if enabled and caching is appropriate
-            ov::Tensor noise_pred_tensor;
-            if (ts_state.is_active() && !ts_state.should_compute(inference_step)) {
-                noise_pred_tensor = ts_state.predict(inference_step);
-            } else {
-                auto infer_start = std::chrono::steady_clock::now();
-                noise_pred_tensor = m_transformer->infer(latent_cfg, timestep);
-                auto infer_duration = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start);
-                m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(MicroSeconds(infer_duration));
-                if (ts_state.is_active()) {
-                    ts_state.update(inference_step, noise_pred_tensor);
+            ov::Tensor noisy_residual_tensor(ov::element::f32, {});
+            for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
+                auto step_start = std::chrono::steady_clock::now();
+                if (batch_size_multiplier > 1) {
+                    numpy_utils::batch_copy(latent, latent_cfg, 0, 0, merged_generation_config.num_videos_per_prompt);
+                    numpy_utils::batch_copy(latent,
+                                            latent_cfg,
+                                            0,
+                                            merged_generation_config.num_videos_per_prompt,
+                                            merged_generation_config.num_videos_per_prompt);
+                } else {
+                    latent_cfg = latent;
                 }
-            }
+                // batch_size_multiplier already incorporates m_transformer->get_expected_batch_size()
+                // (see the override above), so latent_cfg's batch can never fall short of it here.
+                // Tripwire: latent_cfg must stay in sync with the B_ts-sized timestep tensor.
+                OPENVINO_ASSERT(latent_cfg.get_shape()[0] == B_ts,
+                                "latent batch (",
+                                latent_cfg.get_shape()[0],
+                                ") must match timestep batch (",
+                                B_ts,
+                                ")");
 
-            ov::Shape noise_pred_shape = noise_pred_tensor.get_shape();
-            noise_pred_shape[0] /= batch_size_multiplier;
-
-            if (batch_size_multiplier > 1) {
-                noisy_residual_tensor.set_shape(noise_pred_shape);
-                float* noisy_residual = noisy_residual_tensor.data<float>();
-                const float* noise_pred_uncond = noise_pred_tensor.data<const float>();
-                const float* noise_pred_text = noise_pred_uncond + noisy_residual_tensor.get_size();
-
-                for (size_t i = 0; i < noisy_residual_tensor.get_size(); ++i) {
-                    noisy_residual[i] = noise_pred_uncond[i] + merged_generation_config.guidance_scale *
-                                                                   (noise_pred_text[i] - noise_pred_uncond[i]);
+                const float t = timesteps[inference_step];
+                for (size_t b = 0; b < B_ts; ++b) {
+                    std::fill_n(timestep_data + b * video_sequence_length + tokens_per_frame,
+                                video_sequence_length - tokens_per_frame,
+                                t);
                 }
-            } else {
-                noisy_residual_tensor = noise_pred_tensor;
-            }
 
-            if (batch_size_multiplier > 1 && *merged_generation_config.guidance_rescale > 0.0f) {
-                OPENVINO_ASSERT(noise_pred_shape[0] > 0,
-                                "Expected positive batch dimension in noise_pred_shape[0] before rescaling noise.");
-                video_generation_utils::rescale_noise_cfg(noisy_residual_tensor.data<float>(),
-                                  noise_pred_tensor.data<const float>() + noisy_residual_tensor.get_size(),
-                                  noise_pred_shape[0],
-                                  noisy_residual_tensor.get_size() / noise_pred_shape[0],
-                                  *merged_generation_config.guidance_rescale);
-            }
-
-            auto scheduler_step_result =
-                m_scheduler->step(noisy_residual_tensor, latent, inference_step, merged_generation_config.generator);
-            latent = scheduler_step_result["latent"];
-
-            // Frame-0 tokens are pinned to init_latents; discard the scheduler's update to them.
-            {
-                const size_t D = latent.get_shape()[2];
-                const size_t B_l = latent.get_shape()[0];
-                for (size_t b = 0; b < B_l; ++b) {
-                    float* dst       = latent.data<float>() + b * video_sequence_length * D;
-                    const float* src = image_latent_packed.data<float>() +
-                                       (b % merged_generation_config.num_videos_per_prompt) * tokens_per_frame * D;
-                    std::memcpy(dst, src, tokens_per_frame * D * sizeof(float));
+                // Use TaylorSeer if enabled and caching is appropriate
+                ov::Tensor noise_pred_tensor;
+                if (ts_state.is_active() && !ts_state.should_compute(inference_step)) {
+                    noise_pred_tensor = ts_state.predict(inference_step);
+                } else {
+                    auto infer_start = std::chrono::steady_clock::now();
+                    noise_pred_tensor = m_transformer->infer(latent_cfg, timestep);
+                    auto infer_duration =
+                        ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start);
+                    m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(
+                        MicroSeconds(infer_duration));
+                    if (ts_state.is_active()) {
+                        ts_state.update(inference_step, noise_pred_tensor);
+                    }
                 }
-            }
 
-            if (callback_ptr && callback_ptr->has_callback() && callback_ptr->write(inference_step, timesteps.size(), latent) == CallbackStatus::STOP) {
-                callback_ptr->end();
+                ov::Shape noise_pred_shape = noise_pred_tensor.get_shape();
+                noise_pred_shape[0] /= batch_size_multiplier;
+
+                if (batch_size_multiplier > 1) {
+                    noisy_residual_tensor.set_shape(noise_pred_shape);
+                    float* noisy_residual = noisy_residual_tensor.data<float>();
+                    const float* noise_pred_uncond = noise_pred_tensor.data<const float>();
+                    const float* noise_pred_text = noise_pred_uncond + noisy_residual_tensor.get_size();
+
+                    for (size_t i = 0; i < noisy_residual_tensor.get_size(); ++i) {
+                        noisy_residual[i] = noise_pred_uncond[i] + merged_generation_config.guidance_scale *
+                                                                       (noise_pred_text[i] - noise_pred_uncond[i]);
+                    }
+                } else {
+                    noisy_residual_tensor = noise_pred_tensor;
+                }
+
+                if (batch_size_multiplier > 1 && *merged_generation_config.guidance_rescale > 0.0f) {
+                    OPENVINO_ASSERT(noise_pred_shape[0] > 0,
+                                    "Expected positive batch dimension in noise_pred_shape[0] before rescaling noise.");
+                    video_generation_utils::rescale_noise_cfg(
+                        noisy_residual_tensor.data<float>(),
+                        noise_pred_tensor.data<const float>() + noisy_residual_tensor.get_size(),
+                        noise_pred_shape[0],
+                        noisy_residual_tensor.get_size() / noise_pred_shape[0],
+                        *merged_generation_config.guidance_rescale);
+                }
+
+                auto scheduler_step_result = m_scheduler->step(noisy_residual_tensor,
+                                                               latent,
+                                                               inference_step,
+                                                               merged_generation_config.generator);
+                latent = scheduler_step_result["latent"];
+
+                // Frame-0 tokens are pinned to init_latents; discard the scheduler's update to them.
+                {
+                    const size_t D = latent.get_shape()[2];
+                    const size_t B_l = latent.get_shape()[0];
+                    for (size_t b = 0; b < B_l; ++b) {
+                        float* dst = latent.data<float>() + b * video_sequence_length * D;
+                        const float* src = image_latent_packed.data<float>() +
+                                           (b % merged_generation_config.num_videos_per_prompt) * tokens_per_frame * D;
+                        std::memcpy(dst, src, tokens_per_frame * D * sizeof(float));
+                    }
+                }
+
+                if (callback_ptr && callback_ptr->has_callback() &&
+                    callback_ptr->write(inference_step, timesteps.size(), latent) == CallbackStatus::STOP) {
+                    callback_ptr->end();
+                    auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
+                    m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
+                    auto video = ov::Tensor(ov::element::u8, {});
+                    m_perf_metrics.generate_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::steady_clock::now() - gen_start)
+                                                           .count();
+                    return {video, m_perf_metrics, ov::Tensor(ov::element::f32, ov::Shape{0})};
+                }
+
                 auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
                 m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
-                auto video = ov::Tensor(ov::element::u8, {});
-                m_perf_metrics.generate_duration =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start)
-                        .count();
-                return {video, m_perf_metrics, ov::Tensor(ov::element::f32, ov::Shape{0})};
             }
-
-            auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
-            m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
         }
 
         if (callback_ptr != nullptr) {
@@ -629,10 +653,16 @@ public:
         m_latent_height = merged_generation_config.height / spatial_compression_ratio;
         m_latent_width = merged_generation_config.width / spatial_compression_ratio;
 
-        compute_hidden_states(positive_prompt,
-                              merged_generation_config.negative_prompt.value_or(""),
-                              merged_generation_config,
-                              use_classifier_free_guidance);
+        if (m_sequential_model_loading) {
+            m_transformer->unload();
+        }
+        {
+            utils::ScopedModelLoad t5_guard(*m_t5_text_encoder, m_sequential_model_loading);
+            compute_hidden_states(positive_prompt,
+                                  merged_generation_config.negative_prompt.value_or(""),
+                                  merged_generation_config,
+                                  use_classifier_free_guidance);
+        }
 
         ov::Tensor latent = prepare_latents(merged_generation_config,
                                             num_channels_latents,
@@ -660,97 +690,106 @@ public:
 
         ov::Shape latent_shape_cfg = latent.get_shape();
         latent_shape_cfg[0] *= batch_size_multiplier;
-        ov::Tensor latent_cfg(ov::element::f32, latent_shape_cfg);
+        {
+            utils::ScopedModelLoad transformer_guard(*m_transformer, m_sequential_model_loading);
+            ov::Tensor latent_cfg(ov::element::f32, latent_shape_cfg);
 
-        // Initialize TaylorSeer if configured
-        TaylorSeerState ts_state(merged_generation_config.taylorseer_config, timesteps.size());
+            // Initialize TaylorSeer if configured
+            TaylorSeerState ts_state(merged_generation_config.taylorseer_config, timesteps.size());
 
-        // Denoising loop
-        ov::Tensor noisy_residual_tensor(ov::element::f32, {});
-        for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
-            auto step_start = std::chrono::steady_clock::now();
-            // concat the same latent twice along a batch dimension in case of CFG
-            if (batch_size_multiplier > 1) {
-                numpy_utils::batch_copy(latent, latent_cfg, 0, 0, merged_generation_config.num_videos_per_prompt);
-                numpy_utils::batch_copy(latent,
-                                        latent_cfg,
-                                        0,
-                                        merged_generation_config.num_videos_per_prompt,
-                                        merged_generation_config.num_videos_per_prompt);
-            } else {
-                // just assign to save memory copy
-                latent_cfg = latent;
-            }
-            // Match compiled model's expected batch size by repeating latent if needed
-            // (e.g., when model was compiled with CFG but current config doesn't require it)
-            const size_t request_input_batch = m_transformer->get_request_input_batch();
-            if (request_input_batch > latent_cfg.get_shape()[0]) {
-                OPENVINO_ASSERT(request_input_batch % latent_cfg.get_shape()[0] == 0,
-                                "Transformer input batch must be divisible by latent batch");
-                latent_cfg = numpy_utils::repeat(latent_cfg, request_input_batch / latent_cfg.get_shape()[0]);
-            }
-
-            ov::Tensor noise_pred_tensor;
-            // Use TaylorSeer if enabled and caching is appropriate
-            if (ts_state.is_active() && !ts_state.should_compute(inference_step)) {
-                noise_pred_tensor = ts_state.predict(inference_step);
-            } else {
-                auto infer_start = std::chrono::steady_clock::now();
-                noise_pred_tensor = m_transformer->infer(latent_cfg, timesteps[inference_step]);
-                auto infer_duration = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start);
-                m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(MicroSeconds(infer_duration));
-                if (ts_state.is_active()) {
-                    ts_state.update(inference_step, noise_pred_tensor);
+            // Denoising loop
+            ov::Tensor noisy_residual_tensor(ov::element::f32, {});
+            for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
+                auto step_start = std::chrono::steady_clock::now();
+                // concat the same latent twice along a batch dimension in case of CFG
+                if (batch_size_multiplier > 1) {
+                    numpy_utils::batch_copy(latent, latent_cfg, 0, 0, merged_generation_config.num_videos_per_prompt);
+                    numpy_utils::batch_copy(latent,
+                                            latent_cfg,
+                                            0,
+                                            merged_generation_config.num_videos_per_prompt,
+                                            merged_generation_config.num_videos_per_prompt);
+                } else {
+                    // just assign to save memory copy
+                    latent_cfg = latent;
                 }
-            }
-
-            ov::Shape noise_pred_shape = noise_pred_tensor.get_shape();
-            noise_pred_shape[0] /= batch_size_multiplier;
-
-            if (batch_size_multiplier > 1) {
-                noisy_residual_tensor.set_shape(noise_pred_shape);
-
-                // perform guidance
-                float* noisy_residual = noisy_residual_tensor.data<float>();
-                const float* noise_pred_uncond = noise_pred_tensor.data<const float>();
-                const float* noise_pred_text = noise_pred_uncond + noisy_residual_tensor.get_size();
-
-                for (size_t i = 0; i < noisy_residual_tensor.get_size(); ++i) {
-                    noisy_residual[i] = noise_pred_uncond[i] + merged_generation_config.guidance_scale *
-                                                                   (noise_pred_text[i] - noise_pred_uncond[i]);
+                // Match compiled model's expected batch size by repeating latent if needed
+                // (e.g., when model was compiled with CFG but current config doesn't require it)
+                const size_t request_input_batch = m_transformer->get_request_input_batch();
+                if (request_input_batch > latent_cfg.get_shape()[0]) {
+                    OPENVINO_ASSERT(request_input_batch % latent_cfg.get_shape()[0] == 0,
+                                    "Transformer input batch must be divisible by latent batch");
+                    latent_cfg = numpy_utils::repeat(latent_cfg, request_input_batch / latent_cfg.get_shape()[0]);
                 }
-            } else {
-                noisy_residual_tensor = noise_pred_tensor;
-            }
 
-            if (batch_size_multiplier > 1 && *merged_generation_config.guidance_rescale > 0.0f) {
-                OPENVINO_ASSERT(noise_pred_shape[0] > 0,
-                                "Expected positive batch dimension in noise_pred_shape[0] before rescaling noise.");
-                video_generation_utils::rescale_noise_cfg(noisy_residual_tensor.data<float>(),
-                                  noise_pred_tensor.data<const float>() + noisy_residual_tensor.get_size(),
-                                  noise_pred_shape[0],
-                                  noisy_residual_tensor.get_size() / noise_pred_shape[0],
-                                  *merged_generation_config.guidance_rescale);
-            }
+                ov::Tensor noise_pred_tensor;
+                // Use TaylorSeer if enabled and caching is appropriate
+                if (ts_state.is_active() && !ts_state.should_compute(inference_step)) {
+                    noise_pred_tensor = ts_state.predict(inference_step);
+                } else {
+                    auto infer_start = std::chrono::steady_clock::now();
+                    noise_pred_tensor = m_transformer->infer(latent_cfg, timesteps[inference_step]);
+                    auto infer_duration =
+                        ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start);
+                    m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(
+                        MicroSeconds(infer_duration));
+                    if (ts_state.is_active()) {
+                        ts_state.update(inference_step, noise_pred_tensor);
+                    }
+                }
 
-            auto scheduler_step_result =
-                m_scheduler->step(noisy_residual_tensor, latent, inference_step, merged_generation_config.generator);
-            latent = scheduler_step_result["latent"];
+                ov::Shape noise_pred_shape = noise_pred_tensor.get_shape();
+                noise_pred_shape[0] /= batch_size_multiplier;
 
-            if (callback_ptr && callback_ptr->has_callback() && callback_ptr->write(inference_step, timesteps.size(), latent) == CallbackStatus::STOP) {
-                callback_ptr->end();
+                if (batch_size_multiplier > 1) {
+                    noisy_residual_tensor.set_shape(noise_pred_shape);
+
+                    // perform guidance
+                    float* noisy_residual = noisy_residual_tensor.data<float>();
+                    const float* noise_pred_uncond = noise_pred_tensor.data<const float>();
+                    const float* noise_pred_text = noise_pred_uncond + noisy_residual_tensor.get_size();
+
+                    for (size_t i = 0; i < noisy_residual_tensor.get_size(); ++i) {
+                        noisy_residual[i] = noise_pred_uncond[i] + merged_generation_config.guidance_scale *
+                                                                       (noise_pred_text[i] - noise_pred_uncond[i]);
+                    }
+                } else {
+                    noisy_residual_tensor = noise_pred_tensor;
+                }
+
+                if (batch_size_multiplier > 1 && *merged_generation_config.guidance_rescale > 0.0f) {
+                    OPENVINO_ASSERT(noise_pred_shape[0] > 0,
+                                    "Expected positive batch dimension in noise_pred_shape[0] before rescaling noise.");
+                    video_generation_utils::rescale_noise_cfg(
+                        noisy_residual_tensor.data<float>(),
+                        noise_pred_tensor.data<const float>() + noisy_residual_tensor.get_size(),
+                        noise_pred_shape[0],
+                        noisy_residual_tensor.get_size() / noise_pred_shape[0],
+                        *merged_generation_config.guidance_rescale);
+                }
+
+                auto scheduler_step_result = m_scheduler->step(noisy_residual_tensor,
+                                                               latent,
+                                                               inference_step,
+                                                               merged_generation_config.generator);
+                latent = scheduler_step_result["latent"];
+
+                if (callback_ptr && callback_ptr->has_callback() &&
+                    callback_ptr->write(inference_step, timesteps.size(), latent) == CallbackStatus::STOP) {
+                    callback_ptr->end();
+                    auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
+                    m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
+
+                    auto video = ov::Tensor(ov::element::u8, {});
+                    m_perf_metrics.generate_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::steady_clock::now() - gen_start)
+                                                           .count();
+                    return {video, m_perf_metrics, ov::Tensor(ov::element::f32, ov::Shape{0})};
+                }
+
                 auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
                 m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
-
-                auto video = ov::Tensor(ov::element::u8, {});
-                m_perf_metrics.generate_duration =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start)
-                        .count();
-                return {video, m_perf_metrics, ov::Tensor(ov::element::f32, ov::Shape{0})};
             }
-
-            auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
-            m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
         }
 
         if (callback_ptr != nullptr) {
@@ -810,8 +849,10 @@ public:
                  const std::string& vae_device,
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
+        auto [vae_properties, sequential] = utils::extract_sequential_model_loading(properties);
+        m_sequential_model_loading = sequential;
         m_t5_text_encoder->compile(text_encode_device, properties);
-        m_vae->compile(vae_device, properties);
+        m_vae->compile(vae_device, vae_properties);
         if (m_pipeline_type == VideoPipelineType::IMAGE_2_VIDEO) {
             m_image_resizer = std::make_shared<ImageResizer>(
                 vae_device, ov::element::u8, "NHWC",
