@@ -39,10 +39,15 @@ private:
     /// @brief The vision model compiled for a fixed patch grid; smaller images are padded into it.
     struct StaticGrid {
         ImageSize grid;
+        /// @brief Null for an on-demand grid.
         std::unique_ptr<CircularBufferQueue<ov::InferRequest>> requests;
+        /// @brief Set only for an on-demand grid: compiled per image, a CACHE_DIR hit.
+        std::shared_ptr<ov::Model> model;
     };
     /// @brief Sorted by area. Empty when the vision model is compiled with dynamic shapes.
     std::vector<StaticGrid> m_static_grids;
+    std::string m_device;
+    ov::AnyMap m_static_grid_properties;
 
     EncodedVideo encode_frames_with_config(const std::vector<ov::Tensor>& frames,
                                           const ProcessorConfig& config,

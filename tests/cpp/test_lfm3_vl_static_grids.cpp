@@ -94,6 +94,30 @@ TEST(LFM3VLStaticGrids, RejectsBadGrids) {
     EXPECT_EQ(pop({{"STATIC_VISION_GRIDS", "96x96"}}, "CPU").size(), 1u);
 }
 
+TEST(LFM3VLStaticGrids, FlagsOnDemandGridsAndNeedsACacheDir) {
+    const std::vector<ImageSize> grids{{32, 32}, {64, 64}, {80, 80}};
+    const auto on_demand = [&](ov::AnyMap properties) {
+        return ov::genai::pop_lfm3_vl_on_demand_grids(properties, grids, MERGE);
+    };
+    const std::string cache = ov::cache_dir.name();
+    EXPECT_EQ(on_demand({}), (std::vector<bool>{false, false, false}));
+    ov::AnyMap properties{{"ON_DEMAND_VISION_GRIDS", "80x80,32x32"}, {cache, "cache"}};
+    EXPECT_EQ(ov::genai::pop_lfm3_vl_on_demand_grids(properties, grids, MERGE), (std::vector<bool>{true, false, true}));
+    EXPECT_EQ(properties.count("ON_DEMAND_VISION_GRIDS"), 0u);
+    EXPECT_EQ(properties.size(), 1u);
+    for (const ov::AnyMap& bad : std::vector<ov::AnyMap>{{{"ON_DEMAND_VISION_GRIDS", "48x48"}, {cache, "cache"}},
+                                                         {{"ON_DEMAND_VISION_GRIDS", "80"}, {cache, "cache"}},
+                                                         {{"ON_DEMAND_VISION_GRIDS", "80x80"}},
+                                                         {{"ON_DEMAND_VISION_GRIDS", "80x80"}, {cache, ""}}}) {
+        try {
+            on_demand(bad);
+            ADD_FAILURE() << "accepted " << bad.at("ON_DEMAND_VISION_GRIDS").as<std::string>();
+        } catch (const ov::Exception& error) {
+            EXPECT_NE(std::string(error.what()).find("ON_DEMAND_VISION_GRIDS"), std::string::npos) << error.what();
+        }
+    }
+}
+
 TEST(LFM3VLStaticGrids, TakesTheSmallestGridThatHoldsTheImage) {
     const std::vector<ImageSize> grids{{32, 32}, {64, 64}, {48, 86}};
     // 640x480 keeps its 480x640 size (30x40 patches): the 64x64 grid holds it.

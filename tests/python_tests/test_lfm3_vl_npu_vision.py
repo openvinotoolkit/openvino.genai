@@ -139,6 +139,23 @@ def test_static_grids_match_dynamic(
     assert _tokens(_static_pipe(model_path, grids), media[case]) == _tokens(dynamic_pipe, media[case])
 
 
+@pytest.mark.parametrize("case", ["image", "video"])
+def test_on_demand_grid_matches_dynamic(
+    model_path: Path, tmp_path: Path, dynamic_pipe: ov_genai.VLMPipeline, media: dict[str, dict], case: str
+) -> None:
+    vision = {"STATIC_VISION_GRIDS": "32x32", "ON_DEMAND_VISION_GRIDS": "32x32"}
+    pipe = ov_genai.VLMPipeline(
+        model_path, "CPU", CACHE_DIR=str(tmp_path), MODEL_PROPERTIES={"vision_embeddings": vision}, **F32
+    )
+    assert _tokens(pipe, media[case]) == _tokens(dynamic_pipe, media[case])
+
+
+def test_on_demand_grids_need_a_cache_dir(model_path: Path) -> None:
+    vision = {"STATIC_VISION_GRIDS": "32x32", "ON_DEMAND_VISION_GRIDS": "32x32"}
+    with pytest.raises(RuntimeError, match="ON_DEMAND_VISION_GRIDS needs CACHE_DIR"):
+        ov_genai.VLMPipeline(model_path, "CPU", MODEL_PROPERTIES={"vision_embeddings": vision}, **F32)
+
+
 def test_image_larger_than_every_grid_is_downscaled(model_path: Path, tmp_path: Path, media: dict[str, dict]) -> None:
     reference_path = tmp_path / "model"
     shutil.copytree(model_path, reference_path)

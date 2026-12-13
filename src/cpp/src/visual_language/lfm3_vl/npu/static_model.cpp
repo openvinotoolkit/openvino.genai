@@ -26,6 +26,7 @@ namespace ov::genai {
 namespace {
 
 constexpr const char* STATIC_VISION_GRIDS = "STATIC_VISION_GRIDS";
+constexpr const char* ON_DEMAND_VISION_GRIDS = "ON_DEMAND_VISION_GRIDS";
 // The NPU compiler (8.5) decomposes softmax only up to 8192 keys. Beyond that, f16 probabilities flush to zero:
 // a 96x96 grid gives mean token cosine 0.88 against CPU f32, 128x64 gives 0.9996.
 constexpr size_t NPU_MAX_GRID_PATCHES = 8192;
@@ -37,6 +38,33 @@ bool targets_npu(const ov::AnyMap& properties, const std::string& device) {
     return target.rfind("NPU", 0) == 0;
 }
 
+std::vector<ImageSize> parse_grids(const char* option, const std::string& value, size_t merge_size) {
+    const auto parse_side = [&](std::string_view text) {
+        size_t side = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), side);
+        OPENVINO_ASSERT(
+            error == std::errc{} && end == text.data() + text.size() && side > 0 && side % merge_size == 0,
+            option,
+            " expects a comma-separated list of patch grids such as 64x64,48x86, with sides that are positive"
+            " multiples of ",
+            merge_size,
+            ", got '",
+            value,
+            "'.");
+        return side;
+    };
+    std::vector<ImageSize> grids;
+    for (size_t begin = 0; begin <= value.size();) {
+        const size_t end = std::min(value.find(',', begin), value.size());
+        const std::string_view item = std::string_view(value).substr(begin, end - begin);
+        const size_t separator = item.find('x');
+        grids.push_back({parse_side(item.substr(0, separator)),
+                         parse_side(separator == std::string_view::npos ? "" : item.substr(separator + 1))});
+        begin = end + 1;
+    }
+    return grids;
+}
+
 }  // namespace
 
 std::vector<ImageSize> pop_lfm3_vl_static_grids(ov::AnyMap& properties, const std::string& device, size_t merge_size) {
@@ -45,41 +73,50 @@ std::vector<ImageSize> pop_lfm3_vl_static_grids(ov::AnyMap& properties, const st
     if (!option && !is_npu) {
         return {};
     }
-    const std::string value = option ? option->as<std::string>() : "64x64";
-    const auto parse_side = [&](std::string_view text) {
-        size_t side = 0;
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), side);
-        OPENVINO_ASSERT(error == std::errc{} && end == text.data() + text.size() && side > 0 && side % merge_size == 0,
-                        STATIC_VISION_GRIDS,
-                        " expects a comma-separated list of patch grids such as 64x64,48x86, with sides that are positive"
-                        " multiples of ",
-                        merge_size,
-                        ", got '",
-                        value,
-                        "'.");
-        return side;
-    };
-    std::vector<ImageSize> grids;
-    for (size_t begin = 0; begin <= value.size();) {
-        const size_t end = std::min(value.find(',', begin), value.size());
-        const std::string_view item = std::string_view(value).substr(begin, end - begin);
-        const size_t separator = item.find('x');
-        ImageSize grid{parse_side(item.substr(0, separator)),
-                       parse_side(separator == std::string_view::npos ? "" : item.substr(separator + 1))};
+    auto grids = parse_grids(STATIC_VISION_GRIDS, option ? option->as<std::string>() : "64x64", merge_size);
+    for (const ImageSize& grid : grids) {
         OPENVINO_ASSERT(!is_npu || grid.height * grid.width <= NPU_MAX_GRID_PATCHES,
                         STATIC_VISION_GRIDS,
                         " on NPU allows at most ",
                         NPU_MAX_GRID_PATCHES,
-                        " patches per grid, got '",
-                        item,
-                        "'.");
-        grids.push_back(grid);
-        begin = end + 1;
+                        " patches per grid, got ",
+                        grid.height,
+                        "x",
+                        grid.width,
+                        ".");
     }
     std::sort(grids.begin(), grids.end(), [](const ImageSize& a, const ImageSize& b) {
         return a.height * a.width < b.height * b.width;
     });
     return grids;
+}
+
+std::vector<bool> pop_lfm3_vl_on_demand_grids(ov::AnyMap& properties,
+                                              const std::vector<ImageSize>& grids,
+                                              size_t merge_size) {
+    std::vector<bool> on_demand(grids.size(), false);
+    const auto option = utils::pop_option(properties, ON_DEMAND_VISION_GRIDS);
+    if (!option) {
+        return on_demand;
+    }
+    const std::string value = option->as<std::string>();
+    for (const ImageSize& grid : parse_grids(ON_DEMAND_VISION_GRIDS, value, merge_size)) {
+        const auto found = std::find_if(grids.begin(), grids.end(), [&](const ImageSize& static_grid) {
+            return static_grid.height == grid.height && static_grid.width == grid.width;
+        });
+        OPENVINO_ASSERT(found != grids.end(),
+                        ON_DEMAND_VISION_GRIDS,
+                        " must name grids of STATIC_VISION_GRIDS, got '",
+                        value,
+                        "'.");
+        on_demand[found - grids.begin()] = true;
+    }
+    const auto cache_dir = properties.find(ov::cache_dir.name());
+    OPENVINO_ASSERT((cache_dir != properties.end() && !cache_dir->second.as<std::string>().empty()) ||
+                        !utils::singleton_core().get_property(ov::cache_dir.name()).as<std::string>().empty(),
+                    ON_DEMAND_VISION_GRIDS,
+                    " needs CACHE_DIR: each image on such a grid loads the compiled model from the cache.");
+    return on_demand;
 }
 
 std::shared_ptr<ov::Model> make_lfm3_vl_static_vision_model(const std::shared_ptr<ov::Model>& source,

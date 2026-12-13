@@ -257,6 +257,10 @@ down to fit, so it gets fewer tokens than on CPU or GPU.
   tall at its own size.
 - Each grid is compiled when the pipeline is created, which takes minutes per grid. Set `CACHE_DIR` so that later runs
   load the compiled grids from the cache.
+- Every grid stays loaded: on a Core Ultra X7 368H NPU the grids 16x16, 32x32, 48x48, 64x64 and 80x80 hold 1.8 GB,
+  0.7 GB of it for 80x80. `ON_DEMAND_VISION_GRIDS` names grids of `STATIC_VISION_GRIDS` that are loaded from
+  `CACHE_DIR` only while an image uses them, for example `"80x80"`. The output does not change; each such image pays
+  the load, 0.25 to 0.35 s up to 64x64 and 0.8 s for 80x80 on that NPU. It needs `CACHE_DIR`.
 - LFM3-Omni uses the same vision encoder, so the same settings apply to it, but this path has not been run on NPU with
   LFM3-Omni.
 

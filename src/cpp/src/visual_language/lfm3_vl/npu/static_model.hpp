@@ -27,6 +27,15 @@ inline constexpr const char* lfm3_vl_pixel_attention_mask = "pixel_attention_mas
 std::vector<ImageSize> pop_lfm3_vl_static_grids(ov::AnyMap& properties, const std::string& device, size_t merge_size);
 
 /**
+ * Pops the GenAI-only option ON_DEMAND_VISION_GRIDS, a subset of grids, and returns one flag per grid. A flagged grid
+ * is compiled once at startup to fill CACHE_DIR, then loaded from the cache only while an image uses it, so it holds
+ * no memory between images. Needs CACHE_DIR.
+ */
+std::vector<bool> pop_lfm3_vl_on_demand_grids(ov::AnyMap& properties,
+                                              const std::vector<ImageSize>& grids,
+                                              size_t merge_size);
+
+/**
  * Returns a copy of the LFM3-VL vision model with input pixel_values [1, grid_h, grid_w, patch_dim] and a new i64 input
  * pixel_attention_mask [1, grid_h, grid_w], 1 for real patches. The image must sit in the top-left corner of the grid:
  * the model derives positions from the row-major patch index, so they stay right. The mask zeroes the padding before

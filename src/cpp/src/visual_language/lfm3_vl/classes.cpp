@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <optional>
 #include <sstream>
 
 #include "openvino/genai/visual_language/perf_metrics.hpp"
@@ -102,6 +103,7 @@ VisionEncoderLFM3VL::VisionEncoderLFM3VL(const VLMModelSource& source,
     : VisionEncoder(source, ConfigOnlyTag{}) {
     auto model_properties = utils::get_model_properties(properties, "vision_embeddings", device);
     const auto grids = pop_lfm3_vl_static_grids(model_properties, device, m_processor_config.merge_size);
+    const auto on_demand = pop_lfm3_vl_on_demand_grids(model_properties, grids, m_processor_config.merge_size);
     if (grids.empty()) {
         auto compiled_model = source.compile_model("vision_embeddings", device, model_properties);
         utils::print_compiled_model_properties(compiled_model, "VLM vision embeddings model");
@@ -109,15 +111,21 @@ VisionEncoderLFM3VL::VisionEncoderLFM3VL(const VLMModelSource& source,
         return;
     }
     const auto model = source.read_model("vision_embeddings");
-    for (const ImageSize& grid : grids) {
-        auto compiled_model = utils::singleton_core().compile_model(make_lfm3_vl_static_vision_model(model, grid),
-                                                                    device,
-                                                                    model_properties);
+    for (size_t index = 0; index < grids.size(); ++index) {
+        const ImageSize& grid = grids[index];
+        auto static_model = make_lfm3_vl_static_vision_model(model, grid);
+        auto compiled_model = utils::singleton_core().compile_model(static_model, device, model_properties);
         utils::print_compiled_model_properties(
             compiled_model,
             ("VLM vision embeddings model " + std::to_string(grid.height) + "x" + std::to_string(grid.width)).c_str());
-        m_static_grids.push_back({grid, create_requests(compiled_model)});
+        if (on_demand[index]) {
+            m_static_grids.push_back({grid, nullptr, std::move(static_model)});
+        } else {
+            m_static_grids.push_back({grid, create_requests(compiled_model), nullptr});
+        }
     }
+    m_device = device;
+    m_static_grid_properties = std::move(model_properties);
 }
 
 EncodedImage VisionEncoderLFM3VL::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
@@ -245,8 +253,17 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
     const size_t merged_rows = grid_h / config.merge_size;
     const size_t merged_cols = grid_w / config.merge_size;
     const size_t padded_merged_cols = padded.width / config.merge_size;
-    CircularBufferQueueElementGuard<ov::InferRequest> guard(static_grid->requests.get());
-    ov::InferRequest& encoder = guard.get();
+    std::optional<CircularBufferQueueElementGuard<ov::InferRequest>> guard;
+    ov::InferRequest on_demand_encoder;
+    if (static_grid->requests) {
+        guard.emplace(static_grid->requests.get());
+    } else {
+        // The request keeps the compiled model alive until this call returns.
+        on_demand_encoder = utils::singleton_core()
+                                .compile_model(static_grid->model, m_device, m_static_grid_properties)
+                                .create_infer_request();
+    }
+    ov::InferRequest& encoder = guard ? guard->get() : on_demand_encoder;
     encoder.set_tensor(lfm3_vl_pixel_attention_mask, mask);
     for (size_t group = 0; group < num_groups; ++group) {
         patchify(group, pixel_values.data<float>());
