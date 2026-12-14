@@ -149,6 +149,8 @@ MODEL_GEMMA3N = "optimum-intel-internal-testing/tiny-random-gemma3n"
 MODEL_QWEN3_OMNI = "optimum-intel-internal-testing/tiny-random-qwen3-omni"
 MODEL_QWEN35_MTP = "optimum-intel-internal-testing/tiny-random-qwen3.5-mtp"
 MODEL_QWEN38_FLASH_NEXT = "optimum-intel-internal-testing/tiny-random-qwen38-flash-next"
+MODEL_QWEN4 = "optimum-intel-internal-testing/tiny-random-qwen4"
+MODEL_QWEN4_MOE = "optimum-intel-internal-testing/tiny-random-qwen4-moe"
 MODEL_MINICPMV4_6 = "optimum-intel-internal-testing/tiny-random-minicpmv4_6"
 MODEL_DEEPSEEK_OCR2 = "optimum-intel-internal-testing/tiny-random-deepseek-ocr-2"
 MODEL_MOLMO2 = "optimum-intel-internal-testing/tiny-random-molmo2"
@@ -175,6 +177,8 @@ else:
         "optimum-intel-internal-testing/tiny-random-gemma4-31B",
         "optimum-intel-internal-testing/tiny-random-minicpmv47",
         MODEL_QWEN38_FLASH_NEXT,
+        MODEL_QWEN4,
+        MODEL_QWEN4_MOE,
     ]
 # Models genai-cli exports natively: genai-cli provides the transformers version each of them needs (molmo2
 # remote code requires 4.57.x), so they are tested with any installed transformers.
@@ -231,6 +235,8 @@ IMAGE_TAG_GENERATOR_BY_MODEL: dict[str, Callable[[int], str]] = {
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-qwen3.5": lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
     MODEL_QWEN38_FLASH_NEXT: lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
+    MODEL_QWEN4: lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
+    MODEL_QWEN4_MOE: lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-gemma3": lambda idx: "<start_of_image>",
     MODEL_GEMMA3N: lambda idx: "<image_soft_token>",
     "optimum-intel-internal-testing/tiny-random-mistral3": lambda idx: "[IMG]",
@@ -262,6 +268,8 @@ VIDEO_TAG_GENERATOR_BY_MODEL: dict[str, Callable[[int], str]] = {
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-qwen3.5": lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
     MODEL_QWEN38_FLASH_NEXT: lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
+    MODEL_QWEN4: lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
+    MODEL_QWEN4_MOE: lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-gemma4": lambda idx: "<|video|>",
     "optimum-intel-internal-testing/tiny-random-gemma4-moe": lambda idx: "<|video|>",
     "optimum-intel-internal-testing/tiny-random-gemma4-unified-it": lambda idx: "<|video|>",
@@ -285,12 +293,16 @@ RESOLUTION_BY_MODEL: dict[str, int | None] = {
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": 256,
     "optimum-intel-internal-testing/tiny-random-qwen3.5": 256,
     MODEL_QWEN38_FLASH_NEXT: 256,
+    MODEL_QWEN4: 256,
+    MODEL_QWEN4_MOE: 256,
 }
 
 
 RESOLUTION_BY_VIDEO_MODEL: dict[str, int | None] = {
     "optimum-intel-internal-testing/tiny-random-llava-next-video": 32,
     MODEL_QWEN38_FLASH_NEXT: 64,
+    MODEL_QWEN4: 64,
+    MODEL_QWEN4_MOE: 64,
 }
 
 
@@ -373,9 +385,13 @@ def _maybe_skip_unsupported_model_export(model_id: str) -> None:
         pytest.skip(
             "ValueError: The current version of Transformers does not allow for the export of the model. Minimum required is 5.2.0."
         )
-    if model_id == MODEL_QWEN38_FLASH_NEXT and is_transformers_version("<", "5.17.0"):
+    if model_id in [
+        MODEL_QWEN38_FLASH_NEXT,
+        MODEL_QWEN4,
+        MODEL_QWEN4_MOE,
+    ] and is_transformers_version("<", "5.17.0"):
         pytest.skip(
-            "ValueError: The current version of Transformers does not allow for the export of Qwen38-Flash-Next. Minimum required is 5.17.0."
+            "ValueError: The current version of Transformers does not allow for the export of Qwen38-Flash-Next and Qwen4. Minimum required is 5.17.0."
         )
     if model_id == "optimum-intel-internal-testing/tiny-random-muse-glimmer" and is_transformers_version("<", "5.15.0"):
         pytest.skip(
@@ -2113,6 +2129,8 @@ else:
         ("optimum-intel-internal-testing/tiny-random-gemma4-31B", "SDPA"),
         ("optimum-intel-internal-testing/tiny-random-qwen3.5", "SDPA"),
         (MODEL_QWEN38_FLASH_NEXT, "PA"),
+        (MODEL_QWEN4, "PA"),
+        (MODEL_QWEN4_MOE, "PA"),
         ("optimum-intel-internal-testing/tiny-random-mistral3", "PA"),
     ]
 
@@ -2759,6 +2777,8 @@ OPTIMUM_VS_GENAI_PER_MODEL_IMAGE_RESOLUTIONS = {
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": [(100, 77), (350, 350), (480, 512)],
     "optimum-intel-internal-testing/tiny-random-qwen3.5": [(100, 77), (350, 350), (480, 512)],
     MODEL_QWEN38_FLASH_NEXT: [(100, 77), (350, 350), (480, 512)],
+    MODEL_QWEN4: [(100, 77), (350, 350), (480, 512)],
+    MODEL_QWEN4_MOE: [(100, 77), (350, 350), (480, 512)],
     # (999, 666) resolution fails, result is reasonable and close to optimum-intel output.
     # There is a known image resize incompatibility, so different image sizes are used to test the Gemma 4 model.
     "optimum-intel-internal-testing/tiny-random-gemma4": [(100, 77), (1000, 666), (997, 666), (999, 665), (1920, 1080)],
@@ -2770,6 +2790,8 @@ OPTIMUM_VS_GENAI_PER_MODEL_VIDEO_RESOLUTIONS = {
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": [(32, 32), (70, 70)],
     "optimum-intel-internal-testing/tiny-random-qwen3.5": [(32, 32), (70, 70)],
     MODEL_QWEN38_FLASH_NEXT: [(32, 32), (70, 70)],
+    MODEL_QWEN4: [(32, 32), (70, 70)],
+    MODEL_QWEN4_MOE: [(32, 32), (70, 70)],
 }
 
 # test-id glob pattern -> xfail reason
@@ -2809,12 +2831,20 @@ OPTIMUM_VS_GENAI_MODEL_EXPECTED_FAIL_CASES = {
     "*tiny-random-qwen3.5/*/video-32x32": "CVS-180070",
     # qwen3.5 cases that use 70x70 video (both CPP and GRAPH preprocessing)
     "*tiny-random-qwen3.5/*/video-70x70": "CVS-180070",
-    # Qwen3.8-Flash-Next image cases
+    # Qwen3.8-Flash-Next, Qwen4 image cases
     "*tiny-random-qwen38-flash-next/*/GRAPH/image-100x77": "CVS-180070",
     "*tiny-random-qwen38-flash-next/*/image-350x350": "CVS-180070",
-    # Qwen3.8-Flash-Next video cases
+    "*tiny-random-qwen4/*/GRAPH/image-100x77": "CVS-180070",
+    "*tiny-random-qwen4/*/image-350x350": "CVS-180070",
+    "*tiny-random-qwen4-moe/*/GRAPH/image-100x77": "CVS-180070",
+    "*tiny-random-qwen4-moe/*/image-350x350": "CVS-180070",
+    # Qwen3.8-Flash-Next, Qwen4 video cases
     "*tiny-random-qwen38-flash-next/*/video-*": "CVS-180070",
     "*tiny-random-qwen38-flash-next/*/preresized-image+video": "CVS-180070",
+    "*tiny-random-qwen4/*/video-*": "CVS-180070",
+    "*tiny-random-qwen4/*/preresized-image+video": "CVS-180070",
+    "*tiny-random-qwen4-moe/*/video-*": "CVS-180070",
+    "*tiny-random-qwen4-moe/*/preresized-image+video": "CVS-180070",
     # llava-next-video graph pre-processing 'real' resize cases that include video
     "*tiny-random-llava-next-video/*/GRAPH/video*": "CVS-180070",
     "*tiny-random-llava-next-video/*/GRAPH/image*/video*": "CVS-180070",
@@ -2846,6 +2876,8 @@ MODELS_THAT_SUPPORT_GRAPH_PREPROCESSING = [
     "optimum-intel-internal-testing/tiny-random-qwen3.5",
     "optimum-intel-internal-testing/tiny-random-qwen3.8",
     MODEL_QWEN38_FLASH_NEXT,
+    MODEL_QWEN4,
+    MODEL_QWEN4_MOE,
     VIDEOCHAT_FLASH_QWEN_MODEL_ID,
 ]
 
