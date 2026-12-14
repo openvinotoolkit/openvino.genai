@@ -9,16 +9,20 @@ import pytest
 import torch
 from openvino_genai import (
     ASRGenerationConfig,
+    ChatHistory,
     ContinuousBatchingPipeline,
     GenerationConfig,
     LLMPipeline,
+    VLMPipeline,
     WhisperGenerationConfig,
 )
 
+from test_vlm_pipeline import _get_ov_model
 from utils.hugging_face import OVConvertedModelSchema, download_and_convert_model
 from utils.ov_genai_pipelines import PipelineType, create_ov_cb_pipeline, create_ov_pipeline
 
 PROMPT = "The Sun is"
+VLM_MODEL_ID = "optimum-intel-internal-testing/tiny-random-qwen2vl"
 TOP_LOGPROBS = 3
 LOGPROB_TOKEN_IDS = [100, 200]
 REQUESTS = [{"top_logprobs": 1}, {"logprob_token_ids": LOGPROB_TOKEN_IDS}]
@@ -60,6 +64,11 @@ def cb_pipe(model: OVConvertedModelSchema) -> ContinuousBatchingPipeline:
 @pytest.fixture(scope="module")
 def speculative_pipe(model: OVConvertedModelSchema) -> ContinuousBatchingPipeline:
     return create_ov_cb_pipeline(model.models_path, PipelineType.SPECULATIVE_DECODING)
+
+
+@pytest.fixture(scope="module", params=["SDPA", "PA"])
+def vlm_pipe(request: pytest.FixtureRequest) -> VLMPipeline:
+    return VLMPipeline(_get_ov_model(VLM_MODEL_ID), "CPU", ATTENTION_BACKEND=request.param)
 
 
 def generate_with_llm_pipeline(pipe: LLMPipeline, input_ids: ov.Tensor, config: GenerationConfig) -> list[tuple]:
@@ -285,6 +294,16 @@ def test_text_results_are_rejected(request: pytest.FixtureRequest, pipe_fixture:
             pipe.generate([PROMPT], [config])
         else:
             pipe.generate(PROMPT, config)
+
+
+@pytest.mark.vlm
+@pytest.mark.parametrize("requested", REQUESTS, ids=["top_logprobs", "logprob_token_ids"])
+@pytest.mark.parametrize("is_chat_history", [False, True], ids=["string", "chat_history"])
+def test_vlm_text_results_are_rejected(vlm_pipe: VLMPipeline, is_chat_history: bool, requested: dict):
+    inputs = ChatHistory([{"role": "user", "content": PROMPT}]) if is_chat_history else PROMPT
+    with pytest.raises(RuntimeError, match="are not returned with text"):
+        vlm_pipe.generate(inputs, generation_config=GenerationConfig(max_new_tokens=1, **requested))
+    assert len(vlm_pipe.generate(inputs, generation_config=GenerationConfig(max_new_tokens=1)).texts) == 1
 
 
 def test_token_id_out_of_vocabulary_is_rejected(
