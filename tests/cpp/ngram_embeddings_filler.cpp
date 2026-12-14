@@ -92,12 +92,6 @@ void finish_and_schedule_one(const std::vector<SequenceGroup::Ptr>& groups) {
     }
 }
 
-void schedule_prompts(const std::vector<SequenceGroup::Ptr>& groups) {
-    for (const auto& group : groups) {
-        group->schedule_tokens(group->get_prompt_len());
-    }
-}
-
 struct ShapedNgramCall {
     NgramCallbackCall values;
     ov::Shape input_ids_shape;

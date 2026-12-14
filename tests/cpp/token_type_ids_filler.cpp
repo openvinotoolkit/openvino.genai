@@ -42,12 +42,6 @@ SequenceGroup::Ptr make_untyped_group(uint64_t request_id, size_t prompt_len) {
     return make_embeddings_group(request_id, prompt_len, {});
 }
 
-void schedule_prompts(const std::vector<SequenceGroup::Ptr>& groups) {
-    for (const auto& group : groups) {
-        group->schedule_tokens(group->get_prompt_len());
-    }
-}
-
 class TestTokenTypeIdsFiller : public testing::Test {
 protected:
     TestTokenTypeIdsFiller()

@@ -93,6 +93,18 @@ inline ContinuousBatchingScheduler::Output make_scheduler_output(const std::vect
     return out;
 }
 
+inline void schedule_prompts(const std::vector<SequenceGroup::Ptr>& groups) {
+    for (const auto& group : groups) {
+        group->schedule_tokens(group->get_prompt_len());
+    }
+}
+
+template <typename TValue>
+std::vector<TValue> concat(std::vector<TValue> first, const std::vector<TValue>& second) {
+    first.insert(first.end(), second.begin(), second.end());
+    return first;
+}
+
 template <typename TValue>
 std::vector<TValue> request_values(ModelRunner& runner, const std::string& name) {
     const ov::Tensor tensor = runner.get_infer_request().get_tensor(name);
