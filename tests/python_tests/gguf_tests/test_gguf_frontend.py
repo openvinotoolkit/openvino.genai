@@ -519,7 +519,7 @@ def tiny_gguf_vlm_model(request, llama_reference_tools, tmp_path_factory):
     )
     source = Path(retry_request(lambda: snapshot_download(repo, revision=revision)))
     build = llama_reference_tools[0].parent.parent
-    converter_source = "llama_converter-src" if family == "lfm3" else "llama_cpp-src"
+    converter_source = "llama_cpp-src"
     converter = build / "_deps" / converter_source / "convert_hf_to_gguf.py"
     converter_revision = re.search(
         rf"FetchContent_Declare\({converter_source.removesuffix('-src')}\s+URL \S+/([0-9a-f]{{40}})",

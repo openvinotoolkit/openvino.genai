@@ -6,16 +6,10 @@ project(genai_gguf_reference LANGUAGES C CXX)
 
 include(FetchContent)
 
-# Keep generator and oracle on the same reviewed revision, independent of installed llama.cpp wheels.
+# Keep generator, converter, and oracle on the same reviewed revision, independent of installed llama.cpp wheels.
 FetchContent_Declare(llama_cpp
     URL https://codeload.github.com/ggml-org/llama.cpp/tar.gz/604cc430239c76ff636c443e3400bf552b750421
     URL_HASH SHA256=2a8953ce354bc1c5a4a4feb03ed39c72b03c05f39fd2c57704ba67eb8c7afda2
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-
-FetchContent_Declare(llama_converter
-    URL https://codeload.github.com/ggml-org/llama.cpp/tar.gz/604cc430239c76ff636c443e3400bf552b750421
-    URL_HASH SHA256=2a8953ce354bc1c5a4a4feb03ed39c72b03c05f39fd2c57704ba67eb8c7afda2
-    SOURCE_SUBDIR conversion
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -31,7 +25,7 @@ set(GGML_CPU ON CACHE BOOL "" FORCE)
 foreach(backend BLAS CUDA HIP METAL MUSA OPENCL OPENVINO RPC SYCL VULKAN WEBGPU)
     set(GGML_${backend} OFF CACHE BOOL "" FORCE)
 endforeach()
-FetchContent_MakeAvailable(llama_cpp llama_converter)
+FetchContent_MakeAvailable(llama_cpp)
 
 add_executable(genai-gguf-generate generate.cpp)
 target_compile_features(genai-gguf-generate PRIVATE cxx_std_20)
