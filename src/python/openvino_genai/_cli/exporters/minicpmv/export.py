@@ -53,10 +53,12 @@ def _chat_template(model_dir: Path) -> str | None:
 
     MiniCPMVProcessor tokenizes the templated prompt with the special tokens, so the language model sees ``<s>`` first,
     while the template itself has no BOS. VLMPipeline encodes a templated prompt without special tokens, so the
-    exported template starts with the BOS token.
+    exported template starts with the BOS token. The template is read from chat_template.jinja when the checkpoint has
+    one (newer transformers save it there) and from tokenizer_config.json otherwise.
     """
     config = json.loads((model_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
-    template = config.get("chat_template")
+    template_file = model_dir / "chat_template.jinja"
+    template = template_file.read_text(encoding="utf-8") if template_file.is_file() else config.get("chat_template")
     if not isinstance(template, str) or not config.get("add_bos_token", True) or "bos_token" in template:
         return None
     return "{{ bos_token }}" + template
@@ -284,8 +286,9 @@ def _build_export_modules():
 class MiniCPMVExporter(NativeExporter):
     MODEL_TYPE = "minicpmv"
     TASKS = ("image-text-to-text",)
-    # Version of the MiniCPM-V-4 checkpoint and remote code (config.json "transformers_version").
-    TRANSFORMERS_VERSION = "4.51.0"
+    # The MiniCPM-V-4 checkpoint and remote code are made with 4.51.0 (config.json "transformers_version"), the latest
+    # 4.51 patch release is used: 4.51.0 cannot load models without accelerate (NameError: init_empty_weights).
+    TRANSFORMERS_VERSION = "4.51.3"
     REQUIRES_REMOTE_CODE = True
 
     def export(self) -> None:

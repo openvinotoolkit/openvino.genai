@@ -72,7 +72,7 @@ def test_fallback_to_optimum_intel_for_non_native_models(tmp_path, monkeypatch, 
     assert full_argv == argv
 
 
-@pytest.mark.parametrize("model_type, transformers_version", [("molmo2", "4.57.6"), ("minicpmv", "4.51.0")])
+@pytest.mark.parametrize("model_type, transformers_version", [("molmo2", "4.57.6"), ("minicpmv", "4.51.3")])
 def test_native_export_reexecutes_with_pinned_transformers(tmp_path, monkeypatch, model_type, transformers_version):
     calls = []
     monkeypatch.setattr(uv_env, "is_satisfied", lambda requirement: False)
@@ -492,7 +492,7 @@ def test_native_exporters_are_found_through_their_registration():
     assert get_native_exporter("minicpmv", None) is MiniCPMVExporter
     assert get_native_exporter("minicpmv", "transformers") is MiniCPMVExporter
     assert MiniCPMVExporter.TASKS == ("image-text-to-text",)
-    assert MiniCPMVExporter.TRANSFORMERS_VERSION == "4.51.0"
+    assert MiniCPMVExporter.TRANSFORMERS_VERSION == "4.51.3"
     assert MiniCPMVExporter.REQUIRES_REMOTE_CODE
     assert get_native_exporter("llama", None) is None
     assert get_native_exporter(None, None) is None

@@ -81,7 +81,8 @@ def test_exported_tokenizer(exported_model):
     if processor_template.is_file():
         expected_template = processor_template.read_text(encoding="utf-8")
     else:
-        expected_template = json.loads((model_dir / "tokenizer_config.json").read_text(encoding="utf-8"))["chat_template"]
+        tokenizer_config = json.loads((model_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+        expected_template = tokenizer_config["chat_template"]
     assert tokenizer.get_original_chat_template() == CHAT_TEMPLATE_PREFIX.get(model_type, "") + expected_template
     # Batches are padded on the left, as GenAI pipelines expect.
     attention_mask = tokenizer.encode(["Hi", "Hello there, how are you"]).attention_mask.data

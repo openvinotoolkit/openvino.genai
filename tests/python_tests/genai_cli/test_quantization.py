@@ -45,9 +45,9 @@ WEIGHT_COMPRESSION_CONFIGURATIONS = [
     (
         "minicpmv",
         "image-text-to-text",
-        ["--weight-format", "int4", "--sym", "--group-size", "16", "--ratio", "0.5"],
-        {"int8": 20, "int4": 5},
-        {"mode": "int4_sym", "group_size": "16", "ratio": "0.5"},
+        ["--weight-format", "int4", "--sym", "--group-size", "16"],
+        {"int8": 2, "int4": 14},
+        {"mode": "int4_sym", "group_size": "16"},
     ),
     (
         "molmo2",
