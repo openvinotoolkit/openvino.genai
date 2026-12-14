@@ -22,9 +22,9 @@
 
 #include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/scheduler.hpp"
+#include "helper.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
@@ -68,37 +68,12 @@ GenerationConfig make_config(size_t num_assistant_tokens = NUM_ASSISTANT_TOKENS,
     return config;
 }
 
-ov::Tensor tokens_tensor(const std::vector<int64_t>& tokens) {
-    ov::Tensor input_ids(ov::element::i64, ov::Shape{tokens.size()});
-    std::copy(tokens.begin(), tokens.end(), input_ids.data<int64_t>());
-    return input_ids;
-}
-
 SchedulerConfig make_scheduler_config() {
     SchedulerConfig config;
     config.num_kv_blocks = 8;
     config.max_num_batched_tokens = 8;
     config.max_num_seqs = 4;
     return config;
-}
-
-ov::ParameterVector paged_attention_inputs() {
-    ov::ParameterVector parameters;
-    const auto add_input = [&parameters](const std::string& name,
-                                         const ov::element::Type& type,
-                                         const ov::PartialShape& shape) {
-        auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-        parameter->output(0).get_tensor().set_names({name});
-        parameters.push_back(parameter);
-    };
-    add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-    add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-    add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("max_context_len", ov::element::i32, ov::PartialShape{});
-    return parameters;
 }
 
 // A runner-up token gets half the score, so a tree draft puts it on its second branch.
@@ -124,18 +99,18 @@ ov::InferRequest compile_main_model() {
     const auto hidden_states =
         ov::op::v0::Constant::create(ov::element::f32, ov::Shape{NUM_ROWS, 1, HIDDEN_SIZE}, hidden);
     hidden_states->output(0).get_tensor().set_names({"last_hidden_state"});
-    const auto model =
-        std::make_shared<ov::Model>(ov::OutputVector{one_hot_logits(MAIN_TOKEN), hidden_states}, paged_attention_inputs());
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{one_hot_logits(MAIN_TOKEN), hidden_states},
+                                                   make_paged_attention_parameters());
     return ov::Core().compile_model(model, "CPU").create_infer_request();
 }
 
 // The draft passes its hidden_states input through, so its own later rows keep the imported values.
 ov::InferRequest compile_draft_model(int64_t token, std::optional<int64_t> runner_up) {
-    ov::ParameterVector parameters = paged_attention_inputs();
-    auto hidden_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32,
-                                                                ov::PartialShape{-1, 1, static_cast<int64_t>(HIDDEN_SIZE)});
-    hidden_input->output(0).get_tensor().set_names({"hidden_states"});
-    parameters.push_back(hidden_input);
+    ov::ParameterVector parameters = make_paged_attention_parameters();
+    const auto hidden_input = add_parameter(parameters,
+                                            "hidden_states",
+                                            ov::element::f32,
+                                            ov::PartialShape{-1, 1, static_cast<int64_t>(HIDDEN_SIZE)});
     const auto one = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
     const auto hidden_output = std::make_shared<ov::op::v1::Multiply>(hidden_input, one);
     hidden_output->output(0).get_tensor().set_names({"last_hidden_state"});
@@ -327,7 +302,7 @@ protected:
     GenerationHandle add(uint64_t request_id,
                          const GenerationConfig& config = make_config(),
                          const std::vector<int64_t>& prompt = PROMPT) {
-        return strategy->add_request(request_id, tokens_tensor(prompt), config);
+        return strategy->add_request(request_id, i64_tensor(prompt, {prompt.size()}), config);
     }
 
     void step_recording_import() {
@@ -344,7 +319,7 @@ protected:
     }
 
     std::vector<EncodedGenerationResult> generate_one(const GenerationConfig& config) {
-        const std::vector<ov::Tensor> input_ids{tokens_tensor(PROMPT)};
+        const std::vector<ov::Tensor> input_ids{i64_tensor(PROMPT, {PROMPT.size()})};
         const std::vector<GenerationConfig> configs{config};
         return strategy->generate(input_ids, configs, std::monostate{});
     }
