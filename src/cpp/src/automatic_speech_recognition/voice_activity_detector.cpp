@@ -224,7 +224,7 @@ private:
             m_segmenter.discard_closed_segments(count);
             m_discarded += count;
         }
-        if (keep > m_audio_start) {
+        if (keep > m_audio_start && keep - m_audio_start >= m_audio.size() / 2) {
             m_audio.erase(m_audio.begin(), m_audio.begin() + static_cast<std::ptrdiff_t>(keep - m_audio_start));
             m_audio_start = keep;
         }

@@ -737,6 +737,20 @@ TEST(VADStreamingSession, MatchesOfflineSegmentsAndAudio) {
     }
 }
 
+TEST(VADStreamingSession, MatchesOfflineAcrossProcessingBlocks) {
+    VAD vad(energy_vad_dir(), "CPU");
+    const std::vector<float> recording = speech_recording();
+    std::vector<float> audio;
+    for (size_t copy = 0; copy < 4; ++copy) {
+        audio.insert(audio.end(), recording.begin(), recording.end());
+    }
+    const Segments offline = offline_segments(vad, audio, {});
+    ASSERT_FALSE(offline.empty());
+    VADStreamingSession session(vad);
+    const StreamedSpeech streamed = stream_speech(session, audio, {audio.size()});
+    EXPECT_EQ(streamed.segments, offline);
+}
+
 TEST(VADStreamingSession, ReturnsSpeechBeforeItEnds) {
     VAD vad(energy_vad_dir(), "CPU");
     const size_t speech_end = 8000 + 48000;
