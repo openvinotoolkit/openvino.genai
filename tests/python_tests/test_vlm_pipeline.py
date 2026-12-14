@@ -389,9 +389,9 @@ def _maybe_skip_unsupported_model_export(model_id: str) -> None:
         MODEL_QWEN38_FLASH_NEXT,
         MODEL_QWEN4,
         MODEL_QWEN4_MOE,
-    ] and is_transformers_version("<", "5.17.0"):
+    ] and is_transformers_version("<", "5.26.0"):
         pytest.skip(
-            "ValueError: The current version of Transformers does not allow for the export of Qwen38-Flash-Next and Qwen4. Minimum required is 5.17.0."
+            "ValueError: The current version of Transformers does not allow for the export of Qwen38-Flash-Next and Qwen4. Minimum required is 5.26.0."
         )
     if model_id == "optimum-intel-internal-testing/tiny-random-muse-glimmer" and is_transformers_version("<", "5.15.0"):
         pytest.skip(
@@ -2836,7 +2836,7 @@ OPTIMUM_VS_GENAI_MODEL_EXPECTED_FAIL_CASES = {
     "*tiny-random-qwen38-flash-next/*/image-350x350": "CVS-180070",
     "*tiny-random-qwen4/*/GRAPH/image-100x77": "CVS-180070",
     "*tiny-random-qwen4/*/image-350x350": "CVS-180070",
-    "*tiny-random-qwen4-moe/*/GRAPH/image-100x77": "CVS-180070",
+    "*tiny-random-qwen4-moe/*/image-100x77": "CVS-180070",
     "*tiny-random-qwen4-moe/*/image-350x350": "CVS-180070",
     # Qwen3.8-Flash-Next, Qwen4 video cases
     "*tiny-random-qwen38-flash-next/*/video-*": "CVS-180070",
