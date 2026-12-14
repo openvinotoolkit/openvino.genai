@@ -4,13 +4,25 @@
 import pytest
 from optimum.utils.import_utils import is_transformers_version
 
-from test_vlm_pipeline import MODEL_GEMMA, ov_continuous_batching_pipe, ov_pipe_model
+from test_vlm_pipeline import MODEL_GEMMA, MODEL_QWEN38_FLASH_NEXT, ov_continuous_batching_pipe, ov_pipe_model
 
 
 GEMMA3_TEMPLATE = "[{{ messages[0]['content'] | trim }}]"
 GEMMA4_TEMPLATE = '{{ "first "\n    "second" }}'
 QWEN35_TEMPLATE = "{% if enable_thinking is undefined %}default{% else %}explicit{% endif %}"
 QWEN35_MODEL = "optimum-intel-internal-testing/tiny-random-qwen3.5"
+
+QWEN4_SORT_TEMPLATE = """
+{%- set order = namespace(call_ids=['a', 'b'], pending=[
+    {'position': 1, 'message': 'B1'},
+    {'position': 0, 'message': messages[0]['content']},
+    {'position': 1, 'message': 'B2'}
+]) -%}
+{%- set order.pending = order.pending | sort(attribute='position') -%}
+{%- for item in order.pending -%}
+    {{- item.message -}}
+{%- endfor -%}
+"""
 
 GEMMA3_LEGACY_TRANSFORMERS = [
     pytest.mark.transformers_lower_v5,
@@ -58,6 +70,16 @@ VLM_TEMPLATE_CASES = (
         )
         for backend in ("PA", "SDPA")
     ]
+    + [
+        pytest.param(
+            (MODEL_QWEN38_FLASH_NEXT, backend, False),
+            QWEN4_SORT_TEMPLATE,
+            "A",
+            "AB1B2",
+            id=f"qwen38-flash-next-sort-{backend.lower()}",
+        )
+        for backend in ("PA", "SDPA")
+    ]
 )
 
 CB_TEMPLATE_CASES = [
@@ -76,6 +98,13 @@ CB_TEMPLATE_CASES = [
         "default",
         marks=QWEN35_TRANSFORMERS,
         id="qwen3.5-undefined",
+    ),
+    pytest.param(
+        MODEL_QWEN38_FLASH_NEXT,
+        QWEN4_SORT_TEMPLATE,
+        "A",
+        "AB1B2",
+        id="qwen38-flash-next-sort",
     ),
 ]
 
