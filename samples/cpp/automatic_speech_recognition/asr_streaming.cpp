@@ -13,12 +13,6 @@
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#    define WIN32_LEAN_AND_MEAN
-#    define NOMINMAX
-#    include <windows.h>
-#endif
-
 #include "../speech_generation/audio_utils.hpp"
 #include "openvino/genai/automatic_speech_recognition/pipeline.hpp"
 
@@ -188,9 +182,6 @@ void print_summary(const StreamReport& report, float audio_sec, double offline_m
 }  // namespace
 
 int main(int argc, char* argv[]) try {
-#ifdef _WIN32
-    SetConsoleOutputCP(CP_UTF8);
-#endif
     if (argc < 3) {
         throw std::runtime_error(std::string{"Usage: "} + argv[0] +
                                  " <MODEL_DIR> <WAV_FILE> [--device DEVICE] [--chunk-size-sec SEC] [--block-ms MS] "
