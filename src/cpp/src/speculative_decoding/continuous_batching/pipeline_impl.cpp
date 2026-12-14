@@ -573,7 +573,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
         const auto step_end = std::chrono::steady_clock::now();
         const auto generation_duration = PerfMetrics::get_microsec(step_end - step_start);
 
-        const auto num_generated_tokens = m_batch_size;
+        const size_t num_generated_tokens = m_batch_size;
         auto pipeline_metrics = get_metrics();
         if (num_generated_tokens > 0) {
             raw_perf_metrics.m_durations.emplace_back(generation_duration);
