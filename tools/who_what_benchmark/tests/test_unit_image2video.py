@@ -1,6 +1,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,17 +17,16 @@ def _make_dummy_image(path, color=(12, 34, 56)):
     img.save(path)
 
 
-def _patch_video_runtime(monkeypatch):
-    monkeypatch.setattr("whowhatbench.text2video_evaluator.VideoSimilarity", lambda: None)
-    monkeypatch.setattr(
-        "whowhatbench.image2video_evaluator.export_to_video",
-        lambda frames, video_path, fps: None,
+def _make_args(dataset, image_dir=None, **kwargs):
+    return SimpleNamespace(
+        model_type="image-to-video", dataset=dataset, dataset_field="text", split=None, image_dir=image_dir, **kwargs
     )
 
 
 def test_create_evaluator_image2video_forwards_csv_dataset(monkeypatch, tmp_path):
+    _make_dummy_image(tmp_path / "0.png")
     csv_path = tmp_path / "i2v.csv"
-    pd.DataFrame({"prompt": ["a cat walking"], "images": ["0.png"]}).to_csv(csv_path, index=False)
+    pd.DataFrame({"prompt": ["a cat walking"], "image": ["0.png"]}).to_csv(csv_path, index=False)
 
     captured = {}
 
@@ -36,11 +36,8 @@ def test_create_evaluator_image2video_forwards_csv_dataset(monkeypatch, tmp_path
 
     monkeypatch.setitem(wwb.EVALUATOR_REGISTRY, "image-to-video", DummyEvaluator)
 
-    args = SimpleNamespace(
-        model_type="image-to-video",
-        dataset=str(csv_path),
-        dataset_field="text",
-        split=None,
+    args = _make_args(
+        str(csv_path),
         gt_data=str(tmp_path / "gt.csv"),
         num_samples=1,
         num_inference_steps=2,
@@ -48,26 +45,63 @@ def test_create_evaluator_image2video_forwards_csv_dataset(monkeypatch, tmp_path
         genai=False,
         seed=42,
         empty_adapters=False,
-        image_dir=str(tmp_path),
     )
-
     wwb.create_evaluator(base_model="dummy_model", args=args)
 
-    assert captured["test_data"] == str(csv_path)
-    assert captured["image_dir"] == str(tmp_path)
+    assert captured["test_data"] == {"prompt": ["a cat walking"], "images": [str(tmp_path / "0.png")]}
 
 
-def test_load_prompts_image2video_hf_dataset_preserves_video_columns(monkeypatch):
+def test_load_prompts_image2video_jsonl(tmp_path):
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    _make_dummy_image(img_dir / "a.png")
+    _make_dummy_image(img_dir / "b.png")
+    jsonl_path = tmp_path / "i2v.jsonl"
+    samples = [
+        {"prompt": "p1", "image": "a.png", "width": 512, "height": 320, "guidance_scale": 3},
+        {"prompt": "p2", "image": "b.png", "width": 704, "height": 480, "guidance_scale": 4.5},
+    ]
+    jsonl_path.write_text("\n".join(json.dumps(sample) for sample in samples))
+
+    prompts = wwb.load_prompts_image2video(_make_args(str(jsonl_path), image_dir=str(img_dir)))
+
+    assert prompts == {
+        "prompt": ["p1", "p2"],
+        "images": [str(img_dir / "a.png"), str(img_dir / "b.png")],
+        "width": [512, 704],
+        "height": [320, 480],
+        "guidance_scale": [3.0, 4.5],
+    }
+
+
+@pytest.mark.parametrize(
+    "columns, message",
+    [
+        ({"prompt": ["p1"]}, "must set 'prompt' and 'image'"),
+        ({"prompt": ["p1"], "image": [""]}, "must set 'prompt' and 'image'"),
+        ({"prompt": ["p1"], "image": ["missing.png"]}, "not found"),
+        ({"prompt": ["p1", "p2"], "image": ["0.png", "0.png"], "width": [512, ""]}, "every sample or in none"),
+    ],
+)
+def test_load_prompts_image2video_rejects_invalid_csv(tmp_path, columns, message):
+    _make_dummy_image(tmp_path / "0.png")
+    csv_path = tmp_path / "i2v.csv"
+    pd.DataFrame(columns).to_csv(csv_path, index=False)
+
+    with pytest.raises(ValueError, match=message):
+        wwb.load_prompts_image2video(_make_args(str(csv_path)))
+
+
+def test_load_prompts_image2video_hf_dataset(monkeypatch):
     class DummyHFDataset:
         def __init__(self):
-            self.column_names = ["text", "negative_prompt", "width", "height", "guidance_scale", "image"]
+            self.column_names = ["text", "negative_prompt", "width", "image", "unused"]
             self._cols = {
                 "text": ["p1", "p2"],
                 "negative_prompt": ["neg1", "neg2"],
                 "width": [512, 704],
-                "height": [320, 480],
-                "guidance_scale": [3.0, 4.0],
                 "image": ["a.png", "b.png"],
+                "unused": [0, 1],
             }
 
         def __getitem__(self, key):
@@ -75,40 +109,25 @@ def test_load_prompts_image2video_hf_dataset_preserves_video_columns(monkeypatch
 
     monkeypatch.setattr(wwb, "load_dataset", lambda path, name, split: DummyHFDataset())
 
-    args = SimpleNamespace(
-        model_type="image-to-video",
-        dataset="dummy/hf_i2v_dataset",
-        dataset_field="text",
-        split="test",
-    )
+    prompts = wwb.load_prompts_image2video(_make_args("dummy/hf_i2v_dataset"))
 
-    prompts = wwb.load_prompts(args)
     assert prompts == {
         "prompt": ["p1", "p2"],
+        "images": ["a.png", "b.png"],
         "negative_prompt": ["neg1", "neg2"],
         "width": [512, 704],
-        "height": [320, 480],
-        "guidance_scale": [3.0, 4.0],
-        "image": ["a.png", "b.png"],
     }
 
 
-def test_image2video_evaluator_csv_resolves_images_and_fallback_to_image_dir(monkeypatch, tmp_path):
-    _patch_video_runtime(monkeypatch)
+def test_image2video_evaluator_uses_dataset_images_and_settings(monkeypatch, tmp_path):
+    monkeypatch.setattr("whowhatbench.text2video_evaluator.VideoSimilarity", lambda: None)
+    monkeypatch.setattr("whowhatbench.image2video_evaluator.export_to_video", lambda frames, video_path, fps: None)
 
-    img_dir = tmp_path / "imgs"
-    img_dir.mkdir()
-    _make_dummy_image(img_dir / "custom.png", color=(200, 10, 20))
-    _make_dummy_image(img_dir / "1.png", color=(10, 200, 20))
-
+    _make_dummy_image(tmp_path / "red.png", color=(200, 10, 20))
+    _make_dummy_image(tmp_path / "green.png", color=(10, 200, 20))
     csv_path = tmp_path / "i2v.csv"
     pd.DataFrame(
-        {
-            "prompt": ["first prompt", "second prompt"],
-            "images": ["custom.png", ""],
-            "width": [320, 320],
-            "height": [240, 240],
-        }
+        {"prompt": ["first", "second"], "image": ["red.png", "green.png"], "width": [320, 320], "height": [240, 240]}
     ).to_csv(csv_path, index=False)
 
     calls = []
@@ -120,85 +139,9 @@ def test_image2video_evaluator_csv_resolves_images_and_fallback_to_image_dir(mon
     evaluator = Image2VideoEvaluator(
         base_model=object(),
         gt_data=str(tmp_path / "gt.csv"),
-        test_data=str(csv_path),
-        gen_video_fn=fake_gen_video_fn,
-        image_dir=str(img_dir),
-    )
-
-    assert evaluator.gt_data["prompt"].tolist() == ["first prompt", "second prompt"]
-    assert calls == [
-        ("first prompt", [200, 10, 20], 320, 240),
-        ("second prompt", [10, 200, 20], 320, 240),
-    ]
-
-
-def test_image2video_evaluator_csv_resolves_relative_to_csv_dir_without_image_dir(monkeypatch, tmp_path):
-    _patch_video_runtime(monkeypatch)
-
-    sub_dir = tmp_path / "dataset_dir"
-    sub_dir.mkdir()
-    _make_dummy_image(sub_dir / "rel.png", color=(50, 60, 70))
-
-    csv_path = sub_dir / "i2v.csv"
-    pd.DataFrame({"prompts": ["prompt from prompts col"], "image": ["rel.png"]}).to_csv(csv_path, index=False)
-
-    seen_colors = []
-
-    def fake_gen_video_fn(model, prompt, image, **kwargs):
-        seen_colors.append((prompt, np.array(image)[0, 0].tolist()))
-        return [image]
-
-    evaluator = Image2VideoEvaluator(
-        base_model=object(),
-        gt_data=str(tmp_path / "gt.csv"),
-        test_data=str(csv_path),
+        test_data=wwb.load_prompts_image2video(_make_args(str(csv_path))),
         gen_video_fn=fake_gen_video_fn,
     )
 
-    assert evaluator.gt_data["prompt"].tolist() == ["prompt from prompts col"]
-    assert seen_colors == [("prompt from prompts col", [50, 60, 70])]
-
-
-def test_image2video_evaluator_image_dir_without_dataset_skips_remote_download(monkeypatch, tmp_path):
-    _patch_video_runtime(monkeypatch)
-
-    def fail_prepare_default_data(*args, **kwargs):
-        raise AssertionError("prepare_default_data should not be called when --image-dir is provided")
-
-    monkeypatch.setattr("whowhatbench.image2video_evaluator.prepare_default_data", fail_prepare_default_data)
-
-    _make_dummy_image(tmp_path / "0.png", color=(90, 80, 70))
-
-    calls = []
-
-    def fake_gen_video_fn(model, prompt, image, **kwargs):
-        calls.append((prompt, np.array(image)[0, 0].tolist()))
-        return [image]
-
-    evaluator = Image2VideoEvaluator(
-        base_model=object(),
-        gt_data=str(tmp_path / "gt.csv"),
-        test_data=None,
-        num_samples=1,
-        gen_video_fn=fake_gen_video_fn,
-        image_dir=str(tmp_path),
-    )
-
-    assert len(calls) == 1
-    assert calls[0][1] == [90, 80, 70]
-    assert len(evaluator.gt_data) == 1
-
-
-def test_image2video_evaluator_rejects_missing_prompt_column(monkeypatch, tmp_path):
-    _patch_video_runtime(monkeypatch)
-
-    csv_path = tmp_path / "bad.csv"
-    pd.DataFrame({"wrong_col": ["hello"]}).to_csv(csv_path, index=False)
-
-    with pytest.raises(ValueError, match="must contain a 'prompt' or 'prompts' column"):
-        Image2VideoEvaluator(
-            base_model=object(),
-            gt_data=str(tmp_path / "gt.csv"),
-            test_data=str(csv_path),
-            image_dir=str(tmp_path),
-        )
+    assert evaluator.gt_data["prompt"].tolist() == ["first", "second"]
+    assert calls == [("first", [200, 10, 20], 320, 240), ("second", [10, 200, 20], 320, 240)]

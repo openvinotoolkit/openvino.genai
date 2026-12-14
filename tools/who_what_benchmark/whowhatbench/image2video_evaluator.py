@@ -4,6 +4,7 @@
 import io
 import os
 import json
+from pathlib import Path
 from typing import Any, Union
 
 import datasets
@@ -109,20 +110,13 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
             "images": [image for _, image in samples],
         }
 
-    def _resolve_image(self, row, index, base_dir=None):
+    def _resolve_image(self, row, index):
         """Resolve a row's conditioning image to a PIL RGB image."""
-        spec = None
-        for col in ("images", "image"):
-            if col in row:
-                val = row[col]
-                if (
-                    val is not None
-                    and not (isinstance(val, float) and pd.isna(val))
-                    and not (isinstance(val, str) and not val.strip())
-                ):
-                    spec = val
-                    break
-        if spec is None:
+        if "images" in row:
+            spec = row["images"]
+        elif "image" in row:
+            spec = row["image"]
+        else:
             assert self.image_dir is not None, (
                 "test_data has no 'images'/'image' column and --image-dir was not provided"
             )
@@ -137,13 +131,11 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
             if spec.get("bytes"):
                 return Image.open(io.BytesIO(spec["bytes"])).convert("RGB")
             spec = spec.get("path")
-        if isinstance(spec, str):
-            if not os.path.isabs(spec):
-                if self.image_dir:
-                    spec = os.path.join(self.image_dir, spec)
-                elif base_dir:
-                    spec = os.path.join(base_dir, spec)
-            return Image.open(spec).convert("RGB")
+        if isinstance(spec, (str, Path)):
+            image_path = Path(spec)
+            if not image_path.is_absolute() and self.image_dir:
+                image_path = Path(self.image_dir) / image_path
+            return Image.open(image_path).convert("RGB")
         raise ValueError(f"Unsupported conditioning image type at index {index}: {type(spec).__name__}")
 
     def _generate_data(self, model, gen_video_fn=None, videos_dir="reference"):
@@ -182,24 +174,16 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
 
         generation_fn = gen_video_fn or default_gen_video_fn
 
-        csv_base_dir = None
         if self.test_data:
-            if isinstance(self.test_data, (str, os.PathLike)):
-                csv_base_dir = os.path.dirname(os.path.abspath(self.test_data))
+            if isinstance(self.test_data, str):
                 data = pd.read_csv(self.test_data)
             elif isinstance(self.test_data, dict):
+                assert "prompt" in self.test_data
                 data = pd.DataFrame.from_dict(dict(self.test_data))
             else:
                 raise ValueError(
                     "image-to-video test_data must be a CSV path or a dict of columns including 'prompt'; "
                     f"got {type(self.test_data).__name__}. A bare prompt list has no conditioning images."
-                )
-            if "prompt" not in data.columns and "prompts" in data.columns:
-                data = data.rename(columns={"prompts": "prompt"})
-            if "prompt" not in data.columns:
-                raise ValueError(
-                    "image-to-video test_data must contain a 'prompt' or 'prompts' column, "
-                    f"got columns: {list(data.columns)}."
                 )
         else:
             data = pd.DataFrame.from_dict(self.collect_default_data())
@@ -222,7 +206,7 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
             frames = generation_fn(
                 model,
                 prompt=row["prompt"],
-                image=self._resolve_image(row, i, base_dir=csv_base_dir),
+                image=self._resolve_image(row, i),
                 negative_prompt=row.get("negative_prompt", self.DEF_NEGATIVE_PROMPT),
                 num_inference_steps=self.num_inference_steps,
                 width=int(row.get("width", self.DEF_WIDTH)),
