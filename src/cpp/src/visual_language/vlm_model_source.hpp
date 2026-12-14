@@ -35,6 +35,12 @@ public:
                                             const ov::AnyMap& properties) const = 0;
 
     virtual const std::filesystem::path& get_config_dir() const = 0;
+
+    // Returns an owning copy of this source if it can safely outlive the constructor call
+    // (e.g. a directory path), or nullptr if it borrows caller-owned data (e.g. ModelsMap).
+    virtual std::unique_ptr<VLMModelSource> clone_if_persistent() const {
+        return nullptr;
+    }
 };
 
 class VLMDirectoryModelSource final : public VLMModelSource {
@@ -49,6 +55,10 @@ public:
                                     const ov::AnyMap& properties) const override;
     const std::filesystem::path& get_config_dir() const override {
         return m_model_dir;
+    }
+
+    std::unique_ptr<VLMModelSource> clone_if_persistent() const override {
+        return std::make_unique<VLMDirectoryModelSource>(m_model_dir);
     }
 
     std::filesystem::path get_model_path(const std::string& name) const;

@@ -137,7 +137,7 @@ void VisionEncoderInternVLChat::update_vision_config(const VLMConfig& vlm_config
 }
 
 EncodedImage VisionEncoderInternVLChat::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
     ProcessorConfig config = ProcessorConfig::from_any_map(config_map, m_processor_config);
 

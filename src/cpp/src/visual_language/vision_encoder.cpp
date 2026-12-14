@@ -37,16 +37,57 @@
 namespace ov::genai {
 
 VisionEncoder::VisionEncoder(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties) {
-    auto compiled_model = source.compile_model("vision_embeddings",
-                                               device,
-                                               utils::get_model_properties(properties, "vision_embeddings", device));
-    ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM vision embeddings model");
-    m_ireq_queue_vision_encoder = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled_model.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled_model]() -> ov::InferRequest {
-            return compiled_model.create_infer_request();
-        });
     resolve_processor_configs(source.get_config_dir());
+    auto model_properties = utils::get_model_properties(properties, "vision_embeddings", device);
+    init_vision_encoder(
+        source,
+        [device, model_properties = std::move(model_properties)](const VLMModelSource& model_source) {
+            auto compiled_model = model_source.compile_model("vision_embeddings", device, model_properties);
+            ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM vision embeddings model");
+            return std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+                compiled_model.get_property(ov::optimal_number_of_infer_requests),
+                [&compiled_model]() -> ov::InferRequest {
+                    return compiled_model.create_infer_request();
+                });
+        });
+}
+
+void VisionEncoder::init_vision_encoder(const VLMModelSource& source, VisionEncoderCompileFn compile_fn) {
+    std::lock_guard<std::mutex> lock(m_vision_encoder_mutex);
+    m_ireq_queue_vision_encoder.reset();
+    m_deferred_source.reset();
+    m_deferred_compile_fn = nullptr;
+
+    if (auto persistent = source.clone_if_persistent(); persistent && source.has_model("vision_embeddings")) {
+        m_deferred_source = std::move(persistent);
+        m_deferred_compile_fn = std::move(compile_fn);
+        return;
+    }
+
+    m_ireq_queue_vision_encoder = compile_fn(source);
+}
+
+void VisionEncoder::set_vision_encoder_queue(std::unique_ptr<CircularBufferQueue<ov::InferRequest>> queue) {
+    std::lock_guard<std::mutex> lock(m_vision_encoder_mutex);
+    m_ireq_queue_vision_encoder = std::move(queue);
+    m_deferred_source.reset();
+    m_deferred_compile_fn = nullptr;
+}
+
+CircularBufferQueue<ov::InferRequest>* VisionEncoder::get_vision_encoder_queue() {
+    std::lock_guard<std::mutex> lock(m_vision_encoder_mutex);
+    if (!m_ireq_queue_vision_encoder && m_deferred_compile_fn) {
+        OPENVINO_ASSERT(m_deferred_source != nullptr, "Deferred vision encoder model source is missing.");
+        m_ireq_queue_vision_encoder = m_deferred_compile_fn(*m_deferred_source);
+        m_deferred_source.reset();
+        m_deferred_compile_fn = nullptr;
+    }
+    return m_ireq_queue_vision_encoder.get();
+}
+
+bool VisionEncoder::is_vision_encoder_compiled() const {
+    std::lock_guard<std::mutex> lock(m_vision_encoder_mutex);
+    return m_ireq_queue_vision_encoder != nullptr;
 }
 
 void VisionEncoder::resolve_processor_configs(const std::filesystem::path& config_dir_path) {

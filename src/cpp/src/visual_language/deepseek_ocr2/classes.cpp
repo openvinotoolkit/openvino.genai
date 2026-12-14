@@ -344,7 +344,7 @@ EncodedImage VisionEncoderDeepseekOCR2::encode(const ov::Tensor& image, const ov
     const clip_image_u8 global_view =
         resize_and_pad_image_pil_contain(input_image, {base_image_width, base_image_height}, pad_values);
     const ov::Tensor global_tensor = to_batch_tensor({global_view}, proc.image_mean, proc.image_std);
-    const ov::Tensor global_features = infer_and_copy(m_ireq_queue_vision_encoder.get(), global_tensor);
+    const ov::Tensor global_features = infer_and_copy(get_vision_encoder_queue(), global_tensor);
 
     std::optional<ov::Tensor> tile_features;
     if (!tile_images.empty()) {

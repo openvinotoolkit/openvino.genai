@@ -670,9 +670,14 @@ VisionEncoderQwen2VL::VisionEncoderQwen2VL(const VLMModelSource& source,
                                            const ov::AnyMap properties)
     : VisionEncoder(source, ConfigOnlyTag{}),
       use_ov_vision_preprocess(check_vision_preprocess_env()) {
-    auto model_org = source.read_model("vision_embeddings");
-    m_ireq_queue_vision_encoder = create_vision_encoder_ireq(
-        model_org, m_processor_config, device, properties, use_ov_vision_preprocess);
+    auto model_properties = utils::get_model_properties(properties, "vision_embeddings", device);
+    init_vision_encoder(
+        source,
+        [this, device, model_properties = std::move(model_properties)](const VLMModelSource& model_source) {
+            auto model_org = model_source.read_model("vision_embeddings");
+            return create_vision_encoder_ireq(
+                model_org, m_processor_config, device, model_properties, use_ov_vision_preprocess);
+        });
 }
 
 VisionEncoderQwen2VL::VisionEncoderQwen2VL(const VLMModelSource& source, ConfigOnlyTag)
@@ -685,7 +690,7 @@ void VisionEncoderQwen2VL::encode_with_imagepreprocess_cpp(const std::vector<ov:
                                                            ImageSize& out_rsz_size,
                                                            size_t frame_num,
                                                            size_t frame_id) {
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
 
     // The default value of temporal_patch_size for original QWen2-VL and QWen2.5-VL is 2.
@@ -776,7 +781,7 @@ void VisionEncoderQwen2VL::encode_with_imagepreprocess_ov(const std::vector<ov::
                                                           ImageSize& out_rsz_size,
                                                           size_t frame_num,
                                                           size_t frame_id) {
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
 
     OPENVINO_ASSERT(images.size() == 1 || images.size() == 2);
@@ -932,28 +937,72 @@ InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(const VLMConfig& vlm_config,
                                              const ov::AnyMap device_config)
     : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
     if (source.has_model("vision_embeddings_merger")) {
-        auto model = source.read_model("vision_embeddings_merger");
-        utils::request_vl_sdpa_transformations(model);
-        init_vision_lora(model, device, device_config);
+        auto merger_properties = utils::get_model_properties(device_config, "vision_embeddings_merger", device);
+        auto forwarded = device_config.find(utils::FORWARDED_ADAPTERS_PROPERTY);
+        const bool has_adapters = forwarded != device_config.end() &&
+                                  static_cast<bool>(forwarded->second.as<AdapterConfig>());
+        if (auto persistent = source.clone_if_persistent(); persistent && !has_adapters) {
+            m_deferred_merger_source = std::move(persistent);
+            m_vision_merger_device = device;
+            m_vision_merger_properties = std::move(merger_properties);
+        } else {
+            auto model = source.read_model("vision_embeddings_merger");
+            utils::request_vl_sdpa_transformations(model);
+            init_vision_lora(model, device, device_config);
 
-        auto compiled_model = utils::singleton_core().compile_model(
-            model, device, utils::get_model_properties(device_config, "vision_embeddings_merger", device));
+            auto compiled_model = utils::singleton_core().compile_model(model, device, merger_properties);
 
-        m_with_cu_seqlens_input = utils::check_vl_sdpa_transformations(compiled_model);
-        ov::genai::utils::print_compiled_model_properties(compiled_model,
-            m_with_cu_seqlens_input ? "VLM vision embeddings merger model with VLSDPA optimization ENABLED" :
-            "VLM vision embeddings merger model with VLSDPA optimization DISABLED");
+            m_with_cu_seqlens_input = utils::check_vl_sdpa_transformations(compiled_model);
+            ov::genai::utils::print_compiled_model_properties(compiled_model,
+                m_with_cu_seqlens_input ? "VLM vision embeddings merger model with VLSDPA optimization ENABLED" :
+                "VLM vision embeddings merger model with VLSDPA optimization DISABLED");
 
-        m_ireq_queue_vision_embeddings_merger = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-            compiled_model.get_property(ov::optimal_number_of_infer_requests),
-            [&compiled_model]() -> ov::InferRequest {
-                return compiled_model.create_infer_request();
-            });
+            m_ireq_queue_vision_embeddings_merger = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+                compiled_model.get_property(ov::optimal_number_of_infer_requests),
+                [&compiled_model]() -> ov::InferRequest {
+                    return compiled_model.create_infer_request();
+                });
+        }
     }
 
     encode_vision_placeholder_tokens();
 
     m_merge_length = std::pow(m_vision_encoder->get_processor_config().merge_size, 2);
+}
+
+void InputsEmbedderQwen2VL::compile_vision_merger(const VLMModelSource& source,
+                                                  const std::string& device,
+                                                  const ov::AnyMap& merger_properties) const {
+    auto model = source.read_model("vision_embeddings_merger");
+    utils::request_vl_sdpa_transformations(model);
+
+    auto compiled_model = utils::singleton_core().compile_model(model, device, merger_properties);
+
+    m_with_cu_seqlens_input = utils::check_vl_sdpa_transformations(compiled_model);
+    ov::genai::utils::print_compiled_model_properties(compiled_model,
+        m_with_cu_seqlens_input ? "VLM vision embeddings merger model with VLSDPA optimization ENABLED" :
+        "VLM vision embeddings merger model with VLSDPA optimization DISABLED");
+
+    m_ireq_queue_vision_embeddings_merger = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+        compiled_model.get_property(ov::optimal_number_of_infer_requests),
+        [&compiled_model]() -> ov::InferRequest {
+            return compiled_model.create_infer_request();
+        });
+}
+
+CircularBufferQueue<ov::InferRequest>* InputsEmbedderQwen2VL::get_vision_merger_queue() const {
+    std::lock_guard<std::mutex> lock(m_vision_merger_mutex);
+    if (!m_ireq_queue_vision_embeddings_merger && m_deferred_merger_source) {
+        compile_vision_merger(*m_deferred_merger_source, m_vision_merger_device, m_vision_merger_properties);
+        m_deferred_merger_source.reset();
+        m_vision_merger_properties.clear();
+    }
+    return m_ireq_queue_vision_embeddings_merger.get();
+}
+
+bool InputsEmbedderQwen2VL::is_vision_merger_compiled() const {
+    std::lock_guard<std::mutex> lock(m_vision_merger_mutex);
+    return m_ireq_queue_vision_embeddings_merger != nullptr;
 }
 
 void InputsEmbedderQwen2VL::encode_vision_placeholder_tokens() {
@@ -1319,7 +1368,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen2VL::run_video_image_embeddi
 
     ov::Tensor rotary_pos_emb = get_rotary_pos_emb(reordered_vision_grid_thw);
 
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_embeddings_merger.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_merger_queue());
     ov::InferRequest& vision_embeddings_merger = infer_request_guard.get();
     apply_vision_adapters(vision_embeddings_merger);
     vision_embeddings_merger.set_tensor("hidden_states", concatenated_embeds);
@@ -1398,7 +1447,7 @@ ov::Tensor InputsEmbedderQwen2VL::get_rotary_pos_emb(const std::vector<std::arra
     }
 
     // Calculate rotary embeddings for max_grid_size
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_embeddings_merger.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_merger_queue());
     ov::InferRequest& vision_embeddings_merger = infer_request_guard.get();
     const size_t dim = vision_embeddings_merger.get_tensor("rotary_pos_emb").get_shape().at(1);
     const float theta = 10000.0f;

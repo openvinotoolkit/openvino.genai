@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <mutex>
 
 #include "visual_language/vlm_config.hpp"
 
@@ -108,24 +109,20 @@ public:
     void set_adapters(const std::optional<AdapterConfig>& adapters) override;
     std::optional<std::string> get_lora_tensor_prefix() const override;
 
+    bool is_vision_merger_compiled() const;
+
 protected:
     // Chat template hardcodes char sequence instead of referring to tag values, so NATIVE_TAG is hardcoded as well.
     inline static const std::string NATIVE_TAG = "<|vision_start|><|image_pad|><|vision_end|>";
     inline static const std::string NATIVE_VIDEO_TAG = "<|vision_start|><|video_pad|><|vision_end|>";
 
-    // A model for merging image embeddings (hidden states), rotary_pos_emb and attension_mask.
-    // Inputs:
-    //  - hidden_states: [N, embed_dim]
-    //  - rotary_pos_emb: [?, 40]
-    //  - attention_mask: [1, ?, ?]
-    // Output: [N, hidden_size]
-    std::unique_ptr<CircularBufferQueue<ov::InferRequest>> m_ireq_queue_vision_embeddings_merger;
+    CircularBufferQueue<ov::InferRequest>* get_vision_merger_queue() const;
     ov::Tensor m_merged_image_embeddings;
     ov::Tensor m_merged_video_embeddings;
     std::map<std::string, int64_t> m_vision_token_ids;
     size_t m_merge_length;
 
-    bool m_with_cu_seqlens_input = false;
+    mutable bool m_with_cu_seqlens_input = false;
 
     // Patches the merger sub-model with LoRA adapters. Kept alive because in the dynamic modes the adapter weights
     // live in the infer request state and have to be uploaded into every request taken from the pool.
@@ -188,6 +185,23 @@ protected:
     size_t calc_tokens_num(size_t grid_t, size_t grid_h, size_t grid_w) const;
 
     size_t calc_vec_tokens_num(const std::vector<std::array<size_t, 3UL>>& vec_grid_thw) const;
+
+private:
+    // A model for merging image embeddings (hidden states), rotary_pos_emb and attention_mask.
+    // Inputs:
+    //  - hidden_states: [N, embed_dim]
+    //  - rotary_pos_emb: [?, 40]
+    //  - attention_mask: [1, ?, ?]
+    // Output: [N, hidden_size]
+    mutable std::mutex m_vision_merger_mutex;
+    mutable std::unique_ptr<CircularBufferQueue<ov::InferRequest>> m_ireq_queue_vision_embeddings_merger;
+    mutable std::unique_ptr<VLMModelSource> m_deferred_merger_source;
+    std::string m_vision_merger_device;
+    mutable ov::AnyMap m_vision_merger_properties;
+
+    void compile_vision_merger(const VLMModelSource& source,
+                               const std::string& device,
+                               const ov::AnyMap& merger_properties) const;
 };
 
 namespace qwen2_vl_utils {
