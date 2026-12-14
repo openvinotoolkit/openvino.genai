@@ -32,14 +32,21 @@ ov::Tensor VisionTokenPruningProcessor::process(const std::vector<ov::Tensor>& v
 }
 
 void VisionTokenPruningProcessor::set_config(const cdpruner::Config& config) {
+    const cdpruner::Config previous_config = m_config;
     std::string device = std::move(m_config.device);
     m_config = config;
     m_config.device = std::move(device);
+    const bool config_changed = !m_config_set || !(previous_config == m_config);
+    m_config_set = true;
 
     if (!m_pruner) {
         // Pruning is off: keep the config and defer building the pruner (and compiling its kernels)
         // until a non-zero pruning_ratio is requested.
         if (m_config.pruning_ratio == 0) {
+            // CDPruner logs this from validate_config() when it is built; keep reporting it while deferred.
+            if (config_changed) {
+                GENAI_INFO("pruning_ratio is 0, pruning disabled!");
+            }
             return;
         }
         m_pruner = std::make_unique<cdpruner::CDPruner>(m_config);
