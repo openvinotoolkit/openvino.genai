@@ -22,6 +22,7 @@ from whowhatbench import EVALUATOR_REGISTRY
 from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_support
 from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
 from whowhatbench.utils import get_json_config, load_audio_dataset, resolve_json_dataset_path, read_json_dataset
+from whowhatbench.utils import load_reranking_csv
 from whowhatbench.artifacts_manager import Metrics
 
 # Configure logging
@@ -202,7 +203,8 @@ def parse_args():
         "as path,name (for example wikitext,wikitext-2-v1) and must follow Hugging Face datasets semantics. "
         "Image-to-image model types also accept a local .json/.jsonl manifest. "
         "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
-        "messages/tools records. If not provided, built-in defaults are used.",
+        "messages/tools records. For text-reranking, this can be a local .csv file with 'query' and 'passages' "
+        "columns, where 'passages' is a JSON list of strings. If not provided, built-in defaults are used.",
     )
     parser.add_argument(
         "--dataset-field",
@@ -640,6 +642,20 @@ def check_args(args):
 
     if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text":
         raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
+
+
+def load_prompts_reranking(args):
+    if args.dataset is None:
+        return None
+    # For text-reranking, --dataset is only supported as a local CSV file with "query" and
+    # "passages" columns (see load_reranking_csv).
+    dataset_path = Path(args.dataset)
+    if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
+        return load_reranking_csv(dataset_path)
+    raise ValueError(
+        f"--dataset '{args.dataset}' is not supported for --model-type text-reranking for now. "
+        "Only a local .csv file with 'query' and 'passages' columns is supported."
+    )
 
 
 def load_prompts(args):
@@ -1546,7 +1562,7 @@ def create_evaluator(base_model, args):
                 base_model=base_model,
                 tokenizer=load_tokenizer(args),
                 gt_data=args.gt_data,
-                test_data=get_prompts(),
+                test_data=load_prompts_reranking(args),
                 num_samples=args.num_samples,
                 gen_rerank_fn=genai_gen_reranking if args.genai else None
             )
