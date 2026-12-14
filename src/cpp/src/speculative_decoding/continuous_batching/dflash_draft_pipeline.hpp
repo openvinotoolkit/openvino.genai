@@ -3,11 +3,21 @@
 
 #pragma once
 
+#include "speculative_decoding/continuous_batching/dflash_candidate_selector.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 
 namespace ov::genai {
 
 namespace detail {
+
+// One DFlash draft window, [target hidden-state rows ; seed + mask block], planned by the draft update and read
+// back by the draft multistep after the forward.
+struct DFlashDraftWindow {
+    size_t committed_rows = 0;  // draft KV rows already built; the window starts here
+    size_t context_rows = 0;    // new target hidden-state rows to forward
+    size_t block_rows = 0;      // seed + mask rows; 0 when there is no block
+    size_t candidate_rows = 0;  // block rows sampled as candidates
+};
 
 // Plans the DFlash draft window of a request whose tokens match the target's. The draft request's processed
 // length is its committed rows, and the target has hidden states up to target_processed_tokens. With
@@ -23,8 +33,8 @@ size_t count_target_rows_up_to_processed_length(const GeneratedSequence& target)
 
 }  // namespace detail
 
-// The DFlash draft pipeline. It forwards each request's window once per step: update_request and multistep hand it
-// to update_dflash_draft_request and dflash_draft_multistep.
+// The DFlash draft pipeline. It forwards each request's window once per step: update_draft_request plans the window
+// and multistep forwards it.
 class ContinuousBatchingPipeline::ContinuousBatchingForDFlashDecodingImpl
     : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
 public:
@@ -45,7 +55,6 @@ public:
                                                        scheduler_config,
                                                        device,
                                                        plugin_config) {
-        dflash_mode_enabled = true;
         enable_dflash_draft(mask_token_id, candidate_position_offset, std::move(candidate_selector));
     }
 
@@ -66,7 +75,6 @@ public:
                                                        scheduler_config,
                                                        device,
                                                        plugin_config) {
-        dflash_mode_enabled = true;
         // The draft is a text model: sequential positions instead of the target's M-RoPE positions.
         m_model_runner->enable_mtp_draft_positions(true);
         enable_dflash_draft(mask_token_id, candidate_position_offset, std::move(candidate_selector));
@@ -80,10 +88,17 @@ public:
         }
     }
 
+    // The DFlash draft forwards each planned window once; the sampler takes the candidates in that step.
+    void multistep() override;
+
 protected:
     bool _can_publish_kv_only_completed_blocks() const override {
         return true;
     }
+
+    // The DFlash draft takes the target's tokens and plans one window for the next draft forward.
+    UpdateRequestResult update_draft_request(const SequenceGroup::Ptr& request,
+                                             const GeneratedSequences& candidates) override;
 
     // A candidate selector gives the rows the sampler drafts from.
     void enable_dflash_draft(int64_t mask_token_id,
@@ -99,6 +114,15 @@ protected:
         }
         m_sampler->set_block_sampling(candidate_position_offset, std::move(candidate_selector));
     }
+
+    int64_t m_dflash_mask_token_id = -1;
+    size_t m_dflash_candidate_position_offset = 1;
+    // dynamic split fuse: the window of the last prompt rows carries the first block
+    bool m_dflash_block_may_follow_prompt_rows = false;
+    // the rows the draft sampler draws the candidates from, with the Markov head the sampler runs
+    std::shared_ptr<dflash_cb::CandidateSelector> m_dflash_candidate_selector;
+    // Windows planned by the DFlash draft update for the next draft forward, by sequence id.
+    std::map<uint64_t, detail::DFlashDraftWindow> m_dflash_draft_windows;
 };
 
 }  // namespace ov::genai

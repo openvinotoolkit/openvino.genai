@@ -25,9 +25,7 @@ public:
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
-                                                       plugin_config) {
-        eagle_mode_enabled = true;
-    };
+                                                       plugin_config) {}
 
     ContinuousBatchingForEagle3DecodingImpl(const std::shared_ptr<ov::Model>& model,
                                             std::shared_ptr<InputsEmbedder> inputs_embedder,
@@ -42,9 +40,7 @@ public:
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
-                                                       plugin_config) {
-        eagle_mode_enabled = true;
-    };
+                                                       plugin_config) {}
 
     void step() override {
         // draft model may be disabled by num_assistant_tokens = 0
@@ -92,6 +88,13 @@ public:
     }
 
 protected:
+    UpdateRequestResult update_draft_request(const SequenceGroup::Ptr& request,
+                                             const GeneratedSequences& candidates) override;
+    bool should_pause_draft_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const override;
+    bool imports_main_hidden_state() const override {
+        return true;
+    }
+
     // Defer the draft (embeddings) prefix restore to Eagle3DecodingImpl::align_restored_prefix(), which binds the
     // draft cache identity to the main model's image-aware hash before restoring. Restoring here with the
     // draft's own image-blind text embeddings could reuse blocks produced for a different image.

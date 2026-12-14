@@ -32,7 +32,7 @@ detail::MtpDraftUpdatePlan detail::make_mtp_draft_update_plan(size_t main_hidden
     return {main_hidden_state_len - 2, 2, 0, 1};
 }
 
-UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_mtp_request(
+UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForMtpDecodingImpl::update_draft_request(
     const SequenceGroup::Ptr& request,
     const GeneratedSequences& candidates) {
     UpdateRequestResult result{0, 0};
@@ -158,10 +158,10 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     return result;
 }
 
-bool ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::should_pause_mtp_generation(
+bool ContinuousBatchingPipeline::ContinuousBatchingForMtpDecodingImpl::should_pause_draft_generation(
     const SequenceGroup::Ptr& request,
     size_t generated_tokens_cnt) const {
-    return should_pause_fast_draft_generation(request, generated_tokens_cnt) ||
+    return ContinuousBatchingForSpeculativeDecodingImpl::should_pause_draft_generation(request, generated_tokens_cnt) ||
            request->get_num_processed_tokens() < request->get_prompt_len();
 }
 

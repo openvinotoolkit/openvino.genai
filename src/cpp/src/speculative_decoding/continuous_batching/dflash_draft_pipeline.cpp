@@ -47,7 +47,7 @@ size_t detail::count_target_rows_up_to_processed_length(const GeneratedSequence&
 }
 
 UpdateRequestResult
-ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_dflash_draft_request(
+ContinuousBatchingPipeline::ContinuousBatchingForDFlashDecodingImpl::update_draft_request(
     const SequenceGroup::Ptr& request,
     const GeneratedSequences& candidates) {
     UpdateRequestResult result{0, 0};
@@ -128,7 +128,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
     return result;
 }
 
-void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::dflash_draft_multistep() {
+void ContinuousBatchingPipeline::ContinuousBatchingForDFlashDecodingImpl::multistep() {
     bool ran_forward = false;
     // step() frees the requests that run out of KV cache, so their per-request inputs are cleared by id.
     std::vector<uint64_t> request_ids;

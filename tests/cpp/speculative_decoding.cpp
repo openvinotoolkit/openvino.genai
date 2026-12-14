@@ -47,10 +47,6 @@ protected:
             return std::make_shared<ov::genai::GenerationHandleImpl>(sequence_group->get_generation_stream(), sampling_params);
         };
 
-        void enable_mtp_mode() {
-            mtp_mode_enabled = true;
-        }
-
         bool is_waiting(uint64_t request_id) const {
             auto request_it = std::find_if(m_requests.begin(), m_requests.end(), [request_id](const ov::genai::SequenceGroup::Ptr& request) {
                 return request->get_request_id() == request_id;
@@ -71,6 +67,42 @@ protected:
             return _can_publish_kv_only_completed_blocks();
         }
 
+    };
+
+    // Syncs with the fast-draft update until enable_mtp_mode(), then with the MTP update.
+    class MtpSwitchTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingForMtpDecodingImpl {
+    public:
+        MtpSwitchTestInstance() {
+            m_sampler = std::make_shared<ov::genai::Sampler>();
+        }
+
+        void add_request(uint64_t request_id, const ov::Tensor& input_ids) {
+            auto sampling_params = ov::genai::utils::get_greedy_config();
+            sampling_params.num_assistant_tokens = 1;
+            m_requests.push_back(std::make_shared<ov::genai::SequenceGroup>(request_id, input_ids, sampling_params));
+        }
+
+        void enable_mtp_mode() {
+            m_mtp_mode = true;
+        }
+
+        bool is_waiting(uint64_t request_id) const {
+            auto request_it = std::find_if(m_requests.begin(), m_requests.end(), [request_id](const ov::genai::SequenceGroup::Ptr& request) {
+                return request->get_request_id() == request_id;
+            });
+            OPENVINO_ASSERT(request_it != m_requests.end(), "Request is not found");
+            return (*request_it)->is_waiting();
+        }
+
+    protected:
+        ov::genai::UpdateRequestResult update_draft_request(const ov::genai::SequenceGroup::Ptr& request,
+                                                            const ov::genai::GeneratedSequences& candidates) override {
+            return m_mtp_mode ? ContinuousBatchingForMtpDecodingImpl::update_draft_request(request, candidates)
+                              : ContinuousBatchingForSpeculativeDecodingImpl::update_draft_request(request, candidates);
+        }
+
+    private:
+        bool m_mtp_mode = false;
     };
 
     class MtpMainTestInstance : public ContinuousBatchingPipeline::MtpDecodingImpl::MainPipeline {
@@ -467,28 +499,29 @@ TEST_F(CBForSDTest, remove_tokens__one_sequence) {
 }
 
 TEST_F(CBForSDTest, mtp_rejection_pauses_draft_generation) {
+    MtpSwitchTestInstance pipeline;
     std::vector<int64_t> input_vector{0, 1, 2, 3, 4};
     ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 5}, input_vector.data());
-    m_pipeline.add_request(0, input_tensor);
+    pipeline.add_request(0, input_tensor);
 
     std::vector<int64_t> tokens = {0, 1, 2};
     std::vector<float> log_probs = {0.1f, 0.2f, 0.3f};
     ov::genai::GeneratedSequences candidate{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
 
-    auto update_result = m_pipeline.update_request(0, candidate);
+    auto update_result = pipeline.update_request(0, candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 0);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 3);
-    ASSERT_FALSE(m_pipeline.is_waiting(0));
+    ASSERT_FALSE(pipeline.is_waiting(0));
 
-    m_pipeline.enable_mtp_mode();
+    pipeline.enable_mtp_mode();
     tokens = {0, 1};
     log_probs = {0.1f, 0.2f};
     ov::genai::GeneratedSequences rejected_candidate{{0, ov::genai::GeneratedSequence(tokens, log_probs)}};
 
-    update_result = m_pipeline.update_request(0, rejected_candidate);
+    update_result = pipeline.update_request(0, rejected_candidate);
     ASSERT_EQ(update_result.removed_tokens_cnt, 1);
     ASSERT_EQ(update_result.inserted_tokens_cnt, 0);
-    ASSERT_TRUE(m_pipeline.is_waiting(0));
+    ASSERT_TRUE(pipeline.is_waiting(0));
 }
 
 // The draft request has not processed its tokens, as after a recompute preemption. It still waits while the main model
