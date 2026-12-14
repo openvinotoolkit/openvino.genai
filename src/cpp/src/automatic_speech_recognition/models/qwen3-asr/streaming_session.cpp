@@ -189,6 +189,17 @@ void Qwen3ASRStreamingSessionImpl::decode_current_accum(ASRPerfMetrics& perf_met
     const std::string raw_out =
         m_pipeline->infer_streaming_chunk(m_audio_accum, prefix, m_generation_config, perf_metrics);
 
+    // Without a prefix, an auto-detect pass generates the "language X<asr_text>" header itself. If decoding stopped
+    // inside it, the output has no <asr_text> and parse_asr_output() would take the header fragment for transcript
+    // text, which would be committed and then fed back in the prefix. Reject the pass before any state changes.
+    const bool language_forced =
+        m_generation_config.language.has_value() && !m_generation_config.language.value().empty();
+    const bool header_incomplete =
+        !language_forced && prefix.empty() && !raw_out.empty() && raw_out.find("<asr_text>") == std::string::npos;
+    OPENVINO_ASSERT(!header_incomplete,
+                    "Qwen3-ASR streaming decode stopped before the language header was complete. Increase "
+                    "max_new_tokens, or set the language to skip language detection.");
+
     // The tail the previous pass left uncommitted, before this pass replaces it below. Taken after the decode, which
     // can throw, so a failed pass leaves it untouched.
     const std::string previous_partial_text = m_current_partial_text;

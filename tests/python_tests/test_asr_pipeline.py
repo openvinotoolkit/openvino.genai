@@ -1865,10 +1865,7 @@ def test_asr_streaming_redecode_sessions_do_not_share_state(pipelines_fixture, s
 
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-@pytest.mark.parametrize("auto_detect_language", [False, True])
-def test_asr_streaming_redecode_committed_text_has_no_replacement_characters(
-    pipelines_fixture, sample_from_dataset, auto_detect_language
-):
+def test_asr_streaming_redecode_committed_text_has_no_replacement_characters(pipelines_fixture, sample_from_dataset):
     # Rollback must never cut inside a multi-byte character, so a replacement character may not reach the committed
     # transcript. A random-weight model emits arbitrary tokens, including partial byte sequences, which is what
     # makes this exercise rollback's UTF-8 handling.
@@ -1878,7 +1875,7 @@ def test_asr_streaming_redecode_committed_text_has_no_replacement_characters(
         genai_pipe,
         audio,
         make_redecode_streaming_config(),
-        make_streaming_generation_config(model_id, max_new_tokens=32, auto_detect_language=auto_detect_language),
+        make_streaming_generation_config(model_id, max_new_tokens=32),
     )
     for result in results:
         assert "\ufffd" not in result.committed_text
@@ -1940,6 +1937,23 @@ def test_asr_streaming_redecode_supports_repetition_penalty(pipelines_fixture, s
     results = stream_audio(genai_pipe, audio, make_redecode_streaming_config(), generation_config)
     assert results
     assert results[-1].is_final
+
+
+@pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_asr_streaming_redecode_rejects_incomplete_language_header(pipelines_fixture, sample_from_dataset):
+    # With language detection, a decode pass without a prefix starts with "language X<asr_text>". A token budget that
+    # ends inside that header must raise, not commit the header fragment as speech.
+    _, genai_pipe, model_id, _ = pipelines_fixture
+    generation_config = make_streaming_generation_config(model_id, max_new_tokens=1, auto_detect_language=True)
+    session = ov_genai.ASRStreamingSession(genai_pipe, make_redecode_streaming_config(), generation_config)
+    try:
+        session.push(audio_of_length(sample_from_dataset, STREAMING_CHUNK_SAMPLES).tolist())
+        session.end()
+        with pytest.raises(RuntimeError, match="language header"):
+            session.read()
+    finally:
+        del session
 
 
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
