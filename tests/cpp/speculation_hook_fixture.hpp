@@ -5,7 +5,6 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <map>
@@ -19,10 +18,10 @@
 #include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "continuous_batching/speculation_hook.hpp"
+#include "helper.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
@@ -201,36 +200,13 @@ protected:
             // add_request() copies the default stop tokens, and the default eos -1 is not a valid one.
             m_generation_config.set_eos_token_id(0);
 
-            ov::ParameterVector parameters;
-            const auto add_input = [&parameters](const std::string& name,
-                                                 const ov::element::Type& type,
-                                                 const ov::PartialShape& shape) {
-                auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-                parameter->output(0).get_tensor().set_names({name});
-                parameters.push_back(parameter);
-            };
-            add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+            ov::ParameterVector parameters = make_paged_attention_parameters();
             if (qq_bias_inputs) {
-                add_input("qq_bias", ov::element::u8, ov::PartialShape::dynamic(1));
-                add_input("qq_bias_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+                add_parameter(parameters, "qq_bias", ov::element::u8, ov::PartialShape::dynamic(1));
+                add_parameter(parameters, "qq_bias_begins", ov::element::i32, ov::PartialShape::dynamic(1));
             }
 
-            const size_t vocab_size = 8;
-            std::vector<float> rows(predicted_tokens.size() * vocab_size, 0.0f);
-            for (size_t row = 0; row < predicted_tokens.size(); ++row) {
-                rows[row * vocab_size + static_cast<size_t>(predicted_tokens[row])] = 1.0f;
-            }
-            const auto logits = ov::op::v0::Constant::create(ov::element::f32,
-                                                             ov::Shape{predicted_tokens.size(), 1, vocab_size},
-                                                             rows);
-            logits->output(0).get_tensor().set_names({"logits"});
-            ov::OutputVector outputs{logits};
+            ov::OutputVector outputs{make_one_hot_logits(predicted_tokens, 8)};
             if (!hidden_output.empty()) {
                 const auto hidden = ov::op::v0::Constant::create(ov::element::f32,
                                                                  ov::Shape{predicted_tokens.size(), 1, 2},
@@ -252,9 +228,8 @@ protected:
         SequenceGroup::Ptr add_test_request(uint64_t request_id,
                                             const std::vector<int64_t>& prompt,
                                             const GenerationConfig& config) {
-            ov::Tensor input_ids(ov::element::i64, ov::Shape{prompt.size()});
-            std::copy(prompt.begin(), prompt.end(), input_ids.data<int64_t>());
-            const auto request = std::make_shared<SequenceGroup>(request_id, input_ids, config);
+            const auto request =
+                std::make_shared<SequenceGroup>(request_id, i64_tensor(prompt, {prompt.size()}), config);
             m_requests.push_back(request);
             // A dropped handle stops its request, so every handle stays alive with the instance.
             m_handles.emplace(request_id,
@@ -265,9 +240,7 @@ protected:
 
         // Queues the request through add_request(), so the next step pulls it and tells the hook.
         void queue_request(uint64_t request_id, const std::vector<int64_t>& prompt, const GenerationConfig& config) {
-            ov::Tensor input_ids(ov::element::i64, ov::Shape{prompt.size()});
-            std::copy(prompt.begin(), prompt.end(), input_ids.data<int64_t>());
-            m_handles.emplace(request_id, add_request(request_id, input_ids, config));
+            m_handles.emplace(request_id, add_request(request_id, i64_tensor(prompt, {prompt.size()}), config));
         }
 
         GenerationHandle& handle(uint64_t request_id) {

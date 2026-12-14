@@ -18,8 +18,8 @@
 #include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "continuous_batching/speculation_hook.hpp"
+#include "helper.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
@@ -50,9 +50,7 @@ GenerationConfig make_config(size_t num_assistant_tokens = NUM_ASSISTANT_TOKENS,
 }
 
 ov::Tensor prompt_tensor() {
-    ov::Tensor input_ids(ov::element::i64, ov::Shape{1, PROMPT.size()});
-    std::copy(PROMPT.begin(), PROMPT.end(), input_ids.data<int64_t>());
-    return input_ids;
+    return i64_tensor(PROMPT, {1, PROMPT.size()});
 }
 
 // Rows [rows, 1, HIDDEN_SIZE] whose values count up from first.
@@ -71,35 +69,6 @@ SchedulerConfig make_scheduler_config(bool prefix_caching) {
     return config;
 }
 
-ov::ParameterVector make_paged_inputs() {
-    ov::ParameterVector parameters;
-    const auto add_input = [&parameters](const std::string& name,
-                                         const ov::element::Type& type,
-                                         const ov::PartialShape& shape) {
-        auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-        parameter->output(0).get_tensor().set_names({name});
-        parameters.push_back(parameter);
-    };
-    add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-    add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-    add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("max_context_len", ov::element::i32, ov::PartialShape{});
-    return parameters;
-}
-
-std::shared_ptr<ov::op::v0::Constant> make_one_hot_logits(const std::vector<int64_t>& tokens) {
-    std::vector<float> rows(tokens.size() * VOCAB_SIZE, 0.0f);
-    for (size_t row = 0; row < tokens.size(); ++row) {
-        rows[row * VOCAB_SIZE + static_cast<size_t>(tokens[row])] = 1.0f;
-    }
-    auto logits = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{tokens.size(), 1, VOCAB_SIZE}, rows);
-    logits->output(0).get_tensor().set_names({"logits"});
-    return logits;
-}
-
 // The target exposes the requested layers as last_hidden_state, which the speculation hook needs.
 ov::InferRequest compile_main() {
     std::vector<float> rows(MODEL_ROWS * HIDDEN_SIZE);
@@ -107,26 +76,24 @@ ov::InferRequest compile_main() {
     auto hidden = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{MODEL_ROWS, 1, HIDDEN_SIZE}, rows);
     hidden->output(0).get_tensor().set_names({"last_hidden_state"});
     const auto model =
-        std::make_shared<ov::Model>(ov::OutputVector{make_one_hot_logits(std::vector<int64_t>(MODEL_ROWS, MAIN_TOKEN)),
+        std::make_shared<ov::Model>(ov::OutputVector{make_one_hot_logits(std::vector<int64_t>(MODEL_ROWS, MAIN_TOKEN),
+                                                                         VOCAB_SIZE),
                                                      hidden},
-                                    make_paged_inputs());
+                                    make_paged_attention_parameters());
     return ov::Core().compile_model(model, "CPU").create_infer_request();
 }
 
 // A DFlash draft whose gathered candidate row r is one-hot on candidates[r].
 ov::InferRequest compile_draft(const std::vector<int64_t>& candidates) {
-    ov::ParameterVector parameters = make_paged_inputs();
-    const auto add_input = [&parameters](const std::string& name,
-                                         const ov::element::Type& type,
-                                         const ov::PartialShape& shape) {
-        auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-        parameter->output(0).get_tensor().set_names({name});
-        parameters.push_back(parameter);
-    };
-    add_input("token_type_ids", ov::element::i64, ov::PartialShape{-1, 1});
-    add_input("hidden_states", ov::element::f32, ov::PartialShape{-1, 1, static_cast<int64_t>(HIDDEN_SIZE)});
-    add_input("sampled_tokens_indices", ov::element::i64, ov::PartialShape{-1});
-    const auto model = std::make_shared<ov::Model>(ov::OutputVector{make_one_hot_logits(candidates)}, parameters);
+    ov::ParameterVector parameters = make_paged_attention_parameters();
+    add_parameter(parameters, "token_type_ids", ov::element::i64, ov::PartialShape{-1, 1});
+    add_parameter(parameters,
+                  "hidden_states",
+                  ov::element::f32,
+                  ov::PartialShape{-1, 1, static_cast<int64_t>(HIDDEN_SIZE)});
+    add_parameter(parameters, "sampled_tokens_indices", ov::element::i64, ov::PartialShape{-1});
+    const auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{make_one_hot_logits(candidates, VOCAB_SIZE)}, parameters);
     return ov::Core().compile_model(model, "CPU").create_infer_request();
 }
 
@@ -235,9 +202,7 @@ protected:
 
     // A main request of PROMPT built by the test; the hook is driven directly, so the strategy's main copy never steps.
     static SequenceGroup::Ptr main_request(uint64_t request_id, const GenerationConfig& config = make_config()) {
-        ov::Tensor input_ids(ov::element::i64, ov::Shape{PROMPT.size()});
-        std::copy(PROMPT.begin(), PROMPT.end(), input_ids.data<int64_t>());
-        return std::make_shared<SequenceGroup>(request_id, input_ids, config);
+        return std::make_shared<SequenceGroup>(request_id, i64_tensor(PROMPT, {PROMPT.size()}), config);
     }
 
     static Sequence::Ptr sequence(const SequenceGroup::Ptr& request) {

@@ -14,8 +14,8 @@
 #include <vector>
 
 #include "continuous_batching/scheduler.hpp"
+#include "helper.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
@@ -55,9 +55,7 @@ ov::Tensor make_embeddings(const std::vector<int64_t>& tokens) {
 }
 
 ov::Tensor make_prompt_ids(const std::vector<int64_t>& tokens) {
-    ov::Tensor prompt_ids(ov::element::i64, {1, tokens.size()});
-    std::copy(tokens.begin(), tokens.end(), prompt_ids.data<int64_t>());
-    return prompt_ids;
+    return i64_tensor(tokens, {1, tokens.size()});
 }
 
 ov::Tensor embeddings_to_tokens(const ov::Tensor& embeddings) {
@@ -81,35 +79,15 @@ ov::Tensor make_rows(size_t first_position, size_t count) {
 
 // The model ignores its inputs; the core main needs it only to switch its hidden-state output on.
 ov::InferRequest compile_one_hot_model(bool with_last_hidden_state) {
-    ov::ParameterVector parameters;
-    for (const auto& [name, type, shape] :
-         std::vector<std::tuple<std::string, ov::element::Type, ov::PartialShape>>{
-             {"input_ids", ov::element::i64, ov::PartialShape::dynamic(1)},
-             {"position_ids", ov::element::i64, ov::PartialShape::dynamic(1)},
-             {"past_lens", ov::element::i32, ov::PartialShape::dynamic(1)},
-             {"subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1)},
-             {"block_indices", ov::element::i32, ov::PartialShape::dynamic(1)},
-             {"block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1)},
-             {"max_context_len", ov::element::i32, ov::PartialShape{}}}) {
-        auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-        parameter->output(0).get_tensor().set_names({name});
-        parameters.push_back(parameter);
-    }
     constexpr size_t num_rows = 8;
     constexpr size_t vocab_size = 8;
-    std::vector<float> logits_data(num_rows * vocab_size, 0.0f);
-    for (size_t row = 0; row < num_rows; ++row) {
-        logits_data[row * vocab_size + FIRST_TOKEN] = 1.0f;
-    }
-    const auto logits = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{num_rows, 1, vocab_size}, logits_data);
-    logits->output(0).get_tensor().set_names({"logits"});
-    ov::OutputVector outputs{logits};
+    ov::OutputVector outputs{make_one_hot_logits(std::vector<int64_t>(num_rows, FIRST_TOKEN), vocab_size)};
     if (with_last_hidden_state) {
         const auto hidden = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{num_rows, 1, HIDDEN_SIZE}, {1.0f});
         hidden->output(0).get_tensor().set_names({"last_hidden_state"});
         outputs.push_back(hidden);
     }
-    const auto model = std::make_shared<ov::Model>(outputs, parameters);
+    const auto model = std::make_shared<ov::Model>(outputs, make_paged_attention_parameters());
     return ov::Core().compile_model(model, "CPU").create_infer_request();
 }
 
