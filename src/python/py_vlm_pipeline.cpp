@@ -831,14 +831,13 @@ An input image without explicit slicing metadata counts as one slice.)")
             py::gil_scoped_release rel;
             return std::make_unique<ov::genai::VLMPipeline>(models_path, device, properties);
         }),
-        py::arg("models_path"), "exported model directory or GGUF language-model file",
+        py::arg("models_path"), "folder with exported model files",
         py::arg("device"), "device on which inference will be done",
         R"(
             VLMPipeline class constructor.
-            models_path (os.PathLike): Path to an exported model directory or a GGUF language-model file.
-            For GGUF input, pass `mmproj_path` in kwargs with the matching GGUF projector file.
+            models_path (os.PathLike): Path to the folder with exported model files.
             device (str): Device to run the model on (e.g., CPU, GPU). Default is 'CPU'.
-            kwargs: Pipeline properties, including `mmproj_path` for GGUF input.
+            kwargs: Device properties
         )")
 
         .def(py::init([](
