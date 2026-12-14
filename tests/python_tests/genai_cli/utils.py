@@ -14,7 +14,7 @@ from utils.network import retry_request
 # Tiny checkpoints of the model types genai-cli exports natively.
 SUPPORTED_ARCHITECTURES = {
     "molmo2": "optimum-intel-internal-testing/tiny-random-molmo2",
-    "minicpmv": "<hf-org>/tiny-random-minicpmv-TODO",
+    "minicpmv": "optimum-intel-internal-testing/tiny-random-minicpm-v-4",
 }
 
 # The OpenVINO GenAI pipeline and the IRs of every task the native exporters produce.
