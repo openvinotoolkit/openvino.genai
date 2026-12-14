@@ -27,12 +27,6 @@ constexpr size_t TEXT_LEN = 2;
 const std::vector<bool> VISION_MASK{true, false, true};
 constexpr size_t VISION_TOKENS = 2;
 
-template <typename TValue>
-std::vector<TValue> concat(std::vector<TValue> first, const std::vector<TValue>& second) {
-    first.insert(first.end(), second.begin(), second.end());
-    return first;
-}
-
 ov::Tensor make_mask_tensor(const std::vector<bool>& mask) {
     ov::Tensor tensor(ov::element::boolean, {1, mask.size()});
     std::copy(mask.begin(), mask.end(), tensor.data<bool>());
