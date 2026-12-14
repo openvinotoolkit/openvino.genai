@@ -1918,3 +1918,82 @@ TEST(TestBlockManager, PrefixRestoreStalePlanReturnsFalseWithoutRestoring) {
     EXPECT_FALSE(block_manager.restore_cached_blocks(consumer_group, stale_plan));
     EXPECT_FALSE(block_manager.has_block_table(consumer_group->get_running_sequences().at(0)->get_id()));
 }
+
+namespace {
+
+// 12 shared tokens (3 blocks of 4) followed by a 4-token suffix that starts at suffix_start.
+std::vector<int64_t> prompt_with_shared_prefix(int64_t suffix_start) {
+    std::vector<int64_t> tokens(12);
+    std::iota(tokens.begin(), tokens.end(), 0);
+    for (int64_t token = suffix_start; token < suffix_start + 4; ++token) {
+        tokens.push_back(token);
+    }
+    return tokens;
+}
+
+// Schedules the next prompt chunk of the group the way the dynamic split fuse prompt phase does.
+std::map<size_t, std::list<size_t>> schedule_prompt_chunk(ov::genai::BlockManager& block_manager,
+                                                          const ov::genai::SequenceGroup::Ptr& group,
+                                                          size_t num_tokens) {
+    const auto copy_map = block_manager.allocate_tokens(group->get_running_sequences().at(0),
+                                                        group,
+                                                        num_tokens,
+                                                        group->get_prompt_len());
+    group->schedule_tokens(num_tokens);
+    return copy_map;
+}
+
+size_t count_restored_tokens(ov::genai::BlockManager& block_manager,
+                             const std::vector<int64_t>& tokens,
+                             uint64_t request_id) {
+    const auto reader = create_sequence_group(tokens, request_id);
+    block_manager.restore_cached_blocks(reader);
+    const size_t restored = reader->get_num_processed_tokens();
+    const uint64_t seq_id = reader->get_running_sequences().at(0)->get_id();
+    if (block_manager.has_block_table(seq_id)) {
+        block_manager.free_sequence(seq_id);
+    }
+    return restored;
+}
+
+}  // namespace
+
+TEST(TestBlockManager, PrefixCachingRegistersPromptChunkOnlyUpToItsScheduledTokens) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto writer = create_sequence_group(prompt_with_shared_prefix(100), 0);
+
+    // The chunk ends in the middle of the second block, so the next chunk computes its last 2 tokens.
+    schedule_prompt_chunk(block_manager, writer, 6);
+    writer->finish_iteration();
+    EXPECT_EQ(count_restored_tokens(block_manager, prompt_with_shared_prefix(200), 1), 6);
+
+    schedule_prompt_chunk(block_manager, writer, 6);
+    writer->finish_iteration();
+    EXPECT_EQ(count_restored_tokens(block_manager, prompt_with_shared_prefix(200), 2), 12);
+
+    block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
+}
+
+TEST(TestBlockManager, PrefixCachingCopiesPartlyComputedBlockSharedWithRunningWriter) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto writer = create_sequence_group(prompt_with_shared_prefix(100), 0);
+    const uint64_t writer_seq_id = writer->get_running_sequences().at(0)->get_id();
+    schedule_prompt_chunk(block_manager, writer, 6);
+    writer->finish_iteration();
+
+    const auto reader = create_sequence_group(prompt_with_shared_prefix(200), 1);
+    block_manager.restore_cached_blocks(reader);
+    ASSERT_EQ(reader->get_num_processed_tokens(), 6);
+    const uint64_t reader_seq_id = reader->get_running_sequences().at(0)->get_id();
+    const int shared_block_idx = block_manager.get_block_table(writer_seq_id, 0).at(1)->get_index();
+    ASSERT_EQ(block_manager.get_block_table(reader_seq_id, 0).at(1)->get_index(), shared_block_idx);
+
+    // The writer's next chunk writes into the shared block, so the writer gets its own copy of it.
+    const auto copy_map = schedule_prompt_chunk(block_manager, writer, 6);
+    ASSERT_EQ(copy_map.count(shared_block_idx), 1);
+    EXPECT_NE(block_manager.get_block_table(writer_seq_id, 0).at(1)->get_index(), shared_block_idx);
+    EXPECT_EQ(block_manager.get_block_table(reader_seq_id, 0).at(1)->get_index(), shared_block_idx);
+
+    block_manager.free_sequence(writer_seq_id);
+    block_manager.free_sequence(reader_seq_id);
+}

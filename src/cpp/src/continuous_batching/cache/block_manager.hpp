@@ -2084,6 +2084,7 @@ public:
                                                         size_t num_tokens,
                                                         size_t prompt_size = 0) {
         std::map<size_t, std::list<size_t>> copy_blocks_map;
+        const size_t scheduled_context_len = seq_group->get_context_len() + num_tokens;
         if (m_fixed_blocks_per_sequence > 0) {
             auto seq_id = sequence->get_id();
             size_t current_blocks = 0;
@@ -2094,7 +2095,7 @@ public:
                                        ? m_fixed_blocks_per_sequence - current_blocks
                                        : 0;
             if (blocks_needed > 0) {
-                allocate(sequence, blocks_needed, prompt_size);
+                allocate(sequence, blocks_needed, prompt_size, scheduled_context_len);
             }
             return copy_blocks_map;
         }
@@ -2107,7 +2108,7 @@ public:
                                       copy_blocks_map);
         }
         if (num_blocks > 0) {
-            allocate(sequence, num_blocks, prompt_size);
+            allocate(sequence, num_blocks, prompt_size, scheduled_context_len);
         }
         return copy_blocks_map;
     }
@@ -2590,7 +2591,8 @@ public:
 
             if (num_required_blocks > num_physical_blocks) {
                 OPENVINO_ASSERT(can_allocate_blocks(num_required_blocks - num_physical_blocks));
-                allocate(sequence, num_required_blocks - num_physical_blocks, seq_group->get_prompt_len(), private_new_blocks);
+                allocate(sequence, num_required_blocks - num_physical_blocks, seq_group->get_prompt_len(),
+                         seq_group->get_context_len(), private_new_blocks);
             } else {
                 OPENVINO_ASSERT(num_required_blocks == num_physical_blocks, "A number of physical and logic blocks must be the same in this code path");
 
@@ -3295,8 +3297,13 @@ private:
         return allocation_result.blocks;
     }
 
-    void allocate(ov::genai::Sequence::Ptr sequence, size_t num_blocks, size_t prompt_size = 0,
-                  bool private_new_blocks = false) {
+    /**
+     * @param scheduled_context_len Number of the sequence's tokens computed once the scheduled forward pass runs.
+     * New blocks are registered in the prefix cache under the identity of these tokens only, so a block where a
+     * prompt chunk ends is not restorable for tokens that a later chunk computes.
+     */
+    void allocate(ov::genai::Sequence::Ptr sequence, size_t num_blocks, size_t prompt_size,
+                  size_t scheduled_context_len, bool private_new_blocks = false) {
         OPENVINO_ASSERT(num_blocks > 0 && can_allocate_blocks(num_blocks));
 
         auto sequence_id = sequence->get_id();
@@ -3305,7 +3312,7 @@ private:
         }
 
         auto& block_table = m_block_table[sequence_id][0];
-        auto content_length = sequence->get_generated_len() + prompt_size;
+        const size_t content_length = std::min(sequence->get_generated_len() + prompt_size, scheduled_context_len);
         const size_t logical_start = get_block_table_logical_start_unlocked(sequence_id);
         size_t allocated_blocks = block_table.size();
         size_t num_hashed_tokens = (logical_start + allocated_blocks) * m_block_size;

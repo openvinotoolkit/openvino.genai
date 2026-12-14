@@ -879,6 +879,68 @@ def test_hybrid_cached_prefix_with_new_input(llm_model: OVConvertedModelSchema):
         assert len(result.tokens[0]) == 16
 
 
+def _generate_with_late_prefix_reuse(models_path: Path, backend: str, with_concurrent_requests: bool) -> list[int]:
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.max_num_batched_tokens = 256
+    scheduler_config.num_kv_blocks = 52
+    properties = {}
+    config = GenerationConfig(max_new_tokens=16, ignore_eos=True, do_sample=False, apply_chat_template=False)
+    if backend == "prompt_lookup":
+        properties["prompt_lookup"] = True
+        config.max_ngram_size = 3
+        config.num_assistant_tokens = 3
+    elif backend == "speculative_decoding":
+        properties["draft_model"] = draft_model(models_path)
+        config.num_assistant_tokens = 3
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU", properties=properties)
+
+    prefix = "You are the operations assistant of a hosting provider. Follow these rules in every answer. " + "".join(
+        f"Rule {rule}: be concise and factual, never invent account data, prices or dates, "
+        "and list concrete next steps the customer can take. "
+        for rule in range(1, 13)
+    )
+
+    def document(name: str) -> str:
+        return f"\nSummarize the following incident report {name}.\n" + "".join(
+            f"- 2026-11-{10 + line % 18} {name} event {line}: error rate {3 * line % 40} percent "
+            f"on node {7 * line % 64}.\n"
+            for line in range(8)
+        )
+
+    # Handles must stay alive: dropping one stops its request.
+    handles = []
+    if with_concurrent_requests:
+        handles = [
+            pipe.add_request(0, prefix + document("A"), config),
+            pipe.add_request(1, prefix + document("B"), config),
+        ]
+    # Three steps of 256 tokens prefill A and part of B, so B's blocks of the shared prefix are allocated
+    # and registered in the prefix cache but only partly computed when the late request arrives.
+    late_request_step = 3 if with_concurrent_requests else 0
+    late = None
+    tokens = []
+    step = 0
+    while late is None or pipe.has_non_finished_requests():
+        if step == late_request_step:
+            late = pipe.add_request(2, prefix + "\nWhat should I check first when requests time out?", config)
+        pipe.step()
+        step += 1
+        while late is not None and late.can_read():
+            for output in late.read().values():
+                tokens.extend(output.generated_ids)
+    assert all(handle.get_status() == GenerationStatus.FINISHED for handle in handles)
+    return tokens
+
+
+@pytest.mark.parametrize("backend", ["continuous_batching", "prompt_lookup", "speculative_decoding"])
+def test_prefix_caching_restores_only_computed_blocks(model_tinyllama_1_1b_chat: OVConvertedModelSchema, backend: str):
+    alone = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, backend, False)
+    shared = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, backend, True)
+    # Chunking can flip a near-tie token late in the answer; restoring an uncomputed block breaks the first ones.
+    assert shared[:4] == alone[:4]
+
+
 def test_dynamic_split_fuse_doesnt_affect_generated_text():
     model_id : str = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
     pipeline_type = PipelineType.PROMPT_LOOKUP_DECODING
