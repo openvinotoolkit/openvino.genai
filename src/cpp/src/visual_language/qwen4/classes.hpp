@@ -44,6 +44,14 @@ public:
     std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
     get_ngram_embeddings_callback() override;
 
+    bool has_ngram_embeddings() const override {
+        return m_has_ngram_embeddings;
+    }
+
+    void set_lazy_ngram_embeddings(bool enabled) override {
+        m_lazy_ngram_embeddings = enabled;
+    }
+
     std::pair<ov::Tensor, std::optional<int64_t>> get_position_ids(
         size_t inputs_embeds_size,
         size_t history_size
@@ -78,8 +86,11 @@ private:
     std::unordered_map<std::string, ov::Tensor> m_lm_extra_inputs;
 
     bool m_has_ngram_embeddings = false;
+    bool m_lazy_ngram_embeddings = false;
     std::unique_ptr<CircularBufferQueue<ov::InferRequest>> m_ngram_embeddings_ireq_queue = nullptr;
     size_t m_ngram_context_length = 0;
+    size_t m_ngram_num_layers = 0;
+    size_t m_ngram_embed_dim = 0;
 
     void init_ngram_embeddings_model(
         const std::shared_ptr<ov::Model>& model,

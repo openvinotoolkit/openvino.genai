@@ -36,8 +36,12 @@ ov::Tensor create_draft_input_embeds(const ov::Tensor& input_embeds) {
                     "MTP draft input embeds expect shape [1, seq_len>1, hidden_size], got ", shape);
 
     auto [start_coord, end_coord] = ov::genai::utils::make_roi(shape, 1, 1, shape[1]);
+    ov::Tensor roi(input_embeds, start_coord, end_coord);
+    if (roi.is_continuous()) {
+        return roi;
+    }
     ov::Tensor shifted(input_embeds.get_element_type(), {shape[0], shape[1] - 1, shape[2]});
-    ov::Tensor(input_embeds, start_coord, end_coord).copy_to(shifted);
+    roi.copy_to(shifted);
     return shifted;
 }
 
@@ -74,6 +78,7 @@ ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(const ov::genai::Mo
     const Tokenizer& draft_model_tokenizer = draft_model_desc.tokenizer;
     m_tokenizer = main_model_tokenizer;
     m_inputs_embedder = inputs_embedder;
+    m_inputs_embedder->set_lazy_ngram_embeddings(true);
     m_model_input_type = ModelInputType::EMBEDDINGS;
     m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
 
