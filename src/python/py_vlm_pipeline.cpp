@@ -835,10 +835,9 @@ An input image without explicit slicing metadata counts as one slice.)")
         py::arg("device"), "device on which inference will be done",
         R"(
             VLMPipeline class constructor.
-            models_path (os.PathLike): Path to the model source.
+            models_path (os.PathLike): Path to the folder with exported model files.
             device (str): Device to run the model on (e.g., CPU, GPU). Default is 'CPU'.
-            kwargs: Device properties and pipeline options.
-            For GGUF VLM loading, see the GGUF guide for the language model and required `mmproj_path`.
+            kwargs: Device properties
         )")
 
         .def(py::init([](

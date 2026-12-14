@@ -275,12 +275,12 @@ public:
 /// response or run a chat given a prompt and an image.
 class OPENVINO_GENAI_EXPORTS VLMPipeline : public VLMPipelineBase {
 public:
-    /// @brief Construct a pipeline from a model source.
-    /// @param models_path A folder containing tokenizer and model IRs, or a language GGUF file.
+    /// @brief Construct a pipeline from a folder containing tokenizer
+    /// and model IRs.
+    /// @param models_path A folder to read tokenizer and model IRs.
     /// @param device Inference device. A tokenizer is always compiled
     /// for CPU.
-    /// @param properties Pipeline properties. For GGUF input, include `mmproj_path` with the matching
-    /// projector GGUF; see `ov::genai::mmproj_path`.
+    /// @param properties A config to pass to ov::Core::compile_model().
     VLMPipeline(
         const std::filesystem::path& models_path,
         const std::string& device,
@@ -305,12 +305,12 @@ public:
         const ov::genai::GenerationConfig& generation_config = {}
     );
 
-    /// @brief Construct a pipeline from a model source. Accepts an arbitrary list of optional properties.
-    /// @param models_path A folder containing tokenizer and model IRs, or a language GGUF file.
+    /// @brief Construct a pipeline from a folder containing tokenizer
+    /// and model IRs. Accepts arbitrary list of optional properties.
+    /// @param models_path A folder to read tokenizer and model IRs.
     /// @param device Inference device. A tokenizer is always compiled
     /// for CPU.
-    /// @param properties Pipeline properties. For GGUF input, include `mmproj_path` with the matching
-    /// projector GGUF; see `ov::genai::mmproj_path`.
+    /// @param properties A config to pass to ov::Core::compile_model().
     template <typename... Properties, typename std::enable_if<ov::util::StringAny<Properties...>::value, bool>::type = true>
     VLMPipeline(
         const std::filesystem::path& models_path,
