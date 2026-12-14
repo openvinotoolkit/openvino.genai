@@ -2810,7 +2810,7 @@ OPTIMUM_VS_GENAI_MODEL_EXPECTED_FAIL_CASES = {
     # qwen3.5 cases that use 70x70 video (both CPP and GRAPH preprocessing)
     "*tiny-random-qwen3.5/*/video-70x70": "CVS-180070",
     # Qwen3.8-Flash-Next image cases
-    "*tiny-random-qwen38-flash-next/*/image-100x77": "CVS-180070",
+    "*tiny-random-qwen38-flash-next/*/GRAPH/image-100x77": "CVS-180070",
     "*tiny-random-qwen38-flash-next/*/image-350x350": "CVS-180070",
     # Qwen3.8-Flash-Next video cases
     "*tiny-random-qwen38-flash-next/*/video-*": "CVS-180070",
@@ -3404,9 +3404,7 @@ def test_cdpruner_continuous_batching_chat_history(
     )
 
 
-# TODO: Enable test when OV ops are merged
-# @pytest.fixture(scope="module", params=[MODEL_QWEN35_MTP, MODEL_QWEN38_FLASH_NEXT])
-@pytest.fixture(scope="module", params=[MODEL_QWEN35_MTP])
+@pytest.fixture(scope="module", params=[MODEL_QWEN35_MTP, MODEL_QWEN38_FLASH_NEXT])
 def mtp_model_path(request) -> Path:
     model_path = Path(_get_ov_model(request.param))
     assert (model_path / "openvino_mtp_model.xml").is_file(), "Qwen3.5/8 export must include the MTP draft model"

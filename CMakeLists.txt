@@ -25,6 +25,10 @@ if(POLICY CMP0169)
     cmake_policy(SET CMP0169 OLD)
 endif()
 
+if(NOT DEFINED CMAKE_CXX_STANDARD)
+    set(CMAKE_CXX_STANDARD 20)
+endif()
+
 if(UNIX AND NOT (APPLE OR ANDROID OR CYGWIN))
     set(LINUX ON)
 endif()
