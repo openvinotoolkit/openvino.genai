@@ -57,6 +57,7 @@ class VisualTextEvaluator(TextEvaluator):
         kld_ctx=None,
         kld_chunk=None,
         is_genai=False,
+        output_dir=None,
     ) -> None:
         self.processor = processor
         self.is_image_input = task_type == "visual-text"
@@ -87,6 +88,7 @@ class VisualTextEvaluator(TextEvaluator):
             kld_chunk=kld_chunk,
             metrics_list=effective_metrics_list,
             is_genai=is_genai,
+            output_dir=output_dir,
         )
 
     def score(self, model_or_data, gen_answer_fn=None, output_dir="wwb_target", **kwargs):

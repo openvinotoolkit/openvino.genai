@@ -37,3 +37,14 @@ def test_base_model_without_gt_data_saves_default_gt_data(tmp_path, monkeypatch,
 
     assert "--gt-data was not provided" in caplog.text
     assert pd.read_csv(tmp_path / wwb.DEFAULT_GT_DATA)["answers"].tolist() == ["Hi"]
+
+
+def test_verbose_results_use_kld_when_similarity_is_unavailable(monkeypatch):
+    evaluator = Mock()
+    evaluator.last_cmp = pd.DataFrame({wwb.Metrics.KL_DIVERGENCY.value: [0.25]})
+    print_metrics = Mock()
+    monkeypatch.setattr(wwb, "print_text_results_metrics_list", print_metrics)
+
+    wwb.print_text_results(evaluator)
+
+    print_metrics.assert_called_once_with(evaluator, wwb.Metrics.KL_DIVERGENCY.value)

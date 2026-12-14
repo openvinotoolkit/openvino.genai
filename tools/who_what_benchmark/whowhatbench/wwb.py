@@ -1341,6 +1341,11 @@ def create_evaluator(base_model, args):
     # task = TasksManager.infer_task_from_model(config._name_or_path)
     # TODO: Add logic to auto detect task based on model_id (TaskManager does not work for locally saved models)
     task = args.model_type
+    kld_reference_dir = (
+        os.path.join(os.path.dirname(os.path.abspath(args.gt_data)), "reference")
+        if base_model is not None and args.gt_data and args.metrics == [Metrics.KL_DIVERGENCY.value]
+        else None
+    )
 
     try:
         EvaluatorCLS = EVALUATOR_REGISTRY[task]
@@ -1387,6 +1392,7 @@ def create_evaluator(base_model, args):
                 metrics_list=args.metrics,
                 is_genai=args.genai,
                 is_llamacpp=args.llamacpp,
+                output_dir=kld_reference_dir,
             )
         elif task == "text-agent" or task == "visual-text-agent":
             tokenizer = load_tokenizer(args)
@@ -1498,6 +1504,7 @@ def create_evaluator(base_model, args):
                 kld_ctx=args.kld_ctx,
                 kld_chunk=args.kld_chunk,
                 is_genai=args.genai,
+                output_dir=kld_reference_dir,
             )
         elif task in ("image-to-image", "multi-image-to-image"):
             resolution = None
@@ -1651,6 +1658,12 @@ def create_evaluator(base_model, args):
 
 
 def print_text_results(evaluator):
+    if (
+        "similarity" not in evaluator.last_cmp.columns
+        and Metrics.KL_DIVERGENCY.value in evaluator.last_cmp.columns
+    ):
+        return print_text_results_metrics_list(evaluator, Metrics.KL_DIVERGENCY.value)
+
     metric_of_interest = "similarity"
     worst_examples = evaluator.worst_examples(
         top_k=5, metric=metric_of_interest)

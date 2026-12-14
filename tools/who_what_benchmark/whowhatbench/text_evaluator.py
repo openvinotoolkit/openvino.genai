@@ -109,6 +109,8 @@ class TextEvaluator(BaseEvaluator):
             )
         else:
             self.gt_data = pd.read_csv(gt_data, keep_default_na=False)
+            if Metrics.KL_DIVERGENCY.value in self.metrics_list and self.num_samples is not None:
+                self.gt_data = self.gt_data.iloc[:self.num_samples].copy()
 
         # Take language ground truth if no base model provided
         if self.language is None and "language" in self.gt_data.columns:
