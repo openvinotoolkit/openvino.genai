@@ -18,8 +18,7 @@ import openvino_genai
 
 from .registry import register_evaluator
 from .text2video_evaluator import Text2VideoEvaluator
-from .utils import parquet_generate_tables
-from .inpaint_evaluator import patched_parquet
+from .utils import parquet_generate_tables, patched_parquet
 
 
 def prepare_default_data(num_samples=None):

@@ -292,6 +292,21 @@ ImageSize smart_resize(size_t height, size_t width, size_t factor, size_t min_pi
     return ImageSize{h_bar, w_bar};
 }
 
+std::array<size_t, 3> get_grid_thw(const EncodedImage& encoded_image) {
+    const size_t grid_t = 1;
+    const size_t grid_h = encoded_image.resized_source_size.height;
+    const size_t grid_w = encoded_image.resized_source_size.width;
+    return {grid_t, grid_h, grid_w};
+}
+
+std::array<size_t, 3> get_grid_thw(const EncodedVideo& encoded_video) {
+    const size_t grid_t = encoded_video.frame_num;
+    OPENVINO_ASSERT(grid_t > 0, "Video input must contain at least one frame.");
+    const size_t grid_h = encoded_video.resized_source_size.height;
+    const size_t grid_w = encoded_video.resized_source_size.width;
+    return {grid_t, grid_h, grid_w};
+}
+
 ov::Tensor reshape_image_patches(
     const ov::Tensor& patches,
     const size_t grid_t,
@@ -424,26 +439,13 @@ std::pair<std::vector<ov::Tensor>, std::vector<std::array<size_t, 3>>> reorder_i
     const std::vector<EncodedImage>& encoded_images,
     const std::vector<size_t>& images_sequence
 ) {
-    std::vector<ov::Tensor> image_embeds;
-    std::vector<std::array<size_t, 3>> images_grid_thw;
-
-    image_embeds.reserve(encoded_images.size());
-    images_grid_thw.reserve(encoded_images.size());
-
-    for (const auto& encoded_image : encoded_images) {
-        image_embeds.push_back(encoded_image.resized_source);
-
-        size_t grid_t = 1;
-        size_t grid_h = encoded_image.resized_source_size.height;
-        size_t grid_w = encoded_image.resized_source_size.width;
-        images_grid_thw.push_back({grid_t, grid_h, grid_w});
-    }
-
     std::vector<ov::Tensor> reordered_image_embeds;
     std::vector<std::array<size_t, 3>> reordered_images_grid_thw;
+
     for (size_t new_image_id : images_sequence) {
-        reordered_image_embeds.push_back(image_embeds.at(new_image_id));
-        reordered_images_grid_thw.push_back(images_grid_thw.at(new_image_id));
+        const auto& encoded_image = encoded_images.at(new_image_id);
+        reordered_image_embeds.push_back(encoded_image.resized_source);
+        reordered_images_grid_thw.push_back(qwen2_vl_utils::get_grid_thw(encoded_image));
     }
 
     return {std::move(reordered_image_embeds), std::move(reordered_images_grid_thw)};
@@ -453,22 +455,13 @@ std::pair<std::vector<ov::Tensor>, std::vector<std::array<size_t, 3>>> reorder_v
     const std::vector<EncodedVideo>& videos,
     const std::vector<size_t>& videos_sequence
 ) {
-    std::vector<ov::Tensor> video_embeds;
-    std::vector<std::array<size_t, 3>> videos_grid_thw;
-
-    for (const auto& encoded_video : videos) {
-        video_embeds.push_back(encoded_video.video_features);
-        size_t grid_t = encoded_video.frame_num;
-        size_t grid_h = encoded_video.resized_source_size.height;
-        size_t grid_w = encoded_video.resized_source_size.width;
-        videos_grid_thw.push_back({grid_t, grid_h, grid_w});
-    }
-
     std::vector<ov::Tensor> reordered_video_embeds;
     std::vector<std::array<size_t, 3>> reordered_videos_grid_thw;
+
     for (size_t new_video_id : videos_sequence) {
-        reordered_video_embeds.push_back(video_embeds.at(new_video_id));
-        reordered_videos_grid_thw.push_back(videos_grid_thw.at(new_video_id));
+        const auto& encoded_video = videos.at(new_video_id);
+        reordered_video_embeds.push_back(encoded_video.video_features);
+        reordered_videos_grid_thw.push_back(qwen2_vl_utils::get_grid_thw(encoded_video));
     }
 
     return {reordered_video_embeds, reordered_videos_grid_thw};
@@ -672,34 +665,18 @@ bool check_vision_preprocess_env() {
     return !(env && std::string(env) == "CPP");
 }
 
-VisionEncoderQwen2VL::VisionEncoderQwen2VL(const std::filesystem::path& model_dir,
+VisionEncoderQwen2VL::VisionEncoderQwen2VL(const VLMModelSource& source,
                                            const std::string& device,
                                            const ov::AnyMap properties)
-    : VisionEncoder(model_dir, ConfigOnlyTag{}),
+    : VisionEncoder(source, ConfigOnlyTag{}),
       use_ov_vision_preprocess(check_vision_preprocess_env()) {
-    auto model_org = utils::singleton_core().read_model(model_dir / "openvino_vision_embeddings_model.xml");
+    auto model_org = source.read_model("vision_embeddings");
     m_ireq_queue_vision_encoder = create_vision_encoder_ireq(
         model_org, m_processor_config, device, properties, use_ov_vision_preprocess);
 }
 
-VisionEncoderQwen2VL::VisionEncoderQwen2VL(const ModelsMap& models_map,
-                                           const std::filesystem::path& config_dir_path,
-                                           const std::string& device,
-                                           const ov::AnyMap properties)
-    : VisionEncoder(models_map, config_dir_path, ConfigOnlyTag{}),
-      use_ov_vision_preprocess(check_vision_preprocess_env()) {
-    const auto& [vision_encoder_model, vision_encoder_weights] =
-        utils::get_model_weights_pair(models_map, "vision_embeddings");
-    auto model_org = utils::singleton_core().read_model(vision_encoder_model, vision_encoder_weights);
-    m_ireq_queue_vision_encoder = create_vision_encoder_ireq(
-        model_org, m_processor_config, device, properties, use_ov_vision_preprocess);
-}
-
-VisionEncoderQwen2VL::VisionEncoderQwen2VL(const std::filesystem::path& config_dir, ConfigOnlyTag)
-    : VisionEncoder(config_dir, ConfigOnlyTag{}) {}
-
-VisionEncoderQwen2VL::VisionEncoderQwen2VL(const ModelsMap& models_map, const std::filesystem::path& config_dir, ConfigOnlyTag)
-    : VisionEncoder(models_map, config_dir, ConfigOnlyTag{}) {}
+VisionEncoderQwen2VL::VisionEncoderQwen2VL(const VLMModelSource& source, ConfigOnlyTag)
+    : VisionEncoder(source, ConfigOnlyTag{}) {}
 
 // keep both implementations for comparison and testing, here is the cpp version
 void VisionEncoderQwen2VL::encode_with_imagepreprocess_cpp(const std::vector<ov::Tensor>& images,
@@ -948,51 +925,14 @@ void VisionEncoderQwen2VL::encode_frames_with_config(
     }
 }
 
-InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
-    auto merger_path = model_dir / "openvino_vision_embeddings_merger_model.xml";
-    if (std::filesystem::exists(merger_path)) {
-        auto model = utils::singleton_core().read_model(merger_path);
-        utils::request_vl_sdpa_transformations(model);
-        init_vision_lora(model, device, device_config);
-
-        auto compiled_model = utils::singleton_core().compile_model(
-            model, device, utils::get_model_properties(device_config, "vision_embeddings_merger", device));
-
-        m_with_cu_seqlens_input = utils::check_vl_sdpa_transformations(compiled_model);
-        ov::genai::utils::print_compiled_model_properties(compiled_model,
-            m_with_cu_seqlens_input ? "VLM vision embeddings merger model with VLSDPA optimization ENABLED" :
-            "VLM vision embeddings merger model with VLSDPA optimization DISABLED");
-
-        m_ireq_queue_vision_embeddings_merger = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-            compiled_model.get_property(ov::optimal_number_of_infer_requests),
-            [&compiled_model]() -> ov::InferRequest {
-                return compiled_model.create_infer_request();
-            });
-    }
-
-    encode_vision_placeholder_tokens();
-
-    m_merge_length = std::pow(m_vision_encoder->get_processor_config().merge_size, 2);
-}
-
-InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer, 
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-    if (models_map.count("vision_embeddings_merger")) {
-        auto model = utils::singleton_core().read_model(
-            utils::get_model_weights_pair(models_map, "vision_embeddings_merger").first,
-            utils::get_model_weights_pair(models_map, "vision_embeddings_merger").second);
+InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(const VLMConfig& vlm_config,
+                                             const VLMModelSource& source,
+                                             const Tokenizer& tokenizer,
+                                             const std::string& device,
+                                             const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+    if (source.has_model("vision_embeddings_merger")) {
+        auto model = source.read_model("vision_embeddings_merger");
         utils::request_vl_sdpa_transformations(model);
         init_vision_lora(model, device, device_config);
 
@@ -1038,38 +978,39 @@ size_t InputsEmbedderQwen2VL::calc_vec_tokens_num(const std::vector<std::array<s
     return token_num;
 }
 
+std::string InputsEmbedderQwen2VL::get_expanded_video_tag(const EncodedVideo& encoded_video) const {
+    const auto [grid_t, grid_h, grid_w] = qwen2_vl_utils::get_grid_thw(encoded_video);
+    const size_t num_video_pad_tokens = calc_tokens_num(grid_t, grid_h, grid_w);
+
+    std::string expanded_tag;
+    expanded_tag.reserve(
+        m_vlm_config.vision_start_token.length() +
+        m_vlm_config.video_pad_token.length() * num_video_pad_tokens +
+        m_vlm_config.vision_end_token.length()
+    );
+    expanded_tag.append(m_vlm_config.vision_start_token);
+    for (size_t i = 0; i < num_video_pad_tokens; ++i) {
+        expanded_tag.append(m_vlm_config.video_pad_token);
+    }
+    expanded_tag.append(m_vlm_config.vision_end_token);
+    return expanded_tag;
+}
+
 void InputsEmbedderQwen2VL::expand_video_tags_in_prompt(
     std::string& unified_prompt,
     const std::vector<EncodedVideo>& encoded_videos,
     const std::vector<size_t>& videos_sequence,
     size_t video_base_id
 ) const {
-    std::vector<std::array<size_t, 3>> video_grid_thw_list;
-    video_grid_thw_list.reserve(encoded_videos.size());
-
-    for (const auto& encoded_video : encoded_videos) {
-        const size_t grid_t = encoded_video.frame_num;
-        OPENVINO_ASSERT(grid_t > 0, "Video input must contain at least one frame.");
-        const size_t grid_h = encoded_video.resized_source_size.height;
-        const size_t grid_w = encoded_video.resized_source_size.width;
-        video_grid_thw_list.push_back({grid_t, grid_h, grid_w});
-    }
-
+    size_t search_offset = 0;
     for (size_t video_id : videos_sequence) {
-        const auto [grid_t, grid_h, grid_w] = video_grid_thw_list.at(video_id - video_base_id);
-        const size_t num_video_pad_tokens = calc_tokens_num(grid_t, grid_h, grid_w);
-
-        std::string expanded_tag;
-        expanded_tag.reserve(m_vlm_config.vision_start_token.length() +
-                             m_vlm_config.video_pad_token.length() * num_video_pad_tokens +
-                             m_vlm_config.vision_end_token.length());
-        expanded_tag.append(m_vlm_config.vision_start_token);
-        for (size_t i = 0; i < num_video_pad_tokens; ++i) {
-            expanded_tag.append(m_vlm_config.video_pad_token);
-        }
-        expanded_tag.append(m_vlm_config.vision_end_token);
-
-        unified_prompt.replace(unified_prompt.find(NATIVE_VIDEO_TAG), NATIVE_VIDEO_TAG.length(), expanded_tag);
+        const auto& encoded_video = encoded_videos.at(video_id - video_base_id);
+        const std::string expanded_tag = get_expanded_video_tag(encoded_video);
+        const size_t tag_pos = unified_prompt.find(NATIVE_VIDEO_TAG, search_offset);
+        OPENVINO_ASSERT(tag_pos != std::string::npos,
+            "Missing video placeholder for video ", video_id, " at or after offset ", search_offset);
+        unified_prompt.replace(tag_pos, NATIVE_VIDEO_TAG.length(), expanded_tag);
+        search_offset = tag_pos + expanded_tag.size();
     }
 }
 
@@ -1080,18 +1021,11 @@ NormalizedPrompt InputsEmbedderQwen2VL::normalize_prompt(const std::string& prom
                                                          const std::vector<EncodedVideo>& videos) const {
     // Images
     auto [unified_prompt, images_sequence] = normalize(prompt, NATIVE_TAG, NATIVE_TAG, image_base_id, images.size(), ModalityType::IMAGE);
-    std::vector<std::array<size_t, 3>> images_grid_thw;
-    images_grid_thw.reserve(images.size());
 
-    for (const auto& encoded_image : images) {
-        size_t grid_t = 1;
-        size_t grid_h = encoded_image.resized_source_size.height;
-        size_t grid_w = encoded_image.resized_source_size.width;
-        images_grid_thw.push_back({grid_t, grid_h, grid_w});
-    }
-
+    size_t search_offset = 0;
     for (size_t new_image_id : images_sequence) {
-        auto [grid_t, grid_h, grid_w] = images_grid_thw.at(new_image_id - image_base_id);
+        const auto& encoded_image = images.at(new_image_id - image_base_id);
+        const auto [grid_t, grid_h, grid_w] = qwen2_vl_utils::get_grid_thw(encoded_image);
         const size_t num_image_pad_tokens = calc_tokens_num(grid_t, grid_h, grid_w);
 
         std::string expanded_tag;
@@ -1104,7 +1038,11 @@ NormalizedPrompt InputsEmbedderQwen2VL::normalize_prompt(const std::string& prom
         }
         expanded_tag.append(m_vlm_config.vision_end_token);
 
-        unified_prompt.replace(unified_prompt.find(NATIVE_TAG), NATIVE_TAG.length(), expanded_tag);
+        const size_t tag_pos = unified_prompt.find(NATIVE_TAG, search_offset);
+        OPENVINO_ASSERT(tag_pos != std::string::npos,
+            "Missing image placeholder for image ", new_image_id, " at or after offset ", search_offset);
+        unified_prompt.replace(tag_pos, NATIVE_TAG.length(), expanded_tag);
+        search_offset = tag_pos + expanded_tag.size();
     }
 
     // Video
@@ -1132,20 +1070,13 @@ ov::Tensor InputsEmbedderQwen2VL::get_inputs_embeds(const std::string& unified_p
     std::vector<std::array<size_t, 3>> images_grid_thw;
     images_grid_thw.reserve(images.size());
     for (const auto& encoded_image : images) {
-        size_t grid_t = 1;
-        size_t grid_h = encoded_image.resized_source_size.height;
-        size_t grid_w = encoded_image.resized_source_size.width;
-        images_grid_thw.push_back({grid_t, grid_h, grid_w});
+        images_grid_thw.push_back(qwen2_vl_utils::get_grid_thw(encoded_image));
     }
 
     std::vector<std::array<size_t, 3>> video_grid_thw;
     video_grid_thw.reserve(videos.size());
     for (const auto& encoded_video : videos) {
-        size_t grid_t = encoded_video.frame_num;
-        OPENVINO_ASSERT(grid_t > 0, "Video input must contain at least one frame.");
-        size_t grid_h = encoded_video.resized_source_size.height;
-        size_t grid_w = encoded_video.resized_source_size.width;
-        video_grid_thw.push_back({grid_t, grid_h, grid_w});
+        video_grid_thw.push_back(qwen2_vl_utils::get_grid_thw(encoded_video));
     }
 
     ov::Tensor input_ids = get_encoded_input_ids(unified_prompt, metrics);
