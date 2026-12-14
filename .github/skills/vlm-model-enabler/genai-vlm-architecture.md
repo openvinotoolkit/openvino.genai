@@ -74,6 +74,7 @@ All VLM sources are under `src/cpp/src/visual_language/`:
 | `pipeline.cpp`, `pipeline_base.hpp` | Public `VLMPipeline` and internal `VLMPipelineBase` / `VLMPipelineImpl` |
 | `inputs_embedder.hpp/.cpp` | `InputsEmbedder` (public) and `IInputsEmbedder` (model-specific interface) |
 | `vision_encoder.hpp/.cpp` | `VisionEncoder` base class and factory |
+| `vlm_model_source.hpp/.cpp` | `VLMModelSource` — loads submodels and configs from a model directory or `ModelsMap` |
 | `embeddings_registry.hpp` | `EmbeddingsRegistry` — keeps copied original image/video/audio tensors and caches their encoded embeddings by ID |
 | `vlm_config.hpp` | `VLMConfig` — loaded from `config.json`, includes `VLMModelType` enum |
 | `processor_config.hpp` | `ProcessorConfig` — image preprocessing params |
@@ -103,7 +104,7 @@ public:
     using Ptr = std::shared_ptr<VisionEncoder>;
 
     // Factory — dispatches by VLMModelType
-    static Ptr create(const std::filesystem::path& model_dir,
+    static Ptr create(const VLMModelSource& source,
                       VLMModelType model_type,
                       const std::string& device,
                       const ov::AnyMap properties = {});
@@ -124,6 +125,28 @@ protected:
     VideoProcessorConfig m_video_processor_config;
 };
 ```
+
+### VLMModelSource (vlm_model_source.hpp)
+
+Abstracts where submodels and config files come from. Encoders and embedders receive a `const VLMModelSource&` and stay independent of how the pipeline was created, so a new model needs a single constructor per class.
+
+```cpp
+class VLMModelSource {
+public:
+    virtual bool has_model(const std::string& name) const = 0;
+    virtual std::shared_ptr<ov::Model> read_model(const std::string& name,
+                                                  const ov::AnyMap& read_properties = {}) const = 0;
+    virtual ov::CompiledModel compile_model(const std::string& name,
+                                            const std::string& device,
+                                            const ov::AnyMap& properties) const = 0;
+    virtual const std::filesystem::path& get_config_dir() const = 0;
+};
+```
+
+- `VLMDirectoryModelSource` loads `openvino_<name>_model.xml` from the model directory. `compile_model()` compiles from the file path so `CACHE_DIR` can skip model reading.
+- `VLMModelsMapSource` loads from a `ModelsMap` keyed by `<name>` (LLaVA-NeXT-Video's `vision_resampler` uses the `resampler` key) and reads config files from a separate config directory.
+
+Submodels are addressed by logical name (for example `"vision_embeddings"`, `"text_embeddings"`, `"resampler"`). Use `has_model()` for optional submodels, `compile_model()` when the model is compiled as is, and `read_model()` when the graph must be modified before compilation. Read JSON configs from `get_config_dir()`.
 
 ### EncodedImage (vision_encoder.hpp)
 
@@ -278,7 +301,7 @@ Note: GenAI's Pillow-style bicubic and bilinear resize implementations may diffe
 Expected layout of an exported model directory. Processor config files depend on the exporter version; newer exports use combined `processor_config.json`, while older exports use the fallback files.
 
 ```
-model_dir/
+model_dir/                                   # Read by VLMDirectoryModelSource
 ├── config.json                              # VLMConfig (model_type, tokens, hidden_size)
 ├── generation_config.json                   # GenerationConfig (temperature, top_k, etc.)
 ├── processor_config.json                    # Combined image/video processor config (new exports)
@@ -359,7 +382,7 @@ src/cpp/src/visual_language/new_model/
 ```cpp
 class VisionEncoderNewModel : public VisionEncoder {
 public:
-    VisionEncoderNewModel(const std::filesystem::path& model_dir,
+    VisionEncoderNewModel(const VLMModelSource& source,
                           const std::string& device,
                           const ov::AnyMap properties);
 
@@ -372,6 +395,7 @@ public:
 
 Responsibilities:
 - Image/video preprocessing (resize, normalize, tile/slice, sample frames when applicable)
+- Load submodels through `source` (see **VLMModelSource**); do not build file paths directly
 - Run vision encoder IR model and any model-specific projection/resampler models
 - Pack resulting vision embeddings into `EncodedImage` / `EncodedVideo`
 
@@ -383,7 +407,8 @@ Implement `encode_frames()` only for models with video input support.
 class InputsEmbedderNewModel : public InputsEmbedder::IInputsEmbedder {
 public:
     InputsEmbedderNewModel(const VLMConfig& vlm_config,
-                           const std::filesystem::path& model_dir,
+                           const VLMModelSource& source,
+                           const Tokenizer& tokenizer,
                            const std::string& device,
                            const ov::AnyMap device_config);
 
@@ -439,14 +464,14 @@ Responsibilities:
 In `vision_encoder.cpp` — add to `VisionEncoder::create()`:
 ```cpp
 else if (model_type == VLMModelType::NEW_MODEL) {
-    return std::make_shared<VisionEncoderNewModel>(model_dir, device, properties);
+    return std::make_shared<VisionEncoderNewModel>(source, device, properties);
 }
 ```
 
-In `inputs_embedder.cpp` — add to the `InputsEmbedder` constructor:
+In `inputs_embedder.cpp` — add to the `InputsEmbedder(const VLMModelSource&, ...)` constructor:
 ```cpp
 else if (vlm_config.model_type == VLMModelType::NEW_MODEL) {
-    m_impl = std::make_shared<InputsEmbedderNewModel>(vlm_config, model_dir, device, device_config);
+    m_impl = std::make_shared<InputsEmbedderNewModel>(vlm_config, source, tokenizer, device, device_config);
 }
 ```
 
@@ -472,6 +497,7 @@ To discover the current set, inspect:
 | Pattern | Where | Purpose |
 |---------|-------|---------|
 | **Factory** | `VisionEncoder::create()`, `InputsEmbedder` ctor | Dispatch to model-specific implementations by `VLMModelType` |
+| **Model source** | `VLMModelSource` | One encoder/embedder constructor serves both directory and `ModelsMap` loading |
 | **Pimpl** | `VLMPipeline` → `VLMPipelineBase` → `VLMPipelineImpl` | Hide implementation from public API |
 | **Strategy** | `IInputsEmbedder` subclasses | Each model implements its own embedding merge strategy |
 | **Adapter** | `VLMContinuousBatchingAdapter` | Adapts VLM single-request API to batch `ContinuousBatchingPipeline` |

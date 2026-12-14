@@ -9,50 +9,46 @@
 
 namespace ov::genai {
 
-InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3_5(vlm_config, model_dir, tokenizer, device, device_config) {
-    const std::filesystem::path ngram_embeddings_model_path = model_dir / "openvino_ngram_embeddings_model.xml";
+namespace {
 
-    m_has_ngram_embeddings = std::filesystem::exists(ngram_embeddings_model_path);
-
-    if (!m_has_ngram_embeddings) {
-        return;
+std::string patch_qwen4_chat_template(const std::string& chat_template) {
+    const std::string pending_sort = "{%- set order.pending = order.pending | sort(attribute='position') -%}";
+    const std::string replacement =
+        "{%- set order.sorted_pending = [] -%}"
+        "{%- for call_id in order.call_ids -%}"
+        "{%-     set position = loop.index0 -%}"
+        "{%-     for item in order.pending -%}"
+        "{%-         if item.position == position -%}"
+        "{%-             set order.sorted_pending = order.sorted_pending + [item] -%}"
+        "{%-         endif -%}"
+        "{%-     endfor -%}"
+        "{%- endfor -%}"
+        "{%- set order.pending = order.sorted_pending -%}";
+    std::string patched = utils::patch_chat_template_undefined_tests(chat_template);
+    size_t position = 0;
+    while ((position = patched.find(pending_sort, position)) != std::string::npos) {
+        patched.replace(position, pending_sort.size(), replacement);
+        position += replacement.size();
     }
-
-    init_ngram_embeddings_model(
-        utils::singleton_core().read_model(ngram_embeddings_model_path),
-        device,
-        device_config
-    );
+    return patched;
 }
 
-InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3_5(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-    auto ngram_embeddings_it = models_map.find("ngram_embeddings");
+}  // namespace
 
-    m_has_ngram_embeddings =  ngram_embeddings_it != models_map.end();
-    
+InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(const VLMConfig& vlm_config,
+                                                 const VLMModelSource& source,
+                                                 const Tokenizer& tokenizer,
+                                                 const std::string& device,
+                                                 const ov::AnyMap device_config)
+    : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config) {
+    set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
+    m_has_ngram_embeddings = source.has_model("ngram_embeddings");
+
     if (!m_has_ngram_embeddings) {
         return;
     }
 
-    const auto& [model_str, weights] = ngram_embeddings_it->second;
-    init_ngram_embeddings_model(
-        utils::singleton_core().read_model(model_str, weights),
-        device,
-        device_config
-    );
+    init_ngram_embeddings_model(source.read_model("ngram_embeddings"), device, device_config);
 }
 
 void InputsEmbedderQwen4_Exp::init_ngram_embeddings_model(
