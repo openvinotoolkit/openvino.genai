@@ -6,11 +6,11 @@ sidebar_position: 10
 
 `GenerationConfig` has three parameters that return log-probabilities. They are independent and can be set together.
 
-| Parameter           | What is returned for each generated token                         | Result field          |
-| ------------------- | ----------------------------------------------------------------- | --------------------- |
-| `logprobs`          | The log-probability of the generated token                        | `generated_log_probs` |
+| Parameter           | What is returned for each generated token                          | Result field          |
+| ------------------- | ------------------------------------------------------------------ | --------------------- |
+| `logprobs`          | The log-probability of the generated token                         | `generated_log_probs` |
 | `top_logprobs`      | The given number of most likely tokens and their log-probabilities | `top_logprobs`        |
-| `logprob_token_ids` | The log-probabilities of the given token ids                      | `token_id_logprobs`   |
+| `logprob_token_ids` | The log-probabilities of the given token ids                       | `token_id_logprobs`   |
 
 `top_logprobs` and `logprob_token_ids` values are computed from the model output over the whole vocabulary, before penalties, temperature, `top_k`, `top_p` and structured output constraints are applied. `exp(logprob)` is therefore the probability the model itself gives to the token, including tokens that sampling would filter out.
 
@@ -33,8 +33,6 @@ Both fields have one entry per generated token:
 
 :::info
 `top_logprobs` and `logprob_token_ids` are supported with greedy and multinomial decoding. They are not supported with `echo`, beam search, speculative decoding and prompt lookup decoding.
-
-The whole vocabulary takes `vocabulary size * 4` bytes for every generated token.
 :::
 
 ## Examples
