@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "continuous_batching/cache/block_manager.hpp"
 #include "continuous_batching/cache/prefix_offload_hooks.hpp"
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/kv_cache_store.hpp"
