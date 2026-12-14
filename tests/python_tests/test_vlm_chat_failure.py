@@ -13,6 +13,8 @@ from test_vlm_pipeline import _get_ov_model, cat_image, cat_tensor  # noqa: F401
 MODEL_IDS = ["optimum-intel-internal-testing/tiny-random-minicpmv47"]
 FIRST_PROMPT = "Describe the image."
 SECOND_PROMPT = "What is in the corner?"
+# Chat image ids are global: the image of the second turn has id 1.
+REPEATED_TAG_PROMPT = "Compare <ov_genai_image_1> with <ov_genai_image_1>."
 
 pytestmark = [pytest.mark.vlm]
 
@@ -36,6 +38,11 @@ class FailingStreamer(StreamerBase):
 @pytest.fixture(scope="module", params=MODEL_IDS)
 def pipe(request: pytest.FixtureRequest) -> VLMPipeline:
     return VLMPipeline(_get_ov_model(request.param), "CPU", ATTENTION_BACKEND="SDPA")
+
+
+@pytest.fixture(scope="module", params=MODEL_IDS)
+def pa_pipe(request: pytest.FixtureRequest) -> VLMPipeline:
+    return VLMPipeline(_get_ov_model(request.param), "CPU", ATTENTION_BACKEND="PA")
 
 
 @pytest.fixture(scope="module")
@@ -73,3 +80,22 @@ def test_retry_after_streamer_failure_matches_fresh_chat(
         pipe.finish_chat()
 
     assert retried == expected_second_answer
+
+
+def test_pa_retry_after_streamer_failure_with_repeated_image_tag(
+    pa_pipe: VLMPipeline, config: GenerationConfig, cat_tensor: openvino.Tensor
+) -> None:
+    def chat(fail_first: bool) -> str:
+        pa_pipe.start_chat()
+        try:
+            pa_pipe.generate(FIRST_PROMPT, images=[cat_tensor], generation_config=config)
+            if fail_first:
+                with pytest.raises(RuntimeError, match="streamer failed"):
+                    pa_pipe.generate(
+                        REPEATED_TAG_PROMPT, images=[cat_tensor], generation_config=config, streamer=FailingStreamer(1)
+                    )
+            return pa_pipe.generate(REPEATED_TAG_PROMPT, images=[cat_tensor], generation_config=config).texts[0]
+        finally:
+            pa_pipe.finish_chat()
+
+    assert chat(fail_first=True) == chat(fail_first=False)
