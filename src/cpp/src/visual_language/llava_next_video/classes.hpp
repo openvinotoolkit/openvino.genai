@@ -24,7 +24,7 @@ public:
     }
 
     CircularBufferQueueElementGuard<ov::InferRequest> get_vision_encoder() {
-        return m_ireq_queue_vision_encoder.get();
+        return get_vision_encoder_queue();
     }
 
     CircularBufferQueueElementGuard<ov::InferRequest> get_vision_resampler() {

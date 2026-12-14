@@ -358,17 +358,44 @@ InputsEmbedderQwen3VL::InputsEmbedderQwen3VL(const VLMConfig& vlm_config,
                                              const ov::AnyMap device_config)
     : InputsEmbedderQwen2VL(vlm_config, source, tokenizer, device, device_config),
       m_use_patched_pos_model(!is_cpp_pos_embeds_fallback_requested()) {
+    auto pos_properties = utils::get_model_properties(device_config, "vision_embeddings_pos", device);
+    if (auto persistent = source.clone_if_persistent(); persistent && source.has_model("vision_embeddings_pos")) {
+        m_deferred_pos_source = std::move(persistent);
+        m_vision_pos_device = device;
+        m_vision_pos_properties = std::move(pos_properties);
+    } else {
+        compile_vision_pos(source, device, pos_properties);
+    }
+}
+
+void InputsEmbedderQwen3VL::compile_vision_pos(const VLMModelSource& source,
+                                               const std::string& device,
+                                               const ov::AnyMap& pos_properties) {
     auto pos_model = source.read_model("vision_embeddings_pos");
     if (m_use_patched_pos_model) {
         pos_model = patch_weighted_sum_into_pos_model(pos_model);
     }
-    auto pos_compiled = utils::singleton_core().compile_model(
-        pos_model, device, utils::get_model_properties(device_config, "vision_embeddings_pos", device));
+    auto pos_compiled = utils::singleton_core().compile_model(pos_model, device, pos_properties);
     m_ireq_queue_vision_embeddings_pos = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         pos_compiled.get_property(ov::optimal_number_of_infer_requests),
         [&pos_compiled]() -> ov::InferRequest {
             return pos_compiled.create_infer_request();
         });
+}
+
+CircularBufferQueue<ov::InferRequest>* InputsEmbedderQwen3VL::get_vision_pos_queue() {
+    std::lock_guard<std::mutex> lock(m_vision_pos_mutex);
+    if (!m_ireq_queue_vision_embeddings_pos && m_deferred_pos_source) {
+        compile_vision_pos(*m_deferred_pos_source, m_vision_pos_device, m_vision_pos_properties);
+        m_deferred_pos_source.reset();
+        m_vision_pos_properties.clear();
+    }
+    return m_ireq_queue_vision_embeddings_pos.get();
+}
+
+bool InputsEmbedderQwen3VL::is_vision_pos_compiled() const {
+    std::lock_guard<std::mutex> lock(m_vision_pos_mutex);
+    return m_ireq_queue_vision_embeddings_pos != nullptr;
 }
 
 std::vector<ov::genai::EncodedVideo> InputsEmbedderQwen3VL::encode_videos(
@@ -431,7 +458,7 @@ void InputsEmbedderQwen3VL::add_interpolated_pos_embeds(
 
     auto [indices, weights] = get_position_interpolation_indices_and_weights(grids_thw, num_grid_per_side);
 
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(m_ireq_queue_vision_embeddings_pos.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(get_vision_pos_queue());
     ov::InferRequest& vision_embeddings_pos = infer_request_guard.get();
 
     vision_embeddings_pos.set_tensor("input", indices);
@@ -499,7 +526,7 @@ ov::Tensor InputsEmbedderQwen3VL::get_interpolated_pos_embeds(
 
     auto [indices, weights] = get_position_interpolation_indices_and_weights(grids_thw, num_grid_per_side);
 
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(m_ireq_queue_vision_embeddings_pos.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(get_vision_pos_queue());
     ov::InferRequest& vision_embeddings_pos = infer_request_guard.get();
 
     vision_embeddings_pos.set_tensor("input", indices);
@@ -579,7 +606,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen3VL::run_video_image_embeddi
 
     ov::Tensor rotary_pos_emb = get_rotary_pos_emb(combined_grid_thw);
 
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(m_ireq_queue_vision_embeddings_merger.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(get_vision_merger_queue());
     ov::InferRequest& vision_embeddings_merger = infer_request_guard.get();
     apply_vision_adapters(vision_embeddings_merger);
 

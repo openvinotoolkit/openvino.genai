@@ -469,7 +469,7 @@ EncodedImage VisionEncoderMiniCPM::encode_features(const ov::Tensor& frame,
                                                    const ov::AnyMap& config_map,
                                                    ov::Tensor& slices,
                                                    ImageSize& slices_target_size) {
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
     ProcessorConfig config = ProcessorConfig::from_any_map(config_map, m_processor_config);
 
