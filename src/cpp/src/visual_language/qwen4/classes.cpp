@@ -65,6 +65,16 @@ void InputsEmbedderQwen4::init_ngram_embeddings_model(
         ngram_history_input_pshape);
     m_ngram_context_length = static_cast<size_t>(ngram_history_input_pshape[1].get_length());
 
+    const auto& ngram_embeddings_output_pshape = model->output("ngram_embeddings").get_partial_shape();
+    OPENVINO_ASSERT(ngram_embeddings_output_pshape.rank().is_static()
+        && ngram_embeddings_output_pshape.rank().get_length() == 4
+        && ngram_embeddings_output_pshape[2].is_static()
+        && ngram_embeddings_output_pshape[3].is_static(),
+        "Qwen4Exp ngram_embeddings output must have shape [batch, seq, num_layers, embed_dim] with static dims 2 and 3, got ",
+        ngram_embeddings_output_pshape);
+    m_ngram_num_layers = static_cast<size_t>(ngram_embeddings_output_pshape[2].get_length());
+    m_ngram_embed_dim = static_cast<size_t>(ngram_embeddings_output_pshape[3].get_length());
+
     // Exact 64-bit hash function for ngram embeddings is properly calculated only on CPU
     const std::string model_supported_device = "CPU";
     if (device != model_supported_device) {
@@ -173,10 +183,31 @@ ov::Tensor InputsEmbedderQwen4::get_inputs_embeds(
     }
     
     if (m_has_ngram_embeddings) {
-        auto [ngram_embeddings, new_ngram_history] = get_ngram_embeddings(m_last_input_ids, ngram_history);
-        m_lm_extra_inputs["ngram_embeddings"] = std::move(ngram_embeddings);
-        // ngram_history is needed for further ngram embeddings of generated tokens, not actual LM input
-        m_lm_extra_inputs["ngram_history"] = std::move(new_ngram_history);
+        if (m_lazy_ngram_embeddings) {
+            // Defer prompt n-gram table lookup to ModelRunner's scheduled prefill chunks so prefix-cached
+            // tokens are never looked up and full-prompt [1, prompt_len, L, D] buffers are never allocated.
+            const size_t prompt_len = input_shape[1];
+            const int64_t* ids_data = m_last_input_ids.data<const int64_t>();
+            const int64_t* init_hist_data = ngram_history.data<const int64_t>();
+            ov::Tensor new_ngram_history(ov::element::i64, {1, m_ngram_context_length});
+            int64_t* new_hist_data = new_ngram_history.data<int64_t>();
+            for (size_t i = 0; i < m_ngram_context_length; ++i) {
+                const size_t combined_idx = prompt_len + i;
+                new_hist_data[i] = combined_idx < m_ngram_context_length
+                                       ? init_hist_data[combined_idx]
+                                       : ids_data[combined_idx - m_ngram_context_length];
+            }
+            m_lm_extra_inputs["ngram_embeddings"] =
+                ov::Tensor(ov::element::f32, {1, 0, m_ngram_num_layers, m_ngram_embed_dim});
+            m_lm_extra_inputs["ngram_history"] = std::move(new_ngram_history);
+            m_lm_extra_inputs["ngram_prompt_initial_history"] = std::move(ngram_history);
+        } else {
+            auto [ngram_embeddings, new_ngram_history] = get_ngram_embeddings(m_last_input_ids, ngram_history);
+            m_lm_extra_inputs["ngram_embeddings"] = std::move(ngram_embeddings);
+            // ngram_history is needed for further ngram embeddings of generated tokens, not actual LM input
+            m_lm_extra_inputs["ngram_history"] = std::move(new_ngram_history);
+            m_lm_extra_inputs.erase("ngram_prompt_initial_history");
+        }
     }
 
     return inputs_embeds;

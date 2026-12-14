@@ -331,13 +331,46 @@ struct NgramEmbeddingsContext {
 
         if (num_scheduled_prompt_tokens > 0) {
             const ov::Tensor& prompt_ngram_embeddings = sequence_group->get_ngram_embeddings();
-            OPENVINO_ASSERT(prompt_ngram_embeddings, "ngram_embeddings not stored for sequence group in prompt phase");
-            OPENVINO_ASSERT(prompt_ngram_embeddings.get_size() == prompt_len * per_token_size,
-                "stored ngram_embeddings have ", prompt_ngram_embeddings.get_size(), " elements, expected ",
-                prompt_len * per_token_size);
-            std::copy_n(prompt_ngram_embeddings.data<const float>() + num_processed_tokens * per_token_size,
-                        num_scheduled_prompt_tokens * per_token_size,
-                        dst);
+            if (prompt_ngram_embeddings && prompt_ngram_embeddings.get_size() > 0) {
+                OPENVINO_ASSERT(prompt_ngram_embeddings.get_size() == prompt_len * per_token_size,
+                    "stored ngram_embeddings have ", prompt_ngram_embeddings.get_size(), " elements, expected ",
+                    prompt_len * per_token_size);
+                std::copy_n(prompt_ngram_embeddings.data<const float>() + num_processed_tokens * per_token_size,
+                            num_scheduled_prompt_tokens * per_token_size,
+                            dst);
+            } else {
+                // Lazy chunked prompt lookup: only compute the uncached scheduled slice [num_processed_tokens, +num_scheduled_prompt_tokens)
+                const auto& prompt_ids = sequence_group->get_prompt_ids();
+                OPENVINO_ASSERT(prompt_ids.size() == prompt_len,
+                    "Lazy prompt ngram_embeddings requires prompt token IDs of length ", prompt_len,
+                    ", got ", prompt_ids.size());
+
+                ov::Tensor chunk_input_ids(ov::element::i64, {1, num_scheduled_prompt_tokens});
+                std::copy_n(prompt_ids.begin() + num_processed_tokens,
+                            num_scheduled_prompt_tokens,
+                            chunk_input_ids.data<int64_t>());
+
+                const ov::Tensor& initial_ngram_history = sequence_group->get_ngram_prompt_initial_history();
+                OPENVINO_ASSERT(initial_ngram_history && initial_ngram_history.get_size() > 0,
+                    "ngram_prompt_initial_history not stored for sequence group with lazy ngram_embeddings");
+                ov::Tensor chunk_ngram_history(ov::element::i64, {1, initial_ngram_history.get_size()});
+                fill_ngram_history(
+                    initial_ngram_history,
+                    prompt_ids,
+                    num_processed_tokens,
+                    chunk_ngram_history.data<int64_t>()
+                );
+
+                const ov::Tensor chunk_ngram_embeddings = ngram_embeds_callback(chunk_input_ids, chunk_ngram_history);
+                OPENVINO_ASSERT(chunk_ngram_embeddings.get_element_type() == ov::element::f32,
+                    "ngram_embeddings_callback must return a tensor with element type f32");
+                OPENVINO_ASSERT(chunk_ngram_embeddings.get_size() == num_scheduled_prompt_tokens * per_token_size,
+                    "ngram_embeddings_callback returned ", chunk_ngram_embeddings.get_size(), " elements, expected ",
+                    num_scheduled_prompt_tokens * per_token_size);
+                std::copy_n(chunk_ngram_embeddings.data<const float>(),
+                            num_scheduled_prompt_tokens * per_token_size,
+                            dst);
+            }
         }
 
         if (num_generated_tokens > 0) {
