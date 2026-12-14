@@ -143,10 +143,6 @@ std::shared_ptr<ov::Model> create_language_model(
 
 } // namespace
 
-namespace {
-constexpr const char* NGRAM_EMBEDDINGS_MODEL_RT_KEY = "genai_gguf_ngram_embeddings_model";
-}  // namespace
-
 ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model_path,
                                                         const ov::genai::ExtensionList& frontend_extensions,
                                                         bool split_ngram_embeddings) {
@@ -167,19 +163,6 @@ ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model
     ov::frontend::gguf::GenAIAdaptOptions options;
     options.split_ngram_embeddings = split_ngram_embeddings;
     return ov::frontend::gguf::adapt_to_genai(converted_model, options);
-}
-
-bool has_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model) {
-    return model && model->get_rt_info().count(NGRAM_EMBEDDINGS_MODEL_RT_KEY) > 0;
-}
-
-std::shared_ptr<ov::Model> take_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model) {
-    if (!has_gguf_ngram_embeddings_model(model))
-        return nullptr;
-    auto& rt_info = model->get_rt_info();
-    auto ngram = rt_info.at(NGRAM_EMBEDDINGS_MODEL_RT_KEY).as<std::shared_ptr<ov::Model>>();
-    rt_info.erase(NGRAM_EMBEDDINGS_MODEL_RT_KEY);
-    return ngram;
 }
 
 std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
@@ -221,7 +204,7 @@ std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
         model = language->second;
         // The n-gram lookup runs on CPU apart from the language model, keeping its table off the device.
         if (const auto ngram = models.find("text_embeddings_ngram"); ngram != models.end())
-            model->get_rt_info()[NGRAM_EMBEDDINGS_MODEL_RT_KEY] = ngram->second;
+            model->get_rt_info()[ov::genai::gguf_utils::NGRAM_EMBEDDINGS_MODEL_RT_KEY] = ngram->second;
     }
 
     if (enable_save_ov_model) {

@@ -8,7 +8,6 @@
 #include "lora/helper.hpp"
 #include "lm_encoding.hpp"
 #include "logger.hpp"
-#include "gguf_utils/gguf_modeling.hpp"
 #include "openvino/genai/text_streamer.hpp"
 
 #include "utils.hpp"
@@ -56,7 +55,7 @@ StatefulLLMPipeline::StatefulLLMPipeline(
         m_use_full_chat_history = true;
     }
 
-    if (const auto ngram = take_gguf_ngram_embeddings_model(model)) {
+    if (const auto ngram = gguf_utils::take_gguf_ngram_embeddings_model(model)) {
         OPENVINO_ASSERT(!m_is_npu, "GGUF models with n-gram embeddings are not supported on NPU");
         const auto& history = ngram->input("ngram_history").get_partial_shape();
         OPENVINO_ASSERT(history.rank().is_static() && history.size() == 2 && history[1].is_static(),
