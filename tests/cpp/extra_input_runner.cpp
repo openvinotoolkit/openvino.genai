@@ -31,21 +31,10 @@ std::vector<float> token_rows(int64_t token, size_t per_token_size) {
     return values;
 }
 
-std::vector<float> concat(std::vector<float> first, const std::vector<float>& second) {
-    first.insert(first.end(), second.begin(), second.end());
-    return first;
-}
-
 void finish_and_schedule_one(const std::vector<SequenceGroup::Ptr>& groups) {
     for (const auto& group : groups) {
         group->finish_iteration();
         group->schedule_tokens(1);
-    }
-}
-
-void schedule_prompts(const std::vector<SequenceGroup::Ptr>& groups) {
-    for (const auto& group : groups) {
-        group->schedule_tokens(group->get_prompt_len());
     }
 }
 

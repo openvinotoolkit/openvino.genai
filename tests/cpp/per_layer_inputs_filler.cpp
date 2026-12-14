@@ -11,17 +11,6 @@ using namespace extra_input_test;
 
 namespace {
 
-std::vector<float> concat(std::vector<float> first, const std::vector<float>& second) {
-    first.insert(first.end(), second.begin(), second.end());
-    return first;
-}
-
-void schedule_prompts(const std::vector<SequenceGroup::Ptr>& groups) {
-    for (const auto& group : groups) {
-        group->schedule_tokens(group->get_prompt_len());
-    }
-}
-
 void finish_iterations(const std::vector<SequenceGroup::Ptr>& groups) {
     for (const auto& group : groups) {
         group->finish_iteration();
