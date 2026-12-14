@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -14,11 +16,57 @@
 #include <typeinfo>
 #include <vector>
 
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 
 std::shared_ptr<ov::Model> get_dummy_model(ov::Core core, size_t num_layers);
 
 std::shared_ptr<ov::Model> get_dummy_hybrid_model(ov::Core core, size_t kv_num_layers, size_t la_num_layers);
+
+inline ov::Tensor i64_tensor(const std::vector<int64_t>& values, const ov::Shape& shape) {
+    ov::Tensor tensor(ov::element::i64, shape);
+    std::copy(values.begin(), values.end(), tensor.data<int64_t>());
+    return tensor;
+}
+
+inline std::shared_ptr<ov::op::v0::Parameter> add_parameter(ov::ParameterVector& parameters,
+                                                             const std::string& name,
+                                                             const ov::element::Type& type,
+                                                             const ov::PartialShape& shape) {
+    auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
+    parameter->output(0).get_tensor().set_names({name});
+    parameters.push_back(parameter);
+    return parameter;
+}
+
+// Logits [row_tokens.size(), 1, vocab_size] whose row r is one-hot on row_tokens[r].
+inline std::shared_ptr<ov::op::v0::Constant> make_one_hot_logits(const std::vector<int64_t>& row_tokens,
+                                                                 size_t vocab_size) {
+    std::vector<float> rows(row_tokens.size() * vocab_size, 0.0f);
+    for (size_t row = 0; row < row_tokens.size(); ++row) {
+        rows[row * vocab_size + static_cast<size_t>(row_tokens[row])] = 1.0f;
+    }
+    auto logits = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{row_tokens.size(), 1, vocab_size}, rows);
+    logits->output(0).get_tensor().set_names({"logits"});
+    return logits;
+}
+
+// The first input (input_ids or inputs_embeds), then the paged attention inputs every test model takes.
+inline ov::ParameterVector make_paged_attention_parameters(
+    const std::string& input_name = "input_ids",
+    const ov::element::Type& input_type = ov::element::i64,
+    const ov::PartialShape& input_shape = ov::PartialShape::dynamic(1),
+    const ov::PartialShape& position_ids_shape = ov::PartialShape::dynamic(1)) {
+    ov::ParameterVector parameters;
+    add_parameter(parameters, input_name, input_type, input_shape);
+    add_parameter(parameters, "position_ids", ov::element::i64, position_ids_shape);
+    for (const char* name : {"past_lens", "subsequence_begins", "block_indices", "block_indices_begins"}) {
+        add_parameter(parameters, name, ov::element::i32, ov::PartialShape::dynamic(1));
+    }
+    add_parameter(parameters, "max_context_len", ov::element::i32, ov::PartialShape{});
+    return parameters;
+}
 
 // Same exception type and message: failures crossing threads or handles may be copies of the original.
 inline void expect_same_exception(const std::exception_ptr& actual, const std::exception_ptr& expected) {
