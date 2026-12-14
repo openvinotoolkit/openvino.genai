@@ -109,8 +109,8 @@ ov::InferRequest compile_assistant(const AssistantWeights& weights) {
         position,
         ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {weights.position}));
     const auto two = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.f});
-    const auto caches = std::make_shared<ov::op::v1::Add>(sum_all(narrow_key),
-                                                          std::make_shared<ov::op::v1::Multiply>(sum_all(wide_key), two));
+    const auto wide_sum = std::make_shared<ov::op::v1::Multiply>(sum_all(wide_key), two);
+    const auto caches = std::make_shared<ov::op::v1::Add>(sum_all(narrow_key), wide_sum);
     const auto from_caches = std::make_shared<ov::op::v1::Multiply>(
         caches,
         ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {weights.cache}));
@@ -128,9 +128,8 @@ ov::InferRequest compile_assistant(const AssistantWeights& weights) {
         std::make_shared<ov::op::v0::MatMul>(score,
                                              ov::op::v0::Constant::create(ov::element::f32, {1, VOCAB_SIZE}, slopes)),
         ov::op::v0::Constant::create(ov::element::f32, {1, VOCAB_SIZE}, offsets));
-    const auto hidden =
-        std::make_shared<ov::op::v0::MatMul>(score,
-                                             ov::op::v0::Constant::create(ov::element::f32, {1, HIDDEN_SIZE}, {0.25f, 0.f}));
+    const auto hidden_weights = ov::op::v0::Constant::create(ov::element::f32, {1, HIDDEN_SIZE}, {0.25f, 0.f});
+    const auto hidden = std::make_shared<ov::op::v0::MatMul>(score, hidden_weights);
     auto logits_rows = to_rows(logits, VOCAB_SIZE);
     logits_rows.get_tensor().set_names({"logits"});
     auto hidden_rows = to_rows(hidden, HIDDEN_SIZE);
@@ -150,7 +149,10 @@ ov::Tensor filled(const ov::element::Type& type, const ov::Shape& shape, float v
 }
 
 // One main cache layer of two blocks whose key cache sums to key_sum.
-PagedKvLayer make_layer(size_t layer_id, size_t head_size, float key_sum, const ov::element::Type& type = ov::element::f32) {
+PagedKvLayer make_layer(size_t layer_id,
+                        size_t head_size,
+                        float key_sum,
+                        const ov::element::Type& type = ov::element::f32) {
     const ov::Shape shape{2, 1, BLOCK_SIZE, head_size};
     ov::Tensor key_cache = filled(type, shape, 0.f);
     if (type == ov::element::f32) {
@@ -253,7 +255,9 @@ protected:
         return result;
     }
 
-    std::vector<int64_t> propose(SharedKvAssistantHook& hook, const SequenceGroup::Ptr& request, size_t max_candidates) {
+    std::vector<int64_t> propose(SharedKvAssistantHook& hook,
+                                 const SequenceGroup::Ptr& request,
+                                 size_t max_candidates) {
         hook.prepare_proposals({request});
         return hook.propose_candidates(request, request->get_running_sequences().front(), max_candidates).tokens;
     }
