@@ -103,7 +103,7 @@ inline std::optional<std::string> files_stamp(const std::filesystem::path& xml, 
     if (error) {
         return std::nullopt;
     }
-    const auto xml_time = std::filesystem::last_write_time(xml, error).time_since_epoch().count();
+    const auto xml_time = static_cast<int64_t>(std::filesystem::last_write_time(xml, error).time_since_epoch().count());
     if (error) {
         return std::nullopt;
     }
@@ -111,7 +111,7 @@ inline std::optional<std::string> files_stamp(const std::filesystem::path& xml, 
     if (error) {
         return std::nullopt;
     }
-    const auto bin_time = std::filesystem::last_write_time(bin, error).time_since_epoch().count();
+    const auto bin_time = static_cast<int64_t>(std::filesystem::last_write_time(bin, error).time_since_epoch().count());
     if (error) {
         return std::nullopt;
     }
