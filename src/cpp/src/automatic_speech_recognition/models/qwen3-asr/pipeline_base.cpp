@@ -251,6 +251,7 @@ void Qwen3ASRPipelineBase::validate_generation_config(const ASRGenerationConfig&
     config.validate();
 
     OPENVINO_ASSERT(!config.is_beam_search(), "Qwen3-ASR does not support beam search decoding");
+    OPENVINO_ASSERT(!config.return_avg_logprob, "Qwen3-ASR does not support 'return_avg_logprob'");
 
     OPENVINO_ASSERT(!config.word_timestamps || m_forced_aligner,
                     "Qwen3-ASR word timestamps require a forced aligner. Construct ASRPipeline with "
