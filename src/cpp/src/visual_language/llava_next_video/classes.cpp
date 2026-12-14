@@ -249,15 +249,18 @@ VisionEncoderLLaVANextVideo::VisionEncoderLLaVANextVideo(const VLMModelSource& s
       use_ov_vision_preprocess(can_use_ov_vision_preprocess()) {
     if (use_ov_vision_preprocess) {
         // Create integrated preprocessing + vision encoder model for image/video processing
-        auto vision_encoder_model = source.read_model("vision_embeddings");
-        auto model = patch_preprocess_into_vision_encoder_model(vision_encoder_model, m_processor_config);
-        auto compiled_model = utils::singleton_core().compile_model(
-            model, device, utils::get_model_properties(properties, "vision_embeddings", device));
-        // Overwrite vision encoder queue with integrated model
-        m_ireq_queue_vision_encoder = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-            compiled_model.get_property(ov::optimal_number_of_infer_requests),
-            [&compiled_model]() -> ov::InferRequest {
-                return compiled_model.create_infer_request();
+        auto model_properties = utils::get_model_properties(properties, "vision_embeddings", device);
+        init_vision_encoder(
+            source,
+            [this, device, model_properties = std::move(model_properties)](const VLMModelSource& model_source) {
+                auto vision_encoder_model = model_source.read_model("vision_embeddings");
+                auto model = patch_preprocess_into_vision_encoder_model(vision_encoder_model, m_processor_config);
+                auto compiled_model = utils::singleton_core().compile_model(model, device, model_properties);
+                return std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+                    compiled_model.get_property(ov::optimal_number_of_infer_requests),
+                    [&compiled_model]() -> ov::InferRequest {
+                        return compiled_model.create_infer_request();
+                    });
             });
     }
 
@@ -282,7 +285,7 @@ VisionEncoderLLaVANextVideo::VisionEncoderLLaVANextVideo(const VLMModelSource& s
 }
 
 EncodedImage VisionEncoderLLaVANextVideo::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
     CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard_mm_projector(this->m_ireq_queue_multi_modal_projector.get());
     ov::InferRequest& mm_projector = infer_request_guard_mm_projector.get();

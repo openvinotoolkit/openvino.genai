@@ -685,7 +685,7 @@ EncodedImage VisionEncoderPhi4MM::encode(const ov::Tensor& image, const ov::AnyM
 
     ov::Tensor img_features{ov::element::f32, {}};
     {
-        CircularBufferQueueElementGuard<ov::InferRequest> lock{m_ireq_queue_vision_encoder.get()};
+        CircularBufferQueueElementGuard<ov::InferRequest> lock{get_vision_encoder_queue()};
         ov::InferRequest& encoder = lock.get();
         ov::Shape shape = input_image_embeds.get_shape();
         shape.erase(shape.begin());
