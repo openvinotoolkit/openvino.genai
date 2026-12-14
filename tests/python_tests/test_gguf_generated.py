@@ -227,7 +227,8 @@ BACKEND_LIMITATIONS = [
     (
         lambda arch, variant, backend: arch == "qwen4exp" and backend == "PA",
         RuntimeError,
-        "Only the stateful pipeline feeds the split GGUF n-gram lookup",
+        "Only the stateful pipeline feeds the split GGUF n-gram lookup; PA support: "
+        "https://github.com/openvinotoolkit/openvino.genai/pull/5167",
     ),
 ]
 
