@@ -12,6 +12,7 @@
 #include <memory>
 #include <regex>
 
+#include "openvino/runtime/auto/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -499,10 +500,73 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
     if (role_it == model_map.end()) {
         return result;
     }
+    const bool consume_device_key = is_offloaded_embeddings_role(model_role);
     for (const auto& property : role_it->second.as<ov::AnyMap>()) {
+        // The device of an offloaded embeddings role is resolved by get_offloaded_embeddings_device_and_properties()
+        // and is not a plugin property.
+        if (consume_device_key && (property.first == "device" || property.first == "DEVICE")) {
+            continue;
+        }
         result.insert_or_assign(property.first, property.second);
     }
     return result;
+}
+
+bool is_offloaded_embeddings_role(const std::string& model_role) {
+    return model_role == "text_embeddings";
+}
+
+std::pair<std::string, ov::AnyMap> get_offloaded_embeddings_device_and_properties(const ov::AnyMap& properties,
+                                                                                  const std::string& model_role,
+                                                                                  const std::string& default_device) {
+    OPENVINO_ASSERT(is_offloaded_embeddings_role(model_role),
+                    "Model role '", model_role, "' is not an offloaded embeddings role");
+
+    // 1. An explicit MODEL_PROPERTIES[role]["device" / "DEVICE"] wins.
+    std::optional<std::string> explicit_role_device;
+    auto mp_it = properties.find(PER_MODEL_PROPERTIES);
+    if (mp_it != properties.end()) {
+        const auto& model_map = mp_it->second.as<ov::AnyMap>();
+        auto role_it = model_map.find(model_role);
+        if (role_it != model_map.end()) {
+            for (const auto& [key, value] : role_it->second.as<ov::AnyMap>()) {
+                if (key == "device" || key == "DEVICE") {
+                    explicit_role_device = value.as<std::string>();
+                    break;
+                }
+            }
+        }
+    }
+
+    std::string resolved_device = default_device;
+    bool substituted_gpu_to_auto = false;
+    const bool is_direct_gpu_target = default_device == "GPU" || default_device.rfind("GPU.", 0) == 0;
+    if (explicit_role_device.has_value()) {
+        resolved_device = *explicit_role_device;
+    } else if (is_direct_gpu_target) {
+        // 2. Run the embedding lookup on AUTO with CPU priority, so the table stays memory-mapped (mmap)
+        // in OS file cache rather than being copied into GPU memory.
+        resolved_device = "AUTO";
+        substituted_gpu_to_auto = true;
+    }
+
+    ov::AnyMap resolved_props = get_model_properties(properties, model_role, resolved_device);
+    if (substituted_gpu_to_auto) {
+        // insert() keeps user-provided values, e.g. MODEL_PROPERTIES[role]["MULTI_DEVICE_PRIORITIES"].
+        resolved_props.insert(ov::device::priorities("CPU"));
+        resolved_props.insert(ov::intel_auto::enable_startup_fallback(false));
+        // 3. DEVICE_PROPERTIES[AUTO] is already flattened above; forward the rest to AUTO child devices.
+        auto dp_it = properties.find(ov::device::properties.name());
+        if (dp_it != properties.end() && dp_it->second.is<ov::AnyMap>()) {
+            ov::AnyMap child_device_props = dp_it->second.as<ov::AnyMap>();
+            child_device_props.erase("AUTO");
+            if (!child_device_props.empty()) {
+                resolved_props.try_emplace(ov::device::properties.name(), std::move(child_device_props));
+            }
+        }
+    }
+
+    return {std::move(resolved_device), std::move(resolved_props)};
 }
 
 std::pair<ov::AnyMap, bool> extract_gguf_properties(const ov::AnyMap& external_properties) {

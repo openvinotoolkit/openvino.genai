@@ -130,6 +130,9 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     Sampler m_sampler;
     size_t m_max_prompt_len = std::numeric_limits<size_t>::max();
     bool m_is_npu = false;
+    // True if the text embeddings remote tensor can be passed to the language model without a host copy.
+    // False when the text embeddings model runs on another device (e.g. AUTO(CPU) on a GPU pipeline).
+    bool m_embedding_remote_context_compatible = false;
     bool m_has_position_ids = true;
     size_t m_image_id = 0;
     size_t m_video_id = 0;
@@ -162,6 +165,8 @@ private:
     ) {
         m_tokenizer = m_inputs_embedder->get_tokenizer();
         m_embedding = m_inputs_embedder->get_embedding_model();
+        m_embedding_remote_context_compatible =
+            m_embedding && m_embedding->is_remote_context_compatible(m_language.get_compiled_model());
 
         utils::CacheState& cache_state = m_inputs_embedder->get_cache_state();
         cache_state.set_cache_types(utils::get_cache_types(*language_model));
@@ -476,7 +481,8 @@ public:
 
         setup_generation_config(generation_config);
 
-        bool intermediate_remote_tensor = true;
+        // Host tensors are used when the text embeddings and language models do not share a remote context.
+        bool intermediate_remote_tensor = m_embedding_remote_context_compatible;
         if (m_is_npu) {
             validate_inputs_for_npu(images, videos, generation_config);
             intermediate_remote_tensor = false;
@@ -760,7 +766,8 @@ public:
 
         setup_generation_config(generation_config);
 
-        bool intermediate_remote_tensor = true;
+        // Host tensors are used when the text embeddings and language models do not share a remote context.
+        bool intermediate_remote_tensor = m_embedding_remote_context_compatible;
         if (m_is_npu) {
             validate_inputs_for_npu(images, videos, generation_config);
             intermediate_remote_tensor = false;

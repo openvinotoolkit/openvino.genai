@@ -204,6 +204,28 @@ extern const std::string FORWARDED_ADAPTERS_PROPERTY;
 ///         untouched so callers may continue using the meta keys.
 ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string& model_role, const std::string& device = "");
 
+/// @brief Returns true for embedding sub-model roles resolved by get_offloaded_embeddings_device_and_properties().
+///        For these roles get_model_properties() consumes the `device` / `DEVICE` key of
+///        PER_MODEL_PROPERTIES[role] instead of forwarding it to a plugin.
+bool is_offloaded_embeddings_role(const std::string& model_role);
+
+/// @brief Resolve target device and compile properties for an embedding lookup sub-model
+///        (a role accepted by is_offloaded_embeddings_role(), e.g. "text_embeddings").
+///        When @p default_device is a GPU device (`GPU` or `GPU.<N>`), returns `"AUTO"` with
+///        `ov::device::priorities("CPU")` and `ov::intel_auto::enable_startup_fallback(false)`
+///        (matching the NPU sub-model pattern), so the embedding table stays memory-mapped (`mmap`)
+///        in OS file cache instead of being copied into GPU memory.
+///        Can be overridden via `MODEL_PROPERTIES[role]["device"]`
+///        or `MODEL_PROPERTIES[role]["MULTI_DEVICE_PRIORITIES"]`.
+///        Other devices (`CPU`, `AUTO`, `AUTO:GPU`, `MULTI:...`, `NPU`) are kept as is.
+/// @param properties The main properties map. Not modified.
+/// @param model_role Sub-model role. Must be accepted by is_offloaded_embeddings_role().
+/// @param default_device Pipeline device used for the sub-model when no override applies.
+/// @return Resolved device and compile properties.
+std::pair<std::string, ov::AnyMap> get_offloaded_embeddings_device_and_properties(const ov::AnyMap& properties,
+                                                                                  const std::string& model_role,
+                                                                                  const std::string& default_device);
+
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);
 
 std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
