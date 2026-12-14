@@ -516,8 +516,9 @@ public:
             }
         }
 
-        // On a single GPU the hidden_states input of a draft is a device tensor, see _get_hidden_state_input(). A
-        // model split over several devices (HETERO) keeps host tensors.
+        // On a single GPU the hidden-state tensors of speculative decoding are device tensors, see
+        // _get_hidden_state_input() and enable_hidden_state_export_to_device(). A model split over several devices
+        // (HETERO) keeps host tensors.
         const std::vector<std::string> execution_devices = compiled_model.get_property(ov::execution_devices);
         if (execution_devices.size() == 1 && execution_devices[0].find("GPU") != std::string::npos) {
             m_hidden_state_remote_context = compiled_model.get_context();
@@ -535,6 +536,31 @@ public:
     void enable_hidden_state_import(bool on)   { on ? m_hidden_state_flags |= HS_IMPORT   : m_hidden_state_flags &= ~HS_IMPORT; }
     void enable_hidden_state_internal(bool on) { on ? m_hidden_state_flags |= HS_INTERNAL : m_hidden_state_flags &= ~HS_INTERNAL; }
     void enable_unscheduled_hidden_state_preservation(bool on) { m_preserve_unscheduled_hidden_states = on; }
+
+    // Speculative decoding: on GPU the hidden states this runner exports go to a device tensor sized before inference,
+    // so the plugin writes directly into it without copying to the host and the draft reads them on the device.
+    void enable_hidden_state_export_to_device() {
+        if (!m_hidden_state_remote_context) {
+            return;
+        }
+        const ov::Output<const ov::Node> output = m_request.get_compiled_model().output(_hidden_state_output_name());
+        const ov::PartialShape& pshape = output.get_partial_shape();
+        if (pshape.rank().is_dynamic() || pshape.rank().get_length() < 2 || pshape[0].is_static()) {
+            return;
+        }
+        ov::Shape shape{1};
+        for (size_t i = 1; i < static_cast<size_t>(pshape.rank().get_length()); ++i) {
+            if (pshape[i].is_dynamic()) {
+                return;
+            }
+            shape.push_back(pshape[i].get_length());
+        }
+        m_hidden_state_output_shape = std::move(shape);
+        m_hidden_state_output = output;
+    }
+
+    // The context of the runner's device tensors, empty unless it runs on a single GPU.
+    const ov::RemoteContext& get_hidden_state_context() const { return m_hidden_state_remote_context; }
 
     // MTP draft uses rank-1 sequential positions instead of VLM M-RoPE positions.
     void enable_mtp_draft_positions(bool on) { m_mtp_draft_positions = on && !m_has_mrope_position_ids; }
@@ -1134,6 +1160,10 @@ public:
             m_request.set_tensor("score_aggregation_window", score_aggregation_window);
         }
 
+        if (_is_hs_export() && m_hidden_state_output.get_node()) {
+            _ensure_hidden_state_output(total_num_tokens);
+        }
+
         {
             static ManualTimer timer("pure generate inference");
             timer.start();
@@ -1152,14 +1182,7 @@ public:
         _reset_cache_rotation_coefficients();
 
         if (_is_hs_export()) {
-            // Use "hidden_states" output only when the model also exports "intermediate_hidden_states"
-            // (Qwen3-Omni pattern). Otherwise prefer "last_hidden_state" to preserve existing behavior
-            // for speculative decoding and other models.
-            // Use "next_hidden_states" for model which has it, e.g., Qwen4Exp MTP draft use it between draft model iterations.
-            m_hidden_states = (m_has_hidden_states_output && m_has_intermediate_hidden_states_output)
-                ? m_request.get_tensor("hidden_states")
-                : m_has_next_hidden_states_output ? m_request.get_tensor("next_hidden_states")
-                                                  : m_request.get_tensor("last_hidden_state");
+            const ov::Tensor hidden_states = m_request.get_tensor(_hidden_state_output_name());
 
             // Capture intermediate hidden states if available (Qwen3-Omni talker support)
             if (m_has_intermediate_hidden_states_output) {
@@ -1173,7 +1196,7 @@ public:
                 for (size_t seq_idx = 0; seq_idx < running_sequences.size(); ++seq_idx) {
                     Sequence::Ptr sequence = running_sequences[seq_idx];
                     sequence->update_hidden_state(
-                        _get_hidden_state(sequence_group->get_request_id(), sequence->get_grouped_id()),
+                        _get_hidden_state_slice(hidden_states, sequence_group->get_request_id(), sequence->get_grouped_id()),
                         sequence_group->get_num_processed_tokens());
                     if (m_has_intermediate_hidden_states_output) {
                         auto ihs = _get_intermediate_hidden_state(sequence_group->get_request_id(), sequence->get_grouped_id());
@@ -1279,7 +1302,6 @@ public:
     }
 
 private:
-    ov::Tensor m_hidden_states;
     ov::Tensor m_intermediate_hidden_states;
     // Whether model has "hidden_states" vs "last_hidden_state" output name
     bool m_has_hidden_states_output = false;
@@ -1299,10 +1321,14 @@ private:
     bool m_dflash_draft = false;
     size_t m_dflash_candidate_position_offset = 1;
     size_t m_dflash_hidden_state_size = 0;
-    // The kept hidden_states input of a draft and, on GPU, the context its memory comes from.
+    // The kept hidden-state tensors and, on GPU, the context their memory comes from.
     ov::RemoteContext m_hidden_state_remote_context;
     ov::Tensor m_hidden_state_input;
     size_t m_hidden_state_input_cap_rows = 0;
+    ov::Output<const ov::Node> m_hidden_state_output;
+    ov::Shape m_hidden_state_output_shape;
+    ov::Tensor m_hidden_state_output_tensor;
+    size_t m_hidden_state_output_cap_rows = 0;
     // Zero rows copied into the input rows a step reads as zeros, in the input's memory, see _get_zero_rows().
     ov::Tensor m_zero_rows;
 
@@ -1349,6 +1375,19 @@ private:
             m_request.set_tensor("hidden_states", m_hidden_state_input);
         }
         return m_hidden_state_input;
+    }
+
+    // Ensures the hidden-state output device tensor can hold `rows` rows before inference so the GPU plugin writes
+    // directly into it instead of allocating a separate buffer and copying. Reuses the tensor across steps and
+    // reclaims large buffers via _resize_hidden_state_tensor().
+    void _ensure_hidden_state_output(size_t rows) {
+        m_hidden_state_output_shape[0] = std::max<size_t>(rows, 1);
+        if (_resize_hidden_state_tensor(m_hidden_state_output_tensor,
+                                         m_hidden_state_output_cap_rows,
+                                         m_hidden_state_output_shape,
+                                         m_hidden_state_output.get_element_type())) {
+            m_request.set_tensor(m_hidden_state_output, m_hidden_state_output_tensor);
+        }
     }
 
     // Returns at least `rows` zero rows of `hidden_size` to copy into the hidden_states input, whose rows hold what
@@ -1405,6 +1444,16 @@ private:
     bool _is_hs_internal() const { return m_hidden_state_flags & HS_INTERNAL; }
     bool _is_hs_export_only() const {
         return (m_hidden_state_flags & (HS_EXPORT | HS_IMPORT | HS_INTERNAL)) == HS_EXPORT;
+    }
+
+    // The output the exported hidden states come from. "hidden_states" only when the model also exports
+    // "intermediate_hidden_states" (Qwen3-Omni pattern); "next_hidden_states" for a model that has it, e.g. the
+    // Qwen4Exp MTP draft uses it between draft model iterations; otherwise "last_hidden_state".
+    std::string _hidden_state_output_name() const {
+        if (m_has_hidden_states_output && m_has_intermediate_hidden_states_output) {
+            return "hidden_states";
+        }
+        return m_has_next_hidden_states_output ? "next_hidden_states" : "last_hidden_state";
     }
 
     /**
@@ -1527,15 +1576,11 @@ private:
         return ov::Tensor(states_tensor, start_coord, end_coord);
     }
 
-    ov::Tensor _get_hidden_state(uint64_t request_id, uint64_t seq_grouped_id) const {
-        return _get_hidden_state_slice(m_hidden_states, request_id, seq_grouped_id);
-    }
-
     /// @brief A sequence's hidden state is a view of the output of the forward that ran it, and the next inference
     /// writes that output again. A sequence that this forward does not schedule keeps a copy of its rows instead.
     void _preserve_hidden_states_of_unscheduled_sequences(
         const std::vector<SequenceGroup::Ptr>& sequence_groups,
-        const ContinuousBatchingScheduler::Output& scheduler_output) const {
+        const ContinuousBatchingScheduler::Output& scheduler_output) {
         if (!m_preserve_unscheduled_hidden_states || m_sequence_hidden_state_mapping.empty()) {
             return;
         }
@@ -1554,7 +1599,10 @@ private:
                 if (!m_sequence_hidden_state_mapping.count(key) || !view) {
                     continue;
                 }
-                ov::Tensor rows(view.get_element_type(), view.get_shape());
+                // the copy stays in the memory of the view: on the device when the output is a device tensor
+                ov::Tensor rows = view.is<ov::RemoteTensor>() && m_hidden_state_remote_context
+                                      ? m_hidden_state_remote_context.create_tensor(view.get_element_type(), view.get_shape())
+                                      : ov::Tensor(view.get_element_type(), view.get_shape());
                 view.copy_to(rows);
                 sequence->update_hidden_state(rows, sequence->get_hidden_state_first_position());
             }
