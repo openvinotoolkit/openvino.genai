@@ -2836,6 +2836,7 @@ OPTIMUM_VS_GENAI_MODEL_EXPECTED_FAIL_CASES = {
     "*tiny-random-qwen38-flash-next/*/image-350x350": "CVS-180070",
     "*tiny-random-qwen4/*/GRAPH/image-100x77": "CVS-180070",
     "*tiny-random-qwen4/*/image-350x350": "CVS-180070",
+    "*tiny-random-qwen4/PA/*/preresized-image": "CVS-180070",
     "*tiny-random-qwen4-moe/*/image-100x77": "CVS-180070",
     "*tiny-random-qwen4-moe/*/image-350x350": "CVS-180070",
     # Qwen3.8-Flash-Next, Qwen4 video cases
