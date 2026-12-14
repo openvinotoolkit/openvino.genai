@@ -29,7 +29,6 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
@@ -54,12 +53,6 @@ GenerationConfig make_config(size_t max_new_tokens) {
     config.eos_token_id = 0;
     config.stop_token_ids = {0};
     return config;
-}
-
-ov::Tensor token_tensor(const std::vector<int64_t>& tokens, const ov::Shape& shape) {
-    ov::Tensor tensor(ov::element::i64, shape);
-    std::copy(tokens.begin(), tokens.end(), tensor.data<int64_t>());
-    return tensor;
 }
 
 float last_hidden_value(const Sequence::Ptr& sequence) {
@@ -263,7 +256,7 @@ protected:
                              std::shared_ptr<StepRequestPayload> step_payload = nullptr) {
             // A dropped handle stops its request, so the fixture keeps every handle alive.
             return m_handles.emplace_back(_add_request(request_id,
-                                                       token_tensor(prompt, {prompt.size()}),
+                                                       i64_tensor(prompt, {prompt.size()}),
                                                        config,
                                                        std::nullopt,
                                                        std::nullopt,
@@ -344,22 +337,7 @@ protected:
     private:
         // The hidden row of a token is its id, so a test can tell which rows reached a sequence.
         static std::shared_ptr<ov::Model> make_model(FixtureOutputs outputs) {
-            ov::ParameterVector parameters;
-            const auto add_input = [&parameters](const std::string& name,
-                                                 const ov::element::Type& type,
-                                                 const ov::PartialShape& shape) {
-                auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-                parameter->output(0).get_tensor().set_names({name});
-                parameters.push_back(parameter);
-            };
-            add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("max_context_len", ov::element::i32, ov::PartialShape{});
-
+            const auto parameters = make_paged_attention_parameters();
             const auto ids = std::make_shared<ov::op::v0::Convert>(parameters[0], ov::element::f32);
             const auto column = std::make_shared<ov::op::v1::Reshape>(
                 ids, ov::op::v0::Constant::create(ov::element::i64, {3}, {-1, 1, 1}), false);
@@ -470,7 +448,7 @@ TEST_F(CBStepHookAddRequestTest, request_without_payload_gets_no_state) {
 
 TEST_F(CBStepHookAddRequestTest, rejects_prefill_positions_on_token_pipeline) {
     PipelineTestInstance pipeline(hook);
-    hook->prefill_position_ids = token_tensor({0}, {1, 1});
+    hook->prefill_position_ids = i64_tensor({0}, {1, 1});
 
     expect_ov_failure_mentioning(capture_failure([&pipeline, this] {
                                      pipeline.add(0, {1}, make_config(4), payload(1));
@@ -574,7 +552,7 @@ TEST_F(CBStepHookOmniTest, omni_outputs_request_without_intermediate_output_retu
     auto omni_config = make_config(3);
     omni_config.return_omni_outputs = true;
 
-    const auto results = pipeline.generate({token_tensor({1}, {1, 1})}, {omni_config}, std::monostate{});
+    const auto results = pipeline.generate({i64_tensor({1}, {1, 1})}, {omni_config}, std::monostate{});
 
     ASSERT_EQ(results.size(), 1u);
     EXPECT_EQ(results[0].m_status, GenerationStatus::FINISHED);
@@ -641,7 +619,7 @@ TEST_F(CBStepHookOmniTest, omni_streamer_needs_intermediate_output) {
     const auto streamer = std::make_shared<AbandonCountingOmniStreamer>();
 
     expect_ov_failure_mentioning(capture_failure([&pipeline, &streamer] {
-                                     std::ignore = pipeline.generate_with_omni_streamer({token_tensor({1}, {1, 1})},
+                                     std::ignore = pipeline.generate_with_omni_streamer({i64_tensor({1}, {1, 1})},
                                                                                         {make_config(3)},
                                                                                         std::monostate{},
                                                                                         streamer);
@@ -1283,7 +1261,7 @@ INSTANTIATE_TEST_SUITE_P(
                     BadOutcomeCase{"position_ids_without_next_input",
                                    [](FakeStepHook& fake) {
                                        IStepHook::RequestOutcome outcome;
-                                       outcome.position_ids = token_tensor({1}, {1, 1});
+                                       outcome.position_ids = i64_tensor({1}, {1, 1});
                                        fake.outcomes = every_request(outcome);
                                    },
                                    "Position ids need a next input"}),
@@ -1306,7 +1284,7 @@ protected:
 
     static std::vector<EncodedGenerationResult> run_generate(PipelineTestInstance& pipeline,
                                                               const StreamerVariant& streamer) {
-        return pipeline.generate_with_omni_streamer({token_tensor({1}, {1, 1})},
+        return pipeline.generate_with_omni_streamer({i64_tensor({1}, {1, 1})},
                                                     {make_config(3)},
                                                     streamer,
                                                     nullptr,
@@ -1459,7 +1437,7 @@ TEST_F(CBStepHookFailureTest, generate_rejects_payload_count_mismatch) {
     PipelineTestInstance pipeline(hook);
 
     expect_ov_failure_mentioning(capture_failure([&pipeline] {
-                                     pipeline.generate_with_omni_streamer({token_tensor({1}, {1, 1})},
+                                     pipeline.generate_with_omni_streamer({i64_tensor({1}, {1, 1})},
                                                                           {make_config(3)},
                                                                           std::monostate{},
                                                                           nullptr,
@@ -1488,7 +1466,7 @@ std::vector<int64_t> tensor_values(const ov::Tensor& tensor) {
 // The rows of M-RoPE position ids differ, so a test can tell them apart.
 ov::Tensor position_tensor(const std::vector<int64_t>& positions, bool mrope) {
     if (!mrope) {
-        return token_tensor(positions, {1, positions.size()});
+        return i64_tensor(positions, {1, positions.size()});
     }
     std::vector<int64_t> rows;
     for (int64_t row = 0; row < 3; ++row) {
@@ -1496,7 +1474,7 @@ ov::Tensor position_tensor(const std::vector<int64_t>& positions, bool mrope) {
             rows.push_back(position + 100 * row);
         }
     }
-    return token_tensor(rows, {3, 1, positions.size()});
+    return i64_tensor(rows, {3, 1, positions.size()});
 }
 
 }  // namespace
@@ -1551,21 +1529,11 @@ protected:
     private:
         // Hidden size 1: the hidden row of a token is its input embedding, and the logits are LOGITS_ROW.
         static std::shared_ptr<ov::Model> make_model(bool mrope, const std::string& hidden_output_name) {
-            ov::ParameterVector parameters;
-            const auto add_input =
-                [&parameters](const std::string& name, const ov::element::Type& type, const ov::PartialShape& shape) {
-                    auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-                    parameter->output(0).get_tensor().set_names({name});
-                    parameters.push_back(parameter);
-                };
-            add_input("inputs_embeds", ov::element::f32, ov::PartialShape{-1, 1});
-            add_input("position_ids", ov::element::i64, mrope ? ov::PartialShape{3, -1} : ov::PartialShape::dynamic(1));
-            add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("max_context_len", ov::element::i32, ov::PartialShape{});
-
+            const auto parameters =
+                make_paged_attention_parameters("inputs_embeds",
+                                                ov::element::f32,
+                                                ov::PartialShape{-1, 1},
+                                                mrope ? ov::PartialShape{3, -1} : ov::PartialShape::dynamic(1));
             const auto column =
                 std::make_shared<ov::op::v1::Reshape>(parameters[0],
                                                       ov::op::v0::Constant::create(ov::element::i64, {3}, {-1, 1, 1}),
