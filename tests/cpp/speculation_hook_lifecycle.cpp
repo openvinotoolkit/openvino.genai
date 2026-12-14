@@ -300,9 +300,7 @@ protected:
     class BusyInstance : public BareInstance {
     public:
         explicit BusyInstance(bool running) : BareInstance(true) {
-            ov::Tensor input_ids(ov::element::i64, ov::Shape{1});
-            input_ids.data<int64_t>()[0] = 1;
-            const auto request = std::make_shared<SequenceGroup>(0, input_ids, make_config(8));
+            const auto request = std::make_shared<SequenceGroup>(0, i64_tensor({1}, {1}), make_config(8));
             (running ? m_requests : m_awaiting_requests).push_back(request);
         }
     };

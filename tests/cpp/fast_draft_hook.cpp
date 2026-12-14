@@ -4,7 +4,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -32,7 +31,6 @@
 #include "openvino/op/equal.hpp"
 #include "openvino/op/floor_mod.hpp"
 #include "openvino/op/one_hot.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/core.hpp"
@@ -75,9 +73,7 @@ GenerationConfig make_config(size_t num_assistant_tokens = NUM_ASSISTANT_TOKENS,
 }
 
 ov::Tensor prompt_tensor() {
-    ov::Tensor input_ids(ov::element::i64, ov::Shape{PROMPT.size()});
-    std::copy(PROMPT.begin(), PROMPT.end(), input_ids.data<int64_t>());
-    return input_ids;
+    return i64_tensor(PROMPT, {PROMPT.size()});
 }
 
 SchedulerConfig make_scheduler_config() {
@@ -88,44 +84,19 @@ SchedulerConfig make_scheduler_config() {
     return config;
 }
 
-ov::ParameterVector make_model_inputs() {
-    ov::ParameterVector parameters;
-    const auto add_input = [&parameters](const std::string& name,
-                                         const ov::element::Type& type,
-                                         const ov::PartialShape& shape) {
-        auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-        parameter->output(0).get_tensor().set_names({name});
-        parameters.push_back(parameter);
-    };
-    add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-    add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-    add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("max_context_len", ov::element::i32, ov::PartialShape{});
-    return parameters;
-}
-
 // The model ignores its inputs. It has 8 rows, one per batched token, because the sampler slices rows unchecked.
 ov::InferRequest compile_one_hot_model(int64_t token) {
-    const ov::ParameterVector parameters = make_model_inputs();
     constexpr size_t num_rows = 8;
     constexpr size_t vocab_size = 8;
-    std::vector<float> rows(num_rows * vocab_size, 0.0f);
-    for (size_t row = 0; row < num_rows; ++row) {
-        rows[row * vocab_size + static_cast<size_t>(token)] = 1.0f;
-    }
-    const auto logits = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{num_rows, 1, vocab_size}, rows);
-    logits->output(0).get_tensor().set_names({"logits"});
-    const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
+    const auto logits = make_one_hot_logits(std::vector<int64_t>(num_rows, token), vocab_size);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, make_paged_attention_parameters());
     return ov::Core().compile_model(model, "CPU").create_infer_request();
 }
 
 // Row i is one-hot on (position_ids[i] + 1) % POSITION_VOCAB_SIZE, so a draft that drifts off the main positions
 // proposes tokens the main rejects. At wrong_position the row is one-hot on (position + 2) % POSITION_VOCAB_SIZE.
 ov::InferRequest compile_position_model(std::optional<int64_t> wrong_position = std::nullopt) {
-    const ov::ParameterVector parameters = make_model_inputs();
+    const ov::ParameterVector parameters = make_paged_attention_parameters();
     const auto& position_ids = parameters[1];
     const auto vocab = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {POSITION_VOCAB_SIZE});
     const auto shifted = [&](int64_t offset) {
@@ -703,9 +674,9 @@ protected:
     }
 
     GenerationHandle add_prompt(uint64_t request_id, size_t prompt_len) {
-        ov::Tensor input_ids(ov::element::i64, ov::Shape{prompt_len});
-        std::fill_n(input_ids.data<int64_t>(), prompt_len, 1);
-        return strategy->add_request(request_id, input_ids, chunked_config());
+        return strategy->add_request(request_id,
+                                     i64_tensor(std::vector<int64_t>(prompt_len, 1), {prompt_len}),
+                                     chunked_config());
     }
 
     // Token j of a request follows position prompt_len + j - 1, which predicts (prompt_len + j) % vocab.
