@@ -692,23 +692,27 @@ protected:
         return strategy->generate({prompt_tensor()}, {config}, std::monostate{});
     }
 
+    // One window after the first token; the two tokens left after it leave no room for candidates.
+    void expect_main_output_and_one_accepted_window() {
+        GenerationConfig config = utils::get_greedy_config();
+        config.max_new_tokens = MAX_NEW_TOKENS;
+        config.num_assistant_tokens = NUM_ASSISTANT_TOKENS;
+
+        const std::vector<EncodedGenerationResult> results = generate_one(config);
+
+        ASSERT_EQ(results.size(), 1u);
+        EXPECT_EQ(results[0].m_generation_ids,
+                  (std::vector<std::vector<int64_t>>{std::vector<int64_t>(MAX_NEW_TOKENS, MAIN_TOKEN)}));
+        EXPECT_EQ(strategy->perf_metrics().num_draft_tokens, NUM_ASSISTANT_TOKENS);
+        EXPECT_EQ(strategy->perf_metrics().num_accepted_tokens, NUM_ASSISTANT_TOKENS);
+    }
+
     std::shared_ptr<MainInstance> main;
     std::shared_ptr<Strategy> strategy;
 };
 
 TEST_F(TestSharedKvAssistantHookForwarder, generate_matches_main_model_and_accepts_drafts) {
-    GenerationConfig config = utils::get_greedy_config();
-    config.max_new_tokens = MAX_NEW_TOKENS;
-    config.num_assistant_tokens = NUM_ASSISTANT_TOKENS;
-
-    const std::vector<EncodedGenerationResult> results = generate_one(config);
-
-    ASSERT_EQ(results.size(), 1u);
-    EXPECT_EQ(results[0].m_generation_ids,
-              (std::vector<std::vector<int64_t>>{std::vector<int64_t>(MAX_NEW_TOKENS, MAIN_TOKEN)}));
-    // One window after the first token; the two tokens left after it leave no room for candidates.
-    EXPECT_EQ(strategy->perf_metrics().num_draft_tokens, NUM_ASSISTANT_TOKENS);
-    EXPECT_EQ(strategy->perf_metrics().num_accepted_tokens, NUM_ASSISTANT_TOKENS);
+    expect_main_output_and_one_accepted_window();
 }
 
 // Only the hidden row counts: the assistant drafts round(4 * row[0]) and keeps that value through its own hidden
@@ -718,17 +722,8 @@ TEST_F(TestSharedKvAssistantHookForwarder, drafts_from_lm_head_input_row_the_mai
     SharedKvAssistantHook::expose_hidden_state_output(main_model);
     make_strategy(std::make_shared<MainInstance>(ov::Core().compile_model(main_model, "CPU").create_infer_request()),
                   {0.f, 4.f, 0.f, 0.f});
-    GenerationConfig config = utils::get_greedy_config();
-    config.max_new_tokens = MAX_NEW_TOKENS;
-    config.num_assistant_tokens = NUM_ASSISTANT_TOKENS;
 
-    const std::vector<EncodedGenerationResult> results = generate_one(config);
-
-    ASSERT_EQ(results.size(), 1u);
-    EXPECT_EQ(results[0].m_generation_ids,
-              (std::vector<std::vector<int64_t>>{std::vector<int64_t>(MAX_NEW_TOKENS, MAIN_TOKEN)}));
-    EXPECT_EQ(strategy->perf_metrics().num_draft_tokens, NUM_ASSISTANT_TOKENS);
-    EXPECT_EQ(strategy->perf_metrics().num_accepted_tokens, NUM_ASSISTANT_TOKENS);
+    expect_main_output_and_one_accepted_window();
 }
 
 TEST_F(TestSharedKvAssistantHookForwarder, generate_takes_num_assistant_tokens_from_main_config) {
