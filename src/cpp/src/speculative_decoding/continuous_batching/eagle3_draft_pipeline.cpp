@@ -8,7 +8,7 @@
 
 namespace ov::genai {
 
-UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_eagle3_request(
+UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForEagle3DecodingImpl::update_draft_request(
     const SequenceGroup::Ptr& request,
     const GeneratedSequences& candidates) {
     UpdateRequestResult result{0, 0};
@@ -203,10 +203,10 @@ UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculative
     return result;
 }
 
-bool ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::should_pause_eagle3_generation(
+bool ContinuousBatchingPipeline::ContinuousBatchingForEagle3DecodingImpl::should_pause_draft_generation(
     const SequenceGroup::Ptr& request,
     size_t generated_tokens_cnt) const {
-    if (should_pause_fast_draft_generation(request, generated_tokens_cnt)) {
+    if (ContinuousBatchingForSpeculativeDecodingImpl::should_pause_draft_generation(request, generated_tokens_cnt)) {
         return true;
     }
     // During the prompt processing phase, this is a safety measure to prevent `draft model` from

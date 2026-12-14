@@ -6,22 +6,12 @@
 #include <algorithm>
 #include "continuous_batching/pipeline_impl.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
-#include "speculative_decoding/continuous_batching/dflash_candidate_selector.hpp"
 #include "update_request_structs.hpp"
 #include "utils.hpp"
 
 namespace ov::genai {
 
 namespace detail {
-
-// One DFlash draft window, [target hidden-state rows ; seed + mask block], planned by the draft update and read
-// back by the draft multistep after the forward.
-struct DFlashDraftWindow {
-    size_t committed_rows = 0;  // draft KV rows already built; the window starts here
-    size_t context_rows = 0;    // new target hidden-state rows to forward
-    size_t block_rows = 0;      // seed + mask rows; 0 when there is no block
-    size_t candidate_rows = 0;  // block rows sampled as candidates
-};
 
 // Sequence synchronization helpers shared by the per-strategy update_request bodies.
 ov::Tensor select_rows_by_indices(const ov::Tensor& tensor, const std::vector<size_t>& indices);
@@ -67,7 +57,7 @@ public:
                                                  const std::string& device,
                                                  const ov::AnyMap& plugin_config);
 
-    void multistep();
+    virtual void multistep();
 
     void fail_pipeline(std::exception_ptr error) noexcept {
         _fail_pipeline(std::move(error));
@@ -81,8 +71,6 @@ public:
     UpdateRequestResult update_request(uint64_t request_id, const GeneratedSequences& candidates);
     void sync_generated_embeddings();
     bool is_requests_empty();
-
-    size_t get_processed_tokens_per_iteration();
 
     /// @brief Moves the awaiting request back to at most processed_tokens; false when a linear-attention re-restore
     /// ran out of memory.
@@ -98,10 +86,6 @@ public:
 
     bool is_prefix_caching_enabled() const {
         return m_scheduler->get_config().enable_prefix_caching;
-    }
-
-    bool has_linear_attention_cache() const {
-        return m_scheduler->has_linear_attention_cache();
     }
 
     bool has_mrope_position_ids() const {
@@ -194,31 +178,17 @@ protected:
     bool _can_publish_kv_only_completed_blocks() const override {
         return false;
     }
-    bool eagle_mode_enabled = false;
-    bool mtp_mode_enabled = false;
-    bool dflash_mode_enabled = false;
-    int64_t m_dflash_mask_token_id = -1;
-    size_t m_dflash_candidate_position_offset = 1;
-    // dynamic split fuse: the window of the last prompt rows carries the first block
-    bool m_dflash_block_may_follow_prompt_rows = false;
-    // the rows the draft sampler draws the candidates from, with the Markov head the sampler runs
-    std::shared_ptr<dflash_cb::CandidateSelector> m_dflash_candidate_selector;
-    // Windows planned by the DFlash draft update for the next draft forward, by sequence id.
-    std::map<uint64_t, detail::DFlashDraftWindow> m_dflash_draft_windows;
 
-    // The DFlash draft takes the target's tokens and plans one window for the next draft forward.
-    UpdateRequestResult update_dflash_draft_request(const SequenceGroup::Ptr& request,
-                                                    const GeneratedSequences& candidates);
-    // The DFlash draft forwards each planned window once; the sampler takes the candidates in that step.
-    void dflash_draft_multistep();
+    // Synchronizes one request with the main model's tokens; the base runs the fast-draft update.
+    virtual UpdateRequestResult update_draft_request(const SequenceGroup::Ptr& request,
+                                                     const GeneratedSequences& candidates);
+    // The pause rule of one multistep() iteration; the base runs the fast-draft rule.
+    virtual bool should_pause_draft_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const;
+    // True when the first draft forward of multistep() imports the main model's hidden state.
+    virtual bool imports_main_hidden_state() const {
+        return false;
+    }
 
-private:
-    // Per-strategy update_request bodies.
-    UpdateRequestResult update_fast_draft_request(const SequenceGroup::Ptr& request,
-                                                  const GeneratedSequences& candidates);
-    UpdateRequestResult update_mtp_request(const SequenceGroup::Ptr& request, const GeneratedSequences& candidates);
-    UpdateRequestResult update_eagle3_request(const SequenceGroup::Ptr& request,
-                                              const GeneratedSequences& candidates);
     // Steps shared by the per-strategy updates after the sequences are synchronized.
     void update_num_validated_tokens(const SequenceGroup::Ptr& request,
                                      const UpdateRequestResult& result,
@@ -226,12 +196,6 @@ private:
     void restore_hybrid_draft_prefix(const SequenceGroup::Ptr& request,
                                      const std::vector<Sequence::Ptr>& running_sequences,
                                      size_t num_processed_tokens);
-
-    // Per-strategy pause rules of one multistep() iteration.
-    bool should_pause_draft_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const;
-    bool should_pause_fast_draft_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const;
-    bool should_pause_mtp_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const;
-    bool should_pause_eagle3_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const;
 };
 
 }  // namespace ov::genai
