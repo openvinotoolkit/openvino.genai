@@ -83,6 +83,11 @@ protected:
     void _free_non_running_requests();
 
     /**
+     * Returns freed heap memory to the OS; called once the last request has been released
+     */
+    virtual void _release_idle_memory();
+
+    /**
      * Sets load_time and commits perf metrics onto the request's GenerationStream.
      * Must run before any terminal/echo notification so readers never observe stale metrics.
      */

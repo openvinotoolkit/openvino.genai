@@ -941,6 +941,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         }
         sequence_group->deliver_notification(std::move(notification));
     }
+    // Drop this step's references so finished requests are destroyed before the idle trim.
+    deferred_notifications.clear();
+    sampled_sequence_groups.clear();
+    echo_sequence_groups.clear();
 
     {
         static ManualTimer clean_up_requests_timer("free non running requests");
@@ -1399,13 +1403,17 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
             requests_iterator++;
         }
     }
+    if (freed_any && m_requests.empty()) {
+        _release_idle_memory();
+    }
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_idle_memory() {
 #ifdef __GLIBC__
     // A request leaves many per-token allocations (embeddings, position ids, hidden states) in the arenas of the
     // threads that served it. glibc keeps those pages, so a long-running server grows by GBs. Give them back once
     // the pipeline is idle, where the cost of trimming does not delay a step.
-    if (freed_any && m_requests.empty()) {
-        malloc_trim(0);
-    }
+    malloc_trim(0);
 #endif
 }
 
