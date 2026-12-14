@@ -22,13 +22,21 @@ struct SchedulerConfig {
     // When ContinuousBatching is invoked from LLMPipeline (client scenario) by default max_num_batched_tokens is not limited.
     std::size_t max_num_batched_tokens = 256;
 
-    // A separate per-step budget for prefill tokens (dynamic_split_fuse mode only).
-    // When 0 (default), the prompt phase shares max_num_batched_tokens with the
-    // decode tokens scheduled in the same step - and since the generation phase is
-    // scheduled first, deep prefill queues drain with whatever budget the running
-    // decodes leave behind, which inflates TTFT at high concurrency. When > 0, the
-    // prompt phase gets its own budget of this many tokens per step regardless of
-    // the decode load, trading a heavier step for faster prefill admission.
+    // A separate prefill allowance for each waiting prompt-phase group
+    // (dynamic_split_fuse mode only, active while two or more prompt-phase
+    // groups are waiting). When 0 (default), the prompt phase shares
+    // max_num_batched_tokens with the decode tokens scheduled in the same
+    // step - and since the generation phase is scheduled first, deep prefill
+    // queues drain with whatever budget the running decodes leave behind,
+    // which inflates TTFT at high concurrency. When > 0, each waiting
+    // prompt-phase group gets this many tokens of its own for the step
+    // regardless of the decode load, so the per-step prompt total is
+    // (waiting groups) x this value - trading a heavier step for faster
+    // prefill admission. One caveat carried over from the shared budget: the
+    // scheduling loop still stops once the running total exactly equals
+    // max_num_batched_tokens, so a value that lets a step land exactly on
+    // max_num_batched_tokens starves the groups behind it - keep this value
+    // below max_num_batched_tokens.
     std::size_t max_num_prefill_tokens = 0;
 
     // total number of KV blocks available to scheduler logic

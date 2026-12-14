@@ -4007,8 +4007,10 @@ TEST(TestScheduler, prompt_phase_shares_batched_tokens_with_generation_phase_by_
 TEST(TestScheduler, separate_prefill_budget_gives_every_waiting_prompt_its_own_allowance) {
     SchedulerConfig scheduler_config;
     scheduler_config.max_num_batched_tokens = 32;
-    // the same budget for the prompt phase, independent of the decode tokens of the same step
-    scheduler_config.max_num_prefill_tokens = 32;
+    // smaller than the shared budget: with the knob equal to the budget, the loop's
+    // break-on-equality (total == max_num_batched_tokens) fires after the first prompt
+    // fills the budget exactly and the second prompt gets nothing
+    scheduler_config.max_num_prefill_tokens = 20;
     scheduler_config.num_kv_blocks = 32;
     scheduler_config.max_num_seqs = 4;
     scheduler_config.dynamic_split_fuse = true;
@@ -4027,11 +4029,11 @@ TEST(TestScheduler, separate_prefill_budget_gives_every_waiting_prompt_its_own_a
     ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
 
     auto out = scheduler.schedule(requests);
-    // a single scheduling step now runs both prompts at full speed: 32 + 32 tokens, twice
-    // max_num_batched_tokens
-    EXPECT_EQ(out.m_total_num_scheduled_tokens, 64u);
-    EXPECT_EQ(requests[0]->get_num_scheduled_tokens(), 32u);
-    EXPECT_EQ(requests[1]->get_num_scheduled_tokens(), 32u);
+    // each waiting prompt gets its own 20-token allowance: 20 + 20 = 40 tokens, above
+    // max_num_batched_tokens (32) - the per-group allowance semantics
+    EXPECT_EQ(out.m_total_num_scheduled_tokens, 40u);
+    EXPECT_EQ(requests[0]->get_num_scheduled_tokens(), 20u);
+    EXPECT_EQ(requests[1]->get_num_scheduled_tokens(), 20u);
 
     free_requests(scheduler, requests);
 }
@@ -4075,6 +4077,103 @@ TEST(TestScheduler, separate_prefill_budget_keeps_the_shared_budget_for_a_single
     EXPECT_EQ(out2.m_total_num_scheduled_tokens, 32u);
     EXPECT_EQ(requests[0]->get_num_scheduled_tokens(), 1u);
     EXPECT_EQ(requests[1]->get_num_scheduled_tokens(), 31u);
+
+    free_requests(scheduler, requests);
+}
+
+// The >= 2 gate is a cliff: with one waiting prompt the prompt phase shares the
+// max_num_batched_tokens budget, and the moment a second prompt-phase group waits
+// (including a group partway through prefill) every waiting group gets its own
+// allowance of max_num_prefill_tokens, uncapped by max_num_batched_tokens.
+TEST(TestScheduler, prefill_budget_gate_opens_on_the_second_waiting_prompt) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.max_num_batched_tokens = 32;
+    scheduler_config.max_num_prefill_tokens = 64;
+    scheduler_config.num_kv_blocks = 64;
+    scheduler_config.max_num_seqs = 4;
+    scheduler_config.dynamic_split_fuse = true;
+
+    std::vector<uint64_t> long_prompt(40);
+    std::iota(long_prompt.begin(), long_prompt.end(), 0);
+    std::vector<uint64_t> queued_prompt(40);
+    std::iota(queued_prompt.begin(), queued_prompt.end(), 0);
+
+    auto make_request = [](std::vector<uint64_t>& tokens, uint64_t request_id) {
+        return std::make_shared<SequenceGroup>(
+            request_id,
+            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+            utils::get_greedy_config());
+    };
+
+    std::vector<SequenceGroup::Ptr> requests = {make_request(long_prompt, 0)};
+    ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+
+    // a single waiting prompt: the gate is closed, the prompt phase shares the
+    // 32-token budget with the (empty) generation phase
+    auto out1 = scheduler.schedule(requests);
+    ASSERT_EQ(out1.m_total_num_scheduled_tokens, 32u);
+    // the pipeline processes the scheduled tokens between steps: the group is now
+    // mid-prefill (32 of the 40 prompt tokens processed) and unscheduled
+    requests[0]->finish_iteration();
+
+    // a second waiting prompt arrives: two prompt-phase groups open the gate (the
+    // mid-prefill first group counts), and each group gets its own allowance
+    requests.push_back(make_request(queued_prompt, 1));
+    auto out2 = scheduler.schedule(requests);
+    EXPECT_EQ(requests[0]->get_num_scheduled_tokens(), 8u);   // the 8 remaining prompt tokens (allowance 64)
+    EXPECT_EQ(requests[1]->get_num_scheduled_tokens(), 40u);  // the full queued prompt (allowance 64)
+    EXPECT_EQ(out2.m_total_num_scheduled_tokens, 48u);        // 48 > max_num_batched_tokens (32)
+
+    free_requests(scheduler, requests);
+}
+
+// The option exists for deep prefill queues running alongside generation: with the
+// gate open the decode token of a running sequence is scheduled first and no longer
+// reduces the prompt allowance of the waiting groups.
+TEST(TestScheduler, prefill_budget_applies_alongside_scheduled_decodes) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.max_num_batched_tokens = 32;
+    scheduler_config.max_num_prefill_tokens = 64;
+    scheduler_config.num_kv_blocks = 64;
+    scheduler_config.max_num_seqs = 4;
+    scheduler_config.dynamic_split_fuse = true;
+
+    std::vector<uint64_t> prompt_tokens(32);
+    std::iota(prompt_tokens.begin(), prompt_tokens.end(), 0);
+    std::vector<uint64_t> queued_a(40);
+    std::iota(queued_a.begin(), queued_a.end(), 0);
+    std::vector<uint64_t> queued_b(40);
+    std::iota(queued_b.begin(), queued_b.end(), 0);
+
+    auto make_request = [](std::vector<uint64_t>& tokens, uint64_t request_id) {
+        return std::make_shared<SequenceGroup>(
+            request_id,
+            ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+            utils::get_greedy_config());
+    };
+
+    std::vector<SequenceGroup::Ptr> requests = {make_request(prompt_tokens, 0)};
+    ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
+
+    // prefill request 0 fully and move it to the generation phase
+    auto out1 = scheduler.schedule(requests);
+    ASSERT_EQ(out1.m_total_num_scheduled_tokens, 32u);
+    for (auto& sequence : requests[0]->get_running_sequences()) {
+        sequence->append_token(16, 0.9);
+    }
+    requests[0]->finish_iteration();
+
+    // two waiting prompts open the gate: the decode of request 0 is scheduled first
+    // and the waiting groups each get their full allowance (not the decode-reduced
+    // leftover the default path would give)
+    requests.push_back(make_request(queued_a, 1));
+    requests.push_back(make_request(queued_b, 2));
+    auto out2 = scheduler.schedule(requests);
+
+    EXPECT_EQ(requests[0]->get_num_scheduled_tokens(), 1u);   // decode token
+    EXPECT_EQ(requests[1]->get_num_scheduled_tokens(), 40u);  // full allowance, not a decode-reduced leftover
+    EXPECT_EQ(requests[2]->get_num_scheduled_tokens(), 40u);
+    EXPECT_EQ(out2.m_total_num_scheduled_tokens, 81u);        // 1 decode + 40 + 40 > max_num_batched_tokens (32)
 
     free_requests(scheduler, requests);
 }

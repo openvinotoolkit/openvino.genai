@@ -677,12 +677,18 @@ private:
                 Sequence::Ptr sequence = (*sequence_group)[0];
                 uint64_t seq_id = sequence->get_id();
 
-                // A waiting prompt's prefill budget: with max_num_prefill_tokens = 0
+                // A waiting prompt's prefill allowance: with max_num_prefill_tokens = 0
                 // (default) it is whatever the decode phase left of max_num_batched_tokens.
-                // With a separate prefill budget AND a deep queue (2+ prompt-phase groups
-                // waiting), the prompt phase keeps scheduling tokens even when many decodes
-                // share the step (deep-queue TTFT, #4972). A single waiting prompt keeps the
-                // default leftover behavior so shallow queues don't pay for the knob.
+                // With a separate prefill allowance AND a deep queue (2+ prompt-phase groups
+                // waiting), EVERY waiting prompt-phase group gets its own allowance of
+                // max_num_prefill_tokens for this step - the per-step prompt total is
+                // (waiting groups) x max_num_prefill_tokens, so a deep queue materializes
+                // queued prompts faster (deep-queue TTFT, #4972). A single waiting prompt
+                // keeps the default leftover behavior so shallow queues don't pay for the
+                // knob. The total == max_num_batched_tokens break at the end of this loop
+                // still applies on this path: a knob value that lets the running total land
+                // exactly on max_num_batched_tokens stops the queue there, so keep the knob
+                // below max_num_batched_tokens.
                 size_t num_tokens_in_megabatch =
                     (m_config.max_num_prefill_tokens > 0 && m_waiting_prompt_groups >= 2)
                         ? m_config.max_num_prefill_tokens
