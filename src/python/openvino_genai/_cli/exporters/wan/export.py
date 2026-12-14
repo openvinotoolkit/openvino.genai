@@ -183,22 +183,23 @@ def _patch_vae_for_export(vae) -> None:
 
 
 class _WanAttnProcessor:
-    """``WanAttnProcessor`` (text-to-video: no image context) with the rotary embedding written without in-place
-    strided assignments. diffusers fills ``torch.empty_like`` with ``out[..., 0::2] = ...``, which converts to
-    ScatterNDUpdate with an index tensor per element (gigabytes per layer at 720p) and blocks the RoPE fusion;
-    stacking the two halves gives the same values. The halves are taken with strided slices: diffusers'
-    ``unflatten(-1, (-1, 2)).unbind(-1)`` converts to Gather on the last axis, which the CPU plugin computes wrong
-    past about 2**24 output elements with dynamic shapes (from about 11k tokens with 3072 channels, so from the 13th
-    latent frame at 720p)."""
+    """``WanAttnProcessor`` (text-to-video: no image context) with the rotary embedding written in the form that the
+    OpenVINO RoPE fusion (RoPEFusionFlux) matches: ``x * cos + interleave(-x_odd, x_even) * sin``, see
+    ``_prepare_rope_fusion`` for the graph changes it also needs. diffusers' form does not fuse, and runs slowly or
+    wrong when it runs unfused: it fills ``torch.empty_like`` with ``out[..., 0::2] = ...``, which converts to
+    ScatterNDUpdate with an index tensor per element (gigabytes per layer at 720p), and takes the pairs with
+    ``unflatten(-1, (-1, 2)).unbind(-1)``, which converts to Gather on the last axis, which the CPU plugin computes wrong
+    past about 2**24 output elements with dynamic shapes (from the 13th latent frame at 720p). Here the pairs are taken
+    with a split, which is exact as well when the fusion does not apply."""
 
     @staticmethod
     def _rotary(hidden_states, freqs_cos, freqs_sin):
         import torch
 
-        x1, x2 = hidden_states[..., 0::2], hidden_states[..., 1::2]
-        cos = freqs_cos[..., 0::2]
-        sin = freqs_sin[..., 1::2]
-        return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2).type_as(hidden_states)
+        # freqs_cos [..., 2i] == freqs_cos [..., 2i + 1] and the same for freqs_sin: a rotation angle per pair.
+        x_even, x_odd = hidden_states.unflatten(-1, (-1, 2)).split([1, 1], dim=-1)
+        rotated = torch.cat((x_odd * -1.0, x_even), dim=-1).flatten(-2)
+        return (hidden_states * freqs_cos + rotated * freqs_sin).type_as(hidden_states)
 
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, rotary_emb=None):
         import torch
@@ -353,6 +354,72 @@ def _build_export_modules():
             return self.vae.quant_conv(self.vae.encoder(sample))
 
     return TextEncoder, Transformer, VaeDecoder, VaeEncoder, VaeDecoderWithCache
+
+
+def _prepare_rope_fusion(ov_model: ov.Model) -> int:
+    """Makes the rotary embedding of ``_WanAttnProcessor`` match the RoPE fusion of OpenVINO with dynamic shapes.
+
+    * ``split([1, 1])`` converts to VariadicSplit, the fusion matches Split.
+    * The reshapes of the attention (``unflatten`` and ``flatten`` of the trailing axes) get their leading sizes from
+      the number of latent tokens, which torch.export computes from the input sizes with floor divisions; shape
+      inference loses all the sizes through them, and the fusion needs the number of heads and the head size. These
+      reshapes keep their leading axes, so they take them from their input (0 with ``special_zero``) instead.
+
+    Returns the number of changed reshapes."""
+    import numpy as np
+    import openvino.opset13 as ops
+
+    for node in ov_model.get_ordered_ops():
+        if node.get_type_name() != "VariadicSplit" or node.input_value(2).get_node().get_type_name() != "Constant":
+            continue
+        lengths = node.input_value(2).get_node().get_data().reshape(-1).tolist()
+        if len(set(lengths)) != 1 or lengths[0] < 1:
+            continue
+        split = ops.split(node.input_value(0), node.input_value(1), len(lengths))
+        split.set_friendly_name(node.get_friendly_name())
+        for i in range(len(lengths)):
+            node.output(i).replace(split.output(i))
+    ov_model.validate_nodes_and_infer_types()
+
+    def fixed_target(node) -> list[int] | None:
+        """[0] * k + trailing sizes if the reshape target is k computed sizes, then constants whose product is that of
+        the trailing axes of the input from k on."""
+        target = node.input_value(1).get_node()
+        if target.get_type_name() != "Concat":
+            return None
+        parts = [target.input_value(i).get_node() for i in range(target.get_input_size())]
+        k = next((i for i, part in enumerate(parts) if part.get_type_name() == "Constant"), len(parts))
+        if k == 0 or not all(part.get_type_name() == "Constant" and part.get_data().size == 1 for part in parts[k:]):
+            return None
+        trailing = [int(part.get_data().reshape(-1)[0]) for part in parts[k:]]
+        input_shape = node.input_value(0).get_partial_shape()
+        if input_shape.rank.is_dynamic or input_shape.rank.get_length() <= k or min(trailing, default=0) < 1:
+            return None
+        input_trailing = [input_shape[i] for i in range(k, input_shape.rank.get_length())]
+        if not all(dim.is_static for dim in input_trailing):
+            return None
+        if int(np.prod([dim.get_length() for dim in input_trailing])) != int(np.prod(trailing)):
+            return None
+        return [0] * k + trailing
+
+    changed = 0
+    while True:  # A changed reshape gives static trailing sizes to the next one.
+        changed_now = 0
+        for node in ov_model.get_ordered_ops():
+            # Only the attention: its reshapes are the unflatten / flatten of _WanAttnProcessor.
+            if node.get_type_name() != "Reshape" or ".attn" not in node.get_friendly_name():
+                continue
+            target = fixed_target(node)
+            if target is None:
+                continue
+            reshape = ops.reshape(node.input_value(0), ops.constant(np.array(target, np.int64)), special_zero=True)
+            reshape.set_friendly_name(node.get_friendly_name())
+            node.output(0).replace(reshape.output(0))
+            changed_now += 1
+        ov_model.validate_nodes_and_infer_types()
+        changed += changed_now
+        if not changed_now:
+            return changed
 
 
 def _check_dynamic_dims(ov_model: ov.Model, expected: dict[str, tuple[int, ...]]) -> None:
@@ -512,6 +579,7 @@ class WanExporter(NativeExporter):
         ov_model = convert_exported_program(ep, ["hidden_states", "timestep", "encoder_hidden_states"], ["out_sample"])
         del ep
         gc.collect()
+        _prepare_rope_fusion(ov_model)
         _check_dynamic_dims(
             ov_model,
             {"hidden_states": (0, 2, 3, 4), "timestep": tuple(timestep_dims), "encoder_hidden_states": (0, 1)},

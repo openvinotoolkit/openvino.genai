@@ -125,6 +125,19 @@ def test_vae_decoder_with_cache_matches_whole_video(exported_model):
     assert np.abs(decoded - expected).max() < 1e-4
 
 
+def test_transformer_rotary_embedding_is_fused(exported_model):
+    """The CPU plugin fuses the rotary embedding of every self-attention (query and key) into a RoPE node with dynamic
+    shapes. The RoPEFusion log line of test_compile_transformations does not tell it: the pass group reports a change
+    whenever one of its passes changes the model."""
+    _, task, _, output = exported_model
+    if task != "text-to-video":
+        pytest.skip("Checks the Wan transformer")
+    num_layers = json.loads((output / "transformer" / "config.json").read_text())["num_layers"]
+    compiled = ov.Core().compile_model(output / "transformer" / "openvino_model.xml", "CPU")
+    layer_types = [node.get_rt_info()["layerType"].astype(str) for node in compiled.get_runtime_model().get_ops()]
+    assert layer_types.count("RoPE") == 2 * num_layers
+
+
 @pytest.mark.parametrize("model_type, task", TEXT_GENERATION_EXPORTS)
 def test_export_with_custom_gen_config(tmp_path, model_type, task):
     # A writable local copy of the checkpoint: shutil.copyfile doesn't preserve the permissions of the Hub cache files.
