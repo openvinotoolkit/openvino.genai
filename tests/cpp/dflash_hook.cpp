@@ -167,7 +167,6 @@ protected:
             m_sampler->set_collect_draft_proposals(true);
             m_generation_config.set_eos_token_id(0);
             m_model_runner = std::make_shared<ModelRunner>(compile_draft(candidates), 4, 1);
-            dflash_mode_enabled = true;
             enable_dflash_draft(MASK_TOKEN, 1, nullptr);
         }
 

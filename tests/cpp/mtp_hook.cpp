@@ -150,7 +150,6 @@ protected:
             m_sampler = std::make_shared<Sampler>();
             m_model_runner = std::make_shared<ModelRunner>(compile_one_hot_model(false), 4, 1);
             m_generation_config.set_eos_token_id(0);
-            mtp_mode_enabled = true;
         }
 
         GenerationHandle add_request(uint64_t request_id,

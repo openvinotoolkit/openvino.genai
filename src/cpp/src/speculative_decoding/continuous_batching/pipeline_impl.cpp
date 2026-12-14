@@ -348,16 +348,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
         if (request_id != request->get_request_id()) {
             continue;
         }
-        if (dflash_mode_enabled) {
-            return update_dflash_draft_request(request, candidates);
-        }
-        if (eagle_mode_enabled) {
-            return update_eagle3_request(request, candidates);
-        }
-        if (mtp_mode_enabled) {
-            return update_mtp_request(request, candidates);
-        }
-        return update_fast_draft_request(request, candidates);
+        return update_draft_request(request, candidates);
     }
     return {0, 0};
 }
@@ -385,7 +376,7 @@ bool has_main_pending_tokens(const SequenceGroup::Ptr& request, const GeneratedS
 
 }  // namespace
 
-UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_fast_draft_request(
+UpdateRequestResult ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update_draft_request(
     const SequenceGroup::Ptr& request,
     const GeneratedSequences& candidates) {
     UpdateRequestResult result{0, 0};
@@ -552,10 +543,6 @@ bool ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::i
     return m_requests.empty();
 }
 
-size_t ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::get_processed_tokens_per_iteration() {
-    return m_batch_size;
-}
-
 void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::pull_awaiting_request(
     uint64_t request_id) {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
@@ -574,10 +561,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::p
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::multistep() {
-    if (dflash_mode_enabled) {
-        dflash_draft_multistep();
-        return;
-    }
     bool to_generate = true;
     size_t generated_tokens_cnt = 0;
 
@@ -590,7 +573,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
         const auto step_end = std::chrono::steady_clock::now();
         const auto generation_duration = PerfMetrics::get_microsec(step_end - step_start);
 
-        const auto num_generated_tokens = get_processed_tokens_per_iteration();
+        const auto num_generated_tokens = m_batch_size;
         auto pipeline_metrics = get_metrics();
         if (num_generated_tokens > 0) {
             raw_perf_metrics.m_durations.emplace_back(generation_duration);
@@ -598,7 +581,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
             raw_perf_metrics.m_batch_sizes.emplace_back(num_generated_tokens);
         }
 
-        if (eagle_mode_enabled || mtp_mode_enabled)
+        if (imports_main_hidden_state())
             m_model_runner->enable_hidden_state_import(false);
         to_generate = false;
         for (auto& request : m_requests) {
@@ -609,23 +592,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
             m_scheduler->clear_expected_num_scheduled_tokens(request->get_request_id());
         }
     }
-    if (eagle_mode_enabled || mtp_mode_enabled)
+    if (imports_main_hidden_state())
         m_model_runner->enable_hidden_state_import(true);
 }
 
 bool ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::should_pause_draft_generation(
-    const SequenceGroup::Ptr& request,
-    size_t generated_tokens_cnt) const {
-    if (eagle_mode_enabled) {
-        return should_pause_eagle3_generation(request, generated_tokens_cnt);
-    }
-    if (mtp_mode_enabled) {
-        return should_pause_mtp_generation(request, generated_tokens_cnt);
-    }
-    return should_pause_fast_draft_generation(request, generated_tokens_cnt);
-}
-
-bool ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::should_pause_fast_draft_generation(
     const SequenceGroup::Ptr& request,
     size_t generated_tokens_cnt) const {
     const auto& sampling_params = request->get_sampling_parameters();

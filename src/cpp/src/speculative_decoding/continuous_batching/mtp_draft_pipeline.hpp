@@ -55,7 +55,6 @@ public:
                                                        scheduler_config,
                                                        device,
                                                        plugin_config) {
-        mtp_mode_enabled = true;
         validate_prefix_cache_support(scheduler_config);
         m_inputs_embedder = inputs_embedder;
         m_model_runner->set_inputs_embedder(inputs_embedder);
@@ -69,6 +68,13 @@ public:
     }
 
 protected:
+    UpdateRequestResult update_draft_request(const SequenceGroup::Ptr& request,
+                                             const GeneratedSequences& candidates) override;
+    bool should_pause_draft_generation(const SequenceGroup::Ptr& request, size_t generated_tokens_cnt) const override;
+    bool imports_main_hidden_state() const override {
+        return true;
+    }
+
     void validate_prefix_cache_support(const SchedulerConfig& scheduler_config) const {
         OPENVINO_ASSERT(!scheduler_config.enable_prefix_caching || !m_scheduler->has_linear_attention_cache(),
                 "Prefix-enabled MTP draft pipelines with linear-attention state are not supported");
