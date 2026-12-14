@@ -49,6 +49,11 @@ public:
     std::pair<ov::Tensor, std::optional<int64_t>> get_position_ids(size_t inputs_embeds_size,
                                                                    size_t history_size) override;
     void start_chat(const std::string& system_message) override;
+    // Like offline generate(), every request hands its prompt ids to the engine, so options that read them (such as
+    // the repetition penalty) see the prompt, including a streaming pass's committed prefix.
+    bool requires_request_prompt_ids() const override {
+        return true;
+    }
 
 private:
     InputsEmbedderQwen3ASR(const VLMConfig& config,

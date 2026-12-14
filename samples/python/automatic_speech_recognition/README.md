@@ -269,3 +269,72 @@ Example output:
 ```
 
 You can also use `recorder.py` to create a compatible recording or FFmpeg to convert an existing recording.
+
+## Streaming input audio
+
+[`asr_streaming.py`](asr_streaming.py) transcribes audio while it is being spoken with `ASRStreamingSession` (Qwen3-ASR). Audio comes from the microphone, or from a WAV file fed at real-time speed:
+
+```python
+session = openvino_genai.ASRStreamingSession(pipe, config)
+for block in audio_blocks:
+    session.push(block)                       # only buffers audio
+    while (result := session.read()) is not None:  # runs inference once a full chunk is buffered
+        print(result.new_committed_text)
+session.end()                                 # close input
+while (result := session.read()) is not None:  # remaining audio; the last result has is_final == True
+    print(result.new_committed_text)
+```
+
+Stream from a WAV file:
+
+```sh
+python asr_streaming.py qwen3-asr-ov --wav how_are_you_doing_today.wav
+```
+
+Stream from a microphone for 10 seconds:
+
+```sh
+python asr_streaming.py qwen3-asr-ov --duration 10
+```
+
+Streaming options, which set the matching `ASRStreamingConfig` fields:
+
+- `--chunk-size-sec`: duration of new audio required before `read()` runs a decode pass, and the unit of the chunk counts below. Must be > 0.
+- `--window-max-chunk-num`: maximum audio window decoded per pass, in chunks. 0 = unbounded. Must be 0 or greater than both `--window-rollback-chunk-num` and `--warmup-pass-num`.
+- `--window-rollback-chunk-num`: chunks of already decoded audio the window is trimmed back to when it exceeds `--window-max-chunk-num`.
+- `--warmup-pass-num`: the first decode passes never commit text; the pass right after also runs prefix-free. Must be less than `--window-max-chunk-num` when the latter is nonzero.
+- `--context-rollback-token-num`: tokens at the tail of each pass treated as unstable and excluded from committed text.
+
+`--streaming-max-new-tokens` sets `max_new_tokens` of the `ASRGenerationConfig` used by the streaming session (default: 32). The offline baseline keeps the model's default.
+
+Audio is pushed to the session in blocks of `--block-ms` milliseconds (default: 500). This only sets how the sample delivers audio. Decode passes still run once `--chunk-size-sec` of new audio is buffered.
+
+Each result exposes:
+
+- `committed_text`: all stable text so far. It only grows.
+- `new_committed_text`: stable text added by this result.
+- `partial_text`: unstable tail that may change in the next result. Empty in the final result.
+- `is_final`: true for the last result after `end()`.
+
+The sample prints one timeline line per result: the newly committed text after `+`, and the unstable tail in `[ ]`. Then it compares latency with offline `generate()` over the same audio:
+
+```text
+partial audio   0.0-  2.0 s | read    986 ms | latency    986 ms | +"" [Streaming transcription turns speech]
+partial audio   2.0-  4.0 s | read   1187 ms | latency   1187 ms | +"Streaming transcription" [ turns speech into text while]
+partial audio   4.0-  6.0 s | read   1204 ms | latency   1204 ms | +" turns speech into text while the speaker" [ is still talking, and]
+final   audio   6.0-  8.0 s | read    885 ms | latency    885 ms | +" is still talking, and then it stops." []
+
+=== Latency: time from end of speech to text ===
+streaming, every result: p50   1187 ms | p95   1204 ms | max   1204 ms
+streaming, final result:    885 ms
+offline generate()     :   1900 ms
+
+=== Compute: total inference time ===
+streaming, sum of read():   4262 ms | 0.53 s per 1 s of audio
+offline generate()      :   1900 ms | 0.24 s per 1 s of audio
+```
+
+- `read`: time spent in `read()`, which runs inference on one chunk.
+- `latency`: time from the moment the last sample of the chunk was spoken until `read()` returned its result.
+- Offline `generate()` can only start after the speech has ended, so its whole duration is latency. Streaming runs most inference while the speech goes on.
+- Compute above 1.0 s per 1 s of audio means streaming can't keep up with a live source, and its latency grows with every chunk. Re-decoding models such as Qwen3-ASR spend more compute than offline `generate()`, because every chunk re-transcribes the audio window.

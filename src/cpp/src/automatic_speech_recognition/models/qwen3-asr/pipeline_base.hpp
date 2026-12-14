@@ -41,9 +41,28 @@ protected:
     virtual std::vector<std::string> infer(const std::vector<AudioChunk>& chunks,
                                            const ASRGenerationConfig& config,
                                            ASRPerfMetrics& perf_metrics,
-                                           const std::shared_ptr<StreamerBase>& streamer) = 0;
+                                           const std::shared_ptr<StreamerBase>& streamer,
+                                           const std::string& streaming_prefix = "") = 0;
 
-    std::string build_text_prompt(const ASRGenerationConfig& config) const;
+    /**
+     * @brief Transcribe audio chunks for a single, non-streaming generate() call. Calls infer() by default.
+     * Qwen3ASRContinuousBatchingAdapter overrides this: see its declaration for why a plain generate() call needs
+     * different handling from a streaming session's decode on that backend.
+     */
+    virtual std::vector<std::string> infer_exclusive(const std::vector<AudioChunk>& chunks,
+                                                      const ASRGenerationConfig& config,
+                                                      ASRPerfMetrics& perf_metrics,
+                                                      const std::shared_ptr<StreamerBase>& streamer,
+                                                      const std::string& streaming_prefix = "") {
+        return infer(chunks, config, perf_metrics, streamer, streaming_prefix);
+    }
+
+    std::string build_text_prompt(const ASRGenerationConfig& config,
+                                 const std::string& streaming_prefix = "") const;
+
+    std::unique_ptr<ASRStreamingSessionImpl> create_streaming_session_impl(
+        const ASRStreamingConfig& streaming_config,
+        const ASRGenerationConfig& generation_config) override;
 
     /**
      * @brief Wrap a user streamer to suppress the language autodetection prefix of a single chunk.
@@ -77,6 +96,13 @@ private:
     ASRGenerationConfig resolve_generation_config(const std::optional<ASRGenerationConfig>& generation_config) const;
 
     void validate_generation_config(const ASRGenerationConfig& config) const;
+
+    std::string infer_streaming_chunk(const std::vector<float>& audio_accum,
+                                     const std::string& streaming_prefix,
+                                     const ASRGenerationConfig& config,
+                                     ASRPerfMetrics& perf_metrics);
+
+    friend class Qwen3ASRStreamingSessionImpl;
 };
 
 }  // namespace ov::genai
