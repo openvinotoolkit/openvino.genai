@@ -32,6 +32,7 @@ TASK_SUBMODELS = {
         "text_encoder/openvino_model.xml",
         "transformer/openvino_model.xml",
         "vae_decoder/openvino_model.xml",
+        "vae_decoder/openvino_model_with_cache.xml",
         "vae_encoder/openvino_model.xml",
     ),
 }

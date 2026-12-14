@@ -91,6 +91,8 @@ and works in two modes:
     ```bash
     genai-cli export -m Wan-AI/Wan2.2-TI2V-5B-Diffusers --weight-format int8 Wan2.2-TI2V-5B-ov-int8
     ```
+    The export adds `vae_decoder/openvino_model_with_cache.xml`, with which `Text2VideoPipeline` decodes the video one
+    latent frame at a time, so the VAE memory does not grow with the number of frames.
 
     A model without a native exporter is exported the same way, through `optimum-intel`:
     ```bash

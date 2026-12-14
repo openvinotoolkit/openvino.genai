@@ -7,6 +7,7 @@ import json
 import shutil
 from pathlib import Path
 
+import numpy as np
 import openvino as ov
 import pytest
 from openvino_genai import Tokenizer
@@ -93,6 +94,35 @@ def test_exported_tokenizer(exported_model):
         assert attention_mask[0, 0] == 0 and attention_mask[0, -1] == 1
     else:
         assert attention_mask[0, 0] == 1 and attention_mask[0, -1] == 0
+
+
+def test_vae_decoder_with_cache_matches_whole_video(exported_model):
+    """The first latent frame through openvino_model.xml, then one latent frame at a time with the feature cache
+    through openvino_model_with_cache.xml (the GenAI decoding) gives the frames of the whole-video decoding."""
+    _, task, _, output = exported_model
+    if task != "text-to-video":
+        pytest.skip("Only the Wan VAE decoder has a cache")
+    core = ov.Core()
+    properties = {"INFERENCE_PRECISION_HINT": "f32"}
+    whole = core.compile_model(output / "vae_decoder" / "openvino_model.xml", "CPU", properties)
+    with_cache = core.compile_model(output / "vae_decoder" / "openvino_model_with_cache.xml", "CPU", properties)
+    num_caches = len(whole.outputs) - 1
+    assert num_caches > 0 and len(with_cache.inputs) == num_caches + 1 and len(with_cache.outputs) == num_caches + 1
+
+    latent = np.random.default_rng(0).standard_normal((2, whole.input(0).get_partial_shape()[1].get_length(), 4, 3, 5))
+    latent = latent.astype(np.float32)
+    expected = whole(latent)[0]
+    result = whole(latent[:, :, :1])
+    frames, caches = [result[0]], [result[i + 1] for i in range(num_caches)]
+    for frame in range(1, latent.shape[2]):
+        inputs = {"latent_sample": latent[:, :, frame : frame + 1]}
+        inputs.update({f"past_cache.{i}": cache for i, cache in enumerate(caches)})
+        result = with_cache(inputs)
+        frames.append(result[0])
+        caches = [result[with_cache.output(f"present_cache.{i}")] for i in range(num_caches)]
+    decoded = np.concatenate(frames, axis=2)
+    assert decoded.shape == expected.shape
+    assert np.abs(decoded - expected).max() < 1e-4
 
 
 @pytest.mark.parametrize("model_type, task", TEXT_GENERATION_EXPORTS)

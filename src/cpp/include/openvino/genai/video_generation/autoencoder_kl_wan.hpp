@@ -15,8 +15,12 @@
 
 namespace ov::genai {
 
-/// @brief Decoder of the Wan video VAE (diffusers `AutoencoderKLWan`) exported by optimum-intel.
+/// @brief Decoder of the Wan video VAE (diffusers `AutoencoderKLWan`) exported by optimum-intel or genai-cli.
 /// The video post-processing is merged into the model: 'decode' returns u8 frames [B, F, H, W, 3].
+/// 'openvino_model.xml' decodes the whole video at once. When the directory also has 'openvino_model_with_cache.xml'
+/// (genai-cli), the first latent frame is decoded by 'openvino_model.xml' and every following one by
+/// 'openvino_model_with_cache.xml' with the feature cache of the causal convolutions, as diffusers decodes: the memory
+/// does not grow with the number of frames.
 class OPENVINO_GENAI_EXPORTS AutoencoderKLWan {
 public:
     struct OPENVINO_GENAI_EXPORTS Config {
@@ -62,9 +66,14 @@ public:
     ov::Tensor decode(const ov::Tensor& latent);
 
 private:
+    ov::Tensor decode_with_cache(const ov::Tensor& latent);
+
     Config m_config;
     ov::InferRequest m_decoder_request;
     std::shared_ptr<ov::Model> m_decoder_model;
+    // Optional: one latent frame and 'past_cache.<i>' -> scale_factor_temporal frames and 'present_cache.<i>'
+    ov::InferRequest m_decoder_with_cache_request;
+    std::shared_ptr<ov::Model> m_decoder_with_cache_model;
 };
 
 }  // namespace ov::genai

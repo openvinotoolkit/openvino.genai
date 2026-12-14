@@ -12,12 +12,21 @@ export, so that optimum.intel.OVWanPipeline loads it as well:
 * ``transformer``: ``WanTransformer3DModel``, ``hidden_states`` [batch, channels, frames, height, width] (latents),
   ``timestep`` and ``encoder_hidden_states`` [batch, length, text_dim] -> ``out_sample``. With ``expand_timesteps``
   (Wan2.2 TI2V) ``timestep`` is [batch, latent tokens], a timestep per latent token, otherwise [batch].
-* ``vae_decoder``: ``latent_sample`` [batch, z_dim, latent frames, height, width] -> ``sample`` (pixels in [-1, 1]).
+* ``vae_decoder``: ``openvino_model.xml``, ``latent_sample`` [batch, z_dim, latent frames, height, width] -> ``sample``
+  (pixels in [-1, 1]) over the whole video, and ``present_cache.<i>``: the last two input frames of every causal
+  convolution, the cache of diffusers' frame-by-frame decoding after these frames. ``openvino_model_with_cache.xml``
+  decodes the following latent frames one at a time: ``latent_sample`` [batch, z_dim, 1, height, width] and
+  ``past_cache.<i>`` -> ``sample`` (``scale_factor_temporal`` frames) and ``present_cache.<i>``. GenAI decodes the
+  first latent frame with the first model and the following ones with the second, so that the memory does not grow
+  with the number of frames; optimum.intel.OVWanPipeline decodes with the first one only.
 * ``vae_encoder``: ``sample`` [batch, 3, 1 + 4k frames, height, width] -> ``latent_parameters`` (mean and log
   variance). Text-to-video does not use it, optimum.intel.OVWanPipeline loads it when present.
 
-The VAE runs over the whole video at once instead of diffusers' chunk-by-chunk loop with a feature cache, see
-``_resample_forward``.
+``openvino_model.xml`` of the VAE runs over the whole video at once instead of diffusers' chunk-by-chunk loop with a
+feature cache, see ``_resample_forward``.
+
+The transformer computes the timestep embedding of ``expand_timesteps`` once per latent frame instead of once per
+token, see ``_build_export_modules``.
 """
 
 import gc
@@ -102,7 +111,20 @@ def _resample_forward(self, x, feat_cache=None, feat_idx=[0]):  # noqa: B006 (th
     from diffusers.models.autoencoders.autoencoder_kl_wan import WanResample
 
     if feat_cache is not None:
-        return WanResample.forward(self, x, feat_cache=feat_cache, feat_idx=feat_idx)
+        # A decoding step with tensor caches (``VaeDecoderWithCache``): the cache is the last two frames of the
+        # ``time_conv`` input. diffusers' "Rep" marker of the first chunk is a zero cache here.
+        if self.mode != "upsample3d":
+            raise NotImplementedError("Only the decoder is exported with a cache")
+        idx = feat_idx[0]
+        cache = feat_cache[idx]
+        feat_cache[idx] = torch.cat([cache, x], dim=2)[:, :, -2:]
+        feat_idx[0] += 1
+        batch_size, num_channels, num_frames, height, width = x.shape
+        x = self.time_conv(x, cache)
+        x = x.reshape(batch_size, 2, num_channels, num_frames, height, width)
+        x = torch.stack((x[:, 0], x[:, 1]), 3)
+        x = x.reshape(batch_size, num_channels, num_frames * 2, height, width)
+        return WanResample.forward(self, x)
 
     if self.mode == "upsample3d":
         batch_size, num_channels, _, height, width = x.shape
@@ -123,6 +145,25 @@ def _resample_forward(self, x, feat_cache=None, feat_idx=[0]):  # noqa: B006 (th
     return x
 
 
+def _causal_conv_forward(self, x, cache_x=None):
+    """``WanCausalConv3d.forward`` that also records its cache when run over a whole video: the last two frames of its
+    zero-padded input, which is what diffusers' feature cache holds after the same frames."""
+    import torch
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
+
+    if cache_x is None and self._cache_sink is not None:
+        self._cache_sink.append(torch.nn.functional.pad(x, (0, 0, 0, 0, 2, 0))[:, :, -2:])
+    return WanCausalConv3d.forward(self, x, cache_x)
+
+
+def _cached_convs(decoder) -> list:
+    """The causal convolutions of the decoder that diffusers gives a feature cache, in the order of ``feat_idx``: the
+    ones with a temporal kernel (the 1x1x1 shortcuts have none)."""
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
+
+    return [m for m in decoder.modules() if isinstance(m, WanCausalConv3d) and m.kernel_size[0] > 1]
+
+
 def _patch_vae_for_export(vae) -> None:
     """Makes ``AutoencoderKLWan`` traceable over a whole video and convertible to OpenVINO."""
     from diffusers.models.autoencoders.autoencoder_kl_wan import WanResample, WanRMS_norm, WanUpsample
@@ -136,6 +177,48 @@ def _patch_vae_for_export(vae) -> None:
             module.forward = types.MethodType(_rms_norm_forward, module)
         elif isinstance(module, WanResample) and module.mode in ("upsample3d", "downsample3d"):
             module.forward = types.MethodType(_resample_forward, module)
+    for module in _cached_convs(vae.decoder):
+        module._cache_sink = None
+        module.forward = types.MethodType(_causal_conv_forward, module)
+
+
+class _WanAttnProcessor:
+    """``WanAttnProcessor`` (text-to-video: no image context) with the rotary embedding written without in-place
+    strided assignments. diffusers fills ``torch.empty_like`` with ``out[..., 0::2] = ...``, which converts to
+    ScatterNDUpdate with an index tensor per element (gigabytes per layer at 720p) and blocks the RoPE fusion;
+    stacking the two halves gives the same values. The halves are taken with strided slices: diffusers'
+    ``unflatten(-1, (-1, 2)).unbind(-1)`` converts to Gather on the last axis, which the CPU plugin computes wrong
+    past about 2**24 output elements with dynamic shapes (from about 11k tokens with 3072 channels, so from the 13th
+    latent frame at 720p)."""
+
+    @staticmethod
+    def _rotary(hidden_states, freqs_cos, freqs_sin):
+        import torch
+
+        x1, x2 = hidden_states[..., 0::2], hidden_states[..., 1::2]
+        cos = freqs_cos[..., 0::2]
+        sin = freqs_sin[..., 1::2]
+        return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2).type_as(hidden_states)
+
+    def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, rotary_emb=None):
+        import torch
+        from diffusers.models.transformers.transformer_wan import _get_qkv_projections
+
+        if attn.add_k_proj is not None:
+            raise NotImplementedError("Wan transformers with an image context (Wan2.1 I2V) are not supported")
+        query, key, value = _get_qkv_projections(attn, hidden_states, encoder_hidden_states)
+        query = attn.norm_q(query).unflatten(2, (attn.heads, -1))
+        key = attn.norm_k(key).unflatten(2, (attn.heads, -1))
+        value = value.unflatten(2, (attn.heads, -1))
+        if rotary_emb is not None:
+            query = self._rotary(query, *rotary_emb)
+            key = self._rotary(key, *rotary_emb)
+        hidden_states = torch.nn.functional.scaled_dot_product_attention(
+            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), attn_mask=attention_mask
+        ).transpose(1, 2)
+        hidden_states = hidden_states.flatten(2, 3).type_as(query)
+        hidden_states = attn.to_out[0](hidden_states)
+        return attn.to_out[1](hidden_states)
 
 
 def _build_export_modules():
@@ -150,33 +233,112 @@ def _build_export_modules():
         def forward(self, input_ids, attention_mask):
             return self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
 
+    def modulate(x, shift, scale, frames):
+        """``x * (1 + scale) + shift`` for x [batch, tokens, dim] and per-frame shift, scale [batch, frames, 1, dim]."""
+        return (x.unflatten(1, (frames, -1)) * (1 + scale) + shift).flatten(1, 2)
+
+    def gated(x, gate, frames):
+        return (x.unflatten(1, (frames, -1)) * gate).flatten(1, 2)
+
+    def block_forward(block, hidden_states, encoder_hidden_states, temb, rotary_emb, frames):
+        """``WanTransformerBlock.forward`` with temb [batch, frames, 6, dim]: the modulation of a latent frame is
+        broadcast over its tokens instead of being materialized per token ([batch, tokens, 6, dim])."""
+        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+            block.scale_shift_table.unsqueeze(0) + temb.float()
+        ).chunk(6, dim=2)
+        norm_hidden_states = modulate(block.norm1(hidden_states.float()), shift_msa, scale_msa, frames)
+        attn_output = block.attn1(norm_hidden_states.type_as(hidden_states), None, None, rotary_emb)
+        hidden_states = (hidden_states.float() + gated(attn_output, gate_msa, frames)).type_as(hidden_states)
+
+        norm_hidden_states = block.norm2(hidden_states.float()).type_as(hidden_states)
+        attn_output = block.attn2(norm_hidden_states, encoder_hidden_states, None, None)
+        hidden_states = hidden_states + attn_output
+
+        norm_hidden_states = modulate(block.norm3(hidden_states.float()), c_shift_msa, c_scale_msa, frames)
+        ff_output = block.ffn(norm_hidden_states.type_as(hidden_states))
+        return (hidden_states.float() + gated(ff_output.float(), c_gate_msa, frames)).type_as(hidden_states)
+
     class Transformer(torch.nn.Module):
+        """``WanTransformer3DModel.forward``. With ``expand_timesteps`` (timestep [batch, tokens]) the timestep
+        embedding and the modulations are computed per latent frame: diffusers gives all the tokens of a latent frame
+        the same timestep (WanPipeline: one for all, WanImageToVideoPipeline: 0 for the first frame), and the per-token
+        tensors [batch, tokens, 6, dim] take gigabytes at 720p."""
+
         def __init__(self, transformer):
             super().__init__()
             self.transformer = transformer
 
         def forward(self, hidden_states, timestep, encoder_hidden_states):
-            return self.transformer(
-                hidden_states=hidden_states,
-                timestep=timestep,
-                encoder_hidden_states=encoder_hidden_states,
-                return_dict=False,
-            )[0]
+            model = self.transformer
+            if timestep.ndim != 2:
+                return model(
+                    hidden_states=hidden_states,
+                    timestep=timestep,
+                    encoder_hidden_states=encoder_hidden_states,
+                    return_dict=False,
+                )[0]
+            batch_size, _, num_frames, height, width = hidden_states.shape
+            p_t, p_h, p_w = model.config.patch_size
+            frames, post_height, post_width = num_frames // p_t, height // p_h, width // p_w
+
+            rotary_emb = model.rope(hidden_states)
+            hidden_states = model.patch_embedding(hidden_states).flatten(2).transpose(1, 2).contiguous()
+
+            # The timestep of the first token of every latent frame: [batch, frames].
+            frame_timestep = timestep.reshape(batch_size, frames, post_height * post_width)[:, :, 0]
+            temb, timestep_proj, encoder_hidden_states, _ = model.condition_embedder(
+                frame_timestep.flatten(), encoder_hidden_states, None, timestep_seq_len=frames
+            )
+            timestep_proj = timestep_proj.unflatten(2, (6, -1))  # [batch, frames, 6, dim]
+            for block in model.blocks:
+                hidden_states = block_forward(
+                    block, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, frames
+                )
+
+            shift, scale = (model.scale_shift_table.unsqueeze(0) + temb.unsqueeze(2)).chunk(2, dim=2)
+            hidden_states = modulate(model.norm_out(hidden_states.float()), shift, scale, frames)
+            hidden_states = model.proj_out(hidden_states.type_as(encoder_hidden_states))
+            hidden_states = hidden_states.reshape(batch_size, frames, post_height, post_width, p_t, p_h, p_w, -1)
+            hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
+            return hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
     class VaeDecoder(torch.nn.Module):
-        """``AutoencoderKLWan._decode`` over the whole video."""
+        """``AutoencoderKLWan._decode`` over the whole video, and the feature cache after its last frame."""
+
+        def __init__(self, vae):
+            super().__init__()
+            self.vae = vae
+            self.convs = _cached_convs(vae.decoder)
+
+        def forward(self, latent_sample):
+            caches = []
+            for conv in self.convs:
+                conv._cache_sink = caches
+            # `first_chunk` makes the Wan2.2 residual up blocks drop the frames duplicated from the first latent frame,
+            # as for the first chunk of the chunked decoding.
+            sample = self.vae.decoder(self.vae.post_quant_conv(latent_sample), first_chunk=True)
+            for conv in self.convs:
+                conv._cache_sink = None
+            if len(caches) != len(self.convs):
+                raise RuntimeError(f"{len(caches)} caches recorded for {len(self.convs)} causal convolutions")
+            if self.vae.config.patch_size is not None:
+                sample = unpatchify(sample, patch_size=self.vae.config.patch_size)
+            return (torch.clamp(sample, min=-1.0, max=1.0), *caches)
+
+    class VaeDecoderWithCache(torch.nn.Module):
+        """A step of ``AutoencoderKLWan._decode`` after the first latent frame: one latent frame and the feature cache
+        in, ``scale_factor_temporal`` frames and the updated cache out."""
 
         def __init__(self, vae):
             super().__init__()
             self.vae = vae
 
-        def forward(self, latent_sample):
-            # `first_chunk` makes the Wan2.2 residual up blocks drop the frames duplicated from the first latent frame,
-            # as for the first chunk of the chunked decoding.
-            sample = self.vae.decoder(self.vae.post_quant_conv(latent_sample), first_chunk=True)
+        def forward(self, latent_sample, *caches):
+            feat_cache = list(caches)
+            sample = self.vae.decoder(self.vae.post_quant_conv(latent_sample), feat_cache=feat_cache, feat_idx=[0])
             if self.vae.config.patch_size is not None:
                 sample = unpatchify(sample, patch_size=self.vae.config.patch_size)
-            return torch.clamp(sample, min=-1.0, max=1.0)
+            return (torch.clamp(sample, min=-1.0, max=1.0), *feat_cache)
 
     class VaeEncoder(torch.nn.Module):
         """``AutoencoderKLWan._encode`` over the whole video: the parameters of the latent distribution."""
@@ -190,7 +352,7 @@ def _build_export_modules():
                 sample = patchify(sample, patch_size=self.vae.config.patch_size)
             return self.vae.quant_conv(self.vae.encoder(sample))
 
-    return TextEncoder, Transformer, VaeDecoder, VaeEncoder
+    return TextEncoder, Transformer, VaeDecoder, VaeEncoder, VaeDecoderWithCache
 
 
 def _check_dynamic_dims(ov_model: ov.Model, expected: dict[str, tuple[int, ...]]) -> None:
@@ -239,9 +401,15 @@ class WanExporter(NativeExporter):
             compression,
         )
         logger.info("Exporting the VAE decoder")
-        self._save(partial(self._convert_vae, model_dir / "vae", decoder=True), output / "vae_decoder", compression)
+        self._save(partial(self._convert_vae, model_dir / "vae", "decoder"), output / "vae_decoder", compression)
+        self._save(
+            partial(self._convert_vae, model_dir / "vae", "decoder_with_cache"),
+            output / "vae_decoder",
+            compression,
+            filename="openvino_model_with_cache.xml",
+        )
         logger.info("Exporting the VAE encoder")
-        self._save(partial(self._convert_vae, model_dir / "vae", decoder=False), output / "vae_encoder", compression)
+        self._save(partial(self._convert_vae, model_dir / "vae", "encoder"), output / "vae_encoder", compression)
 
         copy_model_files(model_dir, output)
         for src, dst in (
@@ -259,8 +427,10 @@ class WanExporter(NativeExporter):
             convert_tokenizer(model_dir / "tokenizer", output / "tokenizer", left_padding=False)
         logger.info(f"Model exported to {output}")
 
-    def _save(self, convert: Callable[[], ov.Model], directory: Path, compression) -> None:
-        """Converts a model and saves it as ``directory/openvino_model.xml``.
+    def _save(
+        self, convert: Callable[[], ov.Model], directory: Path, compression, filename: str = "openvino_model.xml"
+    ) -> None:
+        """Converts a model and saves it as ``directory/filename``.
 
         A compressed model is compressed from a saved fp32 IR (as Molmo2Exporter does for its language model), so that
         the weights are memory-mapped from disk instead of staying in process memory next to the compressed ones. The
@@ -269,7 +439,7 @@ class WanExporter(NativeExporter):
         """
         ov_model = convert()
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / "openvino_model.xml"
+        path = directory / filename
         model_compression = resolve_compression(ov_model, self.args.weight_format, compression)
         if model_compression is None:
             save_submodel(ov_model, path, self.args.weight_format, None)
@@ -287,7 +457,7 @@ class WanExporter(NativeExporter):
         from torch.export import Dim
         from transformers import UMT5EncoderModel
 
-        TextEncoder, _, _, _ = _build_export_modules()
+        TextEncoder, *_ = _build_export_modules()
         encoder = UMT5EncoderModel.from_pretrained(model_dir, dtype=torch.float32, variant=self.args.variant).eval()
         batch, length = 2, 7
         attention_mask = torch.ones(batch, length, dtype=torch.int64)
@@ -311,10 +481,13 @@ class WanExporter(NativeExporter):
         from diffusers import WanTransformer3DModel
         from torch.export import Dim
 
-        _, Transformer, _, _ = _build_export_modules()
+        _, Transformer, *_ = _build_export_modules()
         transformer = WanTransformer3DModel.from_pretrained(
             model_dir, torch_dtype=torch.float32, variant=self.args.variant
         ).eval()
+        for module in transformer.modules():
+            if hasattr(module, "processor") and type(module.processor).__name__ == "WanAttnProcessor":
+                module.processor = _WanAttnProcessor()
         config = transformer.config
         patch_t, patch_h, patch_w = config.patch_size
         # Distinct example sizes: torch.export gives equal sizes one symbol.
@@ -345,12 +518,13 @@ class WanExporter(NativeExporter):
         )
         return ov_model
 
-    def _convert_vae(self, model_dir: Path, decoder: bool) -> ov.Model:
+    def _convert_vae(self, model_dir: Path, kind: str) -> ov.Model:
+        """``kind``: "decoder" (whole video, with the caches), "decoder_with_cache" (a frame) or "encoder"."""
         import torch
         from diffusers import AutoencoderKLWan
         from torch.export import Dim
 
-        _, _, VaeDecoder, VaeEncoder = _build_export_modules()
+        _, _, VaeDecoder, VaeEncoder, VaeDecoderWithCache = _build_export_modules()
         vae = AutoencoderKLWan.from_pretrained(model_dir, torch_dtype=torch.float32, variant=self.args.variant).eval()
         _patch_vae_for_export(vae)
         config = vae.config
@@ -358,20 +532,35 @@ class WanExporter(NativeExporter):
         # Distinct example sizes, and 1 + k latent frames with k > 1 so that the temporal resampling is traced with
         # cached frames.
         batch, latent_frames, latent_height, latent_width = 2, 3, 4, 5
-        if decoder:
-            name, output_name = "latent_sample", "sample"
-            example = torch.randn(batch, config.z_dim, latent_frames, latent_height, latent_width)
-            module = VaeDecoder(vae)
+        latent = torch.randn(batch, config.z_dim, latent_frames, latent_height, latent_width)
+        num_caches = len(_cached_convs(vae.decoder))
+        if kind == "decoder":
+            input_names = ["latent_sample"]
+            output_names = ["sample", *(f"present_cache.{i}" for i in range(num_caches))]
+            module, args, dynamic_shapes = VaeDecoder(vae), (latent,), ({**dims},)
+        elif kind == "decoder_with_cache":
+            # The caches after the example frames, from the whole-video decoder.
+            with torch.no_grad():
+                caches = VaeDecoder(vae)(latent)[1:]
+            input_names = ["latent_sample", *(f"past_cache.{i}" for i in range(num_caches))]
+            output_names = ["sample", *(f"present_cache.{i}" for i in range(num_caches))]
+            spatial = {0: Dim.AUTO, 3: Dim.AUTO, 4: Dim.AUTO}
+            module = VaeDecoderWithCache(vae)
+            args = (latent[:, :, -1:], *caches)
+            # The variadic `caches` take one nested spec.
+            dynamic_shapes = ({**spatial}, tuple({**spatial} for _ in caches))
         else:
-            name, output_name = "sample", "latent_parameters"
+            input_names, output_names = ["sample"], ["latent_parameters"]
             frames = (latent_frames - 1) * config.scale_factor_temporal + 1
-            spatial = config.scale_factor_spatial
-            example = torch.rand(batch, 3, frames, latent_height * spatial, latent_width * spatial) * 2 - 1
-            module = VaeEncoder(vae)
-        ep = torch_export(module, args=(example,), dynamic_shapes={name: dims})
-        del module, vae
-        ov_model = convert_exported_program(ep, [name], [output_name])
+            spatial_scale = config.scale_factor_spatial
+            example = torch.rand(batch, 3, frames, latent_height * spatial_scale, latent_width * spatial_scale) * 2 - 1
+            module, args, dynamic_shapes = VaeEncoder(vae), (example,), ({**dims},)
+        ep = torch_export(module, args=args, dynamic_shapes=dynamic_shapes)
+        del module, vae, args
+        ov_model = convert_exported_program(ep, input_names, output_names)
         del ep
         gc.collect()
-        _check_dynamic_dims(ov_model, {name: tuple(dims)})
+        flat_shapes = [dynamic_shapes[0], *(dynamic_shapes[1] if len(dynamic_shapes) > 1 else ())]
+        expected = {name: tuple(shape) for name, shape in zip(input_names, flat_shapes)}
+        _check_dynamic_dims(ov_model, expected)
         return ov_model
