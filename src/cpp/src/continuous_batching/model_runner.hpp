@@ -545,17 +545,14 @@ public:
         }
         const ov::Output<const ov::Node> output = m_request.get_compiled_model().output(_hidden_state_output_name());
         const ov::PartialShape& pshape = output.get_partial_shape();
-        if (pshape.rank().is_dynamic() || pshape.rank().get_length() < 2 || pshape[0].is_static()) {
+        if (pshape.rank().is_dynamic() || pshape.rank().get_length() < 2 || pshape[0].is_static() ||
+            pshape[pshape.rank().get_length() - 1].is_dynamic()) {
             return;
         }
-        ov::Shape shape{1};
-        for (size_t i = 1; i < static_cast<size_t>(pshape.rank().get_length()); ++i) {
-            if (pshape[i].is_dynamic()) {
-                return;
-            }
-            shape.push_back(pshape[i].get_length());
+        m_hidden_state_output_shape.clear();
+        for (const auto& dim : pshape) {
+            m_hidden_state_output_shape.push_back(dim.is_static() ? dim.get_length() : 1);
         }
-        m_hidden_state_output_shape = std::move(shape);
         m_hidden_state_output = output;
     }
 
