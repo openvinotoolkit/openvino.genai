@@ -231,7 +231,6 @@ protected:
             m_sampler->set_collect_draft_proposals(true);
             m_generation_config.set_eos_token_id(0);
             m_model_runner = std::make_shared<ModelRunner>(compile_draft_model(token, runner_up), 4, 1);
-            eagle_mode_enabled = true;
         }
 
         const std::vector<SequenceGroup::Ptr>& requests() const {
