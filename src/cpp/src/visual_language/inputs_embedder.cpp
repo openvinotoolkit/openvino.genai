@@ -548,10 +548,6 @@ void InputsEmbedder::finish_chat() {
     m_impl->finish_chat();
 }
 
-void InputsEmbedder::release_request_prompt_history() {
-    m_impl->release_request_prompt_history();
-}
-
 bool InputsEmbedder::requires_request_prompt_ids() const {
     return m_impl->requires_request_prompt_ids();
 }
