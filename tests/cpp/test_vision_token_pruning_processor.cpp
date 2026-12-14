@@ -32,5 +32,6 @@ TEST(VisionTokenPruningProcessor, PrunerSurvivesReturnToZeroRatio) {
     processor.set_config(config);
     config.pruning_ratio = 0;
     processor.set_config(config);
+    EXPECT_TRUE(processor.is_available());
     EXPECT_EQ(processor.get_config().pruning_ratio, 0u);
 }
