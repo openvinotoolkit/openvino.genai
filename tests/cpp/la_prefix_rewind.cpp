@@ -39,9 +39,7 @@ GenerationConfig make_rewind_config() {
 }
 
 ov::Tensor prompt_tensor() {
-    ov::Tensor input_ids(ov::element::i64, ov::Shape{PROMPT.size()});
-    std::copy(PROMPT.begin(), PROMPT.end(), input_ids.data<int64_t>());
-    return input_ids;
+    return i64_tensor(PROMPT, {PROMPT.size()});
 }
 
 // Logits row i is one-hot on (position_ids[i] + 1) % VOCAB_SIZE, so the greedy tokens follow the positions run.
@@ -117,26 +115,16 @@ protected:
                     }
                 }
             }
-            const auto add_input = [&parameters](const std::string& name,
-                                                 const ov::element::Type& type,
-                                                 const ov::PartialShape& shape) {
-                auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-                parameter->output(0).get_tensor().set_names({name});
-                parameters.push_back(parameter);
-                return parameter;
-            };
-            add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            const auto position_ids = add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+            const ov::ParameterVector paged_attention_parameters = make_paged_attention_parameters();
+            parameters.insert(parameters.end(), paged_attention_parameters.begin(), paged_attention_parameters.end());
+            const auto& position_ids = paged_attention_parameters[1];
             if (linear_attention) {
-                add_input("linear_attention_block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-                add_input("linear_attention_block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-                add_input("linear_attention_past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-                add_input("linear_attention_cache_interval", ov::element::i32, ov::PartialShape::dynamic(1));
+                for (const char* name : {"linear_attention_block_indices",
+                                         "linear_attention_block_indices_begins",
+                                         "linear_attention_past_lens",
+                                         "linear_attention_cache_interval"}) {
+                    add_parameter(parameters, name, ov::element::i32, ov::PartialShape::dynamic(1));
+                }
             }
             outputs.push_back(make_position_logits(position_ids));
             if (omni_outputs) {

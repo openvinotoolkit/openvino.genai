@@ -71,16 +71,6 @@ struct AssistantWeights {
     float cache = 1.f;
 };
 
-std::shared_ptr<ov::op::v0::Parameter> add_input(ov::ParameterVector& parameters,
-                                                 const std::string& name,
-                                                 const ov::element::Type& type,
-                                                 const ov::PartialShape& shape) {
-    auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-    parameter->output(0).get_tensor().set_names({name});
-    parameters.push_back(parameter);
-    return parameter;
-}
-
 ov::Output<ov::Node> sum_all(const ov::Output<ov::Node>& input) {
     const auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 2, 3});
     return std::make_shared<ov::op::v1::ReduceSum>(input, axes, false);
@@ -95,22 +85,16 @@ ov::Output<ov::Node> to_rows(const ov::Output<ov::Node>& input, size_t width) {
 
 // The ports of an assistant converted to paged attention as a draft model.
 ov::InferRequest compile_assistant(const AssistantWeights& weights) {
-    ov::ParameterVector parameters;
-    const auto inputs_embeds =
-        add_input(parameters, "inputs_embeds", ov::element::f32, ov::PartialShape{-1, EMBEDDING_SIZE + HIDDEN_SIZE});
-    const auto position_ids = add_input(parameters, "position_ids", ov::element::i64, ov::PartialShape{-1});
-    for (const char* name : {"past_lens", "subsequence_begins", "block_indices", "block_indices_begins"}) {
-        add_input(parameters, name, ov::element::i32, ov::PartialShape{-1});
-    }
-    add_input(parameters, "max_context_len", ov::element::i32, ov::PartialShape{});
-    const auto narrow_key = add_input(parameters,
-                                      "key_cache.0",
-                                      ov::element::f32,
-                                      ov::PartialShape{-1, 1, BLOCK_SIZE, NARROW_HEAD});
-    add_input(parameters, "value_cache.0", ov::element::f32, ov::PartialShape{-1, 1, BLOCK_SIZE, NARROW_HEAD});
+    ov::ParameterVector parameters =
+        make_paged_attention_parameters("inputs_embeds", ov::element::f32, {-1, EMBEDDING_SIZE + HIDDEN_SIZE});
+    const auto inputs_embeds = parameters[0];
+    const auto position_ids = parameters[1];
+    const auto narrow_key =
+        add_parameter(parameters, "key_cache.0", ov::element::f32, ov::PartialShape{-1, 1, BLOCK_SIZE, NARROW_HEAD});
+    add_parameter(parameters, "value_cache.0", ov::element::f32, ov::PartialShape{-1, 1, BLOCK_SIZE, NARROW_HEAD});
     const auto wide_key =
-        add_input(parameters, "key_cache.1", ov::element::f32, ov::PartialShape{-1, 1, BLOCK_SIZE, WIDE_HEAD});
-    add_input(parameters, "value_cache.1", ov::element::f32, ov::PartialShape{-1, 1, BLOCK_SIZE, WIDE_HEAD});
+        add_parameter(parameters, "key_cache.1", ov::element::f32, ov::PartialShape{-1, 1, BLOCK_SIZE, WIDE_HEAD});
+    add_parameter(parameters, "value_cache.1", ov::element::f32, ov::PartialShape{-1, 1, BLOCK_SIZE, WIDE_HEAD});
 
     const auto embeds_weights = ov::op::v0::Constant::create(ov::element::f32,
                                                              ov::Shape{EMBEDDING_SIZE + HIDDEN_SIZE, 1},
@@ -539,7 +523,7 @@ namespace {
 // A Gemma4 lm_head: final norm, MatMul, then soft-capping Divide -> Tanh -> Multiply above it.
 std::shared_ptr<ov::Model> make_main_model_with_logits_only(bool with_lm_head) {
     ov::ParameterVector parameters;
-    const auto hidden = add_input(parameters, "hidden", ov::element::f32, ov::PartialShape{-1, -1, HIDDEN_SIZE});
+    const auto hidden = add_parameter(parameters, "hidden", ov::element::f32, ov::PartialShape{-1, -1, HIDDEN_SIZE});
     const auto norm = std::make_shared<ov::op::v1::Multiply>(
         hidden,
         ov::op::v0::Constant::create(ov::element::f32, ov::Shape{HIDDEN_SIZE}, {2.f, 3.f}));
@@ -589,34 +573,20 @@ constexpr size_t MAX_NEW_TOKENS = 5;
 constexpr size_t NUM_ASSISTANT_TOKENS = 2;
 
 ov::Tensor prompt_tensor() {
-    ov::Tensor input_ids(ov::element::i64, ov::Shape{PROMPT.size()});
-    std::copy(PROMPT.begin(), PROMPT.end(), input_ids.data<int64_t>());
-    return input_ids;
+    return i64_tensor(PROMPT, {PROMPT.size()});
 }
 
 // The model ignores its inputs. Its rows, one per batched token, are logits one-hot on MAIN_TOKEN and zero hidden
 // states.
 ov::InferRequest compile_main_model() {
-    ov::ParameterVector parameters;
-    add_input(parameters, "input_ids", ov::element::i64, ov::PartialShape{-1});
-    add_input(parameters, "position_ids", ov::element::i64, ov::PartialShape{-1});
-    for (const char* name : {"past_lens", "subsequence_begins", "block_indices", "block_indices_begins"}) {
-        add_input(parameters, name, ov::element::i32, ov::PartialShape{-1});
-    }
-    add_input(parameters, "max_context_len", ov::element::i32, ov::PartialShape{});
-
-    std::vector<float> rows(MAX_NUM_BATCHED_TOKENS * MAIN_VOCAB_SIZE, 0.f);
-    for (size_t row = 0; row < MAX_NUM_BATCHED_TOKENS; ++row) {
-        rows[row * MAIN_VOCAB_SIZE + static_cast<size_t>(MAIN_TOKEN)] = 1.f;
-    }
     const auto logits =
-        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{MAX_NUM_BATCHED_TOKENS, 1, MAIN_VOCAB_SIZE}, rows);
-    logits->output(0).get_tensor().set_names({"logits"});
+        make_one_hot_logits(std::vector<int64_t>(MAX_NUM_BATCHED_TOKENS, MAIN_TOKEN), MAIN_VOCAB_SIZE);
     const auto hidden = ov::op::v0::Constant::create(ov::element::f32,
                                                      ov::Shape{MAX_NUM_BATCHED_TOKENS, 1, HIDDEN_SIZE},
                                                      std::vector<float>(MAX_NUM_BATCHED_TOKENS * HIDDEN_SIZE, 0.f));
     hidden->output(0).get_tensor().set_names({"last_hidden_state"});
-    const auto model = std::make_shared<ov::Model>(ov::OutputVector{logits, hidden}, parameters);
+    const auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{logits, hidden}, make_paged_attention_parameters());
     return ov::Core().compile_model(model, "CPU").create_infer_request();
 }
 
@@ -624,13 +594,8 @@ ov::InferRequest compile_main_model() {
 // whose logits v * x - v^2 / 2 peak at token x. The prompt rows hold 5 / 4, 6 / 4 and 7 / 4.
 std::shared_ptr<ov::Model> make_main_model_with_lm_head() {
     namespace op = ov::opset13;
-    ov::ParameterVector parameters;
-    const auto input_ids = add_input(parameters, "input_ids", ov::element::i64, ov::PartialShape{-1});
-    add_input(parameters, "position_ids", ov::element::i64, ov::PartialShape{-1});
-    for (const char* name : {"past_lens", "subsequence_begins", "block_indices", "block_indices_begins"}) {
-        add_input(parameters, name, ov::element::i32, ov::PartialShape{-1});
-    }
-    add_input(parameters, "max_context_len", ov::element::i32, ov::PartialShape{});
+    const ov::ParameterVector parameters = make_paged_attention_parameters();
+    const auto& input_ids = parameters[0];
 
     const auto scalar = [](float value) {
         return op::Constant::create(ov::element::f32, ov::Shape{}, {value});
@@ -804,12 +769,12 @@ std::pair<std::string, ov::Tensor> serialize_model(const std::shared_ptr<ov::Mod
 ModelsMap make_embedder_models() {
     namespace op = ov::opset13;
     ov::ParameterVector vision_parameters;
-    const auto pixels = add_input(vision_parameters, "pixel_values", ov::element::f32, ov::PartialShape{1, 6});
-    add_input(vision_parameters, "image_grid_thw", ov::element::i64, ov::PartialShape{1, 3});
+    const auto pixels = add_parameter(vision_parameters, "pixel_values", ov::element::f32, ov::PartialShape{1, 6});
+    add_parameter(vision_parameters, "image_grid_thw", ov::element::i64, ov::PartialShape{1, 3});
     const auto vision = std::make_shared<ov::Model>(ov::OutputVector{pixels}, vision_parameters);
 
     ov::ParameterVector text_parameters;
-    const auto input_ids = add_input(text_parameters, "input_ids", ov::element::i64, ov::PartialShape{1, -1});
+    const auto input_ids = add_parameter(text_parameters, "input_ids", ov::element::i64, ov::PartialShape{1, -1});
     const auto embeddings = std::make_shared<op::Unsqueeze>(std::make_shared<op::Convert>(input_ids, ov::element::f32),
                                                             op::Constant::create(ov::element::i64, {1}, {2}));
     const auto text = std::make_shared<ov::Model>(ov::OutputVector{embeddings}, text_parameters);
@@ -824,12 +789,12 @@ std::shared_ptr<ov::Model> make_exported_assistant() {
         return op::Constant::create(ov::element::i64, {values.size()}, values);
     };
     ov::ParameterVector parameters;
-    const auto embeds = add_input(parameters,
-                                  "inputs_embeds",
-                                  ov::element::f32,
-                                  ov::PartialShape{-1, -1, EMBEDDING_SIZE + HIDDEN_SIZE});
-    add_input(parameters, "position_ids", ov::element::i64, ov::PartialShape{-1, -1});
-    const auto attention_mask = add_input(parameters, "attention_mask", ov::element::i64, ov::PartialShape{-1, -1});
+    const auto embeds = add_parameter(parameters,
+                                      "inputs_embeds",
+                                      ov::element::f32,
+                                      ov::PartialShape{-1, -1, EMBEDDING_SIZE + HIDDEN_SIZE});
+    add_parameter(parameters, "position_ids", ov::element::i64, ov::PartialShape{-1, -1});
+    const auto attention_mask = add_parameter(parameters, "attention_mask", ov::element::i64, ov::PartialShape{-1, -1});
 
     const auto query_rows = std::make_shared<op::MatMul>(
         embeds,
@@ -855,8 +820,8 @@ std::shared_ptr<ov::Model> make_exported_assistant() {
     ov::OutputVector attentions;
     for (const std::string kind : {"full", "sliding"}) {
         const ov::PartialShape kv_shape{-1, 1, -1, NARROW_HEAD};
-        const auto key = add_input(parameters, kind + "_attention_key", ov::element::f32, kv_shape);
-        const auto value = add_input(parameters, kind + "_attention_value", ov::element::f32, kv_shape);
+        const auto key = add_parameter(parameters, kind + "_attention_key", ov::element::f32, kv_shape);
+        const auto value = add_parameter(parameters, kind + "_attention_value", ov::element::f32, kv_shape);
         attentions.push_back(std::make_shared<op::ScaledDotProductAttention>(
             query,
             repeat_kv(key),

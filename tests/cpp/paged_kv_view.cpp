@@ -12,7 +12,6 @@
 #include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "helper.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/runtime/core.hpp"
 #include "scheduler_test_utils.hpp"
@@ -41,9 +40,7 @@ std::shared_ptr<ov::Model> make_two_width_cache_model() {
                                          static_cast<int64_t>(LAYER_SHAPES[layer].heads),
                                          static_cast<int64_t>(CPU_BLOCK_SIZE),
                                          static_cast<int64_t>(LAYER_SHAPES[layer].head_size)};
-            auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-            parameter->output(0).get_tensor().set_names({prefix + std::to_string(layer)});
-            parameters.push_back(parameter);
+            const auto parameter = add_parameter(parameters, prefix + std::to_string(layer), ov::element::f32, shape);
             outputs.push_back(std::make_shared<ov::op::v3::ShapeOf>(parameter));
         }
     }

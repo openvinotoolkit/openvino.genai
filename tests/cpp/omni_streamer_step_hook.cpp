@@ -25,7 +25,6 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "sequence_group.hpp"
 #include "utils.hpp"
@@ -130,8 +129,7 @@ protected:
         HookedRequest request;
         ov::Tensor embeddings(ov::element::f32, {1, PROMPT.size(), HIDDEN_SIZE});
         std::fill_n(embeddings.data<float>(), embeddings.get_size(), 0.5f);
-        ov::Tensor prompt_ids(ov::element::i64, {1, PROMPT.size()});
-        std::copy(PROMPT.begin(), PROMPT.end(), prompt_ids.data<int64_t>());
+        const ov::Tensor prompt_ids = i64_tensor(PROMPT, {1, PROMPT.size()});
         StepRequestInputs inputs{embeddings, prompt_ids, {}, std::nullopt};
         auto state = hook.before_add_request(inputs, std::make_shared<OmniStreamerPayload>(request.streamer));
         EXPECT_NE(state, nullptr);
@@ -206,9 +204,7 @@ TEST_F(TestOmniStreamerStepHook, last_token_has_no_hidden_row) {
 
 TEST_F(TestOmniStreamerStepHook, takes_prompt_ids_from_token_inputs) {
     auto streamer = std::make_shared<RecordingStreamer>();
-    ov::Tensor tokens(ov::element::i64, {1, PROMPT.size()});
-    std::copy(PROMPT.begin(), PROMPT.end(), tokens.data<int64_t>());
-    StepRequestInputs inputs{tokens, std::nullopt, {}, std::nullopt};
+    StepRequestInputs inputs{i64_tensor(PROMPT, {1, PROMPT.size()}), std::nullopt, {}, std::nullopt};
     auto state = hook.before_add_request(inputs, std::make_shared<OmniStreamerPayload>(streamer));
     ASSERT_NE(state, nullptr);
     hook.after_remove_request(*state, GenerationStatus::STOP);
@@ -219,9 +215,7 @@ TEST_F(TestOmniStreamerStepHook, takes_prompt_ids_from_token_inputs) {
 }
 
 TEST_F(TestOmniStreamerStepHook, takes_only_omni_streamer_payloads) {
-    ov::Tensor tokens(ov::element::i64, {1, PROMPT.size()});
-    std::copy(PROMPT.begin(), PROMPT.end(), tokens.data<int64_t>());
-    StepRequestInputs inputs{tokens, std::nullopt, {}, std::nullopt};
+    StepRequestInputs inputs{i64_tensor(PROMPT, {1, PROMPT.size()}), std::nullopt, {}, std::nullopt};
     EXPECT_EQ(hook.before_add_request(inputs, nullptr), nullptr);
     EXPECT_THROW(hook.before_add_request(inputs, std::make_shared<StepRequestPayload>()), ov::Exception);
 }
@@ -422,9 +416,7 @@ GenerationConfig make_config() {
 }
 
 ov::Tensor prompt_tensor() {
-    ov::Tensor tensor(ov::element::i64, {1, PIPELINE_PROMPT.size()});
-    std::copy(PIPELINE_PROMPT.begin(), PIPELINE_PROMPT.end(), tensor.data<int64_t>());
-    return tensor;
+    return i64_tensor(PIPELINE_PROMPT, {1, PIPELINE_PROMPT.size()});
 }
 
 class PassiveStepHook : public IStepHook {
@@ -485,25 +477,12 @@ protected:
     private:
         // Both hidden outputs carry the fed token's id, so a test can tell which rows reached the streamer.
         static std::shared_ptr<ov::Model> make_model() {
-            ov::ParameterVector parameters;
-            const auto add_input =
-                [&parameters](const std::string& name, const ov::element::Type& type, const ov::PartialShape& shape) {
-                    auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
-                    parameter->output(0).get_tensor().set_names({name});
-                    parameters.push_back(parameter);
-                };
-            add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-            add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-            add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+            ov::ParameterVector parameters = make_paged_attention_parameters();
             // One KV cache layer, so initialize_pipeline finds a KV cache to size blocks from.
             const ov::element::Type kv_cache_type = ov::Core().get_property("CPU", ov::hint::kv_cache_precision);
             const ov::PartialShape kv_cache_shape{ov::Dimension::dynamic(), 1, 32, 2};
-            add_input("key_cache.0", kv_cache_type, kv_cache_shape);
-            add_input("value_cache.0", kv_cache_type, kv_cache_shape);
+            const auto key_cache = add_parameter(parameters, "key_cache.0", kv_cache_type, kv_cache_shape);
+            const auto value_cache = add_parameter(parameters, "value_cache.0", kv_cache_type, kv_cache_shape);
 
             const auto ids = std::make_shared<ov::op::v0::Convert>(parameters[0], ov::element::f32);
             const auto column_shape = ov::op::v0::Constant::create(ov::element::i64, {3}, {-1, 1, 1});
@@ -517,8 +496,7 @@ protected:
                 std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(hidden, zeros), bias);
             logits->output(0).get_tensor().set_names({"logits"});
             // Consumes the cache inputs, as get_dummy_model in helper.cpp does.
-            const auto kv_cache =
-                std::make_shared<ov::op::v0::Concat>(ov::OutputVector{parameters[7], parameters[8]}, 1);
+            const auto kv_cache = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{key_cache, value_cache}, 1);
             return std::make_shared<ov::Model>(ov::OutputVector{logits, hidden, intermediate, kv_cache}, parameters);
         }
     };
@@ -684,8 +662,7 @@ TEST_F(TestOmniStreamerStepHookPipeline, prefix_cache_hit_keeps_every_prompt_row
     for (size_t i = 0; i < prompt.size(); ++i) {
         prompt[i] = static_cast<int64_t>(1 + i % 6);
     }
-    ov::Tensor prompt_ids(ov::element::i64, {1, prompt.size()});
-    std::copy(prompt.begin(), prompt.end(), prompt_ids.data<int64_t>());
+    const ov::Tensor prompt_ids = i64_tensor(prompt, {1, prompt.size()});
     pipeline.generate_with_omni_streamer({prompt_ids}, {make_config()}, std::monostate{}, streamer);
     const auto second = std::make_shared<RecordingStreamer>();
     const auto results = pipeline.generate_with_omni_streamer({prompt_ids}, {make_config()}, std::monostate{}, second);
