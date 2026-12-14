@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "continuous_batching/scheduler.hpp"
+#include "helper.hpp"
 #include "logger.hpp"
 #include "openvino/core/except.hpp"
 #include "scheduler_test_utils.hpp"
@@ -170,9 +171,7 @@ protected:
 
     // Adds the draft copy through add_request(), registers it with hook and keeps it in handles.
     GenerationHandle add_draft(uint64_t request_id, const GenerationConfig& config = make_config()) {
-        ov::Tensor input_ids(ov::element::i64, ov::Shape{PROMPT.size()});
-        std::copy(PROMPT.begin(), PROMPT.end(), input_ids.data<int64_t>());
-        GenerationHandle handle = draft->add_request(request_id, input_ids, config);
+        GenerationHandle handle = draft->add_request(request_id, i64_tensor(PROMPT, {PROMPT.size()}), config);
         hook->register_draft_request(request_id, handle);
         handles.insert_or_assign(request_id, handle);
         return handle;
