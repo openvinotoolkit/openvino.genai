@@ -14,9 +14,9 @@
 #include <vector>
 
 #include "continuous_batching/model_runner.hpp"
+#include "helper.hpp"
 #include "lm_extra_inputs/extra_input_fillers.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "utils.hpp"
 
@@ -28,28 +28,20 @@ constexpr size_t EXTRA_INPUTS_HIDDEN_SIZE = 4;
 
 // A DFlash draft reads its target rows from a hidden_states input, which the plain fixture model lacks.
 inline std::shared_ptr<ov::Model> create_extra_inputs_model(bool with_hidden_states_input = false) {
-    ov::ParameterVector params;
-    auto add_input = [&](const std::string& name, const ov::element::Type& type, const ov::PartialShape& pshape) {
-        auto p = std::make_shared<ov::op::v0::Parameter>(type, pshape);
-        p->output(0).get_tensor().set_names({name});
-        params.push_back(p);
-    };
-    add_input("inputs_embeds", ov::element::f32, ov::PartialShape{-1, static_cast<int64_t>(EXTRA_INPUTS_HIDDEN_SIZE)});
-    add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
-    add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
-    add_input("max_context_len", ov::element::i32, ov::PartialShape{});
-    add_input("per_layer_inputs", ov::element::f32, ov::PartialShape::dynamic(4));
-    add_input("ngram_embeddings", ov::element::f32, ov::PartialShape::dynamic(4));
-    add_input("deepstack_visual_embeds", ov::element::f32, ov::PartialShape::dynamic(3));
-    add_input("visual_pos_masks", ov::element::boolean, ov::PartialShape{1, -1});
-    add_input("token_type_ids", ov::element::i64, ov::PartialShape{-1, 1});
+    ov::ParameterVector params =
+        make_paged_attention_parameters("inputs_embeds",
+                                        ov::element::f32,
+                                        ov::PartialShape{-1, static_cast<int64_t>(EXTRA_INPUTS_HIDDEN_SIZE)});
+    add_parameter(params, "per_layer_inputs", ov::element::f32, ov::PartialShape::dynamic(4));
+    add_parameter(params, "ngram_embeddings", ov::element::f32, ov::PartialShape::dynamic(4));
+    add_parameter(params, "deepstack_visual_embeds", ov::element::f32, ov::PartialShape::dynamic(3));
+    add_parameter(params, "visual_pos_masks", ov::element::boolean, ov::PartialShape{1, -1});
+    add_parameter(params, "token_type_ids", ov::element::i64, ov::PartialShape{-1, 1});
     if (with_hidden_states_input) {
-        add_input("hidden_states",
-                  ov::element::f32,
-                  ov::PartialShape{-1, 1, static_cast<int64_t>(EXTRA_INPUTS_HIDDEN_SIZE)});
+        add_parameter(params,
+                      "hidden_states",
+                      ov::element::f32,
+                      ov::PartialShape{-1, 1, static_cast<int64_t>(EXTRA_INPUTS_HIDDEN_SIZE)});
     }
 
     auto logits = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 8}, {0.0f});
