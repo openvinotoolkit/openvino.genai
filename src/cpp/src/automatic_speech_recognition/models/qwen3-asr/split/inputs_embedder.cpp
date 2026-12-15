@@ -67,37 +67,17 @@ void expand_audio_tags_in_prompt(std::string& prompt,
 }  // namespace
 
 InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
-                                               const std::filesystem::path& model_dir,
+                                               const VLMModelSource& source,
                                                const Tokenizer& tokenizer,
                                                const std::string& device,
                                                const ov::AnyMap& properties)
     : InputsEmbedderQwen3ASR(config,
                              tokenizer,
-                             EmbeddingsModel::create(model_dir, config.scale_emb, device, properties),
-                             utils::singleton_core().read_model(model_dir / "openvino_audio_encoder_model.xml"),
-                             model_dir,
+                             EmbeddingsModel::create(source, config.scale_emb, device, properties),
+                             source.read_model("audio_encoder"),
+                             source.get_config_dir(),
                              device,
                              properties) {}
-
-InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
-                                               const ModelsMap& models_map,
-                                               const Tokenizer& tokenizer,
-                                               const std::filesystem::path& config_dir,
-                                               const std::string& device,
-                                               const ov::AnyMap& properties)
-    : InputsEmbedderQwen3ASR(
-          config,
-          tokenizer,
-          EmbeddingsModel::create(utils::get_model_weights_pair(models_map, "text_embeddings").first,
-                                  utils::get_model_weights_pair(models_map, "text_embeddings").second,
-                                  config.scale_emb,
-                                  device,
-                                  properties),
-          utils::singleton_core().read_model(utils::get_model_weights_pair(models_map, "audio_encoder").first,
-                                             utils::get_model_weights_pair(models_map, "audio_encoder").second),
-          config_dir,
-          device,
-          properties) {}
 
 InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
                                                const Tokenizer& tokenizer,

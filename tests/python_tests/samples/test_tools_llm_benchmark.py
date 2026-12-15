@@ -17,10 +17,16 @@ from utils.hugging_face import download_gguf_model
 from utils.constants import get_ov_cache_converted_models_dir
 from utils.kokoro_test_assets import prepare_tiny_kokoro_model_path
 from utils.kokoro_test_assets import prepare_tiny_kokoro_ov_path
+from utils.les_predictor import write_les_predictor
 from conftest import SAMPLES_PY_DIR, convert_model, download_test_content
+
+import re
 
 convert_draft_model = convert_model
 download_mask_image = download_test_content
+
+# CPU ignores the LES predictor after reading it: checks that --les_predictor reaches the pipeline
+les_predictor_path = write_les_predictor(get_ov_cache_converted_models_dir() / "les_predictor.safetensors")
 
 image_generation_prompt = \
    "side profile centered painted portrait, Gandhi rolling a blunt, "\
@@ -307,7 +313,25 @@ class TestBenchmarkLLM:
         # Run Python benchmark
         benchmark_script = SAMPLES_PY_DIR / 'llm_bench/benchmark.py'
         benchmark_py_command = [sys.executable, benchmark_script, "-m" , convert_model, "--draft_model", convert_draft_model, "-p", prompt] + sample_args
-        run_sample(benchmark_py_command)
+        result = run_sample(benchmark_py_command)
+        assert "Speculative decoding: draft tokens processed:" in result.stdout, (
+            "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
+        )
+        rates = re.findall(
+            r"draft candidate tokens: (\d+), accepted by main model: (\d+), "
+            r"rejected by main model: (\d+), acceptance rate: ([\d.]+)%, miss rate: ([\d.]+)%",
+            result.stdout,
+        )
+        control_command = [sys.executable, benchmark_script, "-m", convert_model, "-p", prompt] + sample_args
+        control = run_sample(control_command)
+        assert "Speculative decoding:" not in control.stdout
+        assert "Speculative decoding main model:" not in control.stdout
+        assert "Speculative decoding draft model:" not in control.stdout
+        assert len(rates) >= 2, "Expected numerical SD metrics for warm-up and measured generation"
+        for candidates, accepted, rejected, acceptance, miss in rates:
+            candidates, accepted, rejected = int(candidates), int(accepted), int(rejected)
+            assert float(acceptance) == pytest.approx(accepted / candidates * 100 if candidates else 0, abs=0.01)
+            assert float(miss) == pytest.approx(rejected / candidates * 100 if candidates else 0, abs=0.01)
 
     @pytest.mark.samples
     @pytest.mark.parametrize(
@@ -360,6 +384,9 @@ class TestBenchmarkLLM:
         assert "Speculative Decoding is activated" in result.stdout, (
             "Expected log message `Speculative Decoding is activated`not found in output"
         )
+        assert "Speculative decoding: draft tokens processed:" in result.stdout, (
+            "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
+        )
 
     @pytest.mark.samples
     @pytest.mark.parametrize(
@@ -397,6 +424,9 @@ class TestBenchmarkLLM:
         result = run_sample(benchmark_py_command)
         assert "Speculative Decoding is activated" in result.stdout, (
             "Expected log message `Speculative Decoding is activated`not found in output"
+        )
+        assert "Speculative decoding: draft tokens processed:" in result.stdout, (
+            "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
         )
 
     @pytest.mark.samples
@@ -1430,6 +1460,35 @@ class TestBenchmarkLLM:
         run_sample(benchmark_py_command)
 
     @pytest.mark.samples
+    @pytest.mark.parametrize("download_test_content", ["how_are_you_doing_today.wav"], indirect=True)
+    @pytest.mark.parametrize(
+        "convert_model",
+        ["tiny-random-gemma4", "tiny-random-gemma4-unified-it"],
+        indirect=True,
+    )
+    @pytest.mark.parametrize(
+        "sample_args",
+        [
+            ["-d", "cpu", "-n", "1", "-ic", "4", "--model-type", "speech-recognition", "--optimum"],
+            ["-d", "cpu", "-n", "1", "-ic", "4", "--model-type", "speech-recognition", "--genai"],
+        ],
+    )
+    def test_python_tool_llm_benchmark_gemma4_speech_to_text(self, download_test_content, convert_model, sample_args):
+        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
+        benchmark_py_command = [
+            sys.executable,
+            benchmark_script,
+            "-m",
+            convert_model,
+            "--media",
+            download_test_content,
+            "--prompt",
+            "Transcribe this audio.",
+        ] + sample_args
+        result = run_sample(benchmark_py_command)
+        assert "Input audio nums: 1" in result.stdout
+
+    @pytest.mark.samples
     @pytest.mark.transformers_higher_v5_1
     @pytest.mark.parametrize("convert_model", ["tiny-random-qwen3-omni"], indirect=True)
     @pytest.mark.parametrize(
@@ -1609,6 +1668,22 @@ class TestBenchmarkLLM:
         assert f"Input text: {{'prompt': '{VLM_DATASET_QUESTION}', 'media': <PIL." in result.stdout
 
     @pytest.mark.samples
+    @pytest.mark.parametrize(
+        "dataset_columns, repeated_role",
+        [
+            (["text=question", "text=answer"], "text"),
+            (["question", "text=answer"], "text"),
+            (["image=img", "question"], "image"),
+        ],
+    )
+    def test_python_tool_llm_benchmark_dataset_column_repeated_role(self, monkeypatch, dataset_columns, repeated_role):
+        monkeypatch.syspath_prepend(str(SAMPLES_PY_DIR / "llm_bench"))
+        from llm_bench_utils.model_utils import parse_dataset_columns
+
+        with pytest.raises(RuntimeError, match=f"--dataset_column sets the {repeated_role} column more than once"):
+            parse_dataset_columns(dataset_columns)
+
+    @pytest.mark.samples
     @pytest.mark.parametrize("download_test_content", ["cat.png"], indirect=True)
     @pytest.mark.parametrize(
         "convert_model, sample_args",
@@ -1728,6 +1803,12 @@ class TestBenchmarkLLM:
                 "tiny-random-qwen2",
                 ["--optimum", "--num_prefill_tokens", "30"],
                 "The reqested number num_prefill_tokens(30tokens) is larger than the actual number of input tokens in prompt",
+            ),
+            pytest.param(
+                "tiny-random-qwen2",
+                ["--num_prefill_tokens", "4", "--les_predictor", les_predictor_path],
+                f"LES predictor: {les_predictor_path}",
+                id="tiny-random-qwen2-les_predictor",
             ),
         ],
         indirect=["convert_model"],
