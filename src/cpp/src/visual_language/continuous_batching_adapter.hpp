@@ -393,7 +393,7 @@ private:
         auto text_streamer = std::make_shared<ThreadedStreamerWrapper>(streamer, tokenizer);
         const auto payload =
             std::make_shared<LFM3SpeechPayload>(request,
-                                                speech_request.streamer,
+                                                speech_request.streamer_guard,
                                                 text_streamer->has_callback() ? text_streamer : nullptr);
 
         // The hook writes the text streamer itself, so the pipeline streams nothing.
@@ -410,8 +410,6 @@ private:
             }
             throw;
         }
-        // The hook ends the text streamer with the request; this covers a request ended from outside the hook.
-        text_streamer->end();
         OPENVINO_ASSERT(payload->result, "LFM3-Omni speech request ended without a result");
         LFM3SpeechResult speech = std::move(*payload->result);
         const auto stop_time = std::chrono::steady_clock::now();

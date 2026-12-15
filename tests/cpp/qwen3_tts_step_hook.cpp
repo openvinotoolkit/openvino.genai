@@ -147,7 +147,7 @@ protected:
     }
 
     void remove(const Request& request, GenerationStatus status) {
-        m_hook.after_remove_request(*request.group->get_step_state(), status);
+        m_hook.after_remove_request(*request.group->get_step_state(), request.group, status);
     }
 
     std::shared_ptr<FakeFrameCodec> m_codec = std::make_shared<FakeFrameCodec>();

@@ -155,7 +155,7 @@ protected:
 
     void remove(HookedRequest& request, GenerationStatus status) {
         auto state = request.group->take_step_state();
-        hook.after_remove_request(*state, status);
+        hook.after_remove_request(*state, request.group, status);
     }
 
     OmniStreamerStepHook hook;
@@ -207,7 +207,7 @@ TEST_F(TestOmniStreamerStepHook, takes_prompt_ids_from_token_inputs) {
     StepRequestInputs inputs{i64_tensor(PROMPT, {1, PROMPT.size()}), std::nullopt, {}, std::nullopt};
     auto state = hook.before_add_request(inputs, std::make_shared<OmniStreamerPayload>(streamer));
     ASSERT_NE(state, nullptr);
-    hook.after_remove_request(*state, GenerationStatus::STOP);
+    hook.after_remove_request(*state, {}, GenerationStatus::STOP);
 
     ASSERT_EQ(streamer->writes.size(), 1u);
     EXPECT_EQ(streamer->writes.front().tokens, PROMPT);
@@ -425,7 +425,7 @@ public:
                                                          const std::shared_ptr<StepRequestPayload>&) override {
         return nullptr;
     }
-    void after_remove_request(StepRequestState&, GenerationStatus) override {}
+    void after_remove_request(StepRequestState&, const SequenceGroup::Ptr&, GenerationStatus) override {}
     std::vector<RequestOutcome> after_sampling(const std::vector<SequenceGroup::Ptr>& requests) override {
         return std::vector<RequestOutcome>(requests.size());
     }

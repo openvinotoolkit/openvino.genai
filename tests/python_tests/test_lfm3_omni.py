@@ -474,7 +474,11 @@ def test_text_streamer_ends_speech_generation(
 
 
 @SKIP_PA_ON_MACOS_ARM64
-def test_paged_attention_slow_text_streamer_does_not_stall_speech(omni_pa_pipe: ov_genai.OmniPipeline) -> None:
+@pytest.mark.parametrize("chunk_frames", [1, 9], ids=["regular_chunk", "final_flush"])
+@pytest.mark.parametrize("status", [ov_genai.StreamingStatus.STOP, ov_genai.StreamingStatus.CANCEL])
+def test_paged_attention_slow_text_streamer_does_not_stall_speech(
+    omni_pa_pipe: ov_genai.OmniPipeline, chunk_frames: int, status: ov_genai.StreamingStatus
+) -> None:
     # The first write waits for a speech chunk, which only a decode that goes on without the text streamer can make.
     chunk_streamed = threading.Event()
 
@@ -483,8 +487,8 @@ def test_paged_attention_slow_text_streamer_does_not_stall_speech(omni_pa_pipe: 
 
         def write(self, token: int | list[int]) -> ov_genai.StreamingStatus:
             super().write(token)
-            self.unblocked = chunk_streamed.wait(timeout=60)
-            return ov_genai.StreamingStatus.STOP
+            self.unblocked = chunk_streamed.wait(timeout=5)
+            return status
 
     def on_chunk(chunk: ov.Tensor) -> ov_genai.StreamingStatus:
         chunk_streamed.set()
@@ -494,7 +498,7 @@ def test_paged_attention_slow_text_streamer_does_not_stall_speech(omni_pa_pipe: 
     result = omni_pa_pipe.generate(
         PROMPT,
         text_config=_text_config(1000),
-        talker_speech_config=_speech_config(8, audio_chunk_frames=1),
+        talker_speech_config=_speech_config(8, audio_chunk_frames=chunk_frames),
         streamer=collector,
         speech_streamer=on_chunk,
     )
@@ -684,6 +688,13 @@ def test_rejects_echo(omni_pipe: ov_genai.OmniPipeline) -> None:
         omni_pipe.generate(PROMPT, text_config=config, talker_speech_config=_speech_config(4))
 
 
+def test_rejects_reasoning_budget(omni_pipe: ov_genai.OmniPipeline) -> None:
+    config = _text_config(4)
+    config.reasoning_config = ov_genai.ReasoningConfig(budget=1, end_token_id=1)
+    with pytest.raises(RuntimeError, match="reasoning budget"):
+        omni_pipe.generate(PROMPT, text_config=config, talker_speech_config=_speech_config(4))
+
+
 class FailingStreamer(ov_genai.StreamerBase):
     def write(self, token: int | list[int]) -> ov_genai.StreamingStatus:
         raise ValueError("streamer failure")
@@ -745,6 +756,53 @@ def test_speech_streamer_end_is_called_once(
         with pytest.raises(Exception, match=error):
             run()
     assert counter.ends == 1
+
+
+@pytest.mark.parametrize("chat_history", [False, True], ids=["start_chat", "chat_history"])
+def test_speech_streamer_end_failure_leaves_chat_unchanged(
+    vlm_pipe: ov_genai.VLMPipeline, media: Media, chat_history: bool
+) -> None:
+    speech = _speech_config(2, output_mode=ov_genai.SpeechOutputMode.SPEECH_ONLY)
+
+    def new_history() -> ov_genai.ChatHistory:
+        history = ov_genai.ChatHistory()
+        history.append({"role": "user", "content": PROMPT})
+        return history
+
+    def generate(
+        prompt: str | ov_genai.ChatHistory, speech_streamer: EndCounter, images: list[ov.Tensor]
+    ) -> ov_genai.VLMDecodedResults:
+        return vlm_pipe.generate(
+            prompt,
+            images=images,
+            generation_config=_text_config(1000),
+            talker_speech_config=speech,
+            speech_streamer=speech_streamer,
+        )
+
+    if not chat_history:
+        vlm_pipe.start_chat()
+    try:
+        expected = generate(new_history() if chat_history else PROMPT, EndCounter(), [])
+    finally:
+        vlm_pipe.finish_chat()
+
+    failing_streamer = EndCounter(fail_end=True)
+    retry_streamer = EndCounter()
+    prompt = new_history() if chat_history else PROMPT
+    if not chat_history:
+        vlm_pipe.start_chat()
+    try:
+        with pytest.raises(ValueError, match="speech streamer end failure"):
+            generate(prompt, failing_streamer, [ov.Tensor(media.image[None])])
+        assert failing_streamer.ends == 1
+        actual = generate(prompt, retry_streamer, [])
+        assert retry_streamer.ends == 1
+    finally:
+        vlm_pipe.finish_chat()
+
+    assert actual.perf_metrics.get_num_input_tokens() == expected.perf_metrics.get_num_input_tokens()
+    np.testing.assert_array_equal(_waveform(actual), _waveform(expected))
 
 
 class FailingSpeechStreamer(ov_genai.OmniSpeechStreamerBase):

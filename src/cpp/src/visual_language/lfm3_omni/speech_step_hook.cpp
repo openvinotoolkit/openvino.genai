@@ -44,16 +44,37 @@ ov::Tensor last_hidden_row(const Sequence& sequence) {
 }  // namespace
 
 LFM3SpeechPayload::LFM3SpeechPayload(LFM3SpeechRequest request,
-                                     const OmniSpeechStreamerVariant& speech_streamer,
+                                     SpeechStreamerGuard& speech_streamer,
                                      std::shared_ptr<ThreadedStreamerWrapper> text_streamer)
     : request(std::move(request)),
       speech_streamer(speech_streamer),
       text_streamer(std::move(text_streamer)) {}
 
+void LFM3SpeechPayload::finish_generation(EncodedGenerationResult& generation) {
+    if (!result) {
+        return;
+    }
+    if (text_streamer) {
+        text_streamer->end();
+        const auto status = text_streamer->get_status();
+        if (status != StreamingStatus::RUNNING && generation.m_status == GenerationStatus::FINISHED) {
+            generation.m_status = status == StreamingStatus::CANCEL ? GenerationStatus::CANCEL : GenerationStatus::STOP;
+            const auto reason = status == StreamingStatus::TOOL_CALL_STOP ? GenerationFinishReason::TOOL_CALL
+                                                                         : GenerationFinishReason::STOP;
+            std::fill(generation.m_finish_reasons.begin(), generation.m_finish_reasons.end(), reason);
+            // A late cancel can discard undelivered audio. Chunks already sent to a streamer cannot be taken back.
+            if (status == StreamingStatus::CANCEL && !is_speech_streamer_active(speech_streamer.streamer())) {
+                result->waveform = {};
+            }
+        }
+    }
+    speech_streamer.end();
+}
+
 struct LFM3SpeechStepHook::RequestState final : StepRequestState {
     RequestState(const LFM3SpeechModelConfig& config, std::shared_ptr<LFM3SpeechPayload> payload)
         : payload(std::move(payload)),
-          speech(config, this->payload->request, this->payload->speech_streamer) {}
+          speech(config, this->payload->request, this->payload->speech_streamer.streamer()) {}
 
     std::shared_ptr<LFM3SpeechPayload> payload;
     LFM3SpeechState speech;
@@ -117,7 +138,9 @@ std::unique_ptr<StepRequestState> LFM3SpeechStepHook::before_add_request(
     return state;
 }
 
-void LFM3SpeechStepHook::after_remove_request(StepRequestState& step_state, GenerationStatus status) {
+void LFM3SpeechStepHook::after_remove_request(StepRequestState& step_state,
+                                              const SequenceGroup::Ptr&,
+                                              GenerationStatus status) {
     auto& state = as_request_state(step_state);
     if (status == GenerationStatus::FAILED || status == GenerationStatus::IGNORED) {
         // No speech model or streamer may run for a dropped request, and its caller reads no result.
@@ -174,11 +197,8 @@ IStepHook::RequestOutcome LFM3SpeechStepHook::after_slot(const SequenceGroup& re
         }
         // The speech state ends a request on <|text_end|> rules, the frame limit and streamer statuses, the sampler
         // at max_new_tokens and stop tokens. Either way the result is final here, before the handle is notified.
-        if (const auto& text_streamer = state.payload->text_streamer) {
-            // Callbacks of queued tokens run before the result is final, so a status or error of the last one counts.
-            text_streamer->end();
-            speech.accept_text_stream_status(text_streamer->get_status());
-        }
+        // Flush before the caller joins the text worker, which may be waiting for the final audio.
+        speech.accept_text_stream_status(text_stream_status(*state.payload));
         state.result = speech.finish(*m_models);
         // A request only the sampler ended keeps the sampler's reason, unless the final flush stopped or cancelled it.
         if (state.result->status != GenerationStatus::FINISHED || speech.finished()) {

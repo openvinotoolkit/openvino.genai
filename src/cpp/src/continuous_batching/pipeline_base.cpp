@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "continuous_batching/step_hook.hpp"
 #include "visual_language/chat_history_state.hpp"
 #include "visual_language/vlm_chat_context.hpp"
 #include "visual_language/vlm_utils.hpp"
@@ -34,6 +35,15 @@ ov::genai::GenerationStatus status_from_vlm_finish_reasons(
         return ov::genai::GenerationStatus::FINISHED;
     }
     return ov::genai::GenerationStatus::RUNNING;
+}
+
+void finish_step_payloads(const std::vector<std::shared_ptr<ov::genai::StepRequestPayload>>& payloads,
+                          std::vector<ov::genai::EncodedGenerationResult>& results) {
+    for (size_t i = 0; i < payloads.size(); ++i) {
+        if (const auto& payload = payloads[i]) {
+            payload->finish_generation(results.at(i));
+        }
+    }
 }
 
 }  // namespace
@@ -372,8 +382,10 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     std::vector<EncodedImage> encoded_images = {};
     std::vector<EncodedVideo> encoded_videos = {};
     std::vector<EncodedAudio> encoded_audios = {};
-    // Sizes before this turn appended to the audio history, so a cancelled turn can be rolled back
+    // Sizes before this turn appended to the media history, so a cancelled turn can be rolled back
     // exactly. The id count can differ from the media count when a prompt duplicates or omits tags.
+    size_t history_image_ids_before = 0;
+    size_t history_video_ids_before = 0;
     size_t history_audios_before = 0;
     size_t history_audio_ids_before = 0;
     bool recalculate_merged_embeddings = images_vector.size() > 0 || videos_vector.size() > 0;
@@ -430,6 +442,8 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
             m_inputs_embedder->normalize_prompt(prompt, m_image_id, m_video_id, m_audio_id, encoded_images, encoded_videos, encoded_audios);
 
         m_history.push_back({{"role", "user"}, {"content", unified_prompt}});
+        history_image_ids_before = m_history_image_ids.size();
+        history_video_ids_before = m_history_video_ids.size();
         m_history_image_ids.insert(m_history_image_ids.end(), image_sequence.begin(), image_sequence.end());
         m_history_video_ids.insert(m_history_video_ids.end(), video_sequence.begin(), video_sequence.end());
         history_audios_before = m_history_audios.size();
@@ -527,14 +541,10 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     }
     auto rollback_turn = [&]() {
         m_history.pop_back();
-        for (size_t idx = 0; idx < encoded_images.size(); idx++) {
-            m_history_image_ids.pop_back();
-            m_history_images.pop_back();
-        }
-        for (size_t idx = 0; idx < encoded_videos.size(); idx++) {
-            m_history_video_ids.pop_back();
-            m_history_videos.pop_back();
-        }
+        m_history_image_ids.resize(history_image_ids_before);
+        m_history_images.erase(m_history_images.end() - encoded_images.size(), m_history_images.end());
+        m_history_video_ids.resize(history_video_ids_before);
+        m_history_videos.erase(m_history_videos.end() - encoded_videos.size(), m_history_videos.end());
         m_history_audios.resize(history_audios_before);
         m_history_audio_ids.resize(history_audio_ids_before);
         m_history_vision_count.pop_back();
@@ -552,6 +562,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
                                                           original_prompt_ids_list,
                                                           lm_extra_inputs_list,
                                                           step_payloads);
+            finish_step_payloads(step_payloads, encoded_results);
         } else {
             encoded_results = generate(input_embeds_list,
                                        sampling_params,
@@ -836,6 +847,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
                                                           original_prompt_ids_list,
                                                           lm_extra_inputs_list,
                                                           step_payloads);
+            finish_step_payloads(step_payloads, encoded_results);
         } else {
             encoded_results = generate(input_embeds_list,
                                        sampling_params,

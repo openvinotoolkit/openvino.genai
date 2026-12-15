@@ -75,6 +75,7 @@ public:
 
     struct RemoveCall {
         int tag;
+        uint64_t request_id;
         GenerationStatus status;
     };
 
@@ -99,9 +100,11 @@ public:
         return outcomes ? outcomes(requests) : std::vector<RequestOutcome>(requests.size());
     }
 
-    void after_remove_request(StepRequestState& state, GenerationStatus status) override {
+    void after_remove_request(StepRequestState& state,
+                              const SequenceGroup::Ptr& request,
+                              GenerationStatus status) override {
         const auto tag = static_cast<CountedState&>(state).tag;
-        remove_calls.push_back({tag, status});
+        remove_calls.push_back({tag, request->get_request_id(), status});
         if (status != failing_status) {
             return;
         }
@@ -564,12 +567,13 @@ class CBStepHookRemoveRequestTest : public CBStepHookTest, public testing::WithP
 
 TEST_F(CBStepHookRemoveRequestTest, finished_request_ends_once) {
     PipelineTestInstance pipeline(hook);
-    pipeline.add(0, {1}, make_config(1), payload(5));
+    pipeline.add(7, {1}, make_config(1), payload(5));
 
     pipeline.step();
 
     ASSERT_EQ(hook->remove_calls.size(), 1);
     EXPECT_EQ(hook->remove_calls[0].tag, 5);
+    EXPECT_EQ(hook->remove_calls[0].request_id, 7);
     EXPECT_EQ(hook->remove_calls[0].status, GenerationStatus::FINISHED);
 
     pipeline.step();

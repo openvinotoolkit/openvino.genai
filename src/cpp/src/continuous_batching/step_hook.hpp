@@ -15,11 +15,13 @@
 
 namespace ov::genai {
 
-/// @brief Per-request input of a step hook, passed through generate() to IStepHook::before_add_request();
-/// opaque to the pipeline.
+/// @brief Per-request input passed through generate() to IStepHook::before_add_request().
 class StepRequestPayload {
 public:
     virtual ~StepRequestPayload() = default;
+
+    /// @brief Runs on the generate() caller after decoding and before chat history is committed.
+    virtual void finish_generation(EncodedGenerationResult&) {}
 };
 
 /// @brief The request add_request() builds; before_add_request() may change it.
@@ -68,9 +70,11 @@ public:
         StepRequestInputs& request,
         const std::shared_ptr<StepRequestPayload>& payload) = 0;
 
-    /// @brief Once per removed stateful request (FINISHED, IGNORED, STOP, CANCEL; FAILED: abandon() only), on the step
-    /// thread or under the queue lock. A throw fails the request, or the step for FAILED or a FINISHED/IGNORED handle.
-    virtual void after_remove_request(StepRequestState& state, GenerationStatus status) = 0;
+    /// @brief Runs once per removed stateful request on the step thread or under the queue lock.
+    /// FAILED calls abandon() only. A throw fails the request if its handle can still carry the error.
+    virtual void after_remove_request(StepRequestState& state,
+                                      const SequenceGroup::Ptr& request,
+                                      GenerationStatus status) = 0;
 
     /// @brief After sampling, before handles are notified: one outcome per request, in order. requests have state,
     /// sampled in this step and have exactly one sequence, get_sequences().front(), which may have finished.
