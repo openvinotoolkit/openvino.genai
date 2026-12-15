@@ -7,6 +7,7 @@
 import argparse
 import inspect
 import json
+from pathlib import Path
 
 import diffusers
 from diffusers.pipelines.auto_pipeline import (
@@ -19,10 +20,15 @@ from huggingface_hub import hf_hub_download
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model_id", help="HuggingFace model id")
+    parser.add_argument("model_id", help="HuggingFace model id or local model directory")
     args = parser.parse_args()
 
-    with open(hf_hub_download(args.model_id, "model_index.json")) as file:
+    model_path = Path(args.model_id)
+    if model_path.is_dir():
+        model_index = model_path / "model_index.json"
+    else:
+        model_index = Path(hf_hub_download(args.model_id, "model_index.json"))
+    with model_index.open() as file:
         class_name = json.load(file)["_class_name"]
     call = inspect.signature(getattr(diffusers, class_name).__call__).parameters
     modes = []

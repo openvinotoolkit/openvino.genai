@@ -54,12 +54,12 @@ If the task is `text-to-image` or `image-to-image`, the only mode is that task. 
 If the task is `image-generation`, run [scripts/detect_modes.py](scripts/detect_modes.py) with a diffusers version that provides the model's pipeline class:
 
 ```bash
-python .github/skills/image-generation-model-enabler/scripts/detect_modes.py <model_id>
+python .github/skills/image-generation-model-enabler/scripts/detect_modes.py <model_id_or_model_dir>
 ```
 
 A mode is supported when diffusers maps the pipeline family to an AutoPipeline for that mode, or when the pipeline itself takes an `image` input (for example `QwenImage21Pipeline`). An unmapped family without an `image` input is a text-to-image pipeline.
 
-When `image-to-image` is selected, also decide whether the model supports **multiple input images**: one prompt and several reference images that are combined into one output image (already supported in GenAI for `QwenImage21Pipeline`). The model supports it when:
+When `image-to-image` is selected, also decide whether the model supports **multiple input images**: one prompt and several reference images that are combined into one output image (pipelines that override `generate()` with `const std::vector<ov::Tensor>&` already support it). The model supports it when:
 
 1. the `image` argument of the diffusers pipeline `__call__` accepts a list (for example `list[PIL.Image.Image]`), and
 2. the diffusers source treats that list as several condition images for one prompt (for example per-image condition latents or reference tokens), not as a batch of independent inputs.
@@ -185,8 +185,8 @@ Run this step only if `image-to-image` is a selected mode.
 If Step 2 was skipped, first apply 2.1 for the shared pipeline class and components. Then:
 
 1. Register the `_class_name` in both constructors in `image2image_pipeline.cpp`
-2. `prepare_latents()` must encode `initial_image` with the VAE encoder, apply the VAE `scaling_factor` / `shift_factor` and latent packing, and add noise at the first timestep kept by `strength`
-3. `check_inputs()` must accept `initial_image` and `strength`
+2. Match the model's image-conditioning algorithm: for strength-based img2img, VAE-encode `initial_image`, apply the model's latent normalization and packing, and add noise at the first timestep kept by `strength`; for reference-conditioned models (existing GenAI pipelines of this kind reject variable `strength` in `check_inputs()`), keep encoded reference latents separate and initialize output latents from noise
+3. `check_inputs()` must accept `initial_image` and validate `strength` according to the model's contract; models without variable strength must reject unsupported values
 
 Key references:
 
@@ -233,13 +233,20 @@ Also inspect effective precision at every stage. Verify actual tensor and
 parameter dtypes; do not assume an fp32 export merely because the command
 requested fp32.
 
-Common causes:
+Common causes for strength-based img2img:
 
 1. **Preprocessing** — preprocessed image shape, value range (`[-1, 1]`), RGB order, and NHWC → NCHW layout against diffusers
 2. **VAE encoding** — `initial_image` must be VAE-encoded and the latents scaled/shifted and packed like text-to-image latents
 3. **Strength** — the timestep schedule must be truncated to `int(num_inference_steps * strength)` steps; compare the timestep lists
 4. **Noise injection** — noise must be added to the image latents at the first kept timestep with `Scheduler::add_noise()`
 5. **Output equals input** — `strength` is not applied or no denoising step ran
+
+Common causes for reference-conditioned models (no variable `strength`):
+
+1. **Preprocessing** — same checks as above for every reference image
+2. **Condition latents** — reference latents must stay separate from the output latents and enter the denoiser as extra conditioning, as in diffusers
+3. **Initial latents** — output latents start from pure noise; do not blend them with the reference latents
+4. **Strength** — `check_inputs()` must reject values other than the one the model supports
 
 For multiple input images:
 

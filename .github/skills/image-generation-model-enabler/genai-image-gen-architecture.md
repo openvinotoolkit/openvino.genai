@@ -117,9 +117,9 @@ Every pipeline class implements:
 - `reshape(num_images_per_prompt, height, width, guidance_scale)` and `compile(device, properties)` (plus the per-component device overload).
 - `clone()` — deep copy used by multi-request scenarios.
 - `compute_hidden_states(prompt, config)` — run text encoders, fill encoder hidden states / pooled embeddings for the denoiser.
-- `prepare_latents(initial_image, config)` — return initial latents; for `IMAGE_2_IMAGE` it must VAE-encode `initial_image` and add noise by `strength`.
+- `prepare_latents(initial_image, config)` — return initial latents. For strength-based `IMAGE_2_IMAGE` it VAE-encodes `initial_image` and adds noise by `strength`; reference-conditioned models keep the encoded images as separate condition latents and start the output latents from noise. These pipelines reject `strength` values other than 1 in `check_inputs()`.
 - `generate(prompt, initial_image, mask_image, properties)` — denoising loop with the scheduler, callback support, decode.
-- `generate(prompt, initial_images, properties)` — image-to-image with a list of input images. The default accepts exactly one image; only pipelines that support multiple input images override it (currently `QwenImage21Pipeline` in `qwen_image21_pipeline.hpp`).
+- `generate(prompt, initial_images, properties)` — image-to-image with a list of input images. The default accepts exactly one image; only pipelines that support multiple input images override it.
 - `decode(latent)` — VAE decode to a `u8` NHWC image tensor.
 - `set_lora_adapters(adapters)`, `get_performance_metrics()`.
 - `initialize_generation_config(class_name)` — model default width, height, steps, guidance_scale, max_sequence_length.

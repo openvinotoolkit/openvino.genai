@@ -47,7 +47,7 @@ Ensure the Python virtual environment is activated before running any commands.
 
 Read and follow the **model-checker** skill.
 
-For `image-generation`, first select the modes with Step 1.1 of the **image-generation-model-enabler** skill, then run model-checker once per mode with `--task text-to-image` and/or `--task image-to-image`; every selected mode must pass. For `text-to-image` or `image-to-image`, run model-checker only for that task.
+For `image-generation`, first select the modes with Step 1.1 of the **image-generation-model-enabler** skill, then run model-checker once per mode with `--task text-to-image` and/or `--task image-to-image`; every selected mode must pass. Use `--work-dir .model_enabler/<model_type>/model_checker/<mode>` for each run, because model-checker overwrites the IR, WWB data and logs in its work directory. For `text-to-image` or `image-to-image`, run model-checker only for that task.
 
 Read **model-checker** step results. Depending on the results:
 
@@ -77,7 +77,7 @@ Before modifying shared model code, check backward compatibility:
 - Infer affected existing models from the code: shared implementations, enum mappings, preprocessors, loaders, benchmark paths, tests, and docs tables.
 - Preserve existing behavior. Prefer branching on explicit code-visible capabilities or model contracts instead of broad model-family checks.
 
-After enablement, revalidate with **model-checker** and `--skip-export`, using the same Hugging Face model ID or local OpenVINO IR directory as in the initial validation and the work directory `.model_enabler/<model_type>/model_checker`. For a Hub model ID with `--skip-export`, model-checker reads the IR from `<work-dir>/model_ir`; a local directory is used as the IR itself. So:
+After enablement, revalidate with **model-checker** and `--skip-export`, using the same Hugging Face model ID or local OpenVINO IR directory as in the initial validation and the work directory `.model_enabler/<model_type>/model_checker` (for image generation modes, the task and `.model_enabler/<model_type>/model_checker/<mode>` of each mode). For a Hub model ID with `--skip-export`, model-checker reads the IR from `<work-dir>/model_ir`; a local directory is used as the IR itself. So:
 
 - For a native genai-cli export of a Hub model, export with `--weight-format fp32` to `<work-dir>/model_ir` first.
 - For a local checkpoint, follow the "model-checker on a native export" section of **update-genai-cli**: the ground truth has to be created from the checkpoint with HF, because model-checker treats an existing directory as the IR.
