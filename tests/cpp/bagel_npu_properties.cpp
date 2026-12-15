@@ -21,7 +21,7 @@ TEST(TestBagelNpuProperties, defaults) {
     EXPECT_EQ(properties.at("NPU_USE_NPUW").as<std::string>(), "YES");
     EXPECT_EQ(properties.at("NPUW_BAGEL").as<std::string>(), "YES");
     EXPECT_EQ(properties.at(RMSNORM_PRECISION).as<std::string>(), RMSNORM_VALUE);
-    EXPECT_EQ(properties.at(MAX_VARIANTS).as<std::string>(), "2");
+    EXPECT_EQ(properties.at(MAX_VARIANTS).as<std::string>(), "6");
 }
 
 TEST(TestBagelNpuProperties, caller_properties_win) {

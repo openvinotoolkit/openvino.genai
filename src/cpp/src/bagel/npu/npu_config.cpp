@@ -67,9 +67,10 @@ ov::AnyMap compile_properties(const ov::AnyMap& properties) {
                       {"NPU_COMPILATION_MODE_PARAMS", "compute-layers-with-higher-precision=Power,ReduceMean"},
                       // NPUW keeps every static language model variant it compiles. With guidance on, the
                       // CFG contexts of edit and frames otherwise grow until the host runs out of memory and
-                      // the process is killed; cap the variants so a default run finishes. Callers may raise
-                      // the cap or disable it (0 = unlimited).
-                      {"NPUW_BAGEL_MAX_LM_VARIANTS", "2"}};
+                      // the process is killed; cap the variants at 6 so multi-frame runs keep their full
+                      // prefill + denoise working set resident without thrashing while bounding memory.
+                      // Callers may raise the cap or disable it (0 = unlimited).
+                      {"NPUW_BAGEL_MAX_LM_VARIANTS", "6"}};
     for (const auto& [key, value] : properties) {
         config[key] = value;
     }
