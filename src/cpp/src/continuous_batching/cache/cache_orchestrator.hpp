@@ -921,6 +921,16 @@ public:
             ->is_latest_represented_block_shared(seq_id, 0);
     }
 
+    bool has_linear_attention_block_table(uint64_t seq_id) const {
+        const auto it = m_block_managers.find(CacheType::LINEAR_ATTENTION_CACHE);
+        return it != m_block_managers.end() && it->second->has_block_table(seq_id);
+    }
+
+    bool has_reusable_linear_attention_live_row(uint64_t seq_id) const {
+        const auto it = m_block_managers.find(CacheType::LINEAR_ATTENTION_CACHE);
+        return it != m_block_managers.end() && it->second->has_reusable_linear_attention_live_row(seq_id);
+    }
+
     /// @return Number of KV attention layers only (excluding other cache types).
     size_t get_num_kv_layers() const {
         const auto it = m_cache_managers.find(CacheType::KV_CACHE);

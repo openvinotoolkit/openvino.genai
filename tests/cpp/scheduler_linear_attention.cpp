@@ -43,6 +43,13 @@ protected:
             m_requests = requests;
             _commit_linear_attention_checkpoint_transactions(scheduler_output, sampler_output);
         }
+
+        void reserve_linear_attention_scratch(const std::shared_ptr<ContinuousBatchingScheduler>& scheduler,
+                                              const std::vector<SequenceGroup::Ptr>& requests) {
+            m_scheduler = scheduler;
+            m_requests = requests;
+            _reserve_linear_attention_scratch();
+        }
     };
 };
 
@@ -1380,4 +1387,96 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrow_pool_floor_homogen
         EXPECT_GE(la_block_manager.get_total_block_count(), S_VERIFYING * (1 + WINDOW));
         EXPECT_FALSE(scheduler.ensure_linear_attention_pool_blocks(S_VERIFYING * (1 + WINDOW)));
     }
+}
+
+TEST_F(CBPublicationTest, prefix_caching_linear_attention_scratch_reservation_avoids_double_counting) {
+    constexpr size_t BLOCK_SIZE = 4;
+    constexpr size_t NUM_ASSISTANT_TOKENS = 1;
+    constexpr size_t WINDOW = 1 + NUM_ASSISTANT_TOKENS;  // 2
+
+    SchedulerConfig scheduler_config;
+    scheduler_config.max_num_batched_tokens = 32;
+    scheduler_config.num_kv_blocks = 16;
+    scheduler_config.num_linear_attention_blocks = 4;
+    scheduler_config.enable_prefix_caching = true;
+    scheduler_config.cache_interval_multiplier = 1;
+    scheduler_config.dynamic_split_fuse = true;
+    scheduler_config.max_num_seqs = 4;
+
+    auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config,
+                                                       BLOCK_SIZE,
+                                                       /*kv_num_layers=*/1,
+                                                       /*la_num_layers=*/1,
+                                                       /*cap_la_pool=*/false);
+    auto scheduler = std::make_shared<ContinuousBatchingScheduler>(orchestrator, scheduler_config);
+    auto& la_block_manager = orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE);
+    ASSERT_EQ(la_block_manager.get_total_block_count(), 4u);
+
+    GenerationConfig verifying_config = utils::get_greedy_config();
+    verifying_config.num_assistant_tokens = NUM_ASSISTANT_TOKENS;
+
+    // Case 1: Mid-block sequence (6 tokens: block 0 published, live block 1 unpublished & exclusive).
+    // Occupied = 2, window = 2, reusable live row = true -> exact pool fit at 4 blocks (zero growth).
+    std::vector<int64_t> mid_block_tokens = {1, 2, 3, 4, 5, 6};
+    auto mid_group = std::make_shared<SequenceGroup>(
+        10, ov::Tensor(ov::element::i64, {mid_block_tokens.size()}, mid_block_tokens.data()), verifying_config);
+    auto mid_seq = mid_group->get_running_sequences().front();
+    const uint64_t mid_seq_id = mid_seq->get_id();
+    mid_seq->set_prefix_cache_policy(mid_block_tokens.size());
+    mid_group->schedule_tokens(mid_block_tokens.size());
+    la_block_manager.append_slots(mid_group);
+    mid_group->finish_iteration();
+    la_block_manager.publish_completed_blocks(mid_seq, 0, mid_block_tokens.size());
+    la_block_manager.advance_linear_attention_live_state(mid_seq_id, mid_block_tokens.size());
+
+    ASSERT_TRUE(scheduler->has_linear_attention_block_table(mid_seq_id));
+    ASSERT_TRUE(scheduler->has_reusable_linear_attention_live_row(mid_seq_id));
+
+    PipelineTestInstance pipeline;
+    pipeline.reserve_linear_attention_scratch(scheduler, {mid_group});
+    EXPECT_EQ(la_block_manager.get_total_block_count(), 4u);
+    EXPECT_TRUE(la_block_manager.can_prepare_temporary_blocks(mid_seq_id, WINDOW));
+    la_block_manager.free_sequence(mid_seq_id);
+
+    // Case 2: Exact-boundary sequence (8 tokens: blocks 0 and 1 both published, live row NOT reusable).
+    // Occupied = 2, window = 2, continuation row = 1 -> grows to exact 5 blocks (not 6 from double-counting).
+    std::vector<int64_t> boundary_tokens = {10, 11, 12, 13, 14, 15, 16, 17};
+    auto boundary_group = std::make_shared<SequenceGroup>(
+        11, ov::Tensor(ov::element::i64, {boundary_tokens.size()}, boundary_tokens.data()), verifying_config);
+    auto boundary_seq = boundary_group->get_running_sequences().front();
+    const uint64_t boundary_seq_id = boundary_seq->get_id();
+    boundary_seq->set_prefix_cache_policy(boundary_tokens.size());
+    boundary_group->schedule_tokens(boundary_tokens.size());
+    la_block_manager.append_slots(boundary_group);
+    boundary_group->finish_iteration();
+    la_block_manager.publish_completed_blocks(boundary_seq, 0, boundary_tokens.size());
+    la_block_manager.advance_linear_attention_live_state(boundary_seq_id, boundary_tokens.size());
+
+    ASSERT_TRUE(scheduler->has_linear_attention_block_table(boundary_seq_id));
+    ASSERT_FALSE(scheduler->has_reusable_linear_attention_live_row(boundary_seq_id));
+
+    pipeline.reserve_linear_attention_scratch(scheduler, {boundary_group});
+    EXPECT_EQ(la_block_manager.get_total_block_count(), 5u);
+    EXPECT_TRUE(la_block_manager.can_prepare_temporary_blocks(boundary_seq_id, WINDOW));
+
+    // Case 3: Concurrent non-verifying sequence on a published boundary checkpoint alongside the verifier.
+    // Occupied = 2 + 1 = 3, verifier needs window(2) + 1 = 3, non-verifying published seq needs 1 COW row -> 7 blocks.
+    std::vector<int64_t> plain_tokens = {20, 21, 22, 23};
+    auto plain_group = std::make_shared<SequenceGroup>(
+        12, ov::Tensor(ov::element::i64, {plain_tokens.size()}, plain_tokens.data()), utils::get_greedy_config());
+    auto plain_seq = plain_group->get_running_sequences().front();
+    const uint64_t plain_seq_id = plain_seq->get_id();
+    plain_seq->set_prefix_cache_policy(plain_tokens.size());
+    plain_group->schedule_tokens(plain_tokens.size());
+    la_block_manager.append_slots(plain_group);
+    plain_group->finish_iteration();
+    la_block_manager.publish_completed_blocks(plain_seq, 0, plain_tokens.size());
+    la_block_manager.advance_linear_attention_live_state(plain_seq_id, plain_tokens.size());
+    ASSERT_FALSE(scheduler->has_reusable_linear_attention_live_row(plain_seq_id));
+
+    pipeline.reserve_linear_attention_scratch(scheduler, {boundary_group, plain_group});
+    EXPECT_EQ(la_block_manager.get_total_block_count(), 7u);
+
+    la_block_manager.free_sequence(plain_seq_id);
+    la_block_manager.free_sequence(boundary_seq_id);
 }
