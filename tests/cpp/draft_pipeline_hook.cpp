@@ -523,6 +523,35 @@ TEST_F(TestDraftPipelineHook, window_sums_in_metrics) {
     EXPECT_EQ(metrics.get_draft_accepted_tokens_counter(0), 3u);
 }
 
+TEST_F(TestDraftPipelineHook, counts_only_sampler_output_across_recompute) {
+    const auto main = make_main(0);
+    generate(main, {MAIN_TOKEN});
+    auto first = step_result(main);
+    first.num_generated_tokens = 1;
+    hook->on_step_result(main, first);
+    EXPECT_EQ(hook->generated_tokens(), 1u);
+
+    const auto sequence = main->get_running_sequences().front();
+    for (const auto token : DRAFT_TOKENS) {
+        sequence->append_token(token, MAIN_LOG_PROB);
+    }
+    main->set_num_validated_tokens(DRAFT_TOKENS.size());
+    main->preempt_tokens(main->get_num_processed_tokens());
+    main->schedule_tokens(main->get_prompt_len());
+    ASSERT_FALSE(main->requires_sampling());
+    main->finish_iteration_before_validation_window();
+
+    hook->on_step_result(main, step_result(main));
+    EXPECT_EQ(hook->generated_tokens(), 1u);
+
+    sequence->remove_last_tokens(DRAFT_TOKENS.size());
+    generate(main, {MAIN_TOKEN});
+    auto rejected = step_result(main, DRAFT_TOKENS.size(), 0);
+    rejected.num_generated_tokens = 1;
+    hook->on_step_result(main, rejected);
+    EXPECT_EQ(hook->generated_tokens(), 2u);
+}
+
 TEST_F(TestDraftPipelineHook, callbacks_run_at_their_points) {
     DraftPipelineHook::Callbacks callbacks;
     callbacks.align_restored_prefix = [this](const SequenceGroup::Ptr& request) {

@@ -99,6 +99,9 @@ TEST_P(TestSpeculationHookAcceptance, reports_exact_acceptance_of_next_window) {
                                  "validated 0 2/" + std::to_string(test_case.num_accepted),
                                  "propose 0 2"};
     EXPECT_EQ(hook->events, expected_events);
+    ASSERT_EQ(hook->step_results.size(), 2u);
+    EXPECT_EQ(hook->step_results.front().num_generated_tokens, 1u);
+    EXPECT_EQ(hook->step_results.back().num_generated_tokens, test_case.num_accepted + 1);
     EXPECT_EQ(generated_ids(request), test_case.generated);
     ASSERT_TRUE(pipeline.handle(0)->can_read());
     EXPECT_EQ(pipeline.handle(0)->read().at(0).generated_ids, test_case.published);
