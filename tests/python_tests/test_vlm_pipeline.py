@@ -490,8 +490,17 @@ def _get_ov_model(model_id: str) -> str:
             export_with_genai_cli(model_cached, temp_dir, ["--trust-remote-code"])
             return
         align_with_optimum_cli = {"padding_side": "left", "truncation_side": "left"}
+        model_config = transformers.AutoConfig.from_pretrained(model_cached, trust_remote_code=True)
+        # processor_config.json of remote-code InternVL (internvl_chat) checkpoints may reference transformers
+        # InternVLProcessor, which requires tokenizer attributes (start_image_token) that the remote-code tokenizer
+        # does not define. Load the tokenizer instead, the image processor is loaded separately below.
+        load_processor = (
+            transformers.AutoTokenizer
+            if model_config.model_type == "internvl_chat"
+            else transformers.AutoProcessor
+        )
         processor = retry_request(
-            lambda: transformers.AutoProcessor.from_pretrained(
+            lambda: load_processor.from_pretrained(
                 model_cached,
                 trust_remote_code=True,
                 **align_with_optimum_cli,
@@ -2688,7 +2697,14 @@ def run_compare_genai_optimum(ov_pipe_model: VlmModelInfo, image, video, audio=N
         logger.debug("video shape: %s", video.shape if video is not None else None)
         inputs = preprocess_inputs(prompt, None, processor, tokenizer, config=optimum_model.config, video=video)
     else:
-        processor = transformers.AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+        if optimum_model.config.model_type == "internvl_chat":
+            # preprocessor_config.json of remote-code InternVL (internvl_chat) checkpoints may reference transformers
+            # InternVLProcessor, which requires tokenizer attributes (start_image_token) that the remote-code tokenizer
+            # does not define. optimum-intel preprocesses internvl_chat inputs with the tokenizer and config only.
+            tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
+            processor = tokenizer
+        else:
+            processor = transformers.AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
         # Gemma3 input_ids has two bos tokens when running with optimum: one in chat template + "add_bos_token" is set to True in tokenizer_config.json
         if optimum_model.config.model_type == "gemma3":
             processor.tokenizer.add_bos_token = False
@@ -2696,9 +2712,8 @@ def run_compare_genai_optimum(ov_pipe_model: VlmModelInfo, image, video, audio=N
             processor.tokenizer.add_bos_token = False
         if optimum_model.config.model_type == "gemma4_unified":
             tokenizer = processor.tokenizer
-        if optimum_model.config.model_type in ["internvl_chat", "minicpmv"]:
-            tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
         if optimum_model.config.model_type == "minicpmv":
+            tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
             # optimum 1.27.0 will manually apply chat template if processor.chat_template isn't set.
             # So, make sure we set it here to align with GenAI routines.
             if (
