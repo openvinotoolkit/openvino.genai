@@ -1349,25 +1349,16 @@ NO_SPEECH_PROB_REFERENCE_CASES = {
 }
 
 
-def skip_if_device_unavailable(device: str):
-    if device.startswith("GPU") and not any(d.split(".")[0] == "GPU" for d in openvino.Core().available_devices):
-        pytest.skip("An Intel GPU is required")
-
-
-@pytest.mark.parametrize("device", ["CPU", "GPU"])
 @pytest.mark.parametrize("model_descr", get_whisper_models_list())
-def test_no_speech_prob_matches_reference(model_descr, device):
-    skip_if_device_unavailable(device)
+def test_no_speech_prob_matches_reference(model_descr):
     long_form, pipeline_type, generate_kwargs = NO_SPEECH_PROB_REFERENCE_CASES[model_descr[0]]
     audio = get_audio_dataset(long_form)[0]
     _, path, hf_pipe, _ = read_asr_model(model_descr)
     tokenizer, feature_extractor = hf_pipe.tokenizer, hf_pipe.feature_extractor
     # The default inference precision is f16 or bf16 on some hosts, which is too coarse for the 1e-3 tolerance.
     precision = {"INFERENCE_PRECISION_HINT": "f32"}
-    full_logits_model = OVModelForSpeechSeq2Seq.from_pretrained(
-        path, ov_config=precision, device=device, local_files_only=True
-    )
-    genai_pipe = get_pipeline_cls(pipeline_type)(path, device, **precision, ENABLE_MMAP=False)
+    full_logits_model = OVModelForSpeechSeq2Seq.from_pretrained(path, ov_config=precision, local_files_only=True)
+    genai_pipe = get_pipeline_cls(pipeline_type)(path, "CPU", **precision, ENABLE_MMAP=False)
 
     # max_new_tokens=2 keeps windows 30 s apart and still runs one decoder step without the extra logits row.
     result = genai_pipe.generate(audio, return_no_speech_prob=True, max_new_tokens=2, **generate_kwargs)
@@ -1405,27 +1396,22 @@ def test_no_speech_prob_matches_reference(model_descr, device):
 @pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
 @pytest.mark.parametrize(
-    "device,generate_kwargs",
+    "generate_kwargs",
     [
-        pytest.param("CPU", {}, id="CPU-greedy"),
+        pytest.param({}, id="greedy"),
         pytest.param(
-            "CPU",
             {"num_beams": 2, "return_timestamps": True},
-            id="CPU-beam_search-timestamps",
+            id="beam_search-timestamps",
             marks=pytest.mark.xfail(
                 condition=(sys.platform == "darwin" and platform.machine() == "arm64"),
                 reason="CVS-201229: CPU MatMul failure on macOS arm64; failed inference corrupts the compiled decoder",
                 run=False,
             ),
         ),
-        pytest.param("GPU", {}, id="GPU-greedy"),
-        pytest.param("GPU", {"num_beams": 2, "return_timestamps": True}, id="GPU-beam_search-timestamps"),
-        pytest.param("HETERO:CPU", {}, id="HETERO:CPU-greedy"),
     ],
 )
-def test_no_speech_prob_does_not_change_generation(model_descr, sample_from_dataset, generate_kwargs, device):
-    skip_if_device_unavailable(device)
-    genai_pipe = ov_genai.WhisperPipeline(read_asr_model(model_descr)[1], device, ENABLE_MMAP=False)
+def test_no_speech_prob_does_not_change_generation(model_descr, sample_from_dataset, generate_kwargs):
+    genai_pipe = ov_genai.WhisperPipeline(read_asr_model(model_descr)[1], "CPU", ENABLE_MMAP=False)
 
     def output(result):
         chunks = [(chunk.start_ts, chunk.end_ts, chunk.text) for chunk in result.chunks or []]

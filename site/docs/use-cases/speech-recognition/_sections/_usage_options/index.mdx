@@ -713,7 +713,7 @@ If a window ends with the end-of-transcript (EOT) token, the value is the mean l
 
 Set `return_no_speech_prob=True` to report the probability of Whisper’s no-speech token at the start-of-transcript position, before token suppression or timestamp rules. Reporting is disabled by default.
 
-Values follow processing-window order:
+Reporting returns one no-speech probability per processed Whisper window, in processing order, for each audio input. Audio longer than one window is processed in several windows; see [Long-Form Audio Processing](#long-form-audio-processing).
 - `WhisperPipeline`: `no_speech_probs[audio][window]`.
 - `ASRPipeline`: `metadata[audio]["no_speech_probs"][window]`.
 

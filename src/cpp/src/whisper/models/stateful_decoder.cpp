@@ -69,6 +69,7 @@ void WhisperStatefulDecoder::start_async(const Tensor& encoder_hidden_state,
     OPENVINO_ASSERT(encoder_hidden_state.get_shape().at(0) == 1,
                     "Whisper encoder hidden state is expected to have batch 1.");
 
+    // NPU skips the Gather-before-MatMul transformation, so it has no sampled_tokens_indices input.
     if (m_has_sampled_tokens_indices) {
         set_sampled_tokens_indices(seq_len, extra_logits_position);
     } else {
