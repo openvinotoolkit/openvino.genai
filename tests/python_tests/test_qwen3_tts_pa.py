@@ -84,6 +84,12 @@ def pipelines(model_dirs: dict[str, Path]) -> PipelineFactory:
 
 
 @pytest.mark.speech_generation
+def test_qwen3_tts_pa_rejects_empty_batch(pipelines: PipelineFactory) -> None:
+    with pytest.raises(RuntimeError, match="at least one text input"):
+        pipelines("customvoice", "PA").generate([], **_request_kwargs("customvoice"), **_greedy_kwargs())
+
+
+@pytest.mark.speech_generation
 @pytest.mark.parametrize("non_streaming_mode", [True, False], ids=["non-streaming", "streaming"])
 @pytest.mark.parametrize("case", list(CASES))
 def test_qwen3_tts_pa_matches_sdpa(pipelines: PipelineFactory, case: str, non_streaming_mode: bool):

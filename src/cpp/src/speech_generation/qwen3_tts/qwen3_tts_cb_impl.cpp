@@ -60,6 +60,7 @@ Qwen3TTSContinuousBatchingImpl::Qwen3TTSContinuousBatchingImpl(const std::filesy
 Text2SpeechDecodedResults Qwen3TTSContinuousBatchingImpl::generate(const std::vector<std::string>& texts,
                                                                    const ov::Tensor& speaker_embedding,
                                                                    const SpeechGenerationConfig& generation_config) {
+    OPENVINO_ASSERT(!texts.empty(), "Qwen3-TTS PA requires at least one text input");
     Text2SpeechDecodedResults result;
     result.output_sample_rate = m_engine->output_sample_rate();
 
