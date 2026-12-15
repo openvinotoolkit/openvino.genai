@@ -1,0 +1,75 @@
+name: Agentic Workflows Compilation Check
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/agentic_workflows_check.yml'
+      - '.github/workflows/*.md'
+      - '.github/workflows/*.lock.yml'
+      - '.github/workflows/shared/**/*.md'
+      - '.github/agents/**/*.agent.md'
+      - '.github/aw/actions-lock.json'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-compilation:
+    name: Verify agentic workflow compilation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install gh-aw
+        uses: github/gh-aw-actions/setup-cli@77d9990c6365a3aec005be071518ac236abafce5 # v1.4.8
+        with:
+          version: v1.4.8
+
+      - name: Compile and verify agentic workflows
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          failed=0
+          for lock_file in .github/workflows/*.lock.yml; do
+            if [[ ! -f "${lock_file%.lock.yml}.md" ]]; then
+              printf 'ERROR: %s has no Markdown source. Remove the orphaned lock file.\n' "$lock_file"
+              failed=1
+            fi
+          done
+
+          for md_file in .github/workflows/*.md; do
+            lock_file="${md_file%.md}.lock.yml"
+            args=(--no-check-update --validate)
+            if [[ "$md_file" == '.github/workflows/ci-doctor-precommit.md' ]]; then
+              # Only the source linter honors the workflow-run-scope acknowledgement.
+              gh aw lint "$md_file" || failed=1
+              args+=(--no-lint)
+            fi
+            printf 'Checking: %s\n' "$md_file"
+            if ! gh aw compile "$md_file" "${args[@]}"; then
+              failed=1
+              continue
+            fi
+            if ! git ls-files --error-unmatch -- "$lock_file" >/dev/null 2>&1 ||
+               ! git --no-pager diff --exit-code -- "$lock_file"; then
+              printf 'ERROR: Regenerate and commit %s with gh aw compile %s %s.\n' "$lock_file" "$md_file" "${args[*]}"
+              failed=1
+            fi
+          done
+          pins=.github/aw/actions-lock.json
+          if ! git ls-files --error-unmatch -- "$pins" >/dev/null 2>&1 ||
+             ! git --no-pager diff --exit-code -- "$pins"; then
+            printf 'ERROR: Commit the generated %s alongside the workflow locks.\n' "$pins"
+            failed=1
+          fi
+          exit "$failed"
