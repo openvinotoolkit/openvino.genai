@@ -70,7 +70,9 @@ ASRDecodedResults Qwen3ASRPipelineBase::generate(const AudiosView& audios,
     results.perf_metrics.load_time = m_load_time_ms;
     results.perf_metrics.raw_metrics.m_inference_durations = {{MicroSeconds(0.0f)}};
 
-    const size_t max_chunk_sec = config.word_timestamps ? MAX_TIMESTAMPED_ASR_INPUT_SECONDS : MAX_ASR_INPUT_SECONDS;
+    const size_t max_chunk_sec = config.word_timestamps
+                                     ? std::min(MAX_TIMESTAMPED_ASR_INPUT_SECONDS, m_max_asr_input_seconds)
+                                     : m_max_asr_input_seconds;
     const std::vector<AudioChunk> chunks =
         split_audio_into_chunks(audios, m_feature_extractor.sampling_rate, max_chunk_sec);
     OPENVINO_ASSERT(!streamer || chunks.size() == 1,
@@ -249,6 +251,7 @@ void Qwen3ASRPipelineBase::validate_generation_config(const ASRGenerationConfig&
     config.validate();
 
     OPENVINO_ASSERT(!config.is_beam_search(), "Qwen3-ASR does not support beam search decoding");
+    OPENVINO_ASSERT(!config.return_avg_logprob, "Qwen3-ASR does not support 'return_avg_logprob'");
 
     OPENVINO_ASSERT(!config.word_timestamps || m_forced_aligner,
                     "Qwen3-ASR word timestamps require a forced aligner. Construct ASRPipeline with "

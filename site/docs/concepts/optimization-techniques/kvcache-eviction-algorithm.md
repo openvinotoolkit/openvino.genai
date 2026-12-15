@@ -69,7 +69,7 @@ Most LLMs employ some kind of positional embedding at some point in the inferenc
 The popular RoPE positional embedding is more or less continuous in the linear space of the token positions, but when token eviction takes place, the continuity of the remaining blocks is disrupted.
 This may impact the ability of the model to correctly recognize the relative positions of the remaining blocks and degrade the generation accuracy.
 
-Cache rotation seeks to alleviate this by "re-rotating" corresponding blocks so that the blocks that remain after each eviction are once again "continuous" in terms of the effective RoPE embedding.n
+Cache rotation seeks to alleviate this by "re-rotating" corresponding blocks so that the blocks that remain after each eviction are once again "continuous" in terms of the effective RoPE embedding.
 It can be enabled by setting the `CacheEvictionConfig.apply_rotation` field to `true` (default is `false`).
 
 ## Current limitations

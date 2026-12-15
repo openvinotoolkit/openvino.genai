@@ -34,6 +34,7 @@ struct WhisperGenerateResult {
     std::string language;
     std::optional<std::vector<Segment>> segments = std::nullopt;
     std::optional<std::vector<WhisperWordTiming>> words = std::nullopt;
+    std::optional<std::vector<float>> avg_logprobs = std::nullopt;
     WhisperPerfMetrics perf_metrics;
 };
 
