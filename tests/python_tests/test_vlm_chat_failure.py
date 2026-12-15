@@ -9,8 +9,9 @@ from openvino_genai import GenerationConfig, StreamerBase, StreamingStatus, VLMP
 
 from test_vlm_pipeline import _get_ov_model, cat_image, cat_tensor  # noqa: F401  cat_image backs cat_tensor
 
-# A plain KV cache model, so start_chat() runs the incremental chat path.
-MODEL_IDS = ["optimum-intel-internal-testing/tiny-random-minicpmv47"]
+MINICPMV47_MODEL_ID = "optimum-intel-internal-testing/tiny-random-minicpmv47"
+# Qwen2.5-VL reuses its KV prefix, while hybrid MiniCPM-V-4.7 replays all turns.
+SDPA_MODEL_IDS = ["optimum-intel-internal-testing/tiny-random-qwen2.5-vl", MINICPMV47_MODEL_ID]
 FIRST_PROMPT = "Describe the image."
 SECOND_PROMPT = "What is in the corner?"
 # Chat image ids are global: the image of the second turn has id 1.
@@ -35,14 +36,14 @@ class FailingStreamer(StreamerBase):
         pass
 
 
-@pytest.fixture(scope="module", params=MODEL_IDS)
+@pytest.fixture(scope="module", params=SDPA_MODEL_IDS)
 def pipe(request: pytest.FixtureRequest) -> VLMPipeline:
     return VLMPipeline(_get_ov_model(request.param), "CPU", ATTENTION_BACKEND="SDPA")
 
 
-@pytest.fixture(scope="module", params=MODEL_IDS)
-def pa_pipe(request: pytest.FixtureRequest) -> VLMPipeline:
-    return VLMPipeline(_get_ov_model(request.param), "CPU", ATTENTION_BACKEND="PA")
+@pytest.fixture(scope="module")
+def pa_pipe() -> VLMPipeline:
+    return VLMPipeline(_get_ov_model(MINICPMV47_MODEL_ID), "CPU", ATTENTION_BACKEND="PA")
 
 
 @pytest.fixture(scope="module")

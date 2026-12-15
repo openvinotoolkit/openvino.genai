@@ -291,6 +291,16 @@ def test_text_mode_masks_speech_tokens(vlm_pipe: ov_genai.VLMPipeline, optimum_r
     assert collector.tokens == expected
 
 
+@SKIP_PA_ON_MACOS_ARM64
+def test_pa_text_with_adapter_config(lfm3_omni_model_path: Path) -> None:
+    pipe = ov_genai.VLMPipeline(
+        lfm3_omni_model_path, "CPU", ATTENTION_BACKEND="PA", adapters=ov_genai.AdapterConfig(), **F32
+    )
+    collector = TokenCollector()
+    pipe.generate(PROMPT, generation_config=_text_config(2), streamer=collector)
+    assert len(collector.tokens) == 2
+
+
 def test_rejects_beam_search(vlm_pipe: ov_genai.VLMPipeline) -> None:
     config = _text_config(2)
     config.num_beams = 2
