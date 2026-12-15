@@ -1310,9 +1310,7 @@ std::string InputsEmbedderQwen2VL::get_last_pruned_prompt(const std::string& ori
 }
 
 bool InputsEmbedderQwen2VL::has_visual_lora(const AdapterConfig& adapters) {
-    return has_lora_tensors(adapters, [](const std::string& name) {
-        return name.find(LORA_VISION_TENSOR_PREFIX) == 0;
-    });
+    return has_lora_tensors_with_prefix(adapters, LORA_VISION_TENSOR_PREFIX);
 }
 
 void InputsEmbedderQwen2VL::init_vision_lora(const std::shared_ptr<ov::Model>& merger,

@@ -1241,11 +1241,10 @@ std::string detect_lora_prefix(const AdapterConfig& adapters) {
     return "transformer";
 }
 
-bool has_lora_tensors(const AdapterConfig& adapters,
-                     const std::function<bool(const std::string&)>& predicate) {
-    const std::string prefix = adapters.get_tensor_name_prefix().value_or("");
+bool has_lora_tensors_with_prefix(const AdapterConfig& adapters, const std::string& prefix) {
+    const std::string configured_prefix = adapters.get_tensor_name_prefix().value_or("");
     const auto matches = [&](const auto& tensor) {
-        return tensor.first.find(prefix) == 0 && predicate(tensor.first);
+        return tensor.first.find(configured_prefix) == 0 && tensor.first.find(prefix) == 0;
     };
     for (const auto& adapter : adapters.get_adapters()) {
         OPENVINO_ASSERT(adapter, "Expected a non-empty LoRA adapter");
