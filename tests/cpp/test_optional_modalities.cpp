@@ -8,6 +8,7 @@
 
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/llm_pipeline.hpp"
+#include "openvino/genai/visual_language/pipeline.hpp"
 #include "pipeline_test_utils.hpp"
 #include "visual_language/inputs_embedder.hpp"
 #include "visual_language/vision_encoder.hpp"
@@ -274,4 +275,57 @@ TEST(OptionalModalitiesTest, LlmAndCbPipelinesPackStridedBatchAndTokenIdTensors)
     EXPECT_EQ(vlm_llm.generate(strided_batch_i64, cfg).tokens, expected_vlm_tokens);
     EXPECT_EQ(vlm_llm.generate(strided_1d_i32, cfg).tokens,
               (std::vector<std::vector<int64_t>>{expected_vlm_tokens[0]}));
+}
+
+TEST(OptionalModalitiesTest, EmbeddingsPipelinesSupportEchoOnChatHistory) {
+    const auto tokenizer = make_test_tokenizer();
+    const auto sched = make_tiny_scheduler_config();
+
+    ScopedTempDir vlm_dir;
+    write_vlm_configs(vlm_dir, "llava");
+    const auto lm = make_stateful_sdpa_language_model(true);
+    const auto text_emb = make_text_embeddings_model();
+    const auto vision_emb = make_vision_embeddings_model(/*pool_to_two_tokens=*/false);
+    save_model_to_dir(lm, vlm_dir.path(), "openvino_language_model");
+    save_model_to_dir(text_emb, vlm_dir.path(), "openvino_text_embeddings_model");
+
+    GenerationConfig cfg_no_echo;
+    cfg_no_echo.max_new_tokens = 3;
+    cfg_no_echo.do_sample = false;
+    cfg_no_echo.ignore_eos = true;
+    cfg_no_echo.echo = false;
+
+    GenerationConfig cfg_echo = cfg_no_echo;
+    cfg_echo.echo = true;
+
+    const ChatHistory history{{{"role", "user"}, {"content", "ab"}}};
+
+    // 1. Embeddings-backed LLMPipeline::generate(ChatHistory, echo=true)
+    LLMPipeline llm_pipe(vlm_dir.path(), tokenizer, "CPU", ov::AnyMap{ov::genai::scheduler_config(sched)});
+    const auto llm_no_echo = llm_pipe.generate(history, cfg_no_echo);
+    const auto llm_echo = llm_pipe.generate(history, cfg_echo);
+    ASSERT_EQ(llm_no_echo.texts.size(), 1u);
+    ASSERT_EQ(llm_echo.texts.size(), 1u);
+    EXPECT_EQ(llm_echo.texts[0], "ab" + llm_no_echo.texts[0]);
+
+    // 2. Mixed [echo=false, echo=true] ChatHistory batch on ContinuousBatchingPipeline
+    const ModelsMap models_map = {
+        {"language", serialize_model(lm)},
+        {"text_embeddings", serialize_model(text_emb)},
+        {"vision_embeddings", serialize_model(vision_emb)},
+    };
+    ContinuousBatchingPipeline cb_pipe(models_map, tokenizer, sched, "CPU", vlm_dir.path());
+    const auto cb_res = cb_pipe.generate(std::vector<ChatHistory>{history, history},
+                                         std::vector<GenerationConfig>{cfg_no_echo, cfg_echo});
+    ASSERT_EQ(cb_res.size(), 2u);
+    ASSERT_EQ(cb_res[0].m_generation_ids.size(), 1u);
+    ASSERT_EQ(cb_res[1].m_generation_ids.size(), 1u);
+    EXPECT_EQ(cb_res[0].m_generation_ids[0], llm_no_echo.texts[0]);
+    EXPECT_EQ(cb_res[1].m_generation_ids[0], "ab" + llm_no_echo.texts[0]);
+
+    // 3. VLMPipeline::generate(ChatHistory, echo=true)
+    VLMPipeline vlm_pipe(models_map, tokenizer, vlm_dir.path(), "CPU", ov::AnyMap{ov::genai::scheduler_config(sched)});
+    const auto vlm_echo = vlm_pipe.generate(history, ov::genai::generation_config(cfg_echo));
+    ASSERT_EQ(vlm_echo.texts.size(), 1u);
+    EXPECT_EQ(vlm_echo.texts[0], "ab" + llm_no_echo.texts[0]);
 }

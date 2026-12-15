@@ -781,14 +781,6 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_on_embeddings_
 
     std::vector<VLMPerfMetrics> vlm_perf_metrics(histories.size());
     bool recalculate_merged_embeddings = images_vector.size() > 0 || videos_vector.size() > 0;
-    // Omni speech needs the exact prompt-token slice the Thinker consumed, but collecting it must
-    // not force ChatHistory through the string path (which would misplace multimodal tokens).
-    const bool capture_prompt_ids = omni_streamer ||
-                                    std::any_of(sampling_params.begin(), sampling_params.end(),
-                                                [](const GenerationConfig& params) {
-                                                    return params.return_omni_outputs ||
-                                                           params.is_assisting_generation();
-                                                });
 
     std::vector<VLMChatContext> chat_contexts;
     chat_contexts.reserve(histories.size());
@@ -833,9 +825,17 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_on_embeddings_
         );
         PerfMetrics::emplace_duration(vlm_perf_metrics[i].raw_metrics.chat_template_durations, template_start);
 
+        // Capture the exact prompt-token slice from InputsEmbedder without forcing ChatHistory
+        // through the string path (which would misplace multimodal tokens).
         PromptPrepareConfig opts;
-        opts.capture_prompt_ids = capture_prompt_ids;
-        opts.need_text_only_embeds = needs_text_only_prompt_embeddings(sampling_params[i]);
+        opts.need_text_only_embeds = needs_text_only_prompt_embeddings(generation_config);
+        opts.capture_prompt_ids = omni_streamer != nullptr ||
+                                  generation_config.return_omni_outputs ||
+                                  generation_config.is_prompt_lookup() ||
+                                  generation_config.is_assisting_generation() ||
+                                  generation_config.echo ||
+                                  opts.need_text_only_embeds;
+        opts.strict_prompt_id_length = generation_config.echo;
         opts.deep_copy_extra_inputs = true;
         opts.recalculate_merged_embeddings = recalculate_merged_embeddings;
 
