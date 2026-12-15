@@ -495,9 +495,7 @@ def _get_ov_model(model_id: str) -> str:
         # InternVLProcessor, which requires tokenizer attributes (start_image_token) that the remote-code tokenizer
         # does not define. Load the tokenizer instead, the image processor is loaded separately below.
         load_processor = (
-            transformers.AutoTokenizer
-            if model_config.model_type == "internvl_chat"
-            else transformers.AutoProcessor
+            transformers.AutoTokenizer if model_config.model_type == "internvl_chat" else transformers.AutoProcessor
         )
         processor = retry_request(
             lambda: load_processor.from_pretrained(
