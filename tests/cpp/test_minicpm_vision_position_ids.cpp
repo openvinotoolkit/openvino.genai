@@ -143,7 +143,7 @@ TEST_P(MiniCPMVisionPositionIdsTest, MatchesExportedInputRank) {
     const auto config_dir = std::filesystem::temp_directory_path() /
                             ("minicpm_vision_no_config_" +
                              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    ov::genai::VisionEncoderMiniCPMV4_6 encoder(models, config_dir, "CPU", {});
+    ov::genai::VisionEncoderMiniCPMV4_6 encoder(ov::genai::VLMModelsMapSource{models, config_dir}, "CPU", {});
     ov::Tensor image(ov::element::u8, ov::Shape{1, 56, 56, 3});
     std::fill_n(image.data<uint8_t>(), image.get_size(), uint8_t{255});
     const auto encoded = encoder.encode(image, {});
@@ -199,8 +199,11 @@ TEST_P(MiniCPMVisionPositionIdsTest, MatchesExportedInputRank) {
         std::make_shared<ov::Model>(ov::OutputVector{embeddings}, ov::ParameterVector{input_ids})));
     vision_config.model_type = batched_positions ? ov::genai::VLMModelType::MINICPMV4_6
                                                 : ov::genai::VLMModelType::MINICPM_OCR;
-    ov::genai::InputsEmbedderMiniCPMV4_6 embedder(
-        vision_config, models, ov::genai::Tokenizer{}, config_dir, "CPU", {});
+    ov::genai::InputsEmbedderMiniCPMV4_6 embedder(vision_config,
+                                                  ov::genai::VLMModelsMapSource{models, config_dir},
+                                                  ov::genai::Tokenizer{},
+                                                  "CPU",
+                                                  {});
     for (const size_t history_size : {size_t{0}, size_t{7}}) {
         const auto [position_ids, rope_delta] = embedder.get_position_ids(4, history_size);
         EXPECT_EQ(position_ids.get_shape(), batched_positions ? (ov::Shape{1, 4}) : (ov::Shape{3, 1, 4}));

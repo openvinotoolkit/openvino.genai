@@ -378,8 +378,34 @@ When chunks are merged:
 </LanguageTabs>
 
 :::note
-NPU requires static shapes, so the model is reshaped to accept one chunk of `chunk_length_s` seconds when the pipeline is created. Shorter audio is zero-padded, and batched inputs are processed one chunk at a time.
+NPU requires static shapes, so the model is reshaped to accept one chunk of `chunk_length_s` seconds when the pipeline is created. Shorter audio is zero-padded, and batched inputs are processed one chunk at a time. Compiling the model takes tens of seconds, and longer for a larger `chunk_length_s`, so set `CACHE_DIR` to reuse the compiled model between runs.
 :::
+
+:::note
+On NPU, the `mask_padding` pipeline property selects how the padding of a chunk shorter than `chunk_length_s` is handled. With `True` (default), the real length of each chunk is passed to the model and the padding is masked out. With `False`, the model has no length input and its attention mask is constant folded, which lowers latency. The audio is padded with silence and the model attends to the padding, so the transcription of a chunk much shorter than `chunk_length_s`, such as a one-second command with a 5-second chunk, can be less accurate. Set `chunk_length_s` close to the typical audio length when disabling the mask. With `language` left at `auto`, the language of a very short input (about 1 second) is more often missing from the result when the mask is disabled, so for online ASR set `language` explicitly, for example `en`.
+:::
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = ov_genai.ASRPipeline(model_path, "NPU", chunk_length_s=5, mask_padding=False, CACHE_DIR="asr_cache")
+        result = pipe.generate(raw_speech, language="en")
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::genai::ASRPipeline pipe(model_path, "NPU", ov::genai::chunk_length_s(5), ov::genai::mask_padding(false),
+                                    ov::cache_dir("asr_cache"));
+        auto result = pipe.generate(raw_speech, ov::genai::language("en"));
+        ```
+    </TabItemCpp>
+    <TabItemJS>
+        ```javascript
+        const pipeline = await ASRPipeline(modelPath, "NPU", { chunk_length_s: 5, mask_padding: false, CACHE_DIR: "asr_cache" });
+        const result = await pipeline.generate(rawSpeech, { generationConfig: { language: "en" } });
+        ```
+    </TabItemJS>
+</LanguageTabs>
 
 :::note
 When streaming audio that is split into chunks, tokens of consecutive chunks are written without a separator. For space-delimited languages the streamed text can miss the space between chunks that is present in `texts`. A streamer that requests to stop skips the remaining chunks.
@@ -646,6 +672,42 @@ For longer audio, the OpenVINO GenAI ASR pipeline automatically handles Whisper 
 3. Results are combined to produce the complete transcription
 
 This happens automatically when you input longer audio files.
+
+#### Average Log-Probability
+
+Set `return_avg_logprob` to `True` to report the average model log-probability of the tokens generated in each Whisper processing window. Reporting is disabled by default.
+If a window ends with the end-of-transcript (EOT) token, the value is the mean log-probability of all generated tokens, including EOT. If generation stops before EOT, for example at `max_new_tokens`, the sum of the generated tokens' log-probabilities is divided by the number of generated tokens plus one.
+`WhisperPipeline` returns the values for transcription `i` in `avg_logprobs[i]`; `ASRPipeline` returns them in `metadata[i]["avg_logprobs"]`.
+
+- The values are average model log-probabilities, not calibrated confidence scores. Thresholds need calibration on your own data.
+- One score per processing window, in decoding order; scores are not mapped to timestamped `chunks`.
+- Supports greedy decoding and sampling. Scores are computed after Whisper’s token rules, before temperature scaling, sampling filters and penalties.
+- Setting `return_avg_logprob=True` raises an error with beam search, `stop_strings` or `ignore_eos`, on NPU, or for non-Whisper `ASRPipeline` models.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = ov_genai.ASRPipeline(model_path, "CPU")
+
+        result = pipe.generate(raw_speech, return_avg_logprob=True)
+        for text, metadata in zip(result.texts, result.metadata):
+            print(text, metadata["avg_logprobs"])
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::genai::ASRPipeline pipe(model_path, "CPU");
+
+        auto result = pipe.generate(raw_speech, ov::genai::return_avg_logprob(true));
+        for (size_t i = 0; i < result.texts.size(); ++i) {
+            std::cout << result.texts[i] << '\n';
+            for (float avg_logprob : result.metadata->at(i).at("avg_logprobs").as<std::vector<float>>()) {
+                std::cout << avg_logprob << '\n';
+            }
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
 
 #### Using Initial Prompts and Hotwords
 

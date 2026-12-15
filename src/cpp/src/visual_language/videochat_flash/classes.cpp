@@ -881,47 +881,20 @@ void VisionEncoderVideoChatFlashQwen::initialize_vision_projection_queue(ov::Com
         });
 }
 
-VisionEncoderVideoChatFlashQwen::VisionEncoderVideoChatFlashQwen(
-    const std::filesystem::path& model_dir,
-    const std::string& device,
-    const ov::AnyMap properties) {
-    initialize_shared_config(model_dir);
+VisionEncoderVideoChatFlashQwen::VisionEncoderVideoChatFlashQwen(const VLMModelSource& source,
+                                                                 const std::string& device,
+                                                                 const ov::AnyMap properties) {
+    initialize_shared_config(source.get_config_dir());
     m_use_ov_vision_preprocess = check_vision_preprocess_env();
 
-    auto model = utils::singleton_core().read_model(model_dir / "openvino_vision_embeddings_model.xml");
+    auto model = source.read_model("vision_embeddings");
     initialize_vision_encoder_queue(model, device, properties);
 
     auto compiled_model_vision =
-        utils::singleton_core().compile_model(
-            model_dir / "openvino_vision_projection_model.xml", device,
-            utils::get_model_properties(properties, "vision_projection", device));
+        source.compile_model("vision_projection",
+                             device,
+                             utils::get_model_properties(properties, "vision_projection", device));
     initialize_vision_projection_queue(compiled_model_vision);
-
-    initialize_merge_model_queue();
-    if (m_use_ov_vision_preprocess) {
-        initialize_preprocess_queue(device, properties);
-    }
-}
-
-VisionEncoderVideoChatFlashQwen::VisionEncoderVideoChatFlashQwen(
-    const ModelsMap& models_map,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap properties) {
-    initialize_shared_config(config_dir_path);
-    m_use_ov_vision_preprocess = check_vision_preprocess_env();
-
-    const auto& [vision_embeddings_model, vision_embeddings_weights] =
-        utils::get_model_weights_pair(models_map, "vision_embeddings");
-    auto model = utils::singleton_core().read_model(vision_embeddings_model, vision_embeddings_weights);
-    initialize_vision_encoder_queue(model, device, properties);
-
-    const auto& [vision_projection_model, vision_projection_weights] =
-        utils::get_model_weights_pair(models_map, "vision_projection");
-    auto compiled_model = utils::singleton_core().compile_model(
-        vision_projection_model, vision_projection_weights, device,
-        utils::get_model_properties(properties, "vision_projection", device));
-    initialize_vision_projection_queue(compiled_model);
 
     initialize_merge_model_queue();
     if (m_use_ov_vision_preprocess) {
@@ -1074,23 +1047,12 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderVideoChatFlashQwen::encode_vi
     return embeds;
 }
 
-InputsEmbedderVideoChatFlashQwen::InputsEmbedderVideoChatFlashQwen(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {}
-
-InputsEmbedderVideoChatFlashQwen::InputsEmbedderVideoChatFlashQwen(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {}
-
+InputsEmbedderVideoChatFlashQwen::InputsEmbedderVideoChatFlashQwen(const VLMConfig& vlm_config,
+                                                                   const VLMModelSource& source,
+                                                                   const Tokenizer& tokenizer,
+                                                                   const std::string& device,
+                                                                   const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
 
 NormalizedPrompt InputsEmbedderVideoChatFlashQwen::normalize_prompt(const std::string& prompt, size_t base_id, const std::vector<EncodedImage>& images) const {
     return {normalize_prompt_impl(prompt, base_id, images.size(), NATIVE_PATTERN, write_native), {}};

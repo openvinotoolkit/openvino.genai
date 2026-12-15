@@ -23,17 +23,10 @@ private:
 class InputsEmbedderLFM3VL : public InputsEmbedder::IInputsEmbedder {
 public:
     InputsEmbedderLFM3VL(const VLMConfig& vlm_config,
-                        const std::filesystem::path& model_dir,
-                        const Tokenizer& tokenizer,
-                        const std::string& device,
-                        const ov::AnyMap device_config);
-
-    InputsEmbedderLFM3VL(const VLMConfig& vlm_config,
-                        const ModelsMap& models_map,
-                        const Tokenizer& tokenizer,
-                        const std::filesystem::path& config_dir_path,
-                        const std::string& device,
-                        const ov::AnyMap device_config);
+                         const VLMModelSource& source,
+                         const Tokenizer& tokenizer,
+                         const std::string& device,
+                         const ov::AnyMap device_config);
 
     std::vector<EncodedImage> encode_images(const std::vector<ov::Tensor>& images) override;
     std::vector<EncodedVideo> encode_videos(const std::vector<ov::Tensor>& videos,
