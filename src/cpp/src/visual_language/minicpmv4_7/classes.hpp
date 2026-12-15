@@ -44,7 +44,8 @@ public:
                               const VLMModelSource& source,
                               const Tokenizer& tokenizer,
                               const std::string& device,
-                              const ov::AnyMap device_config);
+                              const ov::AnyMap device_config,
+                              InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     ov::Tensor get_inputs_embeds(
         const std::string& prompt,
@@ -96,6 +97,9 @@ public:
         const std::vector<EncodedImage>& images,
         const std::vector<EncodedVideo>& videos
     ) const override;
+
+protected:
+    void prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor& inputs_embeds) override;
 
 private:
     void encode_vision_token_ids();

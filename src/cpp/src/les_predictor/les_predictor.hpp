@@ -61,6 +61,7 @@ struct PredictorInfo {
 };
 
 // Removes the les_predictor property from `properties`; returns true and fills `predictor` if it was set.
+bool extract_from_properties(ov::AnyMap& properties, std::optional<LESPredictor>& predictor);
 bool extract_from_properties(utils::SharedOptional<const ov::AnyMap>& properties,
                              std::optional<LESPredictor>& predictor);
 

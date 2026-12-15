@@ -37,6 +37,7 @@
 #include "visual_language/lfm3_vl/classes.hpp"
 
 #include "continuous_batching/timer.hpp"
+#include "logger.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -106,12 +107,47 @@ InputsEmbedder::IInputsEmbedder::IInputsEmbedder(const VLMConfig& vlm_config,
                                                  const VLMModelSource& source,
                                                  const Tokenizer& tokenizer,
                                                  const std::string& device,
-                                                 const ov::AnyMap device_config)
+                                                 const ov::AnyMap device_config,
+                                                 ModalityFlags requested_modalities)
     : m_vlm_config{vlm_config},
-      m_vision_encoder(VisionEncoder::create(source, m_vlm_config.model_type, device, device_config)),
+      m_requested_modalities{requested_modalities},
       m_embedding(EmbeddingsModel::create(source, m_vlm_config.scale_emb, device, device_config)),
       m_tokenizer{tokenizer},
-      m_pruning_processor(std::make_shared<VisionTokenPruningProcessor>(device)) {}
+      m_pruning_processor(std::make_shared<VisionTokenPruningProcessor>(device)) {
+    if (const auto patcher = utils::get_chat_template_patcher_for_model_type(m_vlm_config.model_type_str)) {
+        set_chat_template_patcher(m_tokenizer, patcher);
+    }
+    if (requested_modalities == ModalityFlags{}) {
+        GENAI_INFO("InputsEmbedder initialized in text-only mode: skipping vision and audio encoder compilation.");
+    } else if (!requested_modalities.is_set(ModalityFlag::AUDIO)) {
+        GENAI_INFO("InputsEmbedder initialized with vision modality only: skipping audio encoder compilation.");
+    } else if (!requested_modalities.is_set(ModalityFlag::VISION)) {
+        GENAI_INFO("InputsEmbedder initialized with audio modality only: skipping vision encoder compilation.");
+    }
+
+    if (requested_modalities.is_set(ModalityFlag::VISION)) {
+        m_vision_encoder = VisionEncoder::create(source, m_vlm_config.model_type, device, device_config);
+        m_processor_config = m_vision_encoder->get_processor_config();
+        m_video_processor_config = m_vision_encoder->get_video_processor_config();
+    } else {
+        std::tie(m_processor_config, m_video_processor_config) =
+            VisionEncoder::load_processor_configs(source.get_config_dir(), /*log_video_fallback=*/false);
+    }
+}
+
+const VisionEncoder::Ptr& InputsEmbedder::IInputsEmbedder::require_vision_encoder() const {
+    if (!m_vision_encoder) {
+        if (m_requested_modalities == ModalityFlags{}) {
+            OPENVINO_THROW(
+                "The pipeline was created for text input only, so the vision encoder is not loaded. "
+                "Use VLMPipeline for image and video input");
+        }
+        OPENVINO_THROW(
+            "The pipeline was created without vision modality support, so the vision encoder is not loaded. "
+            "Use VLMPipeline for image and video input");
+    }
+    return m_vision_encoder;
+}
 
 ov::Tensor InputsEmbedder::IInputsEmbedder::apply_chat_template_tokenize(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics) {
     const bool add_special_tokens =
@@ -176,6 +212,22 @@ ov::Tensor InputsEmbedder::IInputsEmbedder::get_encoded_input_ids(const std::str
     m_cache_state.add_inputs(new_input_ids);
 
     return new_input_ids;
+}
+
+ov::Tensor InputsEmbedder::IInputsEmbedder::embed_token_ids(const ov::Tensor& input_ids,
+                                                            ov::genai::VLMPerfMetrics& metrics) {
+    ov::Tensor inputs_embeds;
+    {
+        CircularBufferQueueElementGuard<EmbeddingsRequest> embeddings_request_guard(
+            m_embedding->get_request_queue().get());
+        EmbeddingsRequest& req = embeddings_request_guard.get();
+        ov::Tensor text_embeds = get_text_embedding(req, input_ids, metrics);
+        set_cached_text_embeds(text_embeds);
+        inputs_embeds = ov::Tensor(text_embeds.get_element_type(), text_embeds.get_shape());
+        text_embeds.copy_to(inputs_embeds);
+    }
+    prepare_inputs_for_token_ids(input_ids, inputs_embeds);
+    return inputs_embeds;
 }
 
 // For prompt lookup, encode original prompt as lookup table.
@@ -268,10 +320,14 @@ ov::Tensor InputsEmbedder::IInputsEmbedder::get_text_embedding(
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedder::IInputsEmbedder::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedImage> encoded_images;
     std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
     for (const ov::Tensor& image : single_images) {
-        encoded_images.emplace_back(m_vision_encoder->encode(image));
+        encoded_images.emplace_back(encoder->encode(image));
     }
     OPENVINO_ASSERT(images.size() == encoded_images.size(), "Input images size and encoded images size mismatch!");
     return encoded_images;
@@ -328,80 +384,92 @@ InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
 InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
                                const Tokenizer& tokenizer,
                                const std::string& device,
-                               const ov::AnyMap device_config)
-    : InputsEmbedder(VLMDirectoryModelSource(model_dir), tokenizer, device, device_config) {}
+                               const ov::AnyMap device_config,
+                               ModalityFlags requested_modalities)
+    : InputsEmbedder(VLMDirectoryModelSource(model_dir), tokenizer, device, device_config, requested_modalities) {}
 
 InputsEmbedder::InputsEmbedder(const ModelsMap& models_map,
                                const Tokenizer& tokenizer,
                                const std::filesystem::path& config_dir_path,
                                const std::string& device,
-                               const ov::AnyMap device_config)
-    : InputsEmbedder(VLMModelsMapSource(models_map, config_dir_path), tokenizer, device, device_config) {}
+                               const ov::AnyMap device_config,
+                               ModalityFlags requested_modalities)
+    : InputsEmbedder(VLMModelsMapSource(models_map, config_dir_path),
+                     tokenizer,
+                     device,
+                     device_config,
+                     requested_modalities) {}
 
 InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
                                const Tokenizer& tokenizer,
                                const std::string& device,
-                               const ov::AnyMap device_config) {
+                               const ov::AnyMap device_config,
+                               ModalityFlags requested_modalities) {
     auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
 
     if (vlm_config.model_type == VLMModelType::MINICPM) {
-        m_impl = std::make_shared<InputsEmbedderMiniCPM>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderMiniCPM>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::MINICPMV4_6 ||
                vlm_config.model_type == VLMModelType::MINICPM_OCR) {
-        m_impl = std::make_shared<InputsEmbedderMiniCPMV4_6>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderMiniCPMV4_6>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::LFM3_VL) {
-        m_impl = std::make_shared<InputsEmbedderLFM3VL>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderLFM3VL>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::LFM3_OMNI) {
-        m_impl = std::make_shared<InputsEmbedderLFM3Omni>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderLFM3Omni>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::LLAVA) {
-        m_impl = std::make_shared<InputsEmbedderLLaVA>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderLLaVA>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::NANOLLAVA) {
-        m_impl = std::make_shared<InputsEmbedderNanoLLaVA>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderNanoLLaVA>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::LLAVA_NEXT) {
-        m_impl = std::make_shared<InputsEmbedderLLaVANext>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderLLaVANext>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::LLAVA_NEXT_VIDEO) {
-        m_impl = std::make_shared<InputsEmbedderLLaVANextVideo>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderLLaVANextVideo>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::INTERNVL_CHAT) {
-        m_impl = std::make_shared<InputsEmbedderInternVLChat>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderInternVLChat>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::PHI3_V) {
-        m_impl = std::make_shared<InputsEmbedderPhi3V>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderPhi3V>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::PHI4MM) {
-        m_impl = std::make_shared<InputsEmbedderPhi4MM>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderPhi4MM>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN2_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen2VL>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen2VL>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN2_5_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN4_EXP) {
-        m_impl = std::make_shared<InputsEmbedderQwen4_Exp>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen4_Exp>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_5 || vlm_config.model_type == VLMModelType::QWEN3_5_MOE) {
-        m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_OMNI) {
-        m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_ASR) {
         m_impl = std::make_shared<InputsEmbedderQwen3ASR>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::GEMMA3) {
-        m_impl = std::make_shared<InputsEmbedderGemma3>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderGemma3>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::GEMMA3N) {
-        m_impl = std::make_shared<InputsEmbedderGemma3n>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderGemma3n>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::GEMMA4) {
-        m_impl = std::make_shared<InputsEmbedderGemma4>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderGemma4>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::GEMMA4_UNIFIED) {
-        m_impl = std::make_shared<InputsEmbedderGemma4>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderGemma4>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::VIDEOCHAT_FLASH_QWEN) {
-        m_impl =
-            std::make_shared<InputsEmbedderVideoChatFlashQwen>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderVideoChatFlashQwen>(
+            vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::DEEPSEEK_OCR2) {
-        m_impl = std::make_shared<InputsEmbedderDeepseekOCR2>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderDeepseekOCR2>(
+            vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::MUSE_GLIMMER) {
-        m_impl = std::make_shared<InputsEmbedderMuseGlimmer>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderMuseGlimmer>(
+            vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::MINICPMV4_7) {
-        m_impl = std::make_shared<InputsEmbedderMiniCPMv4_7>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderMiniCPMv4_7>(
+            vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::MISTRAL3) {
-        m_impl = std::make_shared<InputsEmbedderMistral3>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderMistral3>(
+            vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::MOLMO2) {
-        m_impl = std::make_shared<InputsEmbedderMolmo2>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderMolmo2>(
+            vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else {
         OPENVINO_THROW("Unsupported model type in VLM InputsEmbedder class. Please, create feature request on new model support");
     }
@@ -538,6 +606,41 @@ void InputsEmbedder::start_chat(const std::string& system_message) {
 
 void InputsEmbedder::update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status) {
     m_impl->update_chat_history(decoded_results, generation_finish_status);
+}
+
+ov::Tensor InputsEmbedder::normalize_token_ids(const ov::Tensor& input_ids) {
+    const auto& shape = input_ids.get_shape();
+    OPENVINO_ASSERT(shape.size() == 1 || shape.size() == 2,
+                    "Token ID input tensor must have rank 1 ({seq_len}) or rank 2 ({1, seq_len}), got shape ",
+                    shape);
+    if (shape.size() == 2) {
+        OPENVINO_ASSERT(shape[0] == 1, "Use multiple tensors to pass a batch.");
+    }
+    const size_t seq_len = shape.back();
+    OPENVINO_ASSERT(seq_len > 0, "Prompt length cannot be 0");
+
+    const auto elem_type = input_ids.get_element_type();
+    if (elem_type == ov::element::i64 && shape.size() == 2) {
+        return input_ids;
+    }
+    ov::Tensor normalized(ov::element::i64, ov::Shape{1, seq_len});
+    int64_t* dst = normalized.data<int64_t>();
+    if (elem_type == ov::element::i64) {
+        std::copy_n(input_ids.data<const int64_t>(), seq_len, dst);
+    } else if (elem_type == ov::element::i32) {
+        const int32_t* src = input_ids.data<const int32_t>();
+        for (size_t i = 0; i < seq_len; ++i) {
+            dst[i] = static_cast<int64_t>(src[i]);
+        }
+    } else {
+        OPENVINO_THROW("Token ID input tensor must have element type i64 or i32, got ", elem_type);
+    }
+    return normalized;
+}
+
+ov::Tensor InputsEmbedder::get_inputs_embeds(const ov::Tensor& input_ids, ov::genai::VLMPerfMetrics& metrics) {
+    const ov::Tensor normalized_ids = normalize_token_ids(input_ids);
+    return m_impl->embed_token_ids(normalized_ids, metrics);
 }
 
 void InputsEmbedder::set_prompt_formatting(PromptFormatting prompt_formatting) {

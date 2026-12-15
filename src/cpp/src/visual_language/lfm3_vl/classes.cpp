@@ -130,15 +130,20 @@ InputsEmbedderLFM3VL::InputsEmbedderLFM3VL(const VLMConfig& vlm_config,
                                            const VLMModelSource& source,
                                            const Tokenizer& tokenizer,
                                            const std::string& device,
-                                           const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
+                                           const ov::AnyMap device_config,
+                                           InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {}
 
 std::vector<EncodedImage> InputsEmbedderLFM3VL::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     const auto single_images = to_single_image_tensors(images);
     std::vector<EncodedImage> encoded_images;
     encoded_images.reserve(single_images.size());
     for (const ov::Tensor& image : single_images) {
-        encoded_images.emplace_back(m_vision_encoder->encode(image));
+        encoded_images.emplace_back(encoder->encode(image));
     }
     return encoded_images;
 }
@@ -147,6 +152,10 @@ std::vector<EncodedVideo> InputsEmbedderLFM3VL::encode_videos(const std::vector<
                                                            const std::vector<VideoMetadata>& videos_metadata) {
     OPENVINO_ASSERT(videos_metadata.empty() || videos_metadata.size() == videos.size(),
                     "Number of videos and video metadata entries must match.");
+    if (videos.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedVideo> encoded_videos;
     encoded_videos.reserve(videos.size());
     for (size_t i = 0; i < videos.size(); ++i) {
@@ -159,10 +168,10 @@ std::vector<EncodedVideo> InputsEmbedderLFM3VL::encode_videos(const std::vector<
         sampled.metadata = videos_metadata.empty() ? VideoMetadata{} : videos_metadata[i];
         OPENVINO_ASSERT(std::isfinite(sampled.metadata.fps) && sampled.metadata.fps >= 0.0f,
                         "LFM3-VL video FPS must be finite and non-negative.");
-        fill_video_metadata(sampled, shape[0], m_vision_encoder->get_video_processor_config());
+        fill_video_metadata(sampled, shape[0], get_video_processor_config());
         const auto sampled_video = sample_video_if_needed(video, sampled.metadata);
         const auto frames = to_single_image_tensors({sampled_video});
-        auto encoded = m_vision_encoder->encode_frames(frames);
+        auto encoded = encoder->encode_frames(frames);
         encoded.metadata = std::move(sampled.metadata);
         encoded_videos.emplace_back(std::move(encoded));
     }
@@ -206,7 +215,7 @@ NormalizedPrompt InputsEmbedderLFM3VL::normalize_prompt(const std::string& promp
         const auto& video = videos.at(video_id - base_video_id);
         const auto timestamps =
             calculate_video_timestamps(video.metadata,
-                                       m_vision_encoder->get_video_processor_config().temporal_patch_size);
+                                       get_video_processor_config().temporal_patch_size);
         OPENVINO_ASSERT(video.frame_num > 0 && timestamps.size() == video.frame_num &&
                             video.num_video_tokens % video.frame_num == 0,
                         "LFM3-VL video timestamps and token counts must match the encoded temporal groups.");
@@ -287,6 +296,10 @@ ov::Tensor InputsEmbedderLFM3VL::get_inputs_embeds(const std::string& prompt,
                                                                  flat_videos,
                                                                  m_vlm_config.image_token_id,
                                                                  m_vlm_config.video_token_id);
+}
+
+void InputsEmbedderLFM3VL::prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor&) {
+    m_last_input_ids = input_ids;
 }
 
 }  // namespace ov::genai

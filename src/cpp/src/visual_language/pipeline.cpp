@@ -17,7 +17,9 @@
 #include "openvino/runtime/properties.hpp"
 #include "sampling/sampler.hpp"
 #include "utils.hpp"
-#include "speculative_decoding/dflash_model_transforms.hpp"
+#include "backend_selection.hpp"
+#include "continuous_batching/strategy_factory.hpp"
+#include "model_resolver.hpp"
 #include "visual_language/continuous_batching_adapter.hpp"
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/inputs_embedder.hpp"
@@ -1242,6 +1244,44 @@ bool requires_sdpa(const std::filesystem::path& models_dir) {
     return vlm_config.model_type == VLMModelType::LFM3_OMNI;
 }
 
+template <typename MakeCbFn, typename MakeStatefulFn>
+auto build_vlm_pipeline(ResolvedModel& resolved,
+                        const std::filesystem::path& config_dir,
+                        MakeCbFn&& make_cb,
+                        MakeStatefulFn&& make_stateful) {
+    AttentionBackendSelectionInput backend_input{
+        .pipeline_type = GenAIPipelineType::VLM,
+        .model_input_type = resolved.model_input_type,
+    };
+    if (requires_sdpa(config_dir)) {
+        backend_input.flags.set(AttentionBackendFlag::MODEL_REQUIRES_SDPA);
+    }
+    const AttentionBackendSelection selection = select_attention_backend(
+        resolved.genai_properties,
+        resolved.device,
+        resolved.plugin_properties,
+        backend_input);
+
+    switch (selection.type) {
+    case AttentionBackendType::STATEFUL:
+        return make_stateful();
+    case AttentionBackendType::PAGED_ATTENTION_EXPLICIT:
+    case AttentionBackendType::NPUW_PA:
+        return make_cb(selection.scheduler_config);
+    case AttentionBackendType::PAGED_ATTENTION_WITH_FALLBACK:
+        try {
+            return make_cb(selection.scheduler_config);
+        } catch (const ov::Exception& exception) {
+            utils::log_paged_attention_fallback(exception);
+            if (resolved.reread_language_model) {
+                resolved.language_model = resolved.reread_language_model();
+            }
+        }
+        return make_stateful();
+    }
+    OPENVINO_THROW("Unreachable AttentionBackendType in build_vlm_pipeline");
+}
+
 VLMPipeline::VLMPipeline(
     const std::filesystem::path& models_dir,
     const std::string& device,
@@ -1249,43 +1289,24 @@ VLMPipeline::VLMPipeline(
 ) {
     auto start_time = std::chrono::steady_clock::now();
 
-    auto [properties, attention_backend] = utils::extract_attention_backend(user_properties);
-    utils::clear_false_prompt_lookup_from_config(properties);
-    utils::validate_vlm_model_properties(properties);
-    utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
-    if (device == "NPU") {
-        auto it = properties.find("scheduler_config");
-        OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
-        m_pimpl = std::make_shared<VLMPipelineImpl>(models_dir, device, properties);
-    } else {
-        utils::extract_extensions_to_core(properties);
-        auto language_model_path = models_dir / "openvino_language_model.xml";
-        auto language_model = utils::singleton_core().read_model(
-            language_model_path, {}, utils::get_model_properties(properties, "language_model"));
+    auto resolved = ModelResolver::resolve_directory(models_dir,
+                                                     device,
+                                                     user_properties,
+                                                     std::nullopt,
+                                                     ov::AnyMap{},
+                                                     /*validate_vlm_roles=*/true,
+                                                     /*require_language_submodel=*/true);
 
-        // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
-        if (utils::explicitly_requires_paged_attention(user_properties)) {
-            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_dir, scheduler_config, device, plugin_properties);
-        } else if (attention_backend == PA_BACKEND && !requires_sdpa(models_dir)) {
-            // try to call CB adapter one more time, but with safe guard to silent exception
-            try {
-                auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-                // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
-                // but cannot perform its inference later
-    #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_dir, scheduler_config, device, plugin_properties);
-#endif
-            } catch (const ov::Exception& exception) {
-                utils::log_paged_attention_fallback(exception);
-                language_model = utils::singleton_core().read_model(language_model_path, {}, properties);
-            }
-        }
-
-        if (m_pimpl == nullptr) {
-            m_pimpl = std::make_shared<VLMPipelineImpl>(language_model, models_dir, device, properties);
-        }
-    }
+    m_pimpl = build_vlm_pipeline(
+        resolved,
+        models_dir,
+        [&](const SchedulerConfig& sched) -> std::shared_ptr<VLMBackend> {
+            return std::make_shared<VLMContinuousBatchingAdapter>(resolved, sched);
+        },
+        [&]() -> std::shared_ptr<VLMBackend> {
+            return std::make_shared<VLMPipelineImpl>(
+                resolved.language_model, models_dir, device, resolved.submodel_properties);
+        });
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());
     auto stop_time = std::chrono::steady_clock::now();
@@ -1302,43 +1323,24 @@ VLMPipeline::VLMPipeline(
 ) {
     auto start_time = std::chrono::steady_clock::now();
 
-    auto [properties, attention_backend] = utils::extract_attention_backend(user_properties);
-    utils::clear_false_prompt_lookup_from_config(properties);
-    utils::validate_vlm_model_properties(properties);
-    utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
-    if (device == "NPU") {
-        auto it = properties.find("scheduler_config");
-        OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
-        m_pimpl = std::make_shared<VLMPipelineImpl>(models_map, tokenizer, config_dir_path, device, properties, generation_config);
-    } else {
-        utils::extract_extensions_to_core(properties);
-        const auto& [model_str, weights] = utils::get_model_weights_pair(models_map, "language");
-        auto language_model = utils::singleton_core().read_model(model_str, weights);
+    auto resolved = ModelResolver::resolve_models_map(
+        models_map, tokenizer, config_dir_path, device, user_properties, generation_config);
 
-        // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
-        if (utils::explicitly_requires_paged_attention(user_properties)) {
-            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_map, tokenizer, config_dir_path, scheduler_config, device, plugin_properties, generation_config);
-        } else if (attention_backend == PA_BACKEND && !requires_sdpa(config_dir_path)) {
-            // try to call CB adapter one more time, but with safe guard to silent exception
-            try {
-                auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-                // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
-                // but cannot perform its inference later
-    #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_map, tokenizer, config_dir_path, scheduler_config, device, plugin_properties, generation_config);
-    #endif
-            } catch (const ov::Exception& exception) {
-                utils::log_paged_attention_fallback(exception);
-                language_model = utils::singleton_core().read_model(model_str, weights);
-            }
-        }
-
-        if (m_pimpl == nullptr) {
-            m_pimpl = std::make_shared<VLMPipelineImpl>(language_model, models_map, tokenizer, config_dir_path, device, properties, generation_config);
-        }
-
-    }
+    m_pimpl = build_vlm_pipeline(
+        resolved,
+        config_dir_path,
+        [&](const SchedulerConfig& sched) -> std::shared_ptr<VLMBackend> {
+            return std::make_shared<VLMContinuousBatchingAdapter>(resolved, sched);
+        },
+        [&]() -> std::shared_ptr<VLMBackend> {
+            return std::make_shared<VLMPipelineImpl>(resolved.language_model,
+                                                     models_map,
+                                                     tokenizer,
+                                                     config_dir_path,
+                                                     device,
+                                                     resolved.submodel_properties,
+                                                     generation_config);
+        });
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());
     auto stop_time = std::chrono::steady_clock::now();

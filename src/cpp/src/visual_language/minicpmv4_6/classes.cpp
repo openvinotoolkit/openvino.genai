@@ -281,9 +281,12 @@ InputsEmbedderMiniCPMV4_6::InputsEmbedderMiniCPMV4_6(const VLMConfig& vlm_config
                                                      const VLMModelSource& source,
                                                      const Tokenizer& tokenizer,
                                                      const std::string& device,
-                                                     const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
-    static_cast<VisionEncoderMiniCPMV4_6&>(*m_vision_encoder).update_vision_config(m_vlm_config);
+                                                     const ov::AnyMap device_config,
+                                                     InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
+    if (m_vision_encoder) {
+        static_cast<VisionEncoderMiniCPMV4_6&>(*m_vision_encoder).update_vision_config(m_vlm_config);
+    }
 }
 
 std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderMiniCPMV4_6::get_position_ids(

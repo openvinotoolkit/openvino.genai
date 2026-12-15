@@ -11,6 +11,7 @@
 
 #include "sequence_group.hpp"
 #include "speculative_decoding/continuous_batching/dflash_candidate_selector.hpp"
+#include "speculative_decoding/draft_model_transforms.hpp"
 #include "utils.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
@@ -82,6 +83,8 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
                     "', got '",
                     draft_attention_backend,
                     "'.");
+    m_tokenizer = main_model_desc.tokenizer;
+    m_generation_config = main_model_desc.generation_config;
     if (main_model_desc.inputs_embedder) {
         m_inputs_embedder = main_model_desc.inputs_embedder;
         m_model_input_type = ModelInputType::EMBEDDINGS;
@@ -104,15 +107,20 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
     // The VLM draft keeps its external inputs_embeds; the LLM draft gets the target embedding grafted in.
     if (m_inputs_embedder) {
         OPENVINO_ASSERT(needs_embedding_attach, "DFlash VLM draft model must be inputs_embeds-native.");
-        utils::dflash::scale_draft_inputs_embeds(draft_model, m_rt_info.input_embedding_scale);
-    } else if (needs_embedding_attach) {
-        utils::dflash::attach_target_embedding_to_draft(main_model, draft_model, m_rt_info.input_embedding_scale);
+    }
+    if (m_inputs_embedder || needs_embedding_attach) {
+        utils::draft::attach_draft_token_embeddings(draft_model,
+                                                        ensure_frontend()->get_draft_embedding_source(main_model),
+                                                        m_rt_info.input_embedding_scale);
     }
     // A gated Markov head scores the candidates from the draft hidden states as well as from its logits.
     const bool markov_head_reads_hidden_states =
         m_rt_info.markov_head_computation && utils::has_input(m_rt_info.markov_head_computation, "draft_hidden_states");
     if (needs_lm_head_graft) {
-        utils::dflash::attach_target_lm_head_to_draft(main_model, draft_model, markov_head_reads_hidden_states);
+        utils::draft::attach_draft_lm_head(draft_model,
+                                               main_model,
+                                               markov_head_reads_hidden_states,
+                                               "dflash_grafted_lm_head");
     }
     OPENVINO_ASSERT(!markov_head_reads_hidden_states || model_has_output(draft_model, "last_hidden_state"),
                     "A DFlash draft with a gated Markov head must expose 'last_hidden_state'.");
@@ -135,8 +143,6 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
     draft_scheduler_config.num_linear_attention_blocks = 0;
     draft_scheduler_config.max_num_batched_tokens = std::numeric_limits<size_t>::max();
 
-    m_tokenizer = main_model_desc.tokenizer;
-    m_generation_config = main_model_desc.generation_config;
     auto candidate_selector = std::make_shared<dflash_cb::CandidateSelector>(m_rt_info, draft_device, draft_properties);
     m_rt_info.markov_head_computation.reset();
     utils::dflash::apply_dflash_gpu_compile_properties(m_rt_info,
@@ -144,6 +150,8 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
                                                        draft_inherits_target_properties,
                                                        draft_properties);
 
+    const auto draft_cb_properties =
+        draft_model_desc.cb_properties.with_inherited_from(main_model_desc.cb_properties, draft_inherits_target_properties);
     if (m_inputs_embedder) {
         m_main_pipeline = std::make_shared<ContinuousBatchingForDFlashDecodingImpl>(main_model,
                                                                                    m_inputs_embedder,
@@ -152,7 +160,11 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
                                                                                    main_scheduler_config,
                                                                                    main_model_desc.device,
                                                                                    main_model_desc.properties,
-                                                                                   true);
+                                                                                   true,
+                                                                                   -1,
+                                                                                   1,
+                                                                                   nullptr,
+                                                                                   main_model_desc.cb_properties);
         m_draft_pipeline = std::make_shared<ContinuousBatchingForDFlashDecodingImpl>(draft_model,
                                                                                     m_inputs_embedder,
                                                                                     m_tokenizer,
@@ -163,7 +175,8 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
                                                                                     false,
                                                                                     m_rt_info.mask_token_id,
                                                                                     m_rt_info.candidate_position_offset,
-                                                                                    candidate_selector);
+                                                                                    candidate_selector,
+                                                                                    draft_cb_properties);
     } else {
         m_main_pipeline = std::make_shared<ContinuousBatchingForDFlashDecodingImpl>(main_model,
                                                                                    m_tokenizer,
@@ -171,7 +184,11 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
                                                                                    main_scheduler_config,
                                                                                    main_model_desc.device,
                                                                                    main_model_desc.properties,
-                                                                                   true);
+                                                                                   true,
+                                                                                   -1,
+                                                                                   1,
+                                                                                   nullptr,
+                                                                                   main_model_desc.cb_properties);
         m_draft_pipeline = std::make_shared<ContinuousBatchingForDFlashDecodingImpl>(draft_model,
                                                                                     m_tokenizer,
                                                                                     m_generation_config,
@@ -181,7 +198,8 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
                                                                                     false,
                                                                                     m_rt_info.mask_token_id,
                                                                                     m_rt_info.candidate_position_offset,
-                                                                                    candidate_selector);
+                                                                                    candidate_selector,
+                                                                                    draft_cb_properties);
     }
     m_main_pipeline->set_hidden_state_export_needed(true);
 
@@ -258,14 +276,13 @@ void ContinuousBatchingPipeline::DFlashDecodingImpl::validate_awaiting_requests(
                     ", but expected ", expected_draft_requests, " (main requests with drafting enabled).");
 }
 
-GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
+GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_prepared_request(
     uint64_t request_id,
-    const ov::Tensor& input_ids,
-    const ov::genai::GenerationConfig& sampling_params,
-    std::optional<ov::Tensor> prompt_ids,
-    std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
+    const PreparedPrompt& prompt,
+    const ov::genai::GenerationConfig& sampling_params) {
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     validate_request_config(sampling_params);
+    const ov::Tensor& input_ids = prompt.inputs;
     const auto input_shape = input_ids.get_shape();
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         OPENVINO_ASSERT(input_ids.get_element_type() == ov::element::f32 && input_shape.size() == 3 &&
@@ -277,8 +294,8 @@ GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
                         "DFlash expects input_ids with shape [1, seq_len]; got ", input_shape);
     }
     OPENVINO_ASSERT(m_model_input_type != ModelInputType::EMBEDDINGS || !m_main_pipeline->is_prefix_caching_enabled() ||
-                        (prompt_ids.has_value() && prompt_ids->get_element_type() == ov::element::i64 &&
-                         prompt_ids->get_size() == input_ids.get_shape()[1]),
+                        (prompt.prompt_ids.has_value() && prompt.prompt_ids->get_element_type() == ov::element::i64 &&
+                         prompt.prompt_ids->get_size() == input_ids.get_shape()[1]),
                     "DFlash prefix caching requires built-in prompt preparation with one token ID per embedding");
     auto main_sampling_params = sampling_params;
     if (!main_sampling_params.num_assistant_tokens.has_value()) {
@@ -293,18 +310,37 @@ GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
     // insert_or_assign drops a stale handle a finished request may leave under the same request_id.
     try {
         if (has_draft_request(main_sampling_params)) {
+            PreparedPrompt draft_prompt;
+            draft_prompt.inputs = prompt.inputs;
+            draft_prompt.prompt_ids = prompt.prompt_ids;
+            draft_prompt.position_ids = prompt.position_ids;
             m_draft_generations.insert_or_assign(
                 request_id,
-                m_draft_pipeline->add_request(request_id, input_ids, make_draft_generation_config(main_sampling_params), prompt_ids));
+                m_draft_pipeline->add_prepared_request(
+                    request_id, draft_prompt, make_draft_generation_config(main_sampling_params)));
         }
-        auto main_handle =
-            m_main_pipeline->add_request(request_id, input_ids, main_sampling_params, prompt_ids, lm_extra_inputs);
+        auto main_handle = m_main_pipeline->add_prepared_request(request_id, prompt, main_sampling_params);
         align_request_pair_processed_prefix(request_id);
         return main_handle;
     } catch (...) {
         discard_awaiting_request(request_id);
         throw;
     }
+}
+
+GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
+    uint64_t request_id,
+    const ov::Tensor& input_ids,
+    const ov::genai::GenerationConfig& sampling_params,
+    std::optional<ov::Tensor> prompt_ids,
+    std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
+    PreparedPrompt prepared;
+    prepared.inputs = input_ids;
+    prepared.prompt_ids = std::move(prompt_ids);
+    if (lm_extra_inputs.has_value()) {
+        prepared.lm_extra_inputs = std::move(*lm_extra_inputs);
+    }
+    return add_prepared_request(request_id, prepared, sampling_params);
 }
 
 GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
@@ -317,23 +353,20 @@ GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
     return add_request(request_id, m_tokenizer.encode(prompt).input_ids, sampling_params);
 }
 
-std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::DFlashDecodingImpl::generate(
-    const std::vector<ov::Tensor>& input_ids,
+std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::DFlashDecodingImpl::generate_prepared(
+    const std::vector<PreparedPrompt>& prompts,
     const std::vector<GenerationConfig>& sampling_params,
-    const StreamerVariant& streamer,
-    const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
-    const std::optional<std::vector<ov::Tensor>>& prompt_ids,
-    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
+    const StreamerVariant& streamer) {
     GenerateStrategy strategy;
-    // The configs pass through unchanged: add_request fills an unset num_assistant_tokens with the default and
+    // The configs pass through unchanged: add_prepared_request fills an unset num_assistant_tokens with the default and
     // keeps an explicit 0, which runs the request on the target alone.
-    strategy.prepare_request = [](size_t, const ov::Tensor& in_ids, GenerationConfig&, ov::Tensor& main_in) {
-        main_in = in_ids;
+    strategy.prepare_request = [](size_t, const PreparedPrompt& in_prompt, GenerationConfig&, PreparedPrompt& main_prompt) {
+        main_prompt = in_prompt;
     };
     strategy.check_streaming = [](const std::shared_ptr<ThreadedStreamerWrapper>& streamer_ptr,
-                                  const std::vector<ov::Tensor>& input_ids,
+                                  const std::vector<PreparedPrompt>& prompts,
                                   const std::vector<GenerationConfig>&) {
-        OPENVINO_ASSERT(!streamer_ptr->has_callback() || input_ids.size() == 1,
+        OPENVINO_ASSERT(!streamer_ptr->has_callback() || prompts.size() == 1,
                         "DFlash streaming only supports batch size=1.");
     };
     strategy.start_timer = []() { return std::chrono::steady_clock::now(); };
@@ -341,8 +374,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::DFlashDecodingI
         return PerfMetrics::get_microsec(std::chrono::steady_clock::now() - start);
     };
 
-    return generate_common(this, input_ids, sampling_params, streamer, position_ids, prompt_ids, lm_extra_inputs_list,
-                           strategy);
+    return generate_common(this, prompts, sampling_params, streamer, strategy);
 }
 
 }  // namespace ov::genai

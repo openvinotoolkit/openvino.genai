@@ -383,6 +383,9 @@ void Tokenizer::TokenizerImpl::setup_tokenizer(const std::filesystem::path& mode
     parse_chat_template_from_file(models_path / "chat_template.jinja", m_chat_template);
     m_original_chat_template = m_chat_template;
     setup_tokenizer(std::make_pair(ov_tokenizer, ov_detokenizer), filtered_properties);
+    if (const auto patcher = utils::get_chat_template_patcher_for_model_type(m_model_type)) {
+        set_chat_template_patcher(patcher);
+    }
 }
 
 void Tokenizer::TokenizerImpl::setup_tokenizer(const std::pair<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>>& models, ov::AnyMap properties) {
@@ -545,6 +548,10 @@ void Tokenizer::TokenizerImpl::read_config(const std::filesystem::path& tokenize
     read_json_param(data, "pad_token_id", m_pad_token_id);
     read_json_param(data, "bos_token_id", m_bos_token_id);
     read_json_param(data, "eos_token_id", m_eos_token_id);
+    read_json_param(data, "model_type", m_model_type);
+    if (m_model_type.empty()) {
+        read_json_param(data, "text_config.model_type", m_model_type);
+    }
 }
 
 // Reads the string representation of special tokens if they exist.

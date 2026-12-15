@@ -18,6 +18,7 @@
 - 'src/cpp/src/tokenizer/**/*'
 - 'src/python/py_tokenizer.cpp'
 - 'thirdparty/openvino_tokenizers'
+- 'tests/cpp/test_tokenizer_chat_template_patcher.cpp'
 - 'tests/python_tests/data/tokenizer_configs.py'
 - 'tests/python_tests/test_tokenizer.py'
 
@@ -31,20 +32,28 @@
 
 'category: LLM':
 - 'src/cpp/include/openvino/genai/llm_pipeline.hpp'
+- 'src/cpp/src/backend_selection.*'
+- 'src/cpp/src/model_resolver.*'
 - 'src/cpp/src/llm/**/*'
 - 'src/cpp/src/lm_encoding.hpp'
 - 'src/cpp/src/lm_encoding.cpp'
 - 'src/python/py_llm_pipeline.cpp'
+- 'tests/cpp/pipeline_test_utils.hpp'
+- 'tests/cpp/test_backend_selection.cpp'
 - 'tests/python_tests/test_llm_pipeline.py'
 - 'tests/python_tests/test_llm_pipeline_static.py'
 - 'tests/python_tests/test_structured_output.py'
 
 'category: visual language':
 - 'src/cpp/include/openvino/genai/visual_language/**/*'
+- 'src/cpp/src/backend_selection.*'
+- 'src/cpp/src/model_resolver.*'
 - 'src/cpp/src/visual_language/**/*'
 - 'src/cpp/src/lm_encoding.hpp'
 - 'src/cpp/src/lm_encoding.cpp'
 - 'src/python/py_vlm_pipeline.cpp'
+- 'tests/cpp/pipeline_test_utils.hpp'
+- 'tests/cpp/test_optional_modalities.cpp'
 - 'tests/python_tests/test_vlm_pipeline.py'
 
 'category: omni':
@@ -210,7 +219,12 @@
 
 'category: speculative decoding':
 - 'src/cpp/src/speculative_decoding/**/*'
+- 'tests/cpp/pipeline_test_utils.hpp'
 - 'tests/cpp/speculative_decoding.cpp'
+- 'tests/cpp/test_dflash_cb_strategy.cpp'
+- 'tests/cpp/test_draft_transforms_and_frontend.cpp'
+- 'tests/cpp/test_strategy_factory.cpp'
+- 'tests/python_tests/speculative_decoding_cb/**/*'
 - 'tests/python_tests/test_stateful_speculative_decoding.py'
 
 'category: prompt lookup':
@@ -221,6 +235,7 @@
 - 'src/cpp/include/openvino/genai/continuous_batching_pipeline.hpp'
 - 'src/cpp/include/openvino/genai/generation_handle.hpp'
 - 'src/cpp/include/openvino/genai/scheduler_config.hpp'
+- 'src/cpp/src/model_resolver.*'
 - 'src/cpp/src/continuous_batching/**/*'
 - 'src/python/py_continuous_batching_pipeline.cpp'
 - 'tools/continuous_batching/**/*'

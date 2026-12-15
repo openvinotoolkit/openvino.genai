@@ -32,7 +32,8 @@ public:
                               const VLMModelSource& source,
                               const Tokenizer& tokenizer,
                               const std::string& device,
-                              const ov::AnyMap device_config);
+                              const ov::AnyMap device_config,
+                              InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     std::vector<EncodedImage> encode_images(const std::vector<ov::Tensor>& images) override;
 

@@ -8,6 +8,7 @@
 
 #include "llm/pipeline_base.hpp"
 #include "lm_encoding.hpp"
+#include "openvino/genai/les_predictor.hpp"
 #include "sampling/sampler.hpp"
 #include "utils.hpp"
 
@@ -52,7 +53,8 @@ public:
         const ov::genai::Tokenizer& tokenizer,
         const std::string& device,
         const ov::AnyMap& config,
-        const ov::genai::GenerationConfig& generation_config
+        const ov::genai::GenerationConfig& generation_config,
+        std::optional<LESPredictor> pre_extracted_les_predictor = std::nullopt
     );
 
     StatefulLLMPipeline(

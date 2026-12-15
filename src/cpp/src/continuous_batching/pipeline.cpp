@@ -1,6 +1,7 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 #include <memory>
@@ -11,38 +12,21 @@
 #include "openvino/genai/tokenizer.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/generate_properties.hpp"
-#include "prompt_lookup/prompt_lookup_impl.hpp"
+#include "continuous_batching/strategy_factory.hpp"
 #include "continuous_batching/timer.hpp"
-#include "speculative_decoding/continuous_batching/dflash_strategy.hpp"
-#include "speculative_decoding/continuous_batching/eagle3_strategy.hpp"
-#include "speculative_decoding/continuous_batching/fast_draft_strategy.hpp"
-#include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
-#include "speculative_decoding/eagle3_model_transforms.hpp"
-#include "speculative_decoding/dflash_model_transforms.hpp"
-#include "speculative_decoding/mtp_model_transforms.hpp"
-#include "utils.hpp"
-#include "gguf_utils/gguf_utils.hpp"
-#include "gguf_utils/gguf_tokenizer.hpp"
-#include "openvino/genai/gguf.hpp"
 #include "model_desc.hpp"
+#include "model_resolver.hpp"
+#include "utils.hpp"
 #include "visual_language/inputs_embedder.hpp"
 #include "visual_language/multimodal_inputs.hpp"
-#include "json_utils.hpp"
-#include "lora/helper.hpp"
 
 
 using namespace ov::genai;
 
 namespace {
 
-bool
-extract_prompt_lookup_from_config(ov::AnyMap& config) {
-    bool res = false;
-    if (config.find(ov::genai::prompt_lookup.name()) != config.end()) {
-        res = config.at(ov::genai::prompt_lookup.name()).as<bool>();
-        config.erase(ov::genai::prompt_lookup.name());
-    }
-    return res;
+bool are_token_ids(const ov::Tensor& input) {
+    return input.get_element_type().is_integral_number();
 }
 
 float get_load_time(std::chrono::steady_clock::time_point start_time) {
@@ -68,83 +52,16 @@ void assert_supported_add_request_lora_modes(const std::optional<AdapterConfig>&
 
 } // namespace
 
-ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::path& models_path,
-                                                        const SchedulerConfig& scheduler_config,
-                                                        const std::string& device,
-                                                        const ov::AnyMap& properties,
-                                                        const ov::AnyMap& tokenizer_properties,
-                                                        const ov::AnyMap& vision_encoder_properties) {
+ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::filesystem::path& models_path,
+                                                       const SchedulerConfig& scheduler_config,
+                                                       const std::string& device,
+                                                       const ov::AnyMap& properties,
+                                                       const ov::AnyMap& tokenizer_properties,
+                                                       const ov::AnyMap& vision_encoder_properties) {
+    (void)vision_encoder_properties;
     auto start_time = std::chrono::steady_clock::now();
-    auto properties_without_draft_model = properties;
-    auto draft_model_descr = ov::genai::extract_draft_model_from_config(properties_without_draft_model);
-    auto is_prompt_lookup_enabled = extract_prompt_lookup_from_config(properties_without_draft_model);
-    auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_descr.properties);
-    auto eagle_rt_info = utils::eagle3::extract_eagle3_info_from_config(draft_model_descr.properties, models_path);
-    auto mtp_rt_info = utils::mtp::extract_mtp_info_from_config(draft_model_descr.properties);
-
-    utils::validate_vlm_model_properties(properties_without_draft_model);
-
-    const bool gguf_frontend_registers_extensions_separately =
-        is_gguf_model(models_path) &&
-        !gguf_utils::extract_gguf_properties(properties_without_draft_model).use_legacy_reader();
-    const auto frontend_extensions =
-        utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
-    auto model = utils::read_model(models_path,
-        utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
-    const auto gguf_properties = gguf_utils::extract_gguf_properties(properties_without_draft_model);
-    auto properties_without_draft_model_without_gguf = gguf_properties.rest;
-    properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
-    // Reuse the frontend's tokenizer metadata instead of reopening the .gguf, as LLMPipeline does.
-    const bool tokenizer_from_model = is_gguf_model(models_path) && !gguf_properties.use_legacy_reader();
-    Tokenizer tokenizer =
-        tokenizer_from_model
-            ? GGUFTokenizer(GGUFTokenizerParameters(take_gguf_tokenizer_metadata(model)), tokenizer_properties)
-            : Tokenizer(models_path, tokenizer_properties);
-    erase_gguf_tokenizer_metadata(model);
-    auto generation_config = utils::from_config_json_if_exists(models_path);
-
-    std::shared_ptr<InputsEmbedder> embedder;
-    if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
-        embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model));
-    }
-
-    utils::print_scheduler_config_info(scheduler_config);
-
-    if (is_prompt_lookup_enabled) {
-        OPENVINO_ASSERT(draft_model_descr.model == nullptr, "Speculative decoding and prompt lookup decoding are mutually exclusive");
-        if (embedder) {
-            m_impl = std::make_shared<PromptLookupImpl>(model, embedder, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-        } else {
-            m_impl = std::make_shared<PromptLookupImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-        }
-    } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
-        OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
-    } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
-        ov::genai::ModelDesc main_model_descr;
-        if (embedder) {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        } else {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        }
-        if (dflash_rt_info.dflash_mode) {
-            m_impl = std::make_shared<DFlashDecodingImpl>(main_model_descr, draft_model_descr, dflash_rt_info);
-        } else {
-            m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
-        }
-    } else if (draft_model_descr.model != nullptr) {
-        OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<SpeculativeDecodingImpl>(main_model_descr, draft_model_descr);
-    } else if (embedder) {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, embedder, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-    }
-    else {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-    }
-
+    auto resolved = ModelResolver::resolve_directory(models_path, device, properties, std::nullopt, tokenizer_properties);
+    m_impl = ContinuousBatchingStrategyFactory::create_from_resolved(resolved, scheduler_config);
     m_impl->m_load_time_ms = get_load_time(start_time);
 }
 
@@ -155,393 +72,92 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov:
                                                        const ov::AnyMap& properties,
                                                        const ov::AnyMap& tokenizer_properties,
                                                        const ov::AnyMap& vision_encoder_properties) {
+    (void)vision_encoder_properties;
     auto start_time = std::chrono::steady_clock::now();
-    auto properties_without_draft_model = properties;
-    auto draft_model_descr = ov::genai::extract_draft_model_from_config(properties_without_draft_model);
-    auto is_prompt_lookup_enabled = extract_prompt_lookup_from_config(properties_without_draft_model);
-    auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_descr.properties);
-    auto eagle_rt_info = utils::eagle3::extract_eagle3_info_from_config(draft_model_descr.properties, models_path);
-    auto mtp_rt_info = utils::mtp::extract_mtp_info_from_config(draft_model_descr.properties);
-
-    utils::validate_vlm_model_properties(properties_without_draft_model);
-
-    auto model = language_model;
-    auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
-    properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
-    auto tokenizer = ov::genai::Tokenizer(models_path, tokenizer_properties);
-    auto generation_config = utils::from_config_json_if_exists(models_path);
-
-    std::shared_ptr<InputsEmbedder> embedder;
-    if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
-        embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model));
-    }
-
-    utils::print_scheduler_config_info(scheduler_config);
-
-    if (is_prompt_lookup_enabled) {
-        OPENVINO_ASSERT(draft_model_descr.model == nullptr, "Speculative decoding and prompt lookup decoding are mutually exclusive");
-        if (embedder) {
-            m_impl = std::make_shared<PromptLookupImpl>(model, embedder, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-        } else {
-            m_impl = std::make_shared<PromptLookupImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-        }
-    } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
-        OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
-    } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
-        ov::genai::ModelDesc main_model_descr;
-        if (embedder) {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        } else {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        }
-        if (dflash_rt_info.dflash_mode) {
-            m_impl = std::make_shared<DFlashDecodingImpl>(main_model_descr, draft_model_descr, dflash_rt_info);
-        } else {
-            m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
-        }
-    } else if (draft_model_descr.model != nullptr) {
-        OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<SpeculativeDecodingImpl>(main_model_descr, draft_model_descr);
-    } else if (embedder) {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, embedder, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-    } else {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-    }
-
+    auto resolved = ModelResolver::resolve_model_with_directory(
+        language_model, models_path, device, properties, std::nullopt, tokenizer_properties);
+    m_impl = ContinuousBatchingStrategyFactory::create_from_resolved(resolved, scheduler_config);
     m_impl->m_load_time_ms = get_load_time(start_time);
 }
 
-ContinuousBatchingPipeline::ContinuousBatchingPipeline(
-    const std::filesystem::path& models_path,
-    const Tokenizer& tokenizer,
-    const SchedulerConfig& scheduler_config,
-    const std::string& device,
-    const ov::AnyMap& properties) {
+ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::filesystem::path& models_path,
+                                                       const Tokenizer& tokenizer,
+                                                       const SchedulerConfig& scheduler_config,
+                                                       const std::string& device,
+                                                       const ov::AnyMap& properties) {
     auto start_time = std::chrono::steady_clock::now();
-    auto properties_without_draft_model = properties;
-    auto draft_model_descr = ov::genai::extract_draft_model_from_config(properties_without_draft_model);
-    auto is_prompt_lookup_enabled = extract_prompt_lookup_from_config(properties_without_draft_model);
-    auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_descr.properties);
-    auto eagle_rt_info = utils::eagle3::extract_eagle3_info_from_config(draft_model_descr.properties, models_path);
-    auto mtp_rt_info = utils::mtp::extract_mtp_info_from_config(draft_model_descr.properties);
-
-    utils::validate_vlm_model_properties(properties_without_draft_model);
-
-    const bool gguf_frontend_registers_extensions_separately =
-        is_gguf_model(models_path) &&
-        !gguf_utils::extract_gguf_properties(properties_without_draft_model).use_legacy_reader();
-    const auto frontend_extensions =
-        utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
-    auto model = utils::read_model(models_path,
-        utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
-    auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
-    properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
-
-    auto generation_config = utils::from_config_json_if_exists(models_path);
-    std::shared_ptr<InputsEmbedder> embedder;
-    if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
-        embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model_without_gguf));
-    }
-
-    utils::print_scheduler_config_info(scheduler_config);
-
-    if (is_prompt_lookup_enabled) {
-        OPENVINO_ASSERT(draft_model_descr.model == nullptr, "Speculative decoding and prompt lookup decoding are mutually exclusive");
-        OPENVINO_ASSERT(embedder == nullptr, "Prompt lookup decoding is not supported for models with embeddings");
-        m_impl = std::make_shared<PromptLookupImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-    } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
-        OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
-    } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
-        ov::genai::ModelDesc main_model_descr;
-        if (embedder) {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        } else {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        }
-        if (dflash_rt_info.dflash_mode) {
-            m_impl = std::make_shared<DFlashDecodingImpl>(main_model_descr, draft_model_descr, dflash_rt_info);
-        } else {
-            m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
-        }
-    } else if (draft_model_descr.model != nullptr) {
-        OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<SpeculativeDecodingImpl>(main_model_descr, draft_model_descr);
-    } else if (embedder) {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, embedder, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-    } else {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-    }
-
+    auto resolved = ModelResolver::resolve_directory(models_path, device, properties, tokenizer);
+    m_impl = ContinuousBatchingStrategyFactory::create_from_resolved(resolved, scheduler_config);
     m_impl->m_load_time_ms = get_load_time(start_time);
 }
 
-ContinuousBatchingPipeline::ContinuousBatchingPipeline(
-    const std::shared_ptr<ov::Model>& language_model,
-    const ov::genai::Tokenizer& tokenizer,
-    const SchedulerConfig& scheduler_config,
-    const std::string& device,
-    const ov::AnyMap& properties,
-    const ov::genai::GenerationConfig& generation_config,
-    const std::filesystem::path& model_config_dir_path) {
+ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov::Model>& language_model,
+                                                       const ov::genai::Tokenizer& tokenizer,
+                                                       const SchedulerConfig& scheduler_config,
+                                                       const std::string& device,
+                                                       const ov::AnyMap& properties,
+                                                       const ov::genai::GenerationConfig& generation_config,
+                                                       const std::filesystem::path& model_config_dir_path) {
     auto start_time = std::chrono::steady_clock::now();
-
-    auto properties_without_draft_model = properties;
-    auto draft_model_descr = ov::genai::extract_draft_model_from_config(properties_without_draft_model);
-    auto is_prompt_lookup_enabled = extract_prompt_lookup_from_config(properties_without_draft_model);
-    auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_descr.properties);
-    auto eagle_rt_info = utils::eagle3::extract_eagle3_info_from_config(draft_model_descr.properties, model_config_dir_path);
-    auto mtp_rt_info = utils::mtp::extract_mtp_info_from_config(draft_model_descr.properties);
-    auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
-    if (!model_config_dir_path.empty()) {
-        properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = model_config_dir_path;
-    }
-
-    std::shared_ptr<InputsEmbedder> embedder;
-    if (!model_config_dir_path.empty() && std::filesystem::exists(model_config_dir_path / "openvino_text_embeddings_model.xml")) {
-        embedder = std::make_shared<InputsEmbedder>(model_config_dir_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
-    }
-
-    utils::print_scheduler_config_info(scheduler_config);
-
-    if (is_prompt_lookup_enabled) {
-        OPENVINO_ASSERT(draft_model_descr.model == nullptr, "Speculative decoding and prompt lookup decoding are mutually exclusive");
-        m_impl = std::make_shared<PromptLookupImpl>(language_model, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-    } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
-        OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
-        auto main_model_descr = ov::genai::ModelDesc(language_model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
-    } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
-        auto main_model_descr = ov::genai::ModelDesc(language_model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        if (dflash_rt_info.dflash_mode) {
-            m_impl = std::make_shared<DFlashDecodingImpl>(main_model_descr, draft_model_descr, dflash_rt_info);
-        } else {
-            m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
-        }
-    } else if (draft_model_descr.model != nullptr) {
-        auto main_model_descr = ov::genai::ModelDesc(language_model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<SpeculativeDecodingImpl>(main_model_descr, draft_model_descr);
-    } else {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(language_model, tokenizer, scheduler_config, device, properties_without_draft_model_without_gguf, generation_config);
-    }
-
+    auto resolved = ModelResolver::resolve_model_with_directory(language_model,
+                                                                model_config_dir_path,
+                                                                device,
+                                                                properties,
+                                                                tokenizer,
+                                                                std::nullopt,
+                                                                generation_config,
+                                                                /*validate_vlm_roles=*/false);
+    // Only LLMPipeline uses this constructor, and it has no image, video or audio input.
+    m_impl = ContinuousBatchingStrategyFactory::create_from_resolved(
+        resolved, scheduler_config, InputsEmbedder::ModalityFlags{});
     m_impl->m_load_time_ms = get_load_time(start_time);
 }
 
-ContinuousBatchingPipeline::ContinuousBatchingPipeline(
-    const std::string& model_str,
-    const ov::Tensor& weights_tensor,
-    const Tokenizer& tokenizer,
-    const SchedulerConfig& scheduler_config,
-    const std::string& device,
-    const ov::AnyMap& properties,
-    const ov::genai::GenerationConfig& generation_config) {
+ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::string& model_str,
+                                                       const ov::Tensor& weights_tensor,
+                                                       const Tokenizer& tokenizer,
+                                                       const SchedulerConfig& scheduler_config,
+                                                       const std::string& device,
+                                                       const ov::AnyMap& properties,
+                                                       const ov::genai::GenerationConfig& generation_config) {
     auto start_time = std::chrono::steady_clock::now();
-
-    auto properties_without_draft_model = properties;
-    auto draft_model_descr = ov::genai::extract_draft_model_from_config(properties_without_draft_model);
-    auto is_prompt_lookup_enabled = extract_prompt_lookup_from_config(properties_without_draft_model);
-    auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_descr.properties);
-    auto eagle_rt_info = utils::eagle3::extract_eagle3_info_from_config(draft_model_descr.properties, std::filesystem::path(model_str));
-    auto mtp_rt_info = utils::mtp::extract_mtp_info_from_config(draft_model_descr.properties);
-
-    utils::validate_vlm_model_properties(properties_without_draft_model);
-
-    utils::extract_extensions_to_core(properties_without_draft_model);
-    auto model = utils::singleton_core().read_model(model_str, weights_tensor);
-
-    auto rt_info = model->get_rt_info();
-    std::shared_ptr<InputsEmbedder> embedder = nullptr;
-    std::filesystem::path directory;
-    if (rt_info.find("__weights_path") != rt_info.end()) {
-        std::string weights_path = rt_info.at("__weights_path").as<std::string>();
-        directory = std::filesystem::path(weights_path).parent_path();
-        if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
-            embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
-        }
-    }
-
-    utils::print_scheduler_config_info(scheduler_config);
-
-    if (is_prompt_lookup_enabled) {
-        OPENVINO_ASSERT(draft_model_descr.model == nullptr, "Speculative decoding and prompt lookup decoding are mutually exclusive");
-        OPENVINO_ASSERT(embedder == nullptr, "Prompt lookup decoding is not supported for models with embeddings");
-        m_impl = std::make_shared<PromptLookupImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model, generation_config);
-    } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
-        OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
-    } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
-        ov::genai::ModelDesc main_model_descr;
-        if (embedder) {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model, scheduler_config, generation_config);
-        } else {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        }
-        if (dflash_rt_info.dflash_mode) {
-            m_impl = std::make_shared<DFlashDecodingImpl>(main_model_descr, draft_model_descr, dflash_rt_info);
-        } else {
-            m_impl = std::make_shared<Eagle3DecodingImpl>(main_model_descr, draft_model_descr, eagle_rt_info.hidden_layers_list);
-        }
-    } else if (draft_model_descr.model != nullptr) {
-        OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        m_impl = std::make_shared<SpeculativeDecodingImpl>(main_model_descr, draft_model_descr);
-    } else if (embedder) {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, embedder, tokenizer, scheduler_config, device, properties_without_draft_model, generation_config);
-    } else {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model, generation_config);
-    }
-
+    auto resolved =
+        ModelResolver::resolve_model_str(model_str, weights_tensor, tokenizer, device, properties, generation_config);
+    m_impl = ContinuousBatchingStrategyFactory::create_from_resolved(resolved, scheduler_config);
     m_impl->m_load_time_ms = get_load_time(start_time);
 }
 
-ContinuousBatchingPipeline::ContinuousBatchingPipeline(
-        const ModelsMap& models_map,
-        const ov::genai::Tokenizer& tokenizer,
-        const SchedulerConfig& scheduler_config,
-        const std::string& device,
-        std::optional<std::filesystem::path> embedder_config_dir_path,
-        const ov::AnyMap& properties,
-        const ov::genai::GenerationConfig& generation_config) {
+ContinuousBatchingPipeline::ContinuousBatchingPipeline(const ModelsMap& models_map,
+                                                       const ov::genai::Tokenizer& tokenizer,
+                                                       const SchedulerConfig& scheduler_config,
+                                                       const std::string& device,
+                                                       std::optional<std::filesystem::path> embedder_config_dir_path,
+                                                       const ov::AnyMap& properties,
+                                                       const ov::genai::GenerationConfig& generation_config) {
     auto start_time = std::chrono::steady_clock::now();
-
-    auto properties_without_draft_model = properties;
-    auto draft_model_descr = ov::genai::extract_draft_model_from_config(properties_without_draft_model);
-    auto is_prompt_lookup_enabled = extract_prompt_lookup_from_config(properties_without_draft_model);
-    auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_descr.properties);
-    auto mtp_rt_info = utils::mtp::extract_mtp_info_from_config(draft_model_descr.properties);
-    auto model_pair = utils::get_model_weights_pair(models_map, "language");
-
-    utils::validate_vlm_model_properties(properties_without_draft_model);
-
-    utils::extract_extensions_to_core(properties_without_draft_model);
-    auto model = utils::singleton_core().read_model(model_pair.first, model_pair.second);
-
-    auto rt_info = model->get_rt_info();
-    std::filesystem::path directory;
-    std::shared_ptr<InputsEmbedder> embedder = nullptr;
-    if (embedder_config_dir_path.has_value()) {
-        auto path = *embedder_config_dir_path;
-        embedder =
-            std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
-                                            forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
-    }
-    else if (rt_info.find("__weights_path") != rt_info.end()) {
-        std::string weights_path = rt_info.at("__weights_path").as<std::string>();
-        directory = std::filesystem::path(weights_path).parent_path();
-        if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
-            embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
-        }
-    }
-
-    utils::print_scheduler_config_info(scheduler_config);
-
-    if (is_prompt_lookup_enabled) {
-        OPENVINO_ASSERT(draft_model_descr.model == nullptr, "Speculative decoding and prompt lookup decoding are mutually exclusive");
-        OPENVINO_ASSERT(embedder == nullptr, "Prompt lookup decoding is not supported for models with embeddings");
-        m_impl = std::make_shared<PromptLookupImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model, generation_config);
-    } else if (draft_model_descr.model != nullptr && dflash_rt_info.dflash_mode) {
-        ov::genai::ModelDesc main_model_descr;
-        if (embedder) {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model, scheduler_config, generation_config);
-        } else {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        }
-        m_impl = std::make_shared<DFlashDecodingImpl>(main_model_descr, draft_model_descr, dflash_rt_info);
-    } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
-        OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
-    } else if (draft_model_descr.model != nullptr) {
-        OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        m_impl = std::make_shared<SpeculativeDecodingImpl>(main_model_descr, draft_model_descr);
-    } else if (embedder) {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, embedder, tokenizer, scheduler_config, device, properties_without_draft_model, generation_config);
-    } else {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model, generation_config);
-    }
-
+    auto resolved = ModelResolver::resolve_models_map(
+        models_map, tokenizer, embedder_config_dir_path, device, properties, generation_config);
+    m_impl = ContinuousBatchingStrategyFactory::create_from_resolved(resolved, scheduler_config);
     m_impl->m_load_time_ms = get_load_time(start_time);
 }
 
-ContinuousBatchingPipeline::ContinuousBatchingPipeline(
-        const std::shared_ptr<ov::Model>& language_model,
-        const ModelsMap& models_map,
-        const ov::genai::Tokenizer& tokenizer,
-        const SchedulerConfig& scheduler_config,
-        const std::string& device,
-        std::optional<std::filesystem::path> embedder_config_dir_path,
-        const ov::AnyMap& properties,
-        const ov::genai::GenerationConfig& generation_config) {
+ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov::Model>& language_model,
+                                                       const ModelsMap& models_map,
+                                                       const ov::genai::Tokenizer& tokenizer,
+                                                       const SchedulerConfig& scheduler_config,
+                                                       const std::string& device,
+                                                       std::optional<std::filesystem::path> embedder_config_dir_path,
+                                                       const ov::AnyMap& properties,
+                                                       const ov::genai::GenerationConfig& generation_config) {
     auto start_time = std::chrono::steady_clock::now();
-
-    auto properties_without_draft_model = properties;
-    auto draft_model_descr = ov::genai::extract_draft_model_from_config(properties_without_draft_model);
-    auto is_prompt_lookup_enabled = extract_prompt_lookup_from_config(properties_without_draft_model);
-    auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_descr.properties);
-    auto mtp_rt_info = utils::mtp::extract_mtp_info_from_config(draft_model_descr.properties);
-
-    utils::validate_vlm_model_properties(properties_without_draft_model);
-
-    auto model = language_model;
-
-    auto rt_info = model->get_rt_info();
-    std::filesystem::path directory;
-    std::shared_ptr<InputsEmbedder> embedder = nullptr;
-    if (embedder_config_dir_path.has_value()) {
-        auto path = *embedder_config_dir_path;
-        embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
-    }
-    else if (rt_info.find("__weights_path") != rt_info.end()) {
-        std::string weights_path = rt_info.at("__weights_path").as<std::string>();
-        directory = std::filesystem::path(weights_path).parent_path();
-        if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
-            embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
-        }
-    }
-
-    utils::print_scheduler_config_info(scheduler_config);
-
-    if (is_prompt_lookup_enabled) {
-        OPENVINO_ASSERT(draft_model_descr.model == nullptr, "Speculative decoding and prompt lookup decoding are mutually exclusive");
-        OPENVINO_ASSERT(embedder == nullptr, "Prompt lookup decoding is not supported for models with embeddings");
-        m_impl = std::make_shared<PromptLookupImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model, generation_config);
-    } else if (draft_model_descr.model != nullptr && dflash_rt_info.dflash_mode) {
-        ov::genai::ModelDesc main_model_descr;
-        if (embedder) {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, std::move(embedder), device, properties_without_draft_model, scheduler_config, generation_config);
-        } else {
-            main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        }
-        m_impl = std::make_shared<DFlashDecodingImpl>(main_model_descr, draft_model_descr, dflash_rt_info);
-    } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
-        OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
-    } else if (draft_model_descr.model != nullptr) {
-        OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
-        auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        m_impl = std::make_shared<SpeculativeDecodingImpl>(main_model_descr, draft_model_descr);
-    } else if (embedder) {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, embedder, tokenizer, scheduler_config, device, properties_without_draft_model, generation_config);
-    } else {
-        m_impl = std::make_shared<ContinuousBatchingImpl>(model, tokenizer, scheduler_config, device, properties_without_draft_model, generation_config);
-    }
-
+    auto resolved = ModelResolver::resolve_models_map(models_map,
+                                                      tokenizer,
+                                                      embedder_config_dir_path,
+                                                      device,
+                                                      properties,
+                                                      generation_config,
+                                                      language_model);
+    m_impl = ContinuousBatchingStrategyFactory::create_from_resolved(resolved, scheduler_config);
     m_impl->m_load_time_ms = get_load_time(start_time);
 }
 
@@ -568,6 +184,9 @@ GenerationHandle ContinuousBatchingPipeline::add_request(uint64_t request_id, co
 
 GenerationHandle ContinuousBatchingPipeline::add_request(uint64_t request_id, const ov::Tensor& input_ids, const ov::genai::GenerationConfig& sampling_params) {
     assert_supported_add_request_lora_modes(m_impl->get_pipeline_adapters(), sampling_params);
+    if (m_impl->m_model_input_type == ModelInputType::EMBEDDINGS && are_token_ids(input_ids)) {
+        return m_impl->add_request_from_token_ids(request_id, input_ids, sampling_params);
+    }
     return m_impl->add_request(request_id, input_ids, sampling_params);
 }
 
@@ -628,7 +247,12 @@ bool ContinuousBatchingPipeline::has_non_finished_requests() {
 }
 
 std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::generate(const std::vector<ov::Tensor>& input_ids, const std::vector<ov::genai::GenerationConfig>& sampling_params, const StreamerVariant& streamer) {
-    auto encoded_results = m_impl->generate(input_ids, sampling_params, streamer);
+    // The implementation takes its input for what the model takes, so token IDs for a model that takes embeddings
+    // are embedded first.
+    const bool embed_token_ids = m_impl->m_model_input_type == ModelInputType::EMBEDDINGS && !input_ids.empty() &&
+                                 std::all_of(input_ids.begin(), input_ids.end(), are_token_ids);
+    auto encoded_results = embed_token_ids ? m_impl->generate_from_token_ids(input_ids, sampling_params, streamer)
+                                           : m_impl->generate(input_ids, sampling_params, streamer);
 
     for (auto& encoded_result : encoded_results) {
         encoded_result.perf_metrics.load_time = m_impl->m_load_time_ms;

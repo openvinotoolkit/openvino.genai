@@ -355,15 +355,20 @@ InputsEmbedderQwen3VL::InputsEmbedderQwen3VL(const VLMConfig& vlm_config,
                                              const VLMModelSource& source,
                                              const Tokenizer& tokenizer,
                                              const std::string& device,
-                                             const ov::AnyMap device_config)
-    : InputsEmbedderQwen2VL(vlm_config, source, tokenizer, device, device_config),
+                                             const ov::AnyMap device_config,
+                                             InputsEmbedder::ModalityFlags requested_modalities)
+    : InputsEmbedderQwen2VL(vlm_config, source, tokenizer, device, device_config, requested_modalities),
       m_use_patched_pos_model(!is_cpp_pos_embeds_fallback_requested()) {
+    if (!requested_modalities.is_set(InputsEmbedder::ModalityFlag::VISION)) {
+        return;
+    }
     auto pos_model = source.read_model("vision_embeddings_pos");
     if (m_use_patched_pos_model) {
         pos_model = patch_weighted_sum_into_pos_model(pos_model);
     }
     auto pos_compiled = utils::singleton_core().compile_model(
         pos_model, device, utils::get_model_properties(device_config, "vision_embeddings_pos", device));
+    utils::print_compiled_model_properties(pos_compiled, "VLM vision embeddings position model");
     m_ireq_queue_vision_embeddings_pos = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         pos_compiled.get_property(ov::optimal_number_of_infer_requests),
         [&pos_compiled]() -> ov::InferRequest {
@@ -378,16 +383,20 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderQwen3VL::encode_videos(
     OPENVINO_ASSERT(videos.size() == videos_metadata.size() || videos_metadata.empty(),
         "Number of videos and videos metadata must match if metadata provided.");
 
+    if (videos.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedVideo> encoded_videos;
     for (size_t i = 0; i < videos.size(); ++i) {
         const ov::Tensor& video = videos[i];
         const size_t video_num_frames = video.get_shape()[0];
         EncodedVideo encoded_video;
         encoded_video.metadata = i < videos_metadata.size() ? videos_metadata[i] : VideoMetadata{};
-        fill_video_metadata(encoded_video, video_num_frames, m_vision_encoder->get_video_processor_config());
+        fill_video_metadata(encoded_video, video_num_frames, get_video_processor_config());
         const auto sampled_video = sample_video_if_needed(video, encoded_video.metadata);
         std::vector<ov::Tensor> frames = to_single_image_tensors({sampled_video});
-        auto per_frame_encoded = m_vision_encoder->encode_frames(frames);
+        auto per_frame_encoded = encoder->encode_frames(frames);
         encoded_video.video_features = std::move(per_frame_encoded.video_features);
         encoded_video.resized_source_size = per_frame_encoded.resized_source_size;
         encoded_video.frame_num = per_frame_encoded.frame_num;
@@ -402,7 +411,7 @@ std::string InputsEmbedderQwen3VL::get_expanded_video_tag(const EncodedVideo& en
     // Calculate number of video pad tokens for each frame
     const size_t num_video_pad_tokens = calc_tokens_num(1, grid_h, grid_w);
 
-    const size_t spatial_merge_size = m_vision_encoder->get_processor_config().merge_size;
+    const size_t spatial_merge_size = get_processor_config().merge_size;
     auto timestamps = calculate_video_timestamps(encoded_video.metadata, spatial_merge_size);
     OPENVINO_ASSERT(timestamps.size() == grid_t, "Timestamps size does not match the number of frames");
 
@@ -471,7 +480,7 @@ void InputsEmbedderQwen3VL::add_interpolated_pos_embeds(
         }
     }
 
-    size_t spatial_merge_size = m_vision_encoder->get_processor_config().merge_size;
+    size_t spatial_merge_size = get_processor_config().merge_size;
 
     OPENVINO_ASSERT(concatenated_embeds.get_element_type() == ov::element::f32,
         "concatenated_embeds must be f32, got ", concatenated_embeds.get_element_type());
@@ -539,7 +548,7 @@ ov::Tensor InputsEmbedderQwen3VL::get_interpolated_pos_embeds(
     ov::Tensor result{ov::element::f32, {total_out_positions, dim}};
     std::fill_n(result.data<float>(), total_out_positions * dim, 0.0f);
 
-    size_t spatial_merge_size = m_vision_encoder->get_processor_config().merge_size;
+    size_t spatial_merge_size = get_processor_config().merge_size;
     permute_with_spatial_merge_and_add(weighted_sum, result.data<float>(), grids_thw, spatial_merge_size);
 
     return result;
@@ -664,6 +673,35 @@ std::vector<std::array<size_t, 3>> InputsEmbedderQwen3VL::get_vision_grid_thw_fo
     return flattened_vision_grid_thw;
 }
 
+void InputsEmbedderQwen3VL::set_text_only_lm_extra_inputs(const ov::Tensor& input_ids,
+                                                          const ov::Tensor& text_embeds) {
+    if (has_lm_extra_input("visual_pos_masks")) {
+        // Some exported LM graphs (e.g. Qwen3-VL-Embedding) build the deepstack gather indices from
+        // visual_pos_masks and reshape the gathered rows to the [batch, seq_len, hidden] shape of
+        // inputs_embeds, so the dummy mask must have batch * seq_len elements.
+        const size_t batch_size = input_ids.get_shape()[0];
+        const size_t seq_len = input_ids.get_shape()[1];
+        ov::Tensor visual_pos_masks(ov::element::boolean, {batch_size, seq_len});
+        std::fill_n(visual_pos_masks.data<bool>(), visual_pos_masks.get_size(), false);
+        m_lm_extra_inputs["visual_pos_masks"] = std::move(visual_pos_masks);
+    }
+
+    if (has_lm_extra_input("deepstack_visual_embeds")) {
+        const size_t num_layers = m_vlm_config.vision_config_deepstack_visual_indexes.size();
+        const size_t hidden_size = text_embeds.get_shape()[2];
+        ov::Tensor deepstack_visual_embeds(ov::element::f32, {num_layers, 1, hidden_size});
+        std::fill_n(deepstack_visual_embeds.data<float>(), deepstack_visual_embeds.get_size(), 0.0f);
+        m_lm_extra_inputs["deepstack_visual_embeds"] = std::move(deepstack_visual_embeds);
+    }
+}
+
+void InputsEmbedderQwen3VL::prepare_inputs_for_token_ids(const ov::Tensor& input_ids,
+                                                         const ov::Tensor& inputs_embeds) {
+    m_last_input_ids = input_ids;
+    InputsEmbedderQwen2VL::prepare_inputs_for_token_ids(input_ids, inputs_embeds);
+    set_text_only_lm_extra_inputs(input_ids, inputs_embeds);
+}
+
 ov::Tensor InputsEmbedderQwen3VL::get_inputs_embeds(
     const std::string& unified_prompt,
     const std::vector<ov::genai::EncodedImage>& images,
@@ -712,25 +750,7 @@ ov::Tensor InputsEmbedderQwen3VL::get_inputs_embeds(
     );
 
     if (images.empty() && videos.empty()) {
-        if (has_lm_extra_input("visual_pos_masks")) {
-            // Some exported LM graphs (e.g. Qwen3-VL-Embedding) build the deepstack gather indices from
-            // visual_pos_masks and reshape the gathered rows to the [batch, seq_len, hidden] shape of
-            // inputs_embeds, so the dummy mask must have batch * seq_len elements.
-            const size_t batch_size = input_ids.get_shape()[0];
-            const size_t seq_len = input_ids.get_shape()[1];
-            ov::Tensor visual_pos_masks(ov::element::boolean, {batch_size, seq_len});
-            std::fill_n(visual_pos_masks.data<bool>(), visual_pos_masks.get_size(), false);
-            m_lm_extra_inputs["visual_pos_masks"] = std::move(visual_pos_masks);
-        }
-
-        if (has_lm_extra_input("deepstack_visual_embeds")) {
-            const size_t num_layers = m_vlm_config.vision_config_deepstack_visual_indexes.size();
-            const size_t hidden_size = text_embeds.get_shape()[2];
-            ov::Tensor deepstack_visual_embeds(ov::element::f32, {num_layers, 1, hidden_size});
-            std::fill_n(deepstack_visual_embeds.data<float>(), deepstack_visual_embeds.get_size(), 0.0f);
-            m_lm_extra_inputs["deepstack_visual_embeds"] = std::move(deepstack_visual_embeds);
-        }
-
+        set_text_only_lm_extra_inputs(input_ids, text_embeds);
         set_cached_text_embeds(text_embeds);
         ov::Tensor inputs_embeds(text_embeds.get_element_type(), text_embeds.get_shape());
         std::memcpy(inputs_embeds.data(), text_embeds.data(), text_embeds.get_byte_size());
@@ -770,7 +790,7 @@ ov::Tensor InputsEmbedderQwen3VL::get_inputs_embeds(
                                        video_pad_token_id,
                                        vision_start_token_id,
                                        vision_end_token_id,
-                                       m_vision_encoder->get_processor_config().merge_size,
+                                       get_processor_config().merge_size,
                                        deepstack_ptr};
 
         if (auto pruning_result = execute_pruning_pipeline(pruning_context)) {

@@ -8,6 +8,7 @@
 #include "continuous_batching/pipeline_impl.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "speculative_decoding/continuous_batching/dflash_candidate_selector.hpp"
+#include "speculative_decoding/speculative_decoding_config.hpp"
 #include "update_request_structs.hpp"
 #include "utils.hpp"
 
@@ -61,7 +62,8 @@ public:
                                                  const SchedulerConfig& scheduler_config,
                                                  const std::string& device,
                                                  const ov::AnyMap& plugin_config,
-                                                 bool is_validation_mode_enabled);
+                                                 bool is_validation_mode_enabled,
+                                                 const ContinuousBatchingProperties& cb_properties = {});
 
     ContinuousBatchingForSpeculativeDecodingImpl(const std::shared_ptr<ov::Model>& model,
                                                  std::shared_ptr<InputsEmbedder> inputs_embedder,
@@ -70,7 +72,8 @@ public:
                                                  const SchedulerConfig& scheduler_config,
                                                  const std::string& device,
                                                  const ov::AnyMap& plugin_config,
-                                                 bool is_validation_mode_enabled);
+                                                 bool is_validation_mode_enabled,
+                                                 const ContinuousBatchingProperties& cb_properties = {});
 
     void multistep();
 
@@ -210,15 +213,24 @@ public:
         }
     }
 
+    const SpeculativeDecodingConfig& get_speculative_config() const {
+        return m_speculative_config;
+    }
+
+    void set_speculative_config(SpeculativeDecodingConfig speculative_config) {
+        m_speculative_config = speculative_config;
+        if (m_model_runner) {
+            m_model_runner->set_draft_position_mode(m_speculative_config.draft_position_mode);
+        }
+    }
+
 protected:
     void finish_request(SequenceGroup::Ptr request);
     void _pull_awaiting_requests() override {};
     bool _can_publish_kv_only_completed_blocks() const override {
         return false;
     }
-    bool eagle_mode_enabled = false;
-    bool mtp_mode_enabled = false;
-    bool dflash_mode_enabled = false;
+    SpeculativeDecodingConfig m_speculative_config{};
     int64_t m_dflash_mask_token_id = -1;
     size_t m_dflash_candidate_position_offset = 1;
     // dynamic split fuse: the window of the last prompt rows carries the first block
@@ -247,15 +259,17 @@ public:
                                             const SchedulerConfig& scheduler_config,
                                             const std::string& device,
                                             const ov::AnyMap& plugin_config,
-                                            bool is_validation_mode_enabled)
+                                            bool is_validation_mode_enabled,
+                                            const ContinuousBatchingProperties& cb_properties = {})
         : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                        tokenizer,
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
                                                        plugin_config,
-                                                       is_validation_mode_enabled) {
-        eagle_mode_enabled = true;
+                                                       is_validation_mode_enabled,
+                                                       cb_properties) {
+        set_speculative_config(SpeculativeDecodingConfig::eagle3(is_validation_mode_enabled));
     };
 
     ContinuousBatchingForEagle3DecodingImpl(const std::shared_ptr<ov::Model>& model,
@@ -265,7 +279,8 @@ public:
                                             const SchedulerConfig& scheduler_config,
                                             const std::string& device,
                                             const ov::AnyMap& plugin_config,
-                                            bool is_validation_mode_enabled)
+                                            bool is_validation_mode_enabled,
+                                            const ContinuousBatchingProperties& cb_properties = {})
         : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                        std::move(inputs_embedder),
                                                        tokenizer,
@@ -273,8 +288,9 @@ public:
                                                        scheduler_config,
                                                        device,
                                                        plugin_config,
-                                                       is_validation_mode_enabled) {
-        eagle_mode_enabled = true;
+                                                       is_validation_mode_enabled,
+                                                       cb_properties) {
+        set_speculative_config(SpeculativeDecodingConfig::eagle3(is_validation_mode_enabled));
     };
 
     void step() override {
@@ -356,7 +372,7 @@ protected:
     }
 };
 
-// EMBEDDINGS pipeline used by MTP main and draft models.
+// Pipeline used by MTP main and draft models on both token-ID and embeddings frontends.
 class ContinuousBatchingPipeline::ContinuousBatchingForMtpDecodingImpl
     : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
 public:
@@ -377,21 +393,43 @@ public:
     }
 
     ContinuousBatchingForMtpDecodingImpl(const std::shared_ptr<ov::Model>& model,
-                                         const std::shared_ptr<InputsEmbedder>& inputs_embedder,
                                          const Tokenizer& tokenizer,
                                          const GenerationConfig& generation_config,
                                          const SchedulerConfig& scheduler_config,
                                          const std::string& device,
                                          const ov::AnyMap& plugin_config,
-                                         bool is_validation_mode_enabled)
+                                         bool is_validation_mode_enabled,
+                                         const ContinuousBatchingProperties& cb_properties = {})
         : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                        tokenizer,
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
                                                        plugin_config,
-                                                       is_validation_mode_enabled) {
-        mtp_mode_enabled = true;
+                                                       is_validation_mode_enabled,
+                                                       cb_properties) {
+        set_speculative_config(SpeculativeDecodingConfig::mtp(is_validation_mode_enabled));
+        validate_prefix_cache_support(scheduler_config, is_validation_mode_enabled);
+    }
+
+    ContinuousBatchingForMtpDecodingImpl(const std::shared_ptr<ov::Model>& model,
+                                         const std::shared_ptr<InputsEmbedder>& inputs_embedder,
+                                         const Tokenizer& tokenizer,
+                                         const GenerationConfig& generation_config,
+                                         const SchedulerConfig& scheduler_config,
+                                         const std::string& device,
+                                         const ov::AnyMap& plugin_config,
+                                         bool is_validation_mode_enabled,
+                                         const ContinuousBatchingProperties& cb_properties = {})
+        : ContinuousBatchingForSpeculativeDecodingImpl(model,
+                                                       tokenizer,
+                                                       generation_config,
+                                                       scheduler_config,
+                                                       device,
+                                                       plugin_config,
+                                                       is_validation_mode_enabled,
+                                                       cb_properties) {
+        set_speculative_config(SpeculativeDecodingConfig::mtp(is_validation_mode_enabled));
         validate_prefix_cache_support(scheduler_config, is_validation_mode_enabled);
         m_inputs_embedder = inputs_embedder;
         m_model_runner->set_inputs_embedder(inputs_embedder);
@@ -400,7 +438,8 @@ public:
 
     void set_mtp_draft_positions_needed(bool is_needed) {
         if (m_model_runner) {
-            m_model_runner->enable_mtp_draft_positions(is_needed);
+            m_model_runner->set_draft_position_mode(is_needed ? DraftPositionMode::SEQUENTIAL_TEXT_POSITIONS
+                                                              : DraftPositionMode::TARGET_POSITIONS);
         }
     }
 
@@ -415,8 +454,7 @@ protected:
 
 // Continuous-batching pipeline for both DFlash models. The validating main pipeline publishes its
 // processed length with the exported hidden states. The draft pipeline forwards each request's window
-// once per step; its logic is in ContinuousBatchingForSpeculativeDecodingImpl::update_request and multistep
-// behind dflash_mode_enabled.
+// once per step via `DraftHiddenImportMode::BLOCK_WINDOW` and `DraftStepSchedule::SINGLE_PASS_BLOCK_WINDOW`.
 class ContinuousBatchingPipeline::ContinuousBatchingForDFlashDecodingImpl
     : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
 public:
@@ -431,15 +469,17 @@ public:
                                             bool is_validation_mode_enabled,
                                             int64_t mask_token_id = -1,
                                             size_t candidate_position_offset = 1,
-                                            std::shared_ptr<dflash_cb::CandidateSelector> candidate_selector = nullptr)
+                                            std::shared_ptr<dflash_cb::CandidateSelector> candidate_selector = nullptr,
+                                            const ContinuousBatchingProperties& cb_properties = {})
         : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                        tokenizer,
                                                        generation_config,
                                                        scheduler_config,
                                                        device,
                                                        plugin_config,
-                                                       is_validation_mode_enabled) {
-        dflash_mode_enabled = true;
+                                                       is_validation_mode_enabled,
+                                                       cb_properties) {
+        set_speculative_config(SpeculativeDecodingConfig::dflash(is_validation_mode_enabled, /*embeddings_input=*/false));
         if (!is_validation_mode_enabled) {
             enable_dflash_draft(mask_token_id, candidate_position_offset, std::move(candidate_selector));
         }
@@ -455,7 +495,8 @@ public:
                                             bool is_validation_mode_enabled,
                                             int64_t mask_token_id = -1,
                                             size_t candidate_position_offset = 1,
-                                            std::shared_ptr<dflash_cb::CandidateSelector> candidate_selector = nullptr)
+                                            std::shared_ptr<dflash_cb::CandidateSelector> candidate_selector = nullptr,
+                                            const ContinuousBatchingProperties& cb_properties = {})
         : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                        std::move(inputs_embedder),
                                                        tokenizer,
@@ -463,11 +504,10 @@ public:
                                                        scheduler_config,
                                                        device,
                                                        plugin_config,
-                                                       is_validation_mode_enabled) {
-        dflash_mode_enabled = true;
+                                                       is_validation_mode_enabled,
+                                                       cb_properties) {
+        set_speculative_config(SpeculativeDecodingConfig::dflash(is_validation_mode_enabled, /*embeddings_input=*/true));
         if (!is_validation_mode_enabled) {
-            // The draft is a text model: sequential positions instead of the target's M-RoPE positions.
-            m_model_runner->enable_mtp_draft_positions(true);
             enable_dflash_draft(mask_token_id, candidate_position_offset, std::move(candidate_selector));
         }
     }

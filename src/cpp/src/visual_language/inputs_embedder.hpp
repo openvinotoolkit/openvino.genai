@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "lm_encoding.hpp"
+#include "openvino/core/enum_mask.hpp"
 #include "openvino/genai/tokenizer.hpp"
 #include "openvino/genai/visual_language/pipeline.hpp"
 #include "openvino/runtime/infer_request.hpp"
@@ -46,10 +47,18 @@ struct NormalizedPrompt {
 
 class InputsEmbedder {
 public:
+    enum class ModalityFlag : uint8_t {
+        VISION = 1u << 0,
+        AUDIO = 1u << 1,
+        ALL = VISION | AUDIO,
+    };
+    using ModalityFlags = ov::EnumMask<ModalityFlag>;
+
     InputsEmbedder(const std::filesystem::path& model_dir,
                    const Tokenizer& tokenizer,
                    const std::string& device,
-                   const ov::AnyMap device_config);
+                   const ov::AnyMap device_config,
+                   ModalityFlags requested_modalities = ModalityFlag::ALL);
 
     InputsEmbedder(const std::filesystem::path& model_dir,
                    const std::string& device,
@@ -59,7 +68,14 @@ public:
                    const Tokenizer& tokenizer,
                    const std::filesystem::path& config_dir_path,
                    const std::string& device,
-                   const ov::AnyMap device_config);
+                   const ov::AnyMap device_config,
+                   ModalityFlags requested_modalities = ModalityFlag::ALL);
+
+    InputsEmbedder(const VLMModelSource& source,
+                   const Tokenizer& tokenizer,
+                   const std::string& device,
+                   const ov::AnyMap device_config,
+                   ModalityFlags requested_modalities = ModalityFlag::ALL);
 
     // compute input embedding for prompt and multiple images
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {});
@@ -170,6 +186,14 @@ public:
         const std::vector<EncodedVideo>& videos,
         const std::vector<EncodedAudio>& audios) const;
 
+    /// @brief Validates and normalizes a single-request token-ID tensor ({seq_len} or {1, seq_len}, i64 or i32)
+    /// into a contiguous {1, seq_len} i64 tensor.
+    static ov::Tensor normalize_token_ids(const ov::Tensor& input_ids);
+
+    /// @brief Embeddings of a prompt without images, video or audio that is already tokenized. Everything the model
+    /// family does to a text prompt after tokenizing it applies, without reading or mutating chat state.
+    ov::Tensor get_inputs_embeds(const ov::Tensor& input_ids, ov::genai::VLMPerfMetrics& metrics);
+
     /// @brief Audio-aware embeds. audios_sequence indexes audios directly, like the vision
     /// sequences: callers rebase it with vlm_utils::rebase_media_sequence() first.
     ov::Tensor get_inputs_embeds(const std::string& prompt,
@@ -188,7 +212,13 @@ private:
     protected:
         // VLM config
         VLMConfig m_vlm_config;
-        // An encoder to infer embeddings of an image.
+        // Modalities requested by the owning pipeline facade.
+        ModalityFlags m_requested_modalities = ModalityFlag::ALL;
+        // Processor configs stored directly on IInputsEmbedder so text-only / audio-only pipelines do not need
+        // a dummy VisionEncoder instance when reading merge_size / temporal_patch_size.
+        ProcessorConfig m_processor_config;
+        VideoProcessorConfig m_video_processor_config;
+        // An encoder to infer embeddings of an image (nullptr when VISION modality is not requested).
         VisionEncoder::Ptr m_vision_encoder;
         // A model to compute token embeddings.
         // Input shape: [N, conversation length].
@@ -332,6 +362,10 @@ private:
          */
         ov::Tensor encode_prompt(const std::string& original_prompt);
 
+        /// @brief Embeds pre-tokenized text input_ids (normalized to {1, seq_len} i64) without reading or updating
+        /// chat history, then runs prepare_inputs_for_token_ids() for family-specific side inputs.
+        ov::Tensor embed_token_ids(const ov::Tensor& input_ids, ov::genai::VLMPerfMetrics& metrics);
+
         void set_add_special_tokens(bool value) {
             m_add_special_tokens = value;
             m_add_special_tokens_is_set = true;
@@ -397,9 +431,23 @@ private:
                         const VLMModelSource& source,
                         const Tokenizer& tokenizer,
                         const std::string& device,
-                        const ov::AnyMap device_config);
+                        const ov::AnyMap device_config,
+                        ModalityFlags requested_modalities = ModalityFlag::ALL);
+
+        const ProcessorConfig& get_processor_config() const {
+            return m_processor_config;
+        }
+
+        const VideoProcessorConfig& get_video_processor_config() const {
+            return m_video_processor_config;
+        }
+
+        const VisionEncoder::Ptr& require_vision_encoder() const;
 
         virtual ov::Tensor apply_chat_template_tokenize(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics);
+
+        /// @brief Populates family-specific position IDs or extra LM inputs for pre-tokenized text input_ids.
+        virtual void prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor& inputs_embeds) {}
 
         ov::Tensor update_history(const ov::Tensor& new_chat_tokens);
 
@@ -471,11 +519,6 @@ private:
                                                 m_prev_hist_length);
         }
     };
-
-    InputsEmbedder(const VLMModelSource& source,
-                   const Tokenizer& tokenizer,
-                   const std::string& device,
-                   const ov::AnyMap device_config);
 
     std::shared_ptr<IInputsEmbedder> m_impl;
 

@@ -3,6 +3,7 @@
 
 #include "pipeline.hpp"
 
+#include "backend_selection.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -161,34 +162,39 @@ std::vector<std::string> Qwen3ASRVLMPipelineAdapter::infer(const std::vector<Aud
 std::unique_ptr<ASRPipelineImplBase> create_qwen3_asr_split_pipeline(const std::filesystem::path& models_path,
                                                                      const std::string& device,
                                                                      const ov::AnyMap& properties) {
-    const auto [properties_without_backend, attention_backend] = utils::extract_attention_backend(properties);
+    ov::AnyMap option_probe = properties;
+    erase_allowed_asr_ctor_properties(option_probe);
+    const GenAIProperties genai_properties = ModelResolver::extract_genai_properties(option_probe, device);
+    const AttentionBackendSelection selection = select_attention_backend(
+        genai_properties,
+        device,
+        option_probe,
+        AttentionBackendSelectionInput{
+            .pipeline_type = GenAIPipelineType::QWEN3_ASR,
+            .model_input_type = ModelInputType::EMBEDDINGS,
+        });
 
-    if (device == "NPU") {
-        OPENVINO_ASSERT(!utils::explicitly_requires_paged_attention(properties),
-                        "Qwen3-ASR NPU split export supports only the SDPA attention backend.");
-        auto sdpa_properties = properties_without_backend;
+    auto make_sdpa = [&]() {
+        ov::AnyMap sdpa_properties = properties;
         sdpa_properties["ATTENTION_BACKEND"] = SDPA_BACKEND;
         return std::make_unique<Qwen3ASRVLMPipelineAdapter>(models_path, device, sdpa_properties);
-    }
+    };
 
-    if (utils::explicitly_requires_paged_attention(properties)) {
+    switch (selection.type) {
+    case AttentionBackendType::STATEFUL:
+        return make_sdpa();
+    case AttentionBackendType::PAGED_ATTENTION_EXPLICIT:
+    case AttentionBackendType::NPUW_PA:
         return std::make_unique<Qwen3ASRContinuousBatchingAdapter>(models_path, device, properties);
-    }
-
-    if (attention_backend == PA_BACKEND) {
+    case AttentionBackendType::PAGED_ATTENTION_WITH_FALLBACK:
         try {
-            // PagedAttention model can be created but not inferred on architectures other than x86 and arm64.
-#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
             return std::make_unique<Qwen3ASRContinuousBatchingAdapter>(models_path, device, properties);
-#endif
         } catch (const ov::Exception& exception) {
             utils::log_paged_attention_fallback(exception);
         }
+        return make_sdpa();
     }
-
-    ov::AnyMap sdpa_properties = properties_without_backend;
-    sdpa_properties["ATTENTION_BACKEND"] = SDPA_BACKEND;
-    return std::make_unique<Qwen3ASRVLMPipelineAdapter>(models_path, device, sdpa_properties);
+    OPENVINO_THROW("Unreachable AttentionBackendType in create_qwen3_asr_split_pipeline");
 }
 
 }  // namespace ov::genai

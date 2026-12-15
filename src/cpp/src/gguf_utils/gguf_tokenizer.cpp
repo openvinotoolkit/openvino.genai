@@ -1223,13 +1223,22 @@ void erase_gguf_tokenizer_metadata(const std::shared_ptr<ov::Model>& model) {}
 
 std::function<std::string(const std::string&)> gguf_chat_template_patcher(
     const std::map<std::string, GGUFMetaData>& tokenizer_config) {
-    // Qwen3.5 templates test "enable_thinking is undefined"; reuse the Qwen3.5 VLM patch.
-    if (const auto* pre = get_if_exist<std::string>(tokenizer_config, "pre"); pre && *pre == "qwen35") {
-        return utils::patch_chat_template_undefined_tests;
+    static const std::unordered_map<std::string_view, utils::ChatTemplatePatcher> pre_patchers = {
+        {"qwen35", utils::patch_chat_template_undefined_tests},
+        {"qwen4", utils::patch_qwen4_chat_template},
+    };
+    static const std::unordered_map<std::string_view, utils::ChatTemplatePatcher> model_patchers = {
+        {"gemma4", utils::patch_chat_template_multiline_strings},
+    };
+    if (const auto* pre = get_if_exist<std::string>(tokenizer_config, "pre")) {
+        if (const auto it = pre_patchers.find(*pre); it != pre_patchers.end()) {
+            return it->second;
+        }
     }
-    // Gemma4 templates split string literals across lines; reuse the Gemma4 VLM patch.
-    if (const auto* model = get_if_exist<std::string>(tokenizer_config, "model"); model && *model == "gemma4") {
-        return utils::patch_chat_template_multiline_strings;
+    if (const auto* model = get_if_exist<std::string>(tokenizer_config, "model")) {
+        if (const auto it = model_patchers.find(*model); it != model_patchers.end()) {
+            return it->second;
+        }
     }
     return {};
 }

@@ -18,7 +18,8 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
     const SchedulerConfig& scheduler_config,
     const std::string& device,
     const ov::AnyMap& plugin_config,
-    bool is_validation_mode_enabled) {
+    bool is_validation_mode_enabled,
+    const ContinuousBatchingProperties& cb_properties) {
     m_tokenizer = tokenizer;
     m_generation_config = generation_config;
     if (m_generation_config.assistant_confidence_threshold == 0.f) {
@@ -27,7 +28,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
         }
     }
     m_is_validation_mode_enabled = is_validation_mode_enabled;
-    initialize_pipeline(model, scheduler_config, device, plugin_config);
+    initialize_pipeline(model, scheduler_config, device, plugin_config, cb_properties);
     m_sampler->set_collect_draft_proposals(!is_validation_mode_enabled);
 }
 
@@ -39,14 +40,16 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
     const SchedulerConfig& scheduler_config,
     const std::string& device,
     const ov::AnyMap& plugin_config,
-    bool is_validation_mode_enabled)
+    bool is_validation_mode_enabled,
+    const ContinuousBatchingProperties& cb_properties)
     : ContinuousBatchingForSpeculativeDecodingImpl(model,
                                                    tokenizer,
                                                    generation_config,
                                                    scheduler_config,
                                                    device,
                                                    plugin_config,
-                                                   is_validation_mode_enabled) {
+                                                   is_validation_mode_enabled,
+                                                   cb_properties) {
     m_inputs_embedder = inputs_embedder;
     // Note: set_inputs_embedder also sets the embedding model internally.
     m_model_runner->set_inputs_embedder(inputs_embedder);
@@ -99,8 +102,8 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::get_ge
             if (is_tree_search) {
                 tree_metadata_snapshot = std::make_shared<const TreeMetaData>(sequence->get_tree_metadata());
             }
-            // Only Eagle3 and DFlash main models (validation stage) report processed token count for draft alignment.
-            if (!((eagle_mode_enabled || dflash_mode_enabled) && m_is_validation_mode_enabled)) {
+            // Validation pipelines that export hidden states with progress report processed token count for draft alignment.
+            if (m_speculative_config.target_hidden_export != TargetHiddenExportMode::SCHEDULED_WINDOW_WITH_PROGRESS) {
                 num_processed_tokens = 0;
             }
             // Publish an initialized empty tensor for unscheduled sequences.
@@ -513,7 +516,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
         if (request_id != request->get_request_id()) {
             continue;
         }
-        if (dflash_mode_enabled && !m_is_validation_mode_enabled) {
+        if (!m_is_validation_mode_enabled && m_speculative_config.draft_hidden_import == DraftHiddenImportMode::BLOCK_WINDOW) {
             return update_dflash_draft_request(request, candidates, is_update_logit_processor);
         }
 
@@ -523,14 +526,18 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
         int num_tokens_needs_kv_update = -1;
         detail::MtpDraftUpdatePlan mtp_update_plan;
         bool has_mtp_update_plan = false;
+        const bool imports_retained_prefix =
+            !m_is_validation_mode_enabled &&
+            m_speculative_config.draft_hidden_import == DraftHiddenImportMode::STEP_PAIRED_RETAINED_PREFIX;
+        const bool imports_last_accepted =
+            !m_is_validation_mode_enabled &&
+            m_speculative_config.draft_hidden_import == DraftHiddenImportMode::STEP_PAIRED_LAST_ACCEPTED;
         // Pause hidden-state-paired drafting when the main request was deferred.
-        const bool requires_main_hidden_state =
-            (eagle_mode_enabled || mtp_mode_enabled) && !m_is_validation_mode_enabled;
+        const bool requires_main_hidden_state = imports_retained_prefix || imports_last_accepted;
         // get_generated_requests() duplicates this request-level value into every candidate.
         // Keep one copy here and verify that producer invariant before using it for group-wide alignment.
-        // Only the Eagle paths below read it, so the check stays off other strategies' hot path.
         std::optional<size_t> main_num_processed_tokens;
-        if (eagle_mode_enabled) {
+        if (imports_retained_prefix) {
             for (const auto& candidate : candidates) {
                 if (!main_num_processed_tokens.has_value()) {
                     main_num_processed_tokens = candidate.second.num_processed_tokens;
@@ -560,7 +567,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
             if (requires_main_hidden_state && main_published_hidden_state) {
                 m_model_runner->set_initial_hidden_state(request_id,
                                                          published_hidden_state_it->second.hidden_states);
-                if (mtp_mode_enabled && m_scheduler) {
+                if (imports_last_accepted && m_scheduler) {
                     m_scheduler->set_expected_num_scheduled_tokens(
                         request_id,
                         published_hidden_state_it->second.hidden_states.get_shape()[0]);
@@ -592,8 +599,8 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
                                                                        logit_processor,
                                                                        is_update_logit_processor,
                                                                        candidate_sequence.draft_proposals);
-                // handle hidden states for eagle mode
-                if (eagle_mode_enabled && !m_is_validation_mode_enabled && result.inserted_tokens_cnt > 0) {
+                // handle hidden states for retained-prefix draft import (EAGLE3)
+                if (imports_retained_prefix && result.inserted_tokens_cnt > 0) {
                     // Eagle mode hidden state management currently supports only single sequence
                     OPENVINO_ASSERT(running_sequences.size() == 1,
                                    "Eagle mode hidden state update currently supports only single sequence generation. "
@@ -636,7 +643,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
                     // Calculate the number of tokens that need KV cache re-generation in draft model
                     // Safe cast: we know indices is not empty (asserted above)
                     num_tokens_needs_kv_update = static_cast<int>(indices.size()) - 1;
-                } else if (mtp_mode_enabled && !m_is_validation_mode_enabled && result.inserted_tokens_cnt > 0) {
+                } else if (imports_last_accepted && result.inserted_tokens_cnt > 0) {
                     const auto& hidden_state = candidate_sequence.hidden_states;
                     OPENVINO_ASSERT(hidden_state && hidden_state.get_size() > 0,
                                     "Hidden states are required for MTP but the main model returned an empty tensor.");
@@ -744,7 +751,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
         // so this extra token only compensates that offset and keeps expected scheduled tokens bounded by main.
         const size_t current_num_processed_tokens = request->get_num_processed_tokens();
         const bool is_prompt_phase = current_num_processed_tokens < prompt_len;
-        if (eagle_mode_enabled && !m_is_validation_mode_enabled && m_scheduler &&
+        if (imports_retained_prefix && m_scheduler &&
             m_scheduler->get_config().dynamic_split_fuse && is_prompt_phase) {
             const size_t main_processed_tokens = main_num_processed_tokens.value_or(0);
             const size_t scheduled_delta = main_processed_tokens > current_num_processed_tokens
@@ -762,21 +769,16 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
         //    new token in the current step, so the candidates of `main_model` wait for validation. A recompute
         //    preemption rewinds the processed tokens of the draft request, so `main_model` tells whether generation
         //    has started.
-        // 3. (Eagle3 only) `main_model` has not started processing this request yet
+        // 3. (Retained-prefix import) `main_model` has not started processing this request yet
         //    (common with multiple requests); this prevents `draft_model` from running ahead of `main_model`.
         // 4. Hidden-state-paired drafting is waiting for a deferred main-model request.
-        // Start `draft_model` generation after the first `main_model` generation is finished. There are two scenarios:
-        // 1. When `main_model` generates a new token, in which case `draft_model` naturally starts its generation.
-        // 2. When `main_model` does not generate a new token, which usually happens when processing a portion of prompt (we can
-        //    slice prompt into chunks when dynamic_split_fuse is enabled),
-        //    in this case, `draft_model` can also begin processing the same portion of prompt.
         if (!m_is_validation_mode_enabled) {
             bool pause_gen_status = false;
             generated_len -= result.removed_tokens_cnt;
             generated_len += result.inserted_tokens_cnt;
             const bool has_generation_started = generated_len != 0 || min_candidate_len != 0;
             const bool should_pause_for_main_alignment =
-                eagle_mode_enabled && main_num_processed_tokens.value_or(0) == 0;
+                imports_retained_prefix && main_num_processed_tokens.value_or(0) == 0;
             if (generated_len >= max_new_tokens - 1 || (has_generation_started && result.inserted_tokens_cnt == 0) ||
                 should_pause_for_main_alignment || should_pause_for_missing_main_hidden_state) {
                 pause_gen_status = true;
@@ -944,10 +946,19 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::d
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::multistep() {
-    if (dflash_mode_enabled && !m_is_validation_mode_enabled) {
+    if (!m_is_validation_mode_enabled &&
+        m_speculative_config.draft_step_schedule == DraftStepSchedule::SINGLE_PASS_BLOCK_WINDOW) {
         dflash_draft_multistep();
         return;
     }
+    const bool imports_step_paired_hidden_states =
+        m_speculative_config.draft_hidden_import == DraftHiddenImportMode::STEP_PAIRED_RETAINED_PREFIX ||
+        m_speculative_config.draft_hidden_import == DraftHiddenImportMode::STEP_PAIRED_LAST_ACCEPTED;
+    const bool imports_retained_prefix =
+        m_speculative_config.draft_hidden_import == DraftHiddenImportMode::STEP_PAIRED_RETAINED_PREFIX;
+    const bool imports_last_accepted =
+        m_speculative_config.draft_hidden_import == DraftHiddenImportMode::STEP_PAIRED_LAST_ACCEPTED;
+
     bool to_generate = true;
     size_t generated_tokens_cnt = 0;
 
@@ -968,7 +979,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
             raw_perf_metrics.m_batch_sizes.emplace_back(num_generated_tokens);
         }
 
-        if (eagle_mode_enabled || mtp_mode_enabled)
+        if (imports_step_paired_hidden_states)
             m_model_runner->enable_hidden_state_import(false);
         to_generate = false;
         for (auto& request : m_requests) {
@@ -994,7 +1005,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
                 request->pause_generation(true);
             } else if (request->get_num_processed_tokens() == request->get_prompt_len()) {
                 request->pause_generation(true);
-            } else if (mtp_mode_enabled && request->get_num_processed_tokens() < request->get_prompt_len()) {
+            } else if (imports_last_accepted && request->get_num_processed_tokens() < request->get_prompt_len()) {
                 request->pause_generation(true);
             } else if (!sampling_params.is_tree_search() && is_stop_token_id_hit_in_sequence_group(request, sampling_params.stop_token_ids)) {
                 // in branching tree mode, we ignore the stop token, as we may have several candidates at the same tree layer
@@ -1002,7 +1013,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
             } else if (sampling_params.is_tree_search() && sampling_params.tree_depth <= generated_tokens_cnt) {
                 // ensure a stable tree structure
                 request->pause_generation(true);
-            } else if (eagle_mode_enabled && m_scheduler->get_config().dynamic_split_fuse &&
+            } else if (imports_retained_prefix && m_scheduler->get_config().dynamic_split_fuse &&
                        m_scheduler->get_expected_num_scheduled_tokens(request->get_request_id()) > 0 &&
                        request->get_num_processed_tokens() < request->get_prompt_len()) {
                 // During the prompt processing phase, this is a safety measure to prevent `draft model` from
@@ -1013,7 +1024,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
             m_scheduler->clear_expected_num_scheduled_tokens(request->get_request_id());
         }
     }
-    if (eagle_mode_enabled || mtp_mode_enabled)
+    if (imports_step_paired_hidden_states)
         m_model_runner->enable_hidden_state_import(true);
 }
 

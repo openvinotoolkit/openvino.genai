@@ -292,15 +292,20 @@ InputsEmbedderMuseGlimmer::InputsEmbedderMuseGlimmer(const VLMConfig& vlm_config
                                                      const VLMModelSource& source,
                                                      const Tokenizer& tokenizer,
                                                      const std::string& device,
-                                                     const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
+                                                     const ov::AnyMap device_config,
+                                                     InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {}
 
 std::vector<EncodedImage> InputsEmbedderMuseGlimmer::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedImage> embeds;
     std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
     embeds.reserve(single_images.size());
     for (const ov::Tensor& image : single_images) {
-        embeds.emplace_back(m_vision_encoder->encode(image));
+        embeds.emplace_back(encoder->encode(image));
     }
     return embeds;
 }
@@ -309,6 +314,10 @@ std::vector<EncodedVideo> InputsEmbedderMuseGlimmer::encode_videos(const std::ve
                                                                    const std::vector<VideoMetadata>& videos_metadata) {
     OPENVINO_ASSERT(videos.size() == videos_metadata.size() || videos_metadata.empty(),
                     "Number of videos and video metadata entries must match if metadata is provided");
+    if (videos.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
 
     std::vector<EncodedVideo> encoded_videos;
     encoded_videos.reserve(videos.size());
@@ -316,9 +325,9 @@ std::vector<EncodedVideo> InputsEmbedderMuseGlimmer::encode_videos(const std::ve
         const ov::Tensor& video = videos.at(video_idx);
         OPENVINO_ASSERT(video.get_shape().size() == 4, "Muse Glimmer video tensor must have rank 4 [N, H, W, C]");
         VideoMetadata metadata = video_idx < videos_metadata.size() ? videos_metadata.at(video_idx) : VideoMetadata{};
-        fill_video_metadata(metadata, video.get_shape().at(0), m_vision_encoder->get_video_processor_config());
+        fill_video_metadata(metadata, video.get_shape().at(0), get_video_processor_config());
         const ov::Tensor sampled_video = sample_video_if_needed(video, metadata);
-        EncodedVideo encoded_video = m_vision_encoder->encode_frames(to_single_image_tensors({sampled_video}));
+        EncodedVideo encoded_video = encoder->encode_frames(to_single_image_tensors({sampled_video}));
         encoded_video.metadata = std::move(metadata);
         encoded_videos.emplace_back(std::move(encoded_video));
     }
@@ -365,7 +374,7 @@ NormalizedPrompt InputsEmbedderMuseGlimmer::normalize_prompt(const std::string& 
     std::tie(unified_prompt, videos_sequence) =
         normalize(unified_prompt, VIDEO_SENTINEL, VIDEO_SENTINEL, base_video_id, videos.size(), ModalityType::VIDEO);
     searched_pos = 0;
-    const size_t temporal_patch_size = m_vision_encoder->get_video_processor_config().temporal_patch_size;
+    const size_t temporal_patch_size = get_video_processor_config().temporal_patch_size;
     for (const size_t new_video_id : videos_sequence) {
         const EncodedVideo& video = videos.at(new_video_id - base_video_id);
         OPENVINO_ASSERT(video.frame_num > 0 && video.num_video_tokens % video.frame_num == 0,

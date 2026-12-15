@@ -11,6 +11,9 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <unordered_map>
+
+#include "json_utils.hpp"
 
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
@@ -1397,6 +1400,83 @@ std::string patch_chat_template_multiline_strings(const std::string& chat_templa
 std::string patch_chat_template_undefined_tests(const std::string& chat_template) {
     const std::regex var_is_undefined{R"((\b[\w\.]+)\s+is\s+undefined)"};
     return std::regex_replace(chat_template, var_is_undefined, "not $1 is defined");
+}
+
+std::string patch_chat_template_pending_sort(const std::string& chat_template) {
+    const std::string pending_sort = "{%- set order.pending = order.pending | sort(attribute='position') -%}";
+    const std::string replacement =
+        "{%- set order.sorted_pending = [] -%}"
+        "{%- for call_id in order.call_ids -%}"
+        "{%-     set position = loop.index0 -%}"
+        "{%-     for item in order.pending -%}"
+        "{%-         if item.position == position -%}"
+        "{%-             set order.sorted_pending = order.sorted_pending + [item] -%}"
+        "{%-         endif -%}"
+        "{%-     endfor -%}"
+        "{%- endfor -%}"
+        "{%- set order.pending = order.sorted_pending -%}";
+    std::string patched = chat_template;
+    size_t position = 0;
+    while ((position = patched.find(pending_sort, position)) != std::string::npos) {
+        patched.replace(position, pending_sort.size(), replacement);
+        position += replacement.size();
+    }
+    return patched;
+}
+
+std::string patch_qwen4_chat_template(const std::string& chat_template) {
+    return patch_chat_template_pending_sort(patch_chat_template_undefined_tests(chat_template));
+}
+
+ChatTemplatePatcher get_chat_template_patcher_for_model_type(std::string_view model_type) {
+    // Maps HuggingFace config.json `model_type` values to minja syntax compatibility patchers.
+    // Note: VLM-only prompt normalization patches (such as Gemma 3 removing `| trim` around
+    // pre-expanded image pads, see #3867) intentionally remain on their InputsEmbedder subclass
+    // because applying them to text-only LLMs degrades accuracy.
+    static const std::unordered_map<std::string_view, ChatTemplatePatcher> model_type_patchers = {
+        // Gemma 4: minja does not concatenate adjacent multiline string literals.
+        {"gemma4", patch_chat_template_multiline_strings},
+        {"gemma4_text", patch_chat_template_multiline_strings},
+        {"gemma4_unified", patch_chat_template_multiline_strings},
+        {"gemma4_unified_text", patch_chat_template_multiline_strings},
+        // Qwen 3.5: minja rejects `<var> is undefined`.
+        {"qwen3_5", patch_chat_template_undefined_tests},
+        {"qwen3_5_text", patch_chat_template_undefined_tests},
+        {"qwen3_5_moe", patch_chat_template_undefined_tests},
+        {"qwen3_5_moe_text", patch_chat_template_undefined_tests},
+        // Qwen 4 / Qwen 3.8 Flash-Next: minja rejects `<var> is undefined` and `| sort(attribute='position')`.
+        {"qwen4", patch_qwen4_chat_template},
+        {"qwen4_text", patch_qwen4_chat_template},
+        {"qwen4_exp", patch_qwen4_chat_template},
+        {"qwen4_exp_text", patch_qwen4_chat_template},
+        {"qwen4_moe", patch_qwen4_chat_template},
+        {"qwen4_moe_text", patch_qwen4_chat_template},
+    };
+    const auto it = model_type_patchers.find(model_type);
+    return it != model_type_patchers.end() ? it->second : nullptr;
+}
+
+void apply_chat_template_patcher_from_config_dir(Tokenizer& tokenizer, const std::filesystem::path& config_dir) {
+    if (config_dir.empty()) {
+        return;
+    }
+    const auto config_file_path = config_dir / "config.json";
+    if (!std::filesystem::exists(config_file_path)) {
+        return;
+    }
+    std::ifstream file(config_file_path);
+    if (!file.is_open()) {
+        return;
+    }
+    const nlohmann::json data = nlohmann::json::parse(file);
+    std::string model_type;
+    read_json_param(data, "model_type", model_type);
+    if (model_type.empty()) {
+        read_json_param(data, "text_config.model_type", model_type);
+    }
+    if (const auto patcher = get_chat_template_patcher_for_model_type(model_type)) {
+        set_chat_template_patcher(tokenizer, patcher);
+    }
 }
 
 }  // namespace utils

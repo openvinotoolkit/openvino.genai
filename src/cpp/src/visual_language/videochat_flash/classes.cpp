@@ -1038,7 +1038,10 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderVideoChatFlashQwen::encode_vi
     OPENVINO_ASSERT(videos.size() == videos_metadata.size() || videos_metadata.empty(),
         "Number of videos and videos metadata must match if metadata provided.");
 
-    const auto vision_encoder = std::static_pointer_cast<VisionEncoderVideoChatFlashQwen>(m_vision_encoder);
+    if (videos.empty()) {
+        return {};
+    }
+    const auto vision_encoder = std::static_pointer_cast<VisionEncoderVideoChatFlashQwen>(require_vision_encoder());
     std::vector<EncodedVideo> embeds;
     for (const ov::Tensor& video : videos) {
         // TODO Override InputsEmbedder::sample_video_if_needed and use VideoMetadata for proper video sampling
@@ -1051,8 +1054,9 @@ InputsEmbedderVideoChatFlashQwen::InputsEmbedderVideoChatFlashQwen(const VLMConf
                                                                    const VLMModelSource& source,
                                                                    const Tokenizer& tokenizer,
                                                                    const std::string& device,
-                                                                   const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
+                                                                   const ov::AnyMap device_config,
+                                                                   InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {}
 
 NormalizedPrompt InputsEmbedderVideoChatFlashQwen::normalize_prompt(const std::string& prompt, size_t base_id, const std::vector<EncodedImage>& images) const {
     return {normalize_prompt_impl(prompt, base_id, images.size(), NATIVE_PATTERN, write_native), {}};

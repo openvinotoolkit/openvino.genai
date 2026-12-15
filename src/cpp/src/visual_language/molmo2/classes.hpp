@@ -62,7 +62,8 @@ public:
                          const VLMModelSource& source,
                          const Tokenizer& tokenizer,
                          const std::string& device,
-                         const ov::AnyMap device_config);
+                         const ov::AnyMap device_config,
+                         InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) override;
 
@@ -99,6 +100,8 @@ protected:
     /// moved in front of the conversation the way the checkpoint chat template places the media; raw prompts keep
     /// them in place. The pipelines run Molmo2 chats with the full history on every turn, so the whole text is embedded.
     ov::Tensor apply_chat_template_tokenize(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics) override;
+
+    void prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor& inputs_embeds) override;
 
 private:
     /// @brief Build the run of image special tokens for a single image grid, mirroring

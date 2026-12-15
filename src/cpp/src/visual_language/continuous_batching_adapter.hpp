@@ -5,6 +5,8 @@
 
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "continuous_batching/pipeline_base.hpp"
+#include "continuous_batching/strategy_factory.hpp"
+#include "model_resolver.hpp"
 #include "utils.hpp"
 #include "visual_language/chat_history_state.hpp"
 #include "visual_language/pipeline_base.hpp"
@@ -15,6 +17,13 @@ using namespace ov::genai;
 class ov::genai::VLMPipeline::VLMContinuousBatchingAdapter : public ov::genai::VLMPipeline::VLMBackend {
 public:
     ContinuousBatchingPipeline m_impl;
+
+    VLMContinuousBatchingAdapter(ResolvedModel& resolved, const SchedulerConfig& scheduler_config)
+        : m_impl{ContinuousBatchingStrategyFactory::build_pipeline_value(
+              resolved, scheduler_config, InputsEmbedder::ModalityFlag::ALL)} {
+        set_attention_backend(PA_BACKEND);
+        load_vlm_config(resolved.config_dir);
+    }
 
     VLMContinuousBatchingAdapter(const std::filesystem::path& models_dir,
                                  const SchedulerConfig& scheduler_config,

@@ -36,18 +36,18 @@ ov::CompiledModel VLMDirectoryModelSource::compile_model(const std::string& name
 }
 
 bool VLMModelsMapSource::has_model(const std::string& name) const {
-    return m_models_map.find(get_models_map_key(name)) != m_models_map.end();
+    return m_models_map && m_models_map->find(get_models_map_key(name)) != m_models_map->end();
 }
 
 std::shared_ptr<ov::Model> VLMModelsMapSource::read_model(const std::string& name, const ov::AnyMap&) const {
-    const auto& [model, weights] = utils::get_model_weights_pair(m_models_map, get_models_map_key(name));
+    const auto& [model, weights] = utils::get_model_weights_pair(*m_models_map, get_models_map_key(name));
     return utils::singleton_core().read_model(model, weights);
 }
 
 ov::CompiledModel VLMModelsMapSource::compile_model(const std::string& name,
                                                     const std::string& device,
                                                     const ov::AnyMap& properties) const {
-    const auto& [model, weights] = utils::get_model_weights_pair(m_models_map, get_models_map_key(name));
+    const auto& [model, weights] = utils::get_model_weights_pair(*m_models_map, get_models_map_key(name));
     return utils::singleton_core().compile_model(model, weights, device, properties);
 }
 

@@ -61,7 +61,8 @@ public:
                           const VLMModelSource& source,
                           const Tokenizer& tokenizer,
                           const std::string& device,
-                          const ov::AnyMap device_config);
+                          const ov::AnyMap device_config,
+                          InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) override;
     ov::Tensor get_inputs_embeds(const std::string& prompt,
@@ -109,6 +110,7 @@ public:
     std::optional<std::string> get_lora_tensor_prefix() const override;
 
 protected:
+    void prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor& inputs_embeds) override;
     // Chat template hardcodes char sequence instead of referring to tag values, so NATIVE_TAG is hardcoded as well.
     inline static const std::string NATIVE_TAG = "<|vision_start|><|image_pad|><|vision_end|>";
     inline static const std::string NATIVE_VIDEO_TAG = "<|vision_start|><|video_pad|><|vision_end|>";

@@ -17,6 +17,7 @@
 
 #include "continuous_batching/attention_output.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
+#include "speculative_decoding/speculative_decoding_config.hpp"
 
 namespace ov::genai {
 
@@ -411,7 +412,7 @@ class ModelRunner {
     uint8_t m_hidden_state_flags = HS_NONE;
     // Speculative decoding reads the hidden state of a sequence after a forward that did not run it.
     bool m_preserve_unscheduled_hidden_states = false;
-    bool m_mtp_draft_positions = false;
+    DraftPositionMode m_draft_position_mode = DraftPositionMode::TARGET_POSITIONS;
     // a container which uses sequence group id and request id as key to store hidden states
     std::map<SequenceKey, HiddenStateRange> m_sequence_hidden_state_mapping;
     std::unordered_map<size_t, ov::Tensor> m_initial_hidden_states; // shape: [N, seq_len, hidden_size]
@@ -513,6 +514,9 @@ public:
                 m_hidden_state_input_size = shape[shape.size() - 1].get_length();
             } else if (names.count("position_ids") && shape.rank().is_static()) {
                 m_has_mrope_position_ids = shape.size() == 2;
+                if (m_has_mrope_position_ids && shape[0].is_static()) {
+                    m_mrope_streams = static_cast<size_t>(shape[0].get_length());
+                }
             }
         }
     }
@@ -529,20 +533,24 @@ public:
     void enable_hidden_state_internal(bool on) { on ? m_hidden_state_flags |= HS_INTERNAL : m_hidden_state_flags &= ~HS_INTERNAL; }
     void enable_unscheduled_hidden_state_preservation(bool on) { m_preserve_unscheduled_hidden_states = on; }
 
-    // MTP draft uses rank-1 sequential positions instead of VLM M-RoPE positions.
-    void enable_mtp_draft_positions(bool on) { m_mtp_draft_positions = on && !m_has_mrope_position_ids; }
+    void set_draft_position_mode(DraftPositionMode mode) {
+        m_draft_position_mode = mode;
+    }
 
     bool has_mrope_position_ids() const { return m_has_mrope_position_ids; }
 
-    // DFlash draft: each scheduled request forwards [target hidden-state rows ; seed + mask block]. The target
-    // rows come from set_initial_hidden_state() and get token type 0; the remaining scheduled rows are the block
-    // and get token type 1. The block rows after the first `candidate_position_offset` ones are gathered.
-    void enable_dflash_draft(size_t candidate_position_offset) {
+    // Block-window draft (e.g. DFlash): each scheduled request forwards [target hidden-state rows ; seed + mask block].
+    // The target rows come from set_initial_hidden_state() and get token type 0; the remaining scheduled rows are the
+    // block and get token type 1. The block rows after the first `candidate_position_offset` ones are gathered.
+    void enable_block_window_draft(size_t candidate_position_offset) {
         // a token-input draft gives the runner no embedding width, so hidden_states is sized from the model
         m_dflash_hidden_state_size = static_cast<size_t>(
             m_request.get_compiled_model().input("hidden_states").get_partial_shape()[2].get_length());
-        m_dflash_draft = true;
+        m_draft_hidden_import_mode = DraftHiddenImportMode::BLOCK_WINDOW;
         m_dflash_candidate_position_offset = candidate_position_offset;
+    }
+    void enable_dflash_draft(size_t candidate_position_offset) {
+        enable_block_window_draft(candidate_position_offset);
     }
 
     void set_inputs_embedder(const std::shared_ptr<InputsEmbedder>& inputs_embedder) {
@@ -668,7 +676,7 @@ public:
 
         size_t hidden_state_size = m_has_next_hidden_states_output && m_hidden_state_input_size ? m_hidden_state_input_size
                                                                                                 : hidden_size;
-        ov::Tensor hidden_state_input = m_dflash_draft
+        ov::Tensor hidden_state_input = _is_block_window_draft()
                                             ? _make_zeroed_hidden_state_input(total_num_tokens, m_dflash_hidden_state_size)
                                             : _prepare_hidden_state_input(total_num_tokens, hidden_state_size);
 
@@ -688,7 +696,7 @@ public:
         int64_t *token_type_ids_data = nullptr;
         // DFlash sets token types for token and embedding inputs alike, so it does not share the VLM cursor
         // token_type_ids_data; each request writes at its first row, dflash_token_type_ids_data + current_token_idx.
-        int64_t *dflash_token_type_ids_data = m_dflash_draft ? token_type_ids.data<int64_t>() : nullptr;
+        int64_t *dflash_token_type_ids_data = _is_block_window_draft() ? token_type_ids.data<int64_t>() : nullptr;
 
         ov::Tensor deepstack_visual_embeds;
         ov::Tensor visual_pos_masks;
@@ -704,7 +712,7 @@ public:
             token_type_ids_data = token_type_ids.data<int64_t>();
 
             ov::Shape position_ids_shape;
-            if (m_mtp_draft_positions) {
+            if (_uses_sequential_draft_positions()) {
                 position_ids_shape = {total_num_tokens};
             } else {
                 auto position_ids_elem = sequence_groups[0]->get_running_sequences()[0]->get_position_ids_list();
@@ -750,7 +758,10 @@ public:
             }
         } else if (sequence_group_type == SequenceGroupType::TOKENS) {
             input_ids_data = input_ids.data<int64_t>();
-            position_ids = _get_or_resize_tensor(m_cached_position_ids, "position_ids", {total_num_tokens}, ov::element::i64);
+            const ov::Shape position_ids_shape =
+                m_mrope_streams > 0 ? ov::Shape{m_mrope_streams, total_num_tokens} : ov::Shape{total_num_tokens};
+            position_ids =
+                _get_or_resize_tensor(m_cached_position_ids, "position_ids", position_ids_shape, ov::element::i64);
         }
 
         int64_t
@@ -893,7 +904,7 @@ public:
                             }
                         }
                     }
-                } else if (m_dflash_draft) {
+                } else if (_is_block_window_draft()) {
                     tokens_to_sample_per_sequence = _fill_dflash_draft_rows(sequence_group->get_request_id(),
                                                                             num_scheduled_tokens,
                                                                             current_token_idx,
@@ -912,6 +923,7 @@ public:
                         //   - tokens[1-2] are direct children at tree layer 1 (branching from root)
                         //   - tokens[3-6] are grandchildren at tree layer 2 (branching from layer 1 nodes)
                         // These IDs compute relative position offsets for parallel evaluation in tree-based speculative decoding (e.g., EAGLE).
+                        int64_t pos_value = static_cast<int64_t>(position_id);
                         const auto& tree_pos_ids = sequence->get_tree_metadata().tree_position_ids;
                         if (_is_hs_export_only() && !tree_pos_ids.empty()) {
                             OPENVINO_ASSERT(num_scheduled_tokens <= tree_pos_ids.size(),
@@ -924,15 +936,20 @@ public:
                                             "tree_position_ids[", token_id, "] must be non-negative, got ", tree_pos_id,
                                             "; position_ids_idx=", position_ids_idx,
                                             ", seq_id=", sequence->get_id());
-                            position_ids_data[position_ids_idx] = static_cast<int64_t>(group_position_id) + tree_pos_id;
+                            pos_value = static_cast<int64_t>(group_position_id) + tree_pos_id;
+                        }
+                        if (m_mrope_streams > 0) {
+                            for (size_t stream = 0; stream < m_mrope_streams; ++stream) {
+                                position_ids_data[stream * total_num_tokens + position_ids_idx] = pos_value;
+                            }
                         } else {
-                            position_ids_data[position_ids_idx] = position_id;
+                            position_ids_data[position_ids_idx] = pos_value;
                         }
                     } else if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
                         const auto& generated_embeds = sequence->get_generated_ids_embeds();
                         const float* src = position_id < prompt_len ? sequence_group->get_input_embeds()[position_id].data() :  generated_embeds[position_id - prompt_len].data();
                         std::copy_n(src, hidden_size, inputs_embeds_data + token_id * hidden_size);
-                        if (m_mtp_draft_positions) {
+                        if (_uses_sequential_draft_positions()) {
                             position_ids_data[position_ids_idx] = position_id;
                         } else {
                             const auto& tree_pos_ids = sequence->get_tree_metadata().tree_position_ids;
@@ -1291,14 +1308,22 @@ private:
     size_t m_hidden_state_input_size = 0;
     // Whether position_ids input takes M-RoPE positions [N, total_num_tokens]
     bool m_has_mrope_position_ids = false;
+    size_t m_mrope_streams = 0;
     // Whether model has the Eagle3 "qq_bias_begins" input (tree-decoding query-to-query bias).
     // Guards _set_query_to_query_tensors so the HS_EXPORT flag, which Qwen3-Omni also reuses to
     // collect thinker hidden states, does not trigger an Eagle3-only tensor bind on Omni models.
     bool m_has_qq_bias_input = false;
 
-    bool m_dflash_draft = false;
+    DraftHiddenImportMode m_draft_hidden_import_mode = DraftHiddenImportMode::NONE;
     size_t m_dflash_candidate_position_offset = 1;
     size_t m_dflash_hidden_state_size = 0;
+
+    bool _is_block_window_draft() const {
+        return m_draft_hidden_import_mode == DraftHiddenImportMode::BLOCK_WINDOW;
+    }
+    bool _uses_sequential_draft_positions() const {
+        return m_draft_position_mode == DraftPositionMode::SEQUENTIAL_TEXT_POSITIONS && !m_has_mrope_position_ids;
+    }
 
     // Fills the rows of one DFlash draft window starting at `first_row`: the request's stored target hidden
     // states go to the leading rows (token type 0) and the rest is the block (token type 1, hidden state
@@ -1519,6 +1544,9 @@ private:
                     break;
                 }
             }
+        }
+        if (hidden_size == 0 && m_hidden_state_input_size != 0) {
+            hidden_size = m_hidden_state_input_size;
         }
         if (hidden_size == 0) {
             return {};
