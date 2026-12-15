@@ -74,8 +74,10 @@ pip install diffusers==0.41.0 transformers==5.15.1
 The BAGEL model exported for [`VLMPipeline`](#bagel-notes) also runs with `Text2ImagePipeline` (text-to-image) and
 `Image2ImagePipeline` (image editing, with one image or several). `Image2ImagePipeline` predicts the next frames of a
 video when `num_frames` is passed to `generate()` with the input frames as images. `cfg_img_scale`, `cfg_interval`,
-`timestep_shift`, `cfg_renorm_min`, `cfg_renorm_type` and `frame_labels` are the BAGEL-specific `generate()` arguments.
-Edits keep the size of the last input image and use `strength` 1.0.
+`timestep_shift`, `cfg_renorm_min`, `cfg_renorm_type`, `vae_min_size`, `vae_max_size` and `frame_labels` are the
+BAGEL-specific `generate()` arguments. Edits keep the VAE size of the last input image and use `strength` 1.0. The
+VAE size follows `vae_min_size` and `vae_max_size` of `preprocessor_config.json` (512 and 1024), so an image smaller
+than 512 is enlarged to it: pass both arguments to `generate()` for another size, for example 448 for both.
 :::
 
 ## Video Generation Models

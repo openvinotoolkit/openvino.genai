@@ -105,7 +105,9 @@ step: `--cfg-text` (default 4, `guidance_scale`) is the text guidance scale and 
 per step and keeps one KV cache, the fastest and least memory-hungry setting, `--cfg-img 1` keeps the text guidance
 only. `--num-frames` (default 3) sets the number of generated frames and `--seed` (`rng_seed`) the initial noise. `--cfg-renorm`
 rescales the guided velocity: `text_channel` per latent token before image guidance, the default of `edit` and `frames`
-as in BAGEL image editing, or `global`, the default of `t2i`. `--image-size N` resizes the input images to N x N.
+as in BAGEL image editing, or `global`, the default of `t2i`. `--image-size N` resizes the input images to N x N and, for `edit` and `frames`, sets `vae_min_size` and
+`vae_max_size` to N, so the edited image and the frames have that size, for example 448. Without them the VAE
+enlarges an image below the `vae_min_size` of 512 in `preprocessor_config.json`.
 
 Keep the guidance on for `frames`: each generated frame conditions the next one, so without guidance the first frame
 is already ghosted and the following ones blur out, and with `--cfg-renorm global` noise builds up over the frames.

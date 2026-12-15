@@ -583,17 +583,38 @@ public:
         return x ? decode({*x}, h, w) : canceled();
     }
 
+    // The image processor's VAE transform, with the per-call sizes of the config
+    ImageTransform vae_transform_for(const BagelImageGenerationConfig& config) const {
+        auto transform = m_vae_transform;
+        transform.min_size = config.vae_min_size.value_or(transform.min_size);
+        transform.max_size = config.vae_max_size.value_or(transform.max_size);
+        OPENVINO_ASSERT(transform.min_size > 0 && transform.max_size >= transform.min_size,
+                        "vae_min_size must be positive and at most vae_max_size, got ",
+                        transform.min_size,
+                        " and ",
+                        transform.max_size);
+        const size_t largest = m_max_latent * m_latent_downsample;
+        OPENVINO_ASSERT(static_cast<size_t>(transform.max_size) <= largest,
+                        "vae_max_size ",
+                        transform.max_size,
+                        " exceeds the ",
+                        largest,
+                        " pixels of the model's largest latent grid");
+        return transform;
+    }
+
     // As BAGEL's interleaved inference: each image adds a VAE and a ViT block, the output takes the last image's size
     ov::Tensor edit_image(const std::vector<ov::Tensor>& images,
                           const std::string& prompt,
                           const BagelImageGenerationConfig& config) {
         OPENVINO_ASSERT(!images.empty(), "edit_image needs at least one image");
         validate(config);
+        const auto vae_transform = vae_transform_for(config);
         reset();
         std::pair<size_t, size_t> hw;
         for (const auto& image : images) {
             // as BagelImageProcessor, the ViT sees the image after the VAE resize
-            const auto vae_image = m_vae_transform.resize(to_clip_image(image));
+            const auto vae_image = vae_transform.resize(to_clip_image(image));
             std::tie(m_ctx, hw) = vae_prefill(vae_image, m_ctx);
             prefill_image(vae_image);
         }
@@ -628,9 +649,10 @@ public:
                         " labels for ",
                         frames.size(),
                         " frames");
+        const auto vae_transform = vae_transform_for(config);
         std::vector<clip_image_u8> vae_images;
         for (const auto& frame : frames) {
-            vae_images.push_back(m_vae_transform.resize(to_clip_image(frame)));
+            vae_images.push_back(vae_transform.resize(to_clip_image(frame)));
         }
         // the input frames are encoded once; a generated frame has no ViT block
         auto window = encode_frames(vae_images);

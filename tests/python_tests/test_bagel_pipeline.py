@@ -509,6 +509,55 @@ def test_image_inputs(image2image, image):
     )
 
 
+@pytest.mark.parametrize(
+    "input_size, sizes, expected",
+    [
+        (48, {}, 32),  # vae_max_size of the model files
+        (48, {"vae_min_size": 16, "vae_max_size": 16}, 16),
+        (20, {}, 16),  # vae_min_size of the model files
+        (20, {"vae_min_size": 32, "vae_max_size": 32}, 32),  # an input below vae_min_size is enlarged to it
+    ],
+)
+def test_vae_size_override(image2image, input_size, sizes, expected):
+    image = np.random.default_rng(2).integers(0, 256, (input_size, input_size, 3), dtype=np.uint8)
+    edited = image2image.generate(EDIT_PROMPT, ov.Tensor(image[None]), num_inference_steps=NUM_STEPS, **sizes)
+    assert list(edited.get_shape()) == [1, expected, expected, 3]
+
+
+def test_vae_size_override_equals_edited_preprocessor_config(bagel_ov_path, image2image, image, tmp_path):
+    """The sizes of generate() give the images of a model directory with vae_min_size and vae_max_size edited."""
+    config = json.loads((bagel_ov_path / "preprocessor_config.json").read_text())
+    config.update(vae_min_size=16, vae_max_size=16)
+    for file in bagel_ov_path.iterdir():
+        if file.name != "preprocessor_config.json":
+            (tmp_path / file.name).symlink_to(file)
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(config))
+    kwargs = {"num_inference_steps": NUM_STEPS, "rng_seed": 4}
+    edited_config = ov_genai.Image2ImagePipeline(tmp_path, "CPU", **F32).generate(
+        EDIT_PROMPT, ov.Tensor(image[None]), **kwargs
+    )
+    overridden = image2image.generate(EDIT_PROMPT, ov.Tensor(image[None]), vae_min_size=16, vae_max_size=16, **kwargs)
+    assert list(overridden.get_shape()) == [1, 16, 16, 3]
+    np.testing.assert_array_equal(overridden.data, edited_config.data)
+
+
+def test_frames_vae_size_override(image2image, images):
+    frames = image2image.generate(
+        EDIT_PROMPT, tensors(images), num_frames=2, num_inference_steps=NUM_STEPS, vae_min_size=16, vae_max_size=16
+    )
+    assert list(frames.get_shape()) == [2, 16, 16, 3]
+
+
+def test_rejects_invalid_vae_sizes(image2image, image):
+    tensor = ov.Tensor(image[None])
+    with pytest.raises(RuntimeError, match="vae_min_size must be positive and at most vae_max_size"):
+        image2image.generate(EDIT_PROMPT, tensor, vae_min_size=0)
+    with pytest.raises(RuntimeError, match="vae_min_size must be positive and at most vae_max_size"):
+        image2image.generate(EDIT_PROMPT, tensor, vae_min_size=48, vae_max_size=16)
+    with pytest.raises(RuntimeError, match="exceeds"):
+        image2image.generate(EDIT_PROMPT, tensor, vae_max_size=100000)
+
+
 def test_num_images_per_prompt(text2image):
     kwargs = {"height": IMAGE_SIZE, "width": IMAGE_SIZE, "num_inference_steps": NUM_STEPS, "rng_seed": 7}
     both = text2image.generate(IMAGE_PROMPT, num_images_per_prompt=2, **kwargs).data

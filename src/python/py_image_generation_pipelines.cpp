@@ -54,8 +54,10 @@ auto generate_kwargs_head_docstring = R"(
 
 auto bagel_kwargs_docstring = R"(
     BAGEL only: cfg_img_scale: float, cfg_interval: [float, float], timestep_shift: float, cfg_renorm_min: float,
-    cfg_renorm_type: str ('global', 'channel' or 'text_channel'); with several images, num_frames: int - number of
-    next frames to predict, frame_labels: list[str] - text before each input frame
+    cfg_renorm_type: str ('global', 'channel' or 'text_channel'), vae_min_size: int and vae_max_size: int - the smallest
+    short edge and largest long edge of the resized input images, which replace the values of preprocessor_config.json;
+    with several images, num_frames: int - number of next frames to predict, frame_labels: list[str] - text before each
+    input frame
 )";
 
 auto generate_return_docstring = R"(

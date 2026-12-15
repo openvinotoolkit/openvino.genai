@@ -33,6 +33,9 @@ def generation_kwargs(args) -> dict:
             kwargs["frame_labels"] = args.frame_labels
     if args.task == "t2i" and args.size:
         kwargs["height"] = kwargs["width"] = args.size
+    if args.task in ("edit", "frames") and args.image_size:
+        # without these the VAE resize enlarges inputs smaller than vae_min_size (512) of preprocessor_config.json
+        kwargs["vae_min_size"] = kwargs["vae_max_size"] = args.image_size
     return kwargs
 
 

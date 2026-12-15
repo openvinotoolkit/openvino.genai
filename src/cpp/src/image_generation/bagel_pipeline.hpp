@@ -14,7 +14,7 @@ namespace ov::genai {
 
 // BAGEL-7B-MoT text-to-image, image editing (one or several images) and world-model frames (Image2ImagePipeline with
 // `num_frames`). BAGEL-specific generate() properties: cfg_img_scale, cfg_interval, timestep_shift, cfg_renorm_min,
-// cfg_renorm_type, num_frames and frame_labels, see BagelImageGenerationConfig.
+// cfg_renorm_type, vae_min_size, vae_max_size, num_frames and frame_labels, see BagelImageGenerationConfig.
 // A pipeline instance is not thread-safe: call generate() from one thread at a time.
 class BagelImagePipeline : public DiffusionPipeline {
 public:
@@ -143,6 +143,16 @@ private:
         OPENVINO_THROW(name, " must be a number");
     }
 
+    static int as_int(const ov::Any& value, const std::string& name) {
+        if (value.is<int64_t>()) {
+            return static_cast<int>(value.as<int64_t>());
+        }
+        if (value.is<int>()) {
+            return value.as<int>();
+        }
+        OPENVINO_THROW(name, " must be an integer");
+    }
+
     static std::pair<float, float> as_interval(const ov::Any& value) {
         std::vector<float> bounds;
         if (value.is<std::pair<float, float>>()) {
@@ -200,6 +210,10 @@ private:
                 bagel.cfg_interval = as_interval(value);
             } else if (name == "cfg_renorm_type") {
                 bagel.cfg_renorm_type = value.as<std::string>();
+            } else if (name == "vae_min_size") {
+                bagel.vae_min_size = as_int(value, name);
+            } else if (name == "vae_max_size") {
+                bagel.vae_max_size = as_int(value, name);
             } else if (name == "frame_labels") {
                 // an empty Python list arrives as an empty Any
                 bagel.frame_labels = value.empty() ? std::vector<std::string>{} : value.as<std::vector<std::string>>();

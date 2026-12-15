@@ -22,6 +22,10 @@ struct BagelImageGenerationConfig {
     // Image editing and frames keep the VAE resolution of the last input image
     size_t height = 0;
     size_t width = 0;
+    // Image editing and frames: override the vae_min_size / vae_max_size of the image processor; the input images
+    // are resized so their long edge is at most max and their short edge at least min, in multiples of the stride
+    std::optional<int> vae_min_size;
+    std::optional<int> vae_max_size;
     size_t num_inference_steps = 50;
     // Shifts the timestep schedule toward noise; 1 is the uniform schedule
     float timestep_shift = 3.0f;
