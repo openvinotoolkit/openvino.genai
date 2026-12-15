@@ -44,6 +44,8 @@ struct SpeculationStepResult {
     /// request runs one sequence.
     size_t forward_index = 0;
     std::vector<SpeculationSequenceResult> sequences;
+    /// @brief Tokens counted by the sampler in this step, zero for prefill or recompute alone.
+    size_t num_generated_tokens = 0;
 };
 
 /// @brief Draft proposals of a pipeline in validation mode. The pipeline owns the upper bound of each window and

@@ -1119,7 +1119,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     if (m_speculation_hook) {
         static ManualTimer speculation_timer("speculation hook");
         speculation_timer.start();
-        _report_step_results(scheduler_output, sampler_output.validated_windows);
+        _report_step_results(scheduler_output, sampler_output);
         _append_proposed_candidates(scheduler_output);
         speculation_timer.end();
     }
@@ -1204,7 +1204,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(st
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_step_results(
     const ContinuousBatchingScheduler::Output& scheduler_output,
-    const std::unordered_map<uint64_t, SamplerOutput::ValidatedWindow>& validated_windows) {
+    const SamplerOutput& sampler_output) {
     const auto& scheduled = scheduler_output.m_scheduled_sequence_groups_ids;
     for (size_t forward_index = 0; forward_index < scheduled.size(); ++forward_index) {
         const SequenceGroup::Ptr& request = m_requests.at(scheduled[forward_index]);
@@ -1214,9 +1214,14 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_step_results(
         }
         SpeculationStepResult result;
         result.forward_index = forward_index;
-        const auto window = validated_windows.find(request->get_request_id());
-        if (window != validated_windows.end()) {
+        const auto request_id = request->get_request_id();
+        const auto window = sampler_output.validated_windows.find(request_id);
+        if (window != sampler_output.validated_windows.end()) {
             result.window = window->second;
+        }
+        const auto count = sampler_output.num_generated_tokens_per_request.find(request_id);
+        if (count != sampler_output.num_generated_tokens_per_request.end()) {
+            result.num_generated_tokens = count->second;
         }
         result.num_processed_tokens = request->get_num_processed_tokens();
         for (const Sequence::Ptr& sequence : request->get_running_sequences()) {
