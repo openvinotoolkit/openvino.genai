@@ -516,12 +516,15 @@ public:
             }
         }
 
-        // On a single GPU the hidden-state tensors of speculative decoding are device tensors, see
-        // _get_hidden_state_input() and enable_hidden_state_export_to_device(). A model split over several devices
-        // (HETERO) keeps host tensors.
+        // On a single native GPU context the hidden-state tensors of speculative decoding are device tensors, see
+        // _get_hidden_state_input() and enable_hidden_state_export_to_device(). Non-native contexts (e.g. HETERO)
+        // keep host tensors.
         const std::vector<std::string> execution_devices = compiled_model.get_property(ov::execution_devices);
         if (execution_devices.size() == 1 && execution_devices[0].find("GPU") != std::string::npos) {
-            m_hidden_state_remote_context = compiled_model.get_context();
+            ov::RemoteContext context = compiled_model.get_context();
+            if (context && context.get_device_name().rfind("GPU", 0) == 0) {
+                m_hidden_state_remote_context = std::move(context);
+            }
         }
     }
 
