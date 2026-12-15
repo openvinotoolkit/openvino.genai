@@ -508,6 +508,14 @@ public:
         return m_cache_orchestrator->can_reserve_linear_attention_temporary_blocks(seq_id, num_blocks);
     }
 
+    bool has_linear_attention_block_table(uint64_t seq_id) const {
+        return m_cache_orchestrator->has_linear_attention_block_table(seq_id);
+    }
+
+    bool has_reusable_linear_attention_live_row(uint64_t seq_id) const {
+        return m_cache_orchestrator->has_reusable_linear_attention_live_row(seq_id);
+    }
+
     void free_blocks_from_sequence(size_t seq_id, const std::vector<std::set<size_t>>& per_layer_logical_block_indices_to_free, CacheType cache_type) {
         m_cache_orchestrator->free_blocks_from_sequence(seq_id, per_layer_logical_block_indices_to_free, cache_type);
     }

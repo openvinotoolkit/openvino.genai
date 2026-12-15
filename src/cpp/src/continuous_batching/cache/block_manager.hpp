@@ -915,6 +915,14 @@ private:
     std::map<uint64_t, LinearAttentionLiveState> m_linear_attention_live_states;
 
     std::mutex m_cached_blocks_map_mutex;
+
+    bool is_reusable_linear_attention_live_row_unlocked(const LinearAttentionLiveState& live_state) const {
+        if (!m_restore_latest_prefix_block_only || live_state.rows.empty()) {
+            return false;
+        }
+        const auto& row = live_state.rows.front();
+        return !row->has_published_hash() && row->get_references_count() == 2;
+    }
 public:
     struct PrefixRestorePlan {
         std::vector<size_t> block_content_lengths;
@@ -1731,6 +1739,15 @@ public:
         return num_blocks;
     }
 
+    /// @return Whether the sequence's committed LA live row is unpublished and exclusive,
+    ///         so speculative scratch preparation can reuse it without an extra continuation row.
+    bool has_reusable_linear_attention_live_row(uint64_t seq_id) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        const auto live = m_linear_attention_live_states.find(seq_id);
+        return live != m_linear_attention_live_states.end() &&
+               is_reusable_linear_attention_live_row_unlocked(live->second);
+    }
+
     /// @return Number of sequences currently holding temporary blocks.
     size_t get_num_sequences_with_temporary_blocks() {
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
@@ -1792,8 +1809,7 @@ public:
         }
         const auto retained = m_linear_attention_headroom.find(seq_id);
         const size_t headroom = retained == m_linear_attention_headroom.end() ? 0 : retained->second.size();
-        const bool reusable = !live->second.rows.front()->has_published_hash() &&
-                              live->second.rows.front()->get_references_count() == 2;
+        const bool reusable = is_reusable_linear_attention_live_row_unlocked(live->second);
         return headroom + m_allocator.num_free_blocks(0) >=
                num_blocks + (m_restore_latest_prefix_block_only && !reusable ? 1 : 0);
     }
@@ -1829,8 +1845,7 @@ public:
                         "Temporary cache blocks are already reserved for sequence ", seq_id);
         const auto headroom_it = m_linear_attention_headroom.find(seq_id);
         const size_t retained = headroom_it == m_linear_attention_headroom.end() ? 0 : headroom_it->second.size();
-        const bool reusable_live = m_restore_latest_prefix_block_only &&
-            !live_state.rows.front()->has_published_hash() && live_state.rows.front()->get_references_count() == 2;
+        const bool reusable_live = is_reusable_linear_attention_live_row_unlocked(live_state);
         const size_t minimum_rows = num_blocks + (m_restore_latest_prefix_block_only && !reusable_live ? 1 : 0);
         const size_t optional_rows = m_restore_latest_prefix_block_only
             ? std::min(num_blocks, (live_state.endpoint % m_block_size + num_blocks + m_block_size - 1) / m_block_size)
@@ -1971,7 +1986,7 @@ public:
                 OPENVINO_ASSERT(request.checkpoint_slot <= promotion.window_size, "Accepted depth exceeds verification window");
                 auto& headroom = promotion.headroom_node[request.seq_id];
                 headroom.reserve(promotion.window_size);
-                if (!live_state.rows.front()->has_published_hash() && live_state.rows.front()->get_references_count() == 2) {
+                if (is_reusable_linear_attention_live_row_unlocked(live_state)) {
                     promotion.reusable_position = block_table.front().size() - 1;
                 }
                 promotion.prefix_table.resize(m_num_layers);
