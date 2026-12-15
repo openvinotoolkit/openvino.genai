@@ -15,6 +15,9 @@ std::vector<size_t> parse_buckets(const std::string& text) {
     std::vector<size_t> buckets;
     std::stringstream ss(text);
     for (std::string item; std::getline(ss, item, ',');) {
+        if (item.find_first_not_of(' ') == std::string::npos) {
+            continue;
+        }
         try {
             buckets.push_back(std::stoul(item));
         } catch (const std::exception&) {
@@ -28,6 +31,23 @@ std::vector<size_t> parse_buckets(const std::string& text) {
     // as NPUW_BAGEL, which picks the smallest bucket that fits
     std::sort(buckets.begin(), buckets.end());
     return buckets;
+}
+
+size_t pick_seq_bucket(const std::vector<size_t>& buckets, size_t n) {
+    if (buckets.empty()) {
+        if (n <= 2) {
+            return 2;
+        }
+        if (n <= 256) {
+            return 256;
+        }
+        constexpr size_t kAlign = 128;
+        return ((n + kAlign - 1) / kAlign) * kAlign;
+    }
+    const auto it = std::find_if(buckets.begin(), buckets.end(), [n](size_t b) {
+        return b >= n;
+    });
+    return it == buckets.end() ? n : *it;
 }
 
 size_t pick_bucket(const std::vector<size_t>& buckets, size_t n) {
@@ -73,9 +93,13 @@ VariantNames::VariantNames(ov::Core& core, const std::string& device, const ov::
     }
 }
 
+void VariantNames::set_kv_buckets(const std::string& text) {
+    m_kv_buckets = parse_buckets(text);
+}
+
 std::string VariantNames::language(size_t seq_len, size_t gen_len, size_t kv_len) const {
     if (gen_len == 0) {
-        seq_len = pick_bucket(m_seq_buckets, seq_len + 1);
+        seq_len = pick_seq_bucket(m_seq_buckets, seq_len + 1);
         gen_len = 1;
     }
     return "language S=" + std::to_string(seq_len) + " gen=" + std::to_string(gen_len) +

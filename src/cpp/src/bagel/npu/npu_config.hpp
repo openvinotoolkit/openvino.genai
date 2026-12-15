@@ -22,6 +22,7 @@ public:
 
     // Name of the static variant a language model call runs; calls without latent tokens get one dummy token
     std::string language(size_t seq_len, size_t gen_len, size_t kv_len) const;
+    void set_kv_buckets(const std::string& text);
 
 private:
     std::vector<size_t> m_seq_buckets, m_kv_buckets;

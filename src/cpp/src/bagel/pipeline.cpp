@@ -519,6 +519,7 @@ public:
                     lm_properties[key] = value;
                 }
             }
+            m_user_kv_buckets = lm_properties.count("NPUW_BAGEL_KV_BUCKETS") > 0;
             m_npu_variants = bagel::npu::VariantNames(core, device, lm_properties);
         }
         // the text embedding lookup stays on CPU on NPU, like in the GenAI VLMs
@@ -587,15 +588,40 @@ public:
           m_eos(other.m_eos),
           m_soi(other.m_soi),
           m_eoi(other.m_eoi),
-          m_split_compile_time(other.m_split_compile_time) {
+          m_split_compile_time(other.m_split_compile_time),
+          m_user_kv_buckets(other.m_user_kv_buckets) {
         for (const auto& [file, request] : other.m_frames_models) {
             m_frames_models.emplace(file,
                                     request ? std::optional<ov::InferRequest>(new_request(*request)) : std::nullopt);
         }
     }
 
+    size_t text_tokens(const std::string& text) {
+        return m_tokenizer.encode(text).input_ids.get_size() + 2;
+    }
+
+    // Sets a tight 2-bucket KV schedule ("256,<aligned max_kv>") for this generate() call unless the caller
+    // explicitly configured NPUW_BAGEL_KV_BUCKETS, avoiding both intermediate-bucket recompiles and over-padding
+    void set_auto_kv_buckets(size_t max_kv) {
+        if (!m_npu || m_user_kv_buckets) {
+            return;
+        }
+        constexpr size_t kSmall = 256;
+        constexpr size_t kAlign = 256;
+        const size_t top = ((std::max(max_kv, kSmall) + kAlign - 1) / kAlign) * kAlign;
+        const std::string buckets = top <= kSmall ? std::to_string(kSmall)
+                                                  : std::to_string(kSmall) + "," + std::to_string(top);
+        try {
+            m_lm.get_compiled_model().set_property({{"NPUW_BAGEL_KV_BUCKETS", buckets}});
+            m_npu_variants.set_kv_buckets(buckets);
+        } catch (const ov::Exception&) {
+            // Older NPU plugin builds that don't accept runtime NPUW_BAGEL_KV_BUCKETS updates keep their defaults
+        }
+    }
+
     ov::Tensor generate_image(const std::string& prompt, const BagelImageGenerationConfig& config) {
         validate(config);
+        set_auto_kv_buckets(text_tokens(prompt));
         const size_t default_size = std::min<size_t>(512 / m_latent_downsample, m_max_latent) * m_latent_downsample;
         const size_t height = config.height ? config.height : default_size;
         const size_t width = config.width ? config.width : default_size;
@@ -651,11 +677,24 @@ public:
         OPENVINO_ASSERT(!images.empty(), "edit_image needs at least one image");
         validate(config);
         const auto vae_transform = vae_transform_for(config);
-        reset();
-        std::pair<size_t, size_t> hw;
+        std::vector<clip_image_u8> vae_images;
+        vae_images.reserve(images.size());
+        size_t max_kv = text_tokens(prompt);
         for (const auto& image : images) {
             // as BagelImageProcessor, the ViT sees the image after the VAE resize
-            const auto vae_image = vae_transform.resize(to_clip_image(image));
+            vae_images.push_back(vae_transform.resize(to_clip_image(image)));
+            const auto& vae_img = vae_images.back();
+            const size_t lh = static_cast<size_t>(vae_img.ny) / m_latent_downsample;
+            const size_t lw = static_cast<size_t>(vae_img.nx) / m_latent_downsample;
+            const auto vit_img = m_vit_transform.resize(vae_img);
+            const size_t vh = static_cast<size_t>(vit_img.ny) / m_vit_patch;
+            const size_t vw = static_cast<size_t>(vit_img.nx) / m_vit_patch;
+            max_kv += (lh * lw + 2) + (vh * vw + 2);
+        }
+        set_auto_kv_buckets(max_kv);
+        reset();
+        std::pair<size_t, size_t> hw;
+        for (const auto& vae_image : vae_images) {
             std::tie(m_ctx, hw) = vae_prefill(vae_image, m_ctx);
             prefill_image(vae_image);
         }
@@ -699,32 +738,58 @@ public:
         auto window = encode_frames(vae_images);
         const auto [h, w] = window.back().hw;
 
+        size_t max_kv = text_tokens(prompt);
+        for (size_t i = 0; i < window.size(); ++i) {
+            if (!labels.empty()) {
+                max_kv += text_tokens(labels[i]);
+            }
+            max_kv += window[i].hw.first * window[i].hw.second + 2;
+            if (window[i].vit) {
+                max_kv += window[i].vit->get_shape()[0] + 2;
+            }
+        }
+        set_auto_kv_buckets(max_kv);
+
         std::optional<Context> cfg_img;
         if (config.cfg_text_scale > 1.0f && config.cfg_img_scale > 1.0f) {
             reset();
-            for (const auto& label : labels) {
-                prefill_text(label);
-            }
-            prefill_text(prompt);
+            std::vector<std::string> texts = labels;
+            texts.push_back(prompt);
+            prefill_texts(texts);
             cfg_img = m_ctx;
         }
         std::vector<ov::Tensor> latents;
         for (size_t k = 0; k < num_frames; ++k) {
             reset();
+            std::optional<Context> cfg_text;
+            bool prompt_prefilled = false;
             for (size_t i = 0; i < window.size(); ++i) {
-                if (!labels.empty()) {
+                if (!labels.empty() && (i == 0 || !window[i - 1].vit)) {
                     prefill_text(labels[i]);
                 }
                 m_ctx = latent_prefill(window[i].latent, window[i].hw, m_ctx);
                 if (window[i].vit) {
-                    prefill_vit_embeds(*window[i].vit);
+                    if (i + 1 < window.size() && !labels.empty()) {
+                        prefill_vit_and_text(*window[i].vit, labels[i + 1]);
+                    } else if (i + 1 == window.size()) {
+                        const size_t len_before_prompt = m_ctx.len + window[i].vit->get_shape()[0] + 2;
+                        const int64_t rope_before_prompt = m_ctx.rope + 1;
+                        prefill_vit_and_text(*window[i].vit, prompt);
+                        if (config.cfg_text_scale > 1.0f) {
+                            cfg_text = Context{slice_kv(m_ctx.kv, len_before_prompt), rope_before_prompt, len_before_prompt};
+                        }
+                        prompt_prefilled = true;
+                    } else {
+                        prefill_vit_embeds(*window[i].vit);
+                    }
                 }
             }
-            std::optional<Context> cfg_text;
-            if (config.cfg_text_scale > 1.0f) {
-                cfg_text = m_ctx;
+            if (!prompt_prefilled) {
+                if (config.cfg_text_scale > 1.0f) {
+                    cfg_text = m_ctx;
+                }
+                prefill_text(prompt);
             }
-            prefill_text(prompt);
             auto frame_config = config;
             frame_config.seed = config.seed + static_cast<uint32_t>(k);
             auto latent = denoise(h, w, m_ctx, cfg_text, cfg_img, frame_config, EDIT_GUIDANCE);
@@ -1039,11 +1104,22 @@ private:
     }
 
     void prefill_text(const std::string& text) {
-        const auto tokenized = m_tokenizer.encode(text).input_ids;
-        const int64_t* tok = tokenized.data<const int64_t>();
-        std::vector<int64_t> ids{m_bos};
-        ids.insert(ids.end(), tok, tok + tokenized.get_size());
-        ids.push_back(m_eos);
+        prefill_texts({text});
+    }
+
+    // Prefills consecutive text blocks ([bos, ...tokens..., eos] each) in one causal LM call
+    void prefill_texts(const std::vector<std::string>& texts) {
+        std::vector<int64_t> ids;
+        for (const auto& text : texts) {
+            const auto tokenized = m_tokenizer.encode(text).input_ids;
+            const int64_t* tok = tokenized.data<const int64_t>();
+            ids.push_back(m_bos);
+            ids.insert(ids.end(), tok, tok + tokenized.get_size());
+            ids.push_back(m_eos);
+        }
+        if (ids.empty()) {
+            return;
+        }
         const size_t t = ids.size();
         lm(embed(ids),
            iota_i64(m_ctx.rope, m_ctx.rope + static_cast<int64_t>(t)),
@@ -1051,6 +1127,76 @@ private:
            "text_prefill");
         m_ctx.len += t;
         m_ctx.rope += static_cast<int64_t>(t);
+    }
+
+    static KVCache slice_kv(const KVCache& kv, size_t prefix_len) {
+        KVCache out;
+        out.reserve(kv.size());
+        for (const auto& t : kv) {
+            const auto& s = t.get_shape();
+            ov::Tensor dst(t.get_element_type(), {s[0], s[1], prefix_len, s[3]});
+            const size_t row_bytes = s[3] * t.get_element_type().size();
+            const auto* src_bytes = static_cast<const uint8_t*>(t.data());
+            auto* dst_bytes = static_cast<uint8_t*>(dst.data());
+            for (size_t h = 0; h < s[1]; ++h) {
+                std::memcpy(dst_bytes + h * prefix_len * row_bytes,
+                            src_bytes + h * s[2] * row_bytes,
+                            prefix_len * row_bytes);
+            }
+            out.push_back(std::move(dst));
+        }
+        return out;
+    }
+
+    // Prefills [soi, vit, eoi] (full attention) + [bos, text, eos] (causal attention) in one LM call
+    void prefill_vit_and_text(const ov::Tensor& img_emb, const std::string& text) {
+        OPENVINO_ASSERT(img_emb.get_element_type() == ov::element::f32 && img_emb.get_shape().size() == 2 &&
+                            img_emb.get_shape()[1] == m_hidden,
+                        "BAGEL: the ViT output must be an f32 tensor of shape [patches, ",
+                        m_hidden,
+                        "], got ",
+                        img_emb.get_element_type(),
+                        " ",
+                        img_emb.get_shape());
+        const auto tokenized = m_tokenizer.encode(text).input_ids;
+        const int64_t* tok = tokenized.data<const int64_t>();
+        std::vector<int64_t> ids{m_bos};
+        ids.insert(ids.end(), tok, tok + tokenized.get_size());
+        ids.push_back(m_eos);
+        const auto text_emb = embed(ids);
+
+        const size_t n = img_emb.get_shape()[0];
+        const size_t v = n + 2;
+        const size_t t = ids.size();
+        const size_t total = v + t;
+        ov::Tensor seq(ov::element::f32, {total, m_hidden});
+        float* d = seq.data<float>();
+        std::copy_n(m_soi_emb.data<const float>(), m_hidden, d);
+        std::copy_n(img_emb.data<const float>(), n * m_hidden, d + m_hidden);
+        std::copy_n(m_eoi_emb.data<const float>(), m_hidden, d + (v - 1) * m_hidden);
+        std::copy_n(text_emb.data<const float>(), t * m_hidden, d + v * m_hidden);
+
+        std::vector<int64_t> pos(v, m_ctx.rope);
+        pos.reserve(total);
+        for (size_t i = 0; i < t; ++i) {
+            pos.push_back(m_ctx.rope + 1 + static_cast<int64_t>(i));
+        }
+
+        const size_t cols = m_ctx.len + total;
+        ov::Tensor mask(ov::element::f32, {1, 1, total, cols});
+        float* md = mask.data<float>();
+        std::fill_n(md, mask.get_size(), 0.0f);
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        for (size_t r = 0; r < v; ++r) {
+            std::fill(md + r * cols + m_ctx.len + v, md + (r + 1) * cols, neg_inf);
+        }
+        for (size_t r = 0; r < t; ++r) {
+            std::fill(md + (v + r) * cols + m_ctx.len + v + r + 1, md + (v + r + 1) * cols, neg_inf);
+        }
+
+        lm(seq, pos, mask, false, "image_prefill");
+        m_ctx.len += total;
+        m_ctx.rope += 1 + static_cast<int64_t>(t);
     }
 
     void prefill_image(const clip_image_u8& image) {
@@ -1386,6 +1532,7 @@ private:
     // Not reset with the metrics, so a step can subtract first-call time across a concurrent reset
     float m_first_call_total_ms = 0.0f;
     bool m_split_compile_time = false;
+    bool m_user_kv_buckets = false;
 };
 
 BagelEngine::BagelEngine(const std::filesystem::path& models_path,
