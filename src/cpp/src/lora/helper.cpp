@@ -36,16 +36,21 @@ bool update_adapters_from_properties (const AnyMap& properties, std::optional<Ad
     return false;
 }
 
-void validate_no_per_model_adapters(const AnyMap& properties) {
-    const auto per_model_properties = properties.find(utils::PER_MODEL_PROPERTIES);
-    if (per_model_properties == properties.end()) {
-        return;
-    }
-    for (const auto& [role, role_properties] : per_model_properties->second.as<AnyMap>()) {
-        OPENVINO_ASSERT(role_properties.as<AnyMap>().count(AdaptersProperty::name()) == 0,
-                        "LoRA adapters can't be set for a single model role ('", role, "') in ",
-                        utils::PER_MODEL_PROPERTIES, ". Pass them as the top-level '", AdaptersProperty::name(),
-                        "' property.");
+void validate_no_nested_adapters(const AnyMap& properties) {
+    for (const std::string& property_name : {utils::PER_MODEL_PROPERTIES, std::string{ov::device::properties.name()}}) {
+        const auto nested_properties = properties.find(property_name);
+        if (nested_properties == properties.end()) {
+            continue;
+        }
+        for (const auto& [target, target_properties] : nested_properties->second.as<AnyMap>()) {
+            const auto& config = target_properties.as<AnyMap>();
+            OPENVINO_ASSERT(config.count(AdaptersProperty::name()) == 0,
+                            "LoRA adapters can't be set for a single ",
+                            property_name == utils::PER_MODEL_PROPERTIES ? "model role" : "device",
+                            " ('", target, "') in ", property_name, ". Pass them as the top-level '",
+                            AdaptersProperty::name(), "' property.");
+            validate_no_nested_adapters(config);
+        }
     }
 }
 

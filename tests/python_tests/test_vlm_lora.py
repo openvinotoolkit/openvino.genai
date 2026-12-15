@@ -263,3 +263,23 @@ def test_vlm_per_model_adapters_rejected(role, backend, vision_lora) -> None:
         VLMPipeline(
             models_path, "CPU", ATTENTION_BACKEND=backend, MODEL_PROPERTIES={role: {"adapters": AdapterConfig(adapter)}}
         )
+
+
+@pytest.mark.parametrize("backend", ATTENTION_BACKEND)
+@pytest.mark.parametrize("with_adapter", [False, True])
+@pytest.mark.parametrize(
+    "property_path",
+    [
+        pytest.param(("DEVICE_PROPERTIES", "CPU"), id="device"),
+        pytest.param(("MODEL_PROPERTIES", "vision_embeddings_merger", "DEVICE_PROPERTIES", "CPU"), id="model-device"),
+        pytest.param(("DEVICE_PROPERTIES", "CPU", "MODEL_PROPERTIES", "language_model"), id="device-model"),
+    ],
+)
+def test_vlm_per_device_adapters_rejected(property_path, with_adapter, backend, vision_lora) -> None:
+    models_path, adapter = vision_lora
+    properties = {"adapters": AdapterConfig(adapter) if with_adapter else AdapterConfig()}
+    for key in reversed(property_path):
+        properties = {key: properties}
+
+    with pytest.raises(RuntimeError, match="Pass them as the top-level 'adapters' property"):
+        VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, **properties)
