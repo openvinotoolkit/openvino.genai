@@ -51,30 +51,10 @@ different model types; this keeps parallel and resumed enablement runs isolated.
 
 If the task is `text-to-image` or `image-to-image`, the only mode is that task. Confirm the model supports it with the script below; if it does not, stop and report that the requested mode is not supported by the model.
 
-If the task is `image-generation`, create and run `.model_enabler/<model_type>/detect_modes.py` with a diffusers version that provides the model's pipeline class:
+If the task is `image-generation`, run [scripts/detect_modes.py](scripts/detect_modes.py) with a diffusers version that provides the model's pipeline class:
 
-```python
-import inspect
-import json
-import sys
-
-import diffusers
-from diffusers.pipelines.auto_pipeline import (
-    AUTO_IMAGE2IMAGE_PIPELINES_MAPPING,
-    AUTO_TEXT2IMAGE_PIPELINES_MAPPING,
-    _get_task_class,
-)
-from huggingface_hub import hf_hub_download
-
-model_id = sys.argv[1]
-class_name = json.load(open(hf_hub_download(model_id, "model_index.json")))["_class_name"]
-call = inspect.signature(getattr(diffusers, class_name).__call__).parameters
-modes = []
-if _get_task_class(AUTO_TEXT2IMAGE_PIPELINES_MAPPING, class_name, False):
-    modes.append("text-to-image")
-if _get_task_class(AUTO_IMAGE2IMAGE_PIPELINES_MAPPING, class_name, False) or "image" in call:
-    modes.append("image-to-image")
-print(json.dumps({"class_name": class_name, "modes": modes or ["text-to-image"]}))
+```bash
+python .github/skills/image-generation-model-enabler/scripts/detect_modes.py <model_id>
 ```
 
 A mode is supported when diffusers maps the pipeline family to an AutoPipeline for that mode, or when the pipeline itself takes an `image` input (for example `QwenImage21Pipeline`). An unmapped family without an `image` input is a text-to-image pipeline.
@@ -107,7 +87,7 @@ Append a `## GenAI Enablement Design` section to `.model_analysis/<model_type>_a
 ```
 ## GenAI Enablement Design
 - Pipeline class_name: <class_name>
-- Modes: <selected modes> — <requested task, or detect_modes.py output>
+- Modes: <selected modes> — <requested task, or scripts/detect_modes.py output>
 - Multiple input images: supported / not supported / not applicable — <evidence>
 - Closest GenAI pipeline: <name> — because <reason>
 - Required changes:
@@ -166,57 +146,15 @@ Fix all compilation errors.
 
 ### 2.3 Verify
 
-Create and run `.model_enabler/<model_type>/test_text_to_image_compare.py` — compare GenAI vs optimum-intel on 3 prompts with a fixed seed:
+Run [scripts/compare_text2image.py](scripts/compare_text2image.py) — it compares GenAI vs optimum-intel on 3 prompts with a fixed seed, saves the images to `--out-dir`, and exits with a non-zero code on mismatch:
 
-```python
-import numpy as np
-import openvino_genai
-import torch
-from optimum.intel import OVPipelineForText2Image
-
-model_dir = "<model_dir>"
-out_dir = ".model_enabler/<model_type>"
-width, height, steps, seed = 256, 256, 4, 42
-prompts = ["a photo of a cat sitting on a sofa", "a red car on a mountain road", "a bowl of fruit on a table"]
-
-ov_pipe = OVPipelineForText2Image.from_pretrained(model_dir, device="CPU")
-pipe = openvino_genai.Text2ImagePipeline(model_dir, "CPU")
-
-all_match = True
-for index, prompt in enumerate(prompts):
-    oi_image = ov_pipe(
-        prompt,
-        width=width,
-        height=height,
-        num_inference_steps=steps,
-        generator=torch.Generator("cpu").manual_seed(seed),
-    ).images[0]
-    oi = np.asarray(oi_image.convert("RGB"), dtype=np.float32)
-
-    result = pipe.generate(
-        prompt,
-        width=width,
-        height=height,
-        num_inference_steps=steps,
-        generator=openvino_genai.TorchGenerator(seed),
-    )
-    genai = result.data[0].astype(np.float32)
-
-    finite = np.isfinite(genai).all()
-    not_constant = genai.std() > 1.0
-    mean_abs_diff = np.abs(oi - genai).mean() if oi.shape == genai.shape else float("inf")
-    match = finite and not_constant and mean_abs_diff < 2.0
-    all_match = all_match and match
-
-    oi_image.save(f"{out_dir}/t2i_{index}_optimum.png")
-    np.save(f"{out_dir}/t2i_{index}_genai.npy", result.data[0])
-    print(f"[{'MATCH' if match else 'MISMATCH'}] {prompt[:50]}")
-    print(f"  shape OI={oi.shape} GenAI={genai.shape} mean_abs_diff={mean_abs_diff:.3f} std={genai.std():.2f}")
-
-print(f"\nAll match: {all_match}")
+```bash
+python .github/skills/image-generation-model-enabler/scripts/compare_text2image.py \
+    --model-dir <model_dir> --out-dir .model_enabler/<model_type> \
+    2>&1 | tee .model_enabler/<model_type>/compare_text2image.log
 ```
 
-Pass `guidance_scale` explicitly to both pipelines if the model defaults differ. The `mean_abs_diff < 2.0` bound (pixel scale 0-255) tolerates kernel-level f32 differences; the authoritative accuracy check is WWB run by the model-checker skill.
+Pass `--guidance-scale` if the model defaults of the two pipelines differ. The `mean_abs_diff < 2.0` bound (pixel scale 0-255) tolerates kernel-level f32 differences; the authoritative accuracy check is WWB run by the model-checker skill.
 
 If outputs differ, compare tensors in the order of the "Pipeline Data Flow" in [genai-image-gen-architecture.md](genai-image-gen-architecture.md) and fix the first diverging stage:
 
@@ -230,7 +168,7 @@ If outputs differ, compare tensors in the order of the "Pipeline Data Flow" in [
 ### Checkpoint
 
 - [ ] Build succeeds
-- [ ] `.model_enabler/<model_type>/test_text_to_image_compare.py` shows matching images for all prompts
+- [ ] `.model_enabler/<model_type>/compare_text2image.log` shows matching images for all prompts
 
 **Do not proceed to Step 3 until text-to-image output matches optimum-intel.**
 
@@ -270,90 +208,17 @@ Run this sub-step only if Step 1 marked multiple input images as supported.
 
 ### 3.3 Build and verify
 
-Rebuild as in 2.2, then create and run:
+Rebuild as in 2.2, then run [scripts/compare_image2image.py](scripts/compare_image2image.py) — it compares GenAI vs optimum-intel on 3 prompts with the same input image, and, with `--multi-image`, on 3 prompts with the same two input images:
 
-- `.model_enabler/<model_type>/test_image_to_image_compare.py` — compare GenAI vs optimum-intel on 3 prompts with the same input image, and, when multiple input images are supported, on 3 prompts with the same two input images
-
-Set `MULTI_IMAGE = True` when Step 1 marked multiple input images as supported. Set `STRENGTH = None` for pipelines whose `__call__` has no `strength` argument (edit-style pipelines such as `QwenImage21Pipeline`).
-
-```python
-import numpy as np
-import openvino_genai
-import requests
-import torch
-from openvino import Tensor
-from optimum.intel.openvino import OVPipelineForImage2Image
-from PIL import Image
-
-model_dir = "<model_dir>"
-out_dir = ".model_enabler/<model_type>"
-MULTI_IMAGE = False
-STRENGTH = 0.8
-width, height, steps, seed = 256, 256, 4, 42
-# The first image is the one used by tools/llm_bench/prompts/stable-diffusion-i2i.jsonl.
-image_urls = [
-    "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/diffusers/cat.png",
-    "http://images.cocodataset.org/val2017/000000152740.jpg",
-]
-prompts = ["a cat wearing a wizard hat", "a cat in the style of a watercolor painting", "a robot cat"]
-
-
-def load(url: str) -> Image.Image:
-    return Image.open(requests.get(url, stream=True).raw).convert("RGB")
-
-
-sources = [load(url) for url in image_urls]
-cases = [("single", sources[:1])] + ([("multi", sources)] if MULTI_IMAGE else [])
-extra = {"width": width, "height": height, "num_inference_steps": steps}
-if STRENGTH is not None:
-    extra["strength"] = STRENGTH
-
-ov_pipe = OVPipelineForImage2Image.from_pretrained(model_dir, device="CPU")
-pipe = openvino_genai.Image2ImagePipeline(model_dir, "CPU")
-
-all_match = True
-single_results = {}
-for case, images in cases:
-    tensors = [Tensor(np.asarray(image, dtype=np.uint8)[None]) for image in images]
-    for index, prompt in enumerate(prompts):
-        oi_image = ov_pipe(
-            prompt,
-            image=images if len(images) > 1 else images[0],
-            generator=torch.Generator("cpu").manual_seed(seed),
-            **extra,
-        ).images[0]
-        oi = np.asarray(oi_image.convert("RGB"), dtype=np.float32)
-
-        result = pipe.generate(
-            prompt,
-            tensors if len(tensors) > 1 else tensors[0],
-            generator=openvino_genai.TorchGenerator(seed),
-            **extra,
-        )
-        genai = result.data[0].astype(np.float32)
-
-        one_output = result.data.shape[0] == 1
-        finite = np.isfinite(genai).all()
-        not_constant = genai.std() > 1.0
-        mean_abs_diff = np.abs(oi - genai).mean() if oi.shape == genai.shape else float("inf")
-        if case == "single":
-            single_results[index] = genai
-            differs = True
-        else:
-            # Several reference images must change the result, not only the first one.
-            differs = np.abs(genai - single_results[index]).mean() > 1.0
-        match = one_output and finite and not_constant and differs and mean_abs_diff < 2.0
-        all_match = all_match and match
-
-        oi_image.save(f"{out_dir}/i2i_{case}_{index}_optimum.png")
-        Image.fromarray(result.data[0]).save(f"{out_dir}/i2i_{case}_{index}_genai.png")
-        print(f"[{'MATCH' if match else 'MISMATCH'}] {case}: {prompt[:50]}")
-        print(f"  mean_abs_diff={mean_abs_diff:.3f} std={genai.std():.2f} differs_from_single={differs}")
-
-print(f"\nAll match: {all_match}")
+```bash
+python .github/skills/image-generation-model-enabler/scripts/compare_image2image.py \
+    --model-dir <model_dir> --out-dir .model_enabler/<model_type> \
+    2>&1 | tee .model_enabler/<model_type>/compare_image2image.log
 ```
 
-When `STRENGTH` is set, keep `STRENGTH * steps` at least 1, otherwise no denoising step runs and the output is just the reconstructed input. Also check visually that the single-image outputs follow the input image.
+Add `--multi-image` when Step 1 marked multiple input images as supported. Add `--no-strength` for pipelines whose `__call__` has no `strength` argument (edit-style pipelines such as `QwenImage21Pipeline`). Pass `--guidance-scale` if the model defaults of the two pipelines differ.
+
+When `strength` is used, keep `--strength` × `--steps` at least 1, otherwise no denoising step runs and the output is just the reconstructed input. Also check visually that the single-image outputs follow the input image.
 
 If output differs, locate the first divergent stage rather than judging only
 the final image. Compare, in order:
@@ -388,7 +253,7 @@ For multiple input images:
 ### Checkpoint
 
 - [ ] Build succeeds
-- [ ] `.model_enabler/<model_type>/test_image_to_image_compare.py` shows matching images for all prompts
+- [ ] `.model_enabler/<model_type>/compare_image2image.log` shows matching images for all prompts
 - [ ] When multiple input images are supported: the multi-image cases match, produce one image, and differ from the single-image result
 
 WWB (`--model-type image-to-image`) and llm_bench pass a single input image per sample, so they do not cover multiple input images. The comparison script and the repository test are the validation for that use case; state this in the final report.
@@ -399,10 +264,10 @@ WWB (`--model-type image-to-image`) and llm_bench pass a single input image per 
 
 Every newly enabled model must add repository tests for every selected mode:
 
-1. **Find the tiny-random model id**:
-   - First infer it from the optimum-intel model description, tests, or release notes when available.
-   - If it is not documented there, look it up directly on HuggingFace Hub.
-   - Matching the `optimum-intel-internal-testing/tiny-random-*` prefix, for example `optimum-intel-internal-testing/tiny-random-flux`.
+1. **Get a tiny model**:
+   - Reuse a tiny model of this architecture that a previous run already built in `.model_enabler/<model_type>/`.
+   - Otherwise build one with the [tiny-model-builder](../tiny-model-builder/SKILL.md) skill and save it to `.model_enabler/<model_type>/`. Do not upload it to the Hub.
+   - Run `compare_text2image.py` and `compare_image2image.py` on the exported tiny model for every selected mode.
 2. **Add the model to image generation Python tests**:
    - Register the tiny-random model in `IMAGE_GEN_MODELS` in `tests/python_tests/conftest.py`. If the Hub does not provide `pipeline_tag`, also add the export task to `IMAGE_GEN_MODEL_EXPORT_TASKS`.
    - Add the model ID constant and parametrize the tests in `tests/python_tests/test_image_generation.py` for `Text2ImagePipeline` and/or `Image2ImagePipeline`, matching the selected modes. Use small sizes and `num_inference_steps=2`.
@@ -412,12 +277,12 @@ Every newly enabled model must add repository tests for every selected mode:
    - Run the narrow pytest target for the added or modified tests from the activated virtual environment.
    - If the test cannot run locally, document the exact command, blocker, and expected CI coverage.
 
-Before adding a tiny-model ID to a test matrix, verify that it exists, is
-accessible without a developer's private cache, preserves the real
-architecture identity, and can execute every selected mode. Never add a
-guessed or not-yet-published Hub ID and then treat HTTP 401/403/404 as a
-passing test. If repository policy requires a hosted fixture and publication
-is unavailable, report a test-fixture blocker and leave enablement incomplete.
+The repository tests download models from the Hub, so the tiny model has to be
+published under `optimum-intel-internal-testing/` before CI can run them. The
+agent does not publish it: hand the local directory path to the user, run the
+added tests locally against that directory, and report the publication as a
+follow-up. Never treat HTTP 401/403/404 for a not-yet-published Hub ID as a
+passing test.
 
 Do not report successful enablement after GenAI source changes unless the test
 is added and its exact pytest result is recorded. If local execution is
@@ -432,8 +297,8 @@ command with every test deselected is not validation.
 Before declaring the model enabled:
 
 - [ ] `.model_analysis/<model_type>_analysis.md` exists with the `## GenAI Enablement Design` section listing the selected modes and multiple-input-image support
-- [ ] All test scripts for the selected modes, including the multi-image cases when supported, exist and pass in `.model_enabler/<model_type>/`
-- [ ] Tiny-random repository coverage is added under `tests/python_tests/` for every selected mode
+- [ ] Comparison logs for the selected modes, including the multi-image cases when supported, exist in `.model_enabler/<model_type>/` and show `All match: True`
+- [ ] Tiny model is built or reused in `.model_enabler/<model_type>/`, and repository coverage is added under `tests/python_tests/` for every selected mode
 - [ ] Narrow pytest command/result, or the exact local blocker, is recorded
 - [ ] `git diff --name-only` contains the intended source, test, and docs files only
 - [ ] No debug prints, scratch artifacts, local absolute paths, or unrelated edits remain
