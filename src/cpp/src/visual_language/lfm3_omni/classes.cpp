@@ -117,33 +117,15 @@ std::set<int64_t> read_suppressed_token_ids(const std::filesystem::path& config_
 }  // namespace
 
 InputsEmbedderLFM3Omni::InputsEmbedderLFM3Omni(const VLMConfig& vlm_config,
-                                               const std::filesystem::path& model_dir,
+                                               const VLMModelSource& source,
                                                const Tokenizer& tokenizer,
                                                const std::string& device,
                                                const ov::AnyMap device_config)
-    : InputsEmbedderLFM3VL(vlm_config, model_dir, tokenizer, device, device_config),
-      m_suppressed_token_ids(read_suppressed_token_ids(model_dir)) {
-    const auto audio_encoder_path = model_dir / "openvino_audio_encoder_model.xml";
-    if (std::filesystem::exists(audio_encoder_path)) {
-        m_audio_encoder = std::make_unique<AudioEncoderLFM3>(utils::singleton_core().read_model(audio_encoder_path),
-                                                             model_dir,
-                                                             device,
-                                                             device_config);
-    }
-}
-
-InputsEmbedderLFM3Omni::InputsEmbedderLFM3Omni(const VLMConfig& vlm_config,
-                                               const ModelsMap& models_map,
-                                               const Tokenizer& tokenizer,
-                                               const std::filesystem::path& config_dir_path,
-                                               const std::string& device,
-                                               const ov::AnyMap device_config)
-    : InputsEmbedderLFM3VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config),
-      m_suppressed_token_ids(read_suppressed_token_ids(config_dir_path)) {
-    if (models_map.count("audio_encoder")) {
-        const auto& [model, weights] = utils::get_model_weights_pair(models_map, "audio_encoder");
-        m_audio_encoder = std::make_unique<AudioEncoderLFM3>(utils::singleton_core().read_model(model, weights),
-                                                             config_dir_path,
+    : InputsEmbedderLFM3VL(vlm_config, source, tokenizer, device, device_config),
+      m_suppressed_token_ids(read_suppressed_token_ids(source.get_config_dir())) {
+    if (source.has_model("audio_encoder")) {
+        m_audio_encoder = std::make_unique<AudioEncoderLFM3>(source.read_model("audio_encoder"),
+                                                             source.get_config_dir(),
                                                              device,
                                                              device_config);
     }

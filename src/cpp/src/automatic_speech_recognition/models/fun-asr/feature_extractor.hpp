@@ -5,6 +5,7 @@
 
 #include <vector>
 
+#include "audio_processing/kaldi_fbank.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace ov::genai {
@@ -24,13 +25,27 @@ namespace ov::genai {
 class FunASRFeatureExtractor {
 public:
     // The original FunASR implementation hardcodes these preprocessing parameters.
-    static constexpr size_t sampling_rate = 16000;
-    static constexpr size_t frame_length = 400;
-    static constexpr size_t frame_shift = 160;
-    static constexpr size_t fft_size = 512;
-    static constexpr size_t mel_bins = 80;
+    static constexpr size_t sampling_rate = audio_processing::kaldi_fbank::SAMPLING_RATE;
+    static constexpr size_t frame_length = audio_processing::kaldi_fbank::FRAME_LENGTH;
+    static constexpr size_t frame_shift = audio_processing::kaldi_fbank::FRAME_SHIFT;
+    static constexpr size_t mel_bins = audio_processing::kaldi_fbank::MEL_BINS;
     static constexpr size_t lfr_window = 7;
     static constexpr size_t lfr_stride = 6;
+
+    /** Number of filter-bank frames for `samples` samples. Audio shorter than a frame yields one shortened frame. */
+    static constexpr size_t fbank_frames(size_t samples) {
+        return samples < frame_length ? 1 : 1 + (samples - frame_length) / frame_shift;
+    }
+
+    /** Number of frames in the features extract() returns for `samples` samples. Requires samples >= 2. */
+    static constexpr size_t output_frames(size_t samples) {
+        return (fbank_frames(samples) + lfr_stride - 1) / lfr_stride;
+    }
+
+    /** Largest number of samples for which output_frames() does not exceed `frames`. Requires frames >= 1. */
+    static constexpr size_t max_samples_for_frames(size_t frames) {
+        return (frames * lfr_stride - 1) * frame_shift + frame_length + frame_shift - 1;
+    }
 
     /**
      * @param dither Dither amplitude applied before DC-offset removal and pre-emphasis. Set to 0 to disable.
