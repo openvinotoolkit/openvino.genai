@@ -1254,70 +1254,16 @@ def test_vlm_pipeline_chat(
     for prompt, images in prompts_with_images:
         result_from_streamer = []
         history.append({"role": "user", "content": prompt})
+        messages_before = history.get_messages()
         res = ov_pipe.generate(
             history,
             images=images,
             generation_config=generation_config,
             streamer=streamer,
         )
+        assert history.get_messages() == messages_before, "ChatHistory messages should not be mutated after generate."
         assert res.texts[0] == "".join(result_from_streamer)
         history.append({"role": "assistant", "content": res.texts[0]})
-
-
-@parametrize_all_models
-@pytest.mark.transformers_dependent(
-    reason="minicpmv, internvl_chat, minicpmo is not supported by transformers>=v5; gemma3, llava-next, llava - CVS-186059"
-)
-def test_vlm_pipeline_start_chat_vs_chat_history(
-    ov_pipe_model: VlmModelInfo,
-    iteration_images: list[list[PIL.Image]],
-):
-    if ov_pipe_model.model_id in MODELS_WITHOUT_CHAT_TEMPLATE:
-        pytest.skip("Model has no chat template")
-    ov_pipe = ov_pipe_model.pipeline
-
-    generation_config = _setup_generation_config(ov_pipe, do_sample=False, prompt_lookup=ov_pipe_model.prompt_lookup)
-
-    prompts_with_images = [
-        (PROMPTS[0], iteration_images[0]),
-        *[(PROMPTS[1], image_set) for image_set in iteration_images[1:]],
-    ]
-
-    # Collect chat_history results
-    answers_chat_history = []
-    history = ChatHistory()
-    for prompt, images in prompts_with_images:
-        history.append({"role": "user", "content": prompt})
-        messages_before = history.get_messages()
-        res = ov_pipe.generate(
-            history,
-            images=images,
-            generation_config=generation_config,
-        )
-        messages_after = history.get_messages()
-        assert messages_before == messages_after, "ChatHistory messages should not be mutated after generate."
-        answer = res.texts[0]
-        history.append({"role": "assistant", "content": answer})
-        answers_chat_history.append(answer)
-
-    # Collect start_chat results
-    answers_start_chat = []
-    ov_pipe.start_chat()
-    for prompt, images in prompts_with_images:
-        res = ov_pipe.generate(
-            prompt,
-            images=images,
-            generation_config=generation_config,
-        )
-        answers_start_chat.append(res.texts[0])
-    ov_pipe.finish_chat()
-
-    for i, (answer_start_chat, answer_chat_history) in enumerate(zip(answers_start_chat, answers_chat_history)):
-        assert answer_start_chat == answer_chat_history, (
-            f"Answer {i} does not match!\n"
-            f"answer_start_chat: {answer_start_chat}\n"
-            f"answer_chat_history: {answer_chat_history}"
-        )
 
 
 @pytest.mark.skipif(
@@ -1440,11 +1386,6 @@ def test_vlm_pipeline_string_generate_after_chat_history(ov_pipe_model: VlmModel
     assert actual.texts == expected.texts
 
 
-def finish_chat(ov_pipe_model: VlmModelInfo):
-    # Clear chat state left by ChatHistory on the shared pipeline.
-    ov_pipe_model.pipeline.finish_chat()
-
-
 @parametrize_audio_models
 def test_vlm_pipeline_audio_chat_history(
     ov_pipe_model: VlmModelInfo,
@@ -1462,7 +1403,6 @@ def test_vlm_pipeline_audio_chat_history(
         generation_config=generation_config,
     )
     assert history.get_messages() == messages_before
-    finish_chat(ov_pipe_model)
 
 
 @parametrize_audio_models
@@ -1479,7 +1419,6 @@ def test_vlm_pipeline_implicit_audio_placement(
     explicit_result = ov_pipe.generate(prompt + "<|audio|>", audios=audios, generation_config=generation_config)
 
     assert implicit_result.texts == explicit_result.texts
-    finish_chat(ov_pipe_model)
 
 
 @parametrize_audio_models
@@ -1504,7 +1443,6 @@ def test_vlm_pipeline_audio_placeholder_count(
             audios=[synthetic_audio_tensor] * audio_count,
             do_sample=False,
         )
-    finish_chat(ov_pipe_model)
 
 
 @pytest.fixture(scope="module", params=[
@@ -1903,56 +1841,6 @@ def test_vlm_pipeline_chat_streamer_cancel_second_generate(
 
     assert results_with_cancel == run_reference()
     assert results_with_cancel == run_reference()
-
-
-@parametrize_one_model_backends
-def test_start_chat_clears_history(
-    ov_pipe_model: VlmModelInfo,
-    image_sequence: list[openvino.Tensor],
-):
-    ov_pipe = ov_pipe_model.pipeline
-    callback_questions = [
-        "Why is the Sun yellow?"
-    ]
-    generation_config = ov_pipe.get_generation_config()
-    generation_config.max_new_tokens = DEFAULT_MAX_NEW_TOKENS
-
-    ov_pipe.start_chat()
-    results_first_generate = ov_pipe.generate(
-        callback_questions[0], images=image_sequence, generation_config=generation_config
-    ).texts[0]
-
-    ov_pipe.start_chat()
-    results_second_generate = ov_pipe.generate(
-        callback_questions[0], images=image_sequence, generation_config=generation_config
-    ).texts[0]
-    ov_pipe.finish_chat()
-
-    assert results_first_generate == results_second_generate
-
-
-def test_start_chat_clears_history_cb_api(
-    ov_continuous_batching_pipe: ContinuousBatchingPipeline, image_sequence: list[openvino.Tensor]
-):
-    callback_questions = [
-        "Why is the Sun yellow?"
-    ]
-    generation_config = GenerationConfig(max_new_tokens=DEFAULT_MAX_NEW_TOKENS)
-
-    results_first_generate = ""
-    ov_continuous_batching_pipe.start_chat("You are helpful assistant.")
-    results_first_generate = ov_continuous_batching_pipe.generate(
-        [callback_questions[0]], images=[image_sequence], generation_config=[generation_config]
-    )[0].texts[0]
-
-    results_second_generate = ""
-    ov_continuous_batching_pipe.start_chat("You are helpful assistant.")
-    results_second_generate += ov_continuous_batching_pipe.generate(
-        [callback_questions[0]], images=[image_sequence], generation_config=[generation_config]
-    )[0].texts[0]
-    ov_continuous_batching_pipe.finish_chat()
-
-    assert results_first_generate == results_second_generate
 
 
 @pytest.mark.transformers_dependent(
@@ -3003,7 +2891,6 @@ def test_vlm_pipeline_audio_match_optimum(
     synthetic_audio_tensor: openvino.Tensor,
 ):
     run_compare_genai_optimum(ov_pipe_model, None, None, np.array(synthetic_audio_tensor.data, copy=True))
-    finish_chat(ov_pipe_model)
 
 
 # CDPruner Tests
@@ -3059,60 +2946,23 @@ def test_cdpruner_functionality(ov_pipe_model: VlmModelInfo, cat_tensor: openvin
 
 
 @parametrize_cdpruner_models
-def test_cdpruner_chat_mode(ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor, car_tensor: openvino.Tensor):
-    """Test CDPruner in chat mode.
+def test_cdpruner_chat_history_api(
+    ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor, car_tensor: openvino.Tensor
+):
+    """Test CDPruner with ChatHistory API to verify pruned content is used in subsequent turns.
     Verifies that pruning reduces the first vision turn's input token count compared to the
     unpruned baseline, and that a text-only follow-up turn works with pruning enabled."""
     ov_pipe = ov_pipe_model.pipeline
 
-    # Baseline: run the first turn with pruning disabled in a separate chat context to get
-    # the unpruned input token count for comparison.
     baseline_config = _setup_generation_config(ov_pipe, max_new_tokens=20, do_sample=False)
     baseline_config.pruning_ratio = 0
-    ov_pipe.start_chat("You are a helpful assistant.")
-    try:
-        baseline_result = ov_pipe.generate(
-            "What is in this image?", images=[cat_tensor], generation_config=baseline_config
-        )
-    finally:
-        ov_pipe.finish_chat()
-    assert baseline_result.perf_metrics is not None, "Baseline performance metrics should be available"
+    baseline_result = ov_pipe.generate(
+        ChatHistory([{"role": "user", "content": "Describe this image"}]),
+        images=[cat_tensor],
+        generation_config=baseline_config,
+    )
     baseline_input_tokens = baseline_result.perf_metrics.get_num_input_tokens()
 
-    generation_config = _setup_generation_config(ov_pipe, max_new_tokens=20, do_sample=False)
-    generation_config.pruning_ratio = 25
-
-    ov_pipe.start_chat("You are a helpful assistant.")
-    try:
-        # First turn with image
-        result1 = ov_pipe.generate("What is in this image?", images=[cat_tensor], generation_config=generation_config)
-        assert result1.texts[0].strip() != "", "First turn result should not be empty"
-
-        # Second turn with different image
-        result2 = ov_pipe.generate("Now describe this one.", images=[car_tensor], generation_config=generation_config)
-        assert result2.texts[0].strip() != "", "Second turn result should not be empty"
-
-        # Third turn is text-only (no image) to verify CDPruner handles text-only turns after
-        # prior vision turns without corrupting the chat history.
-        result3 = ov_pipe.generate("What did you see in total?", generation_config=generation_config)
-        assert result3.texts[0].strip() != "", "Third turn result should not be empty"
-    finally:
-        ov_pipe.finish_chat()
-
-    # Verify pruning was actually applied on the first vision turn.
-    assert result1.perf_metrics is not None, "Performance metrics should be available for turn 1"
-    assert result1.perf_metrics.get_num_input_tokens() < baseline_input_tokens, (
-        "CDPruner chat turn 1 should process fewer input tokens than the unpruned baseline, "
-        f"got {result1.perf_metrics.get_num_input_tokens()} vs {baseline_input_tokens}"
-    )
-
-
-@parametrize_cdpruner_models
-def test_cdpruner_chat_history_api(
-    ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor, car_tensor: openvino.Tensor
-):
-    """Test CDPruner with ChatHistory API to verify pruned content is used in subsequent turns."""
-    ov_pipe = ov_pipe_model.pipeline
     generation_config = _setup_generation_config(ov_pipe, max_new_tokens=20, do_sample=False)
 
     # Enable pruning
@@ -3141,9 +2991,10 @@ def test_cdpruner_chat_history_api(
 
     # Verify all generations succeeded with pruning enabled
     assert len(history) == 6, "Should have 3 user messages and 3 assistant messages"
-
-    # Reset pipeline state so subsequent tests start with a clean cache.
-    ov_pipe.finish_chat()
+    assert result1.perf_metrics.get_num_input_tokens() < baseline_input_tokens, (
+        "CDPruner chat turn 1 should process fewer input tokens than the unpruned baseline, "
+        f"got {result1.perf_metrics.get_num_input_tokens()} vs {baseline_input_tokens}"
+    )
 
 
 @parametrize_cdpruner_models
@@ -3262,64 +3113,6 @@ def ov_continuous_batching_pipe_qwen2vl() -> ContinuousBatchingPipeline:
     return ContinuousBatchingPipeline(model_path, SchedulerConfig(), "CPU")
 
 
-def test_cdpruner_continuous_batching_chat_mode(
-    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
-    cat_tensor: openvino.Tensor,
-    car_tensor: openvino.Tensor,
-):
-    """Test CDPruner with continuous batching pipeline using String API in multi-turn chat mode.
-    Verifies the pipeline produces non-empty output for all turns and does not crash.
-    Chat history integrity is confirmed by the text-only turn 3 receiving a response.
-    Verifies that pruning reduces input token count compared to the unpruned baseline."""
-    # Baseline: run single-turn with pruning_ratio=0 inside the same chat context to get
-    # an unpruned token count that is comparable to the pruned run (same system message overhead).
-    baseline_config = GenerationConfig()
-    baseline_config.max_new_tokens = 10
-    baseline_config.do_sample = False
-    baseline_config.pruning_ratio = 0
-    ov_continuous_batching_pipe_qwen2vl.start_chat("You are a helpful assistant.")
-    try:
-        baseline_result = ov_continuous_batching_pipe_qwen2vl.generate(
-            ["What is in this image?"], images=[[cat_tensor]], generation_config=[baseline_config]
-        )[0]
-    finally:
-        ov_continuous_batching_pipe_qwen2vl.finish_chat()
-    assert baseline_result.perf_metrics is not None, "Baseline performance metrics should be available"
-    baseline_input_tokens = baseline_result.perf_metrics.get_num_input_tokens()
-
-    generation_config = GenerationConfig()
-    generation_config.max_new_tokens = 10
-    generation_config.do_sample = False
-    generation_config.pruning_ratio = 30
-
-    ov_continuous_batching_pipe_qwen2vl.start_chat("You are a helpful assistant.")
-    try:
-        result1_obj = ov_continuous_batching_pipe_qwen2vl.generate(
-            ["What is in this image?"], images=[[cat_tensor]], generation_config=[generation_config]
-        )[0]
-        result1 = result1_obj.texts[0]
-        result2 = ov_continuous_batching_pipe_qwen2vl.generate(
-            ["Now describe this one."], images=[[car_tensor]], generation_config=[generation_config]
-        )[0].texts[0]
-        result3 = ov_continuous_batching_pipe_qwen2vl.generate(
-            ["What did you see in total?"], generation_config=[generation_config]
-        )[0].m_generation_ids[0]
-    finally:
-        ov_continuous_batching_pipe_qwen2vl.finish_chat()
-
-    assert len(result1) > 0, "CDPruner chat turn 1 should produce non-empty output"
-    assert len(result2) > 0, "CDPruner chat turn 2 should produce non-empty output"
-    assert len(result3) > 0, (
-        "CDPruner chat turn 3 (text-only) should produce non-empty output, verifying chat history is maintained"
-    )
-    # Verify pruning was actually applied on the first vision turn
-    assert result1_obj.perf_metrics is not None, "Performance metrics should be available for turn 1"
-    assert result1_obj.perf_metrics.get_num_input_tokens() < baseline_input_tokens, (
-        "CDPruner chat turn 1 should process fewer input tokens than the unpruned baseline, "
-        f"got {result1_obj.perf_metrics.get_num_input_tokens()} vs {baseline_input_tokens}"
-    )
-
-
 def test_cdpruner_continuous_batching_chat_history(
     ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
     cat_tensor: openvino.Tensor,
@@ -3341,9 +3134,6 @@ def test_cdpruner_continuous_batching_chat_history(
     )[0]
     assert baseline_result.perf_metrics is not None, "Baseline performance metrics should be available"
     baseline_input_tokens = baseline_result.perf_metrics.get_num_input_tokens()
-
-    # Reset pipeline state after baseline so pruned run starts with clean cache.
-    ov_continuous_batching_pipe_qwen2vl.finish_chat()
 
     generation_config = GenerationConfig()
     generation_config.max_new_tokens = 10
@@ -3370,9 +3160,6 @@ def test_cdpruner_continuous_batching_chat_history(
         0
     ].m_generation_ids[0]
     history.append({"role": "assistant", "content": result3})
-
-    # Reset pipeline state so subsequent tests start with a clean cache.
-    ov_continuous_batching_pipe_qwen2vl.finish_chat()
 
     assert len(result1) > 0, "CDPruner chat turn 1 should produce non-empty output"
     assert len(result2) > 0, "CDPruner chat turn 2 should produce non-empty output"
@@ -4153,21 +3940,18 @@ def test_qwen3_omni_audio_rejected_on_audio_token_id_mismatch(tmp_path: Path) ->
 
 @pytest.fixture(scope="module")
 def gemma3_chat_pipeline():
-    pipeline = VLMPipeline(
+    return VLMPipeline(
         _get_ov_model("optimum-intel-internal-testing/tiny-random-gemma3"), "CPU", ATTENTION_BACKEND="SDPA"
     )
-    yield pipeline
-    pipeline.finish_chat()
 
 
-@pytest.mark.parametrize("interrupt_with", ["history", "string", "start_chat"])
+@pytest.mark.parametrize("interrupt_with", ["history", "string"])
 @pytest.mark.parametrize("cancel_replay", [False, True])
 @pytest.mark.transformers_lower_v5(
     reason="CVS-186059: Gemma3 export fails with an eltwise shape mismatch with Transformers 5.0"
 )
 def test_vlm_sdpa_history_replay_after_interruption(gemma3_chat_pipeline, interrupt_with, cancel_replay):
     pipeline = gemma3_chat_pipeline
-    pipeline.finish_chat()
     image = openvino.Tensor(np.random.default_rng(0).integers(0, 256, (1, 48, 64, 3), dtype=np.uint8))
     config = GenerationConfig(max_new_tokens=16 if cancel_replay else 2, do_sample=False, ignore_eos=True)
     history = ChatHistory([{"role": "user", "content": "Describe the image."}])
@@ -4178,8 +3962,6 @@ def test_vlm_sdpa_history_replay_after_interruption(gemma3_chat_pipeline, interr
     if interrupt_with == "history":
         pipeline.generate(ChatHistory([{"role": "user", "content": "Hello"}]), generation_config=config)
     else:
-        if interrupt_with == "start_chat":
-            pipeline.start_chat()
         pipeline.generate("Hello", generation_config=config)
     if cancel_replay:
         chunks = []
@@ -4196,11 +3978,10 @@ def test_vlm_sdpa_history_replay_after_interruption(gemma3_chat_pipeline, interr
     assert actual.perf_metrics.get_num_input_tokens() == expected.perf_metrics.get_num_input_tokens()
 
 
-@pytest.mark.parametrize("chat_api", ["start_chat", "ChatHistory"])
 @pytest.mark.transformers_lower_v5(
     reason="CVS-186059: Gemma3 export fails with an eltwise shape mismatch with Transformers 5.0"
 )
-def test_gemma3_pa_chat_does_not_duplicate_bos(chat_api):
+def test_gemma3_pa_chat_does_not_duplicate_bos():
     model_dir = _get_ov_model("optimum-intel-internal-testing/tiny-random-gemma3")
     prompt = "Hello"
     tokenizer = Tokenizer(model_dir)
@@ -4214,13 +3995,6 @@ def test_gemma3_pa_chat_does_not_duplicate_bos(chat_api):
     for backend in ["SDPA", "PA"]:
         pipeline = VLMPipeline(model_dir, "CPU", ATTENTION_BACKEND=backend)
         config = GenerationConfig(max_new_tokens=2, do_sample=False, ignore_eos=True)
-        if chat_api == "start_chat":
-            pipeline.start_chat()
-            try:
-                result = pipeline.generate(prompt, generation_config=config)
-            finally:
-                pipeline.finish_chat()
-        else:
-            result = pipeline.generate(ChatHistory([{"role": "user", "content": prompt}]), generation_config=config)
+        result = pipeline.generate(ChatHistory([{"role": "user", "content": prompt}]), generation_config=config)
         input_counts.append(result.perf_metrics.get_num_input_tokens())
     assert input_counts == [len(expected_ids), len(expected_ids)]
