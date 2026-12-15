@@ -594,7 +594,13 @@ public:
 
         if (input_ids.get_element_type() == ov::element::i64) {
             m_prompt_ids.resize(prompt_len);
-            std::copy_n(input_ids.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
+            if (input_ids.is_continuous()) {
+                std::copy_n(input_ids.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
+            } else {
+                ov::Tensor packed(ov::element::i64, input_ids.get_shape());
+                input_ids.copy_to(packed);
+                std::copy_n(packed.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
+            }
             m_sequence_group_type = SequenceGroupType::TOKENS;
         } else if (input_ids.get_element_type() == ov::element::f32) {
             hidden_size = input_ids.get_shape()[2];
@@ -607,7 +613,13 @@ public:
                 const ov::Tensor& tokens = prompt_ids.value();
                 OPENVINO_ASSERT(tokens.get_element_type() == ov::element::i64);
                 m_prompt_ids.resize(tokens.get_size());
-                std::copy_n(tokens.data<const int64_t>(), tokens.get_size(), m_prompt_ids.begin());
+                if (tokens.is_continuous()) {
+                    std::copy_n(tokens.data<const int64_t>(), tokens.get_size(), m_prompt_ids.begin());
+                } else {
+                    ov::Tensor packed_tokens(ov::element::i64, tokens.get_shape());
+                    tokens.copy_to(packed_tokens);
+                    std::copy_n(packed_tokens.data<const int64_t>(), packed_tokens.get_size(), m_prompt_ids.begin());
+                }
             }
 
             if (lm_extra_inputs.has_value()) {

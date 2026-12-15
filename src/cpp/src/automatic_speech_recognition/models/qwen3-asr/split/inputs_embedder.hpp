@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "audio_encoder.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
@@ -14,7 +16,8 @@ public:
                            const VLMModelSource& source,
                            const Tokenizer& tokenizer,
                            const std::string& device,
-                           const ov::AnyMap& properties);
+                           const ov::AnyMap& properties,
+                           InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     std::vector<EncodedAudio> encode_audios(const std::vector<ov::Tensor>& audios) override;
     std::vector<EncodedImage> encode_images(const std::vector<ov::Tensor>& images) override;
@@ -51,20 +54,13 @@ public:
     void start_chat(const std::string& system_message) override;
 
 private:
-    InputsEmbedderQwen3ASR(const VLMConfig& config,
-                           const Tokenizer& tokenizer,
-                           EmbeddingsModel::Ptr embedding,
-                           const std::shared_ptr<ov::Model>& audio_model,
-                           const std::filesystem::path& config_dir,
-                           const std::string& device,
-                           const ov::AnyMap& properties);
-
     void merge_audio_embeddings(ov::Tensor& inputs_embeds,
                                 const ov::Tensor& input_ids,
                                 const std::vector<EncodedAudio>& audios,
                                 const std::vector<size_t>& audios_sequence) const;
 
-    AudioEncoderQwen3ASR m_audio_encoder;
+    std::unique_ptr<AudioEncoderQwen3ASR> m_audio_encoder;
+    bool m_is_text_only_mode = false;
 };
 
 }  // namespace ov::genai

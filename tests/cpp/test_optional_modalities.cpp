@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/llm_pipeline.hpp"
 #include "pipeline_test_utils.hpp"
 #include "visual_language/inputs_embedder.hpp"
@@ -149,4 +150,128 @@ TEST(OptionalModalitiesTest, LLMPipelineRunsOnDecomposedVLMDirectoryWithoutVisio
     const auto result = pipe.generate(std::vector<std::string>{"a b"}, cfg);
     ASSERT_EQ(result.texts.size(), 1u);
     EXPECT_FALSE(result.texts[0].empty());
+}
+
+TEST(OptionalModalitiesTest, Qwen3AsrSkipsAudioEncoderWhenAudioModalityNotRequested) {
+    ScopedTempDir dir;
+    dir.write_file("config.json",
+                   std::string("{\n"
+                               "  \"model_type\": \"qwen3_asr\",\n"
+                               "  \"thinker_config\": {\"text_config\": {\"hidden_size\": ") +
+                       std::to_string(kHiddenSize) +
+                       "}}\n"
+                       "}\n");
+    // Deliberately omit preprocessor_config.json and pass a corrupt audio_encoder entry when AUDIO is disabled.
+    const std::pair<std::string, ov::Tensor> corrupt_pair{"<not-valid-ir/>", ov::Tensor(ov::element::u8, {0})};
+    const ModelsMap map_with_corrupt_audio = {
+        {"text_embeddings", serialize_model(make_text_embeddings_model())},
+        {"audio_encoder", corrupt_pair},
+    };
+    const ModelsMap map_without_audio = {{"text_embeddings", serialize_model(make_text_embeddings_model())}};
+    const auto tokenizer = make_test_tokenizer();
+    const ov::Tensor dummy_audio(ov::element::f32, {160});
+
+    for (const auto& [flags, expected_err] : {
+             std::pair{ModalityFlags{}, "The pipeline was created for text input only, so the audio encoder is not loaded"},
+             std::pair{ModalityFlags{ModalityFlag::VISION},
+                       "The pipeline was created without audio modality support, so the audio encoder is not loaded"},
+         }) {
+        InputsEmbedder emb_corrupt(map_with_corrupt_audio, tokenizer, dir.path(), "CPU", ov::AnyMap{}, flags);
+        InputsEmbedder emb_missing(map_without_audio, tokenizer, dir.path(), "CPU", ov::AnyMap{}, flags);
+        VLMPerfMetrics metrics;
+        EXPECT_EQ(emb_corrupt.get_inputs_embeds(make_prompt_ids({1, 8, 9}), metrics).get_shape(),
+                  (ov::Shape{1, 3, kHiddenSize}));
+        EXPECT_EQ(emb_missing.get_inputs_embeds(make_prompt_ids({1, 8, 9}), metrics).get_shape(),
+                  (ov::Shape{1, 3, kHiddenSize}));
+        EXPECT_TRUE(emb_missing.encode_audios({}).empty());
+        expect_throw_contains([&]() { (void)emb_missing.encode_audios({dummy_audio}); }, expected_err);
+    }
+
+    // Requesting AUDIO still fails eagerly at construction when audio_encoder is missing or invalid.
+    EXPECT_THROW(InputsEmbedder(map_without_audio, tokenizer, dir.path(), "CPU", ov::AnyMap{}, ModalityFlag::AUDIO),
+                 ov::Exception);
+}
+
+TEST(OptionalModalitiesTest, LlmAndCbPipelinesPackStridedBatchAndTokenIdTensors) {
+    const auto tokenizer = make_test_tokenizer();
+    const auto sched = make_tiny_scheduler_config();
+
+    GenerationConfig cfg;
+    cfg.max_new_tokens = 3;
+    cfg.do_sample = false;
+    cfg.ignore_eos = true;
+
+    // Contiguous reference batch: row 0 = {8, 9, 8}, row 1 = {9, 8, 9}
+    ov::Tensor ref_batch(ov::element::i64, {2, 3});
+    const int64_t ref_vals[6] = {8, 9, 8, 9, 8, 9};
+    std::copy_n(ref_vals, 6, ref_batch.data<int64_t>());
+
+    // Non-contiguous strided 2D i32 and i64 batches with both row padding and element stride 2:
+    std::vector<int32_t> raw_batch_i32 = {
+        8, 77, 9, 77, 8, 77, 55, 55,  // row 0 (stride 8 elements)
+        9, 77, 8, 77, 9, 77, 55, 55,  // row 1
+    };
+    std::vector<int64_t> raw_batch_i64(raw_batch_i32.begin(), raw_batch_i32.end());
+    const ov::Tensor strided_batch_i32(ov::element::i32,
+                                       ov::Shape{2, 3},
+                                       raw_batch_i32.data(),
+                                       ov::Strides{8 * sizeof(int32_t), 2 * sizeof(int32_t)});
+    const ov::Tensor strided_batch_i64(ov::element::i64,
+                                       ov::Shape{2, 3},
+                                       raw_batch_i64.data(),
+                                       ov::Strides{8 * sizeof(int64_t), 2 * sizeof(int64_t)});
+    ASSERT_FALSE(strided_batch_i32.is_continuous());
+    ASSERT_FALSE(strided_batch_i64.is_continuous());
+
+    // Non-contiguous strided 1D i32 and [1, 3] i64 single-sequence tensors for {8, 9, 8}:
+    const ov::Tensor strided_1d_i32(
+        ov::element::i32, ov::Shape{3}, raw_batch_i32.data(), ov::Strides{2 * sizeof(int32_t)});
+    const ov::Tensor strided_2d_b1_i64(ov::element::i64,
+                                       ov::Shape{1, 3},
+                                       raw_batch_i64.data(),
+                                       ov::Strides{8 * sizeof(int64_t), 2 * sizeof(int64_t)});
+    ASSERT_FALSE(strided_1d_i32.is_continuous());
+    ASSERT_FALSE(strided_2d_b1_i64.is_continuous());
+
+    // Non-contiguous TokenizedInputs with mask selecting active positions {8, 9, 8} and {9, 8}:
+    std::vector<int64_t> raw_masks = {
+        1, 0, 1, 0, 1, 0, 9, 9,
+        1, 0, 1, 0, 0, 0, 9, 9,
+    };
+    const ov::Tensor strided_mask(ov::element::i64,
+                                  ov::Shape{2, 3},
+                                  raw_masks.data(),
+                                  ov::Strides{8 * sizeof(int64_t), 2 * sizeof(int64_t)});
+    ASSERT_FALSE(strided_mask.is_continuous());
+    ov::Tensor contig_mask(ov::element::i64, {2, 3});
+    const int64_t contig_mask_vals[6] = {1, 1, 1, 1, 1, 0};
+    std::copy_n(contig_mask_vals, 6, contig_mask.data<int64_t>());
+
+    // 1. Token-ID LLMPipeline + ContinuousBatchingPipeline
+    auto [token_xml, token_weights] = serialize_model(make_stateful_sdpa_language_model(false));
+    LLMPipeline token_llm(
+        token_xml, token_weights, tokenizer, "CPU", ov::AnyMap{ov::genai::scheduler_config(sched)}, cfg);
+    const auto expected_tokens = token_llm.generate(ref_batch, cfg).tokens;
+    EXPECT_EQ(token_llm.generate(strided_batch_i32, cfg).tokens, expected_tokens);
+    EXPECT_EQ(token_llm.generate(strided_batch_i64, cfg).tokens, expected_tokens);
+    EXPECT_EQ(token_llm.generate(strided_1d_i32, cfg).tokens, (std::vector<std::vector<int64_t>>{expected_tokens[0]}));
+    EXPECT_EQ(token_llm.generate(strided_2d_b1_i64, cfg).tokens,
+              (std::vector<std::vector<int64_t>>{expected_tokens[0]}));
+    EXPECT_EQ(token_llm.generate(TokenizedInputs{strided_batch_i64, strided_mask}, cfg).tokens,
+              token_llm.generate(TokenizedInputs{ref_batch, contig_mask}, cfg).tokens);
+
+    ContinuousBatchingPipeline token_cb(token_xml, token_weights, tokenizer, sched, "CPU", {}, cfg);
+    EXPECT_EQ(token_cb.generate({strided_2d_b1_i64}, {cfg})[0].m_generation_ids[0], expected_tokens[0]);
+
+    // 2. Embeddings (VLM) LLMPipeline
+    ScopedTempDir vlm_dir;
+    write_vlm_configs(vlm_dir, "llava");
+    save_model_to_dir(make_stateful_sdpa_language_model(true), vlm_dir.path(), "openvino_language_model");
+    save_model_to_dir(make_text_embeddings_model(), vlm_dir.path(), "openvino_text_embeddings_model");
+    LLMPipeline vlm_llm(vlm_dir.path(), tokenizer, "CPU", ov::AnyMap{ov::genai::scheduler_config(sched)});
+    const auto expected_vlm_tokens = vlm_llm.generate(ref_batch, cfg).tokens;
+    EXPECT_EQ(vlm_llm.generate(strided_batch_i32, cfg).tokens, expected_vlm_tokens);
+    EXPECT_EQ(vlm_llm.generate(strided_batch_i64, cfg).tokens, expected_vlm_tokens);
+    EXPECT_EQ(vlm_llm.generate(strided_1d_i32, cfg).tokens,
+              (std::vector<std::vector<int64_t>>{expected_vlm_tokens[0]}));
 }

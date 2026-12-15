@@ -250,27 +250,46 @@ public:
         // Get the current timestamp in order to evaluate total generate duration.
         auto start_time =  std::chrono::steady_clock::now();
 
+        auto ensure_contiguous = [](const ov::Tensor& tensor) {
+            if (tensor.is_continuous()) {
+                return tensor;
+            }
+            ov::Tensor packed(tensor.get_element_type(), tensor.get_shape());
+            tensor.copy_to(packed);
+            return packed;
+        };
+
         std::vector<ov::Tensor> input_ids = std::visit(overloaded{
-            [](const ov::Tensor& inp) {
+            [&ensure_contiguous](const ov::Tensor& inp) {
                 const auto& shape = inp.get_shape();
+                if (shape.size() == 3 && shape[0] == 1 && inp.get_element_type() == ov::element::f32) {
+                    return std::vector{ensure_contiguous(inp)};
+                }
                 if (shape.size() == 1 || (shape.size() == 2 && shape[0] == 1)) {
-                    return std::vector{inp};
+                    return std::vector{InputsEmbedder::normalize_token_ids(inp)};
                 }
                 OPENVINO_ASSERT(shape.size() == 2,
                                 "Token ID input tensor must be 1D [seq_len] or 2D [batch, seq_len], got ",
                                 shape);
+                const auto elem_type = inp.get_element_type();
+                OPENVINO_ASSERT(elem_type == ov::element::i64 || elem_type == ov::element::i32,
+                                "Token ID input tensor must have element type i64 or i32, got ",
+                                elem_type);
                 const size_t batch_size = shape[0];
                 const size_t max_len = shape[1];
+                OPENVINO_ASSERT(batch_size > 0 && max_len > 0, "Prompt length cannot be 0");
+
+                const ov::Tensor packed = ensure_contiguous(inp);
                 std::vector<ov::Tensor> input_ids;
                 input_ids.reserve(batch_size);
-                if (inp.get_element_type() == ov::element::i64) {
-                    const int64_t* const source = inp.data<const int64_t>();
+                if (elem_type == ov::element::i64) {
+                    const int64_t* const source = packed.data<const int64_t>();
                     for (size_t batch_id = 0; batch_id < batch_size; ++batch_id) {
                         input_ids.emplace_back(ov::element::i64, ov::Shape{1, max_len});
                         std::copy_n(source + batch_id * max_len, max_len, input_ids.back().data<int64_t>());
                     }
-                } else if (inp.get_element_type() == ov::element::i32) {
-                    const int32_t* const source = inp.data<const int32_t>();
+                } else {
+                    const int32_t* const source = packed.data<const int32_t>();
                     for (size_t batch_id = 0; batch_id < batch_size; ++batch_id) {
                         input_ids.emplace_back(ov::element::i64, ov::Shape{1, max_len});
                         int64_t* destination = input_ids.back().data<int64_t>();
@@ -278,20 +297,19 @@ public:
                             destination[idx] = static_cast<int64_t>(source[batch_id * max_len + idx]);
                         }
                     }
-                } else {
-                    OPENVINO_THROW("Token ID input tensor must have element type i64 or i32, got ",
-                                   inp.get_element_type());
                 }
                 return input_ids;
             },
-            [](const TokenizedInputs& inp) {
-                size_t batch_size = inp.input_ids.get_shape().at(0);
+            [&ensure_contiguous](const TokenizedInputs& inp) {
+                const ov::Tensor packed_ids = ensure_contiguous(inp.input_ids);
+                const ov::Tensor packed_mask = ensure_contiguous(inp.attention_mask);
+                size_t batch_size = packed_ids.get_shape().at(0);
                 std::vector<ov::Tensor> input_ids;
                 input_ids.reserve(batch_size);
-                size_t max_len = inp.input_ids.get_shape().at(1);
+                size_t max_len = packed_ids.get_shape().at(1);
                 OPENVINO_SUPPRESS_DEPRECATED_START
-                const int64_t* const source = inp.input_ids.data<const int64_t>();
-                const int64_t* const attention_mask = inp.attention_mask.data<const int64_t>();
+                const int64_t* const source = packed_ids.data<const int64_t>();
+                const int64_t* const attention_mask = packed_mask.data<const int64_t>();
                 OPENVINO_SUPPRESS_DEPRECATED_END
                 for (size_t batch_id = 0; batch_id < batch_size; ++batch_id) {
                     input_ids.emplace_back(ov::element::i64, ov::Shape{1, max_len});

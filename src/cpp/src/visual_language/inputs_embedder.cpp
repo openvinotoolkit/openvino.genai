@@ -443,7 +443,8 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
     } else if (vlm_config.model_type == VLMModelType::QWEN3_OMNI) {
         m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_ASR) {
-        m_impl = std::make_shared<InputsEmbedderQwen3ASR>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3ASR>(
+            vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::GEMMA3) {
         m_impl = std::make_shared<InputsEmbedderGemma3>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::GEMMA3N) {
