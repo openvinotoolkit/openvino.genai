@@ -145,6 +145,28 @@ TEST(DraftModelTransformsTest, AttachDraftTokenEmbeddingsAndLmHeadCloneByValue) 
     auto draft_logits_only = make_inputs_embeds_draft_model();
     attach_draft_lm_head(draft_logits_only, target, /*keep_hidden_state=*/false);
     EXPECT_EQ(draft_logits_only->get_results().size(), 1u);
+
+    // Post-PagedAttention draft models have rank-2 inputs_embeds ({total_tokens, hidden_size});
+    // attach_draft_token_embeddings must emit rank-1 input_ids ({total_tokens}) so Gather preserves rank 2.
+    namespace op = ov::opset13;
+    auto post_pa_embeds =
+        std::make_shared<op::Parameter>(ov::element::f32, ov::PartialShape{-1, static_cast<int64_t>(kHiddenSize)});
+    post_pa_embeds->set_friendly_name("inputs_embeds");
+    post_pa_embeds->output(0).set_names({"inputs_embeds"});
+    auto post_pa_hidden =
+        std::make_shared<op::Parameter>(ov::element::f32, ov::PartialShape{-1, static_cast<int64_t>(kHiddenSize)});
+    post_pa_hidden->set_friendly_name("hidden_states");
+    post_pa_hidden->output(0).set_names({"hidden_states"});
+    auto post_pa_out = std::make_shared<op::Result>(std::make_shared<op::Add>(post_pa_embeds, post_pa_hidden));
+    post_pa_out->output(0).set_names({"last_hidden_state"});
+    auto post_pa_draft = std::make_shared<ov::Model>(ov::ResultVector{post_pa_out},
+                                                     ov::ParameterVector{post_pa_embeds, post_pa_hidden});
+
+    EXPECT_EQ(attach_draft_token_embeddings(post_pa_draft, DraftEmbeddingSource::from_target_model(target)),
+              ModelInputType::TOKENS);
+    EXPECT_EQ(post_pa_draft->input("input_ids").get_partial_shape(), (ov::PartialShape{-1}));
+    EXPECT_EQ(post_pa_draft->output("last_hidden_state").get_partial_shape(),
+              (ov::PartialShape{-1, static_cast<int64_t>(kHiddenSize)}));
 }
 
 TEST(DraftModelTransformsTest, BuildTreeKvCompactorProducesValidReorderModel) {
@@ -266,4 +288,39 @@ TEST(InputFrontendTest, TokenAndEmbeddingsFrontendsProduceSelfContainedPreparedP
         PromptPrepareConfig{.capture_prompt_ids = true, .need_text_only_embeds = false});
     EXPECT_FALSE(static_cast<bool>(emb_prepared_plain.text_only_embeds));
     ASSERT_TRUE(emb_prepared_plain.position_ids.has_value());
+
+    // Strided (non-contiguous) 1D and 2D i64/i32 token tensors must be packed before reading token IDs.
+    std::vector<int64_t> interleaved_i64 = {1, 99, 8, 99, 9, 99, 10, 99};
+    std::vector<int32_t> interleaved_i32 = {1, 77, 8, 77, 9, 77, 10, 77};
+    const ov::Tensor strided_2d_i64(ov::element::i64,
+                                    ov::Shape{1, 4},
+                                    interleaved_i64.data(),
+                                    ov::Strides{8 * sizeof(int64_t), 2 * sizeof(int64_t)});
+    const ov::Tensor strided_1d_i32(
+        ov::element::i32, ov::Shape{4}, interleaved_i32.data(), ov::Strides{2 * sizeof(int32_t)});
+    ASSERT_FALSE(strided_2d_i64.is_continuous());
+    ASSERT_FALSE(strided_1d_i32.is_continuous());
+
+    for (const ov::Tensor& strided_ids : {strided_2d_i64, strided_1d_i32}) {
+        const ov::Tensor normalized = InputsEmbedder::normalize_token_ids(strided_ids);
+        EXPECT_TRUE(normalized.is_continuous());
+        EXPECT_EQ(normalized.get_shape(), (ov::Shape{1, 4}));
+        const std::vector<int64_t> got_ids(normalized.data<const int64_t>(), normalized.data<const int64_t>() + 4);
+        EXPECT_EQ(got_ids, (std::vector<int64_t>{1, 8, 9, 10}));
+
+        PreparedPrompt strided_prepared = emb_frontend.prepare_token_ids(
+            strided_ids, cfg, metrics, PromptPrepareConfig{.capture_prompt_ids = true});
+        ASSERT_TRUE(strided_prepared.prompt_ids.has_value());
+        EXPECT_TRUE(strided_prepared.prompt_ids->is_continuous());
+        const std::vector<int64_t> captured_ids(strided_prepared.prompt_ids->data<const int64_t>(),
+                                                strided_prepared.prompt_ids->data<const int64_t>() + 4);
+        EXPECT_EQ(captured_ids, (std::vector<int64_t>{1, 8, 9, 10}));
+
+        ASSERT_EQ(strided_prepared.inputs.get_size(), emb_prepared.inputs.get_size());
+        const float* expected_embeds = emb_prepared.inputs.data<const float>();
+        const float* actual_embeds = strided_prepared.inputs.data<const float>();
+        for (size_t i = 0; i < emb_prepared.inputs.get_size(); ++i) {
+            EXPECT_FLOAT_EQ(actual_embeds[i], expected_embeds[i]);
+        }
+    }
 }

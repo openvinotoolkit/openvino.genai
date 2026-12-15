@@ -748,3 +748,37 @@ def test_mtp_token_frontend_parity_with_vlm_and_prefix_caching():
     mtp_cfg = GenerationConfig(max_new_tokens=16, do_sample=False, ignore_eos=True, num_assistant_tokens=3)
     for _ in range(2):
         assert _step_until_done(mtp_pc_cb, long_prompt, mtp_cfg) == expected_ids
+
+
+def test_eagle3_inputs_embeds_draft_on_token_target_dflash_nested_threads_and_vlm_sdpa():
+    """Covers inputs_embeds-native EAGLE3 draft on token target, nested sampler_num_threads on DFlash, and VLM SDPA."""
+    token_target_dir, _ = _models(TOKEN_IDS, "eagle3")
+    _, embeds_eagle_draft_dir = _vlm_eagle3_exports()
+    eagle_cfg = _generation_config("eagle3", apply_chat_template=True)
+    plain_cfg = _generation_config("plain", apply_chat_template=True)
+
+    eagle_llm = LLMPipeline(
+        token_target_dir,
+        "CPU",
+        scheduler_config=SchedulerConfig(),
+        draft_model=draft_model(embeds_eagle_draft_dir, "CPU", hidden_layers_list=[2, 5, 7], **PARITY_PROPERTIES),
+        **PARITY_PROPERTIES,
+    )
+    plain_llm = LLMPipeline(token_target_dir, "CPU", scheduler_config=SchedulerConfig(), **PARITY_PROPERTIES)
+    eagle_res = eagle_llm.generate([PROMPT], eagle_cfg)
+    assert eagle_res.texts == plain_llm.generate([PROMPT], plain_cfg).texts
+    assert eagle_res.extended_perf_metrics.get_num_draft_tokens() > 0
+
+    dflash_main, dflash_draft = _models(TOKEN_IDS, "dflash")
+    dflash_llm = _create(
+        "llm",
+        dflash_main,
+        "dflash",
+        dflash_draft,
+        extra_props={"MODEL_PROPERTIES": {"language_model": {"sampler_num_threads": 2}}},
+    )
+    assert dflash_llm.generate([PROMPT], _generation_config("dflash", apply_chat_template=True)).texts[0]
+
+    vlm_dir, _ = _models(EMBEDDINGS, "plain")
+    vlm_sdpa = VLMPipeline(vlm_dir, "CPU", ATTENTION_BACKEND="SDPA")
+    assert vlm_sdpa.generate(PROMPT, generation_config=GenerationConfig(max_new_tokens=4, do_sample=False)).texts[0]

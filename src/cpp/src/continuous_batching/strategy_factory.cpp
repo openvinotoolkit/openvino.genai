@@ -289,6 +289,12 @@ StrategyConfig ContinuousBatchingStrategyFactory::resolve_strategy(GenAIProperti
 StrategyConfig ContinuousBatchingStrategyFactory::extract_config(ov::AnyMap& properties,
                                                                  const std::filesystem::path& main_model_dir) {
     GenAIProperties genai_properties = ModelResolver::extract_genai_properties(properties);
+    OPENVINO_ASSERT(genai_properties.attention_backend == PA_BACKEND,
+                    "ContinuousBatchingPipeline supports only the '",
+                    PA_BACKEND,
+                    "' attention backend, got '",
+                    genai_properties.attention_backend,
+                    "'.");
     return resolve_strategy(genai_properties, main_model_dir);
 }
 
@@ -314,6 +320,12 @@ std::shared_ptr<ContinuousBatchingPipeline::IContinuousBatchingPipeline>
 ContinuousBatchingStrategyFactory::create_from_resolved(ResolvedModel& resolved,
                                                         const SchedulerConfig& scheduler_config,
                                                         InputsEmbedder::ModalityFlags requested_modalities) {
+    OPENVINO_ASSERT(resolved.genai_properties.attention_backend == PA_BACKEND,
+                    "ContinuousBatchingPipeline supports only the '",
+                    PA_BACKEND,
+                    "' attention backend, got '",
+                    resolved.genai_properties.attention_backend,
+                    "'.");
     const StrategyConfig strategy_config = resolve_strategy(resolved.genai_properties, resolved.config_dir);
     // Validate strategy/input-type compatibility BEFORE Phase 2 compiles InputsEmbedder sub-models.
     validate_model_input_type(strategy_config.strategy, resolved.model_input_type);

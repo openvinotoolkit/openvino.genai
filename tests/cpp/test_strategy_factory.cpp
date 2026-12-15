@@ -333,3 +333,69 @@ TEST(StrategyFactoryTest, ModelResolverTwoPhaseResolutionOwnsModelsMapAndValidat
         [&]() { ov::genai::ContinuousBatchingStrategyFactory::create_from_resolved(bad_resolved, scheduler_cfg); },
         "Speculative decoding is not supported for models with embeddings");
 }
+
+TEST(StrategyFactoryTest, ContinuousBatchingRejectsSdpaBackendAndStripsNestedSamplerThreads) {
+    const auto tokenizer = make_test_tokenizer();
+    const auto scheduler_cfg = make_tiny_scheduler_config();
+    const auto gen_cfg = make_greedy_config(3);
+
+    auto [xml_str, weights] = serialize_model(make_stateful_sdpa_language_model(false));
+    expect_throw_contains(
+        [&]() {
+            (void)ov::genai::ContinuousBatchingPipeline(
+                xml_str,
+                weights,
+                tokenizer,
+                scheduler_cfg,
+                "CPU",
+                {{"ATTENTION_BACKEND", std::string("SDPA")}},
+                gen_cfg);
+        },
+        "ContinuousBatchingPipeline supports only the 'PA' attention backend");
+
+    const ov::genai::ModelsMap token_map = {{"language", {xml_str, weights}}};
+    auto sdpa_resolved = ov::genai::ModelResolver::resolve_models_map(
+        token_map, tokenizer, {}, "CPU", {{"ATTENTION_BACKEND", std::string("SDPA")}}, gen_cfg);
+    expect_throw_contains(
+        [&]() { ov::genai::ContinuousBatchingStrategyFactory::create_from_resolved(sdpa_resolved, scheduler_cfg); },
+        "ContinuousBatchingPipeline supports only the 'PA' attention backend");
+
+    ov::AnyMap dp_map_props = {
+        {"sampler_num_threads", size_t{1}},
+        {ov::device::properties.name(),
+         ov::AnyMap{{"CPU", ov::AnyMap{{"sampler_num_threads", size_t{3}}, {"NUM_STREAMS", 1}}}}},
+    };
+    const auto extracted_dp_map = ov::genai::ModelResolver::extract_genai_properties(dp_map_props, "CPU");
+    EXPECT_EQ(extracted_dp_map.sampler_num_threads, std::optional<size_t>{3u});
+    const auto cpu_dp = dp_map_props.at(ov::device::properties.name()).as<ov::AnyMap>().at("CPU").as<ov::AnyMap>();
+    EXPECT_EQ(cpu_dp.count("sampler_num_threads"), 0u);
+    EXPECT_EQ(cpu_dp.count("NUM_STREAMS"), 1u);
+
+    ov::AnyMap all_layers_props = {
+        {"sampler_num_threads", size_t{1}},
+        ov::device::properties("CPU", ov::AnyMap{{"sampler_num_threads", size_t{2}}, {"NUM_STREAMS", 1}}),
+        {"MODEL_PROPERTIES", ov::AnyMap{{"language_model", ov::AnyMap{{"sampler_num_threads", size_t{4}}}}}},
+    };
+    const auto extracted_all = ov::genai::ModelResolver::extract_genai_properties(all_layers_props, "CPU");
+    EXPECT_EQ(extracted_all.sampler_num_threads, std::optional<size_t>{4u});
+    EXPECT_EQ(all_layers_props.at("DEVICE_PROPERTIES_CPU").as<ov::AnyMap>().count("sampler_num_threads"), 0u);
+    EXPECT_EQ(all_layers_props.count("MODEL_PROPERTIES"), 0u);
+
+    ScopedTempDir config_dir;
+    write_vlm_configs(config_dir);
+    const ov::genai::ModelsMap vlm_map = {
+        {"language", serialize_model(make_stateful_sdpa_language_model(true))},
+        {"text_embeddings", serialize_model(make_text_embeddings_model())},
+        {"vision_embeddings", serialize_model(make_vision_embeddings_model())},
+    };
+    const ov::AnyMap nested_sampler_props = {
+        {ov::device::properties.name(), ov::AnyMap{{"CPU", ov::AnyMap{{"sampler_num_threads", size_t{1}}}}}},
+        ov::device::properties("CPU", ov::AnyMap{{"sampler_num_threads", size_t{2}}}),
+        {"MODEL_PROPERTIES", ov::AnyMap{{"language_model", ov::AnyMap{{"sampler_num_threads", size_t{3}}}}}},
+    };
+    ov::genai::ContinuousBatchingPipeline vlm_cb(
+        vlm_map, tokenizer, scheduler_cfg, "CPU", config_dir.path(), nested_sampler_props, gen_cfg);
+    const auto out = vlm_cb.generate({make_prompt_ids({8, 9, 8})}, {gen_cfg});
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].m_generation_ids[0].size(), 3u);
+}

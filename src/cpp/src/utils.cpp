@@ -508,6 +508,73 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
     return result;
 }
 
+void strip_sampler_num_threads(ov::AnyMap& properties,
+                               const std::string& device,
+                               std::optional<size_t>& sampler_num_threads) {
+    auto pop_sampler_threads = [&](ov::AnyMap& map) {
+        if (auto it = map.find("sampler_num_threads"); it != map.end()) {
+            sampler_num_threads = it->second.as<size_t>();
+            map.erase(it);
+            return true;
+        }
+        return false;
+    };
+
+    pop_sampler_threads(properties);
+
+    if (!device.empty()) {
+        if (auto dp_it = properties.find(ov::device::properties.name()); dp_it != properties.end()) {
+            auto dp_map = dp_it->second.as<ov::AnyMap>();
+            if (auto dev_it = dp_map.find(device); dev_it != dp_map.end()) {
+                auto dev_props = dev_it->second.as<ov::AnyMap>();
+                if (pop_sampler_threads(dev_props)) {
+                    if (dev_props.empty()) {
+                        dp_map.erase(dev_it);
+                    } else {
+                        dev_it->second = std::move(dev_props);
+                    }
+                    if (dp_map.empty()) {
+                        properties.erase(dp_it);
+                    } else {
+                        dp_it->second = std::move(dp_map);
+                    }
+                }
+            }
+        }
+
+        const std::string keyed_device_prop = std::string(ov::device::properties.name()) + "_" + device;
+        if (auto keyed_it = properties.find(keyed_device_prop); keyed_it != properties.end()) {
+            auto dev_props = keyed_it->second.as<ov::AnyMap>();
+            if (pop_sampler_threads(dev_props)) {
+                if (dev_props.empty()) {
+                    properties.erase(keyed_it);
+                } else {
+                    keyed_it->second = std::move(dev_props);
+                }
+            }
+        }
+    }
+
+    if (auto mp_it = properties.find(PER_MODEL_PROPERTIES); mp_it != properties.end()) {
+        auto model_map = mp_it->second.as<ov::AnyMap>();
+        if (auto lm_it = model_map.find("language_model"); lm_it != model_map.end()) {
+            auto lm_props = lm_it->second.as<ov::AnyMap>();
+            if (pop_sampler_threads(lm_props)) {
+                if (lm_props.empty()) {
+                    model_map.erase(lm_it);
+                } else {
+                    lm_it->second = std::move(lm_props);
+                }
+                if (model_map.empty()) {
+                    properties.erase(mp_it);
+                } else {
+                    mp_it->second = std::move(model_map);
+                }
+            }
+        }
+    }
+}
+
 std::pair<ov::AnyMap, bool> extract_gguf_properties(const ov::AnyMap& external_properties) {
     bool enable_save_ov_model = false;
     ov::AnyMap properties = external_properties;

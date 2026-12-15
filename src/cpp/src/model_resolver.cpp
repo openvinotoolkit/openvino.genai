@@ -70,10 +70,7 @@ GenAIProperties ModelResolver::extract_genai_properties(ov::AnyMap& properties, 
         properties.erase(sched_it);
     }
 
-    if (auto sampler_it = properties.find("sampler_num_threads"); sampler_it != properties.end()) {
-        genai_props.sampler_num_threads = sampler_it->second.as<size_t>();
-        properties.erase(sampler_it);
-    }
+    utils::strip_sampler_num_threads(properties, device, genai_props.sampler_num_threads);
     les::extract_from_properties(properties, genai_props.les_predictor);
 
     for (const StrategyRequirements& req : STRATEGY_REQUIREMENTS) {
@@ -92,11 +89,8 @@ GenAIProperties ModelResolver::extract_genai_properties(ov::AnyMap& properties, 
 
     if (properties.find(utils::DRAFT_MODEL_ARG_NAME) != properties.end()) {
         ModelDesc draft = extract_draft_model_from_config(properties);
-        if (auto draft_threads = draft.properties.find("sampler_num_threads");
-            draft_threads != draft.properties.end()) {
-            draft.cb_properties.sampler_num_threads = draft_threads->second.as<size_t>();
-            draft.properties.erase(draft_threads);
-        }
+        const std::string draft_device = draft.device.empty() ? device : draft.device;
+        utils::strip_sampler_num_threads(draft.properties, draft_device, draft.cb_properties.sampler_num_threads);
         les::extract_from_properties(draft.properties, draft.cb_properties.les_predictor);
         if (draft.model) {
             genai_props.draft = std::move(draft);

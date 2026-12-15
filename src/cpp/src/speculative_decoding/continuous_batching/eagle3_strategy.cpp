@@ -35,10 +35,15 @@ KVUpdateWrapper::KVUpdateWrapper(const ov::genai::ModelDesc& kv_model_desc) {
 ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::genai::ModelDesc& main_model_desc,
                                                                  const ov::genai::ModelDesc& draft_model_desc,
                                                                  const std::vector<int32_t>& hidden_layers) {
-    // Enable query-to-query bias for Eagle3 main model only
-    ov::genai::ModelDesc main_model_desc_with_qq_bias = main_model_desc;
-    main_model_desc_with_qq_bias.properties["query_to_query_bias"] = true;
-    auto scheduler_configs = init_speculative_models(main_model_desc_with_qq_bias, draft_model_desc);
+    auto main_model = main_model_desc.model;
+    auto draft_model = draft_model_desc.model;
+    OPENVINO_ASSERT(main_model && draft_model);
+
+    // main and draft model use same tokenizer, but could differ in configurations
+    // for example, llama3 draft model has different eos_token_id in config.json
+    const Tokenizer& main_model_tokenizer = main_model_desc.tokenizer;
+    const Tokenizer& draft_model_tokenizer = draft_model_desc.tokenizer;
+    m_tokenizer = main_model_tokenizer;
 
     if (main_model_desc.inputs_embedder) {
         m_inputs_embedder = main_model_desc.inputs_embedder;
@@ -46,9 +51,14 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
         m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
     }
 
-    auto main_model = main_model_desc.model;
-    auto draft_model = draft_model_desc.model;
-    OPENVINO_ASSERT(main_model && draft_model);
+    // Attach or reconcile draft token embeddings BEFORE SDPAToPagedAttention flattens sequence inputs.
+    utils::draft::attach_draft_token_embeddings(draft_model,
+                                                ensure_frontend()->get_draft_embedding_source(main_model));
+
+    // Enable query-to-query bias for Eagle3 main model only
+    ov::genai::ModelDesc main_model_desc_with_qq_bias = main_model_desc;
+    main_model_desc_with_qq_bias.properties["query_to_query_bias"] = true;
+    auto scheduler_configs = init_speculative_models(main_model_desc_with_qq_bias, draft_model_desc);
 
     auto main_device = main_model_desc.device;
     std::string draft_device = draft_model_desc.device.empty() ? main_model_desc.device : draft_model_desc.device;
@@ -56,14 +66,7 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
     ov::AnyMap draft_properties =
         draft_model_desc.properties.empty() ? main_model_desc.properties : draft_model_desc.properties;
 
-    // main and draft model use same tokenizer, but could differ in configurations
-    // for example, llama3 draft model has different eos_token_id in config.json
-    const Tokenizer& main_model_tokenizer = main_model_desc.tokenizer;
-    const Tokenizer& draft_model_tokenizer = draft_model_desc.tokenizer;
-    m_tokenizer = main_model_tokenizer;
     // Apply composable draft graph primitives for EAGLE3
-    utils::draft::attach_draft_token_embeddings(draft_model,
-                                                    ensure_frontend()->get_draft_embedding_source(main_model));
     utils::eagle3::transform_hidden_state(main_model, hidden_layers);
     // move the FC layer from draft model to main model
     utils::eagle3::move_fc_from_draft_to_main(draft_model, main_model);

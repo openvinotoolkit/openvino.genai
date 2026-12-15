@@ -192,7 +192,8 @@ private:
         const std::shared_ptr<ov::Model>& language_model,
         const std::filesystem::path& models_dir,
         const std::string& device,
-        const ov::AnyMap& properties
+        const ov::AnyMap& properties,
+        const std::optional<Tokenizer>& tokenizer = std::nullopt
     ) {
         m_is_npu = device.find("NPU") != std::string::npos;
 
@@ -231,7 +232,9 @@ private:
         if (!device_properties.empty()) {
             properties_copy[ov::device::properties.name()] = device_properties;
         }
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy);
+        m_inputs_embedder = tokenizer.has_value()
+                                ? std::make_shared<InputsEmbedder>(models_dir, *tokenizer, embedder_device, properties_copy)
+                                : std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy);
 
         if (m_generation_config.adapters) {
             m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
@@ -384,18 +387,16 @@ public:
     VLMPipelineImpl(
         const std::shared_ptr<ov::Model>& language_model,
         const std::filesystem::path& models_dir,
+        const Tokenizer& tokenizer,
         const std::string& device,
-        const ov::AnyMap& properties
+        const ov::AnyMap& properties,
+        const GenerationConfig& generation_config
     ) :
-        m_generation_config{
-            utils::from_config_json_if_exists<GenerationConfig>(
-                models_dir, "generation_config.json"
-            )
-        },
+        m_generation_config{generation_config},
         m_vlm_config{
             utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json")
         } {
-        initialize_from_model_and_dir(language_model, models_dir, device, properties);
+        initialize_from_model_and_dir(language_model, models_dir, device, properties, tokenizer);
     }
 
     VLMPipelineImpl(
@@ -1304,8 +1305,12 @@ VLMPipeline::VLMPipeline(
             return std::make_shared<VLMContinuousBatchingAdapter>(resolved, sched);
         },
         [&]() -> std::shared_ptr<VLMBackend> {
-            return std::make_shared<VLMPipelineImpl>(
-                resolved.language_model, models_dir, device, resolved.submodel_properties);
+            return std::make_shared<VLMPipelineImpl>(resolved.language_model,
+                                                     models_dir,
+                                                     resolved.tokenizer,
+                                                     device,
+                                                     resolved.submodel_properties,
+                                                     resolved.generation_config);
         });
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());

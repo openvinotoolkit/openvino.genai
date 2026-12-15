@@ -187,8 +187,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(
     normalized_config.validate();
 
     // Resolve per-role MODEL_PROPERTIES overlay for the language model and
-    // strip the GenAI-only MODEL_PROPERTIES meta key before reaching the OV plugin.
-    const auto language_model_properties = utils::get_model_properties(properties, "language_model", device);
+    // strip GenAI-only keys before reaching the OV plugin.
+    ov::AnyMap cleaned_properties = properties;
+    std::optional<size_t> sampler_threads = cb_properties.sampler_num_threads;
+    utils::strip_sampler_num_threads(cleaned_properties, device, sampler_threads);
+    const auto language_model_properties = utils::get_model_properties(cleaned_properties, "language_model", device);
 
     // apply LoRA
     auto filtered_properties = extract_adapters_from_properties(language_model_properties, &m_generation_config.adapters);
@@ -204,7 +207,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(
     if (les_predictor) {
         les::add_plugin_properties(filtered_properties, device, model, *les_predictor);
     }
-    size_t sampler_num_threads = cb_properties.sampler_num_threads.value_or(std::thread::hardware_concurrency());
+    size_t sampler_num_threads = sampler_threads.value_or(std::thread::hardware_concurrency());
 
     ov::CompiledModel compiled_model = utils::singleton_core().compile_model(model, device, *filtered_properties);
     std::vector<std::string> execution_devices = compiled_model.get_property(ov::execution_devices);

@@ -620,20 +620,31 @@ ov::Tensor InputsEmbedder::normalize_token_ids(const ov::Tensor& input_ids) {
     OPENVINO_ASSERT(seq_len > 0, "Prompt length cannot be 0");
 
     const auto elem_type = input_ids.get_element_type();
-    if (elem_type == ov::element::i64 && shape.size() == 2) {
+    OPENVINO_ASSERT(elem_type == ov::element::i64 || elem_type == ov::element::i32,
+                    "Token ID input tensor must have element type i64 or i32, got ",
+                    elem_type);
+    if (elem_type == ov::element::i64 && shape.size() == 2 && input_ids.is_continuous()) {
         return input_ids;
     }
+
+    ov::Tensor src_tensor = input_ids;
+    if (!input_ids.is_continuous()) {
+        src_tensor = ov::Tensor(elem_type, shape);
+        input_ids.copy_to(src_tensor);
+        if (elem_type == ov::element::i64 && shape.size() == 2) {
+            return src_tensor;
+        }
+    }
+
     ov::Tensor normalized(ov::element::i64, ov::Shape{1, seq_len});
     int64_t* dst = normalized.data<int64_t>();
     if (elem_type == ov::element::i64) {
-        std::copy_n(input_ids.data<const int64_t>(), seq_len, dst);
-    } else if (elem_type == ov::element::i32) {
-        const int32_t* src = input_ids.data<const int32_t>();
+        std::copy_n(src_tensor.data<const int64_t>(), seq_len, dst);
+    } else {
+        const int32_t* src = src_tensor.data<const int32_t>();
         for (size_t i = 0; i < seq_len; ++i) {
             dst[i] = static_cast<int64_t>(src[i]);
         }
-    } else {
-        OPENVINO_THROW("Token ID input tensor must have element type i64 or i32, got ", elem_type);
     }
     return normalized;
 }

@@ -423,7 +423,14 @@ ModelInputType attach_draft_token_embeddings(const std::shared_ptr<ov::Model>& d
         auto original_consumers = get_live_consumers(draft_model, inputs_embeds_param->output(0));
         OPENVINO_ASSERT(!original_consumers.empty(), "Draft inputs_embeds input has no live consumers.");
 
-        auto input_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        const auto embeds_rank = inputs_embeds_param->get_partial_shape().rank();
+        OPENVINO_ASSERT(embeds_rank.is_dynamic() || embeds_rank.get_length() == 2 || embeds_rank.get_length() == 3,
+                        "Draft inputs_embeds input must have rank 2 (post-PA) or rank 3 (pre-PA), got shape ",
+                        inputs_embeds_param->get_partial_shape());
+        const ov::PartialShape input_ids_shape =
+            (embeds_rank.is_static() && embeds_rank.get_length() == 2) ? ov::PartialShape{-1}
+                                                                       : ov::PartialShape{-1, -1};
+        auto input_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, input_ids_shape);
         input_ids->set_friendly_name("input_ids");
         input_ids->output(0).set_names({"input_ids"});
 

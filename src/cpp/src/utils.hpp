@@ -205,6 +205,10 @@ extern const std::string FORWARDED_ADAPTERS_PROPERTY;
 ///         untouched so callers may continue using the meta keys.
 ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string& model_role, const std::string& device = "");
 
+void strip_sampler_num_threads(ov::AnyMap& properties,
+                               const std::string& device,
+                               std::optional<size_t>& sampler_num_threads);
+
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);
 
 std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
