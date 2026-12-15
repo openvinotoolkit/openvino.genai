@@ -97,7 +97,8 @@ public:
         m_timestamp = timestamp;
     }
 
-    std::chrono::time_point<std::chrono::steady_clock> get_timestamp() {
+    /// @return When the block last entered the prefix cache, see BlockAllocator::stamp_release().
+    std::chrono::time_point<std::chrono::steady_clock> get_timestamp() const {
         return m_timestamp;
     }
 };
@@ -155,8 +156,6 @@ class OverwritableBlocksHashStore {
         }
         BlocksPerLayer blocks_for_all_layers = it->second;
         for (auto& block_ptr : blocks_for_all_layers) {
-
-            block_ptr->set_timestamp(std::chrono::steady_clock::now());
             block_ptr->increment();
         }
         m_blocks.erase(it);
@@ -164,16 +163,27 @@ class OverwritableBlocksHashStore {
     }
 
     /**
-     * Pops the least recently used blocks from the store to be used and overwritten by another sequence.
+     * @return Whether the store overwrites @p lhs before @p rhs: the blocks that entered the store earlier go first.
+     * BlockManager::free_sequence() sets the order in which one sequence's blocks enter the store.
+     */
+    static bool is_evicted_before(const BlocksPerLayer& lhs, const BlocksPerLayer& rhs) {
+        return lhs.front()->get_timestamp() < rhs.front()->get_timestamp();
+    }
+
+    /**
+     * Pops the least recently released blocks from the store to be used and overwritten by another sequence.
      * Returned blocks will have reference counters equal to 1.
-     * @return A vector of KV cache blocks (one for each decoder layer) that has least recently been added to the store
-     * based on the timestamp.
+     * @return A vector of KV cache blocks (one for each decoder layer) that is first in the eviction order,
+     * see is_evicted_before().
      */
     BlocksPerLayer get_lru_block_to_overwrite() {
         if (m_blocks.empty()) {
             return {};
         }
-        auto hash_and_blocks_for_all_layers = std::min_element(std::begin(m_blocks), std::end(m_blocks), [](const auto& lhs, const auto& rhs) -> bool { return lhs.second[0]->get_timestamp() < rhs.second[0]->get_timestamp(); });
+        auto hash_and_blocks_for_all_layers =
+            std::min_element(std::begin(m_blocks), std::end(m_blocks), [](const auto& lhs, const auto& rhs) {
+                return is_evicted_before(lhs.second, rhs.second);
+            });
         auto blocks_for_all_layers = hash_and_blocks_for_all_layers->second;
         for (auto& block_ptr : blocks_for_all_layers) {
             block_ptr->increment();
@@ -233,6 +243,20 @@ class BlockAllocator {
     size_t m_num_layers;
     bool m_enable_prefix_caching;
     ov::genai::OverwritableBlocksHashStore m_overwriteable_blocks;
+    std::chrono::time_point<std::chrono::steady_clock> m_last_release_time{};
+
+    /// Records that @p blocks enter the prefix cache now. Release times strictly increase, so blocks released in one
+    /// step keep their release order even if the clock doesn't advance between them.
+    void stamp_release(const BlocksPerLayer& blocks) noexcept {
+        auto now = std::chrono::steady_clock::now();
+        if (now <= m_last_release_time) {
+            now = m_last_release_time + std::chrono::steady_clock::duration(1);
+        }
+        m_last_release_time = now;
+        for (const auto& block : blocks) {
+            block->set_timestamp(now);
+        }
+    }
 public:
     struct UncachedBlockAllocation {
         BlocksPerLayer blocks;
@@ -270,6 +294,7 @@ public:
             return;
         }
         if (!prepared.cached_node.empty()) {
+            stamp_release(allocation.blocks);
             m_overwriteable_blocks.m_blocks.merge(prepared.cached_node);
             return;
         }
@@ -460,7 +485,7 @@ public:
             }
             std::partial_sort(candidates.begin(), candidates.begin() + eviction_count, candidates.end(),
                               [](const StoreIterator& left, const StoreIterator& right) {
-                                  return left->second.front()->get_timestamp() < right->second.front()->get_timestamp();
+                                  return OverwritableBlocksHashStore::is_evicted_before(left->second, right->second);
                               });
         }
         std::vector<UncachedBlockAllocation> allocations(num_blocks);
@@ -676,6 +701,7 @@ public:
                             }
                         }
                     }
+                    stamp_release(blocks_for_all_layers);
                     m_overwriteable_blocks.add(blocks_for_all_layers);
                 } else {
                     // This set of blocks to be freed corresponds to blocks from different time steps, and thus not eligible for caching
@@ -763,10 +789,8 @@ public:
             }
 
             // update block with new hash
-            const auto timestamp = std::chrono::steady_clock::now();
             for (auto& block : result.blocks) {
                 block->set_hash(hash);
-                block->set_timestamp(timestamp);
             }
             cached_blocks[hash] = result.blocks;
             return result;
@@ -819,7 +843,6 @@ public:
         m_overwriteable_blocks.m_blocks.erase(hash);
         for (const auto& block : blocks) {
             block->increment();
-            block->set_timestamp(std::chrono::steady_clock::now());
         }
     }
 
@@ -2197,7 +2220,8 @@ public:
     }
 
     /**
-     * @brief Frees all blocks for a given sequence.
+     * @brief Frees all blocks for a given sequence. With prefix caching, the blocks enter the prefix cache in the
+     * order get_release_position() gives, which is the order in which the cache overwrites them.
      * @param seq_id Identifier of the sequence to free.
      */
     void free_sequence(size_t seq_id) {
@@ -2236,8 +2260,8 @@ public:
                             restored->second[position].cached_node.begin()->first == registered->first;
             }
             if (unchanged) {
-                for (auto& release : restored->second) {
-                    m_allocator.release_prepared_block(release);
+                for (size_t i = 0; i < num_allocated_blocks; ++i) {
+                    m_allocator.release_prepared_block(restored->second[get_release_position(i, num_allocated_blocks)]);
                 }
                 m_prefix_restore_releases.erase(restored);
                 m_block_table.erase(seq_id);
@@ -2248,10 +2272,11 @@ public:
             m_prefix_restore_releases.erase(restored);
         }
         for (size_t i = 0; i < num_allocated_blocks; i++) {
+            const size_t position = get_release_position(i, num_allocated_blocks);
             BlocksPerLayer blocks_to_free;
             blocks_to_free.reserve(effective_num_layers);
             for (size_t layer_idx = 0; layer_idx < effective_num_layers; layer_idx++) {
-               blocks_to_free.push_back(block_table[layer_idx][i]);
+               blocks_to_free.push_back(block_table[layer_idx][position]);
             }
             free_cached_blocks(blocks_to_free);
         }
@@ -2809,11 +2834,8 @@ private:
             auto blocks = m_allocator.get_cached_block(sequence->get_hash(content_len, m_block_size),
                                                        m_prefix_hash_to_cached_blocks);
             OPENVINO_ASSERT(!blocks.empty(), "Prefix restore plan became unavailable for token position ", content_len);
-            const auto timestamp = std::chrono::steady_clock::now();
             for (size_t layer_idx = 0; layer_idx < block_table.size(); layer_idx++) {
-                auto& block = blocks[layer_idx];
-                block->set_timestamp(timestamp);
-                block_table[layer_idx].push_back(block);
+                block_table[layer_idx].push_back(blocks[layer_idx]);
             }
         }
 
@@ -3284,6 +3306,17 @@ private:
 
     void free_cached_blocks(const BlocksPerLayer& blocks_for_all_layers) {
         m_allocator.free(blocks_for_all_layers, m_prefix_hash_to_cached_blocks);
+    }
+
+    /**
+     * @return Position in the block table of the @p i-th block that free_sequence() releases.
+     * A KV block can be restored only while all blocks before it are cached, so KV blocks are released last block
+     * first and the prefix cache overwrites the end of a chain before its start. A linear-attention checkpoint
+     * (m_restore_latest_prefix_block_only) restores on its own and the latest one restores the most tokens, so
+     * checkpoints are released first block first and the earlier, superseded ones are overwritten first.
+     */
+    size_t get_release_position(size_t i, size_t num_blocks) const {
+        return m_enable_prefix_caching && !m_restore_latest_prefix_block_only ? num_blocks - 1 - i : i;
     }
 
     BlocksPerLayer allocate_cached_block(uint64_t hash, size_t content_length) {
