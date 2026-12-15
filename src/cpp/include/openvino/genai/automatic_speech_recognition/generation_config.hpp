@@ -54,6 +54,9 @@ public:
     // Each pair represents (layer_index, head_index).
     std::vector<std::pair<size_t, size_t>> alignment_heads;
 
+    // If `true`, reports Whisper's average token log-probability for each processing window.
+    bool return_avg_logprob = false;
+
     /*
      * Initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing
      * window. Can be used to steer the model to use particular spellings or styles.
@@ -119,6 +122,7 @@ static constexpr ov::Property<std::map<std::string, int64_t>> lang_to_id{"lang_t
 static constexpr ov::Property<bool> is_multilingual{"is_multilingual"};
 static constexpr ov::Property<size_t> max_initial_timestamp_index{"max_initial_timestamp_index"};
 static constexpr ov::Property<bool> word_timestamps{"word_timestamps"};
+static constexpr ov::Property<bool> return_avg_logprob{"return_avg_logprob"};
 static constexpr ov::Property<std::vector<std::pair<size_t, size_t>>> alignment_heads{"alignment_heads"};
 static constexpr ov::Property<std::string> initial_prompt{"initial_prompt"};
 static constexpr ov::Property<std::string> hotwords{"hotwords"};

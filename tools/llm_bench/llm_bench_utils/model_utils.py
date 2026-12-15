@@ -31,8 +31,15 @@ KNOWN_PRECISIONS = [
 
 
 def get_param_from_file(args, input_key):
+    """Read the input data from args or from the --prompt_file(s).
+
+    A third value is returned too: for each entry of the data list the prompt file
+    it was read from (None when it comes from the command line). Media paths in a prompt file are
+    relative to that file, so they must be resolved against it, not against the first prompt file.
+    """
     is_json_data = False
     data_list = []
+    sources = []
     if args['prompt_file'] is None:
         if not isinstance(input_key, (list, tuple)):
             if args[input_key] is None:
@@ -117,11 +124,23 @@ def get_param_from_file(args, input_key):
                         for line in f:
                             data = json.loads(line)
                             data_list.append(data)
+                            sources.append(input_prompt)
                 else:
                     raise RuntimeError(f'== The prompt file:{input_prompt} does not exist ==')
             else:
                 raise RuntimeError(f'== The prompt file:{input_prompt} should be ended with .jsonl ==')
-    return data_list, is_json_data
+    return data_list, is_json_data, sources or [None] * len(data_list)
+
+
+def with_prompt_files(items, sources):
+    """Pair parsed prompt entries with the prompt file each was read from.
+
+    The parse_*_json_data helpers return one entry per prompt file line, in order, so *items*
+    and *sources* (get_param_from_file's third value) match one to one.
+    """
+    if len(items) != len(sources):
+        raise RuntimeError(f"== {len(items)} parsed prompts for {len(sources)} prompt file lines ==")
+    return zip(items, sources)
 
 
 def read_wav(filepath, sampling_rate):

@@ -1227,6 +1227,10 @@ std::function<std::string(const std::string&)> gguf_chat_template_patcher(
     if (const auto* pre = get_if_exist<std::string>(tokenizer_config, "pre"); pre && *pre == "qwen35") {
         return utils::patch_chat_template_undefined_tests;
     }
+    // Gemma4 templates split string literals across lines; reuse the Gemma4 VLM patch.
+    if (const auto* model = get_if_exist<std::string>(tokenizer_config, "model"); model && *model == "gemma4") {
+        return utils::patch_chat_template_multiline_strings;
+    }
     return {};
 }
 

@@ -352,6 +352,10 @@ python benchmark.py -m models/whisper-base/ --media ./how_are_you_doing_today.wa
 # Qwen3-Omni speech recognition
 python benchmark.py -m models/qwen3-omni/ --media ./how_are_you_doing_today.wav -p "Transcribe this audio." -n 2 --model-type speech-recognition
 
+# Gemma 4 speech recognition (requires transformers>=5.5; use transformers==5.10.0 for google/gemma-4-12B-it)
+optimum-cli export openvino --model google/gemma-4-E4B-it --task image-text-to-text models/gemma-4-E4B-it
+python benchmark.py -m models/gemma-4-E4B-it/ --media ./how_are_you_doing_today.wav -p "Transcribe this audio." -n 2 --model-type speech-recognition
+
 # FunASR speech recognition
 optimum-cli export openvino --model FunAudioLLM/Fun-ASR-Nano-2512 models/fun-asr
 python benchmark.py -m models/fun-asr/ --media ./how_are_you_doing_today.wav -n 2
@@ -361,7 +365,9 @@ optimum-cli export openvino --model FunAudioLLM/SenseVoiceSmall models/sensevoic
 python benchmark.py -m models/sensevoice-small/ --media ./how_are_you_doing_today.wav -n 2
 ```
 
-> **Supported Speech to Text model types:** whisper, qwen3-asr, fun-asr, sense-voice, qwen3-omni
+Gemma 4 supports 16 kHz mono audio up to 30 seconds. For OpenVINO GenAI, `llm_bench` automatically downmixes and resamples input audio. With `--optimum`, provide a 16 kHz file. The loader downmixes multichannel audio without resampling and passes one audio input per prompt.
+
+> **Supported Speech to Text model types:** whisper, qwen3-asr, fun-asr, sense-voice, qwen3-omni, gemma4
 
 
 ### Text Rerank models
