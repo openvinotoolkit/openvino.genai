@@ -737,7 +737,7 @@ void select_markov_head_computation(const std::shared_ptr<ov::Model>& markov_hea
                     MARKOV_HEAD_TOP_K,
                     " must be ",
                     TOP_K_FOR_MARKOV_STEP,
-                    " (dense Markov walk) or a K between 1 and the draft vocabulary size ",
+                    " (dense Markov walk) or a K between 1 and the Markov head vocabulary size ",
                     vocab_size,
                     ", got ",
                     selected_top_k,
@@ -973,17 +973,17 @@ std::optional<PrunedDraftVocabulary> extract_pruned_draft_vocabulary(const std::
 void widen_draft_logits_to_target_vocabulary(const std::shared_ptr<ov::Model>& draft_model,
                                              const PrunedDraftVocabulary& vocabulary) {
     OPENVINO_ASSERT(draft_model, "DFlash draft model cannot be null.");
-    const auto logits_result = find_result_named(draft_model, "logits");
-    OPENVINO_ASSERT(logits_result, "The DFlash draft model has no 'logits' output.");
-    const auto draft_logits = logits_result->input_value(0);
-    const auto shape = draft_logits.get_partial_shape();
     const size_t draft_vocab_size = vocabulary.target_token_ids.size();
-    OPENVINO_ASSERT(shape.rank().is_static() && shape.rank().get_length() > 0 &&
-                        dimension_matches(shape[shape.rank().get_length() - 1], draft_vocab_size),
+    const size_t draft_logits_width = logits_width(draft_model, "draft model");
+    OPENVINO_ASSERT(draft_logits_width == draft_vocab_size,
                     "The DFlash draft 'logits' must have one column per draft token, ",
                     draft_vocab_size,
+                    ", got ",
+                    draft_logits_width,
                     ".");
-    const int64_t vocab_axis = shape.rank().get_length() - 1;
+    const auto logits_result = find_result_named(draft_model, "logits");
+    const auto draft_logits = logits_result->input_value(0);
+    const int64_t vocab_axis = draft_logits.get_partial_shape().rank().get_length() - 1;
 
     // Pad appends a -inf column after the draft logits, which the target tokens outside the draft vocabulary read.
     std::vector<int32_t> columns(vocabulary.target_vocab_size, static_cast<int32_t>(draft_vocab_size));

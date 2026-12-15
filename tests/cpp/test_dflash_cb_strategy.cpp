@@ -333,6 +333,16 @@ std::shared_ptr<ov::Model> make_candidate_scorer_metadata(size_t vocab_size, siz
     return model;
 }
 
+// A dense Markov step stand-in, which its 'prev_token_ids' input identifies, without the top_k metadata a dense step
+// has no use for.
+std::shared_ptr<ov::Model> make_markov_step_metadata(size_t vocab_size) {
+    auto prev_token_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+    prev_token_ids->output(0).set_names({"prev_token_ids"});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{prev_token_ids}, ov::ParameterVector{prev_token_ids});
+    model->set_rt_info(std::to_string(vocab_size), {"dflash", "vocab_size"});
+    return model;
+}
+
 }  // namespace
 
 TEST(DFlashModelTransforms, WidensPrunedDraftLogitsToTheTargetVocabulary) {
@@ -376,6 +386,18 @@ TEST(DFlashModelTransforms, WidensPrunedDraftLogitsToTheTargetVocabulary) {
     ASSERT_EQ(std::vector<float>(logits.data<const float>(), logits.data<const float>() + 6), expected);
 }
 
+TEST(DFlashModelTransforms, AcceptsADenseMarkovStepOverTheTargetVocabularyForAPrunedDraft) {
+    // A dense step has no K to bound by the draft vocabulary, so only its vocab_size is checked.
+    auto draft = make_lm_head_model(2, std::vector<int64_t>{0, 0});
+    ov::genai::utils::dflash::DFlashRTInfo info;
+    info.markov_head_computation = make_markov_step_metadata(6);
+    const auto vocabulary =
+        ov::genai::utils::dflash::extract_pruned_draft_vocabulary(make_lm_head_model(6), draft, info);
+    ASSERT_TRUE(vocabulary);
+    EXPECT_EQ(vocabulary->target_token_ids, (std::vector<int64_t>{0, 1}));
+    EXPECT_EQ(count_outputs_with_name(draft, "d2t"), 0);
+}
+
 TEST(DFlashModelTransforms, RejectsMalformedPrunedDraftVocabularies) {
     using ov::genai::utils::dflash::DFlashRTInfo;
     struct Case {
@@ -389,6 +411,11 @@ TEST(DFlashModelTransforms, RejectsMalformedPrunedDraftVocabularies) {
     auto with_scorer = [](size_t vocab_size, size_t top_k) {
         DFlashRTInfo info;
         info.markov_head_computation = make_candidate_scorer_metadata(vocab_size, top_k);
+        return info;
+    };
+    auto with_step = [](size_t vocab_size) {
+        DFlashRTInfo info;
+        info.markov_head_computation = make_markov_step_metadata(vocab_size);
         return info;
     };
     // a draft of two tokens by default
@@ -406,6 +433,7 @@ TEST(DFlashModelTransforms, RejectsMalformedPrunedDraftVocabularies) {
          "must be a non-empty rank-1 i64 constant, got i32"},
         {"DFlash-2", pruned({0, 0}), dflash2, "DFlash-2 drafts with a pruned vocabulary"},
         {"draft-width Markov head", pruned({0, 0}), with_scorer(2, 2), "its vocab_size must be 6, got 2"},
+        {"draft-width dense Markov step", pruned({0, 0}), with_step(2), "its vocab_size must be 6, got 2"},
         {"top_k past the draft vocabulary",
          pruned({0, 0}),
          with_scorer(6, 3),
@@ -2114,13 +2142,13 @@ ov::genai::SequenceGroup::Ptr make_block_request(uint64_t request_id,
 }
 
 // Drafts the blocks of the requests, whose gathered rows the logits hold in order, from the source's rows.
-void draft_blocks(const std::shared_ptr<ov::genai::BlockRowSource>& source,
-                  const std::vector<ov::genai::SequenceGroup::Ptr>& requests,
-                  const ov::Tensor& logits) {
+ov::genai::SamplerOutput draft_blocks(const std::shared_ptr<ov::genai::BlockRowSource>& source,
+                                      const std::vector<ov::genai::SequenceGroup::Ptr>& requests,
+                                      const ov::Tensor& logits) {
     ov::genai::Sampler sampler(2);
     sampler.set_collect_draft_proposals(true);
     sampler.set_block_sampling(1, source);
-    sampler.sample(requests, logits, false, false);
+    return sampler.sample(requests, logits, false, false);
 }
 
 // The rows of a selector without its faster draws, so the sampler samples every row.
@@ -2265,17 +2293,20 @@ TEST(DFlashCBCandidateSelection, SamplerDrawsFromTheScaledAndSoftCappedBackboneL
 }
 
 TEST(DFlashCBCandidateSelection, BlockEndsWhereTheLogitProcessorsMaskTheWholePrunedDraftVocabulary) {
-    // A pruned draft vocabulary of the stop tokens 1 and 2 alone, which min_new_tokens masks: no row has a token left
-    // to draft, with any row source or none, so the block drafts nothing and the target generates on its own.
+    // A pruned draft vocabulary of the stop tokens 1 and 2, which min_new_tokens masks, and, in the second case, of
+    // token 3 at position 0: the block ends at the first position without a token left to draft, with any row source
+    // or none, and keeps the candidates drafted before it. The target generates the next token on its own.
     // Without a row source the logit processors mask the rows in place, so every case drafts from rows of its own.
-    const auto make_logits = [] {
-        ov::Tensor logits(ov::element::f32, {2, 1, SELECTOR_VOCAB_SIZE});
-        std::fill_n(logits.data<float>(), logits.get_size(), -std::numeric_limits<float>::infinity());
-        for (size_t row = 0; row < 2; ++row) {
-            logits.data<float>()[row * SELECTOR_VOCAB_SIZE + 1] = 1.0f;
-            logits.data<float>()[row * SELECTOR_VOCAB_SIZE + 2] = 2.0f;
-        }
-        return logits;
+    struct Case {
+        std::string name;
+        bool has_token_3_at_position_0;
+        // the candidates of a scorer are K tokens of the draft vocabulary at each position
+        std::vector<int64_t> candidate_ids;
+        std::vector<int64_t> drafted;
+    };
+    const std::vector<Case> cases = {
+        {"masked from position 0", false, {1, 2, 1, 2}, {}},
+        {"masked from position 1", true, {3, 1, 1, 2}, {3}},
     };
     auto greedy = block_config();
     greedy.stop_token_ids = {1, 2};
@@ -2283,19 +2314,35 @@ TEST(DFlashCBCandidateSelection, BlockEndsWhereTheLogitProcessorsMaskTheWholePru
     auto sampled = greedy;
     sampled.do_sample = true;
     sampled.rng_seed = 5;
-    // the candidates of a scorer are K tokens of the draft vocabulary, so all of it here
-    const auto [edge_scores, candidate_ids] = make_one_block_lattice(std::vector<float>(8, 0.0f), {1, 2, 1, 2});
-    const std::vector<std::shared_ptr<ov::genai::BlockRowSource>> sources = {
-        make_selector(nullptr),
-        make_selector(make_successor_markov_step()),
-        make_selector(make_fixed_candidate_scorer(edge_scores, candidate_ids)),
-        nullptr,
-    };
-    for (const auto& config : {greedy, sampled}) {
-        for (const auto& source : sources) {
-            auto request = make_block_request(0, 7, 2, config);
-            draft_blocks(source, {request}, make_logits());
-            EXPECT_TRUE(drafted(request).empty());
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        const auto make_logits = [&test_case] {
+            ov::Tensor logits(ov::element::f32, {2, 1, SELECTOR_VOCAB_SIZE});
+            std::fill_n(logits.data<float>(), logits.get_size(), -std::numeric_limits<float>::infinity());
+            for (size_t row = 0; row < 2; ++row) {
+                logits.data<float>()[row * SELECTOR_VOCAB_SIZE + 1] = 1.0f;
+                logits.data<float>()[row * SELECTOR_VOCAB_SIZE + 2] = 2.0f;
+            }
+            if (test_case.has_token_3_at_position_0) {
+                logits.data<float>()[3] = 0.5f;
+            }
+            return logits;
+        };
+        const auto [edge_scores, candidate_ids] =
+            make_one_block_lattice(std::vector<float>(8, 0.0f), test_case.candidate_ids);
+        const std::vector<std::shared_ptr<ov::genai::BlockRowSource>> sources = {
+            make_selector(nullptr),
+            make_selector(make_successor_markov_step()),
+            make_selector(make_fixed_candidate_scorer(edge_scores, candidate_ids)),
+            nullptr,
+        };
+        for (const auto& config : {greedy, sampled}) {
+            for (const auto& source : sources) {
+                auto request = make_block_request(0, 7, 2, config);
+                const auto output = draft_blocks(source, {request}, make_logits());
+                EXPECT_EQ(drafted(request), test_case.drafted);
+                EXPECT_EQ(output.num_generated_tokens_per_request.at(0), test_case.drafted.size());
+            }
         }
     }
 }
