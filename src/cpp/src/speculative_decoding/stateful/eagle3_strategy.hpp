@@ -177,6 +177,11 @@ public:
         return get_sequence(0);
     }
 
+    /// @brief NPU KV cache size (MAX_PROMPT_LEN + MIN_RESPONSE_LEN), 0 for non-NPU devices.
+    size_t get_kv_total_size() const {
+        return m_kv_total_size;
+    }
+
     /// @brief Returns raw logits tensor from model output.
     /// On NPU, the output length is a fixed NPUW_LLM_MAX_GENERATION_TOKEN_LEN (possibly
     /// aligned) which may differ from input length. Useful positions are always at the tail.
@@ -254,6 +259,7 @@ protected:
     mutable ov::InferRequest m_request;
     ov::genai::utils::KVAxesPosition m_kv_axes_pos;
     size_t m_max_prompt_len = 0;
+    size_t m_kv_total_size = 0;
 
     ov::element::Type m_eagle_tree_mask_type;
     ov::element::Type m_hidden_output_type;
@@ -457,6 +463,9 @@ private:
 
     /// @brief Runs initial prompt processing (prefill) and returns the first generated token.
     int64_t run_prefill();
+
+    /// @brief Returns false when the next speculative window would not fit in the NPU KV cache.
+    bool has_kv_room_for_iteration() const;
 
     /// @brief Builds final EncodedResults with performance metrics after generation completes.
     EncodedResults build_results(ManualTimer& generate_timer,

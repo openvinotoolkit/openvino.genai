@@ -434,6 +434,7 @@ Eagle3InferWrapperBase::Eagle3InferWrapperBase(const ModelDesc& model_desc)
     if (m_device == "NPU") {
         auto [compiled, kv_desc] = utils::compile_decoder_for_npu(model_desc.model, m_properties, m_kv_axes_pos);
         m_max_prompt_len = kv_desc.max_prompt_len;
+        m_kv_total_size = kv_desc.max_prompt_len + kv_desc.min_response_len;
         m_request = compiled.create_infer_request();
     } else {
         m_request =
@@ -1264,6 +1265,17 @@ GenerationConfig StatefulEagle3LLMPipeline::resolve_generation_config(OptionalGe
     return config;
 }
 
+bool StatefulEagle3LLMPipeline::has_kv_room_for_iteration() const {
+    if (m_target->device() != "NPU") {
+        return true;
+    }
+    // NPUW past-KV extent is total size minus the target validation window.
+    const size_t window = m_compile_config.target_max_gen_tokens();
+    const size_t past_capacity = m_target->get_kv_total_size() - window;
+    const size_t used = m_prompt_length + m_target->get_current_sequence()->get_generated_ids().size();
+    return used + window <= past_capacity;
+}
+
 int64_t StatefulEagle3LLMPipeline::run_prefill() {
     InferContext prefill_ctx;
     prefill_ctx.input_token_count = m_prompt_length;
@@ -1417,7 +1429,7 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
         size_t input_token_count = m_draft->get_sequence_length();
 
         while (!eos_reached && generated_tokens < config.max_new_tokens &&
-               streaming_status == ov::genai::StreamingStatus::RUNNING) {
+               streaming_status == ov::genai::StreamingStatus::RUNNING && has_kv_room_for_iteration()) {
             auto result = run_speculative_iteration(input_token_count, config.stop_token_ids, draft_iterations);
 
             // Truncate validated tokens if they would exceed max_new_tokens.
