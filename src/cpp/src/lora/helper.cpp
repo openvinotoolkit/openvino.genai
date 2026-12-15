@@ -7,6 +7,14 @@ namespace ov {
 namespace genai {
 
 
+ov::AnyMap get_embedder_properties(const ov::AnyMap& properties, const GenerationConfig& generation_config) {
+    ov::AnyMap embedder_properties = properties;
+    if (generation_config.adapters) {
+        embedder_properties.emplace(AdaptersProperty::name(), *generation_config.adapters);
+    }
+    return embedder_properties;
+}
+
 utils::SharedOptional<const AnyMap> extract_adapters_from_properties (const AnyMap& properties, std::optional<AdapterConfig>* adapter_config) {
     auto adapters_iter = properties.find(AdaptersProperty::name());
     utils::SharedOptional<const AnyMap> filtered_properties(&properties);

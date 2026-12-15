@@ -5,11 +5,15 @@
 
 #include <optional>
 
+#include "openvino/genai/generation_config.hpp"
 #include "openvino/genai/lora_adapter.hpp"
 #include "utils.hpp"
 
 namespace ov {
 namespace genai {
+
+// Uses GenerationConfig adapters as a fallback without overriding an explicit adapters property.
+ov::AnyMap get_embedder_properties(const ov::AnyMap& properties, const GenerationConfig& generation_config);
 
 // Search for `adapters` property in `properties` map. If it is found and `adapter_config` is not nullptr,
 // set `adapter_config` with found value, and return a copy of `properties` with the `adapters` property removed.

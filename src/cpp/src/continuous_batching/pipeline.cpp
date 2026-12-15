@@ -50,15 +50,6 @@ float get_load_time(std::chrono::steady_clock::time_point start_time) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(stop_time - start_time).count();
 }
 
-// Uses GenerationConfig adapters as a fallback without overriding an explicit adapters property.
-ov::AnyMap get_embedder_properties(const ov::AnyMap& properties, const GenerationConfig& generation_config) {
-    ov::AnyMap embedder_properties = properties;
-    if (generation_config.adapters) {
-        embedder_properties.emplace(AdaptersProperty::name(), *generation_config.adapters);
-    }
-    return embedder_properties;
-}
-
 void assert_supported_add_request_lora_mode(const std::optional<AdapterConfig>& adapters) {
     if (adapters && static_cast<bool>(*adapters)) {
         const auto mode = adapters->get_mode();

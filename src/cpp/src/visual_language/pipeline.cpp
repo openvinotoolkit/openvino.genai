@@ -196,11 +196,8 @@ private:
 
         utils::validate_vlm_model_properties(properties);
 
-        auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
-        auto& properties_copy = filtered_properties.fork();
-        if (m_generation_config.adapters) {
-            properties_copy[AdaptersProperty::name()] = *m_generation_config.adapters;
-        }
+        auto properties_copy = get_embedder_properties(properties, m_generation_config);
+        update_adapters_from_properties(properties_copy, m_generation_config.adapters);
         auto kv_pos = ov::genai::utils::get_kv_axes_pos(language_model);
 
         // In case user provided properties per-device
@@ -286,11 +283,8 @@ private:
 
         utils::validate_vlm_model_properties(properties);
 
-        auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
-        auto& properties_copy = filtered_properties.fork();
-        if (m_generation_config.adapters) {
-            properties_copy[AdaptersProperty::name()] = *m_generation_config.adapters;
-        }
+        auto properties_copy = get_embedder_properties(properties, m_generation_config);
+        update_adapters_from_properties(properties_copy, m_generation_config.adapters);
 
         auto lm_properties = utils::get_model_properties(properties_copy, "language_model", device);
         lm_properties.erase(AdaptersProperty::name());
