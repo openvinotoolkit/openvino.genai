@@ -1543,7 +1543,7 @@ std::optional<int64_t> Sampler::_sample_block_token(const Sequence::Ptr& sequenc
         const Token token = _greedy_sample(logits, sampling_params.logprobs);
         block_token = {token.m_index, token.m_log_prob, nullptr};
     } else {
-        const SamplingDistribution distribution(logits);
+        const SamplingDistribution distribution(logits, /*warn_on_uniform=*/false);
         if (!distribution.has_mass()) {
             return std::nullopt;
         }
@@ -1578,7 +1578,7 @@ SequenceGroupSamplingInfo Sampler::_sample_block_from_sequence_group(const Seque
     size_t candidate = 0;
     for (; candidate < block.num_candidates; ++candidate) {
         Logits logits = _get_logit_vector(sequence_group_logits, 0, block.num_rows - 1 - candidate);
-        if (!_sample_block_token(sequence, sequence_group->get_sampling_parameters(), logits, context)) {
+        if (!_sample_block_token(sequence, sequence_group->get_sampling_parameters(), logits, context).has_value()) {
             break;
         }
     }
@@ -1615,6 +1615,19 @@ std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector
         return sequence_groups[block_requests[block]]->get_sampling_parameters();
     };
     const size_t vocab_size = logits.get_shape().back();
+    // Draws the token of a block's position from its row; false ends the block.
+    const auto sample_row = [&](size_t block, size_t position, float* row_data, int64_t& previous_token) -> bool {
+        if (!m_block_row_source->fill_row(block, position, previous_token, row_data)) {
+            return false;
+        }
+        Logits row_logits{row_data, vocab_size};
+        const auto token = _sample_block_token(sequences[block], params(block), row_logits, *contexts[block]);
+        if (!token.has_value()) {
+            return false;
+        }
+        previous_token = *token;
+        return true;
+    };
     // The tasks reference the state above, so all of them finish before an exception leaves.
     const auto wait_all = [](auto& futures) {
         for (auto& future : futures) {
@@ -1636,15 +1649,9 @@ std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector
                 int64_t previous_token = blocks[block].anchor_token;
                 size_t position = 0;
                 for (; position < blocks[block].num_candidates; ++position) {
-                    if (!m_block_row_source->fill_row(block, position, previous_token, row.data())) {
+                    if (!sample_row(block, position, row.data(), previous_token)) {
                         break;
                     }
-                    Logits logits{row.data(), vocab_size};
-                    const auto token = _sample_block_token(sequences[block], params(block), logits, *contexts[block]);
-                    if (!token) {
-                        break;
-                    }
-                    previous_token = *token;
                 }
                 return position;
             }));
@@ -1677,16 +1684,7 @@ std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector
                         return true;
                     }
                     rows[block].resize(vocab_size);
-                    if (!m_block_row_source->fill_row(block, position, previous_tokens[block], rows[block].data())) {
-                        return false;
-                    }
-                    Logits logits{rows[block].data(), vocab_size};
-                    const auto token = _sample_block_token(sequences[block], params(block), logits, *contexts[block]);
-                    if (!token) {
-                        return false;
-                    }
-                    previous_tokens[block] = *token;
-                    return true;
+                    return sample_row(block, position, rows[block].data(), previous_tokens[block]);
                 }));
             }
             wait_all(futures);
