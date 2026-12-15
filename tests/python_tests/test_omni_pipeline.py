@@ -1920,6 +1920,19 @@ def _scheduler_config(**fields: bool | int) -> SchedulerConfig:
     return config
 
 
+@requires_paged_attention
+def test_pa_talker_reports_cache_exhaustion(omni_model_path: Path) -> None:
+    talker = ov_genai.Talker(omni_model_path, "CPU", scheduler_config=_scheduler_config(num_kv_blocks=1))
+    pipe = ov_genai.OmniPipeline(ov_genai.VLMPipeline(omni_model_path, "CPU"), talker)
+
+    with pytest.raises(RuntimeError, match="dropped by the scheduler.*available cache budget"):
+        pipe.generate(
+            PREFIX_CACHE_PROMPT,
+            text_config=_text_config(max_new_tokens=2),
+            talker_speech_config=_talker_speech_config(return_audio=True, max_new_tokens=2),
+        )
+
+
 def _generate_omni_outputs(
     pipe: ContinuousBatchingPipeline, histories: list[ChatHistory], max_new_tokens: int
 ) -> list[VLMDecodedResults]:
