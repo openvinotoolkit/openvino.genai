@@ -444,6 +444,7 @@ def assert_mtp_draft_was_used(extended_perf_metrics) -> None:
     assert extended_perf_metrics.get_num_draft_tokens() > 0
 
 
+@pytest.mark.xfail(reason="CVS-201663")
 def test_qwen38_flash_next_mtp_llm_pipeline(qwen38_flash_next_mtp_llm_pipe: ov_genai.LLMPipeline):
     generation_config = ov_genai.GenerationConfig(
         do_sample=False, max_new_tokens=10, ignore_eos=True, num_assistant_tokens=3

@@ -12,9 +12,8 @@ from transformers import set_seed
 import torch
 import openvino_genai
 
-from .utils import parquet_generate_tables
+from .utils import parquet_generate_tables, patched_parquet
 from .registry import register_evaluator
-from .inpaint_evaluator import patched_parquet
 from .text2image_evaluator import Text2ImageEvaluator
 
 from .whowhat_metrics import ImageSimilarity
@@ -72,7 +71,7 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
         self.similarity = None
         self.similarity = ImageSimilarity(similarity_model_id)
         self.last_cmp = None
-        self.gt_dir = os.path.dirname(gt_data)
+        self.gt_dir = os.path.dirname(gt_data or "")
         self.generation_fn = gen_image_fn
         self.is_genai = is_genai
         self.resolution = resolution

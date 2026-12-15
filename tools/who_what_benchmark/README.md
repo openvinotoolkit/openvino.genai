@@ -76,6 +76,12 @@ wwb --target-model phi-3-openvino --gt-data gt.csv --model-type text --genai
 > **NOTE**: for llama.cpp in `--model-type text`, use `--llamacpp-n-ctx` to set context window size; if omitted, WWB uses 8192.<br>
 > **NOTE**: for Mixture-of-Experts models with MoE offloading on GPU, use `--les-predictor predictor.safetensors` (with `--genai`) to enable lookahead expert scheduling, e.g. `--ov-config '{"OFFLOAD_RATIO": 50}'`. It speeds up decoding without changing the outputs.<br>
 
+When speculative decoding is active, generated CSV files include draft processed, candidate,
+accepted and rejected token counts, plus acceptance and miss rates. Rates are unavailable
+when accepted tokens are reported without a candidate count. In the batched continuous
+batching path, native SD counters cover the entire batch. These totals appear only on the
+first row of each batch, marked with `sd_metrics_scope=batch` and `sd_batch_size`; the
+remaining rows have empty SD fields. Non-speculative runs do not add SD columns.
 ### Compare Agent-style Models
 
 Use `--model-type text-agent` for agent-style text models or `--model-type visual-text-agent` for agent-style datasets evaluated with VLM backends. The agent evaluator generates text from messages and tool definitions; it does not execute tools or load images/videos. To evaluate image or video inputs, use `visual-text` or `visual-video-text` instead.
@@ -232,6 +238,15 @@ wwb --base-model BAAI/bge-reranker-v2-m3 --gt-data rerank_test/gt.csv --model-ty
 # Compute the metric
 # Target data will be stored in the "target" subfolder under the same path with .csv.
 wwb --target-model ./bge-reranker-v2-m3 --gt-data rerank_test/gt.csv --model-type text-reranking --genai
+```
+
+By default, a sample of the MS MARCO dataset is used. To use your own data, pass a local CSV file with `--dataset`. It must have a `query` column and a `passages` column, where each `passages` cell is a JSON list of strings:
+```csv
+query,passages
+How do I bake sourdough bread?,"[""Mix flour, water and starter."", ""Bake at 230 C for 40 minutes.""]"
+```
+```sh
+wwb --base-model BAAI/bge-reranker-v2-m3 --gt-data rerank_test/gt.csv --model-type text-reranking --dataset my_queries.csv --hf
 ```
 
 ### Compare Text Embedding models
