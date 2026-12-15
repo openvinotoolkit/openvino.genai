@@ -18,7 +18,7 @@ Because validation is parallel over the candidate length, each accepted draft to
 When acceptance is high, this yields end-to-end speedups on memory-bandwidth-bound decoding without changing the model output distribution: sampled tokens follow the same distribution as sampling from the target alone.
 In practice, the target scores several tokens in one pass, which can round differently from decoding one token at a time, so greedy output can differ from the target alone where two tokens are nearly tied.
 
-OpenVINO GenAI implements six drafting strategies. They differ only in *how candidates are produced* — the target-side validation step is shared.
+OpenVINO GenAI implements seven drafting strategies. They differ only in *how candidates are produced* — the target-side validation step is shared.
 
 | Strategy | Drafter | Best For | Continuous Batching (CPU/GPU) | Stateful (NPU) |
 |---|---|---|---|---|
@@ -28,13 +28,16 @@ OpenVINO GenAI implements six drafting strategies. They differ only in *how cand
 | [DFlash](#dflash) | Block diffusion draft model trained on the target's hidden states | Long candidate blocks drafted in one forward pass | ✓ | ✗ |
 | [DSpark](#dspark-and-dflash-2) | DFlash draft with a Markov head that makes each drafted token depend on the one before | Long candidate blocks whose tokens depend on each other | ✓ | ✗ |
 | [DFlash-2](#dspark-and-dflash-2) | Second-generation DFlash draft with a gated Markov head that also reads the draft's hidden states | Long candidate blocks whose tokens depend on each other | ✓ | ✗ |
+| [MTP](#mtp) | Multi-token prediction model | Targets released with an MTP model | ✓ | ✗ |
 
 :::info
-All six strategies are available through the `LLMPipeline` Python and C++ APIs.
-Prompt Lookup Decoding, EAGLE3, DFlash, DSpark and DFlash-2 are additionally supported in `VLMPipeline` (e.g. Qwen3-VL, Qwen3.5, MiniCPM-V 4.7).
+All seven strategies are available through the `LLMPipeline` Python and C++ APIs.
+Prompt Lookup Decoding, EAGLE3, DFlash, DSpark, DFlash-2 and MTP are additionally supported in `VLMPipeline` (e.g. Qwen3-VL, Qwen3.5, MiniCPM-V 4.7, Gemma4).
 
 The Continuous Batching backend supports multi-request batching; the Stateful backend is single-request.
-Multinomial sampling is supported on the Continuous Batching backend, except with EAGLE3 tree drafting; the Stateful backend supports greedy decoding only.
+Multinomial sampling is supported on the Continuous Batching backend, except with EAGLE3 tree drafting and Gemma4 MTP; the Stateful backend supports greedy decoding only.
+
+MTP on the Stateful backend is supported for Gemma4 only, on CPU and GPU; see [Gemma4 on the Stateful Backend](#gemma4-on-the-stateful-backend).
 :::
 
 Every strategy is configured in two places: the drafter is selected when the pipeline is **constructed**, and the drafting behavior is tuned **per request** through `GenerationConfig`.
@@ -64,24 +67,6 @@ The pipeline restores both models to a common reusable prefix before processing 
 Gemma4 MTP is an exception: its assistant has no KV cache, so prefix caching and cache eviction
 must be disabled for the target while the assistant reads the target's paged KV cache.
 
-## Gemma4 MTP with Paged Attention
-
-For a compatible decomposed Gemma4 VLM export (`openvino_language_model.xml` and
-`openvino_text_embeddings_model.xml`), pass its Gemma4 assistant export as `draft_model`
-and select `ATTENTION_BACKEND="PA"` in `LLMPipeline`, or pass the same draft model
-to `VLMPipeline` for image inputs or `ContinuousBatchingPipeline` for direct
-multi-request serving. The target uses paged attention and supports
-multiple concurrent requests; the cacheless assistant also uses paged attention,
-reading the target's paged key/value cache through read-only PA cache inputs
-without maintaining its own KV state. The target and assistant must use the
-same execution device and compatible cache layouts. Both models must have the same text hidden size
-and tokenizer. Only greedy decoding with a fixed positive `num_assistant_tokens`
-is supported.
-With quantized target caches, multi-token verification may not be numerically
-identical to target-only sequential decoding; use an f16 cache when exact
-greedy agreement is required.
-Set `SchedulerConfig.max_num_batched_tokens` above `num_assistant_tokens` so the
-target can verify a complete candidate window in one scheduling step.
 
 ## Speculative Decoding (Fast Draft)
 
@@ -562,3 +547,133 @@ The target verifies every drafted token either way, so the mode changes neither 
 
 - With the Top-K candidate scorer, the draft picks every token among the `K` candidates of its position, scored after the token drafted before it: a greedy request takes the best-scoring candidate, and a sampled request draws one at its temperature. The request's penalties and `min_new_tokens` apply to these scores; if they rule out every candidate, the block ends at a token outside them.
 - With the dense Markov walk, the draft takes every token from the backbone logits corrected by the Markov head, after the request's logit processors.
+
+## MTP
+
+Multi-token prediction (MTP) drafts with a small model that the model provider trains and releases together with the target.
+The drafter reads the target's *hidden states*: each draft step takes the embedding of the last token and the hidden state of the target or of the previous draft step, and proposes the next token.
+
+The drafter is organazed a separate OpenVINO model:
+
+| | Qwen MTP | Gemma4 MTP |
+|---|---|---|
+| Drafter | MTP model `openvino_mtp_model.xml` | Gemma4 assistant model |
+| Export | Same command and folder as the target | Separately from the target |
+| `draft_model` folder | Target folder | Assistant folder |
+| Draft KV cache | Own paged KV cache | None, reads the target's KV cache |
+| Reused from the target | Text embeddings and `lm_head` | Text embeddings and KV cache |
+| Sampling | Greedy and multinomial | Greedy only |
+| Prefix caching | Supported | Not supported |
+| Backends | Continuous Batching | Continuous Batching and Stateful |
+
+### Model Preparation
+
+Export the model with a `optimum-cli`.
+
+For Qwen MTP, one command exports the target IRs and the MTP model `openvino_mtp_model.xml` into the same folder:
+
+<OptimumCLI model='Qwen/Qwen3.5-9B' outputDir='Qwen3.5-9B-ov-int4' weightFormat='int4' />
+
+For Gemma4 MTP, export the target and its assistant separately.
+
+<OptimumCLI model='google/gemma-4-E2B-it' outputDir='gemma-4-E2B-it-ov-int4' task='image-text-to-text' weightFormat='int4' />
+<OptimumCLI model='google/gemma-4-E2B-it-assistant' outputDir='gemma-4-E2B-it-assistant-ov-int4' task='text-generation' weightFormat='int4' />
+
+
+### Configuration and Usage
+
+Setup folder the draft model with the folder where draft model are placed. For Qwen model famuly it will be the same model as target model, the folder should include `openvino_mtp_model.xml`. For the Gemma4 the model will be placed in the separate folder(`openvino_model.xml`). And setup `num_assistant_tokens`, which must be positive.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python showLineNumbers
+        import openvino_genai
+
+        main_model_dir = "Qwen3.5-9B-ov-int4"  # Gemma4: "gemma-4-E2B-it-ov-int4"
+        draft_model_dir = main_model_dir  # Gemma4: "gemma-4-E2B-it-assistant-ov-int4"
+
+        draft_model = openvino_genai.draft_model(draft_model_dir, "CPU")
+        pipe = openvino_genai.VLMPipeline(main_model_dir, "CPU", draft_model=draft_model)
+
+        config = openvino_genai.GenerationConfig()
+        config.max_new_tokens = 100
+        config.num_assistant_tokens = 3
+
+        pipe.generate("What is OpenVINO?", generation_config=config)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp showLineNumbers
+        #include "openvino/genai/visual_language/pipeline.hpp"
+
+        std::string main_model_dir = "Qwen3.5-9B-ov-int4";  // Gemma4: "gemma-4-E2B-it-ov-int4"
+        std::string draft_model_dir = main_model_dir;  // Gemma4: "gemma-4-E2B-it-assistant-ov-int4"
+
+        ov::genai::VLMPipeline pipe(
+            main_model_dir, "CPU",
+            ov::genai::draft_model(draft_model_dir, "CPU"));
+
+        ov::genai::GenerationConfig config;
+        config.max_new_tokens = 100;
+        config.num_assistant_tokens = 3;
+
+        pipe.generate("What is OpenVINO?", ov::genai::generation_config(config));
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+Unless a `SchedulerConfig` is passed to `draft_model`, the Qwen MTP drafter inherits the target's cache-size settings. If the target's `SchedulerConfig.cache_size` is greater than 1 GB, 1 GB is assigned to the drafter and subtracted from the target's budget instead.
+
+:::warning Gemma4 MTP on the Continuous Batching backend
+- Greedy decoding only; adapters are not supported.
+- Prefix caching and cache eviction must be disabled. `LLMPipeline` and `VLMPipeline` disable prefix caching when no `SchedulerConfig` is passed; a `SchedulerConfig` that enables either is rejected.
+- The target and the assistant must run on the same device, and the assistant uses the target's KV cache precision.
+- `SchedulerConfig.max_num_batched_tokens` must be greater than `num_assistant_tokens`, so the target verifies all candidates in one step.
+- With a quantized KV cache, greedy output can differ from the target alone; use an f16 KV cache when the outputs must match exactly.
+:::
+
+### Gemma4 on the Stateful Backend
+
+Gemma4 MTP also runs on the Stateful backend, selected with `ATTENTION_BACKEND="SDPA"` in `LLMPipeline`.
+The Stateful target is a text-only export with `openvino_model.xml`; at each target step it outputs its hidden state and KV cache, which the assistant reads.
+Export the assistant as for the Continuous Batching backend, and the target as follows:
+
+<OptimumCLI model='google/gemma-4-E2B-it' outputDir='gemma-4-E2B-it-text-ov' task='text-generation-with-past' />
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python showLineNumbers
+        import openvino_genai
+
+        main_model_dir = "gemma-4-E2B-it-text-ov"
+        draft_model_dir = "gemma-4-E2B-it-assistant-ov"
+
+        draft_model = openvino_genai.draft_model(draft_model_dir, "CPU")
+        pipe = openvino_genai.LLMPipeline(main_model_dir, "CPU", draft_model=draft_model, ATTENTION_BACKEND="SDPA")
+
+        config = openvino_genai.GenerationConfig()
+        config.max_new_tokens = 100
+        config.num_assistant_tokens = 3
+
+        pipe.generate("What is OpenVINO?", config)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp showLineNumbers
+        #include "openvino/genai/llm_pipeline.hpp"
+
+        std::string main_model_dir = "gemma-4-E2B-it-text-ov";
+        std::string draft_model_dir = "gemma-4-E2B-it-assistant-ov";
+
+        ov::genai::LLMPipeline pipe(
+            main_model_dir, "CPU",
+            ov::AnyMap{ov::genai::draft_model(draft_model_dir, "CPU"), {"ATTENTION_BACKEND", "SDPA"}});
+
+        ov::genai::GenerationConfig config;
+        config.max_new_tokens = 100;
+        config.num_assistant_tokens = 3;
+
+        pipe.generate("What is OpenVINO?", config);
+        ```
+    </TabItemCpp>
+</LanguageTabs>

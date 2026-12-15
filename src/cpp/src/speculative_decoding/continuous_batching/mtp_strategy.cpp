@@ -108,8 +108,9 @@ ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(const ov::genai::Mo
                                                             const ov::genai::ModelDesc& draft_model_desc,
                                                             const std::shared_ptr<InputsEmbedder>& inputs_embedder) {
     auto main_model = main_model_desc.model;
-    auto draft_model = draft_model_desc.model;
-    OPENVINO_ASSERT(main_model && draft_model, "MTP requires both a main and a draft (MTP) model.");
+    OPENVINO_ASSERT(main_model && draft_model_desc.model, "MTP requires both a main and a draft (MTP) model.");
+    // The draft graph is transformed in place, keep the caller's draft_model() descriptor intact.
+    auto draft_model = draft_model_desc.model->clone();
     OPENVINO_ASSERT(inputs_embedder, "MTP requires a shared InputsEmbedder for the text embeddings model.");
 
     auto main_device = main_model_desc.device;
@@ -362,6 +363,8 @@ ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::Gemma4MtpDecodingImpl(
                     !main_desc.scheduler_config.use_cache_eviction,
                     "Gemma4 MTP shared KV requires prefix caching and cache eviction to be disabled.");
     OPENVINO_ASSERT(m_default_num_assistant_tokens > 0, "Gemma4 MTP needs at least one assistant token.");
+    // The draft graph is transformed in place, keep the caller's draft_model() descriptor intact.
+    const auto draft_model = draft_desc.model->clone();
     m_tokenizer = main_desc.tokenizer;
     m_generation_config = main_desc.generation_config;
     if (!m_generation_config.num_assistant_tokens) {
@@ -377,7 +380,7 @@ ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::Gemma4MtpDecodingImpl(
     ov::pass::SDPAToPagedAttention(false, false, true, false).run_on_model(main_desc.model);
     std::array<size_t, 4> shared_kv_widths;
     for (size_t i = 0; i < gemma4_shared_kv_names.size(); ++i) {
-        const auto shape = draft_desc.model->input(gemma4_shared_kv_names[i]).get_partial_shape();
+        const auto shape = draft_model->input(gemma4_shared_kv_names[i]).get_partial_shape();
         shared_kv_widths[i] = shape[1].get_length() * shape[3].get_length();
     }
     m_main_cache_layers = find_gemma4_pa_cache_layers(main_desc.model,
@@ -391,8 +394,8 @@ ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::Gemma4MtpDecodingImpl(
 
     const std::string draft_device = draft_desc.device.empty() ? main_desc.device : draft_desc.device;
     ov::AnyMap draft_properties = draft_desc.properties.empty() ? main_desc.properties : draft_desc.properties;
-    draft_properties.erase("sampler_num_threads");
     draft_properties = utils::get_model_properties(draft_properties, "language_model", draft_device);
+    draft_properties.erase("sampler_num_threads");
     const auto main = std::static_pointer_cast<ContinuousBatchingForMtpDecodingImpl>(m_main_pipeline);
     const ov::CompiledModel compiled_main = main->get_compiled_model();
     const auto main_devices = compiled_main.get_property(ov::execution_devices);
@@ -401,9 +404,11 @@ ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::Gemma4MtpDecodingImpl(
         const std::string main_value = "value_cache." + std::to_string(m_main_cache_layers[0]);
         const ov::element::Type key_type = compiled_main.input(main_key).get_element_type();
         const ov::element::Type value_type = compiled_main.input(main_value).get_element_type();
-        for (const auto& [name, expected] : std::array<std::pair<std::string, ov::element::Type>, 3>{
-                 {{ov::hint::kv_cache_precision.name(), key_type},
-                  {ov::key_cache_precision.name(), key_type},
+        // ov::hint::kv_cache_precision is only a hint (CPU can compile an f16 hint into a bf16 cache), so it is
+        // replaced by the explicit key/value precisions of the compiled target cache; the ports are compared below.
+        draft_properties.erase(ov::hint::kv_cache_precision.name());
+        for (const auto& [name, expected] : std::array<std::pair<std::string, ov::element::Type>, 2>{
+                 {{ov::key_cache_precision.name(), key_type},
                   {ov::value_cache_precision.name(), value_type}}}) {
             const auto property = draft_properties.find(name);
             OPENVINO_ASSERT(property == draft_properties.end() ||
@@ -425,19 +430,19 @@ ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::Gemma4MtpDecodingImpl(
                                    false, // allow_adaptive_rkv
                                    false, // allow_qq_bias
                                    true  // draft_model
-                                ).run_on_model(draft_desc.model);
-    for (const auto& node : draft_desc.model->get_ordered_ops()) {
+                                ).run_on_model(draft_model);
+    for (const auto& node : draft_model->get_ordered_ops()) {
         OPENVINO_ASSERT(!ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(node),
                         "Gemma4 MTP draft still contains SDPA after the PA transformation.");
     }
-    const auto draft_layers = find_gemma4_pa_cache_layers(draft_desc.model,
+    const auto draft_layers = find_gemma4_pa_cache_layers(draft_model,
                                                            {shared_kv_widths[0], shared_kv_widths[2]});
     for (size_t i = 0; i < m_draft_cache_names.size(); ++i) {
         m_draft_cache_names[i] = (i % 2 == 0 ? "key_cache." : "value_cache.") +
                                   std::to_string(draft_layers[i / 2]);
     }
     ov::CompiledModel compiled_draft =
-        utils::singleton_core().compile_model(draft_desc.model, draft_device, draft_properties);
+        utils::singleton_core().compile_model(draft_model, draft_device, draft_properties);
     OPENVINO_ASSERT(main_devices == compiled_draft.get_property(ov::execution_devices),
                     "Gemma4 MTP direct PA cache sharing requires target and draft on the same execution devices.");
     for (size_t i = 0; i < m_draft_cache_names.size(); ++i) {
@@ -601,16 +606,7 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
     std::array<ov::Tensor, 4> shared_tensors;
     int32_t max_context_len = 0;
     auto main = std::static_pointer_cast<ContinuousBatchingForMtpDecodingImpl>(m_main_pipeline);
-    // Reserve the base token of every decoding request and give only the rest of the batch to drafts, so all
-    // verification windows fit one batch and every decoding request advances each step. Without the reservation,
-    // _fit_validation_window() could defer a window for as long as earlier requests fill the batch.
-    size_t free_batch_tokens = m_max_num_batched_tokens;
-    for (const auto& [request_id, generated] : requests) {
-        if (!generated.empty() && !generated.begin()->second.token_ids.empty()) {
-            const size_t window = m_requests.at(request_id).main_group->get_num_available_tokens_for_batching();
-            free_batch_tokens -= std::min(free_batch_tokens, window);
-        }
-    }
+    // _fit_validation_window() defers the verification windows that do not fit the batch to a later step.
     for (const auto& [request_id, generated] : requests) {
         if (generated.empty() || generated.begin()->second.token_ids.empty()) {
             continue;
@@ -628,13 +624,11 @@ std::map<uint64_t, std::vector<int64_t>> ContinuousBatchingPipeline::Gemma4MtpDe
         }
         const auto& config = m_request_configs.at(request_id);
         const size_t remaining = config.get_max_new_tokens(state.prompt_length) - sequence.token_ids.size();
-        const size_t limit = std::min({config.num_assistant_tokens.value_or(m_default_num_assistant_tokens),
-                                       remaining > 0 ? remaining - 1 : 0,
-                                       free_batch_tokens});
+        const size_t limit = std::min(config.num_assistant_tokens.value_or(m_default_num_assistant_tokens),
+                                      remaining > 0 ? remaining - 1 : 0);
         if (limit == 0) {
             continue;
         }
-        free_batch_tokens -= limit;
         OPENVINO_ASSERT(length + limit <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
                         "Gemma4 MTP draft requires an i32-compatible context length.");
         auto cache = main->get_mtp_pa_cache(request_id, m_main_cache_layers, length - 1);
@@ -761,7 +755,14 @@ void ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::step() {
     try {
         const auto step_start = std::chrono::steady_clock::now();
         m_main_pipeline->pull_awaiting_requests();
-        const auto before = m_main_pipeline->get_generated_requests();
+        auto before = m_main_pipeline->get_generated_requests();
+        // The main step frees a request stopped or cancelled through its handle without verifying it, so it gets
+        // no draft candidates.
+        for (const auto& [request_id, state] : m_requests) {
+            if (state.main_group->handle_stopped() || state.main_group->handle_cancelled()) {
+                before.erase(request_id);
+            }
+        }
         const auto drafts = draft_tokens(before);
         for (const auto& [request_id, sequences] : before) {
             if (sequences.empty() || sequences.begin()->second.token_ids.empty()) {
@@ -811,6 +812,15 @@ void ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::step() {
         }
         for (auto it = m_requests.begin(); it != m_requests.end();) {
             if (!after.count(it->first)) {
+                // A request stopped, cancelled or preempted for lack of memory before the main model verified its
+                // candidates ends with them, and generate_common() returns get_generated_ids(); drop them.
+                auto& state = it->second;
+                if (state.pending_drafts) {
+                    const auto& sequence = state.main_group->get_sequences().front();
+                    sequence->remove_last_tokens(static_cast<int>(state.pending_drafts));
+                    state.main_group->set_num_validated_tokens(0);
+                    state.pending_drafts = 0;
+                }
                 m_request_configs.erase(it->first);
                 it = m_requests.erase(it);
             } else {
