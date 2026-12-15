@@ -3,11 +3,13 @@
 
 import argparse
 import difflib
+import io
+import json
 import numpy as np
 import logging
 import os
 from pathlib import Path
-from itertools import zip_longest
+from itertools import islice, zip_longest
 
 from transformers import AutoTokenizer, AutoProcessor, AutoConfig, PretrainedConfig
 import openvino as ov
@@ -201,7 +203,8 @@ def parse_args():
         default=None,
         help="Dataset source. For non-agent model types, this is passed to datasets.load_dataset "
         "as path,name (for example wikitext,wikitext-2-v1) and must follow Hugging Face datasets semantics. "
-        "Image-to-image model types also accept a local .json/.jsonl manifest. "
+        "Image-to-image, text-chat, and visual-text-chat model types also accept local .json/.jsonl or .csv files "
+        "(multi-turn conversations in JSON/JSONL or tabular CSV with optional conversation_id/chat_id and images). "
         "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
         "messages/tools records. For text-reranking, this can be a local .csv file with 'query' and 'passages' "
         "columns, where 'passages' is a JSON list of strings. If not provided, built-in defaults are used.",
@@ -212,6 +215,7 @@ def parse_args():
         default=None,
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
         "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
+        "(falling back to standard conversation fields for text-chat/visual-text-chat) "
         "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
         "Ignored for text-agent/visual-text-agent JSON datasets.",
     )
@@ -667,7 +671,12 @@ def load_prompts(args):
     # contain "images" and "videos" columns (paths or None). Image paths are
     # resolved relative to the CSV file location when not absolute.
     dataset_path = Path(args.dataset)
+    model_type = getattr(args, "model_type", None)
+    is_chat = model_type in ("text-chat", "visual-text-chat")
     if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
+        if is_chat:
+            return _load_chat_csv_prompts(dataset_path, args)
+
         from transformers.image_utils import load_image
 
         base_dir = dataset_path.resolve().parent
@@ -715,8 +724,15 @@ def load_prompts(args):
     looks_like_local_path = (
         candidate_path.is_absolute() or path.startswith(("./", "../", "~/")) or candidate_path.exists()
     )
-    is_image_to_image = getattr(args, "model_type", None) in ("image-to-image", "multi-image-to-image")
+    is_image_to_image = model_type in ("image-to-image", "multi-image-to-image")
     if is_json_dataset_file and looks_like_local_path:
+        if is_chat:
+            resolved_json_path = candidate_path.resolve()
+            return _prepare_chat_prompts(
+                read_json_dataset(str(resolved_json_path)),
+                args,
+                base_dir=resolved_json_path.parent,
+            )
         if not is_image_to_image:
             raise ValueError(
                 "--dataset points to a local .json/.jsonl file, which is supported only for "
@@ -733,10 +749,271 @@ def load_prompts(args):
     if is_image_to_image:
         return prepare_image_to_image_prompts(data, args)
 
+    if is_chat:
+        return _prepare_chat_hf_prompts(data, args)
+
     res = data[args.dataset_field]
     prompts = {"prompts": list(res)}
     logger.info("Prompts source path %s name %s split %s: count=%d", path, name, dataset_split, len(res))
     return prompts
+
+
+_CHAT_PROMPT_FIELD_ALIASES = ("prompts", "prompt", "conversation", "conversations", "messages", "turns")
+_CHAT_IMAGE_FIELD_ALIASES = ("input_images", "images", "image", "media")
+_CHAT_GROUP_ID_COLUMNS = ("conversation_id", "chat_id")
+_USER_CHAT_ROLES = ("user", "human")
+
+
+def _resolve_chat_field(fields, requested_field, aliases):
+    field_set = set(fields)
+    if requested_field in field_set:
+        return requested_field
+    if requested_field in (None, "text"):
+        return next((alias for alias in aliases if alias in field_set), None)
+    return None
+
+
+def _parse_json_list_cell(value, *, strict=True):
+    if isinstance(value, list):
+        return value
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped.startswith("["):
+        return None
+    if not strict and not stripped.endswith("]"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        if not strict:
+            return None
+        raise ValueError(f"Expected a valid JSON list for chat dataset field, got {value!r}") from exc
+    if not isinstance(parsed, list):
+        if not strict:
+            return None
+        raise ValueError(f"Expected a JSON list for chat dataset field, got {type(parsed).__name__}")
+    return parsed
+
+
+def _resolve_chat_images(raw_images, load_image_fn, base_dir=None, image_dir=None):
+    if raw_images is None:
+        return None
+    if isinstance(raw_images, float) and pd.isna(raw_images):
+        return None
+    parsed = _parse_json_list_cell(raw_images)
+    items = parsed if parsed is not None else (raw_images if isinstance(raw_images, list) else [raw_images])
+
+    resolved = []
+    for item in items:
+        if item is None or (isinstance(item, float) and pd.isna(item)):
+            continue
+        if isinstance(item, Image.Image):
+            resolved.append(item)
+        elif isinstance(item, dict):
+            if item.get("bytes") is not None:
+                resolved.append(Image.open(io.BytesIO(item["bytes"])).convert("RGB"))
+            elif item.get("path"):
+                resolved.extend(_resolve_chat_images(item["path"], load_image_fn, base_dir, image_dir) or [])
+            elif item.get("url"):
+                resolved.append(load_image_fn(item["url"]))
+        elif isinstance(item, str):
+            text = item.strip()
+            if not text or text.lower() == "none":
+                continue
+            if not text.startswith(("http://", "https://")):
+                path = Path(text)
+                if not path.is_absolute():
+                    root = Path(image_dir) if image_dir else base_dir
+                    if root is not None:
+                        text = str(root / path)
+            resolved.append(load_image_fn(text))
+        else:
+            resolved.append(load_image_fn(item))
+
+    return resolved or None
+
+
+def _extract_turn_content(raw_content):
+    if not isinstance(raw_content, list):
+        return str(raw_content), None
+    text_parts = []
+    block_images = []
+    for block in raw_content:
+        if isinstance(block, str):
+            text_parts.append(block)
+        elif isinstance(block, dict):
+            block_type = block.get("type")
+            if block_type == "text" and block.get("text") is not None:
+                text_parts.append(str(block["text"]))
+            elif block_type in ("image", "image_url"):
+                img = block.get("image") or block.get("image_url")
+                if isinstance(img, dict):
+                    img = img.get("url")
+                if img is not None:
+                    block_images.append(img)
+    return "\n".join(text_parts), block_images or None
+
+
+def _extract_chat_turns(raw_turns, prompt_field=None):
+    if isinstance(raw_turns, str):
+        parsed = _parse_json_list_cell(raw_turns, strict=False)
+        if parsed is not None:
+            raw_turns = parsed
+        elif raw_turns:
+            return [(raw_turns, None)]
+        else:
+            raise ValueError("Conversation entry must contain at least one non-empty turn")
+
+    if not isinstance(raw_turns, (list, tuple)):
+        raise ValueError(f"Expected conversation turns as a list or string, got {type(raw_turns).__name__}")
+
+    prompt_keys = (prompt_field, "text", "prompt", "value", "content")
+    image_keys = ("input_images", "images", "image", "media")
+    turns = []
+    for turn in raw_turns:
+        if isinstance(turn, str):
+            turns.append((turn, None))
+            continue
+        if not isinstance(turn, dict):
+            raise ValueError(f"Unsupported chat turn type: {type(turn).__name__}")
+
+        role = turn.get("role", turn.get("from"))
+        if role is not None and str(role).strip().lower() not in _USER_CHAT_ROLES:
+            continue
+
+        raw_val = next((turn[k] for k in prompt_keys if k and k in turn and turn[k] is not None), None)
+        if raw_val is None:
+            raise ValueError(f"Chat turn dict is missing prompt text field (keys: {list(turn.keys())})")
+        prompt_text, content_images = _extract_turn_content(raw_val)
+
+        turn_images = next((turn[k] for k in image_keys if k in turn and turn[k] not in (None, [], "")), None)
+        if turn_images is None:
+            turn_images = content_images
+        turns.append((prompt_text, turn_images))
+
+    if not turns:
+        raise ValueError("Conversation entry must contain at least one user turn")
+    return turns
+
+
+def _prepare_chat_prompts(records, args, base_dir=None):
+    is_visual = getattr(args, "model_type", None) == "visual-text-chat"
+    num_samples = getattr(args, "num_samples", None)
+    if num_samples is not None:
+        records = records[:num_samples]
+
+    load_image_fn = None
+    image_dir = getattr(args, "image_dir", None)
+    if is_visual:
+        from transformers.image_utils import load_image as load_image_fn
+
+    conversations = []
+    for record in records:
+        row_images = None
+        if isinstance(record, list):
+            turns = _extract_chat_turns(record, prompt_field=args.dataset_field)
+        elif isinstance(record, dict):
+            col = _resolve_chat_field(record.keys(), args.dataset_field, _CHAT_PROMPT_FIELD_ALIASES)
+            if col is None:
+                raise ValueError(
+                    f"Chat dataset record does not contain field '{args.dataset_field}', got keys: {list(record.keys())}"
+                )
+            turns = _extract_chat_turns(record[col], prompt_field=args.dataset_field)
+            img_col = next((f for f in _CHAT_IMAGE_FIELD_ALIASES if f in record), None)
+            row_images = record[img_col] if img_col is not None else None
+        else:
+            raise ValueError(f"Unsupported chat dataset record type: {type(record).__name__}")
+
+        if not is_visual:
+            conversations.append([text for text, _ in turns])
+            continue
+
+        has_turn_images = any(bool(turn_imgs) for _, turn_imgs in turns)
+        per_turn_row_images = [None] * len(turns)
+        if not has_turn_images and row_images is not None:
+            parsed_imgs = _parse_json_list_cell(row_images)
+            candidate_imgs = parsed_imgs if parsed_imgs is not None else row_images
+            if (
+                isinstance(candidate_imgs, list)
+                and len(candidate_imgs) == len(turns)
+                and all(item is None or isinstance(item, list) for item in candidate_imgs)
+            ):
+                per_turn_row_images = candidate_imgs
+            else:
+                per_turn_row_images[0] = candidate_imgs
+
+        chat_inputs: list[VisualTextChatInput] = []
+        for idx, (prompt_text, turn_imgs) in enumerate(turns):
+            raw_imgs = turn_imgs if has_turn_images else per_turn_row_images[idx]
+            chat_inputs.append(
+                {
+                    "prompt": prompt_text,
+                    "images": _resolve_chat_images(raw_imgs, load_image_fn, base_dir=base_dir, image_dir=image_dir),
+                    "videos": None,
+                }
+            )
+        conversations.append(chat_inputs)
+
+    if not conversations:
+        raise ValueError("Chat dataset contains no conversations")
+
+    if is_visual:
+        return conversations
+    return {"prompts": conversations}
+
+
+def _load_chat_csv_prompts(dataset_path: Path, args):
+    df = pd.read_csv(dataset_path, dtype=str, keep_default_na=False)
+    prompt_col = _resolve_chat_field(df.columns, args.dataset_field, _CHAT_PROMPT_FIELD_ALIASES)
+    if prompt_col is None:
+        raise ValueError(
+            f"Local dataset CSV '{dataset_path}' must contain '{args.dataset_field}' "
+            f"or a chat prompt column, got columns: {list(df.columns)}."
+        )
+    img_col = next((f for f in _CHAT_IMAGE_FIELD_ALIASES if f in df.columns), None)
+    group_col = next((f for f in _CHAT_GROUP_ID_COLUMNS if f in df.columns), None)
+
+    if group_col is not None:
+        records = []
+        for _, group in df.groupby(group_col, sort=False):
+            conv = []
+            for _, row in group.iterrows():
+                turn = {"text": row[prompt_col]}
+                if img_col is not None and row[img_col] != "":
+                    turn["images"] = row[img_col]
+                conv.append(turn)
+            records.append(conv)
+    else:
+        records = [
+            {prompt_col: row[prompt_col], **({img_col: row[img_col]} if img_col is not None else {})}
+            for _, row in df.iterrows()
+        ]
+
+    return _prepare_chat_prompts(records, args, base_dir=dataset_path.resolve().parent)
+
+
+def _prepare_chat_hf_prompts(data, args):
+    num_samples = getattr(args, "num_samples", None)
+    if isinstance(data, dict):
+        columns = list(data.keys())
+        if _resolve_chat_field(columns, args.dataset_field, _CHAT_PROMPT_FIELD_ALIASES) is None:
+            raise ValueError(f"Dataset does not contain field '{args.dataset_field}', got columns: {columns}")
+        num_rows = len(next(iter(data.values()), []))
+        limit = min(num_samples, num_rows) if num_samples is not None else num_rows
+        records = [{col: data[col][i] for col in columns} for i in range(limit)]
+    else:
+        if (
+            hasattr(data, "column_names")
+            and _resolve_chat_field(data.column_names, args.dataset_field, _CHAT_PROMPT_FIELD_ALIASES) is None
+        ):
+            raise ValueError(
+                f"Dataset does not contain field '{args.dataset_field}', got columns: {list(data.column_names)}"
+            )
+        if num_samples is not None and hasattr(data, "select"):
+            data = data.select(range(min(num_samples, len(data))))
+        records = list(islice(data, num_samples)) if num_samples is not None else list(data)
+    return _prepare_chat_prompts(records, args)
 
 
 def prepare_image_to_image_prompts(data, args):
@@ -1624,6 +1901,7 @@ def create_evaluator(base_model, args):
             return EvaluatorCLS(
                 base_model=base_model,
                 gt_data=args.gt_data,
+                test_data=get_prompts(),
                 tokenizer=tokenizer,
                 num_samples=args.num_samples,
                 similarity_model_id=args.data_encoder,
