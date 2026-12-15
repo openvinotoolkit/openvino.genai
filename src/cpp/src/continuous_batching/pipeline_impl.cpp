@@ -1389,6 +1389,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
                 }
             }
             m_sampler->clear_request_info(request->get_request_id());
+            if (m_model_runner) {
+                m_model_runner->set_initial_hidden_state(request->get_request_id(), ov::Tensor{});
+            }
             requests_iterator = m_requests.erase(requests_iterator);
         } else {
             requests_iterator++;
