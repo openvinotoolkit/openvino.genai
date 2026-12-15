@@ -128,11 +128,23 @@ TEST(Code2WavFrameBuckets, DefaultStreamedChunksShareTheSmallestBucket) {
     }
 }
 
-TEST(Code2WavFrameBuckets, LongerDecodesRoundUpToPowersOfTwo) {
+TEST(Code2WavFrameBuckets, DecodesUpTo256FramesRoundUpToPowersOfTwo) {
     EXPECT_EQ(ov::genai::code2wav_bucket_frames(33), size_t{64});
     EXPECT_EQ(ov::genai::code2wav_bucket_frames(64), size_t{64});
     EXPECT_EQ(ov::genai::code2wav_bucket_frames(65), size_t{128});
-    EXPECT_EQ(ov::genai::code2wav_bucket_frames(1000), size_t{1024});
+    EXPECT_EQ(ov::genai::code2wav_bucket_frames(129), size_t{256});
+    EXPECT_EQ(ov::genai::code2wav_bucket_frames(256), size_t{256});
+}
+
+TEST(Code2WavFrameBuckets, LongerDecodesRoundUpToMultiplesOf64) {
+    EXPECT_EQ(ov::genai::code2wav_bucket_frames(257), size_t{320});
+    EXPECT_EQ(ov::genai::code2wav_bucket_frames(320), size_t{320});
+    EXPECT_EQ(ov::genai::code2wav_bucket_frames(321), size_t{384});
+    EXPECT_EQ(ov::genai::code2wav_bucket_frames(2049), size_t{2112});
+    for (size_t frames = 257; frames <= 4096; frames++) {
+        const size_t bucket = ov::genai::code2wav_bucket_frames(frames);
+        EXPECT_TRUE(bucket % 64 == 0 && bucket >= frames && bucket - frames < 64) << frames << " -> " << bucket;
+    }
 }
 
 TEST(Code2WavFrameBuckets, PaddingRepeatsTheLastFrameOfEveryGroup) {

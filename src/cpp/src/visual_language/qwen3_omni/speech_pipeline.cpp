@@ -75,8 +75,11 @@ bool code2wav_uses_frame_buckets(const std::vector<std::string>& execution_devic
 
 size_t code2wav_bucket_frames(size_t frames) {
     size_t bucket = 32;
-    while (bucket < frames) {
+    while (bucket < frames && bucket < 256) {
         bucket *= 2;
+    }
+    if (bucket < frames) {
+        bucket = (frames + 63) / 64 * 64;
     }
     return bucket;
 }
@@ -863,14 +866,14 @@ ov::Tensor Qwen3OmniSpeechPipeline::codes_to_wav(const ov::Tensor& codes) {
         m_code2wav.set_tensor("codes", m_code2wav_padded_codes);
     }
     m_code2wav.infer();
-    auto waveform = m_code2wav.get_tensor("waveform");
-    auto wav_shape = waveform.get_shape();
-
-    GENAI_INFO("Speech: code2wav output waveform shape=[%zu, %zu, %zu], total_samples=%zu",
-               wav_shape[0], wav_shape[1], wav_shape[2], waveform.get_size());
 
     // The output tensor is reused by the next inference, so the result is always a copy.
-    return trim_code2wav_waveform(waveform, (bucket - frames) * m_config.code2wav_samples_per_frame);
+    auto waveform = trim_code2wav_waveform(m_code2wav.get_tensor("waveform"),
+                                           (bucket - frames) * m_config.code2wav_samples_per_frame);
+    const auto wav_shape = waveform.get_shape();
+    GENAI_INFO("Speech: code2wav output waveform shape=[%zu, %zu, %zu], total_samples=%zu",
+               wav_shape[0], wav_shape[1], wav_shape[2], waveform.get_size());
+    return waveform;
 }
 
 /// @brief Pulls the thinker -> talker bridge into absolutely-indexed arrays, blocking only when

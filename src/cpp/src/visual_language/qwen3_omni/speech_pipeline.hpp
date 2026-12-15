@@ -76,9 +76,11 @@ struct Qwen3OmniSpeechConfig {
 /// count in each of its first 8 chunks.
 bool code2wav_uses_frame_buckets(const std::vector<std::string>& execution_devices);
 
-/// @brief Frame count that code2wav runs at for @p frames frames: the smallest power of two that is at
-/// least 32 and at least @p frames.
-/// Every streamed chunk with the default settings (up to 25 frames of left context plus 4) maps to 32.
+/// @brief Frame count that code2wav runs at for @p frames frames: 32, the next power of two up to 256, and
+/// past 256 the next multiple of 64, so that a long (non-streamed) decode runs at most 63 extra frames.
+/// Every streamed chunk with the default settings (up to 25 frames of left context plus 4) maps to 32, the
+/// bucket that runs at load. Larger chunk settings move to the next bucket, which is created on its first
+/// use: with audio_chunk_frames = 10, chunks reach 35 frames and run at 64.
 size_t code2wav_bucket_frames(size_t frames);
 
 /// @brief Copy @p codes [1, groups, frames] into @p padded as [1, groups, bucket], repeating the last frame.
