@@ -1398,3 +1398,14 @@ class TestLTX2TextSequenceLength:
         for name in LTX2_TEXT_INPUTS["transformer"]:
             with _rejected_by_static_axis():
                 _infer_transformer(transformer, video_generation_model, 24, wrong_text_input=name)
+
+    @pytest.mark.parametrize("text_len", [0, -2])
+    def test_invalid_text_length_is_rejected(self, video_generation_model, text_len):
+        connectors = ov_genai.LTX2TextConnectors(str(Path(video_generation_model) / "connectors"))
+        with pytest.raises(RuntimeError, match="must be -1 or a positive value"):
+            connectors.reshape(1, text_len)
+        transformer = ov_genai.LTX2VideoTransformer3DModel(str(Path(video_generation_model) / "transformer"))
+        with pytest.raises(RuntimeError, match="must be -1 or a positive value"):
+            transformer.reshape(
+                1, TRANSFORMER_FRAMES, TRANSFORMER_SIZE, TRANSFORMER_SIZE, TRANSFORMER_AUDIO_FRAMES, text_len
+            )
