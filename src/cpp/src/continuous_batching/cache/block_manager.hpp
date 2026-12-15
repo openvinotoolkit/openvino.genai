@@ -25,6 +25,7 @@ class CacheBlock {
     int m_index;
     size_t m_hash;
     bool m_has_published_hash;
+    size_t m_prefix_depth;
     std::chrono::time_point<std::chrono::steady_clock> m_timestamp;
 public:
     using Ptr = std::shared_ptr<CacheBlock>;
@@ -34,6 +35,7 @@ public:
           m_index(index),
           m_hash(0),
           m_has_published_hash(false),
+          m_prefix_depth(0),
           m_timestamp(std::chrono::steady_clock::now()) { }
 
     int get_index() const {
@@ -91,6 +93,15 @@ public:
 
     void clear_published_hash() {
         m_has_published_hash = false;
+        m_prefix_depth = 0;
+    }
+
+    void set_prefix_depth(size_t prefix_depth) {
+        m_prefix_depth = prefix_depth;
+    }
+
+    size_t get_prefix_depth() const {
+        return m_prefix_depth;
     }
 
     void set_timestamp(const std::chrono::time_point<std::chrono::steady_clock>& timestamp) {
@@ -114,12 +125,30 @@ class OverwritableBlocksHashStore {
     std::map<size_t, BlocksPerLayer> m_blocks;
     friend class BlockAllocator;
     size_t m_num_layers;
+    bool m_evict_deepest_on_tie;
     public:
     /**
      * Constructs the BlockHashStore.
      * @param num_layers The number of separate attention layers with KV caches in the LLM associated with the pipeline.
+     * @param evict_deepest_on_tie When timestamps are equal, evict deeper prefix blocks first (tail-first)
+     *        for full-prefix caches (KV), or shallower checkpoints first for latest-only caches (LA).
      */
-    explicit OverwritableBlocksHashStore(size_t num_layers = 1) : m_num_layers(num_layers) { OPENVINO_ASSERT(num_layers != 0, "num_layers must be non-zero"); }
+    explicit OverwritableBlocksHashStore(size_t num_layers = 1, bool evict_deepest_on_tie = true)
+        : m_num_layers(num_layers),
+          m_evict_deepest_on_tie(evict_deepest_on_tie) {
+        OPENVINO_ASSERT(num_layers != 0, "num_layers must be non-zero");
+    }
+
+    bool is_better_eviction_candidate(const CacheBlock::Ptr& lhs, const CacheBlock::Ptr& rhs) const {
+        const auto lhs_ts = lhs->get_timestamp();
+        const auto rhs_ts = rhs->get_timestamp();
+        if (lhs_ts != rhs_ts) {
+            return lhs_ts < rhs_ts;
+        }
+        const size_t lhs_depth = lhs->get_prefix_depth();
+        const size_t rhs_depth = rhs->get_prefix_depth();
+        return m_evict_deepest_on_tie ? (lhs_depth > rhs_depth) : (lhs_depth < rhs_depth);
+    }
 
     /**
      * Registers allocated KV cache blocks as overwritable. The blocks must not be owned by any sequence.
@@ -173,7 +202,12 @@ class OverwritableBlocksHashStore {
         if (m_blocks.empty()) {
             return {};
         }
-        auto hash_and_blocks_for_all_layers = std::min_element(std::begin(m_blocks), std::end(m_blocks), [](const auto& lhs, const auto& rhs) -> bool { return lhs.second[0]->get_timestamp() < rhs.second[0]->get_timestamp(); });
+        auto hash_and_blocks_for_all_layers = std::min_element(
+            std::begin(m_blocks),
+            std::end(m_blocks),
+            [this](const auto& lhs, const auto& rhs) -> bool {
+                return is_better_eviction_candidate(lhs.second[0], rhs.second[0]);
+            });
         auto blocks_for_all_layers = hash_and_blocks_for_all_layers->second;
         for (auto& block_ptr : blocks_for_all_layers) {
             block_ptr->increment();
@@ -285,6 +319,7 @@ public:
         BlocksPerLayer blocks;
         std::optional<uint64_t> evicted_hash;
         std::optional<std::chrono::time_point<std::chrono::steady_clock>> evicted_timestamp;
+        std::optional<size_t> evicted_prefix_depth;
         std::optional<uint64_t> erased_hash;
 
         operator BlocksPerLayer&() {
@@ -334,8 +369,14 @@ public:
      * @param num_layers The number of separate block-table layers associated with the allocator.
      * Blocks returned will be vectors with this size, each vector entry to be associated with a separate cache layer.
      */
-    BlockAllocator(size_t num_blocks, bool enable_prefix_caching, size_t num_layers = 1) :
-            m_total_num_blocks(num_blocks), m_num_layers(num_layers), m_enable_prefix_caching(enable_prefix_caching), m_overwriteable_blocks(num_layers) {
+    BlockAllocator(size_t num_blocks,
+                   bool enable_prefix_caching,
+                   size_t num_layers = 1,
+                   bool evict_deepest_on_tie = true) :
+            m_total_num_blocks(num_blocks),
+            m_num_layers(num_layers),
+            m_enable_prefix_caching(enable_prefix_caching),
+            m_overwriteable_blocks(num_layers, evict_deepest_on_tie) {
         OPENVINO_ASSERT(num_layers != 0, "num_layers must be non-zero");
         OPENVINO_ASSERT(num_blocks <= static_cast<size_t>(std::numeric_limits<int>::max()),
                         "num_blocks ", num_blocks, " exceeds the maximum allowed block index (", std::numeric_limits<int>::max(), ")");
@@ -459,8 +500,9 @@ public:
                 candidates.push_back(iterator);
             }
             std::partial_sort(candidates.begin(), candidates.begin() + eviction_count, candidates.end(),
-                              [](const StoreIterator& left, const StoreIterator& right) {
-                                  return left->second.front()->get_timestamp() < right->second.front()->get_timestamp();
+                              [this](const StoreIterator& left, const StoreIterator& right) {
+                                  return m_overwriteable_blocks.is_better_eviction_candidate(left->second.front(),
+                                                                                             right->second.front());
                               });
         }
         std::vector<UncachedBlockAllocation> allocations(num_blocks);
@@ -487,6 +529,7 @@ public:
         for (const auto& allocation : allocations) {
             block_indices.push_back(allocation.blocks.front()->get_index());
         }
+        const auto timestamp = std::chrono::steady_clock::now();
         for (size_t row = 0; row < num_blocks; ++row) {
             auto& allocation = allocations[row];
             if (row >= fresh_count) {
@@ -504,6 +547,7 @@ public:
                 }
                 allocation.blocks[layer]->increment();
                 allocation.blocks[layer]->clear_published_hash();
+                allocation.blocks[layer]->set_timestamp(timestamp);
             }
         }
         return allocations;
@@ -538,12 +582,14 @@ public:
 
     CacheBlockAllocationResult acquire_unpublished_block(std::map<uint64_t, BlocksPerLayer>& cached_blocks) {
         CacheBlockAllocationResult result;
+        const auto timestamp = std::chrono::steady_clock::now();
         if (m_free_blocks_num[0] > 0) {
             result.blocks.reserve(m_num_layers);
             for (size_t layer_idx = 0; layer_idx < m_num_layers; ++layer_idx) {
                 CacheBlock::Ptr allocated_block = m_free_blocks[layer_idx].front();
                 allocated_block->increment();
                 allocated_block->clear_published_hash();
+                allocated_block->set_timestamp(timestamp);
                 result.blocks.push_back(allocated_block);
                 m_free_blocks[layer_idx].pop_front();
                 --m_free_blocks_num[layer_idx];
@@ -556,11 +602,13 @@ public:
         result.blocks = m_overwriteable_blocks.get_lru_block_to_overwrite();
         result.evicted_hash = result.blocks.front()->get_hash();
         result.evicted_timestamp = result.blocks.front()->get_timestamp();
+        result.evicted_prefix_depth = result.blocks.front()->get_prefix_depth();
         if (erase_registration_if_owned(*result.evicted_hash, result.blocks, cached_blocks)) {
             result.erased_hash = result.evicted_hash;
         }
         for (auto& block : result.blocks) {
             block->clear_published_hash();
+            block->set_timestamp(timestamp);
         }
         return result;
     }
@@ -576,12 +624,41 @@ public:
         for (auto& block : allocation.blocks) {
             block->set_hash(*allocation.evicted_hash);
             block->set_timestamp(*allocation.evicted_timestamp);
+            if (allocation.evicted_prefix_depth.has_value()) {
+                block->set_prefix_depth(*allocation.evicted_prefix_depth);
+            }
             block->release();
         }
         if (allocation.erased_hash.has_value()) {
             cached_blocks[*allocation.erased_hash] = allocation.blocks;
         }
         m_overwriteable_blocks.add(allocation.blocks);
+    }
+
+    bool can_recycle_overwritable_block(uint64_t hash, const BlocksPerLayer& expected_blocks) const {
+        const auto it = m_overwriteable_blocks.m_blocks.find(hash);
+        if (it == m_overwriteable_blocks.m_blocks.end() || it->second != expected_blocks) {
+            return false;
+        }
+        return std::all_of(expected_blocks.begin(),
+                           expected_blocks.end(),
+                           [](const CacheBlock::Ptr& block) { return block->is_free(); });
+    }
+
+    void recycle_overwritable_block_prepared(uint64_t hash,
+                                             std::vector<std::list<CacheBlock::Ptr>>& free_nodes) noexcept {
+        const auto it = m_overwriteable_blocks.m_blocks.find(hash);
+        if (it == m_overwriteable_blocks.m_blocks.end()) {
+            return;
+        }
+        BlocksPerLayer recycled = std::move(it->second);
+        m_overwriteable_blocks.m_blocks.erase(it);
+        for (size_t layer_idx = 0; layer_idx < m_num_layers; ++layer_idx) {
+            recycled[layer_idx]->clear_published_hash();
+            free_nodes[layer_idx].front() = std::move(recycled[layer_idx]);
+            m_free_blocks[layer_idx].splice(m_free_blocks[layer_idx].end(), free_nodes[layer_idx]);
+            ++m_free_blocks_num[layer_idx];
+        }
     }
 
     /**
@@ -742,11 +819,13 @@ public:
         CacheBlockAllocationResult result;
         if (m_free_blocks_num[0] > 0) {
             // allocate new empty block
+            const auto timestamp = std::chrono::steady_clock::now();
             result.blocks.reserve(m_num_layers);
             for (size_t i = 0; i < m_num_layers; i++) {
                 CacheBlock::Ptr allocated_block = m_free_blocks[i].front();
                 allocated_block->increment();
                 allocated_block->set_hash(hash);
+                allocated_block->set_timestamp(timestamp);
                 result.blocks.push_back(allocated_block);
                 m_free_blocks[i].pop_front();
                 --m_free_blocks_num[i];
@@ -815,12 +894,19 @@ public:
         return cached == cached_blocks.end() ? BlocksPerLayer{} : cached->second;
     }
 
-    void acquire_prepared_cached_block(uint64_t hash, const BlocksPerLayer& blocks) noexcept {
+    void acquire_prepared_cached_block(
+        uint64_t hash,
+        const BlocksPerLayer& blocks,
+        const std::chrono::time_point<std::chrono::steady_clock>& timestamp) noexcept {
         m_overwriteable_blocks.m_blocks.erase(hash);
         for (const auto& block : blocks) {
             block->increment();
-            block->set_timestamp(std::chrono::steady_clock::now());
+            block->set_timestamp(timestamp);
         }
+    }
+
+    void acquire_prepared_cached_block(uint64_t hash, const BlocksPerLayer& blocks) noexcept {
+        acquire_prepared_cached_block(hash, blocks, std::chrono::steady_clock::now());
     }
 
     /**
@@ -937,8 +1023,9 @@ public:
         void apply() {
             OPENVINO_ASSERT(m_lock.owns_lock() && !m_applied,
                             "Prepared prefix restore was already applied or moved");
+            const auto timestamp = std::chrono::steady_clock::now();
             for (const auto& [hash, blocks] : m_blocks) {
-                m_owner.m_allocator.acquire_prepared_cached_block(hash, blocks);
+                m_owner.m_allocator.acquire_prepared_cached_block(hash, blocks, timestamp);
             }
             for (const auto& [seq_id, live] : m_live_states) {
                 for (const auto& row : live.rows) {
@@ -1225,7 +1312,8 @@ public:
     BlockManager(int num_blocks, bool enable_prefix_caching, size_t block_size, size_t num_layers = 1,
                  size_t fixed_blocks_per_sequence = 0, bool restore_latest_prefix_block_only = false,
                  size_t max_total_blocks = 0)
-        : m_allocator(num_blocks, enable_prefix_caching, num_layers), m_enable_prefix_caching(enable_prefix_caching), m_block_size(block_size),
+        : m_allocator(num_blocks, enable_prefix_caching, num_layers, !restore_latest_prefix_block_only),
+          m_enable_prefix_caching(enable_prefix_caching), m_block_size(block_size),
         m_num_layers(num_layers), m_fixed_blocks_per_sequence(fixed_blocks_per_sequence),
         m_max_total_blocks(max_total_blocks),
         m_restore_latest_prefix_block_only(restore_latest_prefix_block_only) {
@@ -2611,6 +2699,7 @@ public:
                         for (size_t i = 0; i < effective_num_layers; i++) {
                             auto& last_block = last_blocks[i];
                             last_block->set_hash(hash);
+                            last_block->set_prefix_depth(content_length);
                         }
                         m_prefix_hash_to_cached_blocks.erase(prev_hash);
                         m_prefix_hash_to_cached_blocks[hash] = last_blocks;
@@ -2651,9 +2740,18 @@ public:
         }
 
         const size_t logical_start = get_block_table_logical_start_unlocked(seq_id);
+        struct PreparedReplacement {
+            std::map<uint64_t, BlocksPerLayer>::iterator registry_it;
+            BlocksPerLayer new_blocks;
+            std::vector<std::list<CacheBlock::Ptr>> free_nodes;
+            size_t content_length = 0;
+        };
         std::map<uint64_t, BlocksPerLayer> prepared_blocks;
+        std::map<uint64_t, size_t> prepared_depths;
         std::map<uint64_t, size_t> prepared_hash_lengths;
         std::map<size_t, size_t> prepared_length_counts;
+        std::vector<PreparedReplacement> prepared_replacements;
+        std::vector<BlocksPerLayer> live_existing_to_touch;
         for (size_t logical_block_idx = processed_before / m_block_size;
              logical_block_idx < processed_after / m_block_size; ++logical_block_idx) {
             if (logical_block_idx < logical_start) {
@@ -2689,19 +2787,39 @@ public:
                     OPENVINO_ASSERT(cached_block->has_published_hash() && cached_block->get_hash() == hash,
                                     "Cached prefix identity must refer to verified published blocks");
                 }
+                if (m_allocator.can_recycle_overwritable_block(hash, cached_blocks_it->second)) {
+                    PreparedReplacement replacement;
+                    replacement.registry_it = cached_blocks_it;
+                    replacement.new_blocks = std::move(completed_blocks);
+                    replacement.free_nodes.resize(m_num_layers);
+                    for (auto& layer_nodes : replacement.free_nodes) {
+                        layer_nodes.emplace_back();
+                    }
+                    replacement.content_length = content_length;
+                    prepared_replacements.push_back(std::move(replacement));
+                } else {
+                    live_existing_to_touch.push_back(cached_blocks_it->second);
+                }
                 continue;
             }
             const auto [prepared_it, inserted] = prepared_blocks.emplace(hash, std::move(completed_blocks));
             OPENVINO_ASSERT(inserted, "Crossed cache boundaries must have distinct prefix identities");
+            prepared_depths.emplace(prepared_it->first, content_length);
             if (content_length_it == m_cached_hash_to_content_length.end()) {
                 prepared_hash_lengths.emplace(prepared_it->first, content_length);
                 ++prepared_length_counts[content_length];
             }
         }
 
+        const bool had_updates =
+            !prepared_blocks.empty() || !prepared_replacements.empty() || !live_existing_to_touch.empty();
+        const auto timestamp = std::chrono::steady_clock::now();
         for (const auto& [hash, blocks] : prepared_blocks) {
+            const size_t depth = prepared_depths.at(hash);
             for (const CacheBlock::Ptr& block : blocks) {
                 block->set_hash(hash);
+                block->set_prefix_depth(depth);
+                block->set_timestamp(timestamp);
             }
         }
         m_prefix_hash_to_cached_blocks.merge(prepared_blocks);
@@ -2713,6 +2831,37 @@ public:
         }
         m_cached_content_length_ref_counts.merge(prepared_length_counts);
         m_cached_hash_to_content_length.merge(prepared_hash_lengths);
+
+        for (auto& replacement : prepared_replacements) {
+            const uint64_t hash = replacement.registry_it->first;
+            m_allocator.recycle_overwritable_block_prepared(hash, replacement.free_nodes);
+            for (const CacheBlock::Ptr& block : replacement.new_blocks) {
+                block->set_hash(hash);
+                block->set_prefix_depth(replacement.content_length);
+                block->set_timestamp(timestamp);
+            }
+            replacement.registry_it->second = std::move(replacement.new_blocks);
+        }
+        for (const auto& existing_blocks : live_existing_to_touch) {
+            for (const CacheBlock::Ptr& block : existing_blocks) {
+                block->set_timestamp(timestamp);
+            }
+        }
+        if (had_updates && !m_restore_latest_prefix_block_only) {
+            const size_t end_logical = processed_after / m_block_size;
+            const size_t published_end_idx =
+                end_logical > logical_start
+                    ? std::min(block_table_it->second[0].size(), end_logical - logical_start)
+                    : 0;
+            for (size_t layer_idx = 0; layer_idx < m_num_layers; ++layer_idx) {
+                auto& layer_table = block_table_it->second[layer_idx];
+                for (size_t idx = 0; idx < published_end_idx; ++idx) {
+                    if (layer_table[idx]->has_published_hash()) {
+                        layer_table[idx]->set_timestamp(timestamp);
+                    }
+                }
+            }
+        }
     }
 
     bool restore_cached_blocks(SequenceGroup::Ptr group) {
@@ -2805,11 +2954,11 @@ private:
         }
         auto& block_table = m_block_table[seq_id];
 
+        const auto timestamp = std::chrono::steady_clock::now();
         for (size_t content_len : plan.block_content_lengths) {
             auto blocks = m_allocator.get_cached_block(sequence->get_hash(content_len, m_block_size),
                                                        m_prefix_hash_to_cached_blocks);
             OPENVINO_ASSERT(!blocks.empty(), "Prefix restore plan became unavailable for token position ", content_len);
-            const auto timestamp = std::chrono::steady_clock::now();
             for (size_t layer_idx = 0; layer_idx < block_table.size(); layer_idx++) {
                 auto& block = blocks[layer_idx];
                 block->set_timestamp(timestamp);
@@ -3291,6 +3440,9 @@ private:
         if (allocation_result.erased_hash.has_value()) {
             unregister_cached_hash(*allocation_result.erased_hash);
         }
+        for (const auto& block : allocation_result.blocks) {
+            block->set_prefix_depth(content_length);
+        }
         register_cached_content_length(hash, content_length);
         return allocation_result.blocks;
     }
@@ -3359,6 +3511,7 @@ private:
                     for (size_t layer_idx = 0; layer_idx < m_num_layers; layer_idx++) {
                         auto& lst_blk = m_block_table[sequence_id][layer_idx].back();
                         lst_blk->set_hash(hash);
+                        lst_blk->set_prefix_depth(content_length);
                         m_prefix_hash_to_cached_blocks.erase(prev_hash);
                         last_blocks_vec.push_back(lst_blk);
                     }
