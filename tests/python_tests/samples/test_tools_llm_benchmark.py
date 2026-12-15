@@ -256,18 +256,33 @@ class TestBenchmarkLLM:
         # GenAI decode durations are per token, so with batch_size > 1 the reported 2nd token latency
         # must still be per step (it can't be lower than the latency of one model infer) to get a correct throughput
         report = tmp_path / "report.json"
-        benchmark_script = SAMPLES_PY_DIR / 'llm_bench/benchmark.py'
+        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
         benchmark_py_command = [
-            sys.executable, benchmark_script, "-m", convert_model, "-d", "cpu", "-n", "3", "-ic", "20",
-            "-b", str(batch_size), "-p", "'The capital of France is'", "-rj", report,
+            sys.executable,
+            benchmark_script,
+            "-m",
+            convert_model,
+            "-d",
+            "cpu",
+            "-n",
+            "3",
+            "-ic",
+            "20",
+            "-b",
+            str(batch_size),
+            "-p",
+            "'The capital of France is'",
+            "-rj",
+            report,
         ]
         run_sample(benchmark_py_command)
 
         perfdata = json.loads(report.read_text(encoding="utf-8"))["perfdata"]
         for result in [*perfdata["results"][1:], perfdata["results_averaged"]]:
             assert result["second_avg_latency"] >= result["second_infer_avg_latency"]
-            assert result["second_token_throughput"] == pytest.approx(batch_size * 1000 / result["second_avg_latency"], rel=0.001)
-
+            assert result["second_token_throughput"] == pytest.approx(
+                batch_size * 1000 / result["second_avg_latency"], rel=0.001
+            )
 
     @pytest.mark.samples
     @pytest.mark.parametrize("download_model, sample_args", [
