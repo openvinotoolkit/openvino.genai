@@ -6,6 +6,7 @@ import csv
 import json
 import pytest
 import shutil
+import subprocess
 import sys
 import wave
 import numpy as np
@@ -259,6 +260,56 @@ class TestBenchmarkLLM:
         benchmark_script = SAMPLES_PY_DIR / 'llm_bench/benchmark.py'
         benchmark_py_command = [sys.executable, benchmark_script, "-m" , download_model] + sample_args
         run_sample(benchmark_py_command)
+
+    @pytest.mark.samples
+    @pytest.mark.parametrize("download_model", ["SmolLM2-135M"], indirect=True)
+    def test_python_tool_llm_benchmark_pt_bf16(self, download_model):
+        # SmolLM2 is a LlamaForCausalLM, one of the model families PREC_BF16 is applied to
+        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
+        benchmark_py_command = [
+            sys.executable,
+            benchmark_script,
+            "-m",
+            download_model,
+            "-d",
+            "cpu",
+            "-n",
+            "1",
+            "-f",
+            "pt",
+            "-ic",
+            "10",
+            "-lc",
+            '{"PREC_BF16": true}',
+        ]
+        result = run_sample(benchmark_py_command)
+        assert "Set inference precision to bf16" in result.stdout
+
+    @pytest.mark.samples
+    @pytest.mark.parametrize("download_model", ["tiny-dummy-qwen2"], indirect=True)
+    def test_python_tool_llm_benchmark_pt_gpu_without_cuda(self, download_model):
+        torch = pytest.importorskip("torch")
+        if torch.cuda.is_available():
+            pytest.skip("CUDA is available")
+        # Without CUDA, -d GPU must fail instead of silently benchmarking on CPU
+        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
+        benchmark_py_command = [
+            sys.executable,
+            benchmark_script,
+            "-m",
+            download_model,
+            "-d",
+            "GPU",
+            "-n",
+            "1",
+            "-f",
+            "pt",
+            "-ic",
+            "10",
+        ]
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            run_sample(benchmark_py_command)
+        assert "CUDA is not available" in error.value.output
 
 
     @pytest.mark.samples
