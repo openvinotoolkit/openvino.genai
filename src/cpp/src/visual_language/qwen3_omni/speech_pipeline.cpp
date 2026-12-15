@@ -98,10 +98,16 @@ public:
     }
 
     /// @brief Queues the request of payload; step() runs it.
-    GenerationHandle add_talker_request(const std::shared_ptr<Qwen3OmniTalkerPayload>& payload,
+    GenerationHandle add_talker_request(uint64_t request_id,
+                                        const std::shared_ptr<Qwen3OmniTalkerPayload>& payload,
                                         const GenerationConfig& generation_config) {
         // The pipeline holds no other request: each talker call adds one and steps until it is removed.
-        return m_core->_add_request(0, payload->talker_input, generation_config, std::nullopt, std::nullopt, payload);
+        return m_core->_add_request(request_id,
+                                    payload->talker_input,
+                                    generation_config,
+                                    std::nullopt,
+                                    std::nullopt,
+                                    payload);
     }
 
 private:
@@ -1456,7 +1462,8 @@ bool Qwen3OmniSpeechPipeline::run_talker_on_continuous_batching(const std::share
                                                                 TrailingSupply& trailing,
                                                                 AudioChunker& chunker) {
     const size_t hidden_size = payload->talker_input.get_shape()[2];
-    const GenerationHandle handle = m_talker_cb->add_talker_request(payload, generation_config);
+    constexpr uint64_t request_id = 0;
+    const GenerationHandle handle = m_talker_cb->add_talker_request(request_id, payload, generation_config);
     ov::Tensor trailing_row(ov::element::f32, {1, 1, hidden_size});
     bool thinker_alive = true;
     try {
@@ -1495,9 +1502,7 @@ bool Qwen3OmniSpeechPipeline::run_talker_on_continuous_batching(const std::share
         // Rethrows the failure of the step hook or of the pipeline.
         handle->read_all();
     }
-    if (status == GenerationStatus::IGNORED) {
-        GENAI_WARN("Speech: the talker ran out of KV cache after %zu frames", payload->codes.size());
-    }
+    utils::assert_request_was_scheduled(status, request_id);
     return thinker_alive;
 }
 
