@@ -37,10 +37,11 @@ ov::genai::GenerationStatus status_from_vlm_finish_reasons(
     return ov::genai::GenerationStatus::RUNNING;
 }
 
-void finish_step_payloads(const std::vector<std::shared_ptr<ov::genai::StepRequestPayload>>& payloads) {
-    for (const auto& payload : payloads) {
-        if (payload) {
-            payload->finish_generation();
+void finish_step_payloads(const std::vector<std::shared_ptr<ov::genai::StepRequestPayload>>& payloads,
+                          std::vector<ov::genai::EncodedGenerationResult>& results) {
+    for (size_t i = 0; i < payloads.size(); ++i) {
+        if (const auto& payload = payloads[i]) {
+            payload->finish_generation(results.at(i));
         }
     }
 }
@@ -561,7 +562,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
                                                           original_prompt_ids_list,
                                                           lm_extra_inputs_list,
                                                           step_payloads);
-            finish_step_payloads(step_payloads);
+            finish_step_payloads(step_payloads, encoded_results);
         } else {
             encoded_results = generate(input_embeds_list,
                                        sampling_params,
@@ -846,7 +847,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
                                                           original_prompt_ids_list,
                                                           lm_extra_inputs_list,
                                                           step_payloads);
-            finish_step_payloads(step_payloads);
+            finish_step_payloads(step_payloads, encoded_results);
         } else {
             encoded_results = generate(input_embeds_list,
                                        sampling_params,

@@ -474,7 +474,11 @@ def test_text_streamer_ends_speech_generation(
 
 
 @SKIP_PA_ON_MACOS_ARM64
-def test_paged_attention_slow_text_streamer_does_not_stall_speech(omni_pa_pipe: ov_genai.OmniPipeline) -> None:
+@pytest.mark.parametrize("chunk_frames", [1, 9], ids=["regular_chunk", "final_flush"])
+@pytest.mark.parametrize("status", [ov_genai.StreamingStatus.STOP, ov_genai.StreamingStatus.CANCEL])
+def test_paged_attention_slow_text_streamer_does_not_stall_speech(
+    omni_pa_pipe: ov_genai.OmniPipeline, chunk_frames: int, status: ov_genai.StreamingStatus
+) -> None:
     # The first write waits for a speech chunk, which only a decode that goes on without the text streamer can make.
     chunk_streamed = threading.Event()
 
@@ -483,8 +487,8 @@ def test_paged_attention_slow_text_streamer_does_not_stall_speech(omni_pa_pipe: 
 
         def write(self, token: int | list[int]) -> ov_genai.StreamingStatus:
             super().write(token)
-            self.unblocked = chunk_streamed.wait(timeout=60)
-            return ov_genai.StreamingStatus.STOP
+            self.unblocked = chunk_streamed.wait(timeout=5)
+            return status
 
     def on_chunk(chunk: ov.Tensor) -> ov_genai.StreamingStatus:
         chunk_streamed.set()
@@ -494,7 +498,7 @@ def test_paged_attention_slow_text_streamer_does_not_stall_speech(omni_pa_pipe: 
     result = omni_pa_pipe.generate(
         PROMPT,
         text_config=_text_config(1000),
-        talker_speech_config=_speech_config(8, audio_chunk_frames=1),
+        talker_speech_config=_speech_config(8, audio_chunk_frames=chunk_frames),
         streamer=collector,
         speech_streamer=on_chunk,
     )

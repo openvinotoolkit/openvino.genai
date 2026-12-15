@@ -410,8 +410,6 @@ private:
             }
             throw;
         }
-        // The hook ends the text streamer with the request; this covers a request ended from outside the hook.
-        text_streamer->end();
         OPENVINO_ASSERT(payload->result, "LFM3-Omni speech request ended without a result");
         LFM3SpeechResult speech = std::move(*payload->result);
         const auto stop_time = std::chrono::steady_clock::now();

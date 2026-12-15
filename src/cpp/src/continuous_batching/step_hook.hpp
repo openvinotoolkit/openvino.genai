@@ -20,7 +20,7 @@ public:
     virtual ~StepRequestPayload() = default;
 
     /// @brief Runs on the generate() caller after decoding and before chat history is committed.
-    virtual void finish_generation() {}
+    virtual void finish_generation(EncodedGenerationResult&) {}
 };
 
 /// @brief Model-specific work inside a continuous batching step, for models whose next input is not always the

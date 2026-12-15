@@ -50,10 +50,25 @@ LFM3SpeechPayload::LFM3SpeechPayload(LFM3SpeechRequest request,
       speech_streamer(speech_streamer),
       text_streamer(std::move(text_streamer)) {}
 
-void LFM3SpeechPayload::finish_generation() {
-    if (result) {
-        speech_streamer.end();
+void LFM3SpeechPayload::finish_generation(EncodedGenerationResult& generation) {
+    if (!result) {
+        return;
     }
+    if (text_streamer) {
+        text_streamer->end();
+        const auto status = text_streamer->get_status();
+        if (status != StreamingStatus::RUNNING && generation.m_status == GenerationStatus::FINISHED) {
+            generation.m_status = status == StreamingStatus::CANCEL ? GenerationStatus::CANCEL : GenerationStatus::STOP;
+            const auto reason = status == StreamingStatus::TOOL_CALL_STOP ? GenerationFinishReason::TOOL_CALL
+                                                                         : GenerationFinishReason::STOP;
+            std::fill(generation.m_finish_reasons.begin(), generation.m_finish_reasons.end(), reason);
+            // A late cancel can discard undelivered audio. Chunks already sent to a streamer cannot be taken back.
+            if (status == StreamingStatus::CANCEL && !is_speech_streamer_active(speech_streamer.streamer())) {
+                result->waveform = {};
+            }
+        }
+    }
+    speech_streamer.end();
 }
 
 struct LFM3SpeechStepHook::RequestState final : StepRequestState {
@@ -181,11 +196,8 @@ IStepHook::RequestOutcome LFM3SpeechStepHook::after_slot(const SequenceGroup& re
         }
         // The speech state ends a request on <|text_end|> rules, the frame limit and streamer statuses, the sampler
         // at max_new_tokens and stop tokens. Either way the result is final here, before the handle is notified.
-        if (const auto& text_streamer = state.payload->text_streamer) {
-            // Callbacks of queued tokens run before the result is final, so a status or error of the last one counts.
-            text_streamer->end();
-            speech.accept_text_stream_status(text_streamer->get_status());
-        }
+        // Flush before the caller joins the text worker, which may be waiting for the final audio.
+        speech.accept_text_stream_status(text_stream_status(*state.payload));
         state.result = speech.finish(*m_models);
         // A request only the sampler ended keeps the sampler's reason, unless the final flush stopped or cancelled it.
         if (state.result->status != GenerationStatus::FINISHED || speech.finished()) {

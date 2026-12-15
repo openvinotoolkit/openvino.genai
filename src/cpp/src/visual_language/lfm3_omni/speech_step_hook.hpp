@@ -20,13 +20,12 @@ struct LFM3SpeechPayload final : StepRequestPayload {
                       SpeechStreamerGuard& speech_streamer,
                       std::shared_ptr<ThreadedStreamerWrapper> text_streamer);
 
-    void finish_generation() override;
+    void finish_generation(EncodedGenerationResult& generation) override;
 
     const LFM3SpeechRequest request;
     /// @brief Must outlive the request.
     SpeechStreamerGuard& speech_streamer;
-    /// @brief Optional, started by the caller and ended by the hook in the step the request ends. Its callback runs on
-    /// its own thread, so a mid-answer stop or cancel lands a step later and keeps the slots generated meanwhile.
+    /// @brief Optional worker joined by the caller after the final speech chunk has been delivered.
     const std::shared_ptr<ThreadedStreamerWrapper> text_streamer;
     /// @brief Set once the request finished, stopped or was cancelled.
     std::optional<LFM3SpeechResult> result;
