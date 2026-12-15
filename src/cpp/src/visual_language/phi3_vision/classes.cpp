@@ -812,13 +812,13 @@ bool can_use_ov_vision_preprocess() {
     return !(env && std::string(env) == "CPP");
 }
 
-VisionEncoderPhi3V::VisionEncoderPhi3V(const std::filesystem::path& model_dir,
+VisionEncoderPhi3V::VisionEncoderPhi3V(const VLMModelSource& source,
                                        const std::string& device,
                                        const ov::AnyMap properties)
-    : VisionEncoder(model_dir, device, properties),
+    : VisionEncoder(source, device, properties),
       use_ov_vision_preprocess(can_use_ov_vision_preprocess()) {
     if (use_ov_vision_preprocess) {
-        auto vision_encoder_model = utils::singleton_core().read_model(model_dir / "openvino_vision_embeddings_model.xml");
+        auto vision_encoder_model = source.read_model("vision_embeddings");
         auto model = patch_image_preprocess_into_vision_encoder_model(vision_encoder_model, m_processor_config);
         auto compiled_model = utils::singleton_core().compile_model(
             model, device, utils::get_model_properties(properties, "vision_embeddings", device));
@@ -836,74 +836,23 @@ VisionEncoderPhi3V::VisionEncoderPhi3V(const std::filesystem::path& model_dir,
             return compiled_model.create_infer_request();
         });
 
-    compiled_model = utils::singleton_core().compile_model(
-        model_dir / "openvino_vision_projection_model.xml", device,
-        utils::get_model_properties(properties, "vision_projection", device));
+    compiled_model = source.compile_model("vision_projection",
+                                          device,
+                                          utils::get_model_properties(properties, "vision_projection", device));
     m_ireq_queue_vision_projection = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         compiled_model.get_property(ov::optimal_number_of_infer_requests),
         [&compiled_model]() -> ov::InferRequest {
             return compiled_model.create_infer_request();
         });
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(model_dir, "config.json");
+    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
 }
 
-VisionEncoderPhi3V::VisionEncoderPhi3V(const ModelsMap& models_map,
-                                       const std::filesystem::path& config_dir_path,
-                                       const std::string& device,
-                                       const ov::AnyMap properties)
-    : VisionEncoder(models_map, config_dir_path, device, properties),
-      use_ov_vision_preprocess(can_use_ov_vision_preprocess()) {
-    if (use_ov_vision_preprocess) {
-        const auto& [vision_encoder_model, vision_encoder_weights] = utils::get_model_weights_pair(models_map, "vision_embeddings");
-        auto model_org = utils::singleton_core().read_model(vision_encoder_model, vision_encoder_weights);
-        auto model = patch_image_preprocess_into_vision_encoder_model(model_org, m_processor_config);
-        auto compiled_model = utils::singleton_core().compile_model(
-            model, device, utils::get_model_properties(properties, "vision_embeddings", device));
-
-        m_ireq_queue_vision_encoder = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-            compiled_model.get_property(ov::optimal_number_of_infer_requests),
-            [&compiled_model]() -> ov::InferRequest {
-                return compiled_model.create_infer_request();
-            });
-    }
-
-    auto compiled_model = create_hd_feature_transformer();
-    m_ireq_queue_hd_feature_transformer = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled_model.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled_model]() -> ov::InferRequest {
-            return compiled_model.create_infer_request();
-        });
-
-    const auto& vision_encoder_model = utils::get_model_weights_pair(models_map, "vision_projection").first;
-    const auto& vision_encoder_weights = utils::get_model_weights_pair(models_map, "vision_projection").second;
-    compiled_model = utils::singleton_core().compile_model(
-        vision_encoder_model, vision_encoder_weights, device,
-        utils::get_model_properties(properties, "vision_projection", device));
-    m_ireq_queue_vision_projection = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled_model.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled_model]() -> ov::InferRequest {
-            return compiled_model.create_infer_request();
-        });
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(config_dir_path, "config.json");
-}
-
-InputsEmbedderPhi3V::InputsEmbedderPhi3V(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {}
-
-
-InputsEmbedderPhi3V::InputsEmbedderPhi3V(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {}
+InputsEmbedderPhi3V::InputsEmbedderPhi3V(const VLMConfig& vlm_config,
+                                         const VLMModelSource& source,
+                                         const Tokenizer& tokenizer,
+                                         const std::string& device,
+                                         const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
 
 NormalizedPrompt InputsEmbedderPhi3V::normalize_prompt(const std::string& prompt, size_t base_id, const std::vector<EncodedImage>& images) const {
     return {phi_utils::normalize_prompt(prompt, base_id, images.size(), NATIVE_PATTERN, write_native), {}};

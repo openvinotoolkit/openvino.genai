@@ -3,22 +3,24 @@
 
 #pragma once
 
+#include <filesystem>
+#include <functional>
+#include <regex>
+#include <set>
 #include <string>
 #include <vector>
-#include <filesystem>
-#include <regex>
-#include <functional>
 
-#include "utils.hpp"
 #include "lm_encoding.hpp"
 #include "openvino/genai/tokenizer.hpp"
 #include "openvino/genai/visual_language/pipeline.hpp"
-#include "openvino/runtime/tensor.hpp"
 #include "openvino/runtime/infer_request.hpp"
-#include "visual_language/vlm_config.hpp"
+#include "openvino/runtime/tensor.hpp"
+#include "utils.hpp"
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/vision_encoder.hpp"
 #include "visual_language/vision_token_pruning_processor.hpp"
+#include "visual_language/vlm_config.hpp"
+#include "visual_language/vlm_model_source.hpp"
 
 namespace ov::genai {
 
@@ -78,6 +80,9 @@ public:
     void set_cached_text_embeds_enabled(bool enabled);
 
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const;
+
+    // Token ids the text decode must never sample, for example media placeholders.
+    const std::set<int64_t>& get_suppressed_token_ids() const;
 
     // returns per-layer embeddings callback, or nullptr if not available
     std::function<ov::Tensor(const ov::Tensor& new_input_ids)> get_per_layer_embeddings_callback();
@@ -231,6 +236,8 @@ private:
                                              const std::vector<std::pair<std::size_t, std::size_t>>& history_vision_count = {});
 
         virtual const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const;
+
+        virtual const std::set<int64_t>& get_suppressed_token_ids() const;
 
         virtual std::function<ov::Tensor(const ov::Tensor& new_input_ids)> get_per_layer_embeddings_callback() {
             return nullptr;
@@ -386,20 +393,11 @@ private:
             const Tokenizer& tokenizer,
             EmbeddingsModel::Ptr embedding);
 
-        IInputsEmbedder(
-            const VLMConfig& vlm_config,
-            const std::filesystem::path& model_dir,
-            const Tokenizer& tokenizer,
-            const std::string& device,
-            const ov::AnyMap device_config);
-
-        IInputsEmbedder(
-            const VLMConfig& vlm_config,
-            const ModelsMap& models_map,
-            const Tokenizer& tokenizer,
-            const std::filesystem::path& config_dir_path,
-            const std::string& device,
-            const ov::AnyMap device_config);
+        IInputsEmbedder(const VLMConfig& vlm_config,
+                        const VLMModelSource& source,
+                        const Tokenizer& tokenizer,
+                        const std::string& device,
+                        const ov::AnyMap device_config);
 
         virtual ov::Tensor apply_chat_template_tokenize(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics);
 
@@ -474,6 +472,11 @@ private:
         }
     };
 
+    InputsEmbedder(const VLMModelSource& source,
+                   const Tokenizer& tokenizer,
+                   const std::string& device,
+                   const ov::AnyMap device_config);
+
     std::shared_ptr<IInputsEmbedder> m_impl;
 
     friend class InputsEmbedderMiniCPM;
@@ -499,6 +502,7 @@ private:
     friend class InputsEmbedderMiniCPMv4_7;
     friend class InputsEmbedderMistral3;
     friend class InputsEmbedderLFM3VL;
+    friend class InputsEmbedderLFM3Omni;
     friend class InputsEmbedderMolmo2;
 };
 

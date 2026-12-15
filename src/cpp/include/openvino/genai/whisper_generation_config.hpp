@@ -72,6 +72,9 @@ public:
     // WhisperPipeline("model_path", "CPU", ov::genai::word_timestamps(true));
     bool word_timestamps = false;
 
+    // If `true`, reports the average token log-probability for each processing window.
+    bool return_avg_logprob = false;
+
     /**
      * @brief Encoder attention alignment heads used for word-level timestamps prediction.
      * Each pair represents (layer_index, head_index).
