@@ -131,16 +131,18 @@ Text2SpeechDecodedResults Text2SpeechPipeline::generate(const std::vector<std::s
     SpeechGenerationConfig request_config = m_speech_gen_config;
     request_config.update_generation_config(properties);
     request_config.validate();
-    return m_impl->generate(texts, speaker_embedding, request_config);
+    // Audio streamer may be passed as the `speech_streamer` property.
+    return m_impl->generate(texts, speaker_embedding, request_config, utils::get_speech_streamer_from_map(properties));
 }
 
 Text2SpeechDecodedResults Text2SpeechPipeline::generate(
     const std::vector<std::string>& texts,
     const ov::Tensor& speaker_embedding,
-    const std::optional<SpeechGenerationConfig>& generation_config) {
+    const std::optional<SpeechGenerationConfig>& generation_config,
+    const OmniSpeechStreamerVariant& streamer) {
     const SpeechGenerationConfig request_config = generation_config.has_value() ? *generation_config : m_speech_gen_config;
     request_config.validate();
-    return m_impl->generate(texts, speaker_embedding, request_config);
+    return m_impl->generate(texts, speaker_embedding, request_config, streamer);
 }
 
 SpeechGenerationConfig Text2SpeechPipeline::get_generation_config() const {

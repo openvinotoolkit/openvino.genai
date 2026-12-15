@@ -34,6 +34,9 @@ constexpr const char* TALKER_EMBEDDINGS_NAME = "openvino_talker_embeddings.xml";
 constexpr const char* TALKER_NAME = "openvino_talker_model.xml";  // 4D float attention_mask, last_hidden_state output
 constexpr const char* CODE_PREDICTOR_NAME = "openvino_code_predictor_model.xml";
 constexpr const char* CODEC_ENCODER_NAME = "openvino_codec_encoder.xml";
+// Optional stateful decoder (see qwen3_tts_stateful_decoder.hpp). Exports from before it existed only have
+// CODEC_DECODER_NAME, which then decodes offline; audio output streaming needs the stateful decoder.
+constexpr const char* STATEFUL_DECODER_NAME = "openvino_codec_decoder_stateful.xml";
 
 // Constants used for static-window decoder chunking (NPU/GPU).
 constexpr int64_t DECODER_CHUNK_SIZE = 231;      // effective (non-overlapping) codes fed per chunk
@@ -54,6 +57,7 @@ constexpr const char* TALKER_TEXT_EMBEDDING = "text_embeddings";
 constexpr const char* CODE_PREDICTOR = "code_predictor_model";
 constexpr const char* CODE_PREDICTOR_EMBEDDING = "code_predictor_embeddings";
 constexpr const char* SPEECH_TOKENIZER_DECODER = "codec_decoder";
+constexpr const char* SPEECH_TOKENIZER_DECODER_STATEFUL = "codec_decoder_stateful";
 constexpr const char* SPEECH_TOKENIZER_ENCODER = "codec_encoder";
 constexpr const char* SPEAKER_ENCODER = "speaker_encoder";
 constexpr const char* MEL_PREPROCESS = "mel_preprocess";

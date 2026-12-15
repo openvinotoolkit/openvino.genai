@@ -104,6 +104,10 @@ public:
     // Expected shape: [T, G] or [1, T, G].
     ov::Tensor ref_codec_ids;
 
+    // Audio output streaming (Qwen3-TTS). Only used when a speech streamer is passed to generate().
+    // Codec frames per streamed audio chunk, rounded up to a multiple of 4 (one frame is 1920 samples, 80 ms at 24 kHz).
+    size_t audio_chunk_frames = 4;
+
     void update_generation_config(const ov::AnyMap& config_map = {}) override;
 
     template <typename... Properties>
@@ -133,6 +137,8 @@ static constexpr ov::Property<bool> subtalker_dosample{"subtalker_dosample"};
 static constexpr ov::Property<uint32_t> subtalker_top_k{"subtalker_top_k"};
 static constexpr ov::Property<float> subtalker_top_p{"subtalker_top_p"};
 static constexpr ov::Property<float> subtalker_temperature{"subtalker_temperature"};
+
+static constexpr ov::Property<size_t> audio_chunk_frames{"audio_chunk_frames"};
 
 static constexpr ov::Property<std::string> ref_text{"ref_text"};
 static constexpr ov::Property<ov::Tensor> ref_audio{"ref_audio"};

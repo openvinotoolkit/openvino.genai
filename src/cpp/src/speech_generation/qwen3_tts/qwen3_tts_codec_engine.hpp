@@ -4,6 +4,8 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -15,6 +17,11 @@
 
 namespace ov {
 namespace genai {
+
+namespace qwen3_tts {
+class StatefulDecoder;
+class StatefulDecoderSession;
+}  // namespace qwen3_tts
 
 // Shared Qwen3-TTS codec subsystem: every submodel EXCEPT the talker backbone (talker embedding
 // table, text embedding/projection, code predictor, speech tokenizer encoder/decoder, speaker
@@ -145,6 +152,23 @@ public:
 
     std::vector<float> decode_speech_tokenizer(const std::vector<int64_t>& codes);
 
+    size_t decoder_samples_per_frame() const {
+        return m_decoder_upsample;
+    }
+
+    // The stateful codec decoder (openvino_codec_decoder_stateful.xml, exported by optimum-intel) is compiled when the
+    // engine is created, if the model directory has it. It then decodes everything, offline and streamed; the
+    // one-shot decoder (openvino_codec_decoder.xml) is only used for models exported without it. Audio output
+    // streaming needs it. Every session owns its decoding state, so the sessions of concurrent utterances are
+    // independent. create_stateful_session() returns nullptr when the model has no stateful decoder.
+    std::unique_ptr<qwen3_tts::StatefulDecoderSession> create_stateful_session();
+    bool has_stateful_decoder() const {
+        return static_cast<bool>(m_stateful_decoder);
+    }
+    // Offline decode through the stateful decoder. `ref_codec_ids` (may be empty) is a voice-clone reference whose
+    // audio is not returned.
+    std::vector<float> decode_with_stateful_decoder(const std::vector<int64_t>& codes, const ov::Tensor& ref_codec_ids);
+
     std::vector<bool> compute_suppress_tokens() const;
     std::vector<int64_t> make_speaker_and_codec_prefill_ids(const std::string& language,
                                                             const std::string& speaker) const;
@@ -237,8 +261,10 @@ private:
     // Pre-allocated reusable tensors for infer_predictor_embedding (avoid repeated allocations)
     ov::Tensor m_pred_emb_ids;  // token ids input, reused across calls
     ov::Tensor m_pred_emb_step;  // generation_steps input, reused across calls
-    ov::InferRequest m_speech_tokenizer_decoder;
+    ov::InferRequest m_speech_tokenizer_decoder;  // one-shot decoder; not compiled when the stateful one is
     bool m_decoder_static = false;  // true when reshaped to a fixed DECODER_WINDOW_LEN window (NPU/GPU)
+    std::shared_ptr<qwen3_tts::StatefulDecoder> m_stateful_decoder;  // null: the model has none
+    std::mutex m_perf_mutex;
     ov::InferRequest m_qwen3_mel_preprocess;
     ov::InferRequest m_speaker_encoder;
     ov::InferRequest m_speech_tokenizer_encoder;

@@ -102,6 +102,10 @@ auto speech_generation_config_docstring = R"(
     :param ref_codec_ids: reference codec ids tensor for ICL mode, shape [T, G] or [1, T, G].
     :type ref_codec_ids: openvino.Tensor
 
+    :param audio_chunk_frames: codec frames per streamed audio chunk (Qwen3-TTS), rounded up to a multiple of 4.
+                               Only used when ``speech_streamer`` is passed to ``generate``. Default 4.
+    :type audio_chunk_frames: int
+
 )";
 
 auto speech_generation_perf_metrics_docstring = R"(
@@ -154,6 +158,11 @@ auto text_to_speech_generate_docstring = R"(
     :param generation_config: speech generation configuration override
     :type generation_config: SpeechGenerationConfig or None
 
+    :param speech_streamer: optional callback or OmniSpeechStreamerBase to receive audio chunks
+        during generation (Qwen3-TTS only, a single text per call). Lambda receives ov.Tensor [1, 1, N_samples]
+        and returns StreamingStatus (or bool/None).
+    :type speech_streamer: Callable[[ov.Tensor], StreamingStatus | bool | None] | OmniSpeechStreamerBase | None
+
     :param kwargs: arbitrary keyword arguments with keys corresponding to SpeechGenerationConfig fields.
     :type kwargs: dict
 
@@ -182,6 +191,7 @@ py::object call_text2speech_common_generate(Text2SpeechPipeline& pipe,
                                             const std::vector<std::string>& texts,
                                             py::object speaker_embedding,
                                             const std::optional<SpeechGenerationConfig>& generation_config,
+                                            const pyutils::PyBindOmniSpeechStreamerVariant& py_speech_streamer,
                                             const py::kwargs& kwargs) {
     // TTS config should be initialized from generation_config.json in case of only kwargs provided.
     // If full config was provided then rely on it as a base config.
@@ -193,10 +203,12 @@ py::object call_text2speech_common_generate(Text2SpeechPipeline& pipe,
                                                 ov::Tensor() :
                                                 speaker_embedding.cast<ov::Tensor>();
 
+    const auto speech_streamer = pyutils::py_speech_streamer_to_streamer(py_speech_streamer);
+
     ov::genai::Text2SpeechDecodedResults res;
     {
         py::gil_scoped_release rel;
-        res = pipe.generate(texts, speaker_embedding_tensor, updated_config);
+        res = pipe.generate(texts, speaker_embedding_tensor, updated_config, speech_streamer);
     }
     return py::cast(res);
 }
@@ -229,6 +241,7 @@ void init_speech_generation_pipeline(py::module_& m) {
         .def_readwrite("ref_text", &SpeechGenerationConfig::ref_text)
         .def_readwrite("ref_audio", &SpeechGenerationConfig::ref_audio)
         .def_readwrite("ref_codec_ids", &SpeechGenerationConfig::ref_codec_ids)
+        .def_readwrite("audio_chunk_frames", &SpeechGenerationConfig::audio_chunk_frames)
         .def("update_generation_config", [](ov::genai::SpeechGenerationConfig& config, const py::kwargs& kwargs) {
             config.update_generation_config(pyutils::kwargs_to_any_map(kwargs));
         });
@@ -273,12 +286,14 @@ void init_speech_generation_pipeline(py::module_& m) {
                const std::string& text,
                py::object speaker_embedding,
                const std::optional<SpeechGenerationConfig>& generation_config,
+               const pyutils::PyBindOmniSpeechStreamerVariant& speech_streamer,
                const py::kwargs& kwargs) -> py::typing::Union<ov::genai::Text2SpeechDecodedResults> {
                 return call_text2speech_common_generate(
                     pipe,
                     std::vector<std::string>{text},
                     speaker_embedding,
                     generation_config,
+                    speech_streamer,
                     kwargs);
             },
             py::arg("text"),
@@ -287,6 +302,8 @@ void init_speech_generation_pipeline(py::module_& m) {
             "vector representing the unique characteristics of a speaker's voice.",
             py::arg("generation_config") = std::nullopt,
             "generation_config",
+            py::arg("speech_streamer") = std::monostate(),
+            "optional callback or OmniSpeechStreamerBase receiving audio chunks during generation (Qwen3-TTS only).",
             (text_to_speech_generate_docstring + std::string(" \n ") + speech_generation_config_docstring).c_str())
 
         .def(
@@ -295,8 +312,10 @@ void init_speech_generation_pipeline(py::module_& m) {
                const std::vector<std::string>& texts,
                py::object speaker_embedding,
                const std::optional<SpeechGenerationConfig>& generation_config,
+               const pyutils::PyBindOmniSpeechStreamerVariant& speech_streamer,
                const py::kwargs& kwargs) -> py::typing::Union<ov::genai::Text2SpeechDecodedResults> {
-                return call_text2speech_common_generate(pipe, texts, speaker_embedding, generation_config, kwargs);
+                return call_text2speech_common_generate(
+                    pipe, texts, speaker_embedding, generation_config, speech_streamer, kwargs);
             },
             py::arg("texts"),
             "a list of input texts for which to generate speeches.",
@@ -304,6 +323,8 @@ void init_speech_generation_pipeline(py::module_& m) {
             "vector representing the unique characteristics of a speaker's voice.",
             py::arg("generation_config") = std::nullopt,
             "generation_config",
+            py::arg("speech_streamer") = std::monostate(),
+            "optional callback or OmniSpeechStreamerBase receiving audio chunks during generation (Qwen3-TTS only).",
             (text_to_speech_generate_docstring + std::string(" \n ") + speech_generation_config_docstring).c_str())
 
         .def("get_generation_config", &Text2SpeechPipeline::get_generation_config, py::return_value_policy::copy)

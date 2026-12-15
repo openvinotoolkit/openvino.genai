@@ -6,6 +6,7 @@
 #include <optional>
 
 #include "openvino/genai/generation_config.hpp"
+#include "openvino/genai/omni/speech_streamer_base.hpp"
 #include "openvino/genai/speech_generation/speech_generation_config.hpp"
 #include "openvino/genai/speech_generation/speech_generation_perf_metrics.hpp"
 
@@ -82,13 +83,15 @@ public:
      * voice. If not provided for SpeechT5 TSS model, the 7306th vector from the validation set of the
      * `Matthijs/cmu-arctic-xvectors` dataset is used by default.
      * @param generation_config Optional speech generation configuration override
+     * @param streamer Optional streamer for audio chunks (Qwen3-TTS only, a single text per call).
      * @returns raw audios of the input texts spoken in the specified speaker's voice; sample rate is provided in
      * `Text2SpeechDecodedResults::output_sample_rate`
      */
     Text2SpeechDecodedResults generate(const std::string& text,
                                        const ov::Tensor& speaker_embedding = ov::Tensor(),
-                                       const std::optional<SpeechGenerationConfig>& generation_config = std::nullopt) {
-        return generate(std::vector<std::string>{text}, speaker_embedding, generation_config);
+                                       const std::optional<SpeechGenerationConfig>& generation_config = std::nullopt,
+                                       const OmniSpeechStreamerVariant& streamer = std::monostate{}) {
+        return generate(std::vector<std::string>{text}, speaker_embedding, generation_config, streamer);
     }
 
     /**
@@ -112,12 +115,14 @@ public:
      * voice. If not provided for SpeechT5 TSS model, the 7306th vector from the validation set of the
      * `Matthijs/cmu-arctic-xvectors` dataset is used by default.
      * @param generation_config Optional speech generation configuration override
+     * @param streamer Optional streamer for audio chunks (Qwen3-TTS only, a single text per call).
      * @returns raw audios of the input texts spoken in the specified speaker's voice; sample rate is provided in
      * `Text2SpeechDecodedResults::output_sample_rate`
      */
     Text2SpeechDecodedResults generate(const std::vector<std::string>& texts,
                                        const ov::Tensor& speaker_embedding = ov::Tensor(),
-                                       const std::optional<SpeechGenerationConfig>& generation_config = std::nullopt);
+                                       const std::optional<SpeechGenerationConfig>& generation_config = std::nullopt,
+                                       const OmniSpeechStreamerVariant& streamer = std::monostate{});
 
     template <typename... Properties,
               typename std::enable_if<ov::util::StringAny<Properties...>::value, bool>::type = true>
