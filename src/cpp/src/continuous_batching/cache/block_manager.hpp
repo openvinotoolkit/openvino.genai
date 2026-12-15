@@ -9,7 +9,6 @@
 #include <optional>
 #include <set>
 #include <algorithm>
-#include <chrono>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -25,7 +24,7 @@ class CacheBlock {
     int m_index;
     size_t m_hash;
     bool m_has_published_hash;
-    std::chrono::time_point<std::chrono::steady_clock> m_timestamp;
+    uint64_t m_release_order;
 public:
     using Ptr = std::shared_ptr<CacheBlock>;
     explicit CacheBlock(int index)
@@ -34,7 +33,7 @@ public:
           m_index(index),
           m_hash(0),
           m_has_published_hash(false),
-          m_timestamp(std::chrono::steady_clock::now()) { }
+          m_release_order(0) { }
 
     int get_index() const {
         return m_index;
@@ -93,13 +92,14 @@ public:
         m_has_published_hash = false;
     }
 
-    void set_timestamp(const std::chrono::time_point<std::chrono::steady_clock>& timestamp) {
-        m_timestamp = timestamp;
+    void set_release_order(uint64_t release_order) {
+        m_release_order = release_order;
     }
 
-    /// @return When the block last entered the prefix cache, see BlockAllocator::stamp_release().
-    std::chrono::time_point<std::chrono::steady_clock> get_timestamp() const {
-        return m_timestamp;
+    /// @return Position of the block's last entry into the prefix cache, see BlockAllocator::stamp_release().
+    /// 0 for a block that has never entered it.
+    uint64_t get_release_order() const {
+        return m_release_order;
     }
 };
 
@@ -167,7 +167,7 @@ class OverwritableBlocksHashStore {
      * BlockManager::free_sequence() sets the order in which one sequence's blocks enter the store.
      */
     static bool is_evicted_before(const BlocksPerLayer& lhs, const BlocksPerLayer& rhs) {
-        return lhs.front()->get_timestamp() < rhs.front()->get_timestamp();
+        return lhs.front()->get_release_order() < rhs.front()->get_release_order();
     }
 
     /**
@@ -243,18 +243,14 @@ class BlockAllocator {
     size_t m_num_layers;
     bool m_enable_prefix_caching;
     ov::genai::OverwritableBlocksHashStore m_overwriteable_blocks;
-    std::chrono::time_point<std::chrono::steady_clock> m_last_release_time{};
+    uint64_t m_last_release_order = 0;
 
-    /// Records that @p blocks enter the prefix cache now. Release times strictly increase, so blocks released in one
-    /// step keep their release order even if the clock doesn't advance between them.
+    /// Records that @p blocks enter the prefix cache now: they get the next release order, larger than that of
+    /// every block that entered before them.
     void stamp_release(const BlocksPerLayer& blocks) noexcept {
-        auto now = std::chrono::steady_clock::now();
-        if (now <= m_last_release_time) {
-            now = m_last_release_time + std::chrono::steady_clock::duration(1);
-        }
-        m_last_release_time = now;
+        const uint64_t release_order = ++m_last_release_order;
         for (const auto& block : blocks) {
-            block->set_timestamp(now);
+            block->set_release_order(release_order);
         }
     }
 public:
@@ -309,7 +305,7 @@ public:
     struct CacheBlockAllocationResult {
         BlocksPerLayer blocks;
         std::optional<uint64_t> evicted_hash;
-        std::optional<std::chrono::time_point<std::chrono::steady_clock>> evicted_timestamp;
+        std::optional<uint64_t> evicted_release_order;
         std::optional<uint64_t> erased_hash;
 
         operator BlocksPerLayer&() {
@@ -580,7 +576,7 @@ public:
         }
         result.blocks = m_overwriteable_blocks.get_lru_block_to_overwrite();
         result.evicted_hash = result.blocks.front()->get_hash();
-        result.evicted_timestamp = result.blocks.front()->get_timestamp();
+        result.evicted_release_order = result.blocks.front()->get_release_order();
         if (erase_registration_if_owned(*result.evicted_hash, result.blocks, cached_blocks)) {
             result.erased_hash = result.evicted_hash;
         }
@@ -597,10 +593,10 @@ public:
             free_uncached(allocation.blocks);
             return;
         }
-        OPENVINO_ASSERT(allocation.evicted_timestamp.has_value());
+        OPENVINO_ASSERT(allocation.evicted_release_order.has_value());
         for (auto& block : allocation.blocks) {
             block->set_hash(*allocation.evicted_hash);
-            block->set_timestamp(*allocation.evicted_timestamp);
+            block->set_release_order(*allocation.evicted_release_order);
             block->release();
         }
         if (allocation.erased_hash.has_value()) {

@@ -55,14 +55,6 @@ void ensure_two_running_sequences(const ov::genai::SequenceGroup::Ptr& sequence_
     ASSERT_EQ(sequence_group->num_running_seqs(), 2);
 }
 
-void set_block_timestamps_oldest_first(const ov::genai::BlocksPerLayer& blocks) {
-    // Make LRU eviction deterministic because the steady clock can give multiple blocks the same timestamp.
-    const auto timestamp = std::chrono::steady_clock::now();
-    for (size_t index = 0; index < blocks.size(); ++index) {
-        blocks[index]->set_timestamp(timestamp - std::chrono::seconds(blocks.size() - index));
-    }
-}
-
 /// Computes the whole prompt in one forward pass; the returned request keeps its blocks until free_sequence().
 ov::genai::SequenceGroup::Ptr compute_prompt(ov::genai::BlockManager& block_manager,
                                              const std::vector<int64_t>& tokens,
@@ -713,11 +705,6 @@ TEST(TestBlockManager, TemporaryReservationReclaimsOldestCheckpointFirst) {
         const auto newest_rows = manager.get_block_tables(newest_id);
         manager.free_sequence(oldest_id);
         manager.free_sequence(newest_id);
-        const auto timestamp = std::chrono::steady_clock::now();
-        for (size_t layer = 0; layer < num_layers; ++layer) {
-            oldest_rows[layer].front()->set_timestamp(timestamp - std::chrono::seconds(1));
-            newest_rows[layer].front()->set_timestamp(timestamp);
-        }
 
         const auto reserved = manager.reserve_temporary_blocks(active_id, 2);
         ASSERT_EQ(reserved.size(), 2u);
@@ -1058,7 +1045,6 @@ TEST(TestBlockManager, PrefixCachingRollbackInvalidatesLatestOnlyEndpointWithLog
     producer_group->finish_iteration();
     const auto producer_sequence_id = producer_group->get_running_sequences().front()->get_id();
     const auto producer_blocks = block_manager.get_block_table(producer_sequence_id, 0);
-    set_block_timestamps_oldest_first(producer_blocks);
     block_manager.free_sequence(producer_sequence_id);
 
     auto pressure_group = create_sequence_group(std::vector<int64_t>{20, 21, 22, 23}, 73);
@@ -1383,7 +1369,6 @@ TEST(TestBlockManager, PrefixCachingRestoredLiveCheckpointRejectsCombinedDeficit
     producer_group->finish_iteration();
     const auto producer_sequence_id = producer_group->get_running_sequences().front()->get_id();
     const auto producer_blocks = block_manager.get_block_table(producer_sequence_id, 0);
-    set_block_timestamps_oldest_first(producer_blocks);
     block_manager.free_sequence(producer_sequence_id);
 
     auto pressure_group = create_sequence_group(std::vector<int64_t>{20, 21, 22, 23}, 90);
@@ -1431,7 +1416,6 @@ TEST(TestBlockManager, PrefixCachingRestoredLiveCheckpointWithSufficientCapacity
     producer_group->finish_iteration();
     const auto producer_sequence_id = producer_group->get_running_sequences().front()->get_id();
     const auto producer_blocks = block_manager.get_block_table(producer_sequence_id, 0);
-    set_block_timestamps_oldest_first(producer_blocks);
     block_manager.free_sequence(producer_sequence_id);
 
     auto pressure_group = create_sequence_group(std::vector<int64_t>{20, 21, 22, 23, 24, 25, 26, 27}, 94);
@@ -1795,8 +1779,6 @@ TEST(TestBlockManager, PrefixCachingLatestOnlyRestoreKeepsLogicalOffsetWhenOlder
     const auto latest_checkpoint_idx = block_manager.get_block_table(producer_seq_id, 0).at(1)->get_index();
     block_manager.free_sequence(producer_seq_id);
 
-    set_block_timestamps_oldest_first({older_checkpoint, latest_checkpoint});
-
     std::vector<int64_t> pressure_tokens = {10, 11, 12, 13};
     auto pressure_group = create_sequence_group(pressure_tokens, 29);
     pressure_group->schedule_tokens(pressure_tokens.size());
@@ -1892,7 +1874,8 @@ TEST(TestBlockManager, PartialRestoredStateIsNotAnExactPreemptionCheckpoint) {
     const auto old_eight_token_block = block_manager.get_block_table(
         complete_producer->get_running_sequences().front()->get_id(), 0)[1];
     block_manager.free_sequence(complete_producer->get_running_sequences().front()->get_id());
-    old_eight_token_block->set_timestamp(std::chrono::steady_clock::now() - std::chrono::hours(1));
+    // Release orders start at 1, so 0 puts the block first in the eviction order.
+    old_eight_token_block->set_release_order(0);
 
     std::vector<int64_t> partial_tokens = {0, 1, 2, 3, 4, 5, 6};
     auto partial_producer = create_sequence_group(partial_tokens, 32);
