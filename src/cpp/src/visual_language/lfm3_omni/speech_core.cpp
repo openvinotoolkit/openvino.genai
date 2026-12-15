@@ -13,6 +13,7 @@
 #include <numeric>
 
 #include "json_utils.hpp"
+#include "lora/helper.hpp"
 #include "omni/speech_streamer_utils.hpp"
 
 namespace ov::genai {
@@ -27,7 +28,9 @@ ov::InferRequest compile(const std::shared_ptr<ov::Model>& model,
                          const std::string& device,
                          const ov::AnyMap& properties,
                          const ov::AnyMap& defaults = {}) {
-    ov::AnyMap model_properties = utils::get_model_properties(properties, name, device);
+    // The language model owns the pipeline-level LoRA adapters.
+    const auto speech_properties = extract_adapters_from_properties(properties);
+    auto model_properties = utils::get_model_properties(*speech_properties, name, device);
     // emplace keeps the values the caller set.
     for (const auto& [key, value] : defaults) {
         model_properties.emplace(key, value);
