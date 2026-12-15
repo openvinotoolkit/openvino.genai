@@ -273,19 +273,17 @@ bool ContinuousBatchingPipeline::SharedKvAssistantHook::needs_hidden_states() co
 
 void ContinuousBatchingPipeline::SharedKvAssistantHook::on_request_removed(uint64_t request_id, GenerationStatus) {
     m_hidden_rows.erase(request_id);
-    m_step_counter.forget(request_id);
     m_metrics.finish_request(static_cast<int64_t>(request_id));
 }
 
 void ContinuousBatchingPipeline::SharedKvAssistantHook::on_pipeline_failed(std::exception_ptr) noexcept {
     m_hidden_rows.clear();
-    m_step_counter.clear();
 }
 
 void ContinuousBatchingPipeline::SharedKvAssistantHook::on_step_result(const SequenceGroup::Ptr& request,
                                                                        const SpeculationStepResult& result) {
     const uint64_t request_id = request->get_request_id();
-    m_step_counter.record(request, result.window, m_perf_metrics, m_metrics);
+    m_step_counter.record(request_id, result, m_perf_metrics, m_metrics);
     m_hidden_rows.erase(request_id);
     const std::vector<Sequence::Ptr> running = request->get_running_sequences();
     // A prefill chunk that sampled nothing has no row to draft from.

@@ -170,7 +170,7 @@ protected:
     void _step();
     /// Tells m_speculation_hook what the main model ran for each request scheduled in this step.
     void _report_step_results(const ContinuousBatchingScheduler::Output& scheduler_output,
-                              const std::unordered_map<uint64_t, SamplerOutput::ValidatedWindow>& validated_windows);
+                              const SamplerOutput& sampler_output);
     /// Appends the hook's candidates to requests scheduled in this step without a pending window.
     void _append_proposed_candidates(const ContinuousBatchingScheduler::Output& scheduler_output);
     /// The largest window the hook may fill for a sequence with generated_len tokens.

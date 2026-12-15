@@ -378,7 +378,9 @@ TEST_F(TestSharedKvAssistantHook, removed_request_gets_no_proposal) {
 TEST_F(TestSharedKvAssistantHook, counts_windows_and_draft_steps) {
     const auto hook = make_hook();
     const SequenceGroup::Ptr request = make_request({5, 2, 2});
-    hook->on_step_result(request, step_result(make_rows({0.f, 0.f, 1.f}), PROMPT.size(), 3, 1));
+    auto result = step_result(make_rows({0.f, 0.f, 1.f}), PROMPT.size(), 3, 1);
+    result.num_generated_tokens = 2;
+    hook->on_step_result(request, result);
     propose(*hook, request, 2);
 
     const SDPerModelsPerfMetrics metrics = hook->perf_metrics();
@@ -386,7 +388,7 @@ TEST_F(TestSharedKvAssistantHook, counts_windows_and_draft_steps) {
     EXPECT_EQ(metrics.num_accepted_tokens, 1u);
     EXPECT_EQ(metrics.draft_step_metrics.raw_metrics.m_batch_sizes, (std::vector<size_t>{2}));
     EXPECT_EQ(metrics.draft_model_metrics.raw_metrics.m_batch_sizes, (std::vector<size_t>{1, 1}));
-    EXPECT_EQ(hook->generated_tokens(), 3u);
+    EXPECT_EQ(hook->generated_tokens(), 2u);
     EXPECT_GT(hook->draft_microseconds(), 0.0);
 
     hook->reset_perf_metrics();

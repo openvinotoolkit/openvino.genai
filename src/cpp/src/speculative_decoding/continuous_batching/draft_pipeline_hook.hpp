@@ -26,18 +26,14 @@ GeneratedSequences make_generated_sequences(const SequenceGroup::Ptr& request, c
 /// @brief Counts the tokens the main model generated and the windows it accepted; every draft-side hook needs both.
 class MainStepCounter {
 public:
-    void record(const SequenceGroup::Ptr& request,
-                const SamplerOutput::ValidatedWindow& window,
+    void record(uint64_t request_id,
+                const SpeculationStepResult& result,
                 SDPerModelsPerfMetrics& perf_metrics,
                 SpeculativeDecodingMetrics& metrics);
-    void forget(uint64_t request_id);
-    void clear();
     size_t generated_tokens() const;
 
 private:
     size_t m_generated_tokens = 0;
-    // The generated length of each request at its last step result.
-    std::map<uint64_t, size_t> m_generated_lens;
 };
 }  // namespace detail
 
