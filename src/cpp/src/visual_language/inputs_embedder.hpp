@@ -171,7 +171,7 @@ public:
         const std::vector<EncodedAudio>& audios) const;
 
     /// @brief Audio-aware embeds. audios_sequence indexes audios directly, like the vision
-    /// sequences: callers rebase it with vlm_utils::rebase_media_sequence() first.
+    /// sequences.
     ov::Tensor get_inputs_embeds(const std::string& prompt,
                                  const std::vector<ov::genai::EncodedImage>& images,
                                  const std::vector<ov::genai::EncodedVideo>& videos,
