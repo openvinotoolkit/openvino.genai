@@ -55,12 +55,26 @@ void ensure_two_running_sequences(const ov::genai::SequenceGroup::Ptr& sequence_
     ASSERT_EQ(sequence_group->num_running_seqs(), 2);
 }
 
-void set_block_timestamps_oldest_first(const ov::genai::BlocksPerLayer& blocks) {
-    // Make LRU eviction deterministic because the steady clock can give multiple blocks the same timestamp.
-    const auto timestamp = std::chrono::steady_clock::now();
-    for (size_t index = 0; index < blocks.size(); ++index) {
-        blocks[index]->set_timestamp(timestamp - std::chrono::seconds(blocks.size() - index));
-    }
+/// Computes the whole prompt in one forward pass; the returned request keeps its blocks until free_sequence().
+ov::genai::SequenceGroup::Ptr compute_prompt(ov::genai::BlockManager& block_manager,
+                                             const std::vector<int64_t>& tokens,
+                                             uint64_t request_id) {
+    auto group = create_sequence_group(tokens, request_id);
+    group->schedule_tokens(tokens.size());
+    block_manager.append_slots(group);
+    group->finish_iteration();
+    return group;
+}
+
+uint64_t get_sequence_id(const ov::genai::SequenceGroup::Ptr& group) {
+    return group->get_running_sequences().at(0)->get_id();
+}
+
+/// @return Number of prompt tokens a new request with @p tokens restores from the prefix cache.
+size_t get_restorable_tokens(ov::genai::BlockManager& block_manager,
+                             const std::vector<int64_t>& tokens,
+                             uint64_t request_id) {
+    return block_manager.get_prefix_restore_plan(create_sequence_group(tokens, request_id)).cache_token_position;
 }
 
 class PrefixCachingCopyOnWriteLayerTest : public testing::TestWithParam<size_t> {};
@@ -691,11 +705,6 @@ TEST(TestBlockManager, TemporaryReservationReclaimsOldestCheckpointFirst) {
         const auto newest_rows = manager.get_block_tables(newest_id);
         manager.free_sequence(oldest_id);
         manager.free_sequence(newest_id);
-        const auto timestamp = std::chrono::steady_clock::now();
-        for (size_t layer = 0; layer < num_layers; ++layer) {
-            oldest_rows[layer].front()->set_timestamp(timestamp - std::chrono::seconds(1));
-            newest_rows[layer].front()->set_timestamp(timestamp);
-        }
 
         const auto reserved = manager.reserve_temporary_blocks(active_id, 2);
         ASSERT_EQ(reserved.size(), 2u);
@@ -1036,7 +1045,6 @@ TEST(TestBlockManager, PrefixCachingRollbackInvalidatesLatestOnlyEndpointWithLog
     producer_group->finish_iteration();
     const auto producer_sequence_id = producer_group->get_running_sequences().front()->get_id();
     const auto producer_blocks = block_manager.get_block_table(producer_sequence_id, 0);
-    set_block_timestamps_oldest_first(producer_blocks);
     block_manager.free_sequence(producer_sequence_id);
 
     auto pressure_group = create_sequence_group(std::vector<int64_t>{20, 21, 22, 23}, 73);
@@ -1361,7 +1369,6 @@ TEST(TestBlockManager, PrefixCachingRestoredLiveCheckpointRejectsCombinedDeficit
     producer_group->finish_iteration();
     const auto producer_sequence_id = producer_group->get_running_sequences().front()->get_id();
     const auto producer_blocks = block_manager.get_block_table(producer_sequence_id, 0);
-    set_block_timestamps_oldest_first(producer_blocks);
     block_manager.free_sequence(producer_sequence_id);
 
     auto pressure_group = create_sequence_group(std::vector<int64_t>{20, 21, 22, 23}, 90);
@@ -1409,7 +1416,6 @@ TEST(TestBlockManager, PrefixCachingRestoredLiveCheckpointWithSufficientCapacity
     producer_group->finish_iteration();
     const auto producer_sequence_id = producer_group->get_running_sequences().front()->get_id();
     const auto producer_blocks = block_manager.get_block_table(producer_sequence_id, 0);
-    set_block_timestamps_oldest_first(producer_blocks);
     block_manager.free_sequence(producer_sequence_id);
 
     auto pressure_group = create_sequence_group(std::vector<int64_t>{20, 21, 22, 23, 24, 25, 26, 27}, 94);
@@ -1773,8 +1779,6 @@ TEST(TestBlockManager, PrefixCachingLatestOnlyRestoreKeepsLogicalOffsetWhenOlder
     const auto latest_checkpoint_idx = block_manager.get_block_table(producer_seq_id, 0).at(1)->get_index();
     block_manager.free_sequence(producer_seq_id);
 
-    set_block_timestamps_oldest_first({older_checkpoint, latest_checkpoint});
-
     std::vector<int64_t> pressure_tokens = {10, 11, 12, 13};
     auto pressure_group = create_sequence_group(pressure_tokens, 29);
     pressure_group->schedule_tokens(pressure_tokens.size());
@@ -1870,7 +1874,8 @@ TEST(TestBlockManager, PartialRestoredStateIsNotAnExactPreemptionCheckpoint) {
     const auto old_eight_token_block = block_manager.get_block_table(
         complete_producer->get_running_sequences().front()->get_id(), 0)[1];
     block_manager.free_sequence(complete_producer->get_running_sequences().front()->get_id());
-    old_eight_token_block->set_timestamp(std::chrono::steady_clock::now() - std::chrono::hours(1));
+    // Release orders start at 1, so 0 puts the block first in the eviction order.
+    old_eight_token_block->set_release_order(0);
 
     std::vector<int64_t> partial_tokens = {0, 1, 2, 3, 4, 5, 6};
     auto partial_producer = create_sequence_group(partial_tokens, 32);
@@ -1917,4 +1922,83 @@ TEST(TestBlockManager, PrefixRestoreStalePlanReturnsFalseWithoutRestoring) {
 
     EXPECT_FALSE(block_manager.restore_cached_blocks(consumer_group, stale_plan));
     EXPECT_FALSE(block_manager.has_block_table(consumer_group->get_running_sequences().at(0)->get_id()));
+}
+
+TEST(TestBlockManager, PrefixCacheEvictsLeastRecentlyReleasedChainFromItsEnd) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/4, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const std::vector<int64_t> prompt_a = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::vector<int64_t> prompt_b = {10, 11, 12, 13, 14, 15, 16, 17};
+
+    // A takes the first free blocks but is released after B.
+    const auto request_a = compute_prompt(block_manager, prompt_a, 0);
+    const auto request_b = compute_prompt(block_manager, prompt_b, 1);
+    block_manager.free_sequence(get_sequence_id(request_b));
+    block_manager.free_sequence(get_sequence_id(request_a));
+
+    const auto request_c = compute_prompt(block_manager, {20, 21, 22, 23}, 2);
+
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_a, 3), prompt_a.size());
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_b, 4), 4);
+
+    block_manager.free_sequence(get_sequence_id(request_c));
+}
+
+TEST(TestBlockManager, PrefixCacheEvictsSupersededLinearAttentionCheckpointsOfLeastRecentlyReleasedRequestFirst) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/4,
+                                          /*enable_prefix_caching=*/true,
+                                          /*block_size=*/4,
+                                          /*num_layers=*/1,
+                                          /*fixed_blocks_per_sequence=*/0,
+                                          /*restore_latest_prefix_block_only=*/true);
+    const std::vector<int64_t> prompt_a = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::vector<int64_t> prompt_b = {10, 11, 12, 13, 14, 15, 16, 17};
+
+    // Each request leaves checkpoints after 4 and 8 tokens. A takes the first free blocks but is released after B.
+    const auto request_a = compute_prompt(block_manager, prompt_a, 0);
+    const auto request_b = compute_prompt(block_manager, prompt_b, 1);
+    block_manager.free_sequence(get_sequence_id(request_b));
+    block_manager.free_sequence(get_sequence_id(request_a));
+
+    // B's superseded checkpoint goes first: B still restores from its latest one.
+    const auto request_c = compute_prompt(block_manager, {20, 21, 22, 23}, 2);
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_a, 3), prompt_a.size());
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_b, 4), prompt_b.size());
+
+    const auto request_d = compute_prompt(block_manager, {30, 31, 32, 33}, 5);
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_a, 6), prompt_a.size());
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_b, 7), 0);
+
+    block_manager.free_sequence(get_sequence_id(request_c));
+    block_manager.free_sequence(get_sequence_id(request_d));
+}
+
+TEST(TestBlockManager, PrefixCacheRestoredPrefixCountsAsReleasedWhenItsRequestFinishes) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/4, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const std::vector<int64_t> prompt_a = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::vector<int64_t> prompt_b = {10, 11, 12, 13, 14, 15, 16, 17};
+
+    const auto request_a = compute_prompt(block_manager, prompt_a, 0);
+    block_manager.free_sequence(get_sequence_id(request_a));
+    const auto request_b = compute_prompt(block_manager, prompt_b, 1);
+    block_manager.free_sequence(get_sequence_id(request_b));
+
+    // A request restores A's blocks and finishes without changing them, so they enter the cache again after B's.
+    // The extra token keeps the restored blocks from covering the whole prompt.
+    std::vector<int64_t> extended_prompt_a = prompt_a;
+    extended_prompt_a.push_back(8);
+    auto consumer = create_sequence_group(extended_prompt_a, 2);
+    auto prepared_restore =
+        block_manager.prepare_prefix_restore(consumer, block_manager.get_prefix_restore_plan(consumer));
+    ASSERT_TRUE(prepared_restore.has_value());
+    prepared_restore->apply();
+    prepared_restore.reset();
+    ASSERT_EQ(block_manager.get_block_table(get_sequence_id(consumer), 0).size(), 2);
+    block_manager.free_sequence(get_sequence_id(consumer));
+
+    const auto request_c = compute_prompt(block_manager, {20, 21, 22, 23}, 3);
+
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_a, 4), prompt_a.size());
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_b, 5), 4);
+
+    block_manager.free_sequence(get_sequence_id(request_c));
 }
