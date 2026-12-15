@@ -1997,3 +1997,31 @@ TEST(TestBlockManager, PrefixCachingCopiesPartlyComputedBlockSharedWithRunningWr
     block_manager.free_sequence(writer_seq_id);
     block_manager.free_sequence(reader_seq_id);
 }
+
+TEST(TestBlockManager, PrefixCachingRegistersBlockFilledByNextChunkWithoutNewBlock) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const std::vector<int64_t> prompt = {0, 1, 2, 3, 4, 5, 6, 7};
+    const auto writer = create_sequence_group(prompt, 0);
+    schedule_prompt_chunk(block_manager, writer, 6);
+    writer->finish_iteration();
+
+    // The second chunk fits in the already allocated second block, so no new block is allocated.
+    schedule_prompt_chunk(block_manager, writer, 2);
+    writer->finish_iteration();
+    std::vector<int64_t> reader_prompt = prompt;
+    reader_prompt.push_back(100);
+    EXPECT_EQ(count_restored_tokens(block_manager, reader_prompt, 1), 8);
+
+    block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
+}
+
+TEST(TestBlockManager, PrefixCachingRegistersPromptChunkEndingAtBlockBoundary) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto writer = create_sequence_group(prompt_with_shared_prefix(100), 0);
+
+    schedule_prompt_chunk(block_manager, writer, 8);
+    writer->finish_iteration();
+    EXPECT_EQ(count_restored_tokens(block_manager, prompt_with_shared_prefix(200), 1), 8);
+
+    block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
+}

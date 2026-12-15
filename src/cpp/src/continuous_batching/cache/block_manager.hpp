@@ -2073,9 +2073,11 @@ public:
 
     /**
      * Allocates cache blocks to accommodate the given number of additional tokens for a sequence,
-     * accounting for unused slots in already-allocated blocks.
+     * accounting for unused slots in already-allocated blocks. With prefix caching, the blocks that hold the new
+     * tokens are registered under the identity of the tokens computed once these tokens are, see allocate().
      * @param sequence The sequence to allocate blocks for.
-     * @param seq_group The sequence group to which this sequence belongs.
+     * @param seq_group The sequence group to which this sequence belongs. Its scheduled tokens must not include
+     * the num_tokens tokens yet.
      * @param num_tokens The number of additional tokens to accommodate.
      * @param prompt_size Prompt size for this sequence.
      */
@@ -2109,6 +2111,8 @@ public:
         }
         if (num_blocks > 0) {
             allocate(sequence, num_blocks, prompt_size, scheduled_context_len);
+        } else {
+            update_last_block_hash(sequence, scheduled_context_len);
         }
         return copy_blocks_map;
     }
@@ -2595,31 +2599,7 @@ public:
                          seq_group->get_context_len(), private_new_blocks);
             } else {
                 OPENVINO_ASSERT(num_required_blocks == num_physical_blocks, "A number of physical and logic blocks must be the same in this code path");
-
-                size_t effective_num_layers = m_block_table[seq_id].size();
-                BlocksPerLayer last_blocks;
-                last_blocks.reserve(m_block_table[seq_id].size());
-                for (size_t i = 0; i < effective_num_layers; i++) {
-                    last_blocks.push_back(m_block_table[seq_id][i].back());
-                }
-
-                if (!last_blocks[0]->copy_on_write()) {
-                    // we are the only users of this block
-                    if (m_enable_prefix_caching && last_blocks[0]->has_published_hash()) {
-                        // update hash of block
-                        const auto prev_hash = last_blocks[0]->get_hash();
-                        const size_t content_length = seq_group->get_context_len();
-                        const auto hash = sequence->get_hash(content_length, m_block_size);
-                        for (size_t i = 0; i < effective_num_layers; i++) {
-                            auto& last_block = last_blocks[i];
-                            last_block->set_hash(hash);
-                        }
-                        m_prefix_hash_to_cached_blocks.erase(prev_hash);
-                        m_prefix_hash_to_cached_blocks[hash] = last_blocks;
-                        unregister_cached_hash(prev_hash);
-                        register_cached_content_length(hash, content_length);
-                    }
-                }
+                update_last_block_hash(sequence, seq_group->get_context_len());
             }
         }
 
@@ -3288,6 +3268,40 @@ private:
         m_allocator.free(blocks_for_all_layers, m_prefix_hash_to_cached_blocks);
     }
 
+    /**
+     * Re-registers the last block of the sequence in the prefix cache under the identity of its first
+     * @p content_length tokens, when the scheduled tokens grow inside that block. Only a published block that no
+     * other sequence shares is re-registered; copy-on-write gives a shared block a private copy first.
+     */
+    void update_last_block_hash(const Sequence::Ptr& sequence, size_t content_length) {
+        if (!m_enable_prefix_caching) {
+            return;
+        }
+        const auto table_it = m_block_table.find(sequence->get_id());
+        if (table_it == m_block_table.end() || table_it->second.empty() || table_it->second[0].empty()) {
+            return;
+        }
+        const CacheBlock::Ptr& last_block = table_it->second[0].back();
+        if (!last_block->has_published_hash() || last_block->copy_on_write()) {
+            return;
+        }
+        const uint64_t hash = sequence->get_hash(content_length, m_block_size);
+        const uint64_t prev_hash = last_block->get_hash();
+        if (prev_hash == hash) {
+            return;
+        }
+        BlocksPerLayer last_blocks;
+        last_blocks.reserve(m_num_layers);
+        for (const BlocksPerLayer& layer_table : table_it->second) {
+            layer_table.back()->set_hash(hash);
+            last_blocks.push_back(layer_table.back());
+        }
+        m_prefix_hash_to_cached_blocks.erase(prev_hash);
+        m_prefix_hash_to_cached_blocks[hash] = std::move(last_blocks);
+        unregister_cached_hash(prev_hash);
+        register_cached_content_length(hash, content_length);
+    }
+
     BlocksPerLayer allocate_cached_block(uint64_t hash, size_t content_length) {
         BlockAllocator::CacheBlockAllocationResult allocation_result = m_allocator.allocate_block(hash, m_prefix_hash_to_cached_blocks);
         if (allocation_result.erased_hash.has_value()) {
@@ -3298,9 +3312,14 @@ private:
     }
 
     /**
+     * Allocates blocks for the sequence. With prefix caching, a block is registered in the prefix cache when it is
+     * allocated, before the forward pass writes it, under the identity of the tokens that forward pass computes.
+     * This is safe because a request that restores the block runs no earlier than the next step: requests added
+     * during step N are pulled at the start of step N+1, after the forward pass of step N. A scheduler that
+     * restores a request into the same step as the forward pass that writes the block would break this.
      * @param scheduled_context_len Number of the sequence's tokens computed once the scheduled forward pass runs.
-     * New blocks are registered in the prefix cache under the identity of these tokens only, so a block where a
-     * prompt chunk ends is not restorable for tokens that a later chunk computes.
+     * A block where a prompt chunk ends is registered under the identity of these tokens only, and
+     * update_last_block_hash() extends it when a later chunk computes the rest.
      */
     void allocate(ov::genai::Sequence::Ptr sequence, size_t num_blocks, size_t prompt_size,
                   size_t scheduled_context_len, bool private_new_blocks = false) {
@@ -3312,7 +3331,7 @@ private:
         }
 
         auto& block_table = m_block_table[sequence_id][0];
-        const size_t content_length = std::min(sequence->get_generated_len() + prompt_size, scheduled_context_len);
+        const size_t hashed_context_len = std::min(sequence->get_generated_len() + prompt_size, scheduled_context_len);
         const size_t logical_start = get_block_table_logical_start_unlocked(sequence_id);
         size_t allocated_blocks = block_table.size();
         size_t num_hashed_tokens = (logical_start + allocated_blocks) * m_block_size;
@@ -3355,29 +3374,14 @@ private:
                 set_empty_linear_attention_live_state(sequence_id, live_rows);
             }
         } else {
-            if (block_table.size() > 0 && block_table.back()->has_published_hash()) {
-                CacheBlock::Ptr last_block = block_table.back();
-                auto hash = sequence->get_hash((logical_start + block_table.size()) * m_block_size, m_block_size);
-                auto prev_hash = last_block->get_hash();
-                if (prev_hash != hash) {
-                    const size_t content_length = (logical_start + block_table.size()) * m_block_size;
-                    BlocksPerLayer last_blocks_vec;
-                    last_blocks_vec.reserve(m_num_layers);
-                    for (size_t layer_idx = 0; layer_idx < m_num_layers; layer_idx++) {
-                        auto& lst_blk = m_block_table[sequence_id][layer_idx].back();
-                        lst_blk->set_hash(hash);
-                        m_prefix_hash_to_cached_blocks.erase(prev_hash);
-                        last_blocks_vec.push_back(lst_blk);
-                    }
-                    m_prefix_hash_to_cached_blocks[hash] = last_blocks_vec;
-                    unregister_cached_hash(prev_hash);
-                    register_cached_content_length(hash, content_length);
-                }
+            if (!block_table.empty()) {
+                // The new blocks follow the last block, so all its tokens are scheduled.
+                update_last_block_hash(sequence, (logical_start + block_table.size()) * m_block_size);
             }
             for (size_t i = 0; i < num_blocks; ++i) {
                 num_hashed_tokens += m_block_size;
-                if (num_hashed_tokens > content_length) {
-                    num_hashed_tokens = content_length;
+                if (num_hashed_tokens > hashed_context_len) {
+                    num_hashed_tokens = hashed_context_len;
                 }
                 auto hash = sequence->get_hash(num_hashed_tokens, m_block_size);
                 auto blocks_for_all_layers = allocate_cached_block(hash, num_hashed_tokens);

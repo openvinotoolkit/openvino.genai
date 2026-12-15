@@ -879,7 +879,9 @@ def test_hybrid_cached_prefix_with_new_input(llm_model: OVConvertedModelSchema):
         assert len(result.tokens[0]) == 16
 
 
-def _generate_with_late_prefix_reuse(models_path: Path, backend: str, with_concurrent_requests: bool) -> list[int]:
+def _generate_with_late_prefix_reuse(
+    models_path: Path, backend: str, with_concurrent_requests: bool
+) -> tuple[list[int], int]:
     scheduler_config = SchedulerConfig()
     scheduler_config.enable_prefix_caching = True
     scheduler_config.max_num_batched_tokens = 256
@@ -930,13 +932,17 @@ def _generate_with_late_prefix_reuse(models_path: Path, backend: str, with_concu
             for output in late.read().values():
                 tokens.extend(output.generated_ids)
     assert all(handle.get_status() == GenerationStatus.FINISHED for handle in handles)
-    return tokens
+    return tokens, late.get_perf_metrics().get_num_prefix_cache_hit_tokens()
 
 
 @pytest.mark.parametrize("backend", ["continuous_batching", "prompt_lookup", "speculative_decoding"])
 def test_prefix_caching_restores_only_computed_blocks(model_tinyllama_1_1b_chat: OVConvertedModelSchema, backend: str):
-    alone = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, backend, False)
-    shared = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, backend, True)
+    alone, alone_hits = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, backend, False)
+    shared, shared_hits = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, backend, True)
+    assert len(alone) == len(shared) == 16
+    # The late request must reuse the shared prefix that the concurrent requests are still prefilling.
+    assert alone_hits == 0
+    assert shared_hits > 0
     # Chunking can flip a near-tie token late in the answer; restoring an uncomputed block breaks the first ones.
     assert shared[:4] == alone[:4]
 
