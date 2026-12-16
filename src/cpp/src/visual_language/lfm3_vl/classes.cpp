@@ -135,18 +135,12 @@ std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov:
         return std::make_shared<v0::Concat>(parts, 0);
     };
 
-    // [1, frames, grid_h, y, W * 3] -> [1, grid_h, frames, y, W * 3]
+    // [frames, grid_h, y, grid_w, x, c] -> [grid_h, grid_w, c, frames, y, x]
     x = std::make_shared<v1::Reshape>(
         x,
-        concat({i64_constant({1}), num_frames, grid_h, i64_constant({patch}), i64_constant({-1})}),
+        concat({num_frames, grid_h, i64_constant({patch}), grid_w, i64_constant({patch}), i64_constant({3})}),
         false);
-    x = std::make_shared<v1::Transpose>(x, i64_constant({0, 2, 1, 3, 4}));
-    // [grid_h, frames, y, grid_w, x, c] -> [grid_h, grid_w, c, frames, y, x]
-    x = std::make_shared<v1::Reshape>(
-        x,
-        concat({grid_h, num_frames, i64_constant({patch}), grid_w, i64_constant({patch}), i64_constant({3})}),
-        false);
-    x = std::make_shared<v1::Transpose>(x, i64_constant({0, 3, 5, 1, 2, 4}));
+    x = std::make_shared<v1::Transpose>(x, i64_constant({1, 3, 5, 0, 2, 4}));
     // One image fills every temporal slot; a video group already has them.
     x = std::make_shared<v3::Broadcast>(x,
                                         i64_constant({1, 1, 1, temporal, 1, 1}),
