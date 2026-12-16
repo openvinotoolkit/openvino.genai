@@ -49,7 +49,7 @@ public:
         size_t history_size
     ) override;
 
-    void start_chat(const std::string& system_message) override;
+    void start_chat() override;
 
     void finish_chat() override;
 

@@ -137,7 +137,7 @@ public:
     utils::CacheState& get_cache_state();
 
     // starts chat and adds optional system_message to chat history
-    void start_chat(const std::string& system_message);
+    void start_chat();
 
     // adds currently generated text to chat history
     void update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status);
@@ -342,7 +342,7 @@ private:
             m_add_special_tokens_is_set = true;
         }
 
-        virtual void start_chat(const std::string& system_message);
+        virtual void start_chat();
 
         virtual void update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status);
 

@@ -789,7 +789,7 @@ public:
             reset_language_state();
             m_language.get_tensor("attention_mask").set_shape({1, 0});
             m_inputs_embedder->get_cache_state().reset_state();
-            m_inputs_embedder->start_chat("");
+            m_inputs_embedder->start_chat();
             m_embedder_has_chat_history = true;
         }
 
