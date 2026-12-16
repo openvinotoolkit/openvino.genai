@@ -65,6 +65,7 @@ void ASRGenerationConfig::update_generation_config(const ov::AnyMap& config_map)
     read_anymap_param(config_map, "is_multilingual", is_multilingual);
     read_anymap_param(config_map, "max_initial_timestamp_index", max_initial_timestamp_index);
     read_anymap_param(config_map, "word_timestamps", word_timestamps);
+    read_anymap_param(config_map, "return_avg_logprob", return_avg_logprob);
     read_anymap_param(config_map, "alignment_heads", alignment_heads);
     read_anymap_param(config_map, "initial_prompt", initial_prompt);
     read_anymap_param(config_map, "hotwords", hotwords);

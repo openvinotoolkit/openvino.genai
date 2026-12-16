@@ -213,7 +213,9 @@ def get_argparser():
         "                   Activity Monitor shows: incl. compressed and GPU/Metal\n"
         "                   memory). macOS only; falls back to base on other platforms.",
     )
-    parser.add_argument("-bs", "--batch_size", type=int, default=1, required=False, help="Batch size value")
+    parser.add_argument(
+        "-bs", "--batch_size", type=greater_than_zero, default=1, required=False, help="Batch size value"
+    )
     parser.add_argument(
         "--num_beams",
         type=int,
@@ -285,6 +287,15 @@ def get_argparser():
         "--lora_mode", choices=["auto", "fuse", "static", "static_rank", "dynamic"], help="LoRA adapters loading mode"
     )
     parser.add_argument("--empty_lora", action="store_true", help="Inference with empty LoRA config")
+    parser.add_argument(
+        "--les_predictor",
+        required=False,
+        default=None,
+        help="Path to the LES (lookahead expert scheduling) predictor file (.safetensors) of a Mixture-of-Experts model "
+        "for OpenVINO GenAI text generation. The GPU uses it with MoE offloading "
+        '(e.g. --load_config with {"OFFLOAD_RATIO": 50}) '
+        "to prefetch the experts of the next MoE layer; devices without LES support ignore it.",
+    )
     parser.add_argument(
         "--taylorseer_config",
         required=False,
