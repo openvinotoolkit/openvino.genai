@@ -336,7 +336,7 @@ digit ::= "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"`),
     const prompt = "Make a request to a REST API.";
     const res = await pipeline.generate(prompt, generationConfig);
     const text = res.texts[0];
-    const statusPattern = /<parameter=status>\s*"(success|error)"\s*<\/parameter>/;
+    const statusPattern = /<parameter=status>\s*(success|error)\s*<\/parameter>/;
     const dataPattern = /<parameter=data>\s*[A-Z][a-z]{1,20}\s*<\/parameter>/;
 
     assert.ok(statusPattern.test(text), `Unexpected output: ${text}`);
