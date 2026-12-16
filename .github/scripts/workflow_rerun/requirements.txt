@@ -3,7 +3,7 @@ cffi==2.1.1
 charset-normalizer==3.4.9
 cryptography==50.0.0
 idna==3.18
-packaging==26.3
+packaging==26.4
 psycopg2-binary==2.9.12
 pycparser==3.0
 PyGithub==2.8.1

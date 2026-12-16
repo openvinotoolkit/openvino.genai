@@ -153,6 +153,12 @@ auto asr_generation_config_docstring = R"(
                                models, beam search, stop_strings, ignore_eos, or NPU.
     :type return_avg_logprob: bool
 
+    :param return_no_speech_prob: If True, report in metadata[audio]["no_speech_probs"][window] the probability of
+                                  Whisper's no-speech token at the start-of-transcript position of each processing
+                                  window, before token suppression or timestamp rules. Supported by Whisper models
+                                  only, and not by the current NPU integration.
+    :type return_no_speech_prob: bool
+
     :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                             Each pair represents (layer_index, head_index).
     :type alignment_heads: list[tuple[int, int]]
@@ -292,6 +298,7 @@ void init_asr_pipeline(py::module_& m) {
         .def_readwrite("return_timestamps", &ASRGenerationConfig::return_timestamps)
         .def_readwrite("word_timestamps", &ASRGenerationConfig::word_timestamps)
         .def_readwrite("return_avg_logprob", &ASRGenerationConfig::return_avg_logprob)
+        .def_readwrite("return_no_speech_prob", &ASRGenerationConfig::return_no_speech_prob)
         .def_readwrite("alignment_heads", &ASRGenerationConfig::alignment_heads)
         .def_readwrite("initial_prompt", &ASRGenerationConfig::initial_prompt)
         .def_readwrite("hotwords", &ASRGenerationConfig::hotwords)

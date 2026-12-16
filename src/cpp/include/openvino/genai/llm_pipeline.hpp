@@ -45,6 +45,9 @@ using StringInputs = std::variant<std::string, std::vector<std::string>>;
 *        Applicable for pipelines with implemented extended metrics: SpeculativeDecoding Pipeline.
 *        To get metrics, it should be cast to corresponding class for extended perf metrics from pipeline.
 *        Cast to SDPerModelsPerfMetrics for SpeculativeDecoding.
+* @param top_logprobs GenerationConfig::top_logprobs results: top_logprobs[i][j] belongs to tokens[i][j].
+* @param token_id_logprobs GenerationConfig::logprob_token_ids results: token_id_logprobs[i][j][k] is the
+*        log-probability of logprob_token_ids[k] at the position of tokens[i][j].
 */
 class EncodedResults {
 public:
@@ -53,6 +56,8 @@ public:
     std::vector<GenerationFinishReason> finish_reasons;
     PerfMetrics perf_metrics;
     std::shared_ptr<ExtendedPerfMetrics> extended_perf_metrics;
+    std::vector<std::vector<TokenLogprobs>> top_logprobs;
+    std::vector<std::vector<std::vector<float>>> token_id_logprobs;
 };
 
 /**
@@ -407,10 +412,11 @@ static constexpr ov::Property<SchedulerConfig> scheduler_config{"scheduler_confi
 static constexpr ov::Property<bool> prompt_lookup{"prompt_lookup"};
 
 /**
-* @brief enable enable_save_ov_model property serves to serialize ov model (xml/bin) generated from gguf model on disk for re-use.
-* Set `true` to activate this mode.
-* And create LLMPipeline instance with this config.
-*/
+ * @brief enable_save_ov_model serializes an OpenVINO model (XML/BIN) generated from a GGUF model for reuse.
+ * This property is not supported for multimodal GGUF VLMPipeline inputs.
+ * Set `true` to activate this mode.
+ * And create LLMPipeline instance with this config.
+ */
 static constexpr ov::Property<bool> enable_save_ov_model{"enable_save_ov_model"};
 
 
