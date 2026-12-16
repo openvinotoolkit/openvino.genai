@@ -177,6 +177,11 @@ EncodedImage VisionEncoderBagel::encode(const ov::Tensor& image, const ov::AnyMa
     encoder.infer();
 
     const ov::Tensor& infer_output = encoder.get_tensor("image_embeds");  // [n_patches, hidden]
+    OPENVINO_ASSERT(infer_output.get_shape().size() == 2 && infer_output.get_shape()[0] == grid_h * grid_w,
+                    "BAGEL: the vision encoder must output [",
+                    grid_h * grid_w,
+                    " patches, hidden], got ",
+                    infer_output.get_shape());
     const size_t n_patches = infer_output.get_shape().at(0);
     const size_t hidden = infer_output.get_shape().at(1);
     ov::Tensor image_embeds(infer_output.get_element_type(), {1, n_patches, hidden});

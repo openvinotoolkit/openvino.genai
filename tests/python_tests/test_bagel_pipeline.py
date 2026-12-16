@@ -652,6 +652,47 @@ def test_rejects_oversized_vit_grid(bagel_ov_path, tmp_path, image):
         pipeline.generate(EDIT_PROMPT, ov.Tensor(image[None]), num_inference_steps=NUM_STEPS)
 
 
+def export_with_extra_output_dimension(model_dir: Path, tmp_path: Path, model_file: str, output_name: str) -> Path:
+    """A copy of the export whose `output_name` output has an extra leading dimension of 1."""
+    target = tmp_path / "incompatible"
+    shutil.copytree(model_dir, target, ignore=shutil.ignore_patterns(model_file, Path(model_file).stem + ".bin"))
+    # read from the original export: saving over the weights of a model that is still mapped would crash
+    model = ov.Core().read_model(model_dir / model_file)
+    outputs = []
+    for result in model.get_results():
+        source = result.input_value(0)
+        if output_name in result.output(0).get_names():
+            source.get_tensor().set_names(set())
+            source = ov.opset13.unsqueeze(source, ov.opset13.constant(np.array([0], dtype=np.int64))).output(0)
+            source.get_tensor().set_names({output_name})
+        outputs.append(source)
+    ov.save_model(
+        ov.Model(outputs, model.get_parameters(), model.get_name()), target / model_file, compress_to_fp16=False
+    )
+    return target
+
+
+@pytest.mark.parametrize(
+    "model_file, output_name, pipeline, match",
+    [
+        ("openvino_transformer_model.xml", "v_t", "image2image", "v_t must be f32 with the shape of x_t"),
+        ("openvino_vae_decoder_model.xml", "image", "image2image", r"VAE decoder must output f32 \[N, 3, H, W\]"),
+        ("openvino_vision_embeddings_model.xml", "image_embeds", "vlm", "vision encoder must output"),
+    ],
+)
+def test_rejects_incompatible_model_outputs(bagel_ov_path, tmp_path, image, model_file, output_name, pipeline, match):
+    model_dir = export_with_extra_output_dimension(bagel_ov_path, tmp_path, model_file, output_name)
+    with pytest.raises(RuntimeError, match=match):
+        if pipeline == "vlm":
+            ov_genai.VLMPipeline(model_dir, "CPU", **F32).generate(
+                PROMPT, images=[ov.Tensor(image[None])], max_new_tokens=2
+            )
+        else:
+            ov_genai.Image2ImagePipeline(model_dir, "CPU", **F32).generate(
+                EDIT_PROMPT, ov.Tensor(image[None]), num_inference_steps=NUM_STEPS
+            )
+
+
 def test_callback(text2image):
     kwargs = {"height": IMAGE_SIZE, "width": IMAGE_SIZE, "num_inference_steps": NUM_STEPS, "rng_seed": 7}
     expected = text2image.generate(IMAGE_PROMPT, **kwargs).data

@@ -1146,6 +1146,13 @@ private:
                                 const Context& cond,
                                 const std::vector<int64_t>& vae_pos) {
         const auto v = gen(x_t, t, cond, vae_pos, false, "denoise").v_t;
+        OPENVINO_ASSERT(v.get_element_type() == ov::element::f32 && v.get_shape() == x_t.get_shape(),
+                        "BAGEL: the language model's v_t must be f32 with the shape of x_t ",
+                        x_t.get_shape(),
+                        ", got ",
+                        v.get_element_type(),
+                        " ",
+                        v.get_shape());
         return {v.data<const float>(), v.data<const float>() + v.get_size()};
     }
 
@@ -1255,10 +1262,28 @@ private:
         std::optional<ov::Tensor> out;
         // [batch, 3, H, W] in [-1, 1] -> u8 frames from index b
         const auto write = [&](const ov::Tensor& img, size_t b, size_t count) {
-            const size_t oh = img.get_shape()[2], ow = img.get_shape()[3];
+            const auto& shape = img.get_shape();
+            OPENVINO_ASSERT(
+                img.get_element_type() == ov::element::f32 && shape.size() == 4 && shape[1] == 3 && shape[0] >= count,
+                "BAGEL: the VAE decoder must output f32 [N, 3, H, W] with at least ",
+                count,
+                " images, got ",
+                img.get_element_type(),
+                " ",
+                shape);
+            const size_t oh = shape[2], ow = shape[3];
             if (!out) {
                 out = ov::Tensor(ov::element::u8, {xs.size(), oh, ow, 3});
             }
+            OPENVINO_ASSERT(out->get_shape()[1] == oh && out->get_shape()[2] == ow,
+                            "BAGEL: the VAE decoder outputs differ in size: ",
+                            out->get_shape()[1],
+                            "x",
+                            out->get_shape()[2],
+                            " and ",
+                            oh,
+                            "x",
+                            ow);
             const float* in = img.data<const float>();
             uint8_t* o = out->data<uint8_t>() + b * oh * ow * 3;
             for (size_t i = 0; i < count * oh * ow; ++i) {
