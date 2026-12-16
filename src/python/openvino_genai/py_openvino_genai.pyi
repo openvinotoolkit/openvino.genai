@@ -2568,8 +2568,10 @@ class Image2ImagePipeline:
             max_sequence_length: int - length of t5_encoder_model input
         
             BAGEL only: cfg_img_scale: float, cfg_interval: [float, float], timestep_shift: float, cfg_renorm_min: float,
-            cfg_renorm_type: str ('global', 'channel' or 'text_channel'); with several images, num_frames: int - number of
-            next frames to predict, frame_labels: list[str] - text before each input frame
+            cfg_renorm_type: str ('global', 'channel' or 'text_channel'), vae_min_size: int and vae_max_size: int - the smallest
+            short edge and largest long edge of the resized input images, which replace the values of preprocessor_config.json;
+            with several images, num_frames: int - number of next frames to predict, frame_labels: list[str] - text before each
+            input frame
         
             :return: ov.Tensor with resulting images
             :rtype: ov.Tensor
@@ -2607,8 +2609,10 @@ class Image2ImagePipeline:
             max_sequence_length: int - length of t5_encoder_model input
         
             BAGEL only: cfg_img_scale: float, cfg_interval: [float, float], timestep_shift: float, cfg_renorm_min: float,
-            cfg_renorm_type: str ('global', 'channel' or 'text_channel'); with several images, num_frames: int - number of
-            next frames to predict, frame_labels: list[str] - text before each input frame
+            cfg_renorm_type: str ('global', 'channel' or 'text_channel'), vae_min_size: int and vae_max_size: int - the smallest
+            short edge and largest long edge of the resized input images, which replace the values of preprocessor_config.json;
+            with several images, num_frames: int - number of next frames to predict, frame_labels: list[str] - text before each
+            input frame
         
             :return: ov.Tensor with resulting images
             :rtype: ov.Tensor
@@ -6102,8 +6106,10 @@ class Text2ImagePipeline:
             max_sequence_length: int - length of t5_encoder_model input
         
             BAGEL only: cfg_img_scale: float, cfg_interval: [float, float], timestep_shift: float, cfg_renorm_min: float,
-            cfg_renorm_type: str ('global', 'channel' or 'text_channel'); with several images, num_frames: int - number of
-            next frames to predict, frame_labels: list[str] - text before each input frame
+            cfg_renorm_type: str ('global', 'channel' or 'text_channel'), vae_min_size: int and vae_max_size: int - the smallest
+            short edge and largest long edge of the resized input images, which replace the values of preprocessor_config.json;
+            with several images, num_frames: int - number of next frames to predict, frame_labels: list[str] - text before each
+            input frame
         
             :return: ov.Tensor with resulting images
             :rtype: ov.Tensor
