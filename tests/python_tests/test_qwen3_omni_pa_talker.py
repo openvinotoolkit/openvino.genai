@@ -71,7 +71,6 @@ def greedy_talker_config() -> ov_genai.OmniTalkerSpeechConfig:
     config = ov_genai.OmniTalkerSpeechConfig()
     config.return_audio = True
     config.talker_top_k = 1
-    # The stateful sampler penalizes a code once per earlier occurrence, continuous batching once per unique code.
     config.talker_repetition_penalty = 1.0
     config.cp_top_k = 1
     config.rng_seed = RNG_SEED

@@ -1921,6 +1921,27 @@ def _scheduler_config(**fields: bool | int) -> SchedulerConfig:
 
 
 @requires_paged_attention
+def test_repetition_penalty_matches_pa_talker(omni_model_path: Path) -> None:
+    properties = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}
+    thinker = ov_genai.VLMPipeline(omni_model_path, "CPU", ATTENTION_BACKEND="PA")
+    speech_config = _talker_speech_config(return_audio=True, max_new_tokens=4, rng_seed=42)
+    speech_config.talker_top_k = 1
+    speech_config.cp_top_k = 1
+    # Boost a repeated code. Applying the boost twice to the same logit overflows float32.
+    speech_config.talker_repetition_penalty = 1e-30
+
+    def synthesize(backend: str) -> np.ndarray:
+        talker = ov_genai.Talker(omni_model_path, "CPU", ATTENTION_BACKEND=backend, **properties)
+        pipe = ov_genai.OmniPipeline(thinker, talker)
+        result = pipe.generate(
+            "Describe this.", text_config=_text_config(max_new_tokens=2), talker_speech_config=speech_config
+        )
+        return _extract_assert_single_waveform(result)
+
+    np.testing.assert_array_equal(synthesize("SDPA"), synthesize("PA"))
+
+
+@requires_paged_attention
 def test_pa_talker_reports_cache_exhaustion(omni_model_path: Path) -> None:
     talker = ov_genai.Talker(omni_model_path, "CPU", scheduler_config=_scheduler_config(num_kv_blocks=1))
     pipe = ov_genai.OmniPipeline(ov_genai.VLMPipeline(omni_model_path, "CPU"), talker)
