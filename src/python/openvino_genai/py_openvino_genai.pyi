@@ -579,13 +579,23 @@ class ASRStreamingResult:
     
         :param perf_metrics: Metrics of this decode pass.
         :type perf_metrics: ASRPerfMetrics
+    
+        :param is_segment_end: True when the current speech segment is complete. Without voice activity detection the
+            whole recording is one speech segment, completed by the final result.
+        :type is_segment_end: bool
+    
+        :param segment_timestamp: The completed speech segment's interval in seconds on the original input timeline;
+            populated when is_segment_end is True.
+        :type segment_timestamp: SpeechTimestamp | None
     """
     committed_text: str
     is_final: bool
+    is_segment_end: bool
     language: str
     new_committed_text: str
     partial_text: str
     perf_metrics: ASRPerfMetrics
+    segment_timestamp: openvino_genai.py_openvino_genai.SpeechTimestamp | None
     def __init__(self) -> None:
         ...
     def __repr__(self) -> str:

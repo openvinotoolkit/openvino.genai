@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -10,6 +11,7 @@
 
 #include "openvino/genai/automatic_speech_recognition/pipeline.hpp"
 #include "pipeline_base.hpp"
+#include "streaming_coordinator.hpp"
 #include "streaming_session_impl_base.hpp"
 
 namespace ov::genai {
@@ -44,6 +46,26 @@ size_t resolve_chunk_size_samples(const ASRStreamingConfig& config) {
 }
 
 }  // namespace
+
+void check_finite_samples(const std::vector<float>& pcm16k) {
+    const auto non_finite = std::find_if(pcm16k.begin(), pcm16k.end(), [](float sample) {
+        return !std::isfinite(sample);
+    });
+    OPENVINO_ASSERT(non_finite == pcm16k.end(),
+                    "ASRStreamingSession::push() received a non-finite sample (NaN or Inf) at index ",
+                    non_finite - pcm16k.begin(),
+                    ". The block was not buffered.");
+}
+
+std::string join_to_committed(const std::string& committed, const std::string& text) {
+    const auto is_space = [](char c) {
+        return std::isspace(static_cast<unsigned char>(c)) != 0;
+    };
+    if (committed.empty() || text.empty() || is_space(committed.back()) || is_space(text.front())) {
+        return text;
+    }
+    return " " + text;
+}
 
 ASRStreamingSessionImpl::ASRStreamingSessionImpl(size_t chunk_size_samples) : m_chunk_size_samples{chunk_size_samples} {
     OPENVINO_ASSERT(m_chunk_size_samples > 0, "ASR streaming chunk size must be positive.");
@@ -93,17 +115,12 @@ ASRStreamingResult ASRStreamingSessionImpl::process(const std::vector<float>& au
 void ASRStreamingSessionImpl::push(const std::vector<float>& pcm16k) {
     // Checked before buffering: a NaN or Inf in the buffer would fail every later decode pass, and the audio would
     // stay buffered. The caller can drop a rejected block and keep using the session.
-    const auto non_finite = std::find_if(pcm16k.begin(), pcm16k.end(), [](float sample) {
-        return !std::isfinite(sample);
-    });
-    OPENVINO_ASSERT(non_finite == pcm16k.end(),
-                    "ASRStreamingSession::push() received a non-finite sample (NaN or Inf) at index ",
-                    non_finite - pcm16k.begin(),
-                    ". The block was not buffered.");
+    check_finite_samples(pcm16k);
 
     const std::lock_guard<std::mutex> lock{m_input_mutex};
     OPENVINO_ASSERT(!m_ended, "ASRStreamingSession::push() called after end().");
     m_buffer.insert(m_buffer.end(), pcm16k.begin(), pcm16k.end());
+    m_accepted_samples += pcm16k.size();
 }
 
 void ASRStreamingSessionImpl::end() {
@@ -139,12 +156,14 @@ std::optional<ASRStreamingResult> ASRStreamingSessionImpl::read() {
 
     std::vector<float> audio;
     bool is_last = false;
+    size_t accepted_samples = 0;
     {
         const std::lock_guard<std::mutex> input_lock{m_input_mutex};
         if (m_ended && m_buffer.size() <= m_chunk_size_samples) {
             audio = std::move(m_buffer);
             m_buffer.clear();
             is_last = true;
+            accepted_samples = m_accepted_samples;
         } else if (m_buffer.size() >= m_chunk_size_samples) {
             audio.assign(m_buffer.begin(), m_buffer.begin() + m_chunk_size_samples);
             m_buffer.erase(m_buffer.begin(), m_buffer.begin() + m_chunk_size_samples);
@@ -165,6 +184,9 @@ std::optional<ASRStreamingResult> ASRStreamingSessionImpl::read() {
     }
     if (is_last) {
         result.is_final = true;
+        result.is_segment_end = true;
+        result.segment_timestamp =
+            SpeechTimestamp{0.0, static_cast<double>(accepted_samples) / static_cast<double>(SAMPLE_RATE)};
         m_final_returned = true;
         // Release the slot right after the last decode pass completes, before control returns to the
         // application, so a slot-constrained backend can serve the next session as soon as this one's actual
@@ -185,6 +207,9 @@ ASRStreamingSession::ASRStreamingSession(ASRPipeline& pipeline,
     m_impl->attach(std::move(owner), chunk_size_samples);
 }
 
+ASRStreamingSession::ASRStreamingSession(std::unique_ptr<ASRStreamingCoordinator>&& coordinator)
+    : m_coordinator{std::move(coordinator)} {}
+
 ASRStreamingSession::~ASRStreamingSession() = default;
 
 ASRStreamingSession::ASRStreamingSession(ASRStreamingSession&&) noexcept = default;
@@ -192,17 +217,28 @@ ASRStreamingSession::ASRStreamingSession(ASRStreamingSession&&) noexcept = defau
 ASRStreamingSession& ASRStreamingSession::operator=(ASRStreamingSession&&) noexcept = default;
 
 void ASRStreamingSession::push(const std::vector<float>& pcm16k) {
-    OPENVINO_ASSERT(m_impl, "ASRStreamingSession has been moved from.");
+    OPENVINO_ASSERT(m_impl || m_coordinator, "ASRStreamingSession has been moved from.");
+    if (m_coordinator) {
+        m_coordinator->push(pcm16k);
+        return;
+    }
     m_impl->push(pcm16k);
 }
 
 void ASRStreamingSession::end() {
-    OPENVINO_ASSERT(m_impl, "ASRStreamingSession has been moved from.");
+    OPENVINO_ASSERT(m_impl || m_coordinator, "ASRStreamingSession has been moved from.");
+    if (m_coordinator) {
+        m_coordinator->end();
+        return;
+    }
     m_impl->end();
 }
 
 std::optional<ASRStreamingResult> ASRStreamingSession::read() {
-    OPENVINO_ASSERT(m_impl, "ASRStreamingSession has been moved from.");
+    OPENVINO_ASSERT(m_impl || m_coordinator, "ASRStreamingSession has been moved from.");
+    if (m_coordinator) {
+        return m_coordinator->read();
+    }
     return m_impl->read();
 }
 

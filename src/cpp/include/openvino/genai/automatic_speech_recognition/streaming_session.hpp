@@ -10,12 +10,14 @@
 
 #include "openvino/genai/automatic_speech_recognition/generation_config.hpp"
 #include "openvino/genai/automatic_speech_recognition/perf_metrics.hpp"
+#include "openvino/genai/automatic_speech_recognition/voice_activity_detector.hpp"
 #include "openvino/genai/visibility.hpp"
 
 namespace ov::genai {
 
 class ASRPipeline;
 class ASRStreamingSessionImpl;
+class ASRStreamingCoordinator;
 
 /// Parameters of an ASRStreamingSession. Invalid values throw in the ASRStreamingSession constructor.
 struct OPENVINO_GENAI_EXPORTS ASRStreamingConfig {
@@ -48,6 +50,12 @@ struct OPENVINO_GENAI_EXPORTS ASRStreamingResult {
     bool is_final = false;
     /// Metrics of this decode pass.
     ASRPerfMetrics perf_metrics;
+    /// True when the current speech segment is complete. Without voice activity detection the whole recording is one
+    /// speech segment, completed by the final result.
+    bool is_segment_end = false;
+    /// The completed speech segment's interval in seconds on the original input timeline; populated when
+    /// is_segment_end is true.
+    std::optional<SpeechTimestamp> segment_timestamp;
 };
 
 /**
@@ -88,7 +96,11 @@ public:
     std::optional<ASRStreamingResult> read();
 
 private:
+    friend class ASRStreamingCoordinator;
+    explicit ASRStreamingSession(std::unique_ptr<ASRStreamingCoordinator>&& coordinator);
+
     std::unique_ptr<ASRStreamingSessionImpl> m_impl;
+    std::unique_ptr<ASRStreamingCoordinator> m_coordinator;
 };
 
 }  // namespace ov::genai

@@ -16,6 +16,12 @@ namespace ov::genai {
 
 class ASRPipelineImplBase;
 
+void check_finite_samples(const std::vector<float>& pcm16k);
+
+// Text decoded without a prefix starts without the separator a continuation would carry. Joins it to the committed
+// text with a single space, as the offline pipeline joins the texts of audio chunks.
+std::string join_to_committed(const std::string& committed, const std::string& text);
+
 /// Result of the push_chunk()/finish() session interface, a narrower alternative to process() for implementations
 /// that split a decode pass into a per-chunk step and a final step.
 struct ASRPartialResult {
@@ -76,6 +82,10 @@ public:
     explicit ASRStreamingSessionImpl(size_t chunk_size_samples);
     virtual ~ASRStreamingSessionImpl() = default;
 
+    /// A new session with this session's configuration and no audio or decoding state. Must not read mutable pipeline
+    /// state, such as the pipeline's current generation config. The caller attaches the new session.
+    virtual std::unique_ptr<ASRStreamingSessionImpl> fresh() const = 0;
+
     /// Decode one pushed chunk. An alternative to overriding process() directly -- see the class comment.
     virtual std::optional<ASRPartialResult> push_chunk(const std::vector<float>& pcm16k);
     /// Decode the remaining audio and commit the unstable tail. Paired with push_chunk().
@@ -98,6 +108,7 @@ private:
 
     std::mutex m_input_mutex;
     std::vector<float> m_buffer;
+    size_t m_accepted_samples = 0;
     bool m_ended = false;
 
     std::mutex m_read_mutex;

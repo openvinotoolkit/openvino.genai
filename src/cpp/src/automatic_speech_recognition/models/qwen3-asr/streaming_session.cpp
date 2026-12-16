@@ -4,7 +4,6 @@
 #include "streaming_session.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <iterator>
 
@@ -26,18 +25,6 @@ static const std::string ASR_TEXT_TAG = "<asr_text>";
 // Number of consecutive decode passes that must reproduce the previous pass's text before its pending tail is
 // committed -- see decode_current_accum().
 static constexpr size_t REPEATED_PASS_NUM_TO_COMMIT_TAIL = 1;
-
-// Text decoded without a prefix (see m_join_pending) starts without the separator a continuation would carry. Joins it
-// to the committed text with a single space, as the offline pipeline joins the texts of audio chunks.
-static std::string join_to_committed(const std::string& committed, const std::string& text) {
-    const auto is_space = [](char c) {
-        return std::isspace(static_cast<unsigned char>(c)) != 0;
-    };
-    if (committed.empty() || text.empty() || is_space(committed.back()) || is_space(text.front())) {
-        return text;
-    }
-    return " " + text;
-}
 
 // A decode cut off by max_new_tokens can end inside a multi-byte character, which detokenizes to replacement
 // characters. Drops them so the incomplete character is never shown or committed (by the stability flush or the final
@@ -75,6 +62,10 @@ Qwen3ASRStreamingSessionImpl::Qwen3ASRStreamingSessionImpl(Qwen3ASRPipelineBase*
                     ") must be 0 (unbounded) or greater than warmup_pass_num (",
                     streaming_config.warmup_pass_num,
                     ") for Qwen3-ASR streaming, so warmup audio cannot be evicted before it is ever committed.");
+}
+
+std::unique_ptr<ASRStreamingSessionImpl> Qwen3ASRStreamingSessionImpl::fresh() const {
+    return std::make_unique<Qwen3ASRStreamingSessionImpl>(m_pipeline, m_streaming_config, m_generation_config);
 }
 
 std::string Qwen3ASRStreamingSessionImpl::trim_rollback(const std::string& raw) const {

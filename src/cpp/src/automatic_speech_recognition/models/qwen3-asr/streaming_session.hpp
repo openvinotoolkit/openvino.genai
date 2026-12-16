@@ -4,6 +4,7 @@
 #pragma once
 
 #include <deque>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,8 @@ public:
     Qwen3ASRStreamingSessionImpl(Qwen3ASRPipelineBase* pipeline,
                                  const ASRStreamingConfig& streaming_config,
                                  const ASRGenerationConfig& generation_config);
+
+    std::unique_ptr<ASRStreamingSessionImpl> fresh() const override;
 
 protected:
     ASRStreamingResult process(const std::vector<float>& audio, bool is_last) override;

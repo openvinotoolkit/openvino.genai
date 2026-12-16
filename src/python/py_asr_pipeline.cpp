@@ -142,6 +142,14 @@ auto asr_streaming_result_docstring = R"(
 
     :param perf_metrics: Metrics of this decode pass.
     :type perf_metrics: ASRPerfMetrics
+
+    :param is_segment_end: True when the current speech segment is complete. Without voice activity detection the
+        whole recording is one speech segment, completed by the final result.
+    :type is_segment_end: bool
+
+    :param segment_timestamp: The completed speech segment's interval in seconds on the original input timeline;
+        populated when is_segment_end is True.
+    :type segment_timestamp: SpeechTimestamp | None
 )";
 
 auto asr_streaming_session_docstring = R"(
@@ -443,6 +451,12 @@ void init_asr_pipeline(py::module_& m) {
         .def_readwrite("warmup_pass_num", &ASRStreamingConfig::warmup_pass_num)
         .def_readwrite("context_rollback_token_num", &ASRStreamingConfig::context_rollback_token_num);
 
+    py::class_<SpeechTimestamp>(m,
+                                "SpeechTimestamp",
+                                "Speech interval on the input audio timeline in seconds, [start_ts, end_ts).")
+        .def_readonly("start_ts", &SpeechTimestamp::start_ts)
+        .def_readonly("end_ts", &SpeechTimestamp::end_ts);
+
     py::class_<ASRStreamingResult>(m, "ASRStreamingResult", asr_streaming_result_docstring)
         .def(py::init<>())
         .def_readwrite("language", &ASRStreamingResult::language)
@@ -451,6 +465,8 @@ void init_asr_pipeline(py::module_& m) {
         .def_readwrite("partial_text", &ASRStreamingResult::partial_text)
         .def_readwrite("is_final", &ASRStreamingResult::is_final)
         .def_readwrite("perf_metrics", &ASRStreamingResult::perf_metrics)
+        .def_readwrite("is_segment_end", &ASRStreamingResult::is_segment_end)
+        .def_readwrite("segment_timestamp", &ASRStreamingResult::segment_timestamp)
         .def("__repr__", [](const ASRStreamingResult& result) {
             return py::str("ASRStreamingResult(language='" + result.language + "', committed_text='" +
                            result.committed_text + "', new_committed_text='" + result.new_committed_text +
@@ -592,12 +608,6 @@ void init_asr_pipeline(py::module_& m) {
             Aligns a transcript to audio and returns word-level timestamps relative to the audio start.
             Returns list[ASRDecodedResultChunk].
         )");
-
-    py::class_<SpeechTimestamp>(m,
-                                "SpeechTimestamp",
-                                "Speech interval on the input audio timeline in seconds, [start_ts, end_ts).")
-        .def_readonly("start_ts", &SpeechTimestamp::start_ts)
-        .def_readonly("end_ts", &SpeechTimestamp::end_ts);
 
     py::class_<VAD, std::shared_ptr<VAD>>(m, "VAD", "Standalone voice activity detector for mono 16 kHz audio.")
         .def(

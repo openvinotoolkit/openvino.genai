@@ -3,44 +3,22 @@
 
 #include <gtest/gtest.h>
 
-#include <filesystem>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <vector>
 
+#include "asr_streaming_test_utils.hpp"
 #include "automatic_speech_recognition/pipeline_base.hpp"
 #include "openvino/genai/automatic_speech_recognition/streaming_session.hpp"
 
-using ov::genai::ASRDecodedResults;
 using ov::genai::ASRGenerationConfig;
 using ov::genai::ASRPipelineImplBase;
 using ov::genai::ASRStreamingConfig;
+using ov::genai::ASRStreamingResult;
 using ov::genai::ASRStreamingSessionSlot;
-using ov::genai::AudiosView;
-using ov::genai::StreamerBase;
-using ov::genai::Tokenizer;
-
-namespace {
-
-// Minimal test-only ASRPipelineImplBase. No real model is loaded (the Tokenizer-taking constructor overload
-// bypasses tokenizer file loading, and a nonexistent models_path just means no generation_config.json is found),
-// so these tests only exercise the default (not-supported) streaming hooks and the slot bookkeeping, never
-// generate() itself.
-class NullASRPipelineImpl : public ASRPipelineImplBase {
-public:
-    NullASRPipelineImpl() : ASRPipelineImplBase(std::filesystem::path{"__nonexistent_asr_streaming_test_model__"}, Tokenizer{}) {}
-
-    ASRDecodedResults generate(const AudiosView&,
-                               const std::optional<ASRGenerationConfig>&,
-                               const std::shared_ptr<StreamerBase>) override {
-        ADD_FAILURE() << "generate() should not be called by these tests.";
-        return {};
-    }
-};
-
-}  // namespace
 
 TEST(ASRStreamingSessionDefaults, CreateStreamingSessionImplThrowsByDefault) {
     NullASRPipelineImpl impl;
@@ -70,8 +48,14 @@ constexpr size_t CHUNK = 4;
 // Records every decode pass the base class hands it, and can be told to throw on the next passes.
 class RecordingSession : public ov::genai::ASRStreamingSessionImpl {
 public:
-    RecordingSession(const std::shared_ptr<ASRPipelineImplBase>& owner) : ASRStreamingSessionImpl{CHUNK} {
+    RecordingSession(const std::shared_ptr<ASRPipelineImplBase>& owner)
+        : ASRStreamingSessionImpl{CHUNK},
+          m_test_owner{owner} {
         attach(owner, CHUNK);
+    }
+
+    std::unique_ptr<ov::genai::ASRStreamingSessionImpl> fresh() const override {
+        return std::make_unique<RecordingSession>(m_test_owner);
     }
 
     std::vector<std::vector<float>> audios;
@@ -88,6 +72,9 @@ protected:
         is_lasts.push_back(is_last);
         return {};
     }
+
+private:
+    std::shared_ptr<ASRPipelineImplBase> m_test_owner;
 };
 
 std::shared_ptr<ASRPipelineImplBase> make_owner() {
@@ -261,4 +248,75 @@ TEST(ASRStreamingSessionStateMachine, RejectedDecodeDoesNotConsumeAudio) {
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(waiting.audios.size(), 1u);
     EXPECT_EQ(waiting.audios[0], samples(CHUNK));
+}
+
+namespace {
+
+std::vector<ASRStreamingResult> drain(RecordingSession& session) {
+    std::vector<ASRStreamingResult> results;
+    while (std::optional<ASRStreamingResult> result = session.read()) {
+        results.push_back(std::move(*result));
+    }
+    return results;
+}
+
+void expect_recording_segment(const ASRStreamingResult& result, size_t accepted_samples) {
+    EXPECT_TRUE(result.is_final);
+    EXPECT_TRUE(result.is_segment_end);
+    ASSERT_TRUE(result.segment_timestamp.has_value());
+    EXPECT_EQ(result.segment_timestamp->start_ts, 0.0);
+    EXPECT_EQ(result.segment_timestamp->end_ts, static_cast<double>(accepted_samples) / 16000.0);
+}
+
+}  // namespace
+
+TEST(ASRStreamingSessionSegment, OnlyTheFinalResultCompletesTheRecordingSegment) {
+    RecordingSession session{make_owner()};
+    std::vector<ASRStreamingResult> results;
+    for (const size_t count : {3, 4, 5}) {
+        session.push(samples(count));
+        for (ASRStreamingResult& result : drain(session)) {
+            results.push_back(std::move(result));
+        }
+    }
+    session.push(samples(2));
+    session.end();
+    for (ASRStreamingResult& result : drain(session)) {
+        results.push_back(std::move(result));
+    }
+
+    ASSERT_EQ(results.size(), 4u);
+    for (size_t index = 0; index + 1 < results.size(); ++index) {
+        EXPECT_FALSE(results[index].is_final);
+        EXPECT_FALSE(results[index].is_segment_end);
+        EXPECT_FALSE(results[index].segment_timestamp.has_value());
+    }
+    EXPECT_TRUE(results.back().new_committed_text.empty());
+    expect_recording_segment(results.back(), 14);
+    EXPECT_EQ(session.audios.back().size(), 2u);
+    EXPECT_FALSE(session.read().has_value());
+}
+
+TEST(ASRStreamingSessionSegment, EmptyRecordingIsAnEmptySegment) {
+    RecordingSession session{make_owner()};
+    session.push({});
+    session.end();
+    const std::vector<ASRStreamingResult> results = drain(session);
+    ASSERT_EQ(results.size(), 1u);
+    expect_recording_segment(results[0], 0);
+}
+
+TEST(ASRStreamingSessionSegment, RejectedPushesAndRetriedFinalPassDoNotChangeTheDuration) {
+    RecordingSession session{make_owner()};
+    session.push(samples(5));
+    EXPECT_THROW(session.push({0.0f, std::numeric_limits<float>::quiet_NaN()}), ov::Exception);
+    ASSERT_TRUE(session.read().has_value());
+    session.end();
+    EXPECT_THROW(session.push(samples(3)), ov::Exception);
+    session.throws_remaining = 1;
+    EXPECT_THROW(session.read(), std::runtime_error);
+
+    const std::vector<ASRStreamingResult> results = drain(session);
+    ASSERT_EQ(results.size(), 1u);
+    expect_recording_segment(results[0], 5);
 }

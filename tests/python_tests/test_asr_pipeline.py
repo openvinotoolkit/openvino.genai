@@ -1909,6 +1909,9 @@ def assert_result_stream_invariants(results):
     assert results, "The session produced no results."
     assert [result.is_final for result in results] == [False] * (len(results) - 1) + [True]
     assert results[-1].partial_text == ""
+    assert [result.is_segment_end for result in results] == [False] * (len(results) - 1) + [True]
+    assert all(result.segment_timestamp is None for result in results[:-1])
+    assert results[-1].segment_timestamp is not None
     previous = ""
     for result in results:
         assert result.committed_text == previous + result.new_committed_text
@@ -2032,6 +2035,9 @@ def test_asr_streaming_redecode_audio_shorter_than_a_chunk(pipelines_fixture, sa
     )
     assert len(results) == 1
     assert results[0].is_final
+    assert results[0].is_segment_end
+    timestamp = results[0].segment_timestamp
+    assert (timestamp.start_ts, timestamp.end_ts) == (0.0, num_samples / 16000)
     if num_samples == 0:
         assert results[0].committed_text == ""
 
@@ -2149,6 +2155,40 @@ def test_asr_streaming_session_rejects_non_finite_samples(pipelines_fixture, bad
         assert results[-1].is_final
     finally:
         del session
+
+
+@pytest.mark.parametrize("pipelines_fixture", STREAMING_ASR_PARAMS, indirect=True)
+def test_asr_streaming_session_final_result_covers_the_accepted_audio(pipelines_fixture):
+    _, genai_pipe, model_id, _ = pipelines_fixture
+    audio = make_deterministic_audio(3 * STREAMING_CHUNK_SAMPLES + 1234)
+    session = ov_genai.ASRStreamingSession(
+        genai_pipe, make_redecode_streaming_config(), make_streaming_generation_config(model_id, max_new_tokens=16)
+    )
+    try:
+        results = []
+        for start in range(0, len(audio), 5000):
+            session.push(audio[start : start + 5000].tolist())
+            with pytest.raises(RuntimeError, match="non-finite"):
+                session.push([float("nan")])
+            results.extend(drain_reads(session))
+        session.end()
+        results.extend(drain_reads(session))
+    finally:
+        del session
+
+    assert_result_stream_invariants(results)
+    timestamp = results[-1].segment_timestamp
+    assert (timestamp.start_ts, timestamp.end_ts) == (0.0, len(audio) / 16000)
+
+
+def test_asr_streaming_result_segment_fields():
+    result = ov_genai.ASRStreamingResult()
+    assert result.is_segment_end is False
+    assert result.segment_timestamp is None
+    result.is_segment_end = True
+    result.segment_timestamp = None
+    assert result.is_segment_end is True
+    assert result.segment_timestamp is None
 
 
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
