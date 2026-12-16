@@ -161,7 +161,9 @@ bool JsonContainer::operator!=(const JsonContainer& other) const {
 }
 
 JsonContainer JsonContainer::operator[](const std::string& key) const {
-    return JsonContainer(m_impl, m_path + "/" + key);
+    // m_path is a JSON pointer, so '/' and '~' inside the key must be escaped to not be read as path syntax
+    const auto key_pointer = nlohmann::ordered_json::json_pointer() / key;
+    return JsonContainer(m_impl, m_path + key_pointer.to_string());
 }
 
 JsonContainer JsonContainer::operator[](const char* key) const {
