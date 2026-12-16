@@ -847,11 +847,16 @@ class TestTextToSpeechSample:
         ids=["qwen3_tts_customvoice"],
         indirect=True,
     )
-    @pytest.mark.parametrize("chunk_frames", [None, "8"], ids=["default_chunk", "chunk_8"])
+    @pytest.mark.parametrize(
+        "chunk_frames,warmup",
+        [(None, False), ("8", True)],
+        ids=["default_chunk", "chunk_8_warmup"],
+    )
     def test_sample_qwen3_tts_streaming_matches_non_streaming(
         self,
         convert_model,
         chunk_frames: str | None,
+        warmup: bool,
         tmp_path: Path,
     ):
         """With the same seed, the audio accumulated from the streamed chunks equals the non-streamed audio."""
@@ -867,6 +872,8 @@ class TestTextToSpeechSample:
             "42",
         ]
         stream_args = ["--stream"] + (["--stream_chunk_frames", chunk_frames] if chunk_frames else [])
+        if warmup:
+            stream_args.append("--warmup")
         py_script = SAMPLES_PY_DIR / "speech_generation/qwen3_tts.py"
         launchers = {"C++": [SAMPLES_CPP_DIR / "qwen3_tts"], "Python": [sys.executable, py_script]}
 
@@ -878,6 +885,7 @@ class TestTextToSpeechSample:
 
             assert "[Stream]" not in plain_result.stdout
             assert "[Stream] Time to first audio" in stream_result.stdout
+            assert ("Warmup generate() took" in stream_result.stdout) == warmup
             assert stream_result.stdout.count("[Stream] chunk ") > 1, f"{name} must stream more than one chunk"
 
             plain_audio, plain_rate = sf.read(plain_wav, dtype="float32")

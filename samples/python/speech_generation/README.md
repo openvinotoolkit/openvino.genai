@@ -281,6 +281,8 @@ All three `qwen3_tts.py` variants accept `--stream` to receive the audio in chun
 python qwen3_tts.py customvoice qwen3_tts_customvoice_ov "Hello from Qwen3 CustomVoice." --speaker ryan --stream --stream_chunk_frames 8
 ```
 
+Time to first audio includes one-time costs of the first inference after the pipeline is created (for example GPU kernel and memory setup), so the first request is slower than later ones. Add `--warmup` to run one short untimed `generate()` first, which shows the time to first audio of a steady-state application. An application should do the same once at startup, before serving requests.
+
 # Text-to-speech API usage
 
 ```python

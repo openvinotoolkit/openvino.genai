@@ -39,11 +39,12 @@ std::string to_upper(std::string value) {
 // Options shared by all Qwen3-TTS variants.
 struct CommonOptions {
     bool stream = false;                           // --stream: enable audio output streaming
+    bool warmup = false;                           // --warmup: run one short untimed generate() first
     std::optional<size_t> stream_chunk_frames;
 
     // Options that take no value.
     static bool is_flag(const std::string& option) {
-        return option == "--stream";
+        return option == "--stream" || option == "--warmup";
     }
 
     // Consumes `option` if it is a common option. Returns false when it is not one.
@@ -51,6 +52,8 @@ struct CommonOptions {
     bool try_parse(const std::string& option, const std::string& value) {
         if (option == "--stream") {
             stream = true;
+        } else if (option == "--warmup") {
+            warmup = true;
         } else if (option == "--stream_chunk_frames") {
             stream_chunk_frames = static_cast<size_t>(std::stoull(value));
         } else {
@@ -197,6 +200,30 @@ std::shared_ptr<StreamStats> enable_streaming(ov::AnyMap& properties, const Comm
 
 // When streaming was used, the waveform written is the one accumulated from the streamed chunks, not the one
 // returned by generate().
+// Runs one short untimed generate() so the measured run does not include first-inference costs, which would
+// otherwise show up in the time to first audio.
+void run_warmup(ov::genai::Text2SpeechPipeline& pipe,
+                const std::string& prompt,
+                const ov::Tensor& speaker_embedding,
+                ov::AnyMap properties,
+                const CommonOptions& common) {
+    if (!common.warmup) {
+        return;
+    }
+    properties["max_new_tokens"] = int64_t{16};
+    if (common.stream) {
+        std::function<ov::genai::StreamingStatus(const ov::Tensor&)> noop = [](const ov::Tensor&) {
+            return ov::genai::StreamingStatus::RUNNING;
+        };
+        properties["speech_streamer"] = noop;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    pipe.generate(prompt, speaker_embedding, properties);
+    const double warmup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::cout << "[Info] Warmup generate() took " << std::fixed << std::setprecision(1) << warmup_ms << " ms."
+              << std::defaultfloat << std::endl;
+}
+
 void write_audio_and_perf(const ov::genai::Text2SpeechDecodedResults& gen_speech,
                           const std::string& output_file_name,
                           const StreamStats* stream_stats = nullptr) {
@@ -229,7 +256,7 @@ int run_base(const std::vector<std::string>& args) {
                     " [--save_speaker_embedding_file_path <PATH.bin>] [--save_ref_codec_ids_file_path <PATH.bin>]"
                     " [--language <LANG>] [--device <DEVICE>] [--max_new_tokens <N>] [--seed <N>] [--output_wav_path <PATH.wav>]"
                     " [--stream]"
-                    " [--stream_chunk_frames <N>]");
+                    " [--stream_chunk_frames <N>] [--warmup]");
 
     const std::string models_path = args[2];
     const std::string prompt = args[3];
@@ -327,11 +354,13 @@ int run_base(const std::vector<std::string>& args) {
     ov::genai::Text2SpeechDecodedResults gen_speech;
     if (speaker_embedding_path.has_value()) {
         auto speaker_embedding = utils::audio::read_speaker_embedding(*speaker_embedding_path, expected_speaker_shape);
+        run_warmup(pipe, prompt, speaker_embedding, properties, common);
         if (stream_stats) {
             stream_stats->mark_start();
         }
         gen_speech = pipe.generate(prompt, speaker_embedding, properties);
     } else {
+        run_warmup(pipe, prompt, ov::Tensor(), properties, common);
         if (stream_stats) {
             stream_stats->mark_start();
         }
@@ -366,7 +395,7 @@ int run_customvoice(const std::vector<std::string>& args) {
                     " [--language <LANG>] [--instruct \"<STYLE>\"] [--device <DEVICE>]"
                     " [--max_new_tokens <N>] [--seed <N>] [--output_wav_path <PATH.wav>]"
                     " [--stream]"
-                    " [--stream_chunk_frames <N>]");
+                    " [--stream_chunk_frames <N>] [--warmup]");
 
     const std::string models_path = args[2];
     const std::string prompt = args[3];
@@ -433,6 +462,7 @@ int run_customvoice(const std::vector<std::string>& args) {
         stream_stats = enable_streaming(properties, common);
     }
 
+    run_warmup(pipe, prompt, ov::Tensor(), properties, common);
     if (stream_stats) {
         stream_stats->mark_start();
     }
@@ -449,7 +479,7 @@ int run_voice_design(const std::vector<std::string>& args) {
                     "Usage: qwen3_tts voice-design <MODEL_DIR> \"<PROMPT>\" --instruct \"<VOICE_DESCRIPTION>\""
                     " [--language <LANG>] [--device <DEVICE>] [--max_new_tokens <N>] [--seed <N>] [--output_wav_path <PATH.wav>]"
                     " [--stream]"
-                    " [--stream_chunk_frames <N>]");
+                    " [--stream_chunk_frames <N>] [--warmup]");
 
     const std::string models_path = args[2];
     const std::string prompt = args[3];
@@ -511,6 +541,7 @@ int run_voice_design(const std::vector<std::string>& args) {
         stream_stats = enable_streaming(properties, common);
     }
 
+    run_warmup(pipe, prompt, ov::Tensor(), properties, common);
     if (stream_stats) {
         stream_stats->mark_start();
     }

@@ -118,6 +118,21 @@ class _StreamStats:
         )
 
 
+def _warmup(args, pipe, speaker_embedding, generation_properties):
+    """Runs one short untimed generate() so the measured run does not include first-inference costs, which would
+    otherwise show up in the time to first audio."""
+    if not args.warmup:
+        return
+    properties = dict(generation_properties, max_new_tokens=16)
+    if args.stream:
+        properties["speech_streamer"] = lambda chunk: openvino_genai.StreamingStatus.RUNNING
+        if args.stream_chunk_frames is not None:
+            properties["audio_chunk_frames"] = args.stream_chunk_frames
+    start = time.perf_counter()
+    pipe.generate(args.text, speaker_embedding, **properties)
+    print(f"[Info] Warmup generate() took {(time.perf_counter() - start) * 1000.0:.1f} ms.")
+
+
 def _enable_streaming(args, generation_properties):
     """Adds a speech streamer to the generation properties when --stream is given; returns its stats."""
     if not args.stream:
@@ -132,6 +147,11 @@ def _enable_streaming(args, generation_properties):
 
 
 def _add_common_args(parser):
+    parser.add_argument(
+        "--warmup",
+        action="store_true",
+        help="Run one short untimed generate() first, so first-inference costs are not in the measured time",
+    )
     parser.add_argument(
         "--stream", action="store_true", help="Stream audio chunks while generating and report time to first audio"
     )
@@ -235,6 +255,7 @@ def _run_base(args):
             args.speaker_embedding_file_path, pipe.get_speaker_embedding_shape()
         )
 
+    _warmup(args, pipe, speaker_embedding, generation_properties)
     stats = _enable_streaming(args, generation_properties)
     result = pipe.generate(args.text, speaker_embedding, **generation_properties)
     if stats:
@@ -271,6 +292,7 @@ def _run_customvoice(args):
     if args.seed is not None:
         generation_properties["rng_seed"] = args.seed
 
+    _warmup(args, pipe, None, generation_properties)
     stats = _enable_streaming(args, generation_properties)
     result = pipe.generate(args.text, None, **generation_properties)
     if stats:
@@ -292,6 +314,7 @@ def _run_voice_design(args):
     if args.seed is not None:
         generation_properties["rng_seed"] = args.seed
 
+    _warmup(args, pipe, None, generation_properties)
     stats = _enable_streaming(args, generation_properties)
     result = pipe.generate(args.text, None, **generation_properties)
     if stats:
