@@ -336,10 +336,13 @@ wwb --target-model ltx-video-model --gt-data i2v_test/gt.csv --model-type image-
 wwb --target-model ltx-video-model --gt-data i2v_test/gt.csv --model-type image-to-video --genai --output ltx_i2v_genai
 ```
 
-To condition on your own images, point `--image-dir` at the directory holding them. Relative filenames in the test data's `images`/`image` column are resolved against it; if the column is missing, the images are looked up as `0.png`, `1.png`, ... matching the prompt order.
+To condition on your own images, point `--image-dir` at the directory holding them: the built-in prompts are then used with `0.png`, `1.png`, ... from that directory, in prompt order.
+
+To use your own prompts as well, pass a local `.csv` or `.jsonl` file through `--dataset`. Every sample must set `prompt` and `image` (path to the conditioning image), and may set `negative_prompt`, `width`, `height`, `guidance_scale` and `guidance_rescale` (in every sample or in none). Relative image paths are resolved against `--image-dir`, or the dataset file's directory when `--image-dir` is omitted. A Hugging Face dataset id/path[,name] is accepted too: it needs the `--dataset-field` prompt column and an `image` or `images` column.
 
 ```sh
 wwb --base-model Lightricks/LTX-Video --gt-data i2v_test/gt.csv --model-type image-to-video --image-dir path/to/images --hf
+wwb --base-model Lightricks/LTX-Video --gt-data i2v_test/gt.csv --model-type image-to-video --dataset path/to/i2v.jsonl --image-dir path/to/images --hf
 ```
 
 LoRA adapters work the same way as for text-to-video, via `--adapters`/`--alphas` (and `--empty_adapters` to compare against a plain baseline).

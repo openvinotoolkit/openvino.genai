@@ -23,6 +23,7 @@ from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_
 from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
 from whowhatbench.utils import get_json_config, load_audio_dataset, resolve_json_dataset_path, read_json_dataset
 from whowhatbench.utils import load_reranking_csv
+from whowhatbench.utils import IMAGE2VIDEO_OPTIONAL_FIELDS, load_image2video_dataset
 from whowhatbench.artifacts_manager import Metrics
 
 # Configure logging
@@ -656,6 +657,38 @@ def load_prompts_reranking(args):
         f"--dataset '{args.dataset}' is not supported for --model-type text-reranking for now. "
         "Only a local .csv file with 'query' and 'passages' columns is supported."
     )
+
+
+def load_prompts_image2video(args):
+    if args.dataset is None:
+        return None
+    # For image-to-video, --dataset is either a local .csv/.jsonl file (see load_image2video_dataset)
+    # or a Hugging Face dataset id/path[,name] (see prepare_image_to_video_prompts).
+    dataset_path = Path(args.dataset)
+    if dataset_path.suffix.lower() in (".csv", ".jsonl") and dataset_path.is_file():
+        return load_image2video_dataset(dataset_path, image_dir=args.image_dir)
+
+    path, separator, name = args.dataset.partition(",")
+    dataset_split = args.split if args.split is not None else "validation"
+    data = load_dataset(path=path, name=name if separator else None, split=dataset_split)
+    return prepare_image_to_video_prompts(data, args)
+
+
+def prepare_image_to_video_prompts(data, args):
+    column_names = set(data.column_names)
+    image_field = next((field for field in ("image", "images") if field in column_names), None)
+    if args.dataset_field not in column_names or image_field is None:
+        raise ValueError(
+            f"Image-to-video dataset '{args.dataset}' must contain the '{args.dataset_field}' prompt column "
+            f"(set by --dataset-field) and an 'image' or 'images' column, got columns: {sorted(column_names)}."
+        )
+    prompts = {
+        "prompt": list(data[args.dataset_field]),
+        "images": list(data[image_field]),
+        **{field: list(data[field]) for field in IMAGE2VIDEO_OPTIONAL_FIELDS if field in column_names},
+    }
+    logger.info("Image-to-video prompts loaded from %s: count=%d", args.dataset, len(prompts["prompt"]))
+    return prompts
 
 
 def load_prompts(args):
@@ -1454,7 +1487,7 @@ def create_evaluator(base_model, args):
             return EvaluatorCLS(
                 base_model=base_model,
                 gt_data=args.gt_data,
-                test_data=prompts,
+                test_data=load_prompts_image2video(args),
                 num_samples=args.num_samples,
                 num_inference_steps=args.num_inference_steps,
                 num_frames=args.video_frames_num,
