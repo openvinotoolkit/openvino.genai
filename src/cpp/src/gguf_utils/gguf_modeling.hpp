@@ -13,8 +13,10 @@
 ///
 /// Returns the named models from ov::frontend::gguf::adapt_to_genai for a decoder GGUF.
 /// Extensions are registered with this frontend instance before loading the model.
+/// With split_ngram_embeddings, a hashed n-gram lookup (Qwen4) is returned as "text_embeddings_ngram".
 ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model_path,
-                                                        const ov::genai::ExtensionList& frontend_extensions);
+                                                        const ov::genai::ExtensionList& frontend_extensions,
+                                                        bool split_ngram_embeddings = false);
 
 /// \brief Convert a .gguf file into an ov::Model.
 ///
@@ -24,6 +26,10 @@ ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model
 ///                              frontend (ov::genai::gguf_reader property). Temporary fallback;
 ///                              its output model lacks the frontend's tokenizer rt_info, so
 ///                              callers must build the tokenizer from the .gguf path instead.
+///
+/// A hashed n-gram lookup (Qwen4) is split from the language model, which then takes
+/// ngram_embeddings, and travels with it in rt_info; see gguf_utils::take_gguf_ngram_embeddings_model.
+/// It stays in the language model when enable_save_ov_model is set.
 std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
                                             bool enable_save_ov_model,
                                             bool use_legacy_reader,

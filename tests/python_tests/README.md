@@ -129,13 +129,13 @@ versus 456 cases and 339.88 seconds on the original test-expansion branch
 The new llama.cpp pin and LFM3 decode coverage have not yet been measured in CI.
 The job has a 30-minute timeout. CI timings depend on download caches and runner load.
 
-The 41 model cases cover 36 architecture IDs. Generated cases: BailingMoE2, ERNIE4.5-MoE,
+The 42 model cases cover 37 architecture IDs. Generated cases: BailingMoE2, ERNIE4.5-MoE,
 EXAONE4, Gemma, Gemma2, GLM4-MoE, GPT-OSS, Hunyuan-Dense, Hunyuan-MoE, Jais2, LFM2, LFM2-MoE,
 Llama, Maincoder, Mamba2, MiniCPM, MiniMax-M2, Mistral3, Nemotron-H, OLMoE, Phi3, Qwen2, Qwen3,
 Qwen3.5, Qwen3.5-MoE, Qwen3MoE and SmolLM3. Llama, MiniCPM and Mistral3 have separate dense and
 MoE cases. Each two-layer generated F32 model is about 4-12 MiB. OpenVINO fixture cases: AFMoE,
 DeepSeek2-OCR, EXAONE-MoE, Gemma3, Gemma4 (MoE, MQA and per-layer-embedding variants), LFM3,
-Mellum, Muse-Glimmer and PLaMo3. Together they cover the frontend's text decoder architectures,
+Mellum, Muse-Glimmer, PLaMo3 and Qwen4. Together they cover the frontend's text decoder architectures,
 except the speculative-decoding draft head (`dspark`) and the embedding-only `llama-embed`.
 The architecture list is explicit: missing exports fail setup rather than silently
 skipping coverage. Continuous batching log probabilities allow F32 reduction-order drift:
@@ -150,6 +150,7 @@ Known limitations are isolated from the passing cases:
 | Mamba2 explicit PA/continuous batching | Non-strict xfail: no SDPA node for PA conversion |
 | Nemotron-H explicit PA/continuous batching | Non-strict xfail: SelectiveSSM fusion-count check fails during PA conversion |
 | Gemma2 explicit PA/continuous batching | Non-strict xfail: soft-capped attention has no SDPA node for PA conversion; automatic fallback passes |
+| Qwen4 explicit PA/continuous batching | Non-strict xfail, [#5167](https://github.com/openvinotoolkit/openvino.genai/pull/5167): only the stateful pipeline feeds the split n-gram lookup; automatic fallback passes |
 | LFM3 prefix-caching continuous batching | Non-strict xfail, [CVS-196941](https://jira.devtools.intel.com/browse/CVS-196941): restored cached state changes log probabilities by up to 0.047 on the synthetic fixture (token IDs match) |
 | Qwen3.5/Qwen3.5-MoE prefix-caching continuous batching | Non-strict xfail, [CVS-196941](https://jira.devtools.intel.com/browse/CVS-196941): restored GatedDeltaNet state changes log probabilities by about 3e-3 on synthetic fixtures (token IDs match; LFM2 restores exactly) |
 
