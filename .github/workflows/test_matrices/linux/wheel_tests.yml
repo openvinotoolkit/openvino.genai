@@ -161,7 +161,7 @@
     python -m pip install --no-deps "git+https://github.com/huggingface/optimum-intel.git@c46fb912366bc9d25b8395621d885a457369228d#egg=optimum-intel"
     # TODO(CVS-198293): Drop manual dependencies and the commit pin when Qwen supports a Gradio release with Pillow 13.
     python -m pip install --no-deps qwen-tts==0.1.1 "gradio @ git+https://github.com/gradio-app/gradio.git@d6972ed9d1185634cea083e0263839543d5ceb8d"
-    python -m pytest -s -v tests/python_tests/test_qwen3_tts_pipeline.py --override-ini cache_dir=/mount/caches/pytest/
+    python -m pytest -s -v tests/python_tests/test_qwen3_tts_pipeline.py tests/python_tests/test_qwen3_tts_pa.py --override-ini cache_dir=/mount/caches/pytest/
   timeout: 90
   components:
     - speech_generation
