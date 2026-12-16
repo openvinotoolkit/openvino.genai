@@ -166,6 +166,12 @@ generation_config.set_eos_token_id(pipe.get_tokenizer().get_eos_token_id())
 
 Apply https://huggingface.co/microsoft/Phi-4-multimodal-instruct/discussions/78/files to fix the model export for `transformers>=4.50`
 
+The model repository includes `vision-lora` and `speech-lora` adapters for the language model.
+The original model applies `vision-lora` to image inputs, `speech-lora` to audio inputs, and no adapter to text-only inputs.
+`optimum-cli` exports the language model without the adapters.
+To get the original model's results for image inputs, pass `vision-lora/adapter_model.safetensors` with `adapters`.
+Set `alpha` to `lora_alpha / r` from `vision-lora/adapter_config.json`, which is `2.0`.
+
 #### VideoChat-Flash {#videochat-flash-notes}
 
 1. The current implementation supports text and video inputs only; image inference is not supported for this model type.
