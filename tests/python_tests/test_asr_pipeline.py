@@ -1681,6 +1681,16 @@ def test_asr_streaming_session_single_slot(pipelines_fixture, sample_from_datase
             None,
             id="unbounded_window",
         ),
+        pytest.param(
+            {"window_max_chunk_num": 4, "window_rollback_chunk_num": 0},
+            "window_rollback_chunk_num must be at least 1",
+            id="bounded_window_zero_rollback",
+        ),
+        pytest.param(
+            {"window_max_chunk_num": 0, "window_rollback_chunk_num": 0},
+            None,
+            id="unbounded_window_zero_rollback",
+        ),
     ],
 )
 def test_asr_streaming_redecode_config_validation(pipelines_fixture, config_fields, error_pattern):

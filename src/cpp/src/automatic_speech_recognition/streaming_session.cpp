@@ -26,6 +26,9 @@ void validate_streaming_config(const ASRStreamingConfig& config) {
                     ") must be 0 (unbounded) or greater than window_rollback_chunk_num (",
                     config.window_rollback_chunk_num,
                     ")");
+    OPENVINO_ASSERT(config.window_max_chunk_num == 0 || config.window_rollback_chunk_num > 0,
+                    "ASRStreamingConfig: window_rollback_chunk_num must be at least 1 when window_max_chunk_num is "
+                    "nonzero. With 0, a trim would drop all decoded audio and the text not yet committed.");
 }
 
 // Validates chunk_size_sec and resolves it to a sample count.
