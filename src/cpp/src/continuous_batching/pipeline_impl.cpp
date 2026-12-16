@@ -21,6 +21,7 @@
 #include "continuous_batching/cache/cache_state_dumper.hpp"
 #include "continuous_batching/paged_attention_transformations.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
+#include "gguf_utils/gguf_modeling.hpp"
 #include "lora/helper.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
@@ -181,6 +182,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     m_device = device;
     SchedulerConfig normalized_config = scheduler_config;
     normalized_config.validate();
+    const auto token_ngram_model = take_gguf_ngram_embeddings_model(model);
 
     // Resolve per-role MODEL_PROPERTIES overlay for the language model and
     // strip the GenAI-only MODEL_PROPERTIES meta key before reaching the OV plugin.
@@ -287,6 +289,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                                                        is_use_xattention,
                                                        /* is_use_adaptive_rkv = */ false);
     }
+
+    m_model_runner->set_token_ngram_model(token_ngram_model);
 
     if (hidden_state_bytes_per_token > 0) {
         m_hidden_state_cache = std::make_unique<HiddenStateCache>([cache_orchestrator, kv_block_size] {

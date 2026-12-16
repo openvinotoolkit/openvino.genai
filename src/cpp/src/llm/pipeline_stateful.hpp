@@ -5,6 +5,7 @@
 
 
 #include <limits>
+#include <optional>
 
 #include "llm/pipeline_base.hpp"
 #include "lm_encoding.hpp"
@@ -31,7 +32,14 @@ class StatefulLLMPipeline final : public LLMPipelineImplBase {
     // include reflection of tokens contained in the kv cache and amount of tokens, which are needed to trim from kv cache on the next step of chat
     utils::CacheState m_cache_state;
 
+    // Split GGUF hashed n-gram lookup (Qwen4), run on CPU.
+    std::optional<ov::InferRequest> m_ngram_request;
+    size_t m_ngram_context = 0;
+    int64_t m_ngram_padding_token = 0;
+
     void reset_state();
+    std::pair<ov::Tensor, ov::Tensor> get_ngram_embeddings(const ov::Tensor& input_ids,
+                                                           const ov::Tensor& ngram_history);
 public:
 
     StatefulLLMPipeline(
