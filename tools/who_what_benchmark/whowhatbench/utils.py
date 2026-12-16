@@ -502,19 +502,73 @@ def to_mono_16k(audio, sampling_rate):
     return np.asarray(audio, dtype=np.float32)
 
 
+def _load_local_audio_dataset(dataset_path: Path, audio_field: str, num_samples=None):
+    """Load local CSV, JSON, or JSONL audio manifests into 16 kHz mono float32 waveforms."""
+    import soundfile as sf
+
+    suffix = dataset_path.suffix.lower()
+    if suffix == ".csv":
+        df = pd.read_csv(dataset_path, dtype=str, keep_default_na=False)
+        if audio_field not in df.columns:
+            raise ValueError(
+                f"Local audio dataset '{dataset_path}' must contain column '{audio_field}', "
+                f"got columns: {list(df.columns)}."
+            )
+        records = df.to_dict(orient="records")
+    else:
+        records = read_json_dataset(str(dataset_path))
+
+    if not records:
+        raise ValueError(f"Local audio dataset '{dataset_path}' contains no records.")
+    if num_samples is not None:
+        records = records[:num_samples]
+
+    base_dir = dataset_path.resolve().parent
+    audios, ids = [], []
+    for idx, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            raise ValueError(f"Row {idx} of '{dataset_path}': expected an object, got {type(record).__name__}.")
+        if audio_field not in record:
+            raise ValueError(
+                f"Row {idx} of '{dataset_path}': missing field '{audio_field}', got keys: {list(record.keys())}."
+            )
+        raw_path = record[audio_field]
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(f"Row {idx} of '{dataset_path}': field '{audio_field}' must be a non-empty string.")
+        audio_path = Path(raw_path.strip()).expanduser()
+        if not audio_path.is_absolute():
+            audio_path = base_dir / audio_path
+        if not audio_path.is_file():
+            raise FileNotFoundError(f"Audio file not found at row {idx} of '{dataset_path}': '{audio_path}'.")
+        audio, sampling_rate = sf.read(str(audio_path), dtype="float32")
+        audios.append(to_mono_16k(audio, sampling_rate))
+        ids.append(audio_path.name)
+
+    return {"prompts": ids, "audio": audios}
+
+
 def load_audio_dataset(args):
-    """Stream an ASR dataset as columns: id and 16 kHz mono float32 waveform."""
+    """Load an ASR dataset from a local CSV/JSON/JSONL manifest or stream from Hugging Face Hub."""
     import io
     import soundfile as sf
     from datasets import Audio, load_dataset
 
     dataset = args.dataset or "google/fleurs,en_us"
+    audio_field = args.dataset_field if args.dataset_field not in (None, "text") else "audio"
+    dataset_path = Path(dataset).expanduser()
+    looks_like_local_path = (
+        dataset_path.is_absolute() or dataset.startswith(("./", "../", "~/")) or dataset_path.exists()
+    )
+    if dataset_path.suffix.lower() in (".csv", ".json", ".jsonl") and looks_like_local_path:
+        if not dataset_path.is_file():
+            raise FileNotFoundError(f"Local audio dataset file not found: '{dataset_path}'")
+        return _load_local_audio_dataset(dataset_path, audio_field, args.num_samples)
+
     split = args.split if args.split is not None else "validation"
     if "," in dataset:
         path, name = dataset.split(",", 1)
     else:
         path, name = dataset, None
-    audio_field = args.dataset_field if args.dataset_field not in (None, "text") else "audio"
     num_samples = args.num_samples if args.num_samples is not None else DEFAULT_NUM_SAMPLES
 
     data = load_dataset(path=path, name=name, split=split, streaming=True)
