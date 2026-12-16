@@ -1957,18 +1957,25 @@ def test_cb_generate_allows_unsupported_add_request_lora_mode(
         ("prompt_lookup", "validation_window"),
         ("speculative_decoding", "max_length"),
         ("speculative_decoding", "validation_window"),
+        ("continuous_batching", "i32_prompt"),
+        ("eagle3", "rank3_prompt"),
     ],
 )
 def test_cb_generate_discards_its_requests_when_one_is_rejected(
     model_facebook_opt_125m: OVConvertedModelSchema, backend: str, rejection: str
 ):
-    """A request that add_request() rejects must not leave the requests generate() added before it queued."""
+    """A request that generate() rejects must not leave a request of the call queued for the next generate()."""
     models_path = model_facebook_opt_125m.models_path
     properties = {}
     if backend == "prompt_lookup":
         properties["prompt_lookup"] = True
     elif backend == "speculative_decoding":
         properties["draft_model"] = draft_model(models_path)
+    elif backend == "eagle3":
+        models_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3-layer10").models_path
+        properties["draft_model"] = draft_model(
+            download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3-eagle3").models_path
+        )
 
     def make_config(num_assistant_tokens: int = 3) -> GenerationConfig:
         config = GenerationConfig()
@@ -1979,20 +1986,35 @@ def test_cb_generate_discards_its_requests_when_one_is_rejected(
             config.max_ngram_size = 3
         return config
 
+    inputs = ["test prompt", "test prompt"]
     scheduler_config = SchedulerConfig()
     if rejection == "max_length":
         rejected = make_config()
         rejected.max_length = 1
         error = "'max_length' must be greater than the number of prompt tokens"
-    else:
+    elif rejection == "validation_window":
         # windows of 1 + 3 tokens fit the budget, windows of 1 + 4 tokens do not
         scheduler_config.max_num_batched_tokens = 4
         rejected = make_config(num_assistant_tokens=4)
         error = "is too small to ever schedule the speculative validation windows"
+    else:
+        rejected = make_config()
+        error = {
+            "i32_prompt": "input_ids must hold i64 token IDs or f32 input embeddings",
+            "rank3_prompt": "input_ids shape is invalid for creating eagle3 draft input_ids",
+        }[rejection]
     pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU", properties=properties)
+    if rejection in ("i32_prompt", "rank3_prompt"):
+        token_ids = pipe.get_tokenizer().encode("test prompt").input_ids
+        if rejection == "i32_prompt":
+            rejected_ids = token_ids.data.astype(np.int32)
+        else:
+            # the prompt length is the second dimension, but Eagle3 takes the draft prompt along the last one
+            rejected_ids = token_ids.data.reshape(1, -1, 1)
+        inputs = [token_ids, ov.Tensor(rejected_ids)]
 
     with pytest.raises(RuntimeError, match=error):
-        pipe.generate(["test prompt", "test prompt"], [make_config(), rejected])
+        pipe.generate(inputs, [make_config(), rejected])
 
     results = pipe.generate(["test prompt"], [make_config()])
 
