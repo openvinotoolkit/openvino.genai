@@ -24,6 +24,10 @@ from test_qwen3_tts_pipeline import (
 MAX_NEW_TOKENS = 16
 ENGLISH = LANGUAGE_TEST_TEXTS["English"]
 CHINESE = LANGUAGE_TEST_TEXTS["Chinese"]
+# Compare the decoding paths at the same precision. Default kernels can round logits differently.
+FP32_TALKER_PROPERTIES = {
+    "MODEL_PROPERTIES": {"talker_model": {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}}
+}
 
 
 class TtsCase(NamedTuple):
@@ -69,14 +73,17 @@ def model_dirs() -> dict[str, Path]:
 
 
 @pytest.fixture(scope="module")
-def pipelines(model_dirs: dict[str, Path]) -> PipelineFactory:
+def pipelines(request: pytest.FixtureRequest, model_dirs: dict[str, Path]) -> PipelineFactory:
     # One pipeline per (model, backend) for the whole module; built lazily so a filtered run builds only what it uses.
     cache: dict[tuple[str, str], ov_genai.Text2SpeechPipeline] = {}
+    model_properties = getattr(request, "param", {})
 
     def get(case: str, backend: str) -> ov_genai.Text2SpeechPipeline:
         model_id = CASES[case].model_id
         if (model_id, backend) not in cache:
-            properties = {"ATTENTION_BACKEND": backend} if backend == "PA" else {}
+            properties = dict(model_properties)
+            if backend == "PA":
+                properties["ATTENTION_BACKEND"] = backend
             cache[(model_id, backend)] = ov_genai.Text2SpeechPipeline(str(model_dirs[model_id]), "CPU", **properties)
         return cache[(model_id, backend)]
 
@@ -90,6 +97,7 @@ def test_qwen3_tts_pa_rejects_empty_batch(pipelines: PipelineFactory) -> None:
 
 
 @pytest.mark.speech_generation
+@pytest.mark.parametrize("pipelines", [FP32_TALKER_PROPERTIES], indirect=True, ids=["fp32-talker"])
 @pytest.mark.parametrize("non_streaming_mode", [True, False], ids=["non-streaming", "streaming"])
 @pytest.mark.parametrize("case", list(CASES))
 def test_qwen3_tts_pa_matches_sdpa(pipelines: PipelineFactory, case: str, non_streaming_mode: bool):
