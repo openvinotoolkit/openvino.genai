@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import time
 
 import numpy as np
 import openvino as ov
@@ -53,9 +54,14 @@ def _load_ref_audio(file_path):
     return ov.Tensor(np.ascontiguousarray(audio, dtype=np.float32))
 
 
-def _write_audio_and_perf(result, output_file_path):
+def _write_audio_and_perf(result, output_file_path, stats=None):
+    # When streaming was used, the waveform written is the one accumulated from the streamed chunks, not the one
+    # returned by generate().
     assert len(result.speeches) == 1, "Expected only one waveform for the requested input text"
-    speech_data = np.array(result.speeches[0].data).reshape(-1)
+    if stats:
+        speech_data = np.concatenate(stats.waveform)
+    else:
+        speech_data = np.array(result.speeches[0].data).reshape(-1)
     sf.write(output_file_path, speech_data, samplerate=result.output_sample_rate, subtype="FLOAT")
     print(f'[Info] Text successfully converted to audio file "{output_file_path}".')
 
@@ -64,6 +70,77 @@ def _write_audio_and_perf(result, output_file_path):
         print("\n\n=== Performance Summary ===")
         print("Throughput              : ", perf_metrics.throughput.mean, " samples/sec.")
         print("Total Generation Time   : ", perf_metrics.generate_duration.mean / 1000.0, " sec.")
+
+
+class _StreamStats:
+    """Timing of the audio chunks delivered to the speech streamer, measured from construction.
+    The chunks are also accumulated into ``waveform``."""
+
+    SAMPLE_RATE = 24000.0
+
+    def __init__(self):
+        self.start = time.perf_counter()
+        self.first_chunk_ms = None
+        self.last_chunk_ms = 0.0
+        self.first_chunk_samples = 0
+        self.chunks = 0
+        self.samples = 0
+        self.waveform = []
+
+    def elapsed_ms(self):
+        return (time.perf_counter() - self.start) * 1000.0
+
+    def on_chunk(self, chunk):
+        n = chunk.get_size()
+        now_ms = self.elapsed_ms()
+        line = f"[Stream] chunk {self.chunks}: {n / self.SAMPLE_RATE * 1000.0:.1f} ms of audio, "
+        if self.chunks == 0:
+            line += f"{now_ms:.1f} ms since generate() start"
+            self.first_chunk_ms = now_ms
+            self.first_chunk_samples = n
+        else:
+            line += f"{now_ms - self.last_chunk_ms:.1f} ms since previous chunk ({now_ms:.1f} ms since start)"
+        print(line)
+        self.last_chunk_ms = now_ms
+        self.chunks += 1
+        self.samples += n
+        self.waveform.append(np.array(chunk.data, dtype=np.float32).reshape(-1))
+        return openvino_genai.StreamingStatus.RUNNING
+
+    def print_summary(self):
+        print(
+            f"[Stream] Time to first audio: {self.first_chunk_ms:.1f} ms "
+            f"(first chunk holds {self.first_chunk_samples / self.SAMPLE_RATE * 1000.0:.1f} ms of audio)"
+        )
+        print(
+            f"[Stream] {self.chunks} chunks, {self.samples / self.SAMPLE_RATE:.2f} s of audio streamed, "
+            f"generate() took {self.elapsed_ms():.1f} ms"
+        )
+
+
+def _enable_streaming(args, generation_properties):
+    """Adds a speech streamer to the generation properties when --stream is given; returns its stats."""
+    if not args.stream:
+        if args.stream_chunk_frames is not None:
+            raise RuntimeError("--stream_chunk_frames requires --stream.")
+        return None
+    if args.stream_chunk_frames is not None:
+        generation_properties["audio_chunk_frames"] = args.stream_chunk_frames
+    stats = _StreamStats()
+    generation_properties["speech_streamer"] = stats.on_chunk
+    return stats
+
+
+def _add_common_args(parser):
+    parser.add_argument(
+        "--stream", action="store_true", help="Stream audio chunks while generating and report time to first audio"
+    )
+    parser.add_argument(
+        "--stream_chunk_frames",
+        type=int,
+        default=None,
+        help="Codec frames per streamed chunk, rounded up to a multiple of 4 (requires --stream)",
+    )
 
 
 def _pipeline_kwargs_for_device(device):
@@ -117,6 +194,9 @@ def _build_parser():
     voice_design.add_argument("--seed", type=int, default=None, help="Optional RNG seed for deterministic generation")
     voice_design.add_argument("--output_wav_path", default="output_audio.wav", help="Output WAV path")
 
+    for subparser in (base, customvoice, voice_design):
+        _add_common_args(subparser)
+
     return parser
 
 
@@ -155,8 +235,11 @@ def _run_base(args):
             args.speaker_embedding_file_path, pipe.get_speaker_embedding_shape()
         )
 
+    stats = _enable_streaming(args, generation_properties)
     result = pipe.generate(args.text, speaker_embedding, **generation_properties)
-    _write_audio_and_perf(result, args.output_wav_path)
+    if stats:
+        stats.print_summary()
+    _write_audio_and_perf(result, args.output_wav_path, stats)
 
     if args.save_speaker_embedding_file_path:
         if not result.speaker_embedding:
@@ -188,8 +271,11 @@ def _run_customvoice(args):
     if args.seed is not None:
         generation_properties["rng_seed"] = args.seed
 
+    stats = _enable_streaming(args, generation_properties)
     result = pipe.generate(args.text, None, **generation_properties)
-    _write_audio_and_perf(result, args.output_wav_path)
+    if stats:
+        stats.print_summary()
+    _write_audio_and_perf(result, args.output_wav_path, stats)
 
 
 def _run_voice_design(args):
@@ -206,8 +292,11 @@ def _run_voice_design(args):
     if args.seed is not None:
         generation_properties["rng_seed"] = args.seed
 
+    stats = _enable_streaming(args, generation_properties)
     result = pipe.generate(args.text, None, **generation_properties)
-    _write_audio_and_perf(result, args.output_wav_path)
+    if stats:
+        stats.print_summary()
+    _write_audio_and_perf(result, args.output_wav_path, stats)
 
 
 def main():

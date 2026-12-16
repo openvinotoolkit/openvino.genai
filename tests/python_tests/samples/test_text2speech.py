@@ -843,6 +843,55 @@ class TestTextToSpeechSample:
     @pytest.mark.samples
     @pytest.mark.parametrize(
         "convert_model",
+        ["tiny-random-qwen3-tts-customvoice"],
+        ids=["qwen3_tts_customvoice"],
+        indirect=True,
+    )
+    @pytest.mark.parametrize("chunk_frames", [None, "8"], ids=["default_chunk", "chunk_8"])
+    def test_sample_qwen3_tts_streaming_matches_non_streaming(
+        self,
+        convert_model,
+        chunk_frames: str | None,
+        tmp_path: Path,
+    ):
+        """With the same seed, the audio accumulated from the streamed chunks equals the non-streamed audio."""
+        common_args = [
+            "customvoice",
+            convert_model,
+            "Hello from Qwen3 streaming sample test.",
+            "--speaker",
+            "serena",
+            "--max_new_tokens",
+            "32",
+            "--seed",
+            "42",
+        ]
+        stream_args = ["--stream"] + (["--stream_chunk_frames", chunk_frames] if chunk_frames else [])
+        py_script = SAMPLES_PY_DIR / "speech_generation/qwen3_tts.py"
+        launchers = {"C++": [SAMPLES_CPP_DIR / "qwen3_tts"], "Python": [sys.executable, py_script]}
+
+        for name, launcher in launchers.items():
+            plain_wav = tmp_path / f"{name}_plain.wav"
+            stream_wav = tmp_path / f"{name}_stream.wav"
+            plain_result = run_sample(launcher + common_args + ["--output_wav_path", str(plain_wav)])
+            stream_result = run_sample(launcher + common_args + stream_args + ["--output_wav_path", str(stream_wav)])
+
+            assert "[Stream]" not in plain_result.stdout
+            assert "[Stream] Time to first audio" in stream_result.stdout
+            assert stream_result.stdout.count("[Stream] chunk ") > 1, f"{name} must stream more than one chunk"
+
+            plain_audio, plain_rate = sf.read(plain_wav, dtype="float32")
+            stream_audio, stream_rate = sf.read(stream_wav, dtype="float32")
+            assert plain_rate == stream_rate == 24000
+            assert plain_audio.size > 0 and np.max(np.abs(plain_audio)) > 1e-4, f"{name} must produce audio"
+            assert plain_audio.shape == stream_audio.shape, f"{name}: streamed audio length differs"
+            np.testing.assert_array_equal(plain_audio.view(np.uint32), stream_audio.view(np.uint32))
+
+    @pytest.mark.speech_generation
+    @pytest.mark.qwen3_tts
+    @pytest.mark.samples
+    @pytest.mark.parametrize(
+        "convert_model",
         ["tiny-random-qwen3-tts-voicedesign"],
         indirect=True,
     )
