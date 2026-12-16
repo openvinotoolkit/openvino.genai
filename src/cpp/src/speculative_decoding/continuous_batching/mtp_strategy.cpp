@@ -246,11 +246,14 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
             sampling_params.apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
         const size_t previous_tokens = m_inputs_embedder->get_cache_state().get_state().size();
         const std::vector<ov::genai::EncodedImage> no_images;
-        // add_request() takes no audio. Normalizing with none still rejects an <ov_genai_audio_N> tag,
-        // which would otherwise reach the model as plain text.
-        const auto [unified_prompt, image_sequence, video_sequence, unused_audio_sequence] =
-            m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, no_images, {}, {});
-        inputs_embeds = m_inputs_embedder->get_inputs_embeds(unified_prompt, no_images, metrics, true, image_sequence);
+        // add_request() takes no media, so every media marker, model-native or universal, is
+        // literal user text.
+        const NormalizedPrompt normalized_prompt = normalize_text_only_prompt(prompt);
+        inputs_embeds = m_inputs_embedder->get_inputs_embeds(normalized_prompt.unified_prompt,
+                                                             no_images,
+                                                             metrics,
+                                                             true,
+                                                             normalized_prompt.images_sequence);
         const auto& cached_ids = m_inputs_embedder->get_cache_state().get_state();
         OPENVINO_ASSERT(cached_ids.size() >= previous_tokens, "MTP prompt preparation cannot shrink token history");
         prompt_ids = ov::Tensor(ov::element::i64, {1, cached_ids.size() - previous_tokens});

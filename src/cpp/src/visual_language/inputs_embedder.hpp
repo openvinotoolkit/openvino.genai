@@ -557,4 +557,10 @@ std::pair<std::string, std::vector<size_t>> normalize_media_tags(
     ModalityType modality_type
 );
 
+/// @brief Normalize a prompt for a request that cannot carry media. Every media marker, whether
+/// model-native or universal (<ov_genai_*_N>), is kept as literal text because no attachment could
+/// resolve it; prompts can quote source code, docs or tool output that contains such markers.
+/// Free function so it is unit-testable without a model.
+NormalizedPrompt normalize_text_only_prompt(const std::string& prompt);
+
 } // namespace ov::genai
