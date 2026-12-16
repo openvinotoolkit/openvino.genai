@@ -1636,12 +1636,11 @@ class MemoryMarkerHandler:
         report_path = args.memory_consumption_dir
         sampler_type = getattr(args, "memory_sampler", "base")
 
-        # Fail fast, in the main process, when win-gpu is explicitly requested
-        # but cannot be honored (wrong platform or the 'wmi' package missing).
-        # The sampler itself runs in a background daemon whose exceptions are
-        # caught and logged there (background_worker), so without this check the
-        # benchmark would silently continue with no GPU metrics. import_wmi()
-        # raises the user-facing error; we only need to trigger it here.
+        # Check win-gpu support (platform and the 'wmi' package) in the main
+        # process, before the worker is spawned, so the user gets the clear
+        # error from import_wmi(). wait_for_background_process() would also
+        # catch the worker failing to initialize, but only after spawning it
+        # and with a less specific message.
         if sampler_type == "win-gpu":
             MemorySamplerWinGPU.import_wmi()
 

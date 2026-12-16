@@ -235,6 +235,13 @@
   components:
     - classification
 
+- name: LLM bench unit tests
+  cmd: |-
+    python -m pytest -v ./tools/llm_bench/tests
+  timeout: 30
+  components:
+    - llm_bench
+
 # Test timed out on Windows. Ticket: 198295
 # - name: WWB tests
 #   cmd: |-
