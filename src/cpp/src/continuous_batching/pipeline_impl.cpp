@@ -232,6 +232,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         normalized_config.enable_prefix_caching ? get_hidden_state_bytes_per_token(compiled_model) : 0;
     auto cache_orchestrator =
         CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
+    cache_orchestrator->set_execution_mutex(&m_execution_mutex);
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 
     if (cache_orchestrator->has_kv_cache()) {
@@ -409,8 +410,13 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
-        initialize_prefix_cache(sequence_group);
-        sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
+    }
+    // Restoring may read from a slow store, and step() waits for the awaiting-requests lock, so it runs outside it.
+    initialize_prefix_cache(sequence_group);
+    sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
+    {
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        _throw_if_failed();
         m_awaiting_requests.push_back(sequence_group);
     }
 
@@ -718,6 +724,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::step() {
         _throw_if_failed();
     }
 
+    const std::lock_guard<std::recursive_mutex> execution_lock{m_execution_mutex};
     try {
         _step();
     } catch (...) {
