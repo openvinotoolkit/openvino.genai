@@ -763,11 +763,6 @@ def create_genai_image_text_gen_model(model_path, device, ov_config, memory_data
         convert_ov_tokenizer(model_path)
 
     cb_config = kwargs.get("cb_config")
-    if kwargs.get("model_type") == "bagel":
-        # BAGEL has no PagedAttention support, and the default PA request of llm_bench would be rejected
-        if cb_config is not None:
-            raise RuntimeError("BAGEL has no PagedAttention support, --cb_config can't be used")
-        ov_config["ATTENTION_BACKEND"] = "SDPA"
     if cb_config is not None:
         ov_config["scheduler_config"] = get_scheduler_config_genai(cb_config)
 

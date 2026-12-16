@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -150,3 +151,25 @@ def test_llm_bench_bagel_frames(bagel_ov_path: str, input_image: str, tmp_path: 
     result = run_sample(command, cwd=str(tmp_path))
     # 3 frames in the warm-up and in the one benchmarked iteration
     assert len(list(output_dir.rglob("*.png"))) == 6, f"frames saved the wrong number of images:\n{result.stdout}"
+
+
+@pytest.mark.bagel
+@pytest.mark.samples
+def test_llm_bench_bagel_rejects_explicit_paged_attention(bagel_ov_path: str, input_image: str, tmp_path: Path):
+    # llm_bench adds no PA default for BAGEL, an explicit request reaches VLMPipeline and is rejected
+    command = llm_bench_command(
+        bagel_ov_path,
+        [
+            "--model-type",
+            "visual-text",
+            "-p",
+            "Describe the image.",
+            "-i",
+            input_image,
+            "--ov-config",
+            '{"ATTENTION_BACKEND": "PA"}',
+        ],
+    )
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        run_sample(command, cwd=str(tmp_path))
+    assert "PagedAttention" in error.value.output, error.value.output

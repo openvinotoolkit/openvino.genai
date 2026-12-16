@@ -332,7 +332,13 @@ def analyze_args(args):
             model_args["config"] = config
     if model_framework == "ov":
         set_default_param_for_ov_config(model_args["config"])
-        if "ATTENTION_BACKEND" not in model_args["config"] and not optimum and args.device.upper() != "NPU":
+        # BAGEL has no PA support, VLMPipeline then picks SDPA and rejects an explicit PA request
+        if (
+            "ATTENTION_BACKEND" not in model_args["config"]
+            and not optimum
+            and args.device.upper() != "NPU"
+            and model_type != "bagel"
+        ):
             if use_case.task in ["text_gen", "text_gen_chat", "visual_text_gen", "visual_text_gen_chat"]:
                 model_args["config"]["ATTENTION_BACKEND"] = PA_ATTENTION_BACKEND
         log.info(f"OV Config={model_args['config']}")

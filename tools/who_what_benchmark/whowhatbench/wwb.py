@@ -603,6 +603,8 @@ def check_args(args):
         and args.model_type == "text-to-image"
         and args.device.upper().startswith("NPU")
         and (args.image_size is None or args.image_size <= 0)
+        # BAGEL takes the image size per generate() call
+        and not any(is_bagel_model_dir(model) for model in (args.base_model, args.target_model) if model)
     ):
         raise ValueError(
             "A positive --image-size must be provided for text-to-image GenAI evaluation on NPU "
@@ -1056,11 +1058,8 @@ def genai_gen_image2image(model, prompt, image, num_inference_steps, generator=N
         **genai_noise_kwargs(generator),
         **generation_kwargs,
     }
-    if is_bagel_model_dir(model.model_dir):
-        # BAGEL edits from pure noise at the size of the input images
-        kwargs.pop("width", None)
-        kwargs.pop("height", None)
-    elif not multiple_images:
+    if not multiple_images and not is_bagel_model_dir(model.model_dir):
+        # BAGEL edits from pure noise
         kwargs["strength"] = 0.8
     image_tensor = model.generate(prompt, **kwargs)
     return Image.fromarray(image_tensor.data[0])
