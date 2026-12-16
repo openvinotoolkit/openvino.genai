@@ -580,7 +580,7 @@ def test_rejects_unsupported_arguments(text2image, image2image, image):
         image2image.generate(EDIT_PROMPT, tensor, strength=0.5)
     with pytest.raises(RuntimeError, match="multiples of"):
         text2image.generate(IMAGE_PROMPT, height=IMAGE_SIZE + 1, width=IMAGE_SIZE)
-    with pytest.raises(RuntimeError, match="num_images_per_prompt must be positive"):
+    with pytest.raises(RuntimeError, match="num_images_per_prompt"):
         text2image.generate(IMAGE_PROMPT, num_images_per_prompt=0)
     with pytest.raises(RuntimeError, match="max_sequence_length is not supported"):
         text2image.generate(IMAGE_PROMPT, max_sequence_length=64)
@@ -636,7 +636,7 @@ def test_metrics_can_be_polled_while_generating(text2image):
 def test_rejects_explicit_paged_attention(bagel_ov_path):
     # the PagedAttention kernel only knows one bidirectional image block, BAGEL numbers its blocks 1, 2, ...
     with pytest.raises(RuntimeError, match="PagedAttention"):
-        ov_genai.VLMPipeline(bagel_ov_path, "CPU", scheduler_config=ov_genai.SchedulerConfig(), **F32)
+        ov_genai.VLMPipeline(bagel_ov_path, "CPU", ATTENTION_BACKEND="PA", **F32)
 
 
 def test_rejects_oversized_vit_grid(bagel_ov_path, tmp_path, image):

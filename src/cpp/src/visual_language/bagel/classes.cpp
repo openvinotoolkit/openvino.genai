@@ -100,19 +100,11 @@ void apply_bagel_image_processor_defaults(ProcessorConfig& config, const std::fi
 
 }  // namespace
 
-VisionEncoderBagel::VisionEncoderBagel(const std::filesystem::path& model_dir,
+VisionEncoderBagel::VisionEncoderBagel(const VLMModelSource& source,
                                        const std::string& device,
                                        const ov::AnyMap properties)
-    : VisionEncoder(model_dir, device, properties) {
-    apply_bagel_image_processor_defaults(m_processor_config, model_dir);
-}
-
-VisionEncoderBagel::VisionEncoderBagel(const ModelsMap& models_map,
-                                       const std::filesystem::path& config_dir_path,
-                                       const std::string& device,
-                                       const ov::AnyMap properties)
-    : VisionEncoder(models_map, config_dir_path, device, properties) {
-    apply_bagel_image_processor_defaults(m_processor_config, config_dir_path);
+    : VisionEncoder(source, device, properties) {
+    apply_bagel_image_processor_defaults(m_processor_config, source.get_config_dir());
 }
 
 EncodedImage VisionEncoderBagel::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
@@ -196,22 +188,12 @@ EncodedImage VisionEncoderBagel::encode(const ov::Tensor& image, const ov::AnyMa
 }
 
 InputsEmbedderBagel::InputsEmbedderBagel(const VLMConfig& vlm_config,
-                                         const std::filesystem::path& model_dir,
+                                         const VLMModelSource& source,
                                          const Tokenizer& tokenizer,
                                          const std::string& device,
                                          const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
-    init_special_token_text(model_dir);
-}
-
-InputsEmbedderBagel::InputsEmbedderBagel(const VLMConfig& vlm_config,
-                                         const ModelsMap& models_map,
-                                         const Tokenizer& tokenizer,
-                                         const std::filesystem::path& config_dir_path,
-                                         const std::string& device,
-                                         const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-    init_special_token_text(config_dir_path);
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+    init_special_token_text(source.get_config_dir());
 }
 
 // The checkpoint has no tokenizer bos_token: <|im_start|>/<|im_end|> come from generation_config.json

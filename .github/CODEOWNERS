@@ -10,6 +10,7 @@
 # samples
 /samples/cpp/automatic_speech_recognition/ @as-suvorov
 /samples/cpp/bagel/ @yatarkan
+/samples/cpp/classification/ @as-suvorov
 /samples/cpp/image_generation/ @likholat
 /samples/cpp/omni/ @sgonorov
 /samples/cpp/rag/ @as-suvorov
@@ -20,6 +21,7 @@
 
 /samples/python/automatic_speech_recognition/ @as-suvorov
 /samples/python/bagel/ @yatarkan
+/samples/python/classification/ @as-suvorov
 /samples/python/image_generation/ @likholat
 /samples/python/omni/ @sgonorov
 /samples/python/rag/ @as-suvorov
@@ -33,6 +35,7 @@
 
 # C++
 /src/cpp/include/openvino/genai/automatic_speech_recognition/ @as-suvorov
+/src/cpp/include/openvino/genai/classification/ @as-suvorov
 /src/cpp/include/openvino/genai/image_generation/ @likholat
 /src/cpp/include/openvino/genai/omni/ @sgonorov
 /src/cpp/include/openvino/genai/rag/ @as-suvorov
@@ -44,6 +47,7 @@
 
 /src/cpp/src/automatic_speech_recognition/ @as-suvorov
 /src/cpp/src/bagel/ @yatarkan
+/src/cpp/src/classification/ @as-suvorov
 /src/cpp/src/continuous_batching/ @apaniukov
 /src/cpp/src/gguf_utils/ @apaniukov
 /src/cpp/src/image_generation/ @likholat
@@ -67,3 +71,6 @@
 /src/python/openvino_genai/_cli/ @rkazants
 /tests/python_tests/genai_cli/ @rkazants
 /tests/python_tests/utils/export.py @rkazants
+
+# Tests
+/tests/python_tests/test_classification_pipeline.py @as-suvorov

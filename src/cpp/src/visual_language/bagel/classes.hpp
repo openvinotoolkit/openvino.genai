@@ -14,12 +14,7 @@ namespace ov::genai {
 /// @brief BAGEL ViT encoder: native-resolution resize, patchify and a 2D position table (BagelImageProcessor).
 class VisionEncoderBagel : public VisionEncoder {
 public:
-    VisionEncoderBagel(const std::filesystem::path& model_dir, const std::string& device, const ov::AnyMap properties);
-
-    VisionEncoderBagel(const ModelsMap& models_map,
-                       const std::filesystem::path& config_dir_path,
-                       const std::string& device,
-                       const ov::AnyMap properties);
+    VisionEncoderBagel(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
 };
@@ -28,15 +23,8 @@ public:
 class InputsEmbedderBagel : public InputsEmbedder::IInputsEmbedder {
 public:
     InputsEmbedderBagel(const VLMConfig& vlm_config,
-                        const std::filesystem::path& model_dir,
+                        const VLMModelSource& source,
                         const Tokenizer& tokenizer,
-                        const std::string& device,
-                        const ov::AnyMap device_config);
-
-    InputsEmbedderBagel(const VLMConfig& vlm_config,
-                        const ModelsMap& models_map,
-                        const Tokenizer& tokenizer,
-                        const std::filesystem::path& config_dir_path,
                         const std::string& device,
                         const ov::AnyMap device_config);
 

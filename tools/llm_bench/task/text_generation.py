@@ -571,7 +571,9 @@ def run_text_generation_genai(
     else:
         log.warning("No generated tokens")
     first_token_time = (perf_metrics.get_ttft().mean)
-    second_tokens_durations = (np.array(perf_metrics.raw_metrics.m_durations) / 1000).tolist()
+    # GenAI reports decode durations per token (the time of a step is divided by the batch size),
+    # while the metrics below are per step (ms/<batch_size>tokens) and are multiplied by batch_size to get throughput
+    second_tokens_durations = (np.array(perf_metrics.raw_metrics.m_durations) * args["batch_size"] / 1000).tolist()
     tm_list = (np.array([first_token_time] + second_tokens_durations) / 1000).tolist()
     inference_durations = (np.array(perf_metrics.raw_metrics.token_infer_durations) / 1000 / 1000).tolist()
     log.debug('latency of all tokens:')
