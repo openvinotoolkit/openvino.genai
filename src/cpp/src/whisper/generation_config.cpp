@@ -67,6 +67,7 @@ void WhisperGenerationConfig::update_generation_config(const ov::AnyMap& config_
     read_anymap_param(config_map, "hotwords", hotwords);
     read_anymap_param(config_map, "word_timestamps", word_timestamps);
     read_anymap_param(config_map, "return_avg_logprob", return_avg_logprob);
+    read_anymap_param(config_map, "return_no_speech_prob", return_no_speech_prob);
     read_anymap_param(config_map, "alignment_heads", alignment_heads);
 
     GenerationConfig::update_generation_config(config_map);
@@ -106,6 +107,9 @@ void WhisperGenerationConfig::validate() const {
                     ".");
 
     OPENVINO_ASSERT(!is_assisting_generation(), "Assisted generation is not supported.");
+
+    OPENVINO_ASSERT(top_logprobs == 0 && logprob_token_ids.empty(),
+                    "'top_logprobs' and 'logprob_token_ids' are not supported.");
 
     OPENVINO_ASSERT(!word_timestamps || !alignment_heads.empty(),
                     "'word_timestamps' can be true only when 'alignment_heads' is set and not empty.");
