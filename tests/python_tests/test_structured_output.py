@@ -233,8 +233,7 @@ def test_structural_tags_old(ov_pipe, prompt_and_structural_tag):
             "",
             SOC.QwenXMLParametersFormat(json.dumps(RESTAPIResponse.model_json_schema())),
             lambda x: (
-                # enum values are placed in double quotes for some reason
-                re.search(r"<parameter=status>\"(success|error)\"</parameter>", x) is not None
+                re.search(r"<parameter=status>(success|error)</parameter>", x) is not None
                 and re.search(r"<parameter=data>[A-Z][a-z]{1,20}</parameter>", x) is not None
             ),
             id="QwenXMLParametersFormat",
