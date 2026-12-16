@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import shutil
 import subprocess  # nosec B404
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -83,9 +85,11 @@ def generate_tiny_bagel_model(output_dir: Path) -> Path:
     )
     torch.manual_seed(BAGEL_TINY_MODEL_SEED)
     model = BagelForConditionalGeneration(config).eval()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(output_dir)
-    processor.save_pretrained(output_dir)
+    # the CI cache mount fails safetensors writes with EIO, so save locally and copy
+    with tempfile.TemporaryDirectory() as staging:
+        model.save_pretrained(staging)
+        processor.save_pretrained(staging)
+        shutil.copytree(staging, output_dir, dirs_exist_ok=True)
     logger.info("Generated tiny BAGEL model at %s", output_dir)
     return output_dir
 

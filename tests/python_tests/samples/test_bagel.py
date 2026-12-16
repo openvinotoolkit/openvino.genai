@@ -103,7 +103,9 @@ def llm_bench_command(model_dir: str, args: list[str]) -> list[str]:
     benchmark_script = next((c / "benchmark.py" for c in candidates if (c / "benchmark.py").is_file()), None)
     if benchmark_script is None:
         pytest.skip("the llm_bench tool is not available")
-    pytest.importorskip("diffusers", reason="the llm_bench requirements are not installed")
+    probe = subprocess.run([sys.executable, str(benchmark_script), "--help"], capture_output=True, text=True)
+    if "ModuleNotFoundError" in probe.stderr:
+        pytest.skip(f"the llm_bench requirements are not installed: {probe.stderr.strip().splitlines()[-1]}")
     return [sys.executable, str(benchmark_script), "-m", model_dir, "-d", "cpu", "-n", "1"] + args
 
 
