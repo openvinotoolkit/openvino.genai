@@ -10,21 +10,19 @@ import soundfile as sf
 
 
 def get_file_path(output_dir, file_name):
-    if output_dir is not None:
-        if os.path.exists(output_dir) is False:
-            os.mkdir(output_dir)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
         out_path = output_dir
     else:
-        out_path = '.'
+        out_path = "."
 
-    return out_path + os.sep + file_name
+    return os.path.join(out_path, file_name)
 
 
 def save_text_to_file(input_text, text_file_name, args):
     save_path = get_file_path(args["output_dir"], text_file_name)
-    input_text_file = open(save_path, "w")
-    input_text_file.write(input_text)
-    input_text_file.close()
+    with open(save_path, "w", encoding="utf-8") as f:
+        f.write(input_text)
 
 
 def save_text_to_json_file(generated_text, text_file_name, args):

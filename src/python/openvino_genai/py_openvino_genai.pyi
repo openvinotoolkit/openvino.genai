@@ -157,6 +157,12 @@ class ASRGenerationConfig(GenerationConfig):
                                    models, beam search, stop_strings, ignore_eos, or NPU.
         :type return_avg_logprob: bool
     
+        :param return_no_speech_prob: If True, report in metadata[audio]["no_speech_probs"][window] the probability of
+                                      Whisper's no-speech token at the start-of-transcript position of each processing
+                                      window, before token suppression or timestamp rules. Supported by Whisper models
+                                      only, and not by the current NPU integration.
+        :type return_no_speech_prob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                 Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
@@ -205,6 +211,7 @@ class ASRGenerationConfig(GenerationConfig):
     is_multilingual: bool
     language: str | None
     return_avg_logprob: bool
+    return_no_speech_prob: bool
     return_timestamps: bool
     task: str | None
     use_itn: bool
@@ -429,6 +436,12 @@ class ASRPipeline:
                                        divided by the number of generated tokens plus one. Not supported for non-Whisper
                                        models, beam search, stop_strings, ignore_eos, or NPU.
             :type return_avg_logprob: bool
+        
+            :param return_no_speech_prob: If True, report in metadata[audio]["no_speech_probs"][window] the probability of
+                                          Whisper's no-speech token at the start-of-transcript position of each processing
+                                          window, before token suppression or timestamp rules. Supported by Whisper models
+                                          only, and not by the current NPU integration.
+            :type return_no_speech_prob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                     Each pair represents (layer_index, head_index).
@@ -7641,6 +7654,8 @@ class WhisperDecodedResults:
         avg_logprobs:       average log-probability of generated tokens. avg_logprobs[i] corresponds to texts[i] and holds
                             one entry per processing window in decoding order. Set only when return_avg_logprob is True.
                             Entries do not map directly to chunks.
+        no_speech_probs:    set only when return_no_speech_prob is True: no-speech probabilities indexed by
+                            [audio][window]. Entries can't be mapped to chunks.
     """
     def __str__(self) -> str:
         ...
@@ -7652,6 +7667,9 @@ class WhisperDecodedResults:
         ...
     @property
     def language(self) -> str:
+        ...
+    @property
+    def no_speech_probs(self) -> list[list[float]] | None:
         ...
     @property
     def perf_metrics(self) -> WhisperPerfMetrics:
@@ -7730,6 +7748,11 @@ class WhisperGenerationConfig(GenerationConfig):
                                    stop_strings, ignore_eos, or NPU.
         :type return_avg_logprob: bool
     
+        :param return_no_speech_prob: If True, report in no_speech_probs[audio][window] the probability of Whisper's no-speech
+                                      token at the start-of-transcript position of each processing window, before token
+                                      suppression or timestamp rules. Not supported by the current NPU integration.
+        :type return_no_speech_prob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
     
@@ -7800,6 +7823,7 @@ class WhisperGenerationConfig(GenerationConfig):
     is_multilingual: bool
     language: str | None
     return_avg_logprob: bool
+    return_no_speech_prob: bool
     return_timestamps: bool
     task: str | None
     word_timestamps: bool
@@ -8004,6 +8028,11 @@ class WhisperPipeline:
                                        divided by the number of generated tokens plus one. Not supported with beam search,
                                        stop_strings, ignore_eos, or NPU.
             :type return_avg_logprob: bool
+        
+            :param return_no_speech_prob: If True, report in no_speech_probs[audio][window] the probability of Whisper's no-speech
+                                          token at the start-of-transcript position of each processing window, before token
+                                          suppression or timestamp rules. Not supported by the current NPU integration.
+            :type return_no_speech_prob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
             :type alignment_heads: list[tuple[int, int]]

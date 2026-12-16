@@ -67,6 +67,7 @@ void WhisperGenerationConfig::update_generation_config(const ov::AnyMap& config_
     read_anymap_param(config_map, "hotwords", hotwords);
     read_anymap_param(config_map, "word_timestamps", word_timestamps);
     read_anymap_param(config_map, "return_avg_logprob", return_avg_logprob);
+    read_anymap_param(config_map, "return_no_speech_prob", return_no_speech_prob);
     read_anymap_param(config_map, "alignment_heads", alignment_heads);
 
     GenerationConfig::update_generation_config(config_map);
