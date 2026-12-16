@@ -26,16 +26,27 @@ FluxTransformer2DModel::Config::Config(const std::filesystem::path& config_path)
 }
 
 FluxTransformer2DModel::FluxTransformer2DModel(const std::filesystem::path& root_dir)
-    : m_config(root_dir / "config.json") {
-    m_model = utils::singleton_core().read_model(root_dir / "openvino_model.xml");
+    : m_config(root_dir / "config.json"),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    m_model = utils::singleton_core().read_model(m_model_xml);
     m_vae_scale_factor = ov::genai::get_vae_scale_factor(root_dir.parent_path() / "vae_decoder" / "config.json");
 }
 
 FluxTransformer2DModel::FluxTransformer2DModel(const std::filesystem::path& root_dir,
-                                             const std::string& device,
-                                             const ov::AnyMap& properties)
-    : FluxTransformer2DModel(root_dir) {
-    compile(device, properties);
+                                               const std::string& device,
+                                               const ov::AnyMap& properties)
+    : m_config(root_dir / "config.json"),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    m_vae_scale_factor = ov::genai::get_vae_scale_factor(root_dir.parent_path() / "vae_decoder" / "config.json");
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        return;
+    }
+    m_model = utils::singleton_core().read_model(m_model_xml);
+    compile(device, cleaned_properties);
 }
 
 FluxTransformer2DModel::FluxTransformer2DModel(const std::string& model,
@@ -59,13 +70,14 @@ FluxTransformer2DModel::FluxTransformer2DModel(const std::string& model,
 FluxTransformer2DModel::FluxTransformer2DModel(const FluxTransformer2DModel&) = default;
 
 FluxTransformer2DModel FluxTransformer2DModel::clone() {
-    OPENVINO_ASSERT((m_model != nullptr) ^ static_cast<bool>(m_request), "FluxTransformer2DModel must have exactly one of m_model or m_request initialized");
+    OPENVINO_ASSERT(m_sequential_loading || ((m_model != nullptr) ^ static_cast<bool>(m_request)),
+                    "FluxTransformer2DModel must have exactly one of m_model or m_request initialized");
 
     FluxTransformer2DModel cloned = *this;
 
     if (m_model) {
         cloned.m_model = m_model->clone();
-    } else {
+    } else if (m_request) {
         cloned.m_request = m_request.get_compiled_model().create_infer_request();
     }
 
@@ -115,14 +127,27 @@ FluxTransformer2DModel& FluxTransformer2DModel::reshape(int batch_size,
     }
 
     m_model->reshape(name_to_shape);
+    m_is_reshaped = true;
 
     return *this;
 }
 
 FluxTransformer2DModel& FluxTransformer2DModel::compile(const std::string& device, const ov::AnyMap& properties) {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        OPENVINO_ASSERT(!m_request, "Model has been already compiled. Cannot re-compile already compiled model");
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        if (!m_is_reshaped && !m_model_xml.empty()) {
+            m_model.reset();
+        }
+        return *this;
+    }
+
     OPENVINO_ASSERT(m_model, "Model has been already compiled. Cannot re-compile already compiled model");
     std::optional<AdapterConfig> adapters;
-    auto filtered_properties = extract_adapters_from_properties(properties, &adapters);
+    auto filtered_properties = extract_adapters_from_properties(cleaned_properties, &adapters);
     if (adapters) {
         adapters->set_tensor_name_prefix(adapters->get_tensor_name_prefix().value_or("transformer"));
         m_adapter_controller = AdapterController(m_model, *adapters, device);
@@ -136,12 +161,60 @@ FluxTransformer2DModel& FluxTransformer2DModel::compile(const std::string& devic
     return *this;
 }
 
+void FluxTransformer2DModel::unload() {
+    if (!m_sequential_loading) {
+        return;
+    }
+    m_request = {};
+    m_pending_hidden_states.clear();
+}
+
+void FluxTransformer2DModel::reload() {
+    if (!m_sequential_loading || m_request) {
+        return;
+    }
+    OPENVINO_ASSERT(!m_device.empty(), "Cannot reload FluxTransformer2DModel before compile");
+    std::optional<AdapterConfig> adapters;
+    auto filtered_properties = extract_adapters_from_properties(m_compile_properties, &adapters);
+    ov::CompiledModel compiled_model;
+    if (adapters) {
+        auto model = m_model ? m_model->clone() : utils::singleton_core().read_model(m_model_xml);
+        adapters->set_tensor_name_prefix(adapters->get_tensor_name_prefix().value_or("transformer"));
+        m_adapter_controller = AdapterController(model, *adapters, m_device);
+        compiled_model = utils::singleton_core().compile_model(model, m_device, *filtered_properties);
+    } else if (!m_is_reshaped && !m_model_xml.empty()) {
+        compiled_model = utils::singleton_core().compile_model(m_model_xml, m_device, *filtered_properties);
+    } else {
+        OPENVINO_ASSERT(m_model, "Cannot reload FluxTransformer2DModel without IR path or model");
+        compiled_model = utils::singleton_core().compile_model(m_model, m_device, *filtered_properties);
+    }
+    ov::genai::utils::print_compiled_model_properties(compiled_model, "Flux Transformer 2D model");
+    m_request = compiled_model.create_infer_request();
+    for (const auto& [name, tensor] : m_pending_hidden_states) {
+        m_request.set_tensor(name, tensor);
+    }
+    m_pending_hidden_states.clear();
+    if (m_pending_adapters) {
+        m_adapter_controller.apply(m_request, *m_pending_adapters);
+    }
+}
+
 void FluxTransformer2DModel::set_hidden_states(const std::string& tensor_name, ov::Tensor encoder_hidden_states) {
+    if (m_sequential_loading && !m_request) {
+        m_pending_hidden_states[tensor_name] = utils::detach_tensor(encoder_hidden_states);
+        return;
+    }
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first");
     m_request.set_tensor(tensor_name, encoder_hidden_states);
 }
 
 void FluxTransformer2DModel::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    if (m_sequential_loading) {
+        m_pending_adapters = adapters;
+        if (!m_request) {
+            return;
+        }
+    }
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first");
     if(adapters) {
         m_adapter_controller.apply(m_request, *adapters);
@@ -149,6 +222,9 @@ void FluxTransformer2DModel::set_adapters(const std::optional<AdapterConfig>& ad
 }
 
 ov::Tensor FluxTransformer2DModel::infer(const ov::Tensor latent_model_input, const ov::Tensor timestep) {
+    if (!m_request && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_request, "Transformer model must be compiled first. Cannot infer non-compiled model");
 
     m_request.set_tensor("hidden_states", latent_model_input);

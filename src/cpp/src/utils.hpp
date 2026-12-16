@@ -468,6 +468,51 @@ size_t get_available_gpu_memory(const std::string& device, size_t num_cache_tens
 std::pair<ov::AnyMap, std::optional<std::filesystem::path>> extract_export_properties(const ov::AnyMap& external_properties);
 
 /**
+ * @brief Extracts and removes `ov::genai::sequential_model_loading` from the provided property map.
+ */
+std::pair<ov::AnyMap, bool> extract_sequential_model_loading(const ov::AnyMap& external_properties);
+
+/**
+ * @brief Prepares plugin compile properties for sequential phase-based model loading/reloading:
+ * strips `sequential_model_loading`, warns if `CACHE_DIR` is not configured, and enables
+ * `GPU_ENABLE_ZERO_COPY_CACHE_LOAD` on supporting Intel GPU plugins when `CACHE_DIR` is set
+ * and the caller did not explicitly specify that property.
+ */
+ov::AnyMap prepare_sequential_compile_properties(const std::string& device, const ov::AnyMap& external_properties);
+
+/**
+ * @brief Returns a detached copy of `source` backed by its own host memory so the tensor remains
+ * valid after the producing `ov::InferRequest` or `ov::CompiledModel` is unloaded.
+ */
+ov::Tensor detach_tensor(const ov::Tensor& source);
+
+/**
+ * @brief RAII guard that reloads a lazily managed model on scope entry and unloads it on scope exit.
+ */
+template <typename ModelType>
+class ScopedModelLoad {
+public:
+    ScopedModelLoad(ModelType& model, bool enabled) : m_model(model), m_enabled(enabled) {
+        if (m_enabled) {
+            m_model.reload();
+        }
+    }
+
+    ~ScopedModelLoad() {
+        if (m_enabled) {
+            m_model.unload();
+        }
+    }
+
+    ScopedModelLoad(const ScopedModelLoad&) = delete;
+    ScopedModelLoad& operator=(const ScopedModelLoad&) = delete;
+
+private:
+    ModelType& m_model;
+    bool m_enabled;
+};
+
+/**
  * @brief Imports a compiled model from a blob file previously exported using export_model.
  */
 ov::CompiledModel import_model(const std::filesystem::path& blob_path,

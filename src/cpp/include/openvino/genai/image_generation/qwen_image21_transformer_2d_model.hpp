@@ -4,16 +4,16 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "openvino/core/any.hpp"
+#include "openvino/genai/lora_adapter.hpp"
+#include "openvino/genai/visibility.hpp"
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
-
-#include "openvino/genai/lora_adapter.hpp"
-#include "openvino/genai/visibility.hpp"
 
 namespace ov {
 namespace genai {
@@ -71,6 +71,10 @@ public:
 
     void set_adapters(const std::optional<AdapterConfig>& adapters);
 
+    void unload();
+
+    void reload();
+
     /// @brief Denoises the tokens selected by the bound joint-sequence inputs.
     /// @return The transformer output over the processed tokens, of shape (batch, processed_length, out_channels).
     ov::Tensor infer(const ov::Tensor latent, const ov::Tensor timestep);
@@ -88,6 +92,12 @@ private:
     ov::InferRequest m_request;
     std::shared_ptr<ov::Model> m_model;
     bool m_has_prefix_cache = false;
+    std::filesystem::path m_model_xml;
+    std::string m_device;
+    ov::AnyMap m_compile_properties;
+    bool m_sequential_loading = false;
+    std::map<std::string, ov::Tensor> m_pending_hidden_states;
+    std::optional<AdapterConfig> m_pending_adapters;
 };
 
 }  // namespace genai

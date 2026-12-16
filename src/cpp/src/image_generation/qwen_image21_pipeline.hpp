@@ -159,6 +159,8 @@ public:
         set_scheduler(Scheduler::from_config(root_dir / "scheduler/scheduler_config.json"));
 
         auto updated_properties = update_adapters_in_properties(properties, &QwenImage21Pipeline::derived_adapters);
+        auto [vae_properties, sequential] = utils::extract_sequential_model_loading(*updated_properties);
+        m_sequential_model_loading = sequential;
 
         m_transformer = std::make_shared<QwenImage21Transformer2DModel>(root_dir / transformer_subfolder(data),
                                                                        device, *updated_properties);
@@ -167,15 +169,19 @@ public:
         const std::filesystem::path vae_decoder_dir = root_dir / vae_subfolder(data);
         if (m_pipeline_type == PipelineType::IMAGE_2_IMAGE) {
             m_text_encoder = std::make_shared<Qwen3VLForConditionalGeneration>(text_encoder_dir,
-                                                                              root_dir / VISION_ENCODER_SUBFOLDER,
-                                                                              root_dir / TEXT_ENCODER_I2I_SUBFOLDER);
-            m_vae = std::make_shared<AutoencoderKLQwenImage>(root_dir / VAE_ENCODER_SUBFOLDER, vae_decoder_dir,
-                                                            device, *updated_properties);
+                                                                               root_dir / VISION_ENCODER_SUBFOLDER,
+                                                                               root_dir / TEXT_ENCODER_I2I_SUBFOLDER,
+                                                                               device,
+                                                                               *updated_properties);
+            m_vae = std::make_shared<AutoencoderKLQwenImage>(root_dir / VAE_ENCODER_SUBFOLDER,
+                                                             vae_decoder_dir,
+                                                             device,
+                                                             vae_properties);
         } else {
-            m_text_encoder = std::make_shared<Qwen3VLForConditionalGeneration>(text_encoder_dir);
-            m_vae = std::make_shared<AutoencoderKLQwenImage>(vae_decoder_dir, device, *updated_properties);
+            m_text_encoder =
+                std::make_shared<Qwen3VLForConditionalGeneration>(text_encoder_dir, device, *updated_properties);
+            m_vae = std::make_shared<AutoencoderKLQwenImage>(vae_decoder_dir, device, vae_properties);
         }
-        m_text_encoder->compile(device, *updated_properties);
 
         initialize_generation_config("QwenImage21Pipeline");
         update_adapters_from_properties(properties, m_generation_config.adapters);
@@ -218,8 +224,10 @@ public:
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
         auto updated_properties = update_adapters_in_properties(properties, &QwenImage21Pipeline::derived_adapters);
+        auto [vae_properties, sequential] = utils::extract_sequential_model_loading(*updated_properties);
+        m_sequential_model_loading = sequential;
         m_text_encoder->compile(text_encode_device, *updated_properties);
-        m_vae->compile(vae_device, *updated_properties);
+        m_vae->compile(vae_device, vae_properties);
         m_transformer->compile(denoise_device, *updated_properties);
     }
 
@@ -234,6 +242,7 @@ public:
             std::make_shared<QwenImage21Pipeline>(m_pipeline_type, *text_encoder, transformer, vae);
 
         pipeline->m_root_dir = m_root_dir;
+        pipeline->m_sequential_model_loading = m_sequential_model_loading;
         pipeline->set_scheduler(Scheduler::from_config(m_root_dir / "scheduler/scheduler_config.json"));
         pipeline->set_generation_config(m_generation_config);
         return pipeline;
@@ -392,8 +401,10 @@ public:
                      initial_images.empty() ? ov::Tensor() : initial_images.front());
 
         // With the prefix KV cache, the unconditional CFG pass needs its own cache, so its own instance: a clone shares
-        // the compiled model and the adapters with the conditional one.
-        if (do_true_cfg(m_custom_generation_config) && m_transformer->has_prefix_cache() && !m_negative_transformer) {
+        // the compiled model and the adapters with the conditional one. In sequential loading mode the transformer is
+        // reloaded on demand below, so the clone is created after reload and released before unload.
+        if (!m_sequential_model_loading && do_true_cfg(m_custom_generation_config) &&
+            m_transformer->has_prefix_cache() && !m_negative_transformer) {
             m_negative_transformer = std::make_shared<QwenImage21Transformer2DModel>(m_transformer->clone());
         }
         set_lora_adapters(m_custom_generation_config.adapters);
@@ -405,7 +416,14 @@ public:
             callback_ptr->start();
         }
 
-        compute_hidden_states(positive_prompt, m_custom_generation_config);
+        if (m_sequential_model_loading) {
+            m_negative_transformer.reset();
+            m_transformer->unload();
+        }
+        {
+            utils::ScopedModelLoad te_guard(*m_text_encoder, m_sequential_model_loading);
+            compute_hidden_states(positive_prompt, m_custom_generation_config);
+        }
 
         const size_t latent_height = m_custom_generation_config.height / vae_scale_factor;
         const size_t latent_width = m_custom_generation_config.width / vae_scale_factor;
@@ -445,83 +463,114 @@ public:
         // With the prefix KV cache every CFG pass has its own transformer instance and so its own cache. The first step
         // runs the whole joint sequence, which fills the cache with the text and condition-image keys/values, and the
         // later steps process only the target image's tokens. Without it, every step runs the whole joint sequence.
-        const bool prefix_cache = m_transformer->has_prefix_cache();
-        QwenImage21Transformer2DModel& negative_transformer = prefix_cache && true_cfg ? *m_negative_transformer
-                                                                                       : *m_transformer;
-        const auto bind_pass_inputs = [&](const bool target_only) {
-            const auto bind = [&](QwenImage21Transformer2DModel& transformer,
-                                  const ov::Tensor& prompt_embeds,
-                                  const JointSequenceInputs& inputs) {
-                set_transformer_inputs(transformer, prompt_embeds, target_only ? target_token_inputs(inputs) : inputs);
-                if (!target_only) {
-                    transformer.reset_prefix_cache();
+        {
+            utils::ScopedModelLoad transformer_guard(*m_transformer, m_sequential_model_loading);
+            // Release any cloned negative transformer before transformer_guard unloads m_transformer so the underlying
+            // CompiledModel is freed from device memory.
+            struct ScopedNegativeTransformerReset {
+                std::shared_ptr<QwenImage21Transformer2DModel>& target;
+                bool enabled;
+                ~ScopedNegativeTransformerReset() {
+                    if (enabled) {
+                        target.reset();
+                    }
+                }
+            } negative_transformer_reset{m_negative_transformer, m_sequential_model_loading};
+
+            const bool prefix_cache = m_transformer->has_prefix_cache();
+            if (true_cfg && prefix_cache && !m_negative_transformer) {
+                m_negative_transformer = std::make_shared<QwenImage21Transformer2DModel>(m_transformer->clone());
+                if (m_custom_generation_config.adapters) {
+                    set_lora_adapters(m_custom_generation_config.adapters);
+                }
+            }
+
+            QwenImage21Transformer2DModel& negative_transformer =
+                prefix_cache && true_cfg ? *m_negative_transformer : *m_transformer;
+            const auto bind_pass_inputs = [&](const bool target_only) {
+                const auto bind = [&](QwenImage21Transformer2DModel& transformer,
+                                      const ov::Tensor& prompt_embeds,
+                                      const JointSequenceInputs& inputs) {
+                    set_transformer_inputs(transformer,
+                                           prompt_embeds,
+                                           target_only ? target_token_inputs(inputs) : inputs);
+                    if (!target_only) {
+                        transformer.reset_prefix_cache();
+                    }
+                };
+                bind(*m_transformer, m_positive_prompt_embeds, positive_inputs);
+                if (true_cfg) {
+                    bind(negative_transformer, m_negative_prompt_embeds, negative_inputs);
                 }
             };
-            bind(*m_transformer, m_positive_prompt_embeds, positive_inputs);
-            if (true_cfg) {
-                bind(negative_transformer, m_negative_prompt_embeds, negative_inputs);
+
+            // The joint-sequence inputs do not depend on the timestep, so they are bound once (twice with the prefix KV
+            // cache). Only CFG without the prefix KV cache has to swap them between the two passes of a step.
+            if (prefix_cache) {
+                bind_pass_inputs(false);
+            } else {
+                set_transformer_inputs(*m_transformer, m_positive_prompt_embeds, positive_inputs);
             }
-        };
+            const float true_cfg_scale = m_custom_generation_config.guidance_scale;
 
-        // The joint-sequence inputs do not depend on the timestep, so they are bound once (twice with the prefix KV
-        // cache). Only CFG without the prefix KV cache has to swap them between the two passes of a step.
-        if (prefix_cache) {
-            bind_pass_inputs(false);
-        } else {
-            set_transformer_inputs(*m_transformer, m_positive_prompt_embeds, positive_inputs);
-        }
-        const float true_cfg_scale = m_custom_generation_config.guidance_scale;
+            for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
+                const auto step_start = std::chrono::steady_clock::now();
 
-        for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
-            const auto step_start = std::chrono::steady_clock::now();
-
-            if (prefix_cache && inference_step == 1) {
-                bind_pass_inputs(true);
-            }
-
-            std::fill_n(timestep_tensor.data<float>(), timestep_tensor.get_size(), timesteps[inference_step] / 1000.0f);
-
-            if (joint_input) {
-                float* target_data = joint_input.data<float>() + joint_row - target_row;
-                const float* latent_data = latents.data<const float>();
-                for (size_t batch = 0; batch < m_custom_generation_config.num_images_per_prompt; ++batch) {
-                    std::copy_n(latent_data + batch * target_row, target_row, target_data + batch * joint_row);
-                }
-            }
-            const ov::Tensor model_input = joint_input ? joint_input : latents;
-
-            ov::Tensor noise_pred = infer_transformer(*m_transformer, model_input, timestep_tensor, image_seq_len);
-
-            if (true_cfg) {
-                if (!prefix_cache) {
-                    set_transformer_inputs(*m_transformer, m_negative_prompt_embeds, negative_inputs);
-                }
-                const ov::Tensor negative_noise_pred =
-                    infer_transformer(negative_transformer, model_input, timestep_tensor, image_seq_len);
-                if (!prefix_cache) {
-                    set_transformer_inputs(*m_transformer, m_positive_prompt_embeds, positive_inputs);
+                if (prefix_cache && inference_step == 1) {
+                    bind_pass_inputs(true);
                 }
 
-                float* positive_data = noise_pred.data<float>();
-                const float* negative_data = negative_noise_pred.data<const float>();
-                for (size_t i = 0; i < noise_pred.get_size(); ++i) {
-                    positive_data[i] = negative_data[i] + true_cfg_scale * (positive_data[i] - negative_data[i]);
+                std::fill_n(timestep_tensor.data<float>(),
+                            timestep_tensor.get_size(),
+                            timesteps[inference_step] / 1000.0f);
+
+                if (joint_input) {
+                    float* target_data = joint_input.data<float>() + joint_row - target_row;
+                    const float* latent_data = latents.data<const float>();
+                    for (size_t batch = 0; batch < m_custom_generation_config.num_images_per_prompt; ++batch) {
+                        std::copy_n(latent_data + batch * target_row, target_row, target_data + batch * joint_row);
+                    }
                 }
-            }
+                const ov::Tensor model_input = joint_input ? joint_input : latents;
 
-            latents = m_scheduler->step(noise_pred, latents, inference_step, m_custom_generation_config.generator)["latent"];
+                ov::Tensor noise_pred = infer_transformer(*m_transformer, model_input, timestep_tensor, image_seq_len);
 
-            const bool stop_requested = callback_ptr && callback_ptr->has_callback() &&
-                callback_ptr->write(inference_step, timesteps.size(), latents) == CallbackStatus::STOP;
+                if (true_cfg) {
+                    if (!prefix_cache) {
+                        set_transformer_inputs(*m_transformer, m_negative_prompt_embeds, negative_inputs);
+                    }
+                    const ov::Tensor negative_noise_pred =
+                        infer_transformer(negative_transformer, model_input, timestep_tensor, image_seq_len);
+                    if (!prefix_cache) {
+                        set_transformer_inputs(*m_transformer, m_positive_prompt_embeds, positive_inputs);
+                    }
 
-            m_perf_metrics.raw_metrics.iteration_durations.emplace_back(
-                MicroSeconds(ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start)));
+                    float* positive_data = noise_pred.data<float>();
+                    const float* negative_data = negative_noise_pred.data<const float>();
+                    for (size_t i = 0; i < noise_pred.get_size(); ++i) {
+                        positive_data[i] = negative_data[i] + true_cfg_scale * (positive_data[i] - negative_data[i]);
+                    }
+                }
 
-            if (stop_requested) {
-                callback_ptr->end();
-                m_perf_metrics.generate_duration =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start).count();
-                return ov::Tensor(ov::element::u8, {});
+                latents = m_scheduler->step(noise_pred,
+                                            latents,
+                                            inference_step,
+                                            m_custom_generation_config.generator)["latent"];
+
+                const bool stop_requested =
+                    callback_ptr && callback_ptr->has_callback() &&
+                    callback_ptr->write(inference_step, timesteps.size(), latents) == CallbackStatus::STOP;
+
+                m_perf_metrics.raw_metrics.iteration_durations.emplace_back(
+                    MicroSeconds(ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start)));
+
+                if (stop_requested) {
+                    callback_ptr->end();
+                    m_perf_metrics.generate_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::steady_clock::now() - gen_start)
+                                                           .count();
+                    return ov::Tensor(ov::element::u8, {});
+                }
             }
         }
 
@@ -920,6 +969,7 @@ private:
 
     ImageGenerationConfig m_custom_generation_config;
     ImageGenerationPerfMetrics m_perf_metrics;
+    bool m_sequential_model_loading = false;
 };
 
 }  // namespace genai

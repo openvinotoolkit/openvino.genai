@@ -106,6 +106,10 @@ public:
 
     void set_adapters(const std::optional<AdapterConfig>& adapters);
 
+    void unload();
+
+    void reload();
+
     ov::Tensor infer(const std::string& pos_prompt, const std::string& neg_prompt, bool do_classifier_free_guidance);
 
     ov::Tensor get_output_tensor(const size_t idx);
@@ -127,6 +131,12 @@ private:
 protected:
     ov::InferRequest m_request;
     std::shared_ptr<ov::Model> m_model;
+    std::filesystem::path m_model_xml;
+    std::string m_device;
+    ov::AnyMap m_compile_properties;
+    bool m_sequential_loading = false;
+    bool m_is_reshaped = false;
+    std::optional<AdapterConfig> m_pending_adapters;
 
     void import_model(const std::filesystem::path& blob_path, const std::string& device, const ov::AnyMap& properties);
     void import_model(const ov::Tensor& blob_tensor, const std::string& device, const ov::AnyMap& properties);

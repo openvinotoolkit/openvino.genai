@@ -30,16 +30,27 @@ SD3Transformer2DModel::Config::Config(const std::filesystem::path& config_path) 
 }
 
 SD3Transformer2DModel::SD3Transformer2DModel(const std::filesystem::path& root_dir)
-    : m_config(root_dir / "config.json") {
-    m_model = utils::singleton_core().read_model(root_dir / "openvino_model.xml");
+    : m_config(root_dir / "config.json"),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    m_model = utils::singleton_core().read_model(m_model_xml);
     m_vae_scale_factor = get_vae_scale_factor(root_dir.parent_path() / "vae_decoder" / "config.json");
 }
 
 SD3Transformer2DModel::SD3Transformer2DModel(const std::filesystem::path& root_dir,
                                              const std::string& device,
                                              const ov::AnyMap& properties)
-    : SD3Transformer2DModel(root_dir) {
-    compile(device, properties);
+    : m_config(root_dir / "config.json"),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    m_vae_scale_factor = get_vae_scale_factor(root_dir.parent_path() / "vae_decoder" / "config.json");
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        return;
+    }
+    m_model = utils::singleton_core().read_model(m_model_xml);
+    compile(device, cleaned_properties);
 }
 
 SD3Transformer2DModel::SD3Transformer2DModel(const std::string& model,
@@ -63,7 +74,8 @@ SD3Transformer2DModel::SD3Transformer2DModel(const std::string& model,
 SD3Transformer2DModel::SD3Transformer2DModel(const SD3Transformer2DModel&) = default;
 
 SD3Transformer2DModel SD3Transformer2DModel::clone() {
-    OPENVINO_ASSERT((m_model != nullptr) ^ (m_impl != nullptr), "SD3Transformer2DModel must have exactly one of m_model or m_impl initialized");
+    OPENVINO_ASSERT(m_sequential_loading || ((m_model != nullptr) ^ (m_impl != nullptr)),
+                    "SD3Transformer2DModel must have exactly one of m_model or m_impl initialized");
 
     SD3Transformer2DModel cloned = *this;
     
@@ -95,14 +107,27 @@ SD3Transformer2DModel& SD3Transformer2DModel::reshape(int batch_size,
     width /= m_vae_scale_factor;
 
     SD3Transformer2DModel::Inference::reshape(m_model, batch_size, height, width, tokenizer_model_max_length);
+    m_is_reshaped = true;
 
     return *this;
 }
 
 SD3Transformer2DModel& SD3Transformer2DModel::compile(const std::string& device, const ov::AnyMap& properties) {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        OPENVINO_ASSERT(!m_impl, "Model has been already compiled. Cannot re-compile already compiled model");
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        if (!m_is_reshaped && !m_model_xml.empty()) {
+            m_model.reset();
+        }
+        return *this;
+    }
+
     OPENVINO_ASSERT(m_model, "Model has been already compiled. Cannot re-compile already compiled model");
     std::optional<AdapterConfig> adapters;
-    auto filtered_properties = extract_adapters_from_properties(properties, &adapters);
+    auto filtered_properties = extract_adapters_from_properties(cleaned_properties, &adapters);
     if (adapters) {
         adapters->set_tensor_name_prefix(adapters->get_tensor_name_prefix().value_or("transformer"));
         m_adapter_controller = AdapterController(m_model, *adapters, device);
@@ -123,7 +148,56 @@ SD3Transformer2DModel& SD3Transformer2DModel::compile(const std::string& device,
     return *this;
 }
 
+void SD3Transformer2DModel::unload() {
+    if (!m_sequential_loading) {
+        return;
+    }
+    m_impl.reset();
+    m_pending_hidden_states.clear();
+}
+
+void SD3Transformer2DModel::reload() {
+    if (!m_sequential_loading || m_impl) {
+        return;
+    }
+    OPENVINO_ASSERT(!m_device.empty(), "Cannot reload SD3Transformer2DModel before compile");
+    std::optional<AdapterConfig> adapters;
+    auto filtered_properties = extract_adapters_from_properties(m_compile_properties, &adapters);
+
+    if (m_device.find("NPU") != std::string::npos) {
+        m_impl = std::make_shared<SD3Transformer2DModel::InferenceStaticBS1>();
+    } else {
+        m_impl = std::make_shared<SD3Transformer2DModel::InferenceDynamic>();
+    }
+
+    if (adapters) {
+        auto model = m_model ? m_model->clone() : utils::singleton_core().read_model(m_model_xml);
+        adapters->set_tensor_name_prefix(adapters->get_tensor_name_prefix().value_or("transformer"));
+        m_adapter_controller = AdapterController(model, *adapters, m_device);
+        m_impl->compile(model, m_device, *filtered_properties);
+    } else if (!m_is_reshaped && !m_model_xml.empty()) {
+        m_impl->compile(m_model_xml, m_device, *filtered_properties);
+    } else {
+        OPENVINO_ASSERT(m_model, "Cannot reload SD3Transformer2DModel without IR path or model");
+        m_impl->compile(m_model->clone(), m_device, *filtered_properties);
+    }
+
+    for (const auto& [name, tensor] : m_pending_hidden_states) {
+        m_impl->set_hidden_states(name, tensor);
+    }
+    m_pending_hidden_states.clear();
+    if (m_pending_adapters) {
+        m_impl->set_adapters(m_adapter_controller, *m_pending_adapters);
+    }
+}
+
 void SD3Transformer2DModel::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    if (m_sequential_loading) {
+        m_pending_adapters = adapters;
+        if (!m_impl) {
+            return;
+        }
+    }
     OPENVINO_ASSERT(m_impl, "Transformer model must be compiled first");
     if(adapters) {
         m_impl->set_adapters(m_adapter_controller, *adapters);
@@ -131,11 +205,18 @@ void SD3Transformer2DModel::set_adapters(const std::optional<AdapterConfig>& ada
 }
 
 void SD3Transformer2DModel::set_hidden_states(const std::string& tensor_name, ov::Tensor encoder_hidden_states) {
+    if (m_sequential_loading && !m_impl) {
+        m_pending_hidden_states[tensor_name] = utils::detach_tensor(encoder_hidden_states);
+        return;
+    }
     OPENVINO_ASSERT(m_impl, "Transformer model must be compiled first");
     m_impl->set_hidden_states(tensor_name, encoder_hidden_states);
 }
 
 ov::Tensor SD3Transformer2DModel::infer(const ov::Tensor latent_model_input, const ov::Tensor timestep) {
+    if (!m_impl && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_impl, "Transformer model must be compiled first. Cannot infer non-compiled model");
     return m_impl->infer(latent_model_input, timestep);
 }

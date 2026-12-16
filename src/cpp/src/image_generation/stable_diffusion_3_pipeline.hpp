@@ -141,6 +141,8 @@ public:
         using utils::read_json_param;
 
         set_scheduler(Scheduler::from_config(root_dir / "scheduler/scheduler_config.json"));
+        auto [vae_properties, sequential] = utils::extract_sequential_model_loading(properties);
+        m_sequential_model_loading = sequential;
         const std::string text_encoder = data["text_encoder"][1].get<std::string>();
         if (text_encoder == "CLIPTextModelWithProjection") {
             m_clip_text_encoder_1 =
@@ -173,9 +175,12 @@ public:
         const std::string vae = data["vae"][1].get<std::string>();
         if (vae == "AutoencoderKL") {
             if (m_pipeline_type == PipelineType::TEXT_2_IMAGE)
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, vae_properties);
             else if (m_pipeline_type == PipelineType::IMAGE_2_IMAGE || m_pipeline_type == PipelineType::INPAINTING) {
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder", root_dir / "vae_decoder", device, properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder",
+                                                        root_dir / "vae_decoder",
+                                                        device,
+                                                        vae_properties);
             } else {
                 OPENVINO_ASSERT("Unsupported pipeline type");
             }
@@ -235,6 +240,7 @@ public:
         // initialize generation config
 
         m_pipeline_type = pipeline_type;
+        m_sequential_model_loading = pipe.m_sequential_model_loading;
         initialize_generation_config("StableDiffusion3Pipeline");
     }
 
@@ -270,6 +276,8 @@ public:
                  const std::string& vae_device,
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
+        auto [vae_properties, sequential] = utils::extract_sequential_model_loading(properties);
+        m_sequential_model_loading = sequential;
 
         m_clip_text_encoder_1->compile(text_encode_device, properties);
         m_clip_text_encoder_2->compile(text_encode_device, properties);
@@ -277,7 +285,7 @@ public:
             m_t5_text_encoder->compile(text_encode_device, properties);
         }
         m_transformer->compile(denoise_device, properties);
-        m_vae->compile(vae_device, properties);
+        m_vae->compile(vae_device, vae_properties);
     }
 
     std::shared_ptr<DiffusionPipeline> clone() override {
@@ -306,6 +314,7 @@ public:
         }
 
         pipeline->m_root_dir = m_root_dir;
+        pipeline->m_sequential_model_loading = m_sequential_model_loading;
         pipeline->set_scheduler(Scheduler::from_config(m_root_dir / "scheduler/scheduler_config.json"));
         pipeline->set_generation_config(m_generation_config);
         return pipeline;
@@ -546,7 +555,18 @@ public:
         m_latent_timestep = timesteps[0];
 
         // 4. Compute text encoders and set hidden states
-        compute_hidden_states(positive_prompt, generation_config);
+        if (m_sequential_model_loading) {
+            m_transformer->unload();
+        }
+        {
+            utils::ScopedModelLoad clip1_guard(*m_clip_text_encoder_1, m_sequential_model_loading);
+            utils::ScopedModelLoad clip2_guard(*m_clip_text_encoder_2, m_sequential_model_loading);
+            std::optional<utils::ScopedModelLoad<T5EncoderModel>> t5_guard;
+            if (m_t5_text_encoder) {
+                t5_guard.emplace(*m_t5_text_encoder, m_sequential_model_loading);
+            }
+            compute_hidden_states(positive_prompt, generation_config);
+        }
 
         // 5. Prepare latent variables
         ov::Tensor latent, processed_image, image_latent, noise;
@@ -557,82 +577,93 @@ public:
         if (m_pipeline_type == PipelineType::INPAINTING) {
             std::tie(mask, masked_image_latent) = prepare_mask_latents(mask_image, processed_image, generation_config, batch_size_multiplier);
         }
+        {
+            utils::ScopedModelLoad transformer_guard(*m_transformer, m_sequential_model_loading);
 
-        ov::Shape latent_shape_cfg = latent.get_shape();
-        latent_shape_cfg[0] *= batch_size_multiplier;
-        ov::Tensor latent_cfg(ov::element::f32, latent_shape_cfg);
+            ov::Shape latent_shape_cfg = latent.get_shape();
+            latent_shape_cfg[0] *= batch_size_multiplier;
+            ov::Tensor latent_cfg(ov::element::f32, latent_shape_cfg);
 
-        // Initialize TaylorSeer if configured
-        TaylorSeerState ts_state(generation_config.taylorseer_config, timesteps.size());
+            // Initialize TaylorSeer if configured
+            TaylorSeerState ts_state(generation_config.taylorseer_config, timesteps.size());
 
-        // 7. Denoising loop
-        ov::Tensor noisy_residual_tensor(ov::element::f32, {});
+            // 7. Denoising loop
+            ov::Tensor noisy_residual_tensor(ov::element::f32, {});
 
-        for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
-            auto step_start = std::chrono::steady_clock::now();
-            // concat the same latent twice along a batch dimension in case of CFG
-            if (batch_size_multiplier > 1) {
-                numpy_utils::batch_copy(latent, latent_cfg, 0, 0, generation_config.num_images_per_prompt);
-                numpy_utils::batch_copy(latent, latent_cfg, 0, generation_config.num_images_per_prompt, generation_config.num_images_per_prompt);
-            } else {
-                // just assign to save memory copy
-                latent_cfg = latent;
-            }
-            ov::Tensor timestep(ov::element::f32, {1}, &timesteps[inference_step]);
-
-            ov::Tensor noise_pred_tensor;
-            // Use TaylorSeer if enabled and caching is appropriate
-            if (ts_state.is_active() && !ts_state.should_compute(inference_step)) {
-                noise_pred_tensor = ts_state.predict(inference_step);
-            } else {
-                auto infer_start = std::chrono::steady_clock::now();
-                noise_pred_tensor = m_transformer->infer(latent_cfg, timestep);
-                auto infer_duration = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start);
-                m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(MicroSeconds(infer_duration));
-                if (ts_state.is_active()) {
-                    ts_state.update(inference_step, noise_pred_tensor);
+            for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
+                auto step_start = std::chrono::steady_clock::now();
+                // concat the same latent twice along a batch dimension in case of CFG
+                if (batch_size_multiplier > 1) {
+                    numpy_utils::batch_copy(latent, latent_cfg, 0, 0, generation_config.num_images_per_prompt);
+                    numpy_utils::batch_copy(latent,
+                                            latent_cfg,
+                                            0,
+                                            generation_config.num_images_per_prompt,
+                                            generation_config.num_images_per_prompt);
+                } else {
+                    // just assign to save memory copy
+                    latent_cfg = latent;
                 }
-            }
+                ov::Tensor timestep(ov::element::f32, {1}, &timesteps[inference_step]);
 
-            ov::Shape noise_pred_shape = noise_pred_tensor.get_shape();
-            noise_pred_shape[0] /= batch_size_multiplier;
-
-            if (batch_size_multiplier > 1) {
-                noisy_residual_tensor.set_shape(noise_pred_shape);
-
-                // perform guidance
-                float* noisy_residual = noisy_residual_tensor.data<float>();
-                const float* noise_pred_uncond = noise_pred_tensor.data<const float>();
-                const float* noise_pred_text = noise_pred_uncond + noisy_residual_tensor.get_size();
-
-                for (size_t i = 0; i < noisy_residual_tensor.get_size(); ++i) {
-                    noisy_residual[i] = noise_pred_uncond[i] +
-                                        generation_config.guidance_scale * (noise_pred_text[i] - noise_pred_uncond[i]);
+                ov::Tensor noise_pred_tensor;
+                // Use TaylorSeer if enabled and caching is appropriate
+                if (ts_state.is_active() && !ts_state.should_compute(inference_step)) {
+                    noise_pred_tensor = ts_state.predict(inference_step);
+                } else {
+                    auto infer_start = std::chrono::steady_clock::now();
+                    noise_pred_tensor = m_transformer->infer(latent_cfg, timestep);
+                    auto infer_duration =
+                        ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start);
+                    m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(
+                        MicroSeconds(infer_duration));
+                    if (ts_state.is_active()) {
+                        ts_state.update(inference_step, noise_pred_tensor);
+                    }
                 }
-            } else {
-                noisy_residual_tensor = noise_pred_tensor;
-            }
 
-            auto scheduler_step_result = m_scheduler->step(noisy_residual_tensor, latent, inference_step, generation_config.generator);
-            latent = scheduler_step_result["latent"];
+                ov::Shape noise_pred_shape = noise_pred_tensor.get_shape();
+                noise_pred_shape[0] /= batch_size_multiplier;
 
-            if (m_pipeline_type == PipelineType::INPAINTING && !is_inpainting_model()) {
-                blend_latents(image_latent, noise, mask, latent, inference_step);
-            }
+                if (batch_size_multiplier > 1) {
+                    noisy_residual_tensor.set_shape(noise_pred_shape);
 
-            if (callback_ptr && callback_ptr->has_callback() && callback_ptr->write(inference_step, timesteps.size(), latent) == CallbackStatus::STOP) {
-                callback_ptr->end();
+                    // perform guidance
+                    float* noisy_residual = noisy_residual_tensor.data<float>();
+                    const float* noise_pred_uncond = noise_pred_tensor.data<const float>();
+                    const float* noise_pred_text = noise_pred_uncond + noisy_residual_tensor.get_size();
+
+                    for (size_t i = 0; i < noisy_residual_tensor.get_size(); ++i) {
+                        noisy_residual[i] = noise_pred_uncond[i] + generation_config.guidance_scale *
+                                                                       (noise_pred_text[i] - noise_pred_uncond[i]);
+                    }
+                } else {
+                    noisy_residual_tensor = noise_pred_tensor;
+                }
+
+                auto scheduler_step_result =
+                    m_scheduler->step(noisy_residual_tensor, latent, inference_step, generation_config.generator);
+                latent = scheduler_step_result["latent"];
+
+                if (m_pipeline_type == PipelineType::INPAINTING && !is_inpainting_model()) {
+                    blend_latents(image_latent, noise, mask, latent, inference_step);
+                }
+
+                if (callback_ptr && callback_ptr->has_callback() &&
+                    callback_ptr->write(inference_step, timesteps.size(), latent) == CallbackStatus::STOP) {
+                    callback_ptr->end();
+                    auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
+                    m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
+
+                    auto image = ov::Tensor(ov::element::u8, {});
+                    m_perf_metrics.generate_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::steady_clock::now() - gen_start)
+                                                           .count();
+                    return image;
+                }
                 auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
                 m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
-
-                auto image = ov::Tensor(ov::element::u8, {});
-                m_perf_metrics.generate_duration =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start)
-                        .count();
-                return image;
             }
-            auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
-            m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
         }
 
         if (callback_ptr != nullptr) {
@@ -794,6 +825,7 @@ private:
     std::shared_ptr<T5EncoderModel> m_t5_text_encoder = nullptr;
     std::shared_ptr<SD3Transformer2DModel> m_transformer = nullptr;
 
+    bool m_sequential_model_loading = false;
     float m_latent_timestep = -1;
 };
 

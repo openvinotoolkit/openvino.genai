@@ -4,15 +4,16 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "openvino/core/any.hpp"
+#include "openvino/genai/lora_adapter.hpp"
+#include "openvino/genai/visibility.hpp"
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
-#include "openvino/genai/lora_adapter.hpp"
-#include "openvino/genai/visibility.hpp"
 
 namespace ov::genai {
 
@@ -51,6 +52,10 @@ public:
 
     void set_adapters(const std::optional<AdapterConfig>& adapters);
 
+    void unload();
+
+    void reload();
+
     ov::Tensor infer(const ov::Tensor& latent, const ov::Tensor& timestep);
 
     /// @brief Builds the 'timestep' input matching the compiled model and runs inference.
@@ -77,6 +82,13 @@ private:
     std::shared_ptr<ov::Model> m_model;
     size_t m_expected_batch_size = 0;
     int64_t m_spatial_compression_ratio, m_temporal_compression_ratio; // calculated based on vae config, needed for reshape
+    std::filesystem::path m_model_xml;
+    std::string m_device;
+    ov::AnyMap m_compile_properties;
+    bool m_sequential_loading = false;
+    bool m_is_reshaped = false;
+    std::map<std::string, ov::Tensor> m_pending_hidden_states;
+    std::optional<AdapterConfig> m_pending_adapters;
 
     class InferenceDynamic;
     class InferenceStaticBS1;

@@ -30,28 +30,39 @@ Qwen3TextEncoder::Config::Config(const std::filesystem::path& config_path) {
 
 Qwen3TextEncoder::Qwen3TextEncoder(const std::filesystem::path& root_dir)
     : m_config(root_dir / "config.json"),
-      m_tokenizer(get_tokenizer_path_by_text_encoder(root_dir)) {
-    m_model = utils::singleton_core().read_model(root_dir / "openvino_model.xml");
+      m_tokenizer(get_tokenizer_path_by_text_encoder(root_dir)),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    m_model = utils::singleton_core().read_model(m_model_xml);
 }
 
 Qwen3TextEncoder::Qwen3TextEncoder(const std::filesystem::path& root_dir,
                                    const std::string& device,
                                    const ov::AnyMap& properties)
-    : Qwen3TextEncoder(root_dir) {
-    compile(device, properties);
+    : m_config(root_dir / "config.json"),
+      m_tokenizer(get_tokenizer_path_by_text_encoder(root_dir)),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        return;
+    }
+    m_model = utils::singleton_core().read_model(m_model_xml);
+    compile(device, cleaned_properties);
 }
 
 Qwen3TextEncoder::Qwen3TextEncoder(const Qwen3TextEncoder&) = default;
 
 std::shared_ptr<Qwen3TextEncoder> Qwen3TextEncoder::clone() {
-    OPENVINO_ASSERT((m_model != nullptr) ^ static_cast<bool>(m_request),
+    OPENVINO_ASSERT(m_sequential_loading || ((m_model != nullptr) ^ static_cast<bool>(m_request)),
                     "Qwen3TextEncoder must have exactly one of m_model or m_request initialized");
 
     std::shared_ptr<Qwen3TextEncoder> cloned = std::make_shared<Qwen3TextEncoder>(*this);
 
     if (m_model) {
         cloned->m_model = m_model->clone();
-    } else {
+    } else if (m_request) {
         cloned->m_request = m_request.get_compiled_model().create_infer_request();
     }
 
@@ -73,13 +84,26 @@ Qwen3TextEncoder& Qwen3TextEncoder::reshape(const int batch_size, const int max_
     }
 
     m_model->reshape(name_to_shape);
+    m_is_reshaped = true;
     return *this;
 }
 
 Qwen3TextEncoder& Qwen3TextEncoder::compile(const std::string& device, const ov::AnyMap& properties) {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        OPENVINO_ASSERT(!m_request, "Model has been already compiled. Cannot re-compile already compiled model");
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        if (!m_is_reshaped && !m_model_xml.empty()) {
+            m_model.reset();
+        }
+        return *this;
+    }
+
     OPENVINO_ASSERT(m_model, "Model has been already compiled. Cannot re-compile already compiled model");
     std::optional<AdapterConfig> adapters;
-    auto filtered_properties = extract_adapters_from_properties(properties, &adapters);
+    auto filtered_properties = extract_adapters_from_properties(cleaned_properties, &adapters);
     if (adapters) {
         adapters->set_tensor_name_prefix(adapters->get_tensor_name_prefix().value_or("text_encoder"));
         m_adapter_controller = AdapterController(m_model, *adapters, device);
@@ -91,6 +115,39 @@ Qwen3TextEncoder& Qwen3TextEncoder::compile(const std::string& device, const ov:
     m_model.reset();
 
     return *this;
+}
+
+void Qwen3TextEncoder::unload() {
+    if (!m_sequential_loading) {
+        return;
+    }
+    m_request = {};
+}
+
+void Qwen3TextEncoder::reload() {
+    if (!m_sequential_loading || m_request) {
+        return;
+    }
+    OPENVINO_ASSERT(!m_device.empty(), "Cannot reload Qwen3TextEncoder before compile");
+    std::optional<AdapterConfig> adapters;
+    auto filtered_properties = extract_adapters_from_properties(m_compile_properties, &adapters);
+    ov::CompiledModel compiled_model;
+    if (adapters) {
+        auto model = m_model ? m_model->clone() : utils::singleton_core().read_model(m_model_xml);
+        adapters->set_tensor_name_prefix(adapters->get_tensor_name_prefix().value_or("text_encoder"));
+        m_adapter_controller = AdapterController(model, *adapters, m_device);
+        compiled_model = utils::singleton_core().compile_model(model, m_device, *filtered_properties);
+    } else if (!m_is_reshaped && !m_model_xml.empty()) {
+        compiled_model = utils::singleton_core().compile_model(m_model_xml, m_device, *filtered_properties);
+    } else {
+        OPENVINO_ASSERT(m_model, "Cannot reload Qwen3TextEncoder without IR path or model");
+        compiled_model = utils::singleton_core().compile_model(m_model, m_device, *filtered_properties);
+    }
+    ov::genai::utils::print_compiled_model_properties(compiled_model, "Qwen3 text encoder model");
+    m_request = compiled_model.create_infer_request();
+    if (m_pending_adapters) {
+        m_adapter_controller.apply(m_request, *m_pending_adapters);
+    }
 }
 
 ov::Tensor Qwen3TextEncoder::infer(const std::string& pos_prompt,
@@ -105,6 +162,9 @@ ov::Tensor Qwen3TextEncoder::infer(const std::string& pos_prompt,
                                    const bool do_classifier_free_guidance,
                                    const int& max_sequence_length,
                                    const std::vector<size_t>& hidden_states_layers) {
+    if (!m_request && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_request, "Qwen3 text encoder model must be compiled first. Cannot infer non-compiled model");
 
     const size_t text_embedding_batch_size = do_classifier_free_guidance ? 2 : 1;
@@ -233,6 +293,12 @@ ov::Tensor Qwen3TextEncoder::infer(const std::string& pos_prompt,
 }
 
 void Qwen3TextEncoder::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    if (m_sequential_loading) {
+        m_pending_adapters = adapters;
+        if (!m_request) {
+            return;
+        }
+    }
     OPENVINO_ASSERT(m_request, "Text encoder model must be compiled first");
     if (adapters) {
         m_adapter_controller.apply(m_request, *adapters);

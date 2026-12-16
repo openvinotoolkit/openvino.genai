@@ -14,16 +14,26 @@ namespace genai {
 
 std::filesystem::path get_tokenizer_path_by_text_encoder(const std::filesystem::path& text_encoder_path);
 
-T5EncoderModel::T5EncoderModel(const std::filesystem::path& root_dir) :
-    m_tokenizer(get_tokenizer_path_by_text_encoder(root_dir)) {
-    m_model = utils::singleton_core().read_model(root_dir / "openvino_model.xml");
+T5EncoderModel::T5EncoderModel(const std::filesystem::path& root_dir)
+    : m_tokenizer(get_tokenizer_path_by_text_encoder(root_dir)),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    m_model = utils::singleton_core().read_model(m_model_xml);
 }
 
 T5EncoderModel::T5EncoderModel(const std::filesystem::path& root_dir,
-                             const std::string& device,
-                             const ov::AnyMap& properties) :
-    T5EncoderModel(root_dir) {
-    compile(device, properties);
+                               const std::string& device,
+                               const ov::AnyMap& properties)
+    : m_tokenizer(get_tokenizer_path_by_text_encoder(root_dir)),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        return;
+    }
+    m_model = utils::singleton_core().read_model(m_model_xml);
+    compile(device, cleaned_properties);
 }
 
 T5EncoderModel::T5EncoderModel(const std::string& model,
@@ -45,13 +55,14 @@ T5EncoderModel::T5EncoderModel(const std::string& model,
 T5EncoderModel::T5EncoderModel(const T5EncoderModel&) = default;
 
 std::shared_ptr<T5EncoderModel> T5EncoderModel::clone() {
-    OPENVINO_ASSERT((m_model != nullptr) ^ static_cast<bool>(m_request), "T5EncoderModel must have exactly one of m_model or m_request initialized");
+    OPENVINO_ASSERT(m_sequential_loading || ((m_model != nullptr) ^ static_cast<bool>(m_request)),
+                    "T5EncoderModel must have exactly one of m_model or m_request initialized");
 
     std::shared_ptr<T5EncoderModel> cloned = std::make_shared<T5EncoderModel>(*this);
 
     if (m_model) {
         cloned->m_model = m_model->clone();
-    } else {
+    } else if (m_request) {
         cloned->m_request = m_request.get_compiled_model().create_infer_request();
     }
 
@@ -66,13 +77,27 @@ T5EncoderModel& T5EncoderModel::reshape(int batch_size, int max_sequence_length)
     input_shape[1] = max_sequence_length;
     std::map<size_t, ov::PartialShape> idx_to_shape{{0, input_shape}};
     m_model->reshape(idx_to_shape);
+    m_is_reshaped = true;
 
     return *this;
 }
 
 T5EncoderModel& T5EncoderModel::compile(const std::string& device, const ov::AnyMap& properties) {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        OPENVINO_ASSERT(!m_request, "Model has been already compiled. Cannot re-compile already compiled model");
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        if (!m_is_reshaped && !m_model_xml.empty()) {
+            m_model.reset();
+        }
+        return *this;
+    }
+
     OPENVINO_ASSERT(m_model, "Model has been already compiled. Cannot re-compile already compiled model");
-    ov::CompiledModel compiled_model = utils::singleton_core().compile_model(m_model, device, *extract_adapters_from_properties(properties));
+    ov::CompiledModel compiled_model =
+        utils::singleton_core().compile_model(m_model, device, *extract_adapters_from_properties(cleaned_properties));
     ov::genai::utils::print_compiled_model_properties(compiled_model, "T5 encoder model");
     m_request = compiled_model.create_infer_request();
     // release the original model
@@ -81,7 +106,34 @@ T5EncoderModel& T5EncoderModel::compile(const std::string& device, const ov::Any
     return *this;
 }
 
+void T5EncoderModel::unload() {
+    if (!m_sequential_loading) {
+        return;
+    }
+    m_request = {};
+}
+
+void T5EncoderModel::reload() {
+    if (!m_sequential_loading || m_request) {
+        return;
+    }
+    OPENVINO_ASSERT(!m_device.empty(), "Cannot reload T5EncoderModel before compile");
+    auto filtered_properties = extract_adapters_from_properties(m_compile_properties);
+    ov::CompiledModel compiled_model;
+    if (!m_is_reshaped && !m_model_xml.empty()) {
+        compiled_model = utils::singleton_core().compile_model(m_model_xml, m_device, *filtered_properties);
+    } else {
+        OPENVINO_ASSERT(m_model, "Cannot reload T5EncoderModel without IR path or model");
+        compiled_model = utils::singleton_core().compile_model(m_model, m_device, *filtered_properties);
+    }
+    ov::genai::utils::print_compiled_model_properties(compiled_model, "T5 encoder model");
+    m_request = compiled_model.create_infer_request();
+}
+
 ov::Tensor T5EncoderModel::infer(const std::string& pos_prompt, const std::string& neg_prompt, bool do_classifier_free_guidance, int max_sequence_length, const ov::AnyMap& tokenization_params) {
+    if (!m_request && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_request, "T5 encoder model must be compiled first. Cannot infer non-compiled model");
 
     const int32_t pad_token_id = m_tokenizer.get_pad_token_id();

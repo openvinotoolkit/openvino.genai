@@ -375,15 +375,28 @@ Qwen3VLForConditionalGeneration::Qwen3VLForConditionalGeneration(const std::file
     : m_config(root_dir / "config.json"),
       m_tokenizer(get_qwen_image21_tokenizer_path(root_dir)),
       m_system_prefix_length(
-          m_tokenizer.encode(SYSTEM_PREFIX, ov::genai::add_special_tokens(false)).input_ids.get_shape()[1]) {
-    m_model = utils::singleton_core().read_model(root_dir / "openvino_model.xml");
+          m_tokenizer.encode(SYSTEM_PREFIX, ov::genai::add_special_tokens(false)).input_ids.get_shape()[1]),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    m_model = utils::singleton_core().read_model(m_model_xml);
 }
 
 Qwen3VLForConditionalGeneration::Qwen3VLForConditionalGeneration(const std::filesystem::path& root_dir,
                                                                  const std::string& device,
                                                                  const ov::AnyMap& properties)
-    : Qwen3VLForConditionalGeneration(root_dir) {
-    compile(device, properties);
+    : m_config(root_dir / "config.json"),
+      m_tokenizer(get_qwen_image21_tokenizer_path(root_dir)),
+      m_system_prefix_length(
+          m_tokenizer.encode(SYSTEM_PREFIX, ov::genai::add_special_tokens(false)).input_ids.get_shape()[1]),
+      m_model_xml(root_dir / "openvino_model.xml") {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        return;
+    }
+    m_model = utils::singleton_core().read_model(m_model_xml);
+    compile(device, cleaned_properties);
 }
 
 Qwen3VLForConditionalGeneration::Qwen3VLForConditionalGeneration(const std::filesystem::path& root_dir,
@@ -393,16 +406,42 @@ Qwen3VLForConditionalGeneration::Qwen3VLForConditionalGeneration(const std::file
       m_vision_config(vision_encoder_path / "config.json"),
       m_tokenizer(get_qwen_image21_tokenizer_path(root_dir)),
       m_system_prefix_length(
-          m_tokenizer.encode(SYSTEM_PREFIX, ov::genai::add_special_tokens(false)).input_ids.get_shape()[1]) {
-    m_vision_model = utils::singleton_core().read_model(vision_encoder_path / "openvino_model.xml");
-    m_i2i_model = utils::singleton_core().read_model(text_encoder_i2i_path / "openvino_model.xml");
+          m_tokenizer.encode(SYSTEM_PREFIX, ov::genai::add_special_tokens(false)).input_ids.get_shape()[1]),
+      m_vision_model_xml(vision_encoder_path / "openvino_model.xml"),
+      m_i2i_model_xml(text_encoder_i2i_path / "openvino_model.xml") {
+    m_vision_model = utils::singleton_core().read_model(m_vision_model_xml);
+    m_i2i_model = utils::singleton_core().read_model(m_i2i_model_xml);
+}
+
+Qwen3VLForConditionalGeneration::Qwen3VLForConditionalGeneration(const std::filesystem::path& root_dir,
+                                                                 const std::filesystem::path& vision_encoder_path,
+                                                                 const std::filesystem::path& text_encoder_i2i_path,
+                                                                 const std::string& device,
+                                                                 const ov::AnyMap& properties)
+    : m_config(root_dir / "config.json"),
+      m_vision_config(vision_encoder_path / "config.json"),
+      m_tokenizer(get_qwen_image21_tokenizer_path(root_dir)),
+      m_system_prefix_length(
+          m_tokenizer.encode(SYSTEM_PREFIX, ov::genai::add_special_tokens(false)).input_ids.get_shape()[1]),
+      m_vision_model_xml(vision_encoder_path / "openvino_model.xml"),
+      m_i2i_model_xml(text_encoder_i2i_path / "openvino_model.xml") {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        return;
+    }
+    m_vision_model = utils::singleton_core().read_model(m_vision_model_xml);
+    m_i2i_model = utils::singleton_core().read_model(m_i2i_model_xml);
+    compile(device, cleaned_properties);
 }
 
 Qwen3VLForConditionalGeneration::Qwen3VLForConditionalGeneration(const Qwen3VLForConditionalGeneration&) = default;
 
 bool Qwen3VLForConditionalGeneration::has_vision_tower() const {
-    return (m_vision_model != nullptr || static_cast<bool>(m_vision_request)) &&
-           (m_i2i_model != nullptr || static_cast<bool>(m_i2i_request));
+    return (m_vision_model != nullptr || static_cast<bool>(m_vision_request) || !m_vision_model_xml.empty()) &&
+           (m_i2i_model != nullptr || static_cast<bool>(m_i2i_request) || !m_i2i_model_xml.empty());
 }
 
 std::shared_ptr<Qwen3VLForConditionalGeneration> Qwen3VLForConditionalGeneration::clone() {
@@ -436,10 +475,29 @@ std::shared_ptr<Qwen3VLForConditionalGeneration> Qwen3VLForConditionalGeneration
 
 Qwen3VLForConditionalGeneration& Qwen3VLForConditionalGeneration::compile(const std::string& device,
                                                                           const ov::AnyMap& properties) {
+    auto [cleaned_properties, sequential] = utils::extract_sequential_model_loading(properties);
+    if (sequential) {
+        OPENVINO_ASSERT(!m_request && !m_vision_request && !m_i2i_request,
+                        "Model has been already compiled. Cannot re-compile already compiled model");
+        m_device = device;
+        m_compile_properties = utils::prepare_sequential_compile_properties(device, cleaned_properties);
+        m_sequential_loading = true;
+        if (!m_model_xml.empty()) {
+            m_model.reset();
+        }
+        if (!m_vision_model_xml.empty()) {
+            m_vision_model.reset();
+        }
+        if (!m_i2i_model_xml.empty()) {
+            m_i2i_model.reset();
+        }
+        return *this;
+    }
+
     OPENVINO_ASSERT(m_model || m_vision_model,
                     "Model has been already compiled. Cannot re-compile already compiled model");
     std::optional<AdapterConfig> adapters;
-    auto filtered_properties = extract_adapters_from_properties(properties, &adapters);
+    auto filtered_properties = extract_adapters_from_properties(cleaned_properties, &adapters);
 
     if (m_model) {
         if (adapters) {
@@ -471,6 +529,63 @@ Qwen3VLForConditionalGeneration& Qwen3VLForConditionalGeneration::compile(const 
     return *this;
 }
 
+void Qwen3VLForConditionalGeneration::unload() {
+    if (!m_sequential_loading) {
+        return;
+    }
+    m_request = {};
+    m_vision_request = {};
+    m_i2i_request = {};
+    m_vision_outputs = VisionOutputs();
+}
+
+void Qwen3VLForConditionalGeneration::reload() {
+    if (!m_sequential_loading) {
+        return;
+    }
+    OPENVINO_ASSERT(!m_device.empty(), "Cannot reload Qwen3VLForConditionalGeneration before compile");
+    std::optional<AdapterConfig> adapters;
+    auto filtered_properties = extract_adapters_from_properties(m_compile_properties, &adapters);
+
+    if (!m_request && (!m_model_xml.empty() || m_model)) {
+        ov::CompiledModel compiled_model;
+        if (adapters) {
+            auto model = m_model ? m_model->clone() : utils::singleton_core().read_model(m_model_xml);
+            adapters->set_tensor_name_prefix(adapters->get_tensor_name_prefix().value_or("text_encoder"));
+            m_adapter_controller = AdapterController(model, *adapters, m_device);
+            compiled_model = utils::singleton_core().compile_model(model, m_device, *filtered_properties);
+        } else if (!m_model_xml.empty()) {
+            compiled_model = utils::singleton_core().compile_model(m_model_xml, m_device, *filtered_properties);
+        } else {
+            compiled_model = utils::singleton_core().compile_model(m_model, m_device, *filtered_properties);
+        }
+        ov::genai::utils::print_compiled_model_properties(compiled_model, "QwenImage 2.1 text encoder model");
+        m_request = compiled_model.create_infer_request();
+        if (m_pending_adapters) {
+            m_adapter_controller.apply(m_request, *m_pending_adapters);
+        }
+    }
+
+    if (!m_vision_request && (!m_vision_model_xml.empty() || m_vision_model)) {
+        ov::CompiledModel compiled_vision =
+            !m_vision_model_xml.empty()
+                ? utils::singleton_core().compile_model(m_vision_model_xml, m_device, *filtered_properties)
+                : utils::singleton_core().compile_model(m_vision_model, m_device, *filtered_properties);
+        ov::genai::utils::print_compiled_model_properties(compiled_vision, "QwenImage 2.1 vision encoder model");
+        m_vision_request = compiled_vision.create_infer_request();
+    }
+
+    if (!m_i2i_request && (!m_i2i_model_xml.empty() || m_i2i_model)) {
+        ov::CompiledModel compiled_i2i =
+            !m_i2i_model_xml.empty()
+                ? utils::singleton_core().compile_model(m_i2i_model_xml, m_device, *filtered_properties)
+                : utils::singleton_core().compile_model(m_i2i_model, m_device, *filtered_properties);
+        ov::genai::utils::print_compiled_model_properties(compiled_i2i,
+                                                          "QwenImage 2.1 image conditioned text encoder model");
+        m_i2i_request = compiled_i2i.create_infer_request();
+    }
+}
+
 ov::Tensor Qwen3VLForConditionalGeneration::drop_system_prefix(const ov::Tensor& hidden_states,
                                                                const size_t prompt_length) const {
     const size_t hidden_size = hidden_states.get_shape()[2];
@@ -482,6 +597,9 @@ ov::Tensor Qwen3VLForConditionalGeneration::drop_system_prefix(const ov::Tensor&
 }
 
 ov::Tensor Qwen3VLForConditionalGeneration::infer(const std::string& prompt, const int max_sequence_length) {
+    if (!m_request && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_request, "QwenImage 2.1 text encoder model must be compiled first. Cannot infer non-compiled model");
     OPENVINO_ASSERT(max_sequence_length > 0, "'max_sequence_length' must be positive, got ", max_sequence_length);
 
@@ -580,6 +698,9 @@ ov::Tensor Qwen3VLForConditionalGeneration::infer(const std::string& prompt,
                                                   const std::vector<ov::Tensor>& condition_images,
                                                   const int max_sequence_length,
                                                   const bool run_vision_tower) {
+    if ((!m_i2i_request || !m_vision_request) && m_sequential_loading) {
+        reload();
+    }
     OPENVINO_ASSERT(m_i2i_request && m_vision_request,
                     "QwenImage 2.1 vision tower must be compiled first. Cannot infer non-compiled model");
     OPENVINO_ASSERT(max_sequence_length > 0, "'max_sequence_length' must be positive, got ", max_sequence_length);
@@ -695,6 +816,12 @@ ov::Tensor Qwen3VLForConditionalGeneration::get_image_pad_mask() const {
 }
 
 void Qwen3VLForConditionalGeneration::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    if (m_sequential_loading) {
+        m_pending_adapters = adapters;
+        if (!m_request) {
+            return;
+        }
+    }
     OPENVINO_ASSERT(m_request, "Text encoder model must be compiled first");
     if (adapters) {
         m_adapter_controller.apply(m_request, *adapters);

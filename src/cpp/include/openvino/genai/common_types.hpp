@@ -26,5 +26,17 @@ using ModelsMap = std::map<std::string, std::pair<std::string, ov::Tensor>>;
  */
 static constexpr ov::Property<std::filesystem::path> blob_path{"blob_path"};
 
+/**
+ * @brief Enables sequential phase-based model loading and unloading for multi-network pipelines
+ * (e.g. Diffusion and Video generation pipelines).
+ *
+ * When enabled, heavy sub-models (text encoders and denoising transformers) are compiled lazily on demand
+ * and unloaded immediately after their phase finishes instead of staying resident simultaneously, reducing
+ * peak device and host memory usage. Setting `ov::cache_dir` is strongly recommended so reloads import directly
+ * from cached blobs. On supported Intel GPUs with `ov::cache_dir` enabled, `GPU_ENABLE_ZERO_COPY_CACHE_LOAD`
+ * is automatically enabled unless explicitly set by the user. Default is false.
+ */
+static constexpr ov::Property<bool> sequential_model_loading{"sequential_model_loading"};
+
 }  // namespace genai
 }  // namespace ov

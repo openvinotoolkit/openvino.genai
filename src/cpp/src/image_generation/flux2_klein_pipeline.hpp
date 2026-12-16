@@ -175,6 +175,8 @@ public:
         set_scheduler(Scheduler::from_config(root_dir / "scheduler/scheduler_config.json"));
 
         auto updated_properties = update_adapters_in_properties(properties, &Flux2KleinPipeline::derived_adapters);
+        auto [vae_properties, sequential] = utils::extract_sequential_model_loading(*updated_properties);
+        m_sequential_model_loading = sequential;
 
         const std::string text_encoder = data["text_encoder"][1].get<std::string>();
         if (text_encoder == "Qwen3ForCausalLM") {
@@ -186,9 +188,12 @@ public:
         const std::string vae = data["vae"][1].get<std::string>();
         if (vae == "AutoencoderKLFlux2" || vae == "AutoencoderKL") {
             if (m_pipeline_type == PipelineType::TEXT_2_IMAGE) {
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, *updated_properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, vae_properties);
             } else if (m_pipeline_type == PipelineType::IMAGE_2_IMAGE) {
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder", root_dir / "vae_decoder", device, *updated_properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder",
+                                                        root_dir / "vae_decoder",
+                                                        device,
+                                                        vae_properties);
             } else {
                 OPENVINO_ASSERT(false, "Unsupported pipeline type for Flux2KleinPipeline");
             }
@@ -234,6 +239,7 @@ public:
         m_bn_mean = pipe.m_bn_mean;
         m_bn_std = pipe.m_bn_std;
         m_is_distilled = pipe.m_is_distilled;
+        m_sequential_model_loading = pipe.m_sequential_model_loading;
         initialize_generation_config("Flux2KleinPipeline");
     }
 
@@ -259,26 +265,24 @@ public:
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
         auto updated_properties = update_adapters_in_properties(properties, &Flux2KleinPipeline::derived_adapters);
+        auto [cleaned_base_props, sequential] = utils::extract_sequential_model_loading(*updated_properties);
+        m_sequential_model_loading = sequential;
 
         const ov::AnyMap& base_props = *updated_properties;
-        std::optional<ov::AnyMap> npu_props;
 
-        const auto get_compile_props = [&](const std::string& device) -> const ov::AnyMap& {
+        const auto get_compile_props = [&](const std::string& device, const ov::AnyMap& src_props) -> ov::AnyMap {
             if (device != "NPU") {
-                return base_props;
+                return src_props;
             }
 
-            if (!npu_props.has_value()) {
-                npu_props = base_props;
-                flux2_apply_npuw_defaults(*npu_props);
-            }
-
-            return *npu_props;
+            ov::AnyMap props = src_props;
+            flux2_apply_npuw_defaults(props);
+            return props;
         };
 
-        m_text_encoder->compile(text_encode_device, get_compile_props(text_encode_device));
-        m_vae->compile(vae_device, get_compile_props(vae_device));
-        m_transformer->compile(denoise_device, get_compile_props(denoise_device));
+        m_text_encoder->compile(text_encode_device, get_compile_props(text_encode_device, base_props));
+        m_vae->compile(vae_device, get_compile_props(vae_device, cleaned_base_props));
+        m_transformer->compile(denoise_device, get_compile_props(denoise_device, base_props));
     }
 
     std::shared_ptr<DiffusionPipeline> clone() override {
@@ -296,6 +300,7 @@ public:
         pipeline->m_bn_mean = m_bn_mean;
         pipeline->m_bn_std = m_bn_std;
         pipeline->m_is_distilled = m_is_distilled;
+        pipeline->m_sequential_model_loading = m_sequential_model_loading;
         pipeline->set_scheduler(Scheduler::from_config(m_root_dir / "scheduler/scheduler_config.json"));
         pipeline->set_generation_config(m_generation_config);
         return pipeline;
@@ -496,7 +501,13 @@ public:
             callback_ptr->start();
         }
 
-        compute_hidden_states(positive_prompt, m_custom_generation_config);
+        if (m_sequential_model_loading) {
+            m_transformer->unload();
+        }
+        {
+            utils::ScopedModelLoad te_guard(*m_text_encoder, m_sequential_model_loading);
+            compute_hidden_states(positive_prompt, m_custom_generation_config);
+        }
 
         // Compute image_seq_len for timestep scheduling
         const size_t latent_height = m_custom_generation_config.height / vae_scale_factor / 2;
@@ -518,81 +529,89 @@ public:
         std::tie(latents, std::ignore, std::ignore, std::ignore) = prepare_latents(initial_image, m_custom_generation_config);
 
         // Set latent IDs (and image IDs if img2img)
-        set_latent_and_image_ids(m_custom_generation_config);
+        {
+            utils::ScopedModelLoad transformer_guard(*m_transformer, m_sequential_model_loading);
+            set_latent_and_image_ids(m_custom_generation_config);
 
-        // Denoising loop
-        ov::Tensor timestep(ov::element::f32, {m_custom_generation_config.num_images_per_prompt});
-        float* timestep_data = timestep.data<float>();
+            // Denoising loop
+            ov::Tensor timestep(ov::element::f32, {m_custom_generation_config.num_images_per_prompt});
+            float* timestep_data = timestep.data<float>();
 
-        for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
-            auto step_start = std::chrono::steady_clock::now();
+            for (size_t inference_step = 0; inference_step < timesteps.size(); ++inference_step) {
+                auto step_start = std::chrono::steady_clock::now();
 
-            // timestep / 1000 as per diffusers
-            for (size_t i = 0; i < m_custom_generation_config.num_images_per_prompt; ++i) {
-                timestep_data[i] = timesteps[inference_step] / 1000.0f;
-            }
-
-            // For img2img: concatenate latents with reference image latents along sequence dim
-            ov::Tensor transformer_input = latents;
-            if (m_ref_image_latents) {
-                transformer_input = concat_along_seq_dim(latents, m_ref_image_latents);
-            }
-
-            auto infer_start = std::chrono::steady_clock::now();
-            ov::Tensor noise_pred_tensor = m_transformer->infer(transformer_input, timestep);
-            auto infer_duration = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start);
-            m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(MicroSeconds(infer_duration));
-
-            // Trim output to latent sequence length (discard reference tokens if any)
-            noise_pred_tensor = trim_to_latent_seq_len(noise_pred_tensor, latents);
-
-            // Classifier-free guidance: run transformer with negative prompt and combine
-            if (do_classifier_free_guidance(m_custom_generation_config)) {
-                // Copy positive prediction before negative inference overwrites the output buffer
-                ov::Tensor pos_noise_pred(noise_pred_tensor.get_element_type(), noise_pred_tensor.get_shape());
-                noise_pred_tensor.copy_to(pos_noise_pred);
-
-                m_transformer->set_hidden_states("encoder_hidden_states", m_negative_prompt_embeds);
-                m_transformer->set_hidden_states("txt_ids", m_negative_text_ids);
-
-                auto neg_infer_start = std::chrono::steady_clock::now();
-                ov::Tensor neg_noise_pred = m_transformer->infer(transformer_input, timestep);
-                auto neg_infer_duration = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - neg_infer_start);
-                m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(MicroSeconds(neg_infer_duration));
-
-                neg_noise_pred = trim_to_latent_seq_len(neg_noise_pred, latents);
-
-                // noise_pred = neg_noise_pred + guidance_scale * (noise_pred - neg_noise_pred)
-                const float guidance_scale = m_custom_generation_config.guidance_scale;
-                float* pred_data = pos_noise_pred.data<float>();
-                const float* neg_data = neg_noise_pred.data<float>();
-                for (size_t i = 0; i < pos_noise_pred.get_size(); ++i) {
-                    pred_data[i] = neg_data[i] + guidance_scale * (pred_data[i] - neg_data[i]);
+                // timestep / 1000 as per diffusers
+                for (size_t i = 0; i < m_custom_generation_config.num_images_per_prompt; ++i) {
+                    timestep_data[i] = timesteps[inference_step] / 1000.0f;
                 }
-                noise_pred_tensor = pos_noise_pred;
 
-                // Restore positive prompt embeddings for the next step
-                m_transformer->set_hidden_states("encoder_hidden_states", m_positive_prompt_embeds);
-                m_transformer->set_hidden_states("txt_ids", m_positive_text_ids);
-            }
+                // For img2img: concatenate latents with reference image latents along sequence dim
+                ov::Tensor transformer_input = latents;
+                if (m_ref_image_latents) {
+                    transformer_input = concat_along_seq_dim(latents, m_ref_image_latents);
+                }
 
-            auto scheduler_step_result = m_scheduler->step(noise_pred_tensor, latents, inference_step, m_custom_generation_config.generator);
-            latents = scheduler_step_result["latent"];
+                auto infer_start = std::chrono::steady_clock::now();
+                ov::Tensor noise_pred_tensor = m_transformer->infer(transformer_input, timestep);
+                auto infer_duration =
+                    ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - infer_start);
+                m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(MicroSeconds(infer_duration));
 
-            if (callback_ptr && callback_ptr->has_callback() && callback_ptr->write(inference_step, timesteps.size(), latents) == CallbackStatus::STOP) {
-                callback_ptr->end();
+                // Trim output to latent sequence length (discard reference tokens if any)
+                noise_pred_tensor = trim_to_latent_seq_len(noise_pred_tensor, latents);
+
+                // Classifier-free guidance: run transformer with negative prompt and combine
+                if (do_classifier_free_guidance(m_custom_generation_config)) {
+                    // Copy positive prediction before negative inference overwrites the output buffer
+                    ov::Tensor pos_noise_pred(noise_pred_tensor.get_element_type(), noise_pred_tensor.get_shape());
+                    noise_pred_tensor.copy_to(pos_noise_pred);
+
+                    m_transformer->set_hidden_states("encoder_hidden_states", m_negative_prompt_embeds);
+                    m_transformer->set_hidden_states("txt_ids", m_negative_text_ids);
+
+                    auto neg_infer_start = std::chrono::steady_clock::now();
+                    ov::Tensor neg_noise_pred = m_transformer->infer(transformer_input, timestep);
+                    auto neg_infer_duration =
+                        ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - neg_infer_start);
+                    m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(
+                        MicroSeconds(neg_infer_duration));
+
+                    neg_noise_pred = trim_to_latent_seq_len(neg_noise_pred, latents);
+
+                    // noise_pred = neg_noise_pred + guidance_scale * (noise_pred - neg_noise_pred)
+                    const float guidance_scale = m_custom_generation_config.guidance_scale;
+                    float* pred_data = pos_noise_pred.data<float>();
+                    const float* neg_data = neg_noise_pred.data<float>();
+                    for (size_t i = 0; i < pos_noise_pred.get_size(); ++i) {
+                        pred_data[i] = neg_data[i] + guidance_scale * (pred_data[i] - neg_data[i]);
+                    }
+                    noise_pred_tensor = pos_noise_pred;
+
+                    // Restore positive prompt embeddings for the next step
+                    m_transformer->set_hidden_states("encoder_hidden_states", m_positive_prompt_embeds);
+                    m_transformer->set_hidden_states("txt_ids", m_positive_text_ids);
+                }
+
+                auto scheduler_step_result =
+                    m_scheduler->step(noise_pred_tensor, latents, inference_step, m_custom_generation_config.generator);
+                latents = scheduler_step_result["latent"];
+
+                if (callback_ptr && callback_ptr->has_callback() &&
+                    callback_ptr->write(inference_step, timesteps.size(), latents) == CallbackStatus::STOP) {
+                    callback_ptr->end();
+                    auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
+                    m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
+
+                    auto image = ov::Tensor(ov::element::u8, {});
+                    m_perf_metrics.generate_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::steady_clock::now() - gen_start)
+                                                           .count();
+                    return image;
+                }
+
                 auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
                 m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
-
-                auto image = ov::Tensor(ov::element::u8, {});
-                m_perf_metrics.generate_duration =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start)
-                        .count();
-                return image;
             }
-
-            auto step_ms = ov::genai::PerfMetrics::get_microsec(std::chrono::steady_clock::now() - step_start);
-            m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(step_ms));
         }
 
         if (callback_ptr != nullptr) {
@@ -912,6 +931,7 @@ private:
     ov::Tensor m_negative_text_ids;
 
     // Model configuration
+    bool m_sequential_model_loading = false;
     bool m_is_distilled = false;
 
     // Batch norm parameters for VAE latent normalization

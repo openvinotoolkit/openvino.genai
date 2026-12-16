@@ -71,6 +71,10 @@ public:
 
     void set_adapters(const std::optional<AdapterConfig>& adapters);
 
+    void unload();
+
+    void reload();
+
     const Config& get_config() const;
 
 private:
@@ -79,6 +83,12 @@ private:
     ov::InferRequest m_request;
     std::shared_ptr<ov::Model> m_model;
     Tokenizer m_tokenizer;
+    std::filesystem::path m_model_xml;
+    std::string m_device;
+    ov::AnyMap m_compile_properties;
+    bool m_sequential_loading = false;
+    bool m_is_reshaped = false;
+    std::optional<AdapterConfig> m_pending_adapters;
 };
 
 }  // namespace genai
