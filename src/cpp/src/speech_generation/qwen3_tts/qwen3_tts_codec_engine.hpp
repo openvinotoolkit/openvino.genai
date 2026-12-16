@@ -261,9 +261,7 @@ private:
     // Pre-allocated reusable tensors for infer_predictor_embedding (avoid repeated allocations)
     ov::Tensor m_pred_emb_ids;  // token ids input, reused across calls
     ov::Tensor m_pred_emb_step;  // generation_steps input, reused across calls
-    ov::InferRequest m_speech_tokenizer_decoder;  // one-shot decoder; not compiled when the stateful one is
-    bool m_decoder_static = false;  // true when reshaped to a fixed DECODER_WINDOW_LEN window (NPU/GPU)
-    std::shared_ptr<qwen3_tts::StatefulDecoder> m_stateful_decoder;  // null: the model has none
+    std::shared_ptr<qwen3_tts::StatefulDecoder> m_stateful_decoder;
     std::mutex m_perf_mutex;
     ov::InferRequest m_qwen3_mel_preprocess;
     ov::InferRequest m_speaker_encoder;
