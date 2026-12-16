@@ -116,6 +116,14 @@ EncodedImage VisionEncoderBagel::encode(const ov::Tensor& image, const ov::AnyMa
     OPENVINO_ASSERT(patch > 0, "BAGEL: the ViT patch size must be positive");
     const double max_pixels = static_cast<double>(config.max_pixels);
 
+    const auto& image_shape = image.get_shape();
+    OPENVINO_ASSERT(image.get_element_type() == ov::element::u8 && image_shape.size() == 4 && image_shape[0] == 1 &&
+                        image_shape[1] > 0 && image_shape[2] > 0 && image_shape[3] == 3,
+                    "BAGEL expects a non-empty u8 RGB image with [1, H, W, 3] layout, got ",
+                    image.get_element_type(),
+                    " ",
+                    image_shape);
+
     clip_image_u8 src = tensor_to_clip_image_u8(image);
     auto [resized_h, resized_w] = bagel_resize_output_size(src.ny,
                                                            src.nx,

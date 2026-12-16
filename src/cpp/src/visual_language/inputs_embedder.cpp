@@ -53,6 +53,13 @@ void throw_if_video_not_implemented(const std::vector<VideoType>& videos) {
 
 namespace ov::genai {
 
+void reject_paged_attention_for_bagel(const std::filesystem::path& models_dir) {
+    const auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json");
+    OPENVINO_ASSERT(vlm_config.model_type != VLMModelType::BAGEL,
+                    "BAGEL does not support the PagedAttention backend: with several images the second and later "
+                    "images would get causal attention. Use ATTENTION_BACKEND=\"SDPA\".");
+}
+
 std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedder::IInputsEmbedder::get_position_ids(const size_t inputs_embeds_size, const size_t history_size) {
     ov::Tensor position_ids = ov::Tensor{ov::element::i64, { 1, inputs_embeds_size }};
     std::iota(position_ids.data<int64_t>(), position_ids.data<int64_t>() + position_ids.get_size(), history_size);

@@ -4,6 +4,7 @@
 #include "bagel/pipeline.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -120,14 +121,21 @@ clip_image_u8 to_clip_image(const ov::Tensor& image) {
     return {w, h, {dense.data<uint8_t>(), dense.data<uint8_t>() + dense.get_size()}};
 }
 
-// [3, H, W] f32 in [-1, 1]
-ov::Tensor to_normalized_tensor(const clip_image_u8& img) {
+// BagelImageProcessor image_mean / image_std; both ViT and VAE inputs use them
+struct ImageNormalization {
+    std::array<float, 3> mean{0.5f, 0.5f, 0.5f};
+    std::array<float, 3> stddev{0.5f, 0.5f, 0.5f};
+};
+
+// [3, H, W] f32, (pixel / 255 - mean) / std per channel
+ov::Tensor to_normalized_tensor(const clip_image_u8& img, const ImageNormalization& normalization) {
     ov::Tensor out(ov::element::f32, {3, static_cast<size_t>(img.ny), static_cast<size_t>(img.nx)});
     float* o = out.data<float>();
     const size_t plane = static_cast<size_t>(img.ny) * img.nx;
     for (size_t i = 0; i < plane; ++i) {
         for (size_t c = 0; c < 3; ++c) {
-            o[c * plane + i] = (static_cast<float>(img.buf[i * 3 + c]) / 255.0f - 0.5f) / 0.5f;
+            o[c * plane + i] =
+                (static_cast<float>(img.buf[i * 3 + c]) / 255.0f - normalization.mean[c]) / normalization.stddev[c];
         }
     }
     return out;
@@ -296,6 +304,7 @@ struct BagelConfig {
     // BagelImageProcessor defaults; an optimum-intel export stores its own
     ImageTransform vit_transform{980, 224, 14, 14.0 * 14 * 9 * 1024};
     ImageTransform vae_transform{1024, 512, 16, 14.0 * 14 * 9 * 1024};
+    ImageNormalization normalization;
 };
 
 // preprocessor_config.json, or the image_processor entry of processor_config.json
@@ -319,6 +328,20 @@ void read_image_processor(const std::filesystem::path& models_dir, BagelConfig& 
                        cfg.value("vae_min_size", c.vae_transform.min_size),
                        cfg.value("vae_stride", c.vae_transform.stride),
                        max_pixels};
+    for (const auto& [key, values] :
+         {std::pair{"image_mean", &c.normalization.mean}, std::pair{"image_std", &c.normalization.stddev}}) {
+        if (!cfg.contains(key)) {
+            continue;
+        }
+        const auto parsed = cfg.at(key).get<std::vector<float>>();
+        OPENVINO_ASSERT(parsed.size() == 3, "BAGEL: image processor ", key, " must have 3 values, got ", parsed.size());
+        std::copy(parsed.begin(), parsed.end(), values->begin());
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        OPENVINO_ASSERT(std::isfinite(c.normalization.mean[i]) && std::isfinite(c.normalization.stddev[i]) &&
+                            c.normalization.stddev[i] > 0.0f,
+                        "BAGEL: image processor image_mean must be finite and image_std finite and positive");
+    }
 }
 
 // Image generation parameters are checked before any model call
@@ -477,6 +500,7 @@ public:
         m_eoi = cfg.eoi;
         m_vit_transform = cfg.vit_transform;
         m_vae_transform = cfg.vae_transform;
+        m_normalization = cfg.normalization;
 
         auto& core = utils::singleton_core();
         auto properties_ = properties;
@@ -546,6 +570,7 @@ public:
           m_npu_variants(other.m_npu_variants),
           m_vit_transform(other.m_vit_transform),
           m_vae_transform(other.m_vae_transform),
+          m_normalization(other.m_normalization),
           m_soi_emb(other.m_soi_emb),
           m_eoi_emb(other.m_eoi_emb),
           m_hidden(other.m_hidden),
@@ -1045,7 +1070,7 @@ private:
 
     // ViT patches and their position ids
     std::pair<ov::Tensor, ov::Tensor> vit_inputs(const clip_image_u8& image) const {
-        const auto img = to_normalized_tensor(m_vit_transform.resize(image));
+        const auto img = to_normalized_tensor(m_vit_transform.resize(image), m_normalization);
         const size_t h = img.get_shape()[1], w = img.get_shape()[2];
         const size_t gh = h / m_vit_patch, gw = w / m_vit_patch;
         return {patchify(img.data<const float>(), 3, h, w, m_vit_patch, gh, gw),
@@ -1107,8 +1132,8 @@ private:
     }
 
     // [1, 3, H, W] f32 in [-1, 1]
-    static ov::Tensor vae_input(const clip_image_u8& vae_image) {
-        const auto img = to_normalized_tensor(vae_image);
+    ov::Tensor vae_input(const clip_image_u8& vae_image) const {
+        const auto img = to_normalized_tensor(vae_image, m_normalization);
         const auto& s = img.get_shape();
         ov::Tensor out(ov::element::f32, {1, s[0], s[1], s[2]});
         std::memcpy(out.data(), img.data(), img.get_byte_size());
@@ -1120,8 +1145,8 @@ private:
                                                                    size_t img_w) const {
         const auto& ls = latent.get_shape();
         const size_t h = img_h / m_latent_downsample, w = img_w / m_latent_downsample;
-        OPENVINO_ASSERT(latent.get_element_type() == ov::element::f32 && ls.size() == 4 && ls[1] == m_latent_channel &&
-                            ls[2] >= h * m_latent_patch && ls[3] >= w * m_latent_patch,
+        OPENVINO_ASSERT(latent.get_element_type() == ov::element::f32 && ls.size() == 4 && ls[0] == 1 &&
+                            ls[1] == m_latent_channel && ls[2] >= h * m_latent_patch && ls[3] >= w * m_latent_patch,
                         "BAGEL: the VAE latent must be an f32 tensor of shape [1, ",
                         m_latent_channel,
                         ", >= ",
@@ -1347,6 +1372,7 @@ private:
     std::set<std::string> m_compiled;
     bagel::npu::VariantNames m_npu_variants;
     ImageTransform m_vit_transform{}, m_vae_transform{};
+    ImageNormalization m_normalization{};
     Context m_ctx;
     ov::Tensor m_soi_emb, m_eoi_emb;
 

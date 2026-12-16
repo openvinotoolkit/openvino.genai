@@ -639,6 +639,58 @@ def test_rejects_explicit_paged_attention(bagel_ov_path):
         ov_genai.VLMPipeline(bagel_ov_path, "CPU", ATTENTION_BACKEND="PA", **F32)
 
 
+def test_rejects_paged_attention_in_continuous_batching(bagel_ov_path):
+    # ContinuousBatchingPipeline builds the inputs embedder itself, without going through VLMPipeline
+    with pytest.raises(RuntimeError, match="PagedAttention"):
+        ov_genai.ContinuousBatchingPipeline(bagel_ov_path, ov_genai.SchedulerConfig(), "CPU")
+
+
+@pytest.mark.parametrize("shape", [(1, 48, 64, 1), (1, 48, 64, 4), (1, 0, 64, 3)])
+def test_vlm_rejects_images_that_are_not_rgb(bagel_ov_path, shape):
+    pipeline = ov_genai.VLMPipeline(bagel_ov_path, "CPU", **F32)
+    with pytest.raises(RuntimeError, match="BAGEL expects"):
+        pipeline.generate(PROMPT, images=[ov.Tensor(np.zeros(shape, np.uint8))], max_new_tokens=2)
+
+
+def edit_with_normalization(model_dir: Path, image2image_image: np.ndarray, **entries) -> np.ndarray:
+    set_image_normalization(model_dir, **entries)
+    pipeline = ov_genai.Image2ImagePipeline(model_dir, "CPU", **F32)
+    return pipeline.generate(
+        EDIT_PROMPT, ov.Tensor(image2image_image[None]), num_inference_steps=NUM_STEPS, rng_seed=3
+    ).data
+
+
+def test_image_generation_applies_image_mean_and_std(bagel_ov_path, tmp_path, image):
+    expected = edit_with_normalization(shutil.copytree(bagel_ov_path, tmp_path / "default"), image)
+    # the BagelImageProcessor defaults are 0.5 / 0.5, also when the entries are omitted
+    omitted = shutil.copytree(bagel_ov_path, tmp_path / "omitted")
+    np.testing.assert_array_equal(edit_with_normalization(omitted, image, image_mean=None, image_std=None), expected)
+    explicit_defaults = shutil.copytree(bagel_ov_path, tmp_path / "explicit_defaults")
+    np.testing.assert_array_equal(
+        edit_with_normalization(explicit_defaults, image, image_mean=[0.5] * 3, image_std=[0.5] * 3), expected
+    )
+    # explicit values reach both the ViT and the VAE inputs
+    custom = shutil.copytree(bagel_ov_path, tmp_path / "custom")
+    assert not np.array_equal(
+        edit_with_normalization(custom, image, image_mean=[0.0, 0.0, 0.0], image_std=[1.0, 1.0, 1.0]), expected
+    )
+
+
+@pytest.mark.parametrize(
+    "entries, match",
+    [
+        ({"image_mean": [0.5, 0.5]}, "image_mean must have 3 values"),
+        ({"image_std": [0.5, 0.5, 0.5, 0.5]}, "image_std must have 3 values"),
+        ({"image_std": [0.5, 0.0, 0.5]}, "image_std finite and positive"),
+    ],
+)
+def test_rejects_invalid_image_normalization(bagel_ov_path, tmp_path, entries, match):
+    model_dir = shutil.copytree(bagel_ov_path, tmp_path / "model")
+    set_image_normalization(model_dir, **entries)
+    with pytest.raises(RuntimeError, match=match):
+        ov_genai.Image2ImagePipeline(model_dir, "CPU", **F32)
+
+
 def test_rejects_oversized_vit_grid(bagel_ov_path, tmp_path, image):
     model_dir = tmp_path / "model"
     shutil.copytree(bagel_ov_path, model_dir)
@@ -691,6 +743,33 @@ def test_rejects_incompatible_model_outputs(bagel_ov_path, tmp_path, image, mode
             ov_genai.Image2ImagePipeline(model_dir, "CPU", **F32).generate(
                 EDIT_PROMPT, ov.Tensor(image[None]), num_inference_steps=NUM_STEPS
             )
+
+
+@pytest.mark.parametrize("keep", [0, 2])
+def test_rejects_vae_encoder_output_with_wrong_batch(bagel_ov_path, tmp_path, image, keep):
+    """The latent of one image is read as a full [1, C, H, W] tensor: an empty batch has no data, and a larger
+    one would be silently truncated."""
+    model_file = "openvino_vae_encoder_model.xml"
+    target = tmp_path / "wrong_batch"
+    shutil.copytree(bagel_ov_path, target, ignore=shutil.ignore_patterns(model_file, Path(model_file).stem + ".bin"))
+    model = ov.Core().read_model(bagel_ov_path / model_file)
+    outputs = []
+    for result in model.get_results():
+        source = result.input_value(0)
+        names = result.output(0).get_names()
+        source.get_tensor().set_names(set())
+        if keep == 0:
+            source = ov.opset13.slice(source, [0], [0], [1], [0]).output(0)
+        else:
+            source = ov.opset13.concat([source, source], 0).output(0)
+        source.get_tensor().set_names(names)
+        outputs.append(source)
+    ov.save_model(
+        ov.Model(outputs, model.get_parameters(), model.get_name()), target / model_file, compress_to_fp16=False
+    )
+    pipeline = ov_genai.Image2ImagePipeline(target, "CPU", **F32)
+    with pytest.raises(RuntimeError, match="VAE latent must be an f32 tensor"):
+        pipeline.generate(EDIT_PROMPT, ov.Tensor(image[None]), num_inference_steps=NUM_STEPS)
 
 
 def test_callback(text2image):

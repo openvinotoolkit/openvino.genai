@@ -1353,13 +1353,6 @@ bool requires_sdpa(const std::filesystem::path& models_dir) {
     return vlm_config.model_type == VLMModelType::LFM3_OMNI || vlm_config.model_type == VLMModelType::BAGEL;
 }
 
-void reject_paged_attention_for_bagel(const std::filesystem::path& models_dir) {
-    const auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json");
-    OPENVINO_ASSERT(vlm_config.model_type != VLMModelType::BAGEL,
-                    "BAGEL does not support the PagedAttention backend: with several images the second and later "
-                    "images would get causal attention. Use ATTENTION_BACKEND=\"SDPA\".");
-}
-
 VLMPipeline::VLMPipeline(
     const std::filesystem::path& models_dir,
     const std::string& device,
