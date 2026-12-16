@@ -2085,6 +2085,7 @@ public:
                                                         SequenceGroup::CPtr seq_group,
                                                         size_t num_tokens,
                                                         size_t prompt_size = 0) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         std::map<size_t, std::list<size_t>> copy_blocks_map;
         const size_t scheduled_context_len = seq_group->get_context_len() + num_tokens;
         if (m_fixed_blocks_per_sequence > 0) {
