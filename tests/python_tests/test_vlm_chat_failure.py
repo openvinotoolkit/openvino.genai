@@ -41,9 +41,9 @@ def pipe(request: pytest.FixtureRequest) -> VLMPipeline:
     return VLMPipeline(_get_ov_model(request.param), "CPU", ATTENTION_BACKEND="SDPA")
 
 
-@pytest.fixture(scope="module")
-def pa_pipe() -> VLMPipeline:
-    return VLMPipeline(_get_ov_model(MINICPMV47_MODEL_ID), "CPU", ATTENTION_BACKEND="PA")
+@pytest.fixture(scope="module", params=[MINICPMV47_MODEL_ID])
+def pa_pipe(request: pytest.FixtureRequest) -> VLMPipeline:
+    return VLMPipeline(_get_ov_model(request.param), "CPU", ATTENTION_BACKEND="PA")
 
 
 @pytest.fixture(scope="module")
