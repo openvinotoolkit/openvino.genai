@@ -627,7 +627,9 @@ def test_chat_scenario_several_chats_in_series_linear_cache(
 
 
 @pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
-def test_input_types_switching(ov_pipe: ov_genai.LLMPipeline) -> None:
+@pytest.mark.parametrize("pipeline_type", [PipelineType.STATEFUL, PipelineType.PAGED_ATTENTION])
+def test_input_types_switching(llm_model: OVConvertedModelSchema, pipeline_type: PipelineType) -> None:
+    ov_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type=pipeline_type)
     generation_config_kwargs, _ = CHAT_INPUTS[0]
     chat_config = ov_genai.GenerationConfig(**generation_config_kwargs)
     raw_config = ov_genai.GenerationConfig(**generation_config_kwargs)
