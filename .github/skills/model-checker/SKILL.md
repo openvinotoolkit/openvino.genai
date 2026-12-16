@@ -78,6 +78,10 @@ When a previous run already passed some steps (e.g. export succeeded but inferen
 
 Do **not** use skip flags on the first run. Only use them when retrying after a targeted fix.
 
+### Omni (any-to-any) models
+
+Do not use `.github/skills/model-checker/scripts/check_model.py` for omni models (text, image, audio or video in; text plus speech out). With `--task image-text-to-text` it runs visual-text only, gates at `WWB_SIMILARITY_THRESHOLD` (0.95, above the published omni references, #4015) and has no speech step. Its `TASK_MAPPING` has no `any-to-any` entry, and neither optimum nor optimum-intel defines an `any-to-any` export task. Check these models with [omni.md](omni.md): WWB `--model-type visual-text` and `--model-type speech-generation`, then llm_bench with an explicit `--model-type` (#4015, #4077, #4112). Do not edit `check_model.py` to add the task.
+
 ### Step 2: Interpret Results
 
 The script logs progress for each step and exits with code 0 (pass) or non-zero (fail).
@@ -115,3 +119,4 @@ Results format:
 
 - **NEVER** invoke `optimum-cli`, `wwb`, or `llm_bench` directly. Always go through `check_model.py`.
 - **NEVER** modify `model_id` — pass it exactly as provided by the user.
+- **Exception:** the manual commands in [omni.md](omni.md) are the only allowed direct `optimum-cli`, `wwb`, and `llm_bench` calls, because `check_model.py` has no speech step and no `any-to-any` task.
