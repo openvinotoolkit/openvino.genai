@@ -1971,3 +1971,34 @@ TEST(TestBlockManager, PrefixCacheEvictsSupersededLinearAttentionCheckpointsOfLe
     block_manager.free_sequence(get_sequence_id(request_c));
     block_manager.free_sequence(get_sequence_id(request_d));
 }
+
+TEST(TestBlockManager, PrefixCacheRestoredPrefixCountsAsReleasedWhenItsRequestFinishes) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/4, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const std::vector<int64_t> prompt_a = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::vector<int64_t> prompt_b = {10, 11, 12, 13, 14, 15, 16, 17};
+
+    const auto request_a = compute_prompt(block_manager, prompt_a, 0);
+    block_manager.free_sequence(get_sequence_id(request_a));
+    const auto request_b = compute_prompt(block_manager, prompt_b, 1);
+    block_manager.free_sequence(get_sequence_id(request_b));
+
+    // A request restores A's blocks and finishes without changing them, so they enter the cache again after B's.
+    // The extra token keeps the restored blocks from covering the whole prompt.
+    std::vector<int64_t> extended_prompt_a = prompt_a;
+    extended_prompt_a.push_back(8);
+    auto consumer = create_sequence_group(extended_prompt_a, 2);
+    auto prepared_restore =
+        block_manager.prepare_prefix_restore(consumer, block_manager.get_prefix_restore_plan(consumer));
+    ASSERT_TRUE(prepared_restore.has_value());
+    prepared_restore->apply();
+    prepared_restore.reset();
+    ASSERT_EQ(block_manager.get_block_table(get_sequence_id(consumer), 0).size(), 2);
+    block_manager.free_sequence(get_sequence_id(consumer));
+
+    const auto request_c = compute_prompt(block_manager, {20, 21, 22, 23}, 3);
+
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_a, 4), prompt_a.size());
+    EXPECT_EQ(get_restorable_tokens(block_manager, prompt_b, 5), 4);
+
+    block_manager.free_sequence(get_sequence_id(request_c));
+}
