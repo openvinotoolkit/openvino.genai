@@ -982,6 +982,10 @@ public:
         return m_tokenizer;
     }
 
+    void set_greedy_no_repeat_ngram(bool enabled) override {
+        m_sampler.set_greedy_no_repeat_ngram(enabled);
+    }
+
     void set_chat_template(const std::string& new_template) override {
         OPENVINO_ASSERT(!m_is_chat_conversation, "Chat template cannot be changed once start_chat() is called. Please, finish current chat via finish_chat()");
         m_tokenizer.set_chat_template(new_template);
@@ -1303,6 +1307,7 @@ VLMPipeline::VLMPipeline(
     auto start_time = std::chrono::steady_clock::now();
 
     auto [properties, attention_backend] = utils::extract_attention_backend(user_properties);
+    const bool greedy_no_repeat_ngram = utils::pop_or_default(properties, GREEDY_NO_REPEAT_NGRAM_PROPERTY, false);
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
     utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
@@ -1339,6 +1344,7 @@ VLMPipeline::VLMPipeline(
         }
 
     }
+    m_pimpl->set_greedy_no_repeat_ngram(greedy_no_repeat_ngram);
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());
     auto stop_time = std::chrono::steady_clock::now();

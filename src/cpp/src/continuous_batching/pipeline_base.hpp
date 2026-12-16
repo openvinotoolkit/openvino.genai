@@ -109,6 +109,14 @@ public:
     virtual std::optional<AdapterConfig> get_pipeline_adapters() const;
 
     /**
+     * Internal: makes greedy and multinomial decoding apply no_repeat_ngram_size, which otherwise only beam search
+     * does. For LTX-2.5's prompt enhancer; only the plain continuous batching pipeline supports it.
+     */
+    virtual void set_greedy_no_repeat_ngram(bool enabled) {
+        OPENVINO_ASSERT(!enabled, "Greedy no_repeat_ngram_size is not supported by this pipeline");
+    }
+
+    /**
      * Adds requests to awaiting queue using encoded inputs.
      * @note LoRA adapters are only supported in MODE_STATIC or MODE_FUSE modes.
      *       MODE_DYNAMIC, MODE_AUTO and MODE_STATIC_RANK are not supported in the add_request() + step() flow.

@@ -16,6 +16,10 @@
 namespace ov {
 namespace genai {
 
+/// Internal VLMPipeline property: greedy and multinomial decoding apply no_repeat_ngram_size, as diffusers' LTX-2.5
+/// prompt enhancer does. Off by default, where only beam search applies it.
+inline constexpr char GREEDY_NO_REPEAT_NGRAM_PROPERTY[] = "greedy_no_repeat_ngram";
+
 /**
  * @brief Internal Omni-aware base for `VLMPipeline` implementations.
  */
@@ -97,6 +101,10 @@ public:
     float get_load_time() const {
         return m_load_time_ms;
     }
+
+    /// @brief Internal: makes greedy and multinomial decoding apply no_repeat_ngram_size, which otherwise only beam
+    /// search does. For LTX-2.5's prompt enhancer.
+    virtual void set_greedy_no_repeat_ngram(bool enabled) = 0;
 };
 
 }  // namespace genai

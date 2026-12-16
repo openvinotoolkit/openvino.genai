@@ -1341,6 +1341,29 @@ void Sampler::_sample_next_tokens(SequenceGroup::Ptr sequence_group,
             }
 
             auto logit_vector = _get_logit_vector(sequence_group_logits, running_sequence_id, 0);
+            // apply n-gram, as beam search does, when the sampler enables it for greedy and multinomial decoding:
+            // ban the tokens that would repeat an n-gram of the prompt and the generated tokens (Hugging Face's
+            // NoRepeatNGramLogitsProcessor). The logit processor masks them after its log-probability snapshot of the
+            // raw logits. Skipped by an EAGLE draft, whose logits index its own vocabulary.
+            const size_t ngram_size = sampling_params.no_repeat_ngram_size;
+            if (m_greedy_no_repeat_ngram && !d2t && ngram_size != 0 &&
+                ngram_size != std::numeric_limits<size_t>::max()) {
+                const std::vector<int64_t>& generated_ids = running_sequence->get_generated_ids();
+                std::vector<int64_t> full_text{sequence_group->get_prompt_ids()};
+                full_text.insert(full_text.end(),
+                                 generated_ids.begin(),
+                                 generated_ids.begin() + ptrdiff_t(generated_len));
+                if (full_text.size() >= ngram_size) {
+                    auto tail_start = full_text.end() - ptrdiff_t(ngram_size) + 1;
+                    std::vector<int64_t> banned_tokens = kmp_search(full_text, {tail_start, full_text.end()});
+                    // Drops the ids outside the vocabulary, e.g. the negative image placeholders of a VLM prompt
+                    const auto vocab_size = static_cast<int64_t>(logit_vector.m_size);
+                    std::erase_if(banned_tokens, [vocab_size](int64_t token) {
+                        return token < 0 || token >= vocab_size;
+                    });
+                    logit_processor.ban_next_tokens(banned_tokens);
+                }
+            }
             logit_processor.update_generated_len(generated_len);
             logit_processor.apply(logit_vector);
             std::optional<SamplingDistribution> distribution;
@@ -1884,7 +1907,8 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
             LogitProcessor lp(sampling_params,
                               sequence_group->get_prompt_ids(),
                               structured_output_controller,
-                              m_suppressed_token_ids);
+                              m_suppressed_token_ids,
+                              m_greedy_no_repeat_ngram);
             m_request_contexts.emplace(
                 std::piecewise_construct,
                 std::forward_as_tuple(request_id),
@@ -2013,7 +2037,7 @@ void Sampler::create_logit_processor(uint64_t request_id, const GenerationConfig
     if (m_tokenizer.m_pimpl != nullptr) {
         structured_output_controller = m_tokenizer.m_pimpl->get_structured_output_controller();
     }
-    LogitProcessor lp(sampling_params, prompt, structured_output_controller, m_suppressed_token_ids);
+    LogitProcessor lp(sampling_params, prompt, structured_output_controller, m_suppressed_token_ids, m_greedy_no_repeat_ngram);
     m_request_contexts.emplace(
         std::piecewise_construct,
         std::forward_as_tuple(request_id),

@@ -231,6 +231,8 @@ class Sampler {
 
     Tokenizer m_tokenizer;
     std::set<int64_t> m_suppressed_token_ids;
+    // Whether greedy and multinomial decoding apply no_repeat_ngram_size, which otherwise only beam search does
+    bool m_greedy_no_repeat_ngram = false;
 
     ThreadPool m_thread_pool;
     std::shared_ptr<ov::op::v0::Constant> m_d2t_mapping;  // vocab index offset from draft to target token space (EAGLE)
@@ -268,6 +270,11 @@ public:
     // Token ids that are never sampled, whatever the generation config says.
     void set_suppressed_token_ids(const std::set<int64_t>& token_ids) {
         m_suppressed_token_ids = token_ids;
+    }
+
+    // Internal: LTX-2.5's prompt enhancer, which follows diffusers' greedy decoding without repeated n-grams
+    void set_greedy_no_repeat_ngram(bool enabled) {
+        m_greedy_no_repeat_ngram = enabled;
     }
 
     void clear_request_info(uint64_t request_id);
