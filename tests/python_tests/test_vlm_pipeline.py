@@ -3980,20 +3980,19 @@ def test_qwen3_omni_audio_rejected_on_audio_token_id_mismatch(tmp_path: Path) ->
         pipe.generate("Describe", audios=[audio], generation_config=GenerationConfig(max_new_tokens=1))
 
 
-@pytest.fixture(scope="module")
-def gemma3_chat_pipeline():
-    return VLMPipeline(
-        _get_ov_model("optimum-intel-internal-testing/tiny-random-gemma3"), "CPU", ATTENTION_BACKEND="SDPA"
-    )
-
-
+@pytest.mark.parametrize(
+    "ov_pipe_model",
+    [(MODEL_GEMMA, "SDPA")],
+    ids=lambda p: f"{p[0]}/{p[1]}",
+    indirect=["ov_pipe_model"],
+)
 @pytest.mark.parametrize("interrupt_with", ["history", "string"])
 @pytest.mark.parametrize("cancel_replay", [False, True])
 @pytest.mark.transformers_lower_v5(
     reason="CVS-186059: Gemma3 export fails with an eltwise shape mismatch with Transformers 5.0"
 )
-def test_vlm_sdpa_history_replay_after_interruption(gemma3_chat_pipeline, interrupt_with, cancel_replay):
-    pipeline = gemma3_chat_pipeline
+def test_vlm_sdpa_history_replay_after_interruption(ov_pipe_model: VlmModelInfo, interrupt_with, cancel_replay):
+    pipeline = ov_pipe_model.pipeline
     image = openvino.Tensor(np.random.default_rng(0).integers(0, 256, (1, 48, 64, 3), dtype=np.uint8))
     config = GenerationConfig(max_new_tokens=16 if cancel_replay else 2, do_sample=False, ignore_eos=True)
     history = ChatHistory([{"role": "user", "content": "Describe the image."}])
@@ -4024,7 +4023,7 @@ def test_vlm_sdpa_history_replay_after_interruption(gemma3_chat_pipeline, interr
     reason="CVS-186059: Gemma3 export fails with an eltwise shape mismatch with Transformers 5.0"
 )
 def test_gemma3_pa_chat_does_not_duplicate_bos():
-    model_dir = _get_ov_model("optimum-intel-internal-testing/tiny-random-gemma3")
+    model_dir = _get_ov_model(MODEL_GEMMA)
     prompt = "Hello"
     tokenizer = Tokenizer(model_dir)
     templated = tokenizer.apply_chat_template(ChatHistory([{"role": "user", "content": prompt}]), True)
