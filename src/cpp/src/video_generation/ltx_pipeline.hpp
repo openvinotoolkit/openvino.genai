@@ -810,8 +810,8 @@ public:
                  const std::string& vae_device,
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
-        m_t5_text_encoder->compile(text_encode_device, properties);
-        m_vae->compile(vae_device, properties);
+        m_t5_text_encoder->compile(text_encode_device, with_memory_pool_group(text_encode_device, properties));
+        m_vae->compile(vae_device, with_memory_pool_group(vae_device, properties));
         if (m_pipeline_type == VideoPipelineType::IMAGE_2_VIDEO) {
             m_image_resizer = std::make_shared<ImageResizer>(
                 vae_device, ov::element::u8, "NHWC",
@@ -819,7 +819,7 @@ public:
             m_image_processor = std::make_shared<ImageProcessor>(vae_device, true);
         }
 
-        m_transformer->compile(denoise_device, properties);
+        m_transformer->compile(denoise_device, with_memory_pool_group(denoise_device, properties));
         m_vae_device = vae_device;
         m_is_compiled = true;
         m_compiled_batch_size_multiplier = m_reshape_batch_size_multiplier;
