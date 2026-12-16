@@ -8,9 +8,15 @@
 #include "openvino/genai/lora_adapter.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
 #include "continuous_batching/cache/hidden_state_cache.hpp"
+#include "continuous_batching/scheduler_trace.hpp"
+#include "continuous_batching/prefix_fetch_worker.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
 namespace ov::genai {
+
+/// Set by ContinuousBatchingPipeline on the properties of a model it read from a model directory itself. A model a
+/// caller handed in may differ from the files next to it, so only a model read here is identified by those files.
+inline constexpr const char* MODEL_READ_FROM_DIRECTORY_PROPERTY = "GENAI_MODEL_READ_FROM_DIRECTORY";
 
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config);
@@ -23,6 +29,8 @@ protected:
     std::unique_ptr<HiddenStateCache> m_hidden_state_cache;
     std::optional<AdapterController> m_adapter_controller;
     std::shared_ptr<Sampler> m_sampler;
+    // Set when the OV_GENAI_SCHEDULER_TRACE environment variable is defined.
+    std::unique_ptr<SchedulerTrace> m_scheduler_trace;
 
     // current requests to process
     std::vector<SequenceGroup::Ptr> m_requests;
@@ -30,6 +38,9 @@ protected:
     std::vector<SequenceGroup::Ptr> m_awaiting_requests;
     // Mutex protecting access to m_awaiting_requests, so add_request and step methods can be called from different threads
     std::mutex m_awaiting_requests_mutex;
+    // Held for a whole step, so a prefix warm-up on another thread cannot allocate or rebind the cache while it runs.
+    // Recursive because a step may restore a prefix itself.
+    std::recursive_mutex m_execution_mutex;
     std::exception_ptr m_failure;
 
     std::map<size_t, CacheEvictionAlgorithm> m_seq_group_id_to_cache_eviction_algo_map;
@@ -57,6 +68,10 @@ protected:
     std::vector<ov::Tensor> m_current_step_rotation_deltas;
 
     std::shared_ptr<ov::genai::CacheRotationCalculator> m_cache_rotation_calculator;
+
+    // With KV cache offload, reads a released request's prefix back from the store before it resumes, off the steps.
+    // Stopped first in the destructor, since its jobs use the members above.
+    std::unique_ptr<PrefixFetchWorker> m_prefix_fetch_worker;
 
 
 #ifdef DEBUG_CACHE_STATE_DUMP
@@ -138,6 +153,9 @@ protected:
     void _throw_if_failed() const;
     void _step();
 
+    /// Fetch worker job: reads the prefix of a released request back from the store, then lets it resume.
+    void _read_resumed_prefix(const SequenceGroup::Ptr& sequence_group, size_t max_processed_tokens) noexcept;
+
     virtual void drop_requests();
 
 public:
@@ -172,12 +190,22 @@ public:
 
     bool has_non_finished_requests() override;
 
+    bool needs_prompt_ids() const override {
+        // Linear-attention message-boundary checkpoints find message boundaries in prompt token ids.
+        return m_scheduler->linear_attention_checkpoints_need_prompt_ids();
+    }
+
     // Removes a request that add_request() queued and no step has pulled yet.
     void discard_awaiting_request(uint64_t request_id);
 
     virtual void generate_candidates_for_prompt_lookup();
 
     virtual bool supports_embedding_prefix_verification() const {
+        return false;
+    }
+
+    /// @return Whether this pipeline runs the main or the draft model of speculative decoding.
+    virtual bool is_speculative_decoding_component() const {
         return false;
     }
 

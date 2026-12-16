@@ -176,6 +176,11 @@ public:
      */
     virtual bool has_non_finished_requests() = 0;
 
+    /// @return Whether requests built from embeddings must also carry their prompt token ids.
+    virtual bool needs_prompt_ids() const {
+        return false;
+    }
+
     /**
      * Performs a single inference step of all running (and pulls awaiting) requests
      */

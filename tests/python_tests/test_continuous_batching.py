@@ -17,6 +17,10 @@ from optimum.intel.utils.import_utils import is_transformers_version
 import openvino as ov
 import openvino.properties.hint as hints
 from openvino_genai import (
+    CacheOffloadConfig,
+    CacheOffloadWritePolicy,
+    CacheRetentionConfig,
+    CacheStorePluginConfig,
     ContinuousBatchingPipeline,
     LLMPipeline,
     GenerationConfig,
@@ -189,6 +193,201 @@ def test_generation_handle_echo_only_publishes_output_and_finished_status(
     assert handle.get_status() == GenerationStatus.FINISHED
     assert len(outputs) == 1
     assert outputs[0].generated_ids
+
+
+def test_cache_offload_config_defaults():
+    config = CacheOffloadConfig()
+
+    assert config.write_policy == CacheOffloadWritePolicy.ON_EVICT
+    assert config.dram_cache_capacity_gb == 0
+    assert config.ssd_cache_capacity_gb == 0
+    assert config.kv_cache_dir == ""
+    assert config.reuse_ssd_cache is True
+    assert config.plugin is None
+
+    plugin = CacheStorePluginConfig()
+    assert plugin.library_path == ""
+    assert plugin.provider_name == ""
+    assert plugin.debug_log_path == ""
+    assert plugin.timeout_ms == 10000
+    assert plugin.properties == {}
+
+    assert SchedulerConfig().cache_offload is None
+
+
+def test_cache_offload_config_keyword_construction_and_assignment(tmp_path: Path):
+    config = CacheOffloadConfig(
+        write_policy=CacheOffloadWritePolicy.WRITE_THROUGH,
+        dram_cache_capacity_gb=2,
+        ssd_cache_capacity_gb=0.5,
+        kv_cache_dir=str(tmp_path),
+        reuse_ssd_cache=False,
+        plugin=CacheStorePluginConfig(
+            library_path="plugin.dll",
+            provider_name="provider",
+            debug_log_path=str(tmp_path / "logs"),
+            timeout_ms=2500,
+            properties={"tier": "ssd"},
+        ),
+    )
+
+    assert config.write_policy == CacheOffloadWritePolicy.WRITE_THROUGH
+    assert config.dram_cache_capacity_gb == 2
+    assert config.ssd_cache_capacity_gb == 0.5
+    assert config.kv_cache_dir == str(tmp_path)
+    assert config.reuse_ssd_cache is False
+    assert config.plugin.library_path == "plugin.dll"
+    assert config.plugin.provider_name == "provider"
+    assert config.plugin.debug_log_path == str(tmp_path / "logs")
+    assert config.plugin.timeout_ms == 2500
+    assert config.plugin.properties == {"tier": "ssd"}
+    config.validate()
+    assert "ssd_cache_capacity_gb: 0.5" in config.to_string()
+    assert "WRITE_THROUGH" in config.to_string()
+
+    scheduler_config = SchedulerConfig()
+    scheduler_config.cache_offload = config
+    assert scheduler_config.cache_offload.ssd_cache_capacity_gb == 0.5
+    assert scheduler_config.cache_offload.plugin.library_path == "plugin.dll"
+
+    scheduler_config.cache_offload = None
+    assert scheduler_config.cache_offload is None
+
+
+def test_cache_offload_members_are_copies_that_are_assigned_back(tmp_path: Path):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.cache_offload = CacheOffloadConfig(ssd_cache_capacity_gb=1, kv_cache_dir=str(tmp_path))
+
+    # The getters return copies, so an assignment through them does not change the config.
+    scheduler_config.cache_offload.ssd_cache_capacity_gb = 8
+    assert scheduler_config.cache_offload.ssd_cache_capacity_gb == 1
+
+    edited = scheduler_config.cache_offload
+    edited.ssd_cache_capacity_gb = 8
+    edited.plugin = CacheStorePluginConfig(library_path="plugin.dll")
+    scheduler_config.cache_offload = edited
+    assert scheduler_config.cache_offload.ssd_cache_capacity_gb == 8
+    assert scheduler_config.cache_offload.plugin.library_path == "plugin.dll"
+
+    scheduler_config.cache_offload.plugin = None
+    assert scheduler_config.cache_offload.plugin is not None
+
+
+def test_cache_offload_member_outlives_the_reset_of_its_parent_member(tmp_path: Path):
+    config = CacheOffloadConfig(
+        ssd_cache_capacity_gb=1, kv_cache_dir=str(tmp_path), plugin=CacheStorePluginConfig(library_path="plugin.dll")
+    )
+    scheduler_config = SchedulerConfig()
+    scheduler_config.cache_offload = config
+
+    plugin = config.plugin
+    offload = scheduler_config.cache_offload
+    config.plugin = None
+    scheduler_config.cache_offload = None
+    assert plugin.library_path == "plugin.dll"
+    assert offload.ssd_cache_capacity_gb == 1
+
+
+@pytest.mark.parametrize(
+    "scheduler_params",
+    [
+        pytest.param(
+            {"enable_prefix_caching": False, "ssd_cache_capacity_gb": 1, "use_dir": True}, id="without_prefix_caching"
+        ),
+        pytest.param(
+            {"enable_prefix_caching": True, "ssd_cache_capacity_gb": 0, "use_dir": False}, id="without_a_tier"
+        ),
+        pytest.param(
+            {"enable_prefix_caching": True, "ssd_cache_capacity_gb": 1, "use_dir": False}, id="without_a_directory"
+        ),
+        pytest.param(
+            {"enable_prefix_caching": True, "ssd_cache_capacity_gb": -1, "use_dir": True}, id="negative_ssd_capacity"
+        ),
+    ],
+)
+def test_cache_offload_rejects_invalid_scheduler_config(
+    model_facebook_opt_125m: OVConvertedModelSchema, scheduler_params: dict, tmp_path: Path
+):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = scheduler_params["enable_prefix_caching"]
+    scheduler_config.cache_offload = CacheOffloadConfig(
+        ssd_cache_capacity_gb=scheduler_params["ssd_cache_capacity_gb"],
+        kv_cache_dir=str(tmp_path) if scheduler_params["use_dir"] else "",
+    )
+
+    with pytest.raises(RuntimeError):
+        ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, scheduler_config, "CPU")
+
+
+def test_cache_offload_with_speculative_decoding_rejects_cache_retention(tmp_path: Path):
+    target_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3").models_path
+    properties = {hints.inference_precision: ov.Type.f32, hints.kv_cache_precision: ov.Type.f32}
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    # The draft keeps its own config without offload: a draft that copies it opens the target's store directory.
+    draft_scheduler_config = SchedulerConfig()
+    draft_scheduler_config.enable_prefix_caching = True
+    scheduler_config.cache_offload = CacheOffloadConfig(ssd_cache_capacity_gb=0.25, kv_cache_dir=str(tmp_path))
+    pipe = ContinuousBatchingPipeline(
+        target_path,
+        scheduler_config,
+        "CPU",
+        {
+            **properties,
+            "draft_model": draft_model(target_path, "CPU", scheduler_config=draft_scheduler_config, **properties),
+        },
+    )
+    config = GenerationConfig(do_sample=False, max_new_tokens=4, num_assistant_tokens=3)
+    assert pipe.generate(["What's OpenVINO?"], [config])[0].m_generation_ids
+
+    config.cache_retention = CacheRetentionConfig(priority=10)
+    with pytest.raises(RuntimeError, match="cache_retention is not supported yet with speculative decoding"):
+        pipe.generate(["What's OpenVINO?"], [config])
+
+
+def test_cache_offload_restores_an_evicted_prefix_with_the_same_output(
+    model_facebook_opt_125m: OVConvertedModelSchema, tmp_path: Path
+):
+    def make_scheduler_config(use_offload: bool) -> SchedulerConfig:
+        scheduler_config = SchedulerConfig()
+        scheduler_config.enable_prefix_caching = True
+        scheduler_config.dynamic_split_fuse = False
+        scheduler_config.max_num_batched_tokens = 512
+        scheduler_config.max_num_seqs = 1
+        # Small enough that the filler request below displaces the first prompt from the device cache.
+        scheduler_config.num_kv_blocks = 8
+        if use_offload:
+            scheduler_config.cache_offload = CacheOffloadConfig(ssd_cache_capacity_gb=0.25, kv_cache_dir=str(tmp_path))
+        return scheduler_config
+
+    prompt = "The quick brown fox jumps over the lazy dog. " * 12
+    filler = "Completely unrelated tokens to evict the cached prefix. " * 18
+    generation_config = GenerationConfig(max_new_tokens=8, do_sample=False, ignore_eos=True)
+
+    def run(pipe: ContinuousBatchingPipeline, request_id: int, text: str):
+        handle = pipe.add_request(request_id, text, generation_config)
+        while pipe.has_non_finished_requests():
+            pipe.step()
+        return handle.read_all()[0].generated_ids, handle.get_perf_metrics().get_num_prefix_cache_hit_tokens()
+
+    reference_pipe = ContinuousBatchingPipeline(
+        model_facebook_opt_125m.models_path, make_scheduler_config(use_offload=False), "CPU"
+    )
+    reference_ids, _ = run(reference_pipe, 0, prompt)
+    del reference_pipe
+
+    pipe = ContinuousBatchingPipeline(
+        model_facebook_opt_125m.models_path, make_scheduler_config(use_offload=True), "CPU"
+    )
+    first_ids, first_hit_tokens = run(pipe, 1, prompt)
+    run(pipe, 2, filler)
+    repeated_ids, repeated_hit_tokens = run(pipe, 3, prompt)
+
+    assert first_hit_tokens == 0
+    assert first_ids == reference_ids
+    assert repeated_ids == reference_ids
+    assert repeated_hit_tokens > 0
+
 
 @pytest.mark.transformers_dependent(
     reason="Cases with group beam search fails with optimum-intel 423b423 and transformers>=5.0, CVS-185790"
@@ -877,6 +1076,149 @@ def test_hybrid_cached_prefix_with_new_input(llm_model: OVConvertedModelSchema):
         result = cached_pipe.generate(input_ids, generation_config)
         assert result.tokens == reference.tokens
         assert len(result.tokens[0]) == 16
+
+
+def _generate_with_shared_prefix(
+    models_path: Path,
+    share_in_flight_prefix: bool,
+    dynamic_split_fuse: bool,
+    prompts: list[ov.Tensor],
+    offload_dir: Path | None = None,
+):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.share_in_flight_prefix = share_in_flight_prefix
+    scheduler_config.dynamic_split_fuse = dynamic_split_fuse
+    scheduler_config.max_num_batched_tokens = 64 if dynamic_split_fuse else 256
+    scheduler_config.num_kv_blocks = 64
+    if offload_dir is not None:
+        scheduler_config.cache_offload = CacheOffloadConfig(ssd_cache_capacity_gb=0.25, kv_cache_dir=str(offload_dir))
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    generation_config = GenerationConfig(max_new_tokens=8, ignore_eos=True, do_sample=False)
+    return pipe.generate(prompts, [generation_config] * len(prompts))
+
+
+@pytest.mark.parametrize("cache_offload", [False, True], ids=["no_offload", "offload"])
+@pytest.mark.parametrize("dynamic_split_fuse", [True, False])
+def test_share_in_flight_prefix(
+    model_facebook_opt_125m: OVConvertedModelSchema, dynamic_split_fuse: bool, cache_offload: bool, tmp_path: Path
+):
+    tokenizer = model_facebook_opt_125m.hf_tokenizer
+    prefix = tokenizer("You are a support assistant. Answer briefly and list the next steps. " * 20).input_ids[:200]
+    prompts = [
+        ov.Tensor(np.array([prefix + tokenizer(question, add_special_tokens=False).input_ids], dtype=np.int64))
+        for question in (" How do I reset my password?", " Why is my invoice late?", " Can I change my plan?")
+    ]
+
+    reference = _generate_with_shared_prefix(model_facebook_opt_125m.models_path, False, dynamic_split_fuse, prompts)
+    shared = _generate_with_shared_prefix(
+        model_facebook_opt_125m.models_path,
+        True,
+        dynamic_split_fuse,
+        prompts,
+        offload_dir=tmp_path if cache_offload else None,
+    )
+
+    for ref, res in zip(reference, shared):
+        assert res.m_generation_ids == ref.m_generation_ids
+    # All requests are added before the first step, so without sharing every request prefills the prefix.
+    assert [res.perf_metrics.get_num_prefix_cache_hit_tokens() for res in reference] == [0, 0, 0]
+    # With sharing, the first request computes the prefix and the others reuse its full blocks.
+    shared_prefix_tokens = len(prefix) // 32 * 32
+    hits = [res.perf_metrics.get_num_prefix_cache_hit_tokens() for res in shared]
+    assert hits[0] == 0
+    assert all(hit >= shared_prefix_tokens for hit in hits[1:]), hits
+
+
+def test_share_in_flight_prefix_requires_prefix_caching(model_facebook_opt_125m: OVConvertedModelSchema):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.share_in_flight_prefix = True
+    with pytest.raises(RuntimeError, match="share_in_flight_prefix requires enable_prefix_caching"):
+        ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, scheduler_config, "CPU")
+
+
+def _generate_with_late_prefix_reuse(models_path: Path, with_concurrent_requests: bool) -> list[int]:
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.max_num_batched_tokens = 256
+    scheduler_config.num_kv_blocks = 52
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    config = GenerationConfig(max_new_tokens=16, ignore_eos=True, do_sample=False, apply_chat_template=False)
+
+    prefix = "You are the operations assistant of a hosting provider. Follow these rules in every answer. " + "".join(
+        f"Rule {rule}: be concise and factual, never invent account data, prices or dates, "
+        "and list concrete next steps the customer can take. "
+        for rule in range(1, 13)
+    )
+
+    def document(name: str) -> str:
+        return f"\nSummarize the following incident report {name}.\n" + "".join(
+            f"- 2026-11-{10 + line % 18} {name} event {line}: error rate {3 * line % 40} percent "
+            f"on node {7 * line % 64}.\n"
+            for line in range(8)
+        )
+
+    # Handles must stay alive: dropping one stops its request.
+    handles = []
+    if with_concurrent_requests:
+        handles = [
+            pipe.add_request(0, prefix + document("A"), config),
+            pipe.add_request(1, prefix + document("B"), config),
+        ]
+    # Three steps of 256 tokens prefill A and part of B, so B's last block of the shared prefix is allocated
+    # but only partly computed when the late request arrives.
+    late_request_step = 3 if with_concurrent_requests else 0
+    late = None
+    tokens = []
+    step = 0
+    while late is None or pipe.has_non_finished_requests():
+        if step == late_request_step:
+            late = pipe.add_request(2, prefix + "\nWhat should I check first when requests time out?", config)
+        pipe.step()
+        step += 1
+        while late is not None and late.can_read():
+            for output in late.read().values():
+                tokens.extend(output.generated_ids)
+    assert all(handle.get_status() == GenerationStatus.FINISHED for handle in handles)
+    return tokens
+
+
+def test_prefix_caching_restores_only_computed_blocks(model_tinyllama_1_1b_chat: OVConvertedModelSchema):
+    alone = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, False)
+    shared = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, True)
+    # Chunking can flip a near-tie token late in the answer; restoring an uncomputed block breaks the first ones.
+    assert shared[:4] == alone[:4]
+
+
+def _resume_hit_tokens_after_cache_pressure(models_path: Path, retention: CacheRetentionConfig | None) -> int:
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.max_num_batched_tokens = 256
+    # 20 blocks of 32 tokens: two finished 256-token contexts (8 blocks each) plus a 320-token request don't fit.
+    scheduler_config.num_kv_blocks = 20
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    config = GenerationConfig(max_new_tokens=1, ignore_eos=True, do_sample=False)
+    hinted_config = GenerationConfig(max_new_tokens=1, ignore_eos=True, do_sample=False)
+    hinted_config.cache_retention = retention
+
+    def prompt(first_token: int, length: int) -> ov.Tensor:
+        return ov.Tensor(np.array([list(range(first_token, first_token + length))], dtype=np.int64))
+
+    # The agent's context finishes first, so plain LRU would overwrite it before the later context.
+    pipe.generate([prompt(1000, 256)], [hinted_config])
+    pipe.generate([prompt(2000, 256)], [config])
+    pipe.generate([prompt(3000, 320)], [config])
+    resumed = pipe.generate([prompt(1000, 257)], [config])
+    return resumed[0].perf_metrics.get_num_prefix_cache_hit_tokens()
+
+
+def test_cache_retention_keeps_context_under_memory_pressure(model_facebook_opt_125m: OVConvertedModelSchema):
+    models_path = model_facebook_opt_125m.models_path
+    unhinted = _resume_hit_tokens_after_cache_pressure(models_path, None)
+    retained = _resume_hit_tokens_after_cache_pressure(models_path, CacheRetentionConfig(priority=10))
+    # Without a hint, eviction removes the end of the older context and keeps its start.
+    assert 0 < unhinted < 256
+    assert retained == 256
 
 
 def test_dynamic_split_fuse_doesnt_affect_generated_text():

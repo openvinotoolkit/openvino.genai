@@ -82,6 +82,17 @@ struct PipelineMetrics {
     /** High-water mark of the linear-attention pool size, including free blocks. */
     size_t la_peak_pool_blocks = 0;
 
+    /** KV cache offload (SchedulerConfig::cache_offload): KV blocks written to the store since the pipeline started. */
+    size_t offload_kv_blocks_stored = 0;
+    /** KV cache offload: KV blocks read back from the store into device memory. */
+    size_t offload_kv_blocks_loaded = 0;
+    /** KV cache offload: linear-attention states written to the store. */
+    size_t offload_la_blocks_stored = 0;
+    /** KV cache offload: linear-attention states read back from the store. */
+    size_t offload_la_blocks_loaded = 0;
+    /** KV cache offload: KV blocks and linear-attention states not written because the staging buffer was full. */
+    size_t offload_blocks_dropped = 0;
+
     PipelineMetrics() = default;
     ~PipelineMetrics() = default;
 
@@ -94,7 +105,12 @@ struct PipelineMetrics {
           inference_duration{other.inference_duration},
           cache_size_in_bytes{other.cache_size_in_bytes},
           kv_cache_size_in_bytes{cache_size_in_bytes},
-          la_peak_pool_blocks{other.la_peak_pool_blocks} {}
+          la_peak_pool_blocks{other.la_peak_pool_blocks},
+          offload_kv_blocks_stored{other.offload_kv_blocks_stored},
+          offload_kv_blocks_loaded{other.offload_kv_blocks_loaded},
+          offload_la_blocks_stored{other.offload_la_blocks_stored},
+          offload_la_blocks_loaded{other.offload_la_blocks_loaded},
+          offload_blocks_dropped{other.offload_blocks_dropped} {}
 
     PipelineMetrics& operator=(const PipelineMetrics& other) {
         requests = other.requests;
@@ -105,6 +121,11 @@ struct PipelineMetrics {
         inference_duration = other.inference_duration;
         cache_size_in_bytes = other.cache_size_in_bytes;
         la_peak_pool_blocks = other.la_peak_pool_blocks;
+        offload_kv_blocks_stored = other.offload_kv_blocks_stored;
+        offload_kv_blocks_loaded = other.offload_kv_blocks_loaded;
+        offload_la_blocks_stored = other.offload_la_blocks_stored;
+        offload_la_blocks_loaded = other.offload_la_blocks_loaded;
+        offload_blocks_dropped = other.offload_blocks_dropped;
         return *this;
     }
 
@@ -117,7 +138,12 @@ struct PipelineMetrics {
           inference_duration{std::move(other.inference_duration)},
           cache_size_in_bytes{std::move(other.cache_size_in_bytes)},
           kv_cache_size_in_bytes{cache_size_in_bytes},
-          la_peak_pool_blocks{std::move(other.la_peak_pool_blocks)} {}
+          la_peak_pool_blocks{std::move(other.la_peak_pool_blocks)},
+          offload_kv_blocks_stored{other.offload_kv_blocks_stored},
+          offload_kv_blocks_loaded{other.offload_kv_blocks_loaded},
+          offload_la_blocks_stored{other.offload_la_blocks_stored},
+          offload_la_blocks_loaded{other.offload_la_blocks_loaded},
+          offload_blocks_dropped{other.offload_blocks_dropped} {}
 
     PipelineMetrics& operator=(PipelineMetrics&& other) noexcept {
         requests = std::move(other.requests);
@@ -128,6 +154,11 @@ struct PipelineMetrics {
         inference_duration = std::move(other.inference_duration);
         cache_size_in_bytes = std::move(other.cache_size_in_bytes);
         la_peak_pool_blocks = std::move(other.la_peak_pool_blocks);
+        offload_kv_blocks_stored = other.offload_kv_blocks_stored;
+        offload_kv_blocks_loaded = other.offload_kv_blocks_loaded;
+        offload_la_blocks_stored = other.offload_la_blocks_stored;
+        offload_la_blocks_loaded = other.offload_la_blocks_loaded;
+        offload_blocks_dropped = other.offload_blocks_dropped;
         return *this;
     }
 };
