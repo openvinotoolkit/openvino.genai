@@ -100,6 +100,8 @@ from .py_openvino_genai import (
     ASRPerfMetrics,
     ASRPipeline,
     ASRRawPerfMetrics,
+    SpeechTimestamp,
+    VAD,
     WhisperGenerationConfig,
     WhisperPipeline,
     WhisperRawPerfMetrics,

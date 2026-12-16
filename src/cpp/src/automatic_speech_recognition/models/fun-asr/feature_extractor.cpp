@@ -4,7 +4,9 @@
 #include "feature_extractor.hpp"
 
 #include <algorithm>
+#include <span>
 
+#include "audio_processing/lfr.hpp"
 #include "openvino/core/except.hpp"
 
 namespace ov::genai {
@@ -26,16 +28,12 @@ ov::Tensor FunASRFeatureExtractor::extract(const std::vector<float>& audio) cons
 
     const size_t lfr_frame_count = output_frames(audio.size());
     ov::Tensor result(ov::element::f32, {1, lfr_frame_count, mel_bins * lfr_window});
-    float* output = result.data<float>();
-    constexpr size_t left_context = (lfr_window - 1) / 2;
-    for (size_t frame = 0; frame < lfr_frame_count; ++frame) {
-        for (size_t context = 0; context < lfr_window; ++context) {
-            const int64_t source = static_cast<int64_t>(frame * lfr_stride + context) - left_context;
-            const size_t source_frame = static_cast<size_t>(std::clamp<int64_t>(source, 0, frame_count - 1));
-            std::copy_n(fbank.data() + source_frame * mel_bins, mel_bins, output);
-            output += mel_bins;
-        }
-    }
+    audio_processing::lfr::stack({.feature_size = mel_bins, .window = lfr_window, .stride = lfr_stride},
+                                 frame_count,
+                                 fbank,
+                                 0,
+                                 std::span(result.data<float>(), result.get_size()),
+                                 0);
     return result;
 }
 

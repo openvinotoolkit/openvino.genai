@@ -3,7 +3,7 @@
 # Optional `runner` overrides the job's default runner (aks-win-8-cores-16gb-test).
 - name: ASR
   cmd: |-
-    python -m pytest -s -v tests/python_tests/test_asr_pipeline.py -m "not transformers_lower_v5"
+    python -m pytest -s -v tests/python_tests/test_asr_pipeline.py tests/python_tests/test_voice_activity_detector.py -m "not transformers_lower_v5"
   timeout: 120
   components:
     - automatic_speech_recognition
