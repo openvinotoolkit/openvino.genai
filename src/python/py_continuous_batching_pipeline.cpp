@@ -9,6 +9,7 @@
 #include <pybind11/functional.h>
 
 #include "openvino/genai/cache_eviction.hpp"
+#include "openvino/genai/cache_offload.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/sparse_attention.hpp"
 #include "tokenizer/tokenizers_path.hpp"
@@ -21,6 +22,8 @@ namespace pyutils = ov::genai::pybind::utils;
 using ov::genai::AggregationMode;
 using ov::genai::SparseAttentionMode;
 using ov::genai::CacheEvictionConfig;
+using ov::genai::CacheOffloadConfig;
+using ov::genai::CacheOffloadWritePolicy;
 using ov::genai::SparseAttentionConfig;
 using ov::genai::ContinuousBatchingPipeline;
 using ov::genai::GenerationResult;
@@ -104,6 +107,29 @@ auto sparse_attention_config_docstring = R"(
      M time to be calculated, then the importance score calculation would be taking `M / xattention_stride` time as overhead.
     :type xattention_stride: int
 )";
+auto cache_offload_config_docstring = R"(
+    Configuration of the tiered KV / linear attention cache offload. Setting SchedulerConfig.cache_offload enables it.
+
+    Offloaded blocks are rediscovered through the prefix-cache block hash, so offload requires
+    SchedulerConfig.enable_prefix_caching and is currently not supported together with
+    SchedulerConfig.use_cache_eviction, SchedulerConfig.use_sparse_attention, or models whose
+    sparse attention keeps index caches per block (QSA). A model with linear attention layers offloads those too,
+    out of the same budget.
+
+    The property SchedulerConfig.cache_offload returns a copy: assign the edited copy back to change it.
+
+    Parameters:
+    :param write_policy: when blocks are written to the store: ON_EVICT (default) writes the blocks that are about to be
+        overwritten in device memory, WRITE_THROUGH also writes every block right after the forward pass that completed it.
+    :type write_policy: openvino_genai.CacheOffloadWritePolicy
+
+    :param ssd_cache_capacity_gb: upper bound of the SSD tier in GiB (fractions allowed). Must be greater than 0.
+    :type ssd_cache_capacity_gb: float
+
+    :param kv_cache_dir: existing, writable directory of the SSD tier.
+    :type kv_cache_dir: str
+)";
+
 auto scheduler_config_docstring = R"(
     SchedulerConfig to construct ContinuousBatchingPipeline
 
@@ -434,6 +460,27 @@ void init_continuous_batching_pipeline(py::module_& m) {
             .def_readwrite("xattention_stride", &SparseAttentionConfig::xattention_stride)
             .def("to_string", &SparseAttentionConfig::to_string);
 
+    py::enum_<CacheOffloadWritePolicy>(m, "CacheOffloadWritePolicy", "Controls when blocks are written to the offload store.")
+            .value("ON_EVICT", CacheOffloadWritePolicy::ON_EVICT)
+            .value("WRITE_THROUGH", CacheOffloadWritePolicy::WRITE_THROUGH);
+
+    py::class_<CacheOffloadConfig>(m, "CacheOffloadConfig", cache_offload_config_docstring)
+            .def(py::init([](CacheOffloadWritePolicy write_policy, double ssd_cache_capacity_gb,
+                             const std::string& kv_cache_dir) {
+                CacheOffloadConfig config;
+                config.write_policy = write_policy;
+                config.ssd_cache_capacity_gb = ssd_cache_capacity_gb;
+                config.kv_cache_dir = kv_cache_dir;
+                return config; }),
+                 py::arg("write_policy") = CacheOffloadWritePolicy::ON_EVICT,
+                 py::arg("ssd_cache_capacity_gb") = 0.0,
+                 py::arg("kv_cache_dir") = std::string{})
+            .def_readwrite("write_policy", &CacheOffloadConfig::write_policy)
+            .def_readwrite("ssd_cache_capacity_gb", &CacheOffloadConfig::ssd_cache_capacity_gb)
+            .def_readwrite("kv_cache_dir", &CacheOffloadConfig::kv_cache_dir)
+            .def("validate", &CacheOffloadConfig::validate)
+            .def("to_string", &CacheOffloadConfig::to_string);
+
     py::class_<SchedulerConfig>(m, "SchedulerConfig", scheduler_config_docstring)
         .def(py::init<>())
         .def_readwrite("max_num_batched_tokens", &SchedulerConfig::max_num_batched_tokens)
@@ -448,6 +495,13 @@ void init_continuous_batching_pipeline(py::module_& m) {
         .def_readwrite("cache_eviction_config", &SchedulerConfig::cache_eviction_config)
         .def_readwrite("use_sparse_attention", &SchedulerConfig::use_sparse_attention)
         .def_readwrite("sparse_attention_config", &SchedulerConfig::sparse_attention_config)
+        // A copy, not a reference into the optional: a reference would dangle once the member is reset. Edit the
+        // copy and assign it back, `scheduler_config.cache_offload = edited`.
+        .def_property("cache_offload",
+                      [](const SchedulerConfig& self) { return self.cache_offload; },
+                      [](SchedulerConfig& self, const std::optional<CacheOffloadConfig>& cache_offload) {
+                          self.cache_offload = cache_offload;
+                      })
         .def("to_string", &SchedulerConfig::to_string);
 
     py::class_<PipelineMetrics>(m, "PipelineMetrics", pipeline_metrics_docstring)
@@ -506,6 +560,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const py::kwargs& kwargs
             ) -> std::shared_ptr<GenerationHandleImpl> {
                 const auto videos_metadata = pyutils::get_videos_metadata_from_kwargs(kwargs);
+                py::gil_scoped_release rel;
                 return pipe.add_request(
                     request_id,
                     prompt,
@@ -530,6 +585,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const ov::Tensor& input_ids,
                const ov::genai::GenerationConfig& generation_config
             ) -> std::shared_ptr<GenerationHandleImpl> {
+                py::gil_scoped_release rel;
                 return pipe.add_request(request_id, input_ids, generation_config);
             },
             py::arg("request_id"),
@@ -543,6 +599,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const std::string& prompt,
                const ov::genai::GenerationConfig& generation_config
             ) -> std::shared_ptr<GenerationHandleImpl> {
+                py::gil_scoped_release rel;
                 return pipe.add_request(request_id, prompt, generation_config);
             },
             py::arg("request_id"),
@@ -560,6 +617,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const py::kwargs& kwargs
             ) -> std::shared_ptr<GenerationHandleImpl> {
                 const auto videos_metadata = pyutils::get_videos_metadata_from_kwargs(kwargs);
+                py::gil_scoped_release rel;
                 return pipe.add_request(
                     request_id,
                     prompt,
@@ -583,6 +641,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
                const std::vector<ov::Tensor>& images,
                const ov::genai::GenerationConfig& generation_config
             ) -> std::shared_ptr<GenerationHandleImpl> {
+                py::gil_scoped_release rel;
                 return pipe.add_request(request_id, prompt, images, generation_config);
             },
             py::arg("request_id"),
