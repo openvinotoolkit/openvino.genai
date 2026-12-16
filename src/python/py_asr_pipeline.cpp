@@ -12,6 +12,7 @@
 #include "openvino/genai/automatic_speech_recognition/generation_config.hpp"
 #include "openvino/genai/automatic_speech_recognition/perf_metrics.hpp"
 #include "openvino/genai/automatic_speech_recognition/pipeline.hpp"
+#include "openvino/genai/automatic_speech_recognition/voice_activity_detector.hpp"
 #include "py_utils.hpp"
 #include "tokenizer/tokenizers_path.hpp"
 
@@ -23,12 +24,17 @@ using ov::genai::ASRGenerationConfig;
 using ov::genai::ASRPerfMetrics;
 using ov::genai::ASRPipeline;
 using ov::genai::ASRRawPerfMetrics;
+using ov::genai::ASRStreamingConfig;
+using ov::genai::ASRStreamingResult;
+using ov::genai::ASRStreamingSession;
 using ov::genai::AudioInputs;
 using ov::genai::GenerationConfig;
 using ov::genai::PerfMetrics;
+using ov::genai::SpeechTimestamp;
 using ov::genai::StreamerBase;
 using ov::genai::StreamerVariant;
 using ov::genai::Tokenizer;
+using ov::genai::VAD;
 
 namespace pyutils = ov::genai::pybind::utils;
 namespace common_utils = ov::genai::common_bindings::utils;
@@ -86,6 +92,75 @@ auto asr_decoded_result_chunk_docstring = R"(
     :param end_ts   chunk end time in seconds
     :param text     chunk text
     :param token_ids token ids corresponding to the chunk text
+)";
+
+auto asr_streaming_config_docstring = R"(
+    ASRStreamingConfig
+
+    Parameters of an ASRStreamingSession.
+
+    :param chunk_size_sec: Duration of new audio required before read() runs a decode pass, and the unit of the
+                           chunk counts below. Must be > 0.
+    :type chunk_size_sec: float
+
+    :param window_max_chunk_num: Re-decode models: maximum audio window decoded per pass, in chunks.
+                                 0 = unbounded. Must be 0 or greater than both window_rollback_chunk_num and
+                                 warmup_pass_num.
+    :type window_max_chunk_num: int
+
+    :param window_rollback_chunk_num: Re-decode models: chunks of already decoded audio the window is trimmed back
+                                      to when it exceeds window_max_chunk_num.
+    :type window_rollback_chunk_num: int
+
+    :param warmup_pass_num: Re-decode models: the first warmup_pass_num decode passes never commit text; the pass
+                            right after also runs prefix-free. Must be less than window_max_chunk_num when the
+                            latter is nonzero.
+    :type warmup_pass_num: int
+
+    :param context_rollback_token_num: Re-decode models: tokens at the tail of each pass treated as unstable and
+                                       excluded from committed text.
+    :type context_rollback_token_num: int
+)";
+
+auto asr_streaming_result_docstring = R"(
+    Result of one decode pass of an ASRStreamingSession.
+
+    :param language: Detected or forced language.
+    :type language: str
+
+    :param committed_text: All stable text so far. Append-only across results.
+    :type committed_text: str
+
+    :param new_committed_text: Stable text added by this result.
+    :type new_committed_text: str
+
+    :param partial_text: Unstable tail that may change in the next result. Always empty for native streaming models.
+    :type partial_text: str
+
+    :param is_final: True for the last result after end().
+    :type is_final: bool
+
+    :param perf_metrics: Metrics of this decode pass.
+    :type perf_metrics: ASRPerfMetrics
+
+    :param is_segment_end: True when the current speech segment is complete. Without voice activity detection the
+        whole recording is one speech segment, completed by the final result.
+    :type is_segment_end: bool
+
+    :param segment_timestamp: The completed speech segment's interval in seconds on the original input timeline;
+        populated when is_segment_end is True.
+    :type segment_timestamp: SpeechTimestamp | None
+)";
+
+auto asr_streaming_session_docstring = R"(
+    Streaming transcription of one audio stream.
+
+    push() only buffers audio. read() returns the next result and runs the decode pass that produces it on the calling
+    thread. end() closes input; subsequent read() calls drain the remaining audio and the last result has
+    is_final == True. push()/end() may be called from one thread while read() is called from another.
+    The pipeline's concurrency slot is reserved by the first read() that runs a decode pass and released as soon as
+    the last decode pass (after end()) completes. read() raises if the pipeline cannot serve another concurrent
+    session at that point.
 )";
 
 auto asr_generation_config_docstring = R"(
@@ -382,6 +457,73 @@ void init_asr_pipeline(py::module_& m) {
             return res;
         });
 
+    py::class_<ASRStreamingConfig>(m, "ASRStreamingConfig", asr_streaming_config_docstring)
+        .def(py::init<>())
+        .def_readwrite("chunk_size_sec", &ASRStreamingConfig::chunk_size_sec)
+        .def_readwrite("window_max_chunk_num", &ASRStreamingConfig::window_max_chunk_num)
+        .def_readwrite("window_rollback_chunk_num", &ASRStreamingConfig::window_rollback_chunk_num)
+        .def_readwrite("warmup_pass_num", &ASRStreamingConfig::warmup_pass_num)
+        .def_readwrite("context_rollback_token_num", &ASRStreamingConfig::context_rollback_token_num);
+
+    py::class_<SpeechTimestamp>(m,
+                                "SpeechTimestamp",
+                                "Speech interval on the input audio timeline in seconds, [start_ts, end_ts).")
+        .def_readonly("start_ts", &SpeechTimestamp::start_ts)
+        .def_readonly("end_ts", &SpeechTimestamp::end_ts);
+
+    py::class_<ASRStreamingResult>(m, "ASRStreamingResult", asr_streaming_result_docstring)
+        .def(py::init<>())
+        .def_readwrite("language", &ASRStreamingResult::language)
+        .def_readwrite("committed_text", &ASRStreamingResult::committed_text)
+        .def_readwrite("new_committed_text", &ASRStreamingResult::new_committed_text)
+        .def_readwrite("partial_text", &ASRStreamingResult::partial_text)
+        .def_readwrite("is_final", &ASRStreamingResult::is_final)
+        .def_readwrite("perf_metrics", &ASRStreamingResult::perf_metrics)
+        .def_readwrite("is_segment_end", &ASRStreamingResult::is_segment_end)
+        .def_readwrite("segment_timestamp", &ASRStreamingResult::segment_timestamp)
+        .def("__repr__", [](const ASRStreamingResult& result) {
+            return py::str("ASRStreamingResult(language='" + result.language + "', committed_text='" +
+                           result.committed_text + "', new_committed_text='" + result.new_committed_text +
+                           "', partial_text='" + result.partial_text +
+                           "', is_final=" + (result.is_final ? "True" : "False") + ")");
+        });
+
+    py::class_<ASRStreamingSession>(m, "ASRStreamingSession", asr_streaming_session_docstring)
+        .def(py::init([](ASRPipeline& pipeline,
+                         const std::optional<ASRStreamingConfig>& streaming_config,
+                         const std::optional<ASRGenerationConfig>& generation_config) {
+                 return std::make_unique<ASRStreamingSession>(pipeline,
+                                                              streaming_config.value_or(ASRStreamingConfig{}),
+                                                              generation_config);
+             }),
+             py::arg("pipeline"),
+             py::arg("streaming_config") = py::none(),
+             py::arg("generation_config") = py::none())
+        .def("push",
+             [](ASRStreamingSession& session, const std::vector<float>& pcm16k) {
+                 py::gil_scoped_release release;
+                 session.push(pcm16k);
+             },
+             py::arg("pcm16k"),
+             "Append mono 16 kHz float32 audio samples. Never runs inference.")
+        .def("end",
+             [](ASRStreamingSession& session) {
+                 py::gil_scoped_release release;
+                 session.end();
+             },
+             "Close input. read() then drains the remaining audio.")
+        .def("read",
+             [](ASRStreamingSession& session) {
+                 py::gil_scoped_release release;
+                 return session.read();
+             },
+             "Return the next result, or None if no decode pass is due or the final result was already returned. "
+             "Raises if this is the first read() to need a decode pass and the pipeline cannot serve another "
+             "concurrent session right now.")
+        .def("__repr__", [](const ASRStreamingSession&) {
+            return py::str("ASRStreamingSession()");
+        });
+
     py::class_<ASRPipeline>(m, "ASRPipeline", "Automatic speech recognition pipeline")
         .def(
             py::init([](const std::filesystem::path& models_path, const std::string& device, const py::kwargs& kwargs) {
@@ -479,5 +621,77 @@ void init_asr_pipeline(py::module_& m) {
             R"(
             Aligns a transcript to audio and returns word-level timestamps relative to the audio start.
             Returns list[ASRDecodedResultChunk].
+        )");
+
+    py::class_<VAD, std::shared_ptr<VAD>>(m, "VAD", "Standalone voice activity detector for mono 16 kHz audio.")
+        .def(
+            py::init([](const std::filesystem::path& models_path, const std::string& device, const py::kwargs& kwargs) {
+                const ov::AnyMap properties = pyutils::kwargs_to_any_map(kwargs);
+                py::gil_scoped_release rel;
+                return std::make_shared<VAD>(models_path, device, properties);
+            }),
+            py::arg("models_path"),
+            py::arg("device"),
+            R"(
+            VAD class constructor.
+            models_path (os.PathLike): Directory containing an FSMN-VAD model exported by genai-cli: config.json
+            with model_type "fsmn_vad", openvino_model.xml, openvino_model.bin and am.mvn.
+            device (str): Device to run the model on (e.g., CPU).
+
+            Keyword arguments: OpenVINO compile properties. INFERENCE_PRECISION_HINT defaults to f32 unless set.
+            Segmentation options are rejected here; pass them to get_speech_timestamps().
+
+            The caller must supply mono 16 kHz audio; the detector does not resample it.
+
+            Concurrent get_speech_timestamps() calls on the same instance are not supported; use one instance per
+            thread.
+        )")
+        .def(
+            "get_speech_timestamps",
+            [](VAD& detector,
+               const std::vector<float>& audio,
+               const std::optional<size_t>& max_end_silence_time_ms,
+               const std::optional<size_t>& max_single_segment_time_ms,
+               const std::optional<double>& speech_noise_threshold) {
+                ov::AnyMap properties;
+                if (max_end_silence_time_ms.has_value()) {
+                    properties.insert(ov::genai::max_end_silence_time_ms(*max_end_silence_time_ms));
+                }
+                if (max_single_segment_time_ms.has_value()) {
+                    properties.insert(ov::genai::max_single_segment_time_ms(*max_single_segment_time_ms));
+                }
+                if (speech_noise_threshold.has_value()) {
+                    properties.insert(ov::genai::speech_noise_threshold(*speech_noise_threshold));
+                }
+                py::gil_scoped_release rel;
+                return detector.get_speech_timestamps(audio, properties);
+            },
+            py::arg("audio"),
+            py::kw_only(),
+            py::arg("max_end_silence_time_ms") = std::nullopt,
+            py::arg("max_single_segment_time_ms") = std::nullopt,
+            py::arg("speech_noise_threshold") = std::nullopt,
+            R"(
+            Returns list[list[SpeechTimestamp]] with one entry for the input recording.
+            Intervals are sorted, non-overlapping and in seconds, not rounded.
+            The entry is empty when no speech is detected.
+            audio (list[float]): Mono 16 kHz float PCM samples.
+
+            Segmentation follows FunASR FsmnVADStreaming offline segmentation with fixed end-silence detection
+            (dynamic_silence=False), the behavior FunASR AutoModel uses when max_end_silence_time is passed.
+            Omitted options use their defaults.
+            max_end_silence_time_ms (int): Nominal silence duration in milliseconds used to end a speech segment.
+            A rolling 200 ms window determines the speech/silence state. Silence is counted in 10 ms frames after
+            the state switches to silence. Must not exceed 2^63 - 1. Default: 800.
+            max_single_segment_time_ms (int): Nominal maximum speech segment duration in milliseconds. A segment is
+            cut on the first 10 ms frame past the limit, but not before its start is confirmed, so segments can be
+            longer than the limit. Speech after a cut is reported only if it is detected again, so a short tail can
+            be dropped. Must not exceed 2^63 - 1. Default: 60000.
+            speech_noise_threshold (float): Probability margin used to classify each frame. A frame passes the
+            probability test when its speech probability is at least its silence probability plus this margin.
+            Must be finite. Default: 0.6.
+
+            Raises an exception for non-finite audio, invalid segmentation options, invalid model output, or
+            inference failures.
         )");
 }

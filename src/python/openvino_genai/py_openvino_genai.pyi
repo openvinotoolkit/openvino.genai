@@ -5,7 +5,7 @@ from __future__ import annotations
 import collections.abc
 import openvino._pyopenvino
 import typing
-__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ClassificationActivation', 'ClassificationPipeline', 'ClassificationResult', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
+__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'ASRStreamingConfig', 'ASRStreamingResult', 'ASRStreamingSession', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ClassificationActivation', 'ClassificationPipeline', 'ClassificationResult', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'SpeechTimestamp', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VAD', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
 class ASRDecodedResultChunk:
     """
     
@@ -522,6 +522,138 @@ class ASRRawPerfMetrics:
     @property
     def word_level_timestamps_processing_durations(self) -> list[float]:
         ...
+class ASRStreamingConfig:
+    """
+    
+        ASRStreamingConfig
+    
+        Parameters of an ASRStreamingSession.
+    
+        :param chunk_size_sec: Duration of new audio required before read() runs a decode pass, and the unit of the
+                               chunk counts below. Must be > 0.
+        :type chunk_size_sec: float
+    
+        :param window_max_chunk_num: Re-decode models: maximum audio window decoded per pass, in chunks.
+                                     0 = unbounded. Must be 0 or greater than both window_rollback_chunk_num and
+                                     warmup_pass_num.
+        :type window_max_chunk_num: int
+    
+        :param window_rollback_chunk_num: Re-decode models: chunks of already decoded audio the window is trimmed back
+                                          to when it exceeds window_max_chunk_num.
+        :type window_rollback_chunk_num: int
+    
+        :param warmup_pass_num: Re-decode models: the first warmup_pass_num decode passes never commit text; the pass
+                                right after also runs prefix-free. Must be less than window_max_chunk_num when the
+                                latter is nonzero.
+        :type warmup_pass_num: int
+    
+        :param context_rollback_token_num: Re-decode models: tokens at the tail of each pass treated as unstable and
+                                           excluded from committed text.
+        :type context_rollback_token_num: int
+    """
+    def __init__(self) -> None:
+        ...
+    @property
+    def chunk_size_sec(self) -> float:
+        ...
+    @chunk_size_sec.setter
+    def chunk_size_sec(self, arg0: typing.SupportsFloat) -> None:
+        ...
+    @property
+    def context_rollback_token_num(self) -> int:
+        ...
+    @context_rollback_token_num.setter
+    def context_rollback_token_num(self, arg0: typing.SupportsInt) -> None:
+        ...
+    @property
+    def warmup_pass_num(self) -> int:
+        ...
+    @warmup_pass_num.setter
+    def warmup_pass_num(self, arg0: typing.SupportsInt) -> None:
+        ...
+    @property
+    def window_max_chunk_num(self) -> int:
+        ...
+    @window_max_chunk_num.setter
+    def window_max_chunk_num(self, arg0: typing.SupportsInt) -> None:
+        ...
+    @property
+    def window_rollback_chunk_num(self) -> int:
+        ...
+    @window_rollback_chunk_num.setter
+    def window_rollback_chunk_num(self, arg0: typing.SupportsInt) -> None:
+        ...
+class ASRStreamingResult:
+    """
+    
+        Result of one decode pass of an ASRStreamingSession.
+    
+        :param language: Detected or forced language.
+        :type language: str
+    
+        :param committed_text: All stable text so far. Append-only across results.
+        :type committed_text: str
+    
+        :param new_committed_text: Stable text added by this result.
+        :type new_committed_text: str
+    
+        :param partial_text: Unstable tail that may change in the next result. Always empty for native streaming models.
+        :type partial_text: str
+    
+        :param is_final: True for the last result after end().
+        :type is_final: bool
+    
+        :param perf_metrics: Metrics of this decode pass.
+        :type perf_metrics: ASRPerfMetrics
+    
+        :param is_segment_end: True when the current speech segment is complete. Without voice activity detection the
+            whole recording is one speech segment, completed by the final result.
+        :type is_segment_end: bool
+    
+        :param segment_timestamp: The completed speech segment's interval in seconds on the original input timeline;
+            populated when is_segment_end is True.
+        :type segment_timestamp: SpeechTimestamp | None
+    """
+    committed_text: str
+    is_final: bool
+    is_segment_end: bool
+    language: str
+    new_committed_text: str
+    partial_text: str
+    perf_metrics: ASRPerfMetrics
+    segment_timestamp: openvino_genai.py_openvino_genai.SpeechTimestamp | None
+    def __init__(self) -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+class ASRStreamingSession:
+    """
+    
+        Streaming transcription of one audio stream.
+    
+        push() only buffers audio. read() returns the next result and runs the decode pass that produces it on the calling
+        thread. end() closes input; subsequent read() calls drain the remaining audio and the last result has
+        is_final == True. push()/end() may be called from one thread while read() is called from another.
+        The pipeline's concurrency slot is reserved by the first read() that runs a decode pass and released as soon as
+        the last decode pass (after end()) completes. read() raises if the pipeline cannot serve another concurrent
+        session at that point.
+    """
+    def __init__(self, pipeline: ..., streaming_config: openvino_genai.py_openvino_genai.ASRStreamingConfig | None = None, generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None) -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+    def end(self) -> None:
+        """
+        Close input. read() then drains the remaining audio.
+        """
+    def push(self, pcm16k: collections.abc.Sequence[typing.SupportsFloat]) -> None:
+        """
+        Append mono 16 kHz float32 audio samples. Never runs inference.
+        """
+    def read(self) -> openvino_genai.py_openvino_genai.ASRStreamingResult | None:
+        """
+        Return the next result, or None if no decode pass is due or the final result was already returned. Raises if this is the first read() to need a decode pass and the pipeline cannot serve another concurrent session right now.
+        """
 class Adapter:
     """
     Immutable LoRA Adapter that carries the adaptation matrices and serves as unique adapter identifier.
@@ -5301,6 +5433,16 @@ class SpeechOutputMode:
     @property
     def value(self) -> int:
         ...
+class SpeechTimestamp:
+    """
+    Speech interval on the input audio timeline in seconds, [start_ts, end_ts).
+    """
+    @property
+    def end_ts(self) -> float:
+        ...
+    @property
+    def start_ts(self) -> float:
+        ...
 class StopCriteria:
     """
     
@@ -6925,6 +7067,49 @@ class UNet2DConditionModel:
         ...
     def set_hidden_states(self, tensor_name: str, encoder_hidden_states: openvino._pyopenvino.Tensor) -> None:
         ...
+class VAD:
+    """
+    Standalone voice activity detector for mono 16 kHz audio.
+    """
+    def __init__(self, models_path: os.PathLike | str | bytes, device: str, **kwargs) -> None:
+        """
+                    VAD class constructor.
+                    models_path (os.PathLike): Directory containing an FSMN-VAD model exported by genai-cli: config.json
+                    with model_type "fsmn_vad", openvino_model.xml, openvino_model.bin and am.mvn.
+                    device (str): Device to run the model on (e.g., CPU).
+        
+                    Keyword arguments: OpenVINO compile properties. INFERENCE_PRECISION_HINT defaults to f32 unless set.
+                    Segmentation options are rejected here; pass them to get_speech_timestamps().
+        
+                    The caller must supply mono 16 kHz audio; the detector does not resample it.
+        
+                    Concurrent get_speech_timestamps() calls on the same instance are not supported; use one instance per
+                    thread.
+        """
+    def get_speech_timestamps(self, audio: collections.abc.Sequence[typing.SupportsFloat], *, max_end_silence_time_ms: typing.SupportsInt | None = None, max_single_segment_time_ms: typing.SupportsInt | None = None, speech_noise_threshold: typing.SupportsFloat | None = None) -> list[list[SpeechTimestamp]]:
+        """
+                    Returns list[list[SpeechTimestamp]] with one entry for the input recording.
+                    Intervals are sorted, non-overlapping and in seconds, not rounded.
+                    The entry is empty when no speech is detected.
+                    audio (list[float]): Mono 16 kHz float PCM samples.
+        
+                    Segmentation follows FunASR FsmnVADStreaming offline segmentation with fixed end-silence detection
+                    (dynamic_silence=False), the behavior FunASR AutoModel uses when max_end_silence_time is passed.
+                    Omitted options use their defaults.
+                    max_end_silence_time_ms (int): Nominal silence duration in milliseconds used to end a speech segment.
+                    A rolling 200 ms window determines the speech/silence state. Silence is counted in 10 ms frames after
+                    the state switches to silence. Must not exceed 2^63 - 1. Default: 800.
+                    max_single_segment_time_ms (int): Nominal maximum speech segment duration in milliseconds. A segment is
+                    cut on the first 10 ms frame past the limit, but not before its start is confirmed, so segments can be
+                    longer than the limit. Speech after a cut is reported only if it is detected again, so a short tail can
+                    be dropped. Must not exceed 2^63 - 1. Default: 60000.
+                    speech_noise_threshold (float): Probability margin used to classify each frame. A frame passes the
+                    probability test when its speech probability is at least its silence probability plus this margin.
+                    Must be finite. Default: 0.6.
+        
+                    Raises an exception for non-finite audio, invalid segmentation options, invalid model output, or
+                    inference failures.
+        """
 class VLLMParserWrapper(Parser):
     def __init__(self, py_parser: typing.Any) -> None:
         """
