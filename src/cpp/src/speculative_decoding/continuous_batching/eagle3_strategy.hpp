@@ -76,7 +76,10 @@ public:
     GenerationHandle add_request(uint64_t request_id,
                                  const std::string& prompt,
                                  const ov::genai::GenerationConfig& sampling_params) override;
+
+    std::optional<size_t> get_max_request_tokens_for_config(const GenerationConfig& sampling_params) const override;
 protected:
+    Eagle3DecodingImpl() = default;
     void align_request_pair_processed_prefix(uint64_t request_id) override;
     void validate_awaiting_requests(const std::vector<SequenceGroup::Ptr>& main_awaiting_requests,
                                     const std::vector<SequenceGroup::Ptr>& draft_awaiting_requests) const override;
