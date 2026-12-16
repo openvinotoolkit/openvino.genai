@@ -751,6 +751,9 @@ You can improve transcription quality and guide the model's output style by prov
 - `initial_prompt`: initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing window.
 - `hotwords`: hotwords tokens passed as a previous transcription (after `<|startofprev|>` token) to the all processing windows.
 
+Together they can take up to 223 tokens (less than half of the 448 tokens that fit in the Whisper decoder).
+If the context is longer, only its last tokens are used.
+
 Whisper models can use that context to better understand the speech and maintain a consistent writing style.
 However, prompts do not need to be genuine transcripts from prior audio segments.
 Such prompts can be used to steer the model to use particular spellings or styles:

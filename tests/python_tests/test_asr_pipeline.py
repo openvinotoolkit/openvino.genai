@@ -1338,6 +1338,19 @@ def test_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type
     assert "Quilter" not in result.texts[0]
 
 
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+@pytest.mark.parametrize("parameter", ["initial_prompt", "hotwords"])
+@pytest.mark.parametrize("repeats", [20, 40])
+def test_long_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type, parameter, repeats):
+    _, _, _, genai_pipe = read_asr_model(model_descr, pipeline_type=pipeline_type)
+
+    # 17 tokens per sentence: 20 repeats take more than half of the 448 decoder positions, 40 repeats exceed them
+    context = "We met at the office on Monday and talked about the plan for the next quarter. " * repeats
+    result = genai_pipe.generate(sample_from_dataset, **{parameter: context.strip()})
+    assert "Quilter" in result.texts[0]
+
+
 NO_SPEECH_PROB_REFERENCE_CASES = {
     "openai/whisper-tiny": (
         True,

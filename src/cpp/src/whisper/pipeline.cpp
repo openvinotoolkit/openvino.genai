@@ -141,7 +141,8 @@ public:
                         "'return_no_speech_prob' is not currently supported by this Whisper decoder, including the NPU "
                         "integration.");
 
-        auto [context_tokens, tokenization_duration_microseconds] = prepare_context_tokens(config, m_tokenizer);
+        auto [context_tokens, tokenization_duration_microseconds] =
+            prepare_context_tokens(config, m_model_config, m_tokenizer);
 
         auto generate_result = ov::genai::whisper_generate(config,
                                                            m_model_config,

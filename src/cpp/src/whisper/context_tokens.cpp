@@ -3,6 +3,10 @@
 
 #include "context_tokens.hpp"
 
+#include <algorithm>
+
+#include "logger.hpp"
+
 namespace {
 std::pair<std::vector<int64_t>, float> tokenize(std::string&& text,
                                                 const ov::genai::WhisperGenerationConfig& config,
@@ -34,12 +38,35 @@ std::pair<std::vector<int64_t>, float> tokenize(std::string&& text,
 
     return {prompt_tokens, duration};
 }
+
+void keep_last_tokens(std::vector<int64_t>& tokens, size_t max_size) {
+    if (tokens.size() > max_size) {
+        tokens.erase(tokens.begin(), tokens.end() - max_size);
+    }
+}
 }  // namespace
 
 namespace ov {
 namespace genai {
 
+void truncate_context_tokens(WhisperContextTokens& context_tokens, size_t max_target_positions) {
+    // same limit as in openai-whisper, one position is taken by <|startofprev|>
+    const size_t max_context_size = std::max<size_t>(max_target_positions / 2, 1) - 1;
+    const size_t context_size = context_tokens.initial_prompt.size() + context_tokens.hotwords.size();
+    if (context_size <= max_context_size) {
+        return;
+    }
+
+    GENAI_WARN("Whisper 'initial_prompt' and 'hotwords' take %zu tokens, only the last %zu are used.",
+               context_size,
+               max_context_size);
+
+    keep_last_tokens(context_tokens.hotwords, max_context_size);
+    keep_last_tokens(context_tokens.initial_prompt, max_context_size - context_tokens.hotwords.size());
+}
+
 std::pair<WhisperContextTokens, float> prepare_context_tokens(const WhisperGenerationConfig& config,
+                                                              const WhisperConfig& model_config,
                                                               Tokenizer& tokenizer) {
     WhisperContextTokens context_tokens;
     float duration = 0.0f;
@@ -56,6 +83,8 @@ std::pair<WhisperContextTokens, float> prepare_context_tokens(const WhisperGener
         context_tokens.hotwords = std::move(hotwords_tokens);
         duration += hotwords_duration;
     }
+
+    truncate_context_tokens(context_tokens, model_config.max_target_positions);
 
     return {context_tokens, duration};
 }
