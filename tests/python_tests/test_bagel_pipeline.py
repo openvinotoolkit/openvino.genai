@@ -123,6 +123,41 @@ def test_text_matches_optimum(vlm, optimum_model, processor):
     assert genai_text == optimum_text(optimum_model, processor, inputs, max_new_tokens)
 
 
+def set_image_normalization(model_dir: Path, **entries):
+    """Sets or, for None, removes entries of the image processor in the preprocessor and processor configs."""
+    for name, key in (("preprocessor_config.json", None), ("processor_config.json", "image_processor")):
+        path = model_dir / name
+        if not path.exists():
+            continue
+        config = json.loads(path.read_text())
+        target = config[key] if key else config
+        for entry, value in entries.items():
+            if value is None:
+                target.pop(entry, None)
+            else:
+                target[entry] = value
+        path.write_text(json.dumps(config))
+
+
+def vlm_score(model_dir: Path, image: np.ndarray) -> float:
+    pipeline = ov_genai.VLMPipeline(model_dir, "CPU", **F32)
+    return pipeline.generate(PROMPT, images=[ov.Tensor(image[None])], max_new_tokens=4, num_beams=2).scores[0]
+
+
+def test_vlm_applies_bagel_normalization_defaults(bagel_ov_path, tmp_path, image):
+    expected = vlm_score(bagel_ov_path, image)
+    # without image_mean and image_std, the pixels are normalised to [-1, 1] as BagelImageProcessor does
+    omitted = tmp_path / "omitted"
+    shutil.copytree(bagel_ov_path, omitted)
+    set_image_normalization(omitted, image_mean=None, image_std=None)
+    assert vlm_score(omitted, image) == expected
+    # explicit values still win
+    explicit = tmp_path / "explicit"
+    shutil.copytree(bagel_ov_path, explicit)
+    set_image_normalization(explicit, image_mean=[0.0, 0.0, 0.0], image_std=[1.0, 1.0, 1.0])
+    assert vlm_score(explicit, image) != expected
+
+
 def test_multi_image_text_matches_optimum(vlm, optimum_model, processor, images):
     max_new_tokens = 8
     genai_text = vlm.generate(PROMPT, images=tensors(images), max_new_tokens=max_new_tokens).texts[0]

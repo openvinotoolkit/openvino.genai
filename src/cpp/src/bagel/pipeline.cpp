@@ -510,7 +510,12 @@ public:
         }
         // a VLMPipeline export keeps the understanding-only language model next to the denoising transformer
         const bool split = std::filesystem::exists(models_dir / "openvino_transformer_model.xml");
-        m_lm = compile(split ? "transformer_model.xml" : "language_model.xml", device, lm_config, "language_model");
+        // NPUW_BAGEL already leaves the logits out of the variants that do not decode
+        m_lm = compile(split ? "transformer_model.xml" : "language_model.xml",
+                       device,
+                       lm_config,
+                       "language_model",
+                       !m_npu);
         m_text_emb_rank = m_text_emb.get_compiled_model().input().get_partial_shape().size();
         m_vae_enc = compile("vae_encoder_model.xml", device, config);
         m_vae_dec = compile("vae_decoder_model.xml", device, config);
@@ -726,7 +731,8 @@ private:
     ov::InferRequest compile(const std::string& name,
                              const std::string& device,
                              const ov::AnyMap& config,
-                             const std::string& key = {}) {
+                             const std::string& key = {},
+                             bool without_logits = false) {
         const auto model = key.empty() ? name.substr(0, name.find("_model.xml")) : key;
         auto model_config = config;
         for (const auto& [key, value] : m_model_properties[model]) {
@@ -737,9 +743,20 @@ private:
         const auto t0 = Clock::now();
         ov::CompiledModel compiled;
         try {
-            compiled = utils::singleton_core().compile_model((m_models_dir / model_file(m_models_dir, name)).string(),
-                                                             device,
-                                                             model_config);
+            const auto path = (m_models_dir / model_file(m_models_dir, name)).string();
+            if (without_logits) {
+                // No call reads the logits, and they would cost the LM head for every position of each prefill
+                auto model = utils::singleton_core().read_model(path);
+                for (const auto& result : model->get_results()) {
+                    if (result->output(0).get_names().count("logits")) {
+                        model->remove_result(result);
+                        break;
+                    }
+                }
+                compiled = utils::singleton_core().compile_model(model, device, model_config);
+            } else {
+                compiled = utils::singleton_core().compile_model(path, device, model_config);
+            }
         } catch (const ov::Exception& e) {
             OPENVINO_ASSERT(!m_npu || std::string(e.what()).find("NPUW_BAGEL") == std::string::npos,
                             "BAGEL on NPU needs an OpenVINO build whose NPU plugin supports NPUW_BAGEL "
@@ -823,7 +840,6 @@ private:
     }
 
     struct LmOutputs {
-        ov::Tensor logits;
         ov::Tensor v_t;
         KVCache present;
     };
@@ -907,7 +923,6 @@ private:
                       const ov::Tensor& mask,
                       const std::vector<int64_t>& pos,
                       const KVCache& past,
-                      bool need_logits,
                       bool need_kv,
                       const std::string& stage) {
         ov::Tensor ts(ov::element::f32, {1});
@@ -941,20 +956,16 @@ private:
                 out.present.push_back(copy_tensor(m_lm.get_tensor("present." + std::to_string(i) + ".value")));
             }
         }
-        if (need_logits) {
-            out.logits = copy_tensor(m_lm.get_tensor("logits"));
-        }
         out.v_t = copy_tensor(m_lm.get_tensor("v_t"));
         record("lm." + stage + ".outputs", t0);
         return out;
     }
 
     // Understanding-only call on the current context; updates its KV cache
-    ov::Tensor lm(const ov::Tensor& embeds,
-                  const std::vector<int64_t>& pos,
-                  const ov::Tensor& mask,
-                  bool need_logits,
-                  const std::string& stage) {
+    void lm(const ov::Tensor& embeds,
+            const std::vector<int64_t>& pos,
+            const ov::Tensor& mask,
+            const std::string& stage) {
         const auto s = static_cast<int64_t>(embeds.get_shape()[0]);
         auto out = forward(embeds,
                            iota_i64(0, s),
@@ -965,11 +976,9 @@ private:
                            mask,
                            pos,
                            m_ctx.kv,
-                           need_logits,
                            true,
                            stage);
         m_ctx.kv = std::move(out.present);
-        return out.logits;
     }
 
     // Generation call: [soi, N latent tokens, eoi] on top of the given context
@@ -995,7 +1004,6 @@ private:
                        full_mask(s, ctx.len),
                        std::vector<int64_t>(s, ctx.rope),
                        ctx.kv,
-                       false,
                        need_kv,
                        stage);
     }
@@ -1015,7 +1023,6 @@ private:
         lm(embed(ids),
            iota_i64(m_ctx.rope, m_ctx.rope + static_cast<int64_t>(t)),
            causal_mask(t, m_ctx.len),
-           false,
            "text_prefill");
         m_ctx.len += t;
         m_ctx.rope += static_cast<int64_t>(t);
@@ -1061,7 +1068,7 @@ private:
         std::copy_n(m_soi_emb.data<const float>(), m_hidden, d);
         std::copy_n(img_emb.data<const float>(), n * m_hidden, d + m_hidden);
         std::copy_n(m_eoi_emb.data<const float>(), m_hidden, d + (s - 1) * m_hidden);
-        lm(seq, std::vector<int64_t>(s, m_ctx.rope), full_mask(s, m_ctx.len), false, "image_prefill");
+        lm(seq, std::vector<int64_t>(s, m_ctx.rope), full_mask(s, m_ctx.len), "image_prefill");
         m_ctx.len += s;
         m_ctx.rope += 1;
     }

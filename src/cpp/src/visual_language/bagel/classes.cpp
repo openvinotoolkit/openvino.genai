@@ -68,24 +68,19 @@ ov::Tensor bagel_patchify(const float* src, size_t c, size_t h, size_t w, size_t
     return out;
 }
 
-// The image processor of the BagelImageProcessor defaults, as the image pipelines use, for the entries the export does
-// not set
+// The BagelImageProcessor defaults, as the image pipelines use, for the entries the export does not set. The file
+// is picked like VisionEncoder::resolve_processor_configs() does: processor_config.json with an image_processor entry,
+// else preprocessor_config.json.
 void apply_bagel_image_processor_defaults(ProcessorConfig& config, const std::filesystem::path& config_dir) {
-    nlohmann::json parsed;
-    for (const auto& [file, key] :
-         {std::pair{"preprocessor_config.json", ""}, std::pair{"processor_config.json", "image_processor"}}) {
+    const auto read = [&](const char* file) {
         std::ifstream stream(config_dir / file);
-        if (stream.is_open()) {
-            parsed = nlohmann::json::parse(stream, nullptr, false);
-            if (*key && parsed.is_object()) {
-                parsed = parsed.value(key, nlohmann::json::object());
-            }
-            if (parsed.is_object() && !parsed.empty()) {
-                break;
-            }
-        }
-    }
-    const nlohmann::json size = parsed.is_object() ? parsed.value("size", nlohmann::json::object()) : nlohmann::json();
+        return stream.is_open() ? nlohmann::json::parse(stream, nullptr, false) : nlohmann::json();
+    };
+    nlohmann::json parsed = read("processor_config.json");
+    parsed = parsed.is_object() && parsed.contains("image_processor") ? parsed["image_processor"]
+                                                                      : read("preprocessor_config.json");
+    const bool is_object = parsed.is_object();
+    const nlohmann::json size = is_object ? parsed.value("size", nlohmann::json::object()) : nlohmann::json();
     const auto get = [&](const nlohmann::json& source, const char* name, size_t fallback) {
         return source.is_object() && source.contains(name) && source[name].is_number() ? source[name].get<size_t>()
                                                                                        : fallback;
@@ -94,6 +89,13 @@ void apply_bagel_image_processor_defaults(ProcessorConfig& config, const std::fi
     config.size_shortest_edge = get(size, "shortest_edge", 224);
     config.patch_size = get(parsed, "patch_size", 14);
     config.max_pixels = get(parsed, "max_pixels", 14 * 14 * 9 * 1024);
+    // the generic defaults of ProcessorConfig (mean 0, std 1) would feed [0, 1] pixels instead of [-1, 1]
+    if (!(is_object && parsed.contains("image_mean"))) {
+        config.image_mean = {0.5f, 0.5f, 0.5f};
+    }
+    if (!(is_object && parsed.contains("image_std"))) {
+        config.image_std = {0.5f, 0.5f, 0.5f};
+    }
 }
 
 }  // namespace

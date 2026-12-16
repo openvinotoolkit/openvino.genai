@@ -138,14 +138,13 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
             if is_bagel:
                 # BAGEL keeps the size of the input images. Sizes asked for by the caller are an error, the
                 # sizes and negative prompts of the built-in dataset are settings for other models.
-                requested = self.resolution is not None or (
-                    self.test_data
-                    and any(key in generation_kwargs for key in ("width", "height"))
-                )
+                requested = ["--image-size"] if self.resolution is not None else []
+                if self.test_data:
+                    requested += [key for key in ("width", "height", "negative_prompt") if key in generation_kwargs]
                 if requested:
                     raise ValueError(
-                        "BAGEL edits take the size of the input images, --image-size and width/height in the "
-                        "dataset can't be used"
+                        "BAGEL edits take the size of the input images and no negative prompt, these can't be "
+                        f"used: {', '.join(requested)}"
                     )
                 for key in ("width", "height", "negative_prompt"):
                     generation_kwargs.pop(key, None)
