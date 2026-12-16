@@ -135,9 +135,10 @@ def microphone_blocks(duration_sec: float, block_size: int, captured: list):
     stop = threading.Event()
 
     def capture():
-        p = pyaudio.PyAudio()
+        p = None
         stream = None
         try:
+            p = pyaudio.PyAudio()
             stream = p.open(
                 format=pyaudio.paInt16, channels=1, rate=SAMPLE_RATE, input=True, frames_per_buffer=block_size
             )
@@ -154,7 +155,8 @@ def microphone_blocks(duration_sec: float, block_size: int, captured: list):
             if stream is not None:
                 stream.stop_stream()
                 stream.close()
-            p.terminate()
+            if p is not None:
+                p.terminate()
 
     thread = threading.Thread(target=capture, daemon=True)
     thread.start()
