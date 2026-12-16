@@ -468,6 +468,33 @@ size_t get_available_gpu_memory(const std::string& device, size_t num_cache_tens
 std::pair<ov::AnyMap, std::optional<std::filesystem::path>> extract_export_properties(const ov::AnyMap& external_properties);
 
 /**
+ * @brief Extracts and removes `ov::genai::release_memory_between_phases` from the provided property map.
+ */
+std::pair<ov::AnyMap, bool> extract_release_memory_between_phases(const ov::AnyMap& external_properties);
+
+/**
+ * @brief RAII guard that calls `model.release_memory()` on scope exit when enabled.
+ */
+template <typename ModelType>
+class ScopedReleaseMemory {
+public:
+    ScopedReleaseMemory(ModelType& model, bool enabled) : m_model(model), m_enabled(enabled) {}
+
+    ~ScopedReleaseMemory() {
+        if (m_enabled) {
+            m_model.release_memory();
+        }
+    }
+
+    ScopedReleaseMemory(const ScopedReleaseMemory&) = delete;
+    ScopedReleaseMemory& operator=(const ScopedReleaseMemory&) = delete;
+
+private:
+    ModelType& m_model;
+    bool m_enabled;
+};
+
+/**
  * @brief Imports a compiled model from a blob file previously exported using export_model.
  */
 ov::CompiledModel import_model(const std::filesystem::path& blob_path,

@@ -26,5 +26,14 @@ using ModelsMap = std::map<std::string, std::pair<std::string, ov::Tensor>>;
  */
 static constexpr ov::Property<std::filesystem::path> blob_path{"blob_path"};
 
+/**
+ * @brief Enables releasing intermediate activation memory of sub-models between generation phases
+ * in multi-network pipelines (e.g. Diffusion and Video generation pipelines) via
+ * `ov::CompiledModel::release_memory()`.
+ *
+ * Default is false.
+ */
+static constexpr ov::Property<bool> release_memory_between_phases{"release_memory_between_phases"};
+
 }  // namespace genai
 }  // namespace ov

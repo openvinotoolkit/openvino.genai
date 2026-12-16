@@ -115,6 +115,8 @@ public:
 
     void set_adapters(const std::optional<AdapterConfig>& adapters);
 
+    void release_memory();
+
     const Config& get_config() const;
 
     const VisionConfig& get_vision_config() const;

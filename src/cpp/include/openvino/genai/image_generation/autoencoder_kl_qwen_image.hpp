@@ -92,6 +92,8 @@ public:
 
     size_t get_vae_scale_factor() const;
 
+    void release_memory();
+
 private:
     void merge_vae_image_post_processing() const;
     void check_reshape_dimensions(int height, int width) const;

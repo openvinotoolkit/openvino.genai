@@ -36,6 +36,12 @@ public:
         m_request.set_tensor(tensor_name, encoder_hidden_states);
     }
 
+    virtual void release_memory() override {
+        if (m_request) {
+            m_request.get_compiled_model().release_memory();
+        }
+    }
+
     virtual ov::Tensor infer(ov::Tensor latent_model_input, ov::Tensor timestep) override {
         OPENVINO_ASSERT(m_request, "Transformer model must be compiled first. Cannot infer non-compiled model");
 

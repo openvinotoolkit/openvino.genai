@@ -175,10 +175,12 @@ public:
         set_scheduler(Scheduler::from_config(root_dir / "scheduler/scheduler_config.json"));
 
         auto updated_properties = update_adapters_in_properties(properties, &Flux2KleinPipeline::derived_adapters);
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(*updated_properties);
+        m_release_memory_between_phases = release_mem;
 
         const std::string text_encoder = data["text_encoder"][1].get<std::string>();
         if (text_encoder == "Qwen3ForCausalLM") {
-            m_text_encoder = std::make_shared<Qwen3TextEncoder>(root_dir / "text_encoder", device, *updated_properties);
+            m_text_encoder = std::make_shared<Qwen3TextEncoder>(root_dir / "text_encoder", device, cleaned_properties);
         } else {
             OPENVINO_THROW("Unsupported '", text_encoder, "' text encoder type");
         }
@@ -186,9 +188,12 @@ public:
         const std::string vae = data["vae"][1].get<std::string>();
         if (vae == "AutoencoderKLFlux2" || vae == "AutoencoderKL") {
             if (m_pipeline_type == PipelineType::TEXT_2_IMAGE) {
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, *updated_properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, cleaned_properties);
             } else if (m_pipeline_type == PipelineType::IMAGE_2_IMAGE) {
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder", root_dir / "vae_decoder", device, *updated_properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder",
+                                                        root_dir / "vae_decoder",
+                                                        device,
+                                                        cleaned_properties);
             } else {
                 OPENVINO_ASSERT(false, "Unsupported pipeline type for Flux2KleinPipeline");
             }
@@ -198,7 +203,8 @@ public:
 
         const std::string transformer = data["transformer"][1].get<std::string>();
         if (transformer == "Flux2Transformer2DModel") {
-            m_transformer = std::make_shared<Flux2Transformer2DModel>(root_dir / "transformer", device, *updated_properties);
+            m_transformer =
+                std::make_shared<Flux2Transformer2DModel>(root_dir / "transformer", device, cleaned_properties);
         } else {
             OPENVINO_THROW("Unsupported '", transformer, "' Transformer type");
         }
@@ -234,6 +240,7 @@ public:
         m_bn_mean = pipe.m_bn_mean;
         m_bn_std = pipe.m_bn_std;
         m_is_distilled = pipe.m_is_distilled;
+        m_release_memory_between_phases = pipe.m_release_memory_between_phases;
         initialize_generation_config("Flux2KleinPipeline");
     }
 
@@ -259,8 +266,10 @@ public:
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
         auto updated_properties = update_adapters_in_properties(properties, &Flux2KleinPipeline::derived_adapters);
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(*updated_properties);
+        m_release_memory_between_phases = release_mem;
 
-        const ov::AnyMap& base_props = *updated_properties;
+        const ov::AnyMap& base_props = cleaned_properties;
         std::optional<ov::AnyMap> npu_props;
 
         const auto get_compile_props = [&](const std::string& device) -> const ov::AnyMap& {
@@ -296,6 +305,7 @@ public:
         pipeline->m_bn_mean = m_bn_mean;
         pipeline->m_bn_std = m_bn_std;
         pipeline->m_is_distilled = m_is_distilled;
+        pipeline->m_release_memory_between_phases = m_release_memory_between_phases;
         pipeline->set_scheduler(Scheduler::from_config(m_root_dir / "scheduler/scheduler_config.json"));
         pipeline->set_generation_config(m_generation_config);
         return pipeline;
@@ -496,7 +506,10 @@ public:
             callback_ptr->start();
         }
 
-        compute_hidden_states(positive_prompt, m_custom_generation_config);
+        {
+            utils::ScopedReleaseMemory te_release(*m_text_encoder, m_release_memory_between_phases);
+            compute_hidden_states(positive_prompt, m_custom_generation_config);
+        }
 
         // Compute image_seq_len for timestep scheduling
         const size_t latent_height = m_custom_generation_config.height / vae_scale_factor / 2;
@@ -515,7 +528,11 @@ public:
 
         // Prepare latent variables
         ov::Tensor latents;
-        std::tie(latents, std::ignore, std::ignore, std::ignore) = prepare_latents(initial_image, m_custom_generation_config);
+        {
+            utils::ScopedReleaseMemory vae_enc_release(*m_vae, m_release_memory_between_phases);
+            std::tie(latents, std::ignore, std::ignore, std::ignore) =
+                prepare_latents(initial_image, m_custom_generation_config);
+        }
 
         // Set latent IDs (and image IDs if img2img)
         set_latent_and_image_ids(m_custom_generation_config);
@@ -599,6 +616,10 @@ public:
             callback_ptr->end();
         }
 
+        if (m_release_memory_between_phases) {
+            m_transformer->release_memory();
+        }
+
         // Denormalize with batch norm in sequence form
         apply_bn_denormalize(latents);
 
@@ -613,6 +634,9 @@ public:
         m_perf_metrics.vae_decoder_inference_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - decode_start)
                 .count();
+        if (m_release_memory_between_phases) {
+            m_vae->release_memory();
+        }
         m_perf_metrics.generate_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start).count();
         return image;
@@ -913,6 +937,7 @@ private:
 
     // Model configuration
     bool m_is_distilled = false;
+    bool m_release_memory_between_phases = false;
 
     // Batch norm parameters for VAE latent normalization
     std::vector<float> m_bn_mean;

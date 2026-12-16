@@ -159,9 +159,12 @@ public:
         set_scheduler(Scheduler::from_config(root_dir / "scheduler/scheduler_config.json"));
 
         auto updated_properties = update_adapters_in_properties(properties, &QwenImage21Pipeline::derived_adapters);
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(*updated_properties);
+        m_release_memory_between_phases = release_mem;
 
         m_transformer = std::make_shared<QwenImage21Transformer2DModel>(root_dir / transformer_subfolder(data),
-                                                                       device, *updated_properties);
+                                                                        device,
+                                                                        cleaned_properties);
 
         const std::filesystem::path text_encoder_dir = root_dir / text_encoder_subfolder(data);
         const std::filesystem::path vae_decoder_dir = root_dir / vae_subfolder(data);
@@ -169,13 +172,15 @@ public:
             m_text_encoder = std::make_shared<Qwen3VLForConditionalGeneration>(text_encoder_dir,
                                                                               root_dir / VISION_ENCODER_SUBFOLDER,
                                                                               root_dir / TEXT_ENCODER_I2I_SUBFOLDER);
-            m_vae = std::make_shared<AutoencoderKLQwenImage>(root_dir / VAE_ENCODER_SUBFOLDER, vae_decoder_dir,
-                                                            device, *updated_properties);
+            m_vae = std::make_shared<AutoencoderKLQwenImage>(root_dir / VAE_ENCODER_SUBFOLDER,
+                                                             vae_decoder_dir,
+                                                             device,
+                                                             cleaned_properties);
         } else {
             m_text_encoder = std::make_shared<Qwen3VLForConditionalGeneration>(text_encoder_dir);
-            m_vae = std::make_shared<AutoencoderKLQwenImage>(vae_decoder_dir, device, *updated_properties);
+            m_vae = std::make_shared<AutoencoderKLQwenImage>(vae_decoder_dir, device, cleaned_properties);
         }
-        m_text_encoder->compile(device, *updated_properties);
+        m_text_encoder->compile(device, cleaned_properties);
 
         initialize_generation_config("QwenImage21Pipeline");
         update_adapters_from_properties(properties, m_generation_config.adapters);
@@ -218,9 +223,11 @@ public:
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
         auto updated_properties = update_adapters_in_properties(properties, &QwenImage21Pipeline::derived_adapters);
-        m_text_encoder->compile(text_encode_device, *updated_properties);
-        m_vae->compile(vae_device, *updated_properties);
-        m_transformer->compile(denoise_device, *updated_properties);
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(*updated_properties);
+        m_release_memory_between_phases = release_mem;
+        m_text_encoder->compile(text_encode_device, cleaned_properties);
+        m_vae->compile(vae_device, cleaned_properties);
+        m_transformer->compile(denoise_device, cleaned_properties);
     }
 
     std::shared_ptr<DiffusionPipeline> clone() override {
@@ -234,6 +241,7 @@ public:
             std::make_shared<QwenImage21Pipeline>(m_pipeline_type, *text_encoder, transformer, vae);
 
         pipeline->m_root_dir = m_root_dir;
+        pipeline->m_release_memory_between_phases = m_release_memory_between_phases;
         pipeline->set_scheduler(Scheduler::from_config(m_root_dir / "scheduler/scheduler_config.json"));
         pipeline->set_generation_config(m_generation_config);
         return pipeline;
@@ -405,7 +413,10 @@ public:
             callback_ptr->start();
         }
 
-        compute_hidden_states(positive_prompt, m_custom_generation_config);
+        {
+            utils::ScopedReleaseMemory te_release(*m_text_encoder, m_release_memory_between_phases);
+            compute_hidden_states(positive_prompt, m_custom_generation_config);
+        }
 
         const size_t latent_height = m_custom_generation_config.height / vae_scale_factor;
         const size_t latent_width = m_custom_generation_config.width / vae_scale_factor;
@@ -417,8 +428,11 @@ public:
         const std::vector<float> timesteps = m_scheduler->get_float_timesteps();
 
         ov::Tensor latents, condition_latents;
-        std::tie(latents, std::ignore, condition_latents, std::ignore) =
-            prepare_latents(ov::Tensor(), m_custom_generation_config);
+        {
+            utils::ScopedReleaseMemory vae_enc_release(*m_vae, m_release_memory_between_phases);
+            std::tie(latents, std::ignore, condition_latents, std::ignore) =
+                prepare_latents(ov::Tensor(), m_custom_generation_config);
+        }
 
         std::vector<LatentBlock> blocks = m_condition_blocks;
         blocks.push_back({latent_height, latent_width});
@@ -529,7 +543,20 @@ public:
             callback_ptr->end();
         }
 
+        if (m_release_memory_between_phases) {
+            if (prefix_cache) {
+                m_transformer->reset_prefix_cache();
+                if (m_negative_transformer) {
+                    m_negative_transformer->reset_prefix_cache();
+                }
+            }
+            m_transformer->release_memory();
+        }
+
         ov::Tensor image = decode(latents);
+        if (m_release_memory_between_phases) {
+            m_vae->release_memory();
+        }
         m_perf_metrics.generate_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start).count();
         return image;
@@ -920,6 +947,7 @@ private:
 
     ImageGenerationConfig m_custom_generation_config;
     ImageGenerationPerfMetrics m_perf_metrics;
+    bool m_release_memory_between_phases = false;
 };
 
 }  // namespace genai

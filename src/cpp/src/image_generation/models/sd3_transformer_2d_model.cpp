@@ -135,6 +135,12 @@ void SD3Transformer2DModel::set_hidden_states(const std::string& tensor_name, ov
     m_impl->set_hidden_states(tensor_name, encoder_hidden_states);
 }
 
+void SD3Transformer2DModel::release_memory() {
+    if (m_impl) {
+        m_impl->release_memory();
+    }
+}
+
 ov::Tensor SD3Transformer2DModel::infer(const ov::Tensor latent_model_input, const ov::Tensor timestep) {
     OPENVINO_ASSERT(m_impl, "Transformer model must be compiled first. Cannot infer non-compiled model");
     return m_impl->infer(latent_model_input, timestep);

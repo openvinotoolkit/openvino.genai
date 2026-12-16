@@ -141,16 +141,19 @@ public:
         using utils::read_json_param;
 
         set_scheduler(Scheduler::from_config(root_dir / "scheduler/scheduler_config.json"));
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(properties);
+        m_release_memory_between_phases = release_mem;
         const std::string text_encoder = data["text_encoder"][1].get<std::string>();
         if (text_encoder == "CLIPTextModelWithProjection") {
             m_clip_text_encoder_1 =
-                std::make_shared<CLIPTextModelWithProjection>(root_dir / "text_encoder", device, properties);
+                std::make_shared<CLIPTextModelWithProjection>(root_dir / "text_encoder", device, cleaned_properties);
         } else {
             OPENVINO_THROW("Unsupported '", text_encoder, "' text encoder type");
         }
         const std::string text_encoder_2 = data["text_encoder_2"][1].get<std::string>();
         if (text_encoder_2 == "CLIPTextModelWithProjection") {
-            m_clip_text_encoder_2 = std::make_shared<CLIPTextModelWithProjection>(root_dir / "text_encoder_2", device, properties);
+            m_clip_text_encoder_2 =
+                std::make_shared<CLIPTextModelWithProjection>(root_dir / "text_encoder_2", device, cleaned_properties);
         } else {
             OPENVINO_THROW("Unsupported '", text_encoder_2, "' text encoder type");
         }
@@ -158,14 +161,16 @@ public:
         if (!text_encoder_3_json.is_null()) {
             const std::string text_encoder_3 = text_encoder_3_json.get<std::string>();
             if (text_encoder_3 == "T5EncoderModel") {
-                m_t5_text_encoder = std::make_shared<T5EncoderModel>(root_dir / "text_encoder_3", device, properties);
+                m_t5_text_encoder =
+                    std::make_shared<T5EncoderModel>(root_dir / "text_encoder_3", device, cleaned_properties);
             } else {
                 OPENVINO_THROW("Unsupported '", text_encoder_3, "' text encoder type");
             }
         }
         const std::string transformer = data["transformer"][1].get<std::string>();
         if (transformer == "SD3Transformer2DModel") {
-            m_transformer = std::make_shared<SD3Transformer2DModel>(root_dir / "transformer", device, properties);
+            m_transformer =
+                std::make_shared<SD3Transformer2DModel>(root_dir / "transformer", device, cleaned_properties);
         } else {
             OPENVINO_THROW("Unsupported '", transformer, "' Transformer type");
         }
@@ -173,9 +178,12 @@ public:
         const std::string vae = data["vae"][1].get<std::string>();
         if (vae == "AutoencoderKL") {
             if (m_pipeline_type == PipelineType::TEXT_2_IMAGE)
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_decoder", device, cleaned_properties);
             else if (m_pipeline_type == PipelineType::IMAGE_2_IMAGE || m_pipeline_type == PipelineType::INPAINTING) {
-                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder", root_dir / "vae_decoder", device, properties);
+                m_vae = std::make_shared<AutoencoderKL>(root_dir / "vae_encoder",
+                                                        root_dir / "vae_decoder",
+                                                        device,
+                                                        cleaned_properties);
             } else {
                 OPENVINO_ASSERT("Unsupported pipeline type");
             }
@@ -235,6 +243,7 @@ public:
         // initialize generation config
 
         m_pipeline_type = pipeline_type;
+        m_release_memory_between_phases = pipe.m_release_memory_between_phases;
         initialize_generation_config("StableDiffusion3Pipeline");
     }
 
@@ -270,14 +279,16 @@ public:
                  const std::string& vae_device,
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(properties);
+        m_release_memory_between_phases = release_mem;
 
-        m_clip_text_encoder_1->compile(text_encode_device, properties);
-        m_clip_text_encoder_2->compile(text_encode_device, properties);
+        m_clip_text_encoder_1->compile(text_encode_device, cleaned_properties);
+        m_clip_text_encoder_2->compile(text_encode_device, cleaned_properties);
         if (m_t5_text_encoder) {
-            m_t5_text_encoder->compile(text_encode_device, properties);
+            m_t5_text_encoder->compile(text_encode_device, cleaned_properties);
         }
-        m_transformer->compile(denoise_device, properties);
-        m_vae->compile(vae_device, properties);
+        m_transformer->compile(denoise_device, cleaned_properties);
+        m_vae->compile(vae_device, cleaned_properties);
     }
 
     std::shared_ptr<DiffusionPipeline> clone() override {
@@ -306,6 +317,7 @@ public:
         }
 
         pipeline->m_root_dir = m_root_dir;
+        pipeline->m_release_memory_between_phases = m_release_memory_between_phases;
         pipeline->set_scheduler(Scheduler::from_config(m_root_dir / "scheduler/scheduler_config.json"));
         pipeline->set_generation_config(m_generation_config);
         return pipeline;
@@ -546,11 +558,22 @@ public:
         m_latent_timestep = timesteps[0];
 
         // 4. Compute text encoders and set hidden states
-        compute_hidden_states(positive_prompt, generation_config);
+        {
+            utils::ScopedReleaseMemory clip1_release(*m_clip_text_encoder_1, m_release_memory_between_phases);
+            utils::ScopedReleaseMemory clip2_release(*m_clip_text_encoder_2, m_release_memory_between_phases);
+            std::optional<utils::ScopedReleaseMemory<T5EncoderModel>> t5_release;
+            if (m_t5_text_encoder) {
+                t5_release.emplace(*m_t5_text_encoder, m_release_memory_between_phases);
+            }
+            compute_hidden_states(positive_prompt, generation_config);
+        }
 
         // 5. Prepare latent variables
         ov::Tensor latent, processed_image, image_latent, noise;
-        std::tie(latent, processed_image, image_latent, noise) = prepare_latents(initial_image, generation_config);
+        {
+            utils::ScopedReleaseMemory vae_enc_release(*m_vae, m_release_memory_between_phases);
+            std::tie(latent, processed_image, image_latent, noise) = prepare_latents(initial_image, generation_config);
+        }
 
         // 6. Prepare mask latents
         ov::Tensor mask, masked_image_latent;
@@ -638,11 +661,17 @@ public:
         if (callback_ptr != nullptr) {
             callback_ptr->end();
         }
+        if (m_release_memory_between_phases) {
+            m_transformer->release_memory();
+        }
         auto decode_start = std::chrono::steady_clock::now();
         auto image = decode(latent);
         m_perf_metrics.vae_decoder_inference_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - decode_start)
                 .count();
+        if (m_release_memory_between_phases) {
+            m_vae->release_memory();
+        }
         m_perf_metrics.generate_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start).count();
         return image;
@@ -795,6 +824,7 @@ private:
     std::shared_ptr<SD3Transformer2DModel> m_transformer = nullptr;
 
     float m_latent_timestep = -1;
+    bool m_release_memory_between_phases = false;
 };
 
 }  // namespace genai

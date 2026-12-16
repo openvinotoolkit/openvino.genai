@@ -87,6 +87,7 @@ class LTXPipeline : public VideoPipeline {
     VideoPipelineType m_pipeline_type = VideoPipelineType::TEXT_2_VIDEO;
     std::shared_ptr<ImageResizer> m_image_resizer = nullptr;
     std::shared_ptr<ImageProcessor> m_image_processor = nullptr;
+    bool m_release_memory_between_phases = false;
 
     // Builds the initial packed latent noise. For image-to-video, pass the encoded
     // conditioning image to anchor the first frame; leave empty for text-to-video.
@@ -312,19 +313,24 @@ public:
                 std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now())
         : m_scheduler{video_generation_utils::cast_scheduler(
               Scheduler::from_config(models_dir / "scheduler/scheduler_config.json"))},
-          m_t5_text_encoder{std::make_shared<T5EncoderModel>(models_dir / "text_encoder", device, properties)},
-          m_transformer{std::make_shared<LTXVideoTransformer3DModel>(models_dir / "transformer", device, properties)},
           m_pipeline_type{pipeline_type} {
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(properties);
+        m_release_memory_between_phases = release_mem;
+        m_t5_text_encoder = std::make_shared<T5EncoderModel>(models_dir / "text_encoder", device, cleaned_properties);
+        m_transformer =
+            std::make_shared<LTXVideoTransformer3DModel>(models_dir / "transformer", device, cleaned_properties);
         m_generation_config = LTX_VIDEO_DEFAULT_CONFIG;
         if (pipeline_type == VideoPipelineType::IMAGE_2_VIDEO) {
-            m_vae = std::make_shared<AutoencoderKLLTXVideo>(
-                models_dir / "vae_encoder", models_dir / "vae_decoder", device, properties);
+            m_vae = std::make_shared<AutoencoderKLLTXVideo>(models_dir / "vae_encoder",
+                                                            models_dir / "vae_decoder",
+                                                            device,
+                                                            cleaned_properties);
             m_image_resizer = std::make_shared<ImageResizer>(
                 device, ov::element::u8, "NHWC",
                 ov::op::v11::Interpolate::InterpolateMode::BICUBIC_PILLOW);
             m_image_processor = std::make_shared<ImageProcessor>(device, true);
         } else {
-            m_vae = std::make_shared<AutoencoderKLLTXVideo>(models_dir / "vae_decoder", device, properties);
+            m_vae = std::make_shared<AutoencoderKLLTXVideo>(models_dir / "vae_decoder", device, cleaned_properties);
         }
         m_models_dir = models_dir;
         m_vae_device = device;
@@ -416,12 +422,19 @@ public:
         m_latent_height = merged_generation_config.height / spatial_compression_ratio;
         m_latent_width  = merged_generation_config.width  / spatial_compression_ratio;
 
-        compute_hidden_states(positive_prompt,
-                              merged_generation_config.negative_prompt.value_or(""),
-                              merged_generation_config,
-                              use_classifier_free_guidance);
+        {
+            utils::ScopedReleaseMemory t5_release(*m_t5_text_encoder, m_release_memory_between_phases);
+            compute_hidden_states(positive_prompt,
+                                  merged_generation_config.negative_prompt.value_or(""),
+                                  merged_generation_config,
+                                  use_classifier_free_guidance);
+        }
 
-        ov::Tensor image_latent_packed = preprocess_and_encode_image(image, merged_generation_config);
+        ov::Tensor image_latent_packed;
+        {
+            utils::ScopedReleaseMemory vae_enc_release(*m_vae, m_release_memory_between_phases);
+            image_latent_packed = preprocess_and_encode_image(image, merged_generation_config);
+        }
 
         ov::Tensor latent = prepare_latents(merged_generation_config,
                                             num_channels_latents,
@@ -571,6 +584,10 @@ public:
             callback_ptr->end();
         }
 
+        if (m_release_memory_between_phases) {
+            m_transformer->release_memory();
+        }
+
         latent = postprocess_latents(latent);
 
         OPENVINO_ASSERT(!m_vae->get_config().timestep_conditioning,
@@ -581,6 +598,9 @@ public:
         m_perf_metrics.vae_decoder_inference_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - decode_start)
                 .count();
+        if (m_release_memory_between_phases) {
+            m_vae->release_memory();
+        }
 
         m_perf_metrics.generate_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start).count();
@@ -629,10 +649,13 @@ public:
         m_latent_height = merged_generation_config.height / spatial_compression_ratio;
         m_latent_width = merged_generation_config.width / spatial_compression_ratio;
 
-        compute_hidden_states(positive_prompt,
-                              merged_generation_config.negative_prompt.value_or(""),
-                              merged_generation_config,
-                              use_classifier_free_guidance);
+        {
+            utils::ScopedReleaseMemory t5_release(*m_t5_text_encoder, m_release_memory_between_phases);
+            compute_hidden_states(positive_prompt,
+                                  merged_generation_config.negative_prompt.value_or(""),
+                                  merged_generation_config,
+                                  use_classifier_free_guidance);
+        }
 
         ov::Tensor latent = prepare_latents(merged_generation_config,
                                             num_channels_latents,
@@ -757,6 +780,10 @@ public:
             callback_ptr->end();
         }
 
+        if (m_release_memory_between_phases) {
+            m_transformer->release_memory();
+        }
+
         latent = postprocess_latents(latent);
 
         // TODO: support timestep_conditioning for AutoencoderKLLTX
@@ -768,6 +795,9 @@ public:
         m_perf_metrics.vae_decoder_inference_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - decode_start)
                 .count();
+        if (m_release_memory_between_phases) {
+            m_vae->release_memory();
+        }
 
         m_perf_metrics.generate_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gen_start).count();
@@ -810,8 +840,10 @@ public:
                  const std::string& vae_device,
                  const ov::AnyMap& properties) override {
         update_adapters_from_properties(properties, m_generation_config.adapters);
-        m_t5_text_encoder->compile(text_encode_device, properties);
-        m_vae->compile(vae_device, properties);
+        auto [cleaned_properties, release_mem] = utils::extract_release_memory_between_phases(properties);
+        m_release_memory_between_phases = release_mem;
+        m_t5_text_encoder->compile(text_encode_device, cleaned_properties);
+        m_vae->compile(vae_device, cleaned_properties);
         if (m_pipeline_type == VideoPipelineType::IMAGE_2_VIDEO) {
             m_image_resizer = std::make_shared<ImageResizer>(
                 vae_device, ov::element::u8, "NHWC",
@@ -819,7 +851,7 @@ public:
             m_image_processor = std::make_shared<ImageProcessor>(vae_device, true);
         }
 
-        m_transformer->compile(denoise_device, properties);
+        m_transformer->compile(denoise_device, cleaned_properties);
         m_vae_device = vae_device;
         m_is_compiled = true;
         m_compiled_batch_size_multiplier = m_reshape_batch_size_multiplier;

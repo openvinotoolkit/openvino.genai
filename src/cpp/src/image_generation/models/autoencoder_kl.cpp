@@ -380,6 +380,15 @@ size_t AutoencoderKL::get_vae_scale_factor() const {
     return std::pow(2, m_config.block_out_channels.size() - 1);
 }
 
+void AutoencoderKL::release_memory() {
+    if (m_encoder_request) {
+        m_encoder_request.get_compiled_model().release_memory();
+    }
+    if (m_decoder_request) {
+        m_decoder_request.get_compiled_model().release_memory();
+    }
+}
+
 void AutoencoderKL::merge_vae_image_post_processing() const {
     ov::preprocess::PrePostProcessor ppp(m_decoder_model);
 

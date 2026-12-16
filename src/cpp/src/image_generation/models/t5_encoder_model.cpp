@@ -169,5 +169,11 @@ ov::Tensor T5EncoderModel::get_prompt_attention_mask() const {
     return m_prompt_attention_mask;
 }
 
+void T5EncoderModel::release_memory() {
+    if (m_request) {
+        m_request.get_compiled_model().release_memory();
+    }
+}
+
 } // namespace genai
 } // namespace ov

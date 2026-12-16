@@ -1302,6 +1302,19 @@ std::pair<ov::AnyMap, std::optional<std::filesystem::path>> extract_export_prope
     return {properties, blob_path};
 }
 
+std::pair<ov::AnyMap, bool> extract_release_memory_between_phases(const ov::AnyMap& external_properties) {
+    ov::AnyMap properties = external_properties;
+    bool enabled = false;
+
+    auto it = properties.find(ov::genai::release_memory_between_phases.name());
+    if (it != properties.end()) {
+        enabled = it->second.as<bool>();
+        properties.erase(it);
+    }
+
+    return {std::move(properties), enabled};
+}
+
 ov::CompiledModel import_model(const std::filesystem::path& blob_path,
                                const std::string& device,
                                const ov::AnyMap& properties) {
