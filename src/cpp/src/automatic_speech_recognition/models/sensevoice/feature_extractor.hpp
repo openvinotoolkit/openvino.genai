@@ -31,6 +31,20 @@ public:
 
     ov::Tensor extract(const std::vector<float>& audio) const;
 
+    /** Features of silence (zero samples) that fill exactly `frames` frames. */
+    ov::Tensor extract_silence(size_t frames) const;
+
+    /**
+     * Features of `audio` followed by silence, for the audio zero padded to the number of frames of `silence`, the
+     * result of extract_silence(). Only the audio and a short tail are processed, the rows that see only silence are
+     * copied from `silence`.
+     *
+     * Without dither the result equals extract() of the zero padded audio. With dither it does not: the padding noise
+     * is that of `silence`, so it is the same for every call, and the filter-bank frame shared by the two rows at the
+     * boundary is extracted twice with independent noise.
+     */
+    ov::Tensor extract_padded(const std::vector<float>& audio, const ov::Tensor& silence) const;
+
 private:
     FunASRFeatureExtractor m_fbank_lfr;
     audio_processing::CMVN m_cmvn;

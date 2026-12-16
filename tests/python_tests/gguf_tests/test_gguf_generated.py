@@ -314,6 +314,9 @@ def test_generated_gguf_continuous_batching(request, generated_model, numeric_to
     # F32 reduction order differs from llama.cpp. OpenVINO fixtures drift more (up to about 4e-3
     # relative); the frontend accepts their logits up to an NMSE of 1e-5.
     rtol = 5e-3 if variant == "fixture" else 1e-4
+    if arch == "nemotron_h":
+        # Nemotron-H drifts up to about 1.2e-3 relative.
+        rtol = max(rtol, 2e-3)
     scenario_references = references
     if scenario == "preemption":
         scenario_references = sorted(
