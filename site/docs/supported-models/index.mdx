@@ -103,6 +103,10 @@ editing with [`Text2ImagePipeline` and `Image2ImagePipeline`](#bagel-image-notes
 `optimum-cli`, which requires transformers and optimum-intel versions with BAGEL support, or with
 [`genai-cli`](../guides/model-preparation/convert-to-openvino.mdx#genai-cli), which converts BAGEL natively.
 
+`VLMPipeline` runs BAGEL with the SDPA attention backend: the PagedAttention kernel recognises only one bidirectional
+image block, so the second and later images of a prompt would get causal attention. An explicit PagedAttention request
+(`scheduler_config` or `ATTENTION_BACKEND=PA`) is rejected.
+
 #### InternVL2 {#internvl2-notes}
 
 To convert InternVL2 models, `timm` and `einops` are required:

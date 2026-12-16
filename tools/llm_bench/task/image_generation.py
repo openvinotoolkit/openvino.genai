@@ -173,6 +173,9 @@ def run_image_generation_genai(image_param, num, image_id, pipe, args, iter_data
             raise ValueError("BAGEL edits and frames take the size of the input images, width and height can't be set")
         input_args.pop("width")
         input_args.pop("height")
+    if args.get("model_type") == "bagel":
+        # BAGEL draws its noise from its own RandomState(rng_seed), set_seed() does not reach it
+        input_args["rng_seed"] = args["seed"]
     size_str = (
         f"width={input_args['width']}, height={input_args['height']}"
         if "width" in input_args

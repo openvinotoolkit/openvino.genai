@@ -206,6 +206,11 @@ class GenAIModelWrapper:
                     self.config = AutoConfig.from_pretrained(model_dir)
                 except Exception:
                     self.config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+        elif model_type in ("text-to-image", "text-to-video", "image-to-video") and not (
+            Path(model_dir) / "model_index.json"
+        ).is_file() and (Path(model_dir) / "config.json").is_file():
+            # BAGEL exports have no diffusers model_index.json
+            self.config = PretrainedConfig.from_json_file(Path(model_dir) / "config.json")
         elif model_type in ("text-to-image", "text-to-video", "image-to-video"):
             from diffusers import DiffusionPipeline
             try:

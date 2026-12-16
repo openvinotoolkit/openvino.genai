@@ -1247,8 +1247,16 @@ private:
 bool requires_sdpa(const std::filesystem::path& models_dir) {
     // Force models to use SDPA backend by default until PA is supported. An explicit PA request still gets PA.
     // LFM3-Omni speech output is decoded in the stateful language model loop, which only SDPA provides.
+    // BAGEL numbers its image blocks 1, 2, ... and PA's kernel only treats type 1 as a bidirectional image.
     const auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json");
-    return vlm_config.model_type == VLMModelType::LFM3_OMNI;
+    return vlm_config.model_type == VLMModelType::LFM3_OMNI || vlm_config.model_type == VLMModelType::BAGEL;
+}
+
+void reject_paged_attention_for_bagel(const std::filesystem::path& models_dir) {
+    const auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json");
+    OPENVINO_ASSERT(vlm_config.model_type != VLMModelType::BAGEL,
+                    "BAGEL does not support the PagedAttention backend: with several images the second and later "
+                    "images would get causal attention. Use ATTENTION_BACKEND=\"SDPA\".");
 }
 
 VLMPipeline::VLMPipeline(
@@ -1274,6 +1282,7 @@ VLMPipeline::VLMPipeline(
 
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         if (utils::explicitly_requires_paged_attention(user_properties)) {
+            reject_paged_attention_for_bagel(models_dir);
             auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
             m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_dir, scheduler_config, device, plugin_properties);
         } else if (attention_backend == PA_BACKEND && !requires_sdpa(models_dir)) {
@@ -1326,6 +1335,7 @@ VLMPipeline::VLMPipeline(
 
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         if (utils::explicitly_requires_paged_attention(user_properties)) {
+            reject_paged_attention_for_bagel(config_dir_path);
             auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
             m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_map, tokenizer, config_dir_path, scheduler_config, device, plugin_properties, generation_config);
         } else if (attention_backend == PA_BACKEND && !requires_sdpa(config_dir_path)) {

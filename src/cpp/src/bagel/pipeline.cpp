@@ -152,6 +152,14 @@ ov::Tensor patchify(const float* src, size_t c, size_t h, size_t w, size_t p, si
 }
 
 std::vector<int64_t> flat_position_ids(size_t grid_h, size_t grid_w, size_t max_per_side) {
+    // position ids are row * max_per_side + column, a larger grid would alias the positions of other rows
+    OPENVINO_ASSERT(grid_h <= max_per_side && grid_w <= max_per_side,
+                    "BAGEL: the ViT patch grid ",
+                    grid_h,
+                    "x",
+                    grid_w,
+                    " exceeds max_num_patches_per_side ",
+                    max_per_side);
     std::vector<int64_t> ids;
     ids.reserve(grid_h * grid_w);
     for (size_t r = 0; r < grid_h; ++r) {
@@ -240,10 +248,13 @@ ov::Any json_property(const std::string& key, const nlohmann::json& value) {
         return value.get<std::string>();
     }
     if (value.is_boolean()) {
-        return std::string(value.get<bool>() ? "YES" : "NO");
+        return value.get<bool>();
     }
     OPENVINO_ASSERT(value.is_number(), CONFIG_FILE, ": ", key, " must be a string, a number or a boolean");
-    return value.dump();
+    if (value.is_number_integer()) {
+        return value.get<int64_t>();
+    }
+    return value.get<double>();
 }
 
 // Moves BAGEL_CONFIG_FILE out of `properties`. Its top-level entries apply to all models, below the properties given

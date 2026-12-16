@@ -12,6 +12,7 @@ export of the same checkpoint is checked against the optimum-cli one.
 
 import json
 import shutil
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -363,6 +364,92 @@ def test_frame_labels_match_optimum(image2image, optimum_model, processor, image
         image2image.generate(EDIT_PROMPT, tensors(frames), frame_labels=labels[:2], **kwargs)
 
 
+GUIDANCE_OPTIONS = [
+    ("timestep_shift", 1.0),
+    ("timestep_shift", 6.0),
+    ("cfg_interval", (0.0, 0.5)),
+    ("cfg_interval", (0.6, 1.0)),
+    ("cfg_renorm_min", 1.0),
+]
+
+
+def genai_value(value):
+    """GenAI takes an interval as a list, the reference as a tuple."""
+    return list(value) if isinstance(value, tuple) else value
+
+
+@pytest.mark.parametrize("option, value", GUIDANCE_OPTIONS)
+def test_text_to_image_guidance_options_match_optimum(text2image, optimum_model, processor, option, value):
+    seed = 5
+    # text_channel renormalisation is the one cfg_renorm_min acts on
+    kwargs = {
+        "height": IMAGE_SIZE,
+        "width": IMAGE_SIZE,
+        "num_inference_steps": NUM_STEPS,
+        "rng_seed": seed,
+        "cfg_renorm_type": "text_channel",
+    }
+    default = text2image.generate(IMAGE_PROMPT, **kwargs).data[0]
+    genai_image = text2image.generate(IMAGE_PROMPT, **kwargs, **{option: genai_value(value)}).data[0]
+
+    inputs = processor(text=IMAGE_PROMPT, generation_mode="image", return_tensors="pt")
+    optimum_image = optimum_model.generate(
+        **inputs,
+        generation_mode="image",
+        height=IMAGE_SIZE,
+        width=IMAGE_SIZE,
+        num_inference_steps=NUM_STEPS,
+        guidance_scale=CFG_TEXT_SCALE,
+        latents=noise(optimum_model, IMAGE_SIZE, IMAGE_SIZE, seed),
+        cfg_renorm_type="text_channel",
+        **{option: value},
+    )
+    assert_close(genai_image, to_uint8(optimum_image), f"{option}={value}")
+    assert not np.array_equal(genai_image, default), f"{option}={value} has no effect"
+
+
+@pytest.mark.parametrize("option, value", GUIDANCE_OPTIONS)
+def test_edit_image_guidance_options_match_optimum(image2image, optimum_model, processor, image, option, value):
+    seed = 2
+    kwargs = {"num_inference_steps": NUM_STEPS, "rng_seed": seed}
+    default = image2image.generate(EDIT_PROMPT, ov.Tensor(image[None]), **kwargs).data[0]
+    genai_image = image2image.generate(
+        EDIT_PROMPT, ov.Tensor(image[None]), **kwargs, **{option: genai_value(value)}
+    ).data[0]
+
+    inputs = processor(text=EDIT_PROMPT, images=[Image.fromarray(image)], generation_mode="image", return_tensors="pt")
+    height, width = inputs["vae_pixel_values"].shape[-2:]
+    # GenAI's edit defaults, which differ from the text-to-image ones
+    optimum_kwargs = {"cfg_interval": (0.0, 1.0), "cfg_renorm_type": "text_channel", option: value}
+    optimum_image = optimum_model.generate(
+        **inputs,
+        generation_mode="image",
+        num_inference_steps=NUM_STEPS,
+        guidance_scale=CFG_TEXT_SCALE,
+        image_guidance_scale=CFG_IMG_SCALE,
+        latents=noise(optimum_model, height, width, seed),
+        **optimum_kwargs,
+    )
+    assert_close(genai_image, to_uint8(optimum_image), f"{option}={value}")
+    assert not np.array_equal(genai_image, default), f"{option}={value} has no effect"
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"timestep_shift": 0.0}, "timestep_shift"),
+        ({"timestep_shift": -3.0}, "timestep_shift"),
+        ({"cfg_renorm_min": -0.5}, "cfg_renorm_min"),
+        ({"cfg_interval": [0.8, 0.2]}, "cfg_interval"),
+        ({"cfg_interval": [0.0, 1.5]}, "cfg_interval"),
+        ({"cfg_interval": [0.1, 0.5, 0.9]}, "cfg_interval"),
+    ],
+)
+def test_rejects_invalid_guidance_options(text2image, kwargs, match):
+    with pytest.raises(RuntimeError, match=match):
+        text2image.generate(IMAGE_PROMPT, height=IMAGE_SIZE, width=IMAGE_SIZE, num_inference_steps=NUM_STEPS, **kwargs)
+
+
 @pytest.mark.parametrize("renorm", ["global", "channel", "text_channel"])
 def test_edit_image_renorm_matches_optimum(image2image, optimum_model, processor, image, renorm):
     seed = 0
@@ -462,6 +549,72 @@ def test_rejects_unsupported_arguments(text2image, image2image, image):
         text2image.generate(IMAGE_PROMPT, num_images_per_prompt=0)
     with pytest.raises(RuntimeError, match="max_sequence_length is not supported"):
         text2image.generate(IMAGE_PROMPT, max_sequence_length=64)
+
+
+@pytest.mark.parametrize(
+    "field, value, match",
+    [
+        ("generator", ov_genai.CppStdGenerator(1), "generator is not supported"),
+        ("max_sequence_length", 64, "max_sequence_length"),
+    ],
+)
+def test_rejects_unsupported_generation_config_fields(text2image, field, value, match):
+    config = text2image.get_generation_config()
+    original = getattr(config, field)
+    setattr(config, field, value)
+    text2image.set_generation_config(config)
+    try:
+        with pytest.raises(RuntimeError, match=match):
+            text2image.generate(IMAGE_PROMPT, height=IMAGE_SIZE, width=IMAGE_SIZE, num_inference_steps=NUM_STEPS)
+    finally:
+        setattr(config, field, original)
+        text2image.set_generation_config(config)
+    text2image.generate(IMAGE_PROMPT, height=IMAGE_SIZE, width=IMAGE_SIZE, num_inference_steps=NUM_STEPS)
+
+
+def test_metrics_can_be_polled_while_generating(text2image):
+    stop = threading.Event()
+    errors = []
+
+    def poll():
+        while not stop.is_set():
+            try:
+                text2image.get_performance_metrics().get_generate_duration()
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+                return
+
+    poller = threading.Thread(target=poll)
+    poller.start()
+    try:
+        for seed in range(3):
+            text2image.generate(
+                IMAGE_PROMPT, height=IMAGE_SIZE, width=IMAGE_SIZE, num_inference_steps=NUM_STEPS, rng_seed=seed
+            )
+    finally:
+        stop.set()
+        poller.join()
+    assert not errors
+    assert text2image.get_performance_metrics().get_generate_duration() > 0
+
+
+def test_rejects_explicit_paged_attention(bagel_ov_path):
+    # the PagedAttention kernel only knows one bidirectional image block, BAGEL numbers its blocks 1, 2, ...
+    with pytest.raises(RuntimeError, match="PagedAttention"):
+        ov_genai.VLMPipeline(bagel_ov_path, "CPU", scheduler_config=ov_genai.SchedulerConfig(), **F32)
+
+
+def test_rejects_oversized_vit_grid(bagel_ov_path, tmp_path, image):
+    model_dir = tmp_path / "model"
+    shutil.copytree(bagel_ov_path, model_dir)
+    config_path = model_dir / "config.json"
+    config = json.loads(config_path.read_text())
+    # the processor still produces grids up to 4 x 4, whose position ids would alias the ones of other rows
+    config["vision_config"]["max_num_patches_per_side"] = 1
+    config_path.write_text(json.dumps(config))
+    pipeline = ov_genai.Image2ImagePipeline(model_dir, "CPU", **F32)
+    with pytest.raises(RuntimeError, match="exceeds max_num_patches_per_side"):
+        pipeline.generate(EDIT_PROMPT, ov.Tensor(image[None]), num_inference_steps=NUM_STEPS)
 
 
 def test_callback(text2image):

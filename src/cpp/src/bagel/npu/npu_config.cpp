@@ -66,8 +66,9 @@ VariantNames::VariantNames(ov::Core& core, const std::string& device, const ov::
         m_seq_buckets = buckets("NPUW_BAGEL_SEQ_BUCKETS");
         m_kv_buckets = buckets("NPUW_BAGEL_KV_BUCKETS");
     } catch (const ov::Exception& e) {
-        OPENVINO_THROW("BAGEL on NPU needs an OpenVINO build whose NPU plugin supports NPUW_BAGEL "
-                       "(openvinotoolkit/openvino#39661, not in a release yet): ",
+        OPENVINO_THROW("BAGEL on NPU needs an OpenVINO build whose NPU plugin supports NPUW_BAGEL and "
+                       "NPUW_BAGEL_MAX_LM_VARIANTS (openvinotoolkit/openvino#39661, commit 262725d6 or later, not in "
+                       "a release yet): ",
                        e.what());
     }
 }

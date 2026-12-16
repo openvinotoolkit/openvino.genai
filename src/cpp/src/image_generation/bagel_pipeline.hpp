@@ -5,9 +5,11 @@
 
 #include <chrono>
 #include <cstring>
+#include <mutex>
 
 #include "bagel/pipeline.hpp"
 #include "image_generation/diffusion_pipeline.hpp"
+#include "lora/helper.hpp"
 #include "openvino/genai/perf_metrics.hpp"
 
 namespace ov::genai {
@@ -15,7 +17,7 @@ namespace ov::genai {
 // BAGEL-7B-MoT text-to-image, image editing (one or several images) and world-model frames (Image2ImagePipeline with
 // `num_frames`). BAGEL-specific generate() properties: cfg_img_scale, cfg_interval, timestep_shift, cfg_renorm_min,
 // cfg_renorm_type, vae_min_size, vae_max_size, num_frames and frame_labels, see BagelImageGenerationConfig.
-// A pipeline instance is not thread-safe: call generate() from one thread at a time.
+// A pipeline instance runs one generate() at a time; get_performance_metrics() may be polled from another thread.
 class BagelImagePipeline : public DiffusionPipeline {
 public:
     BagelImagePipeline(PipelineType pipeline_type, const std::filesystem::path& root_dir)
@@ -55,7 +57,11 @@ public:
                  const ov::AnyMap& properties) override {
         OPENVINO_ASSERT(text_encode_device == denoise_device && denoise_device == vae_device,
                         "BAGEL runs all its models on one device");
-        m_engine = std::make_shared<BagelEngine>(m_root_dir, denoise_device, properties);
+        // an empty adapters property is fine (WWB passes one), the plugins don't know the key
+        std::optional<AdapterConfig> adapters;
+        const auto engine_properties = extract_adapters_from_properties(properties, &adapters);
+        OPENVINO_ASSERT(!adapters || !*adapters, "LoRA adapters are not supported by BAGEL");
+        m_engine = std::make_shared<BagelEngine>(m_root_dir, denoise_device, *engine_properties);
         m_device = denoise_device;
         m_properties = properties;
     }
@@ -107,6 +113,7 @@ public:
     }
 
     ImageGenerationPerfMetrics get_performance_metrics() override {
+        std::lock_guard<std::mutex> lock(m_metrics_mutex);
         m_perf_metrics.load_time = m_load_time_ms;
         return m_perf_metrics;
     }
@@ -173,9 +180,21 @@ private:
         return {bounds[0], bounds[1]};
     }
 
+    // Checked on the configs as given: update_generation_config() always fills in a default generator
+    static void reject_unsupported(const ImageGenerationConfig& config) {
+        OPENVINO_ASSERT(!config.generator,
+                        "BAGEL draws the initial noise as numpy.random.RandomState(rng_seed), a generator is not "
+                        "supported");
+        OPENVINO_ASSERT(config.max_sequence_length == -1, "max_sequence_length is not supported by BAGEL");
+    }
+
     BagelImageGenerationConfig bagel_config(const ImageGenerationConfig& config,
                                             const ov::AnyMap& properties,
                                             bool has_images) const {
+        reject_unsupported(m_generation_config);
+        if (const auto whole = properties.find("SD_GENERATION_CONFIG"); whole != properties.end()) {
+            reject_unsupported(whole->second.as<ImageGenerationConfig>());
+        }
         OPENVINO_ASSERT(properties.find(ov::genai::generator.name()) == properties.end(),
                         "BAGEL draws the initial noise as numpy.random.RandomState(rng_seed), a generator is not "
                         "supported");
@@ -253,7 +272,6 @@ private:
     ov::Tensor run(const std::string& prompt, const std::vector<ov::Tensor>& images, const ov::AnyMap& properties) {
         OPENVINO_ASSERT(m_engine, "BAGEL pipeline is not compiled, call compile() first");
         const auto gen_start = std::chrono::steady_clock::now();
-        m_perf_metrics.clean_up();
         ImageGenerationConfig config = m_generation_config;
         config.update_generation_config(properties);
         auto bagel = bagel_config(config, properties, !images.empty());
@@ -281,35 +299,40 @@ private:
             }
             result = outputs.back().get_shape().empty() ? outputs.back() : concat(outputs);
         }
-        collect_metrics();
-        m_perf_metrics.generate_duration =
-            std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - gen_start).count();
+        collect_metrics(gen_start);
         return result;
     }
 
-    void collect_metrics() {
-        m_perf_metrics.vae_encoder_inference_duration = 0.0f;
-        m_perf_metrics.vae_decoder_inference_duration = 0.0f;
-        m_perf_metrics.encoder_inference_duration.clear();
+    // Built aside and published under the lock, so a poll from another thread never sees a half-filled snapshot
+    void collect_metrics(std::chrono::steady_clock::time_point gen_start) {
+        ImageGenerationPerfMetrics metrics;
+        metrics.vae_encoder_inference_duration = 0.0f;
+        metrics.vae_decoder_inference_duration = 0.0f;
         for (const auto& [stage, ms] : m_engine->get_perf_metrics().infer_ms) {
             if (stage == "text_emb") {
-                m_perf_metrics.encoder_inference_duration["text_embeddings"] += ms;
+                metrics.encoder_inference_duration["text_embeddings"] += ms;
             } else if (stage == "vit") {
-                m_perf_metrics.encoder_inference_duration["vision_embeddings"] += ms;
+                metrics.encoder_inference_duration["vision_embeddings"] += ms;
             } else if (stage == "vae_enc") {
-                m_perf_metrics.vae_encoder_inference_duration += ms;
+                metrics.vae_encoder_inference_duration += ms;
             } else if (stage == "vae_dec") {
-                m_perf_metrics.vae_decoder_inference_duration += ms;
+                metrics.vae_decoder_inference_duration += ms;
             } else if (stage == "lm.denoise.infer") {
-                m_perf_metrics.raw_metrics.transformer_inference_durations.emplace_back(MicroSeconds(ms * 1000.0f));
+                metrics.raw_metrics.transformer_inference_durations.emplace_back(MicroSeconds(ms * 1000.0f));
             } else if (stage == "step.cfg" || stage == "step.nocfg") {
-                m_perf_metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(ms * 1000.0f));
+                metrics.raw_metrics.iteration_durations.emplace_back(MicroSeconds(ms * 1000.0f));
             } else if (stage.rfind("lm.", 0) == 0 && stage.size() > 6 && stage.substr(stage.size() - 6) == ".infer") {
-                m_perf_metrics.encoder_inference_duration["language_model"] += ms;
+                metrics.encoder_inference_duration["language_model"] += ms;
             }
         }
+        metrics.generate_duration =
+            std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - gen_start).count();
+        std::lock_guard<std::mutex> lock(m_metrics_mutex);
+        metrics.load_time = m_load_time_ms;
+        m_perf_metrics = std::move(metrics);
     }
 
+    std::mutex m_metrics_mutex;
     std::shared_ptr<BagelEngine> m_engine;
     std::string m_device;
     ov::AnyMap m_properties;

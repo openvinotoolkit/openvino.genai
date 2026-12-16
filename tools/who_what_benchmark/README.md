@@ -214,6 +214,17 @@ wwb --target-model qwen-image-2.1-ov --gt-data multi_i2i_test/gt.csv --model-typ
 
 The manifest may use `input_images`, `images`, or `image` for the conditioning-image field. Image order is preserved and determines the model's Picture 1, Picture 2, ... numbering. Each record may also set `width`, `height`, `guidance_scale` and `negative_prompt`; classifier-free guidance is applied only when `guidance_scale > 1` and a negative prompt (possibly empty) is given.
 
+### Compare BAGEL-7B-MoT models
+BAGEL-7B-MoT exported with optimum-intel has no Hugging Face reference pipeline in WWB, so the baseline and the model
+under test are both OpenVINO exports (for example FP16 and INT4) run with `--genai` through `VLMPipeline`,
+`Text2ImagePipeline` and `Image2ImagePipeline`. Use `--model-type visual-text`, `text-to-image`, `image-to-image` or
+`multi-image-to-image`. BAGEL takes the noise seed as an integer (`rng_seed`) instead of a generator object, which WWB
+handles, and edits keep the size of the input images.
+```sh
+wwb --base-model BAGEL-7B-MoT-fp16 --gt-data bagel/gt.csv --model-type text-to-image --genai --image-size 512
+wwb --target-model BAGEL-7B-MoT-int4 --gt-data bagel/gt.csv --model-type text-to-image --genai --image-size 512
+```
+
 ### Compare Text-to-image models with LoRA
 ```sh
 # Export FP16 model to OpenVINO

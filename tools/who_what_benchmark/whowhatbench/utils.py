@@ -635,3 +635,25 @@ def patch_transformers_gguf_support():
         raise ModuleNotFoundError(
             f"transformers requires gguf>={transformers_import_utils.GGUF_MIN_VERSION}, found {gguf_version}."
         )
+
+
+def is_bagel_model_dir(model_dir):
+    """BAGEL exports have a config.json of model_type "bagel" and no diffusers model_index.json."""
+    model_dir = Path(model_dir)
+    config = model_dir / "config.json"
+    if (model_dir / "model_index.json").is_file() or not config.is_file():
+        return False
+    with open(config, encoding="utf-8") as f:
+        return json.load(f).get("model_type") == "bagel"
+
+
+def genai_generator(model, seed):
+    """Random generator argument of a GenAI image pipeline.
+
+    BAGEL draws its noise from numpy RandomState(rng_seed) and takes no generator object, so it gets the seed itself.
+    """
+    if is_bagel_model_dir(getattr(model, "model_dir", None) or "."):
+        return seed
+    import openvino_genai
+
+    return openvino_genai.TorchGenerator(seed)

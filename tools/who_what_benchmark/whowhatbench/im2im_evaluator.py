@@ -10,9 +10,8 @@ from PIL import Image
 from tqdm import tqdm
 from transformers import set_seed
 import torch
-import openvino_genai
 
-from .utils import parquet_generate_tables, patched_parquet
+from .utils import genai_generator, parquet_generate_tables, patched_parquet
 from .registry import register_evaluator
 from .text2image_evaluator import Text2ImageEvaluator
 
@@ -148,7 +147,7 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
                 row["prompts"],
                 image=self._resolve_conditioning_images(row["images"]),
                 num_inference_steps=self.num_inference_steps,
-                generator=openvino_genai.TorchGenerator(self.seed) if self.is_genai else rng,
+                generator=genai_generator(model, self.seed) if self.is_genai else rng,
                 **generation_kwargs,
             )
             image_path = os.path.join(image_dir, f"{i}.png")
