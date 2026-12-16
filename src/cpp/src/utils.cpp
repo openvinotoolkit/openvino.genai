@@ -1399,6 +1399,25 @@ std::string patch_chat_template_undefined_tests(const std::string& chat_template
     return std::regex_replace(chat_template, var_is_undefined, "not $1 is defined");
 }
 
+std::string patch_chat_template_inkling2(const std::string& chat_template) {
+    // Inkling 2 chat templates use Jinja2 syntax that minja does not accept:
+    // - trailing commas before '}' in Jinja statement dict literals
+    // - the '| float' filter (numeric effort values can be promoted with '+ 0.0')
+    // - 'sort_keys'/'separators' kwargs in tojson(...)
+    // - 'case_sensitive=true' kwarg in dictsort(...)
+    static const std::regex trailing_dict_comma{R"(,(\s*\}\s*-?%\}))"};
+    static const std::regex float_filter{R"(\|\s*float\b)"};
+    static const std::regex tojson_kwargs{
+        R"(\|\s*tojson\(\s*(?:sort_keys\s*=\s*(?:true|false)\s*,\s*)?separators\s*=\s*\([^)]*\)\s*\))"};
+    static const std::regex dictsort_kwargs{R"(\|\s*dictsort\(\s*case_sensitive\s*=\s*true\s*\))"};
+
+    std::string patched = std::regex_replace(chat_template, trailing_dict_comma, "$1");
+    patched = std::regex_replace(patched, float_filter, "+ 0.0");
+    patched = std::regex_replace(patched, tojson_kwargs, "| tojson");
+    patched = std::regex_replace(patched, dictsort_kwargs, "| dictsort");
+    return patched;
+}
+
 }  // namespace utils
 }  // namespace genai
 }  // namespace ov

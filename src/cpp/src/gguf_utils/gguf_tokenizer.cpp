@@ -1231,6 +1231,11 @@ std::function<std::string(const std::string&)> gguf_chat_template_patcher(
     if (const auto* model = get_if_exist<std::string>(tokenizer_config, "model"); model && *model == "gemma4") {
         return utils::patch_chat_template_multiline_strings;
     }
+    // Inkling 2 templates use Jinja2 constructs (trailing dict commas, | float, tojson/dictsort kwargs)
+    // that minja does not support natively.
+    if (const auto* pre = get_if_exist<std::string>(tokenizer_config, "pre"); pre && *pre == "inkling2") {
+        return utils::patch_chat_template_inkling2;
+    }
     return {};
 }
 

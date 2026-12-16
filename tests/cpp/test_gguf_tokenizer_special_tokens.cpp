@@ -347,6 +347,57 @@ TEST(GGUFTokenizer, Gemma4ChatTemplateMultilineStringsArePatched) {
     EXPECT_EQ(tokenizer.apply_chat_template(history, false), ":a");
 }
 
+TEST(GGUFTokenizer, Inkling2ChatTemplateIsPatched) {
+    const std::string chat_template =
+        "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}"
+        "{%- set num = eff | float -%}"
+        "{%- if tools -%}"
+        "{%- set tool_state = namespace(specs=[]) -%}"
+        "{%- for tool in tools -%}"
+        "{%- set fn = tool.function if tool.function is defined else tool -%}"
+        "{%- set spec = {\n"
+        "    \"name\": fn.name,\n"
+        "    \"type\": (tool.type if tool.type is defined and tool.type else \"function\"),\n"
+        "} -%}"
+        "{%- set tool_state.specs = tool_state.specs + [spec] -%}"
+        "{%- endfor -%}"
+        "T:{{ tool_state.specs | tojson(sort_keys=true, separators=(\",\", \":\")) }}|"
+        "{%- endif -%}"
+        "E:{{ num }}|"
+        "{%- for m in messages -%}"
+        "{{ m.role }}:{{ m.content }}"
+        "{%- if m.tool_calls -%}"
+        "{%- for tc in m.tool_calls -%}"
+        "|TC:{%- for k, v in tc.function.arguments | dictsort(case_sensitive=true) -%}"
+        "{{ k }}={{ v | tojson(separators=(\",\", \":\")) }};"
+        "{%- endfor -%}"
+        "{%- endfor -%}"
+        "{%- endif -%}"
+        "{%- endfor -%}";
+    auto config = byte_level_bpe_config("inkling2");
+    config.config["chat_template"] = chat_template;
+    ov::genai::GGUFTokenizer tokenizer(config);
+    EXPECT_EQ(tokenizer.get_original_chat_template(), chat_template);
+
+    ov::genai::ChatHistory plain({{{"role", "user"}, {"content", "hi"}}});
+    EXPECT_EQ(tokenizer.apply_chat_template(plain, false), "E:0.9|user:hi");
+
+    ov::genai::ChatHistory with_tools(ov::genai::JsonContainer::from_json_string(R"([
+        {"role": "user", "content": "weather"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"unit": "c", "city": "Jakarta"}}}
+        ]}
+    ])"));
+    with_tools.set_tools(ov::genai::JsonContainer::from_json_string(R"([
+        {"type": "function", "function": {"name": "get_weather"}}
+    ])"));
+    const std::string rendered =
+        tokenizer.apply_chat_template(with_tools, false, ov::genai::apply_polyfills(false));
+    EXPECT_NE(rendered.find("T:[{"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("\"name\""), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("|TC:city=\"Jakarta\";unit=\"c\";"), std::string::npos) << rendered;
+}
+
 TEST(GGUFTokenizer, NonQwen35ChatTemplateIsNotPatched) {
     ov::genai::GGUFTokenizer tokenizer(byte_level_bpe_config("qwen2"));
     EXPECT_EQ(tokenizer.get_chat_template(), qwen35_chat_template);
