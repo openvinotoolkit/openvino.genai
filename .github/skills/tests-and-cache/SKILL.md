@@ -20,6 +20,7 @@ description: "Run, write, and fix OpenVINO GenAI Python and WWB tests, and set u
 | Variable | Content | Notes |
 |---|---|---|
 | `HF_HOME` | Hugging Face Hub cache (`$HF_HOME/hub`): models, dataset files, adapters | Persistent shared mount in CI. This is the only cache tests may rely on for Hub resources. |
+| `HF_ENDPOINT` | Hub URL used by the Hub client for files missing from `$HF_HOME/hub` | Linux and Windows CI point it at the internal caching proxy, with `HF_HUB_DISABLE_XET=1` so downloads go through the proxy. Only AKS runners can reach the proxy; macOS CI and local runs use `huggingface.co`. |
 | `HF_DATASETS_CACHE` | `datasets` Arrow cache and dataset modules | In CI it points to `/tmp` and is **not** persistent. Never rely on it. |
 | `OV_CACHE` | Converted OpenVINO models (`<OV_CACHE>/<YYYYMMDD>/optimum-intel-<ver>_transformers-<ver>/{downloaded_models,converted_models}`) | Unset means a temporary directory per session. The date and version subfolders make it rebuild daily and on dependency bumps. |
 | `CLEANUP_CACHE` | Removes the `OV_CACHE` session directory after the run | Doesn't touch `HF_HOME`. |
@@ -60,11 +61,11 @@ Pick the helper by dataset size:
 1. Run the new or changed test once with network access and the same `HF_HOME` CI uses (`/mount/caches/huggingface/lin` on Linux, `C:/mount/caches/huggingface/win` on Windows). This populates `$HF_HOME/hub`.
 2. Re-run it with network access disabled. It must pass using only cached files.
 3. Check what was cached: `ls $HF_HOME/hub/{models,datasets}--<org>--<name>/snapshots/*/`.
-4. macOS CI uses per-run, non-persistent `HF_HOME` directories, so nothing is warm there.
+4. macOS CI uses per-run, non-persistent `HF_HOME` directories and can't reach the proxy, so nothing is warm there.
 
 ## Known Pitfalls
 
 - `tqdm==4.70.0`: `thread_map` fails on generators. That makes `snapshot_download` raise `ValueError: min() arg is an empty sequence` on the first download from repos with >1000 files (e.g. `facebook/multilingual_librispeech`, `google/fleurs`, `lmms-lab/LLaVA-Video-178K`). `tests/python_tests/requirements.txt` pins `tqdm==4.69.1` because whowhatbench caps tqdm at `<=4.70.0`.
-- Errors that mean a resource is missing from `$HF_HOME/hub`: `LocalEntryNotFoundError`, `ConnectionError: Couldn't reach '<repo>' on the Hub (OfflineModeIsEnabled)`, `ValueError: When using the offline mode, you must specify a weight_name`. Fix the test to go through the cache as described above instead of retrying.
+- Errors that mean a resource is missing from `$HF_HOME/hub`: `LocalEntryNotFoundError`, `ConnectionError: Couldn't reach '<repo>' on the Hub (OfflineModeIsEnabled)`, `ValueError: When using the offline mode, you must specify a weight_name`, and `OSError: We couldn't connect to '<HF_ENDPOINT>' to load the files, and couldn't find them in the cached files` from a `local_files_only=True` load. The last one names the proxy but doesn't mean the proxy is down. Fix the test to go through the cache as described above instead of retrying.
 - WWB tests run `wwb` in a subprocess. The real error is in the captured output after `ERROR:conftest:'wwb ...' returned 1. Output:`, not in the `CalledProcessError` line.
 - A module-scoped fixture failure is reported once with its output. Later tests that use the same fixture only show the cached `CalledProcessError`.
