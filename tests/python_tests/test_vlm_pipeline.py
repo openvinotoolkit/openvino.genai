@@ -3767,11 +3767,15 @@ def test_vlm_continuous_batching_generate_vs_add_request_for_videochat(
         )
 
 
+@pytest.mark.parametrize("repetition_penalty", [1.0, 1.1])
 def test_vlm_continuous_batching_echo_for_videochat(
     ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
     synthetic_video_32x32_tensor: openvino.Tensor,
+    repetition_penalty: float,
 ):
-    config = GenerationConfig(max_new_tokens=2, echo=True, logprobs=1, top_logprobs=1)
+    config = GenerationConfig(
+        max_new_tokens=2, echo=True, logprobs=1, top_logprobs=1, repetition_penalty=repetition_penalty
+    )
     handle = ov_continuous_batching_pipe_videochat.add_request(
         0, "describe this video", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
     )
