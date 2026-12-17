@@ -208,14 +208,6 @@ public:
         return finalize_decoded_results(decoded_results, start_time, stop_time);
     }
 
-    void start_chat(const std::string& system_message) override {
-        m_impl.start_chat(system_message);
-    }
-
-    void finish_chat() override {
-        m_impl.finish_chat();
-    }
-
     Tokenizer get_tokenizer() const override {
         return m_impl.get_tokenizer();
     }
