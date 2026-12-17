@@ -81,13 +81,15 @@ int main(int argc, char* argv[]) try {
         args.size() >= 3,
         "Usage: ",
         args[0],
-        " <MODEL_DIR> \"<PROMPT>\" [<SPEAKER_EMBEDDING_BIN_FILE>] [--language <en-us|en-gb|es|fr-fr|hi|it|pt-br>] [--speed <FLOAT>] [--device <DEVICE>]");
+        " <MODEL_DIR> \"<PROMPT>\" [<SPEAKER_EMBEDDING_BIN_FILE>] [--language <en-us|en-gb|es|fr-fr|hi|it|pt-br|zh|ja>] "
+        "[--input_type <text|phonemes>] [--speed <FLOAT>] [--device <DEVICE>]");
 
     const std::string models_path = args[1], prompt = args[2];
     std::string device = "CPU";
 
     std::optional<std::string> speaker_embedding_path;
     std::string language;
+    std::string input_type;
     float speed = 1.0f;
 
     int arg_idx = 3;
@@ -102,6 +104,8 @@ int main(int argc, char* argv[]) try {
 
         if (option == "--language") {
             language = value;
+        } else if (option == "--input_type") {
+            input_type = value;
         } else if (option == "--speed") {
             speed = std::stof(value);
         } else if (option == "--device") {
@@ -116,6 +120,10 @@ int main(int argc, char* argv[]) try {
     ov::AnyMap properties;
     if (!language.empty()) {
         properties["language"] = language;
+    }
+    // Forward the flag as given, including "text": an explicit value must override a saved generation_config.json.
+    if (!input_type.empty()) {
+        properties["input_type"] = input_type;
     }
     if (speed != 1.0f) {
         properties["speed"] = speed;

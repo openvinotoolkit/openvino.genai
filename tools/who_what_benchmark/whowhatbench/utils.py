@@ -14,6 +14,8 @@ import re
 import string
 import logging
 import tarfile
+import functools
+import unicodedata
 import datasets
 import itertools
 import transformers
@@ -257,6 +259,41 @@ def normalize_text(text: str) -> str:
     text = text.translate(str.maketrans("", "", string.punctuation))
     text = re.sub(r"\s+", " ", text)
     return text.strip()
+
+
+@functools.lru_cache(maxsize=1)
+def _traditional_to_simplified_converter():
+    try:
+        import opencc
+    except ImportError as error:
+        raise ImportError(
+            "Scoring Chinese speech needs OpenCC to put both transcripts in one script: pip install opencc"
+        ) from error
+    return opencc.OpenCC("t2s")
+
+
+def to_simplified_chinese(text: str) -> str:
+    """Fold Traditional Chinese characters onto Simplified ones (OpenCC `t2s`, character level, no phrase rewrites).
+
+    Whisper's multilingual models transcribe Mandarin in either script, and the choice can differ between two decodes of
+    the same sentence, so an unfolded comparison scores orthography instead of speech.
+    """
+    return _traditional_to_simplified_converter().convert(text)
+
+
+def normalize_cjk_text(text: str, simplify_chinese: bool = False) -> str:
+    """Normalize a transcript of a language written without word separators (zh, ja).
+
+    Character error rate needs the characters alone: whisper adds its own punctuation and spacing, and NFKC folds
+    full-width digits/letters and half-width katakana onto their normal forms so they do not count as substitutions.
+    ``simplify_chinese`` additionally folds Traditional characters onto Simplified ones; it is for Chinese only, because
+    Japanese kanji are not Traditional Chinese and must not be rewritten.
+    """
+    text = unicodedata.normalize("NFKC", text)
+    if simplify_chinese:
+        text = to_simplified_chinese(text)
+    text = text.lower()
+    return "".join(char for char in text if not char.isspace() and not unicodedata.category(char).startswith("P"))
 
 
 @contextmanager

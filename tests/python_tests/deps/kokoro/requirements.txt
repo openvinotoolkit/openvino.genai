@@ -1,1 +1,3 @@
 kokoro==0.9.4
+misaki[zh]==0.9.4  # zh front end for Kokoro WWB and phoneme tests
+pyopenjtalk-plus==0.4.1.post10  # ja front end for misaki.ja (prebuilt wheels; avoids pyopenjtalk source build)

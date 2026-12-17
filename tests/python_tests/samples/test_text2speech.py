@@ -9,6 +9,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
+import openvino_genai
 import pytest
 import soundfile as sf
 
@@ -164,6 +165,23 @@ class TestTextToSpeechSample:
             "JS sample text2speech must be successfully completed"
         )
 
+    @pytest.mark.speech_generation
+    @pytest.mark.samples
+    @pytest.mark.parametrize("convert_model", ["tiny-random-SpeechT5ForTextToSpeech"], indirect=True)
+    def test_sample_text_to_speech_speecht5_rejects_input_type_phonemes(self, convert_model):
+        """SpeechT5 always encodes text, so the phonemes mode must be rejected by name.
+
+        Ignoring the mode instead would push a phoneme payload through the tokenizer and speak garbage, which is
+        exactly the failure the backend-specific message is meant to prevent.
+        """
+        pipeline = openvino_genai.Text2SpeechPipeline(convert_model, "CPU")
+
+        with pytest.raises(RuntimeError) as error:
+            pipeline.generate("Hello everyone", input_type="phonemes")
+
+        message = str(error.value)
+        assert "SpeechT5 does not implement input_type='phonemes'" in message, message
+
     @SKIP_KOKORO_ON_MACOS
     @pytest.mark.speech_generation
     @pytest.mark.samples
@@ -223,6 +241,88 @@ class TestTextToSpeechSample:
         assert "Text successfully converted to audio file" in py_result.stdout, (
             "Python Kokoro text2speech sample must be successfully completed"
         )
+
+    @SKIP_KOKORO_ON_MACOS
+    @pytest.mark.speech_generation
+    @pytest.mark.samples
+    @pytest.mark.parametrize(
+        "language,text,front_end",
+        [
+            # Japanese uses the ideographic comma: misaki's ja front end turns an ASCII comma into its unknown marker.
+            ("zh", "你好，世界。", "misaki.zh"),
+            ("ja", "こんにちは、世界。", "pyopenjtalk"),
+        ],
+        ids=["zh", "ja"],
+    )
+    def test_sample_text_to_speech_misaki_kokoro(
+        self,
+        tiny_kokoro_ov_path: Path,
+        tiny_kokoro_speaker_embedding_file_path: str,
+        language: str,
+        text: str,
+        front_end: str,
+        tmp_path: Path,
+    ):
+        """The caller-side G2P sample must run end to end for zh and ja on the tiny Kokoro model.
+
+        The G2P front end belongs to the sample, not to GenAI, so the case is skipped when that extra dependency
+        is not installed.
+        """
+        pytest.importorskip(front_end)
+
+        run_dir = tmp_path / f"misaki_{language}"
+        run_dir.mkdir()
+        py_script = SAMPLES_PY_DIR / "speech_generation/text2speech_misaki.py"
+        command = [
+            sys.executable,
+            py_script,
+            str(tiny_kokoro_ov_path),
+            text,
+            tiny_kokoro_speaker_embedding_file_path,
+            "--language",
+            language,
+        ]
+        result = run_sample(command, cwd=str(run_dir))
+
+        assert f"misaki {language} phonemes:" in result.stdout, "the sample must print the payload it sends"
+        output_wav = run_dir / "output_audio.wav"
+        assert output_wav.exists(), f"the sample must write {output_wav}"
+        audio, sample_rate = sf.read(output_wav, dtype="float32")
+        assert sample_rate == 24000, f"expected 24000 Hz, got {sample_rate}"
+        assert audio.ndim == 1, f"Kokoro audio must be mono, got shape {audio.shape}"
+        assert audio.size > 0, "the sample must produce audio"
+        assert np.isfinite(audio).all(), "audio must contain no NaN or Inf"
+
+    @SKIP_KOKORO_ON_MACOS
+    @pytest.mark.speech_generation
+    @pytest.mark.samples
+    def test_sample_text_to_speech_kokoro_cpp_phonemes(
+        self,
+        tiny_kokoro_ov_path: Path,
+        tiny_kokoro_speaker_embedding_file_path: str,
+        tmp_path: Path,
+    ):
+        """The C++ sample must parse --input_type and forward a zh phoneme payload to the pipeline."""
+        command = [
+            SAMPLES_CPP_DIR / "text2speech",
+            str(tiny_kokoro_ov_path),
+            "ni↓xau↓, ʂɨ↘ʨje↘.",
+            tiny_kokoro_speaker_embedding_file_path,
+            "--language",
+            "zh",
+            "--input_type",
+            "phonemes",
+        ]
+        result = run_sample(command, cwd=str(tmp_path))
+
+        assert "Text successfully converted to audio file" in result.stdout, "the C++ sample must complete"
+        output_wav = tmp_path / "output_audio.wav"
+        assert output_wav.exists(), f"the sample must write {output_wav}"
+        audio, sample_rate = sf.read(output_wav, dtype="float32")
+        assert sample_rate == 24000, f"expected 24000 Hz, got {sample_rate}"
+        assert audio.ndim == 1, f"Kokoro audio must be mono, got shape {audio.shape}"
+        assert audio.size > 0, "the sample must produce audio"
+        assert np.isfinite(audio).all(), "audio must contain no NaN or Inf"
 
     @SKIP_KOKORO_ON_MACOS
     @pytest.mark.speech_generation

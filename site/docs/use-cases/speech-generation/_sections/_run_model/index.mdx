@@ -143,6 +143,94 @@ python create_speaker_embedding.py
     </TabItemJS>
 </LanguageTabs>
 
+### Phoneme Input for Chinese (zh) and Japanese (ja)
+
+By default the pipeline phonemizes the input itself, using the grapheme-to-phoneme (G2P) front end selected by
+`language`. For Kokoro, `input_type="phonemes"` states that the input already **is** phoneme text in this model's
+alphabet: no text front end runs, the fallback phonemizer is not used, and every symbol is validated against the
+model vocabulary. An unknown symbol fails the request and is reported with its `U+XXXX` codepoint instead of being
+dropped or mis-phonemized.
+
+This is how `zh` (Chinese/Mandarin) and `ja` (Japanese) are served. GenAI has no text front end for either, so run
+one in your application - for example [misaki](https://github.com/hexgrad/misaki) `ZHG2P` (jieba, pypinyin,
+`pinyin_to_ipa`, `cn2an`) or `JAG2P` (pyopenjtalk or cutlet, plus a kana-to-IPA map) - and pass the resulting phoneme
+string. With the pyopenjtalk backend, `JAG2P` returns the phonemes followed by an equally long pitch trace (`_`, `-`,
+`^`, `j`), so keep only the first half of its output; the default cutlet backend returns the phonemes alone. The payload must use this model's alphabet, and misaki's `ja` output needs a few substitutions: it spells the
+voiced velar stop with an ASCII `g` where Kokoro uses the IPA `ɡ` (U+0261), and it uses precomposed letters with a
+palatal hook (`ᶀ ᶁ ᶃ ᶄ ᶆ ᶈ ᶉ ƫ`) that Kokoro's vocabulary does not contain at all - the sample below maps
+`g` → `ɡ` and decomposes those into the base consonant plus `ʲ`. `input_type="phonemes"` is
+implemented by Kokoro only: TTS models other than Kokoro reject it instead of silently ignoring it. The examples below are
+Python and C++: the C API has no dedicated `input_type` accessor (it can still be set through a JSON generation config),
+and the Node.js API does not support Kokoro yet.
+
+Chunking a phoneme payload does not depend on `language`: a newline always ends a chunk, ASCII sentence punctuation
+(`.`, `!`, `?`) ends a sentence, and besides newlines and that punctuation only a space ends a chunk. Sentences are
+packed into one chunk while the chunk stays within 400 bytes, and no chunk holds more than `max_phoneme_length`
+codepoints (itself capped by the model context). One chunk is synthesized with one style row, and a phoneme chunk is
+never truncated. A sentence that alone exceeds those limits forms its own chunk sequence, packed at spaces, never
+inside a run of symbols, because cutting an IPA string separates a combining mark or a tone arrow from its base; a run
+without spaces that cannot fit is an error rather than a silent truncation, so split long phoneme text with newlines.
+Text mode instead truncates an oversized chunk to `max_phoneme_length`, and English text keeps its own token-level
+chunking.
+
+In C++ the setting is the `SpeechGenerationConfig::input_type` field, exposed as the `ov::genai::speech_input_type`
+property and the `input_type` key of the properties map; in Python it is the `input_type` attribute and the
+`input_type` keyword argument. The Python sample
+[`text2speech_misaki.py`](https://github.com/openvinotoolkit/openvino.genai/blob/master/samples/python/speech_generation/text2speech_misaki.py)
+shows the whole path for both languages: misaki G2P, the two alphabet mappings above, then
+`generate(input_type="phonemes")`.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        import numpy as np
+        import openvino as ov
+        import openvino_genai
+
+        pipeline = openvino_genai.Text2SpeechPipeline(model_path, "CPU")
+
+        shape = tuple(pipeline.get_speaker_embedding_shape())
+        speaker_embedding = ov.Tensor(np.fromfile("zf_xiaobei.bin", dtype=np.float32).reshape(shape))
+
+        # zh has no text front end in GenAI: phonemize in the caller and send the IPA payload with tone marks.
+        # "ni↓xau↓, ʂɨ↘ʨje↘." is misaki 0.9.4 ZHG2P output for "你好，世界。" (， and 。 mapped to ASCII punctuation).
+        result = pipeline.generate(
+            "ni↓xau↓, ʂɨ↘ʨje↘.",
+            speaker_embedding,
+            language="zh",
+            input_type="phonemes",
+        )
+        speech = result.speeches[0]
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        #include "openvino/genai/speech_generation/text2speech_pipeline.hpp"
+        #include "audio_utils.hpp"
+
+        int main(int argc, char* argv[]) {
+            std::string model_path = argv[1];
+            std::string speaker_embedding_path = argv[2];
+            ov::genai::Text2SpeechPipeline pipeline(model_path, "CPU");
+            auto speaker_embedding = utils::audio::read_speaker_embedding(speaker_embedding_path,
+                                                                         pipeline.get_speaker_embedding_shape());
+
+            // zh has no text front end in GenAI: phonemize in the caller and send the IPA payload with tone marks.
+            auto result = pipeline.generate("ni↓xau↓, ʂɨ↘ʨje↘.",
+                                            speaker_embedding,
+                                            ov::AnyMap{{"language", "zh"}, {"input_type", "phonemes"}});
+
+            utils::audio::save_to_wav(result.speeches[0].data<const float>(),
+                                      result.speeches[0].get_size(),
+                                      "output_audio.wav",
+                                      result.speeches[0].get_element_type().bitwidth(),
+                                      result.output_sample_rate);
+            return 0;
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
 ### Performance Metrics
 
 `Text2SpeechPipeline` returns `Text2SpeechDecodedResults` with a `perf_metrics` field of type `SpeechGenerationPerfMetrics`, which extends [`PerfMetrics`](/docs/guides/performance-metrics).

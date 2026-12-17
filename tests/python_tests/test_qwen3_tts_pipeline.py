@@ -510,6 +510,22 @@ def test_qwen3_tts_base_sampling_invalid_talker_settings_raises(
 
 
 @pytest.mark.speech_generation
+def test_qwen3_tts_base_rejects_input_type_phonemes(genai_qwen3_tts_base_pipe):
+    """TTS models other than Kokoro reject ``input_type='phonemes'``.
+
+    Qwen3-TTS always tokenizes text, so the mode must be rejected with its own message rather than being
+    ignored and fed to the tokenizer as if it were text.
+    """
+    prompt = LANGUAGE_TEST_TEXTS["English"]["prompt"]
+
+    with pytest.raises(RuntimeError) as error:
+        genai_qwen3_tts_base_pipe.generate(prompt, language="English", input_type="phonemes")
+
+    message = str(error.value)
+    assert "Qwen3-TTS does not implement input_type='phonemes'" in message, message
+
+
+@pytest.mark.speech_generation
 def test_qwen3_tts_base_optimum_vs_genai_without_language(
     optimum_qwen3_tts_base_model,
     genai_qwen3_tts_base_pipe,

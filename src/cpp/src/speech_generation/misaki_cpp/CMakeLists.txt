@@ -28,6 +28,7 @@ add_library(misaki_cpp STATIC
   src/espeak_g2p.cpp
   src/english_lexicon.cpp
   src/factory_stub.cpp
+  src/phonemes_g2p.cpp
 )
 set_target_properties(misaki_cpp PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(misaki_cpp

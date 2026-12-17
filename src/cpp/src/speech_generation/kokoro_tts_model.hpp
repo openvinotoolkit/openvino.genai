@@ -26,6 +26,7 @@ class KokoroTTSImpl : public Text2SpeechPipelineImpl {
 public:
     KokoroTTSImpl(const std::filesystem::path& models_path, const std::string& device, const ov::AnyMap& properties);
 
+    // Input handling is specified on SpeechGenerationConfig::input_type, not restated here.
     Text2SpeechDecodedResults generate(const std::vector<std::string>& texts,
                                        const ov::Tensor& speaker_embedding,
                                        const SpeechGenerationConfig& generation_config) override;
@@ -54,6 +55,7 @@ private:
     std::shared_ptr<KokoroRuntime> m_runtime;
     std::unique_ptr<misaki::G2P> m_g2p;
     bool m_fallback_initialized = false;
+    bool m_input_phonemes = false;  // drives the per-request engine rebuild
     std::optional<std::filesystem::path> m_phonemize_fallback_model_dir;
 #endif
 };

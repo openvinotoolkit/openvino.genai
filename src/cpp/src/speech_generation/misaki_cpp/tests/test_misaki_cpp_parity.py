@@ -157,6 +157,23 @@ def test_misaki_cpp_engine_phonemize_with_tokens_shape() -> None:
         assert field_name in token, f"Missing token field: {field_name}"
 
 
+def test_misaki_cpp_phonemes_engine_is_identity() -> None:
+    """``phonemes`` is the "the caller owns the front end" backend behind Kokoro ``input_type=phonemes``.
+
+    It must return the payload byte-for-byte (zh is phonemized outside this repo) and expose one token per
+    whitespace-separated group, so a caller that asks for tokens sees the payload's own boundaries unchanged.
+    """
+    engine = misaki_cpp_py.Engine("phonemes", "zh")
+    text = "ni↓xau↓, ʂɨ↘ʨje↘."
+
+    assert engine.phonemize(text) == text
+
+    result = engine.phonemize_with_tokens(text)
+    assert result["phonemes"] == text
+    assert [token["text"] for token in result["tokens"]] == ["ni↓xau↓,", "ʂɨ↘ʨje↘."]
+    assert all(token["phonemes"] == token["text"] for token in result["tokens"])
+
+
 def test_misaki_cpp_engine_invalid_lexicon_root_raises() -> None:
     engine = misaki_cpp_py.Engine("en", "en-us")
     engine.set_lexicon_data_root(str(Path("/definitely/nonexistent/misaki_lexicon_root")))

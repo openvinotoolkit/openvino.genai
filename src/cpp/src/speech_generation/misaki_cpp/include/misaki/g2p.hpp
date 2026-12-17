@@ -84,6 +84,9 @@ private:
 };
 
 std::unique_ptr<G2P> make_english_engine(const std::string& variant);
+// Identity front end: the payload is already phonemes of the target model (see Kokoro
+// SpeechGenerationConfig.input_type == "phonemes").
+std::unique_ptr<G2P> make_phonemes_engine(const std::string& variant);
 std::unique_ptr<G2P> make_engine(const std::string& lang, const std::string& variant);
 
 void set_english_lexicon_data_root(const std::string& path);
