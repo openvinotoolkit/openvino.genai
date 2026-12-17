@@ -201,8 +201,8 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4::get_position_
     return {m_position_ids, m_rope_delta};
 }
 
-void InputsEmbedderQwen4::start_chat(const std::string& system_message) {
-    InputsEmbedderQwen3_5::start_chat(system_message);
+void InputsEmbedderQwen4::start_chat() {
+    InputsEmbedderQwen3_5::start_chat();
     m_lm_extra_inputs.clear();
 }
 

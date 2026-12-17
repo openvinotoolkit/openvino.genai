@@ -33,7 +33,6 @@ from utils.ov_genai_pipelines import (
     generate_and_compare,
     MAIN_PIPELINE_TYPES,
     PipelineType,
-    GenerationChatInputsType,
 )
 from data.models import get_models_list, CHAT_MODELS_LIST, LINEAR_ATTENTION_MODELS_LIST
 from utils.custom_op import assert_ir_contains_op_type, get_extension_model, get_extension_lib_path, CustomAdd
@@ -467,38 +466,20 @@ def test_linear_attention_batch_input_same_as_individual(
 )
 @pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
 @pytest.mark.parametrize("inputs", CHAT_INPUTS)
-@pytest.mark.parametrize(
-    "input_type",
-    [GenerationChatInputsType.STRING, GenerationChatInputsType.ENCODED_INPUTS, GenerationChatInputsType.CHAT_HISTORY],
-)
 def test_chat_scenario(
     llm_model: OVConvertedModelSchema,
     inputs: tuple[dict, str],
-    input_type: GenerationChatInputsType,
 ) -> None:
-    chat_history_hf = []
-    chat_history_ov = ov_genai.ChatHistory() if input_type == GenerationChatInputsType.CHAT_HISTORY else []
-
-    if input_type == GenerationChatInputsType.ENCODED_INPUTS:
-        # chat is not supported for PA backend with encoded_inputs format
-        ov_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type=PipelineType.STATEFUL)
-    else:
-        ov_pipe = create_ov_pipeline(llm_model.models_path)
+    ov_pipe = create_ov_pipeline(llm_model.models_path)
 
     generation_config_kwargs, system_message = inputs
 
     ov_generation_config = ov_genai.GenerationConfig(**generation_config_kwargs)
     hf_generation_config = generation_config_to_hf(llm_model.opt_model.generation_config, ov_generation_config)
 
-    prev_chat_len = 0
-
-    ov_pipe.start_chat(system_message)
-    chat_history_hf.append({"role": "system", "content": system_message})
-    chat_history_ov.append({"role": "system", "content": system_message})
-
+    chat_history_hf = [{"role": "system", "content": system_message}]
     for prompt in QUESTIONS:
         chat_history_hf.append({"role": "user", "content": prompt})
-        chat_history_ov.append({"role": "user", "content": prompt})
 
         chat_prompt = llm_model.hf_tokenizer.apply_chat_template(
             chat_history_hf, tokenize=False, add_generation_prompt=True
@@ -512,34 +493,8 @@ def test_chat_scenario(
         answer_str = llm_model.hf_tokenizer.decode(answer[prompt_len:], skip_special_tokens=True)
         chat_history_hf.append({"role": "assistant", "content": answer_str})
 
-        if input_type == GenerationChatInputsType.STRING:
-            answer_ov = ov_pipe.generate(prompt, generation_config=ov_generation_config)
-        elif input_type == GenerationChatInputsType.CHAT_HISTORY:
-            result_ov: ov_genai.DecodedResults = ov_pipe.generate(
-                chat_history_ov, generation_config=ov_generation_config
-            )
-            answer_ov = result_ov.texts[0]
-        elif input_type == GenerationChatInputsType.ENCODED_INPUTS:
-            input_ids = np.array([tokenized["input_ids"][0][prev_chat_len:]], dtype=np.int64)
-            attention_mask = np.array([tokenized["attention_mask"][0][prev_chat_len:]], dtype=np.int64)
-            inputs_ov = ov_genai.TokenizedInputs(ov.Tensor(input_ids), ov.Tensor(attention_mask))
-
-            result_ov = ov_pipe.generate(inputs_ov, generation_config=ov_generation_config).tokens[0]
-
-            answer_ov = llm_model.hf_tokenizer.decode(result_ov, skip_special_tokens=True)
-            prev_chat_len = len(tokenized["input_ids"][0]) + len(result_ov)
-
-        chat_history_ov.append({"role": "assistant", "content": answer_ov})
-
-    ov_pipe.finish_chat()
-
-    chat_history_messages_ov = (
-        chat_history_ov.get_messages() if input_type == GenerationChatInputsType.CHAT_HISTORY else chat_history_ov
-    )
-    assert_hf_equals_genai(chat_history_hf, chat_history_messages_ov)
-
-    # Test chat history generate without start_chat/finish_chat matches the same chat scenario
-    if input_type == GenerationChatInputsType.CHAT_HISTORY:
+    # The second conversation on the same pipeline must not continue the KV cache of the first one.
+    for chat_number in range(2):
         chat_history_ov = ov_genai.ChatHistory()
         chat_history_ov.append({"role": "system", "content": system_message})
 
@@ -548,11 +503,9 @@ def test_chat_scenario(
             result_ov: ov_genai.DecodedResults = ov_pipe.generate(
                 chat_history_ov, generation_config=ov_generation_config
             )
-            answer_ov = result_ov.texts[0]
-            chat_history_ov.append({"role": "assistant", "content": answer_ov})
+            chat_history_ov.append({"role": "assistant", "content": result_ov.texts[0]})
 
-        chat_history_messages_ov = chat_history_ov.get_messages()
-        assert_hf_equals_genai(chat_history_hf, chat_history_messages_ov)
+        assert_hf_equals_genai(chat_history_hf, chat_history_ov.get_messages(), chat_number=chat_number)
 
 
 @pytest.mark.transformers_dependent(
@@ -560,17 +513,12 @@ def test_chat_scenario(
 )
 @pytest.mark.parametrize("llm_model", LINEAR_ATTENTION_MODELS_LIST, indirect=True)
 @pytest.mark.parametrize("inputs", CHAT_INPUTS[:1])  # exclude beam search config
-@pytest.mark.parametrize(
-    "input_type",
-    [GenerationChatInputsType.ENCODED_INPUTS, GenerationChatInputsType.CHAT_HISTORY],
-)
 def test_linear_attention_chat_scenario(
     llm_model: OVConvertedModelSchema,
     inputs: tuple[dict, str],
-    input_type: GenerationChatInputsType,
 ) -> None:
     chat_history_hf = []
-    chat_history_ov = ov_genai.ChatHistory() if input_type == GenerationChatInputsType.CHAT_HISTORY else []
+    chat_history_ov = ov_genai.ChatHistory()
 
     ov_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type=PipelineType.STATEFUL)
     generation_config_kwargs, system_message = inputs
@@ -598,25 +546,10 @@ def test_linear_attention_chat_scenario(
         answer_str = llm_model.hf_tokenizer.decode(answer[prompt_len:], skip_special_tokens=True)
         chat_history_hf.append({"role": "assistant", "content": answer_str})
 
-        if input_type == GenerationChatInputsType.CHAT_HISTORY:
-            result_ov: ov_genai.DecodedResults = ov_pipe.generate(
-                chat_history_ov, generation_config=ov_generation_config
-            )
-            answer_ov = result_ov.texts[0]
-        elif input_type == GenerationChatInputsType.ENCODED_INPUTS:
-            input_ids = np.array([tokenized["input_ids"][0]], dtype=np.int64)
-            attention_mask = np.array([tokenized["attention_mask"][0]], dtype=np.int64)
-            inputs_ov = ov_genai.TokenizedInputs(ov.Tensor(input_ids), ov.Tensor(attention_mask))
-
-            result_ov = ov_pipe.generate(inputs_ov, generation_config=ov_generation_config).tokens[0]
-            answer_ov = llm_model.hf_tokenizer.decode(result_ov, skip_special_tokens=True)
-
+        answer_ov = ov_pipe.generate(chat_history_ov, generation_config=ov_generation_config).texts[0]
         chat_history_ov.append({"role": "assistant", "content": answer_ov})
 
-    chat_history_messages_ov = (
-        chat_history_ov.get_messages() if input_type == GenerationChatInputsType.CHAT_HISTORY else chat_history_ov
-    )
-    assert_hf_equals_genai(chat_history_hf, chat_history_messages_ov)
+    assert_hf_equals_genai(chat_history_hf, chat_history_ov.get_messages())
 
 
 @pytest.mark.parametrize("llm_model", [CHAT_MODELS_LIST[0]], indirect=True)
@@ -630,8 +563,7 @@ def test_chat_scenario_several_chats_in_series(
 
     for i in range(2):
         chat_history_hf = []
-        chat_history_ov = []
-        ov_pipe.start_chat()
+        chat_history_ov = ov_genai.ChatHistory()
         for prompt in QUESTIONS[:2]:
             chat_history_hf.append({"role": "user", "content": prompt})
             chat_history_ov.append({"role": "user", "content": prompt})
@@ -648,12 +580,10 @@ def test_chat_scenario_several_chats_in_series(
             answer_str = llm_model.hf_tokenizer.decode(answer[prompt_len:], skip_special_tokens=True)
             chat_history_hf.append({"role": "assistant", "content": answer_str})
 
-            answer_ov = ov_pipe.generate(prompt, generation_config=ov_generation_config)
+            answer_ov = ov_pipe.generate(chat_history_ov, generation_config=ov_generation_config).texts[0]
             chat_history_ov.append({"role": "assistant", "content": answer_ov})
 
-        ov_pipe.finish_chat()
-
-        assert_hf_equals_genai(chat_history_hf, chat_history_ov)
+        assert_hf_equals_genai(chat_history_hf, chat_history_ov.get_messages(), chat_number=i)
 
 
 @pytest.mark.transformers_dependent(
@@ -673,8 +603,7 @@ def test_chat_scenario_several_chats_in_series_linear_cache(
 
     for i in range(2):
         chat_history_hf = []
-        chat_history_ov = []
-        ov_pipe.start_chat()
+        chat_history_ov = ov_genai.ChatHistory()
         for prompt in QUESTIONS[:2]:
             chat_history_hf.append({"role": "user", "content": prompt})
             chat_history_ov.append({"role": "user", "content": prompt})
@@ -691,40 +620,38 @@ def test_chat_scenario_several_chats_in_series_linear_cache(
             answer_str = llm_model.hf_tokenizer.decode(answer[prompt_len:], skip_special_tokens=True)
             chat_history_hf.append({"role": "assistant", "content": answer_str})
 
-            answer_ov = ov_pipe.generate(prompt, generation_config=ov_generation_config)
+            answer_ov = ov_pipe.generate(chat_history_ov, generation_config=ov_generation_config).texts[0]
             chat_history_ov.append({"role": "assistant", "content": answer_ov})
 
-        ov_pipe.finish_chat()
-
-        assert_hf_equals_genai(chat_history_hf, chat_history_ov, chat_number=i)
+        assert_hf_equals_genai(chat_history_hf, chat_history_ov.get_messages(), chat_number=i)
 
 
 @pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
-def test_chat_scenario_several_start(ov_pipe: ov_genai.LLMPipeline) -> None:
+@pytest.mark.parametrize("pipeline_type", [PipelineType.STATEFUL, PipelineType.PAGED_ATTENTION])
+def test_input_types_switching(llm_model: OVConvertedModelSchema, pipeline_type: PipelineType) -> None:
+    ov_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type=pipeline_type)
     generation_config_kwargs, _ = CHAT_INPUTS[0]
-    ov_generation_config = ov_genai.GenerationConfig(**generation_config_kwargs)
+    chat_config = ov_genai.GenerationConfig(**generation_config_kwargs)
+    raw_config = ov_genai.GenerationConfig(**generation_config_kwargs)
+    raw_config.apply_chat_template = False
+    tokens = ov_pipe.get_tokenizer().encode(QUESTIONS[0])
 
-    ov_pipe.start_chat()
-    ov_pipe.start_chat()
-    ov_pipe.generate(QUESTIONS[0], generation_config=ov_generation_config)
-    ov_pipe.finish_chat()
+    string_before = ov_pipe.generate(QUESTIONS[0], generation_config=raw_config)
+    tokens_before = ov_pipe.generate(tokens, generation_config=raw_config).tokens
+    history = ov_genai.ChatHistory([{"role": "user", "content": QUESTIONS[0]}])
+    history_before = ov_pipe.generate(history, generation_config=chat_config).texts
 
+    # Leave a multi-turn conversation in the KV cache before each switch of the input type.
+    history.append({"role": "assistant", "content": history_before[0]})
+    history.append({"role": "user", "content": QUESTIONS[1]})
+    ov_pipe.generate(history, generation_config=chat_config)
+    assert ov_pipe.generate(QUESTIONS[0], generation_config=raw_config) == string_before
 
-@pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
-def test_generate_works_same_before_and_after_chat(ov_pipe: ov_genai.LLMPipeline) -> None:
-    generation_config_kwargs, _ = CHAT_INPUTS[0]
-    ov_generation_config = ov_genai.GenerationConfig(**generation_config_kwargs)
-    ov_generation_config.apply_chat_template = False
+    ov_pipe.generate(history, generation_config=chat_config)
+    assert ov_pipe.generate(tokens, generation_config=raw_config).tokens == tokens_before
 
-    res_before_chat = ov_pipe.generate(QUESTIONS[0], generation_config=ov_generation_config)
-
-    ov_pipe.start_chat()
-    ov_pipe.generate(QUESTIONS[0], generation_config=ov_generation_config)
-    ov_pipe.finish_chat()
-
-    res_after_chat = ov_pipe.generate(QUESTIONS[0], generation_config=ov_generation_config)
-
-    assert res_after_chat == res_before_chat
+    new_history = ov_genai.ChatHistory([{"role": "user", "content": QUESTIONS[0]}])
+    assert ov_pipe.generate(new_history, generation_config=chat_config).texts == history_before
 
 
 @pytest.mark.transformers_dependent(
@@ -873,7 +800,7 @@ def test_chat_scenario_callback_cancel(
     generation_config_kwargs = {"max_new_tokens": 20}
 
     chat_history_hf = []
-    chat_history_ov = []
+    chat_history_ov = ov_genai.ChatHistory()
 
     ov_generation_config = ov_genai.GenerationConfig(**generation_config_kwargs)
     hf_generation_config = generation_config_to_hf(llm_model.opt_model.generation_config, ov_generation_config)
@@ -886,11 +813,10 @@ def test_chat_scenario_callback_cancel(
         current_iter += 1
         return ov_genai.StreamingStatus.CANCEL if current_iter == num_iters else ov_genai.StreamingStatus.RUNNING
 
-    ov_pipe.start_chat()
     for prompt in CALLBACK_QUESTIONS:
+        chat_history_ov.append({"role": "user", "content": prompt})
         if prompt != CALLBACK_QUESTIONS[1]:
             chat_history_hf.append({"role": "user", "content": prompt})
-            chat_history_ov.append({"role": "user", "content": prompt})
 
             chat_prompt = llm_model.hf_tokenizer.apply_chat_template(
                 chat_history_hf, tokenize=False, add_generation_prompt=True
@@ -904,14 +830,14 @@ def test_chat_scenario_callback_cancel(
             answer_str = llm_model.hf_tokenizer.decode(answer[prompt_len:], skip_special_tokens=True)
             chat_history_hf.append({"role": "assistant", "content": answer_str})
 
-            answer_ov = ov_pipe.generate(prompt, generation_config=ov_generation_config)
+            answer_ov = ov_pipe.generate(chat_history_ov, generation_config=ov_generation_config).texts[0]
             chat_history_ov.append({"role": "assistant", "content": answer_ov})
         else:
-            answer_ov = ov_pipe.generate(prompt, generation_config=ov_generation_config, streamer=callback)
+            ov_pipe.generate(chat_history_ov, generation_config=ov_generation_config, streamer=callback)
+            # The cancelled turn is dropped from the conversation.
+            chat_history_ov.pop()
 
-    ov_pipe.finish_chat()
-
-    assert_hf_equals_genai(chat_history_hf, chat_history_ov)
+    assert_hf_equals_genai(chat_history_hf, chat_history_ov.get_messages())
 
 
 class PrinterStatus(ov_genai.StreamerBase):
