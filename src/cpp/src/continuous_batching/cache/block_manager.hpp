@@ -2825,6 +2825,7 @@ private:
                                                    size_t capped_token_position,
                                                    size_t prompt_len) const {
         PrefixRestorePlan plan;
+        size_t num_planned_stored_blocks = 0;
         size_t content_len = 0;
         while (content_len < capped_token_position) {
             size_t prev_iteration_content_len = content_len;
@@ -2833,7 +2834,7 @@ private:
                 content_len = capped_token_position;
             }
             const auto full_block_hash = sequence->get_hash(content_len, m_block_size);
-            if (m_allocator.has_cached_block(full_block_hash, m_prefix_hash_to_cached_blocks)) {
+            if (is_restorable_cached_block(full_block_hash, content_len, num_planned_stored_blocks)) {
                 plan.block_content_lengths.push_back(content_len);
                 plan.cache_token_position = content_len;
                 plan.processed_tokens = get_processed_tokens_after_restore(content_len, prompt_len);
@@ -2844,7 +2845,7 @@ private:
                     }
                     const size_t partial_content_len = prev_iteration_content_len + i;
                     const auto hash = sequence->get_hash(partial_content_len, m_block_size);
-                    if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
+                    if (is_restorable_cached_block(hash, partial_content_len, num_planned_stored_blocks)) {
                         plan.block_content_lengths.push_back(partial_content_len);
                         plan.cache_token_position = partial_content_len;
                         plan.processed_tokens = get_processed_tokens_after_restore(partial_content_len, prompt_len);
@@ -2855,6 +2856,27 @@ private:
             }
         }
         return plan;
+    }
+
+    /**
+     * @return Whether the cached block registered under @p hash can be restored for its first @p content_length
+     * tokens. A partly filled block that a running sequence holds needs a copy-on-write block before either sequence
+     * writes into it, so it is restored only while a block for that copy is available. Otherwise neither sequence
+     * could run.
+     * @param num_planned_stored_blocks Number of blocks the restore plan already takes from the overwritable store,
+     * which therefore can't hold the copy. Incremented when this block is restorable and comes from that store.
+     */
+    bool is_restorable_cached_block(uint64_t hash, size_t content_length, size_t& num_planned_stored_blocks) const {
+        const BlocksPerLayer blocks = m_allocator.peek_cached_block(hash, m_prefix_hash_to_cached_blocks);
+        if (blocks.empty()) {
+            return false;
+        }
+        // Blocks that no sequence holds are in the overwritable store.
+        if (blocks.front()->get_references_count() == 0) {
+            ++num_planned_stored_blocks;
+            return true;
+        }
+        return content_length % m_block_size == 0 || m_allocator.num_free_blocks(0) > num_planned_stored_blocks;
     }
 
     PrefixRestorePlan get_latest_prefix_restore_plan(const Sequence::Ptr& sequence,

@@ -2025,3 +2025,39 @@ TEST(TestBlockManager, PrefixCachingRegistersPromptChunkEndingAtBlockBoundary) {
 
     block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
 }
+
+TEST(TestBlockManager, PrefixCachingDoesNotShareLastFreeBlockWithRunningWriter) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/1, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto writer = create_sequence_group(std::vector<int64_t>{0, 1, 2}, 0);
+    schedule_prompt_chunk(block_manager, writer, 2);
+    writer->finish_iteration();
+
+    // Restoring the writer's partly filled block would make both sequences need a copy of it, with no free block.
+    const auto reader = create_sequence_group(std::vector<int64_t>{0, 1, 5}, 1);
+    block_manager.restore_cached_blocks(reader);
+    EXPECT_EQ(reader->get_num_processed_tokens(), 0);
+    EXPECT_TRUE(block_manager.can_allocate_tokens(writer, 1));
+
+    block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
+}
+
+TEST(TestBlockManager, PrefixCachingKeepsCopyBlockFreeAfterRestoringStoredBlocks) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/3, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto finished = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3}, 0);
+    schedule_prompt_chunk(block_manager, finished, 4);
+    finished->finish_iteration();
+    const auto writer = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6}, 1);
+    schedule_prompt_chunk(block_manager, writer, 6);
+    writer->finish_iteration();
+    // The finished request's block goes to the overwritable store, the only block that isn't held.
+    block_manager.free_sequence(finished->get_running_sequences().at(0)->get_id());
+
+    // A restore that takes the stored block can't also share the writer's partly filled block: no block would be
+    // left for the copy that both sequences then need.
+    const auto reader = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3, 4, 5, 8}, 2);
+    block_manager.restore_cached_blocks(reader);
+    EXPECT_EQ(reader->get_num_processed_tokens(), 4);
+
+    block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
+    block_manager.free_sequence(reader->get_running_sequences().at(0)->get_id());
+}
