@@ -153,11 +153,15 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
                     matched = b_indexes[b : b + size + 1]
                     print(matched)
                     print(tokenizer.decode(matched))
-    fdt_max = np.average(fdt_max)
+    # FDT norm is the share of the reference matched before the first difference.
+    # Average those shares. Dividing by the mean reference length makes one answer's
+    # score depend on the other answers and can push a full match above 1.
+    ref_lengths = fdt_max
+    fdt_norms = [0.0 if ref_len == 0 else fdt / ref_len for fdt, ref_len in zip(fdt_list, ref_lengths)]
     metric_per_question = {
         "FDT": fdt_list,
         "SDT": sdt_list,
-        "FDT norm": np.array(fdt_list) / fdt_max,
+        "FDT norm": np.array(fdt_norms),
         "SDT norm": sdtn_list,
     }
 
@@ -165,7 +169,7 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
     metric_dict = {
         "FDT": fdt_avg,
         "SDT": np.average(sdt_list),
-        "FDT norm": fdt_avg / fdt_max,
+        "FDT norm": np.average(fdt_norms),
         "SDT norm": np.average(sdtn_list),
     }
 
