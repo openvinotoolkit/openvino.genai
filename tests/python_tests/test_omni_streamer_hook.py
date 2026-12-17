@@ -3,7 +3,8 @@
 
 """VLMPipeline.generate(..., omni_streamer=...) on the PA backend, which streams through the omni streamer step hook.
 
-Needs a real Qwen3-Omni OV export in $QWEN3_OMNI_OV_MODEL, for example ~/models/qwen3_omni_dense_int8.
+Needs a real Qwen3-Omni OV export in $QWEN3_OMNI_OV_MODEL. Use an f32 export: with int8 weights chunked prefill
+moves the talker hidden states past the 1e-4 tolerance, even though the tokens stay the same.
 """
 
 from __future__ import annotations
