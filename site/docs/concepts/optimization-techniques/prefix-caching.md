@@ -38,9 +38,9 @@ last_call_config.cache_retention = ov_genai.CacheRetentionConfig(priority=-1)
   of the same priority, the [eviction order](#eviction-order) above applies.
 - A block shared by several requests keeps the highest unexpired priority among them, so one request's negative hint
   doesn't drop a prefix that other requests share.
-- After `ttl` the hint expires. `ttl` must be positive. Without `ttl` the hint doesn't expire: it lasts until the block
-  is overwritten or its scope updates or releases it, so set a `ttl` for per-session hints. To not protect a context at
-  all, send no hint.
+- After `ttl` the hint expires. A `ttl` of 0 expires at once, so the context isn't protected ("no pin"). Without `ttl`
+  the hint doesn't expire: it lasts until the block is overwritten or its scope updates or releases it, so set a `ttl`
+  for per-session hints.
 - A request without a hint adds priority 0, so a block that an earlier request marked `-1` but that is used again is
   no longer overwritten first.
 - The hint changes only which cached block is overwritten first. It never delays or preempts a running request.

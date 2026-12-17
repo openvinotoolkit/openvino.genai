@@ -30,14 +30,21 @@ public:
     using TimePoint = std::chrono::time_point<std::chrono::steady_clock>;
 
     /// Adds a hold. A hold of a non-empty @p scope replaces that scope's hold. Anonymous holds (empty scope) can't
-    /// be changed later, so an anonymous hold that another anonymous hold dominates is dropped.
+    /// be changed later, so an anonymous hold that another anonymous hold dominates is dropped. A hold that has
+    /// already expired at @p now (a zero TTL) adds nothing; for a scope, it removes that scope's hold.
     void add(const std::string& scope, int64_t priority, std::optional<TimePoint> expiry, TimePoint now) {
         remove_expired(now);
+        const bool expired = expiry && *expiry <= now;
         if (!scope.empty()) {
             remove_holds([&](const Hold& hold) {
                 return hold.scope == scope;
             });
-            m_holds.push_back({scope, priority, expiry});
+            if (!expired) {
+                m_holds.push_back({scope, priority, expiry});
+            }
+            return;
+        }
+        if (expired) {
             return;
         }
         const auto covers = [](const std::optional<TimePoint>& longer, const std::optional<TimePoint>& shorter) {

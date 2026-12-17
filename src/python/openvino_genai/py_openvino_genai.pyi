@@ -1312,10 +1312,11 @@ class CacheRetentionConfig:
         Parameters:
         priority: larger values are kept longer. Negative values are overwritten before blocks without a hint, for example
                   the last call of an agent that won't be resumed. (default: 0)
-        ttl:      datetime.timedelta, how long the hold lasts after the request finishes; must be positive. None: the hold
-                  doesn't expire, it lasts until the block is overwritten or the scope updates or releases it. Serving
-                  layers should set it for per-session hints, so contexts that are never resumed don't outrank newer ones
-                  indefinitely. To not protect a context at all, send no hint. (default: None)
+        ttl:      datetime.timedelta, how long the hold lasts after the request finishes; must not be negative. 0: the hold
+                  expires at once, so the request's context isn't protected ("no pin"). None: the hold doesn't expire, it
+                  lasts until the block is overwritten or the scope updates or releases it. Serving layers should set it
+                  for per-session hints, so contexts that are never resumed don't outrank newer ones indefinitely.
+                  (default: None)
         scope:    owner of the hold, for example an agent or session id. A block keeps one hold per scope; a later hold of
                   the same scope replaces it, and PrefixCache.update_retention() / release_retention() change only this
                   scope's holds. Empty: an anonymous hold that can't be changed and only expires. Scope names are not
@@ -4265,7 +4266,7 @@ class PrefixCache:
         """
                         Replaces the hold of retention.scope on every cached block that has an unexpired hold of that scope,
                         for example to lower an agent that waits for a tool or to raise a main agent for a new fan-out.
-                        retention.scope must not be empty.
+                        A zero ttl removes the scope's holds, like release_retention(). retention.scope must not be empty.
         """
 class PrefixCacheUpdateResult:
     """

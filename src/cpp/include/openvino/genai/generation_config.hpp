@@ -53,10 +53,10 @@ struct OPENVINO_GENAI_EXPORTS CacheRetentionConfig {
     /// Larger values are kept longer. Negative values are overwritten before blocks without a hint, for example the
     /// last call of an agent that won't be resumed.
     int64_t priority = 0;
-    /// How long the hold lasts after the request finishes; must be positive. Unset: the hold doesn't expire, it lasts
-    /// until the block is overwritten or the scope updates or releases it. Serving layers should set it for per-session
-    /// hints, so contexts that are never resumed don't outrank newer ones indefinitely. To not protect a context at
-    /// all, send no hint.
+    /// How long the hold lasts after the request finishes; must not be negative. 0: the hold expires at once, so the
+    /// request's context isn't protected ("no pin"). Unset: the hold doesn't expire, it lasts until the block is
+    /// overwritten or the scope updates or releases it. Serving layers should set it for per-session hints, so
+    /// contexts that are never resumed don't outrank newer ones indefinitely.
     std::optional<std::chrono::milliseconds> ttl = std::nullopt;
     /// Owner of the hold, for example an agent or session id. A block keeps one hold per scope; a later hold of the
     /// same scope replaces it, and PrefixCache::update_retention() and PrefixCache::release_retention() change only
@@ -68,7 +68,7 @@ struct OPENVINO_GENAI_EXPORTS CacheRetentionConfig {
         return priority == other.priority && ttl == other.ttl && scope == other.scope;
     }
 
-    /// Throws if ttl is set and not positive.
+    /// Throws if ttl is negative.
     void validate() const;
 };
 

@@ -468,7 +468,7 @@ void GenerationConfig::validate() const {
 
 void CacheRetentionConfig::validate() const {
     if (ttl.has_value()) {
-        OPENVINO_ASSERT(ttl->count() > 0, "cache_retention.ttl must be positive when set, got ", ttl->count(), " ms");
+        OPENVINO_ASSERT(ttl->count() >= 0, "cache_retention.ttl must not be negative, got ", ttl->count(), " ms");
     }
 }
 

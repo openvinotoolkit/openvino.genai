@@ -2183,3 +2183,20 @@ TEST(TestBlockManager, PrefixCacheLaterRequestWithoutHintLiftsNegativeRetention)
     EXPECT_EQ(get_restorable_tokens(block_manager, token_range(100, 8), 5), 0);
     block_manager.free_sequence(get_sequence_id(pressure));
 }
+
+TEST(TestBlockManager, BlockRetentionZeroTtlAddsNoHoldAndRemovesTheScopesHold) {
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::steady_clock::now();
+    ov::genai::BlockRetention retention;
+
+    // An anonymous hold with a zero TTL: no protection.
+    retention.add("", 30, now, now);
+    EXPECT_EQ(retention.get_priority(now), 0);
+
+    // A scoped hold with a zero TTL replaces, so removes, that scope's hold and keeps the others.
+    retention.add("main", 30, now + 10s, now);
+    retention.add("agent", 20, now + 10s, now);
+    retention.add("main", 30, now, now);
+    EXPECT_FALSE(retention.has_hold("main", now));
+    EXPECT_EQ(retention.get_priority(now), 20);
+}

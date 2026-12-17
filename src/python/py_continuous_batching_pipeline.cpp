@@ -489,7 +489,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
              R"(
                 Replaces the hold of retention.scope on every cached block that has an unexpired hold of that scope,
                 for example to lower an agent that waits for a tool or to raise a main agent for a new fan-out.
-                retention.scope must not be empty.
+                A zero ttl removes the scope's holds, like release_retention(). retention.scope must not be empty.
              )")
         .def("release_retention",
              &PrefixCache::release_retention,

@@ -58,7 +58,7 @@ config.cache_retention = ov::genai::CacheRetentionConfig{30, std::chrono::minute
 | Field | Meaning |
 |---|---|
 | `priority` | Larger values are kept longer. Negative values are overwritten before blocks without a hint, for example the last call of an agent. Default 0. |
-| `ttl` | How long the hold lasts after the request finishes; must be positive. Not set: the hold doesn't expire; it lasts until the block is overwritten or its scope updates or releases it. Set it for per-session hints. To not protect a context at all, send no hint. |
+| `ttl` | How long the hold lasts after the request finishes; must not be negative. 0: the hold expires at once, so the context isn't protected ("no pin"). Not set: the hold doesn't expire; it lasts until the block is overwritten or its scope updates or releases it. Set it for per-session hints. |
 | `scope` | Owner of the hold, for example an agent or session id. A block keeps one hold per scope; a later hint of the same scope replaces it. Empty: a hold that can't be changed later and only expires. |
 
 - A request without a hint adds priority 0. So a block that an earlier request marked `-1` (overwrite first) but that is
@@ -89,7 +89,7 @@ prefix_cache.release_retention("session-42/agent-a");
 
 | Method | Effect |
 |---|---|
-| `update_retention(config)` | Replaces the hold of `config.scope` on every cached block that scope still holds. |
+| `update_retention(config)` | Replaces the hold of `config.scope` on every cached block that scope still holds. A `ttl` of 0 removes them, like `release_retention`. |
 | `release_retention(scope)` | Removes the holds of `scope`. Blocks that other scopes hold keep those holds. |
 
 - Both return the number of cache blocks they changed (`num_blocks`), so the application can check the effect.

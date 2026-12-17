@@ -393,7 +393,8 @@ class OPENVINO_GENAI_EXPORTS PrefixCache {
 public:
     /**
      * @brief Replaces the hold of retention.scope on every cached block that has an unexpired hold of that scope,
-     * for example to lower an agent that waits for a tool or to raise a main agent for a new fan-out.
+     * for example to lower an agent that waits for a tool or to raise a main agent for a new fan-out. A zero ttl
+     * removes the scope's holds, like release_retention().
      * @param retention New hold; its scope must not be empty.
      */
     PrefixCacheUpdateResult update_retention(const CacheRetentionConfig& retention);
