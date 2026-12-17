@@ -11,7 +11,8 @@ genai-cli uses a built-in GenAI exporter when one supports the requested model. 
 command to Optimum Intel, which handles its own supported models.
 Exporters that require a specific Transformers version use that version for export. When the active environment
 has a different version, genai-cli restarts the export in a temporary environment managed by uv with the required
-version installed.
+version installed. Other packages an exporter needs at an exact version are installed without their dependencies into
+the genai-cli cache and imported in the running process.
 """
 
 import importlib.util

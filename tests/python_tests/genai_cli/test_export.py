@@ -14,11 +14,11 @@ from openvino_genai._cli.exporters import _import_exporter_modules, get_native_e
 from openvino_genai._cli.exporters.base import registered_exporters
 
 from genai_cli.utils import (
-    DEDICATED_TEST_ARCHITECTURES,
     EXPORTS,
     SUPPORTED_ARCHITECTURES,
     TASK_PIPELINES,
     TASK_SUBMODELS,
+    VAD_TASK,
     download,
     export,
     generates_text,
@@ -46,9 +46,9 @@ def exported_model(request, tmp_path_factory) -> tuple[str, str, Path, Path]:
 
 def test_every_native_exporter_is_tested():
     _import_exporter_modules()
-    assert set(registered_exporters()) == set(SUPPORTED_ARCHITECTURES) | DEDICATED_TEST_ARCHITECTURES
+    assert set(registered_exporters()) == set(SUPPORTED_ARCHITECTURES)
     for model_type in SUPPORTED_ARCHITECTURES:
-        assert set(get_native_exporter(model_type, None).TASKS) <= set(TASK_PIPELINES)
+        assert set(get_native_exporter(model_type, None).TASKS) <= set(TASK_PIPELINES) | {VAD_TASK}
 
 
 def test_export(exported_model):

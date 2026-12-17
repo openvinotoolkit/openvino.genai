@@ -12,7 +12,7 @@ import openvino as ov
 import pytest
 from openvino._offline_transformations import paged_attention_transformation
 
-from genai_cli.utils import EXPORTS, SUPPORTED_ARCHITECTURES, download, export
+from genai_cli.utils import EXPORTS, PIPELINE_ARCHITECTURES, download, export
 
 # The submodels of each model type whose stateful ScaledDotProductAttention blocks the SDPA -> PagedAttention
 # transformation converts. Submodels without a key/value cache have no state to page, the transformation rejects them.
@@ -31,7 +31,7 @@ _PAGED_ATTENTION_INPUTS = (
 
 
 def test_every_native_exporter_has_cb_compatible_submodels():
-    assert set(CB_COMPATIBLE_SUBMODELS) == set(SUPPORTED_ARCHITECTURES)
+    assert set(CB_COMPATIBLE_SUBMODELS) == set(PIPELINE_ARCHITECTURES)
 
 
 @pytest.mark.parametrize("model_type, task", EXPORTS, ids=[f"{model_type}-{task}" for model_type, task in EXPORTS])

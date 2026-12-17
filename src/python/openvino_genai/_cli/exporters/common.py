@@ -12,7 +12,7 @@ import gc
 import logging
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -354,7 +354,7 @@ def convert_tokenizer(model_dir: Path, output: Path, chat_template: str | None =
     ov.save_model(ov_detokenizer, output / OV_DETOKENIZER_NAME)
 
 
-def config_mismatches(name: str, actual, expected: dict) -> list[str]:
+def config_mismatches(name: str, actual: object, expected: Mapping[str, object]) -> list[str]:
     """Return configuration mismatch messages in key order, or one message for a non-dict value."""
     if not isinstance(actual, dict):
         return [f"{name} is {actual!r}, expected a mapping"]
@@ -367,13 +367,14 @@ def config_mismatches(name: str, actual, expected: dict) -> list[str]:
     ]
 
 
-def load_yaml_config(path: Path):
-    """The content of the YAML file ``path``, parsed like yaml.safe_load except that unquoted floats in exponent
-    notation without a decimal point or with an unsigned exponent (e.g. ``1e-4``, ``1.0e4``) are floats, not strings.
-    Quoted values stay strings. Raises ValueError when the file cannot be read or parsed as UTF-8 YAML."""
+def load_yaml_config(path: Path) -> object:
+    """Load UTF-8 YAML, treating unquoted values such as ``1e-4`` and ``1.0e4`` as floats.
+
+    Quoted values remain strings. Raise ValueError for file-access, decoding or YAML parsing errors.
+    """
     import yaml
 
-    # Configurations written for OmegaConf, e.g. FunASR's config.yaml, use these floats: OmegaConf reads them as floats.
+    # OmegaConf treats unquoted values such as 1e-4 as floats; PyYAML's default loader does not.
     class Loader(yaml.SafeLoader):
         pass
 

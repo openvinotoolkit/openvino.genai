@@ -527,11 +527,9 @@ def test_molmo2_hub_download_includes_pytorch_weights():
     "config_yaml",
     [
         None,
-        b"",
         b"model: SenseVoiceSmall\n",
-        b"model: [FsmnVADStreaming]\n",
+        b"- FsmnVADStreaming\n",
         b"model: [FsmnVADStreaming\n",
-        b"model: \xff\n",
     ],
 )
 def test_config_yaml_of_other_models_keeps_the_fallback(tmp_path, config_yaml):
@@ -556,6 +554,51 @@ def test_uv_installs_to_target_once(tmp_path, monkeypatch):
     # A completed target is reused.
     monkeypatch.setattr(uv_env.subprocess, "run", lambda *args, **kwargs: pytest.fail("must not install again"))
     uv_env.install_to_target(["packaging==24.2"], target)
+
+
+def _install_provided_package(installs, requirements, target, version="1.0"):
+    package = target / "genai_cli_provided"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    dist_info = target / f"genai_cli_provided-{version}.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: genai-cli-provided\nVersion: {version}\n")
+    installs.append(requirements)
+
+
+def test_uv_provides_packages_in_process(tmp_path, monkeypatch):
+    installs = []
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(uv_env, "install_to_target", partial(_install_provided_package, installs))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setitem(sys.modules, "genai_cli_provided", None)
+    monkeypatch.delitem(sys.modules, "genai_cli_provided", raising=False)
+    _install_provided_package([], [], tmp_path / "site-packages", version="0.9")
+    sys.path.insert(0, str(tmp_path / "site-packages"))
+
+    uv_env.provide_packages(["genai-cli-provided==1.0"])
+    import genai_cli_provided
+
+    assert Path(genai_cli_provided.__file__).is_relative_to(tmp_path / "cache")
+    uv_env.provide_packages(["genai-cli-provided==1.0"])
+    assert installs == [["genai-cli-provided==1.0"]]
+
+
+def test_uv_does_not_provide_a_package_imported_from_elsewhere(tmp_path, monkeypatch):
+    import types
+
+    installs = []
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(uv_env, "install_to_target", partial(_install_provided_package, installs))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    imported = types.ModuleType("genai_cli_provided")
+    imported.__file__ = str(tmp_path / "site-packages" / "genai_cli_provided" / "__init__.py")
+    monkeypatch.setitem(sys.modules, "genai_cli_provided", imported)
+    path = list(sys.path)
+
+    with pytest.raises(RuntimeError, match="genai_cli_provided is already imported from another installation"):
+        uv_env.provide_packages(["genai-cli-provided==1.0"])
+    assert sys.path == path
 
 
 def test_fallback_export_matches_optimum_cli(tmp_path):

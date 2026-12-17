@@ -3,13 +3,18 @@
 
 """Native export of the FunASR FSMN-VAD model (funasr/fsmn-vad).
 
-``openvino_model`` computes the frame posteriors of T consecutive feature frames of one recording and keeps no state
-between calls:
+``openvino_model`` processes T feature frames from one recording. Layer caches are passed explicitly between calls.
+
+Inputs:
 
 * ``speech`` [1, T, 400]: the 80-bin fbank features stacked by 5 frames (LFR) and normalized with am.mvn.
 * ``in_cache0`` ... ``in_cache3`` [1, 128, 19, 1]: the cache of each FSMN layer, zeros at the start of a recording.
+
+Outputs:
+
 * ``probabilities`` [1, T, 248]: the softmax posteriors of each frame, class 0 is silence.
-* ``out_cache0`` ... ``out_cache3`` [1, 128, 19, 1]: the caches to pass as ``in_cache0`` ... with the next frames.
+* ``out_cache0`` ... ``out_cache3`` [1, 128, 19, 1]: the caches to pass as ``in_cache0`` ... ``in_cache3`` with the
+  next frames.
 
 The output directory holds openvino_model.xml, openvino_model.bin, am.mvn, the checkpoint's config.yaml and
 configuration.json (unchanged, when present) and a config.json that identifies the model type and keeps the fields of
@@ -45,7 +50,7 @@ _ALLOW_PATTERNS = [_CHECKPOINT_FILE, *_SUPPORTING_FILES, "config.json"]
 _FUNASR_MODEL = "FsmnVADStreaming"
 _FUNASR_FRONTEND = "WavFrontendOnline"
 _FUNASR_ENCODER = "FSMN"
-# `speech` is defined as the features of this frontend, so checkpoints with another feature extraction are rejected.
+# Reject frontend changes that alter the expected `speech` features.
 _FRONTEND_CONF = {
     "fs": 16000,
     "window": "hamming",
@@ -56,8 +61,7 @@ _FRONTEND_CONF = {
     "lfr_m": 5,
     "lfr_n": 1,
 }
-# Segmentation settings of funasr/fsmn-vad, which applications of this export may rely on. A checkpoint may omit any of
-# them: these are also FunASR's defaults.
+# Supported segmentation values; missing fields are accepted because these match FunASR defaults.
 _MODEL_CONF = {
     "sample_rate": 16000,
     "detect_mode": 1,
@@ -77,7 +81,7 @@ _MODEL_CONF = {
     "frame_in_ms": 10,
     "frame_length_ms": 25,
 }
-# Segmentation settings a checkpoint may change, with their funasr/fsmn-vad values. The encoder does not use them.
+# Application-controlled segmentation settings; these checkpoint values are used only for warnings.
 _SEGMENTER_SETTINGS = {
     "max_end_silence_time": 800,
     "max_single_segment_time": 60000,
@@ -131,7 +135,7 @@ class FSMNVADExporter(NativeExporter):
 
     @classmethod
     def _validate_checkpoint(cls, model_dir: Path) -> dict:
-        """Checks the checkpoint files and the FunASR settings the exported model depends on; returns model_conf."""
+        """Validates checkpoint files and supported configuration; returns model_conf."""
         missing = [name for name in (_CHECKPOINT_FILE, _CMVN_FILE, _CONFIG_FILE) if not (model_dir / name).is_file()]
         if missing:
             raise ValueError(
@@ -188,7 +192,7 @@ class FSMNVADExporter(NativeExporter):
         # torch 2.6 cannot solve the shape guards of an unbounded frame dimension. The bound only applies to tracing:
         # the frame dimension of the OpenVINO model is unbounded.
         frames = Dim("frames", max=1_000_000)
-        ep = torch_export(encoder, args=(speech, *caches), dynamic_shapes=({1: frames}, None, None, None, None))
+        ep = torch_export(encoder, args=(speech, *caches), dynamic_shapes=({1: frames}, (None,) * 4))
         ov_model = convert_exported_program(ep, _INPUT_NAMES, _OUTPUT_NAMES)
         output.mkdir(parents=True, exist_ok=True)
         save_submodel(
@@ -197,11 +201,12 @@ class FSMNVADExporter(NativeExporter):
 
         for name in _SUPPORTING_FILES:
             src, dst = model_dir / name, output / name
-            if not src.is_file() or (dst.exists() and dst.samefile(src)):
+            if src.is_file() and dst.exists() and dst.samefile(src):
                 continue
             # Replace instead of overwriting: the destination may be a link to another file, such as a Hub cache blob.
             dst.unlink(missing_ok=True)
-            shutil.copyfile(src, dst)
+            if src.is_file():
+                shutil.copyfile(src, dst)
         source_config = model_dir / "config.json"
         config = json.loads(source_config.read_text(encoding="utf-8")) if source_config.is_file() else {}
         config["model_type"] = self.MODEL_TYPE
