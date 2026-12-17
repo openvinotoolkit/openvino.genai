@@ -3,11 +3,16 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include "continuous_batching/pipeline_base.hpp"
 
 #include "openvino/genai/lora_adapter.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
 #include "continuous_batching/cache/hidden_state_cache.hpp"
+#include "continuous_batching/paged_kv_view.hpp"
+#include "continuous_batching/step_hook.hpp"
+#include "continuous_batching/speculation_hook.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
 namespace ov::genai {
@@ -19,6 +24,8 @@ class ContinuousBatchingPipeline::ContinuousBatchingImpl : public ContinuousBatc
 protected:
     std::shared_ptr<ContinuousBatchingScheduler> m_scheduler;
     std::shared_ptr<ModelRunner> m_model_runner;
+    // Not owning: it must not keep the caches alive past Scheduler::release().
+    std::weak_ptr<CacheOrchestrator> m_cache_orchestrator;
     // Only for models exporting intermediate hidden states, with prefix caching on.
     std::unique_ptr<HiddenStateCache> m_hidden_state_cache;
     std::optional<AdapterController> m_adapter_controller;
@@ -39,8 +46,6 @@ protected:
 
     // for perf metrics
     size_t m_batch_size = 0; // stored number of processed tokens on last step
-    // the validation windows that the last step validated, by request id
-    std::unordered_map<uint64_t, SamplerOutput::ValidatedWindow> m_validated_windows;
 
     // flag to enable validation mode for sampler
     bool m_is_validation_mode_enabled = false;
@@ -60,6 +65,16 @@ protected:
     std::vector<ov::Tensor> m_current_step_rotation_deltas;
 
     std::shared_ptr<ov::genai::CacheRotationCalculator> m_cache_rotation_calculator;
+
+    // Model-specific step work (LFM3-Omni speech frames), or the omni streamer hook installed by the first
+    // generate_with_omni_streamer() call; null otherwise.
+    std::shared_ptr<IStepHook> m_step_hook;
+    // Proposes the candidates of each next validation window; null otherwise.
+    std::shared_ptr<ISpeculationHook> m_speculation_hook;
+    // Ids of the requests m_speculation_hook got through on_request_added() and has not seen removed yet.
+    std::unordered_set<uint64_t> m_speculation_requests;
+    // m_speculation_hook->needs_hidden_states() as asked at install.
+    bool m_speculation_needs_hidden_states = false;
 
 
 #ifdef DEBUG_CACHE_STATE_DUMP
@@ -109,6 +124,9 @@ protected:
     void _prepare_rotation_data_storage(const SchedulerConfig& normalized_config, size_t embedding_size);
     void _set_adaptive_rkv_diversity_blocks(const SchedulerConfig& sched_config, const ContinuousBatchingScheduler::Output& scheduler_output);
 
+    /// Switches to embeddings inputs; without m_inputs_embedder a step hook supplies every input and position id.
+    void _init_embeddings_inputs();
+
     void _validate_linear_verifier_constraints() const;
 
     /// Reserves LA live + scratch rows for speculative verification.
@@ -139,9 +157,62 @@ protected:
 
     void _fail_pipeline(std::exception_ptr error) noexcept;
     void _throw_if_failed() const;
+    /// The caller holds m_awaiting_requests_mutex.
+    void _install_step_hook_locked(std::shared_ptr<IStepHook> hook);
+    /// Installs the omni streamer hook unless a hook is installed, and returns the installed hook.
+    std::shared_ptr<IStepHook> _install_omni_streamer_hook();
+    /// Lets m_model_runner ask per request what to export; the rule reads m_step_hook on every call.
+    void _install_hidden_state_export_policy();
+    /// What m_model_runner exports for request: Accumulate for return_omni_outputs, else the step hook's answer.
+    HiddenStateExport _hidden_state_export_of(const SequenceGroup& request) const;
     void _step();
+    /// Tells m_speculation_hook what the main model ran for each request scheduled in this step.
+    void _report_step_results(const ContinuousBatchingScheduler::Output& scheduler_output,
+                              const SamplerOutput& sampler_output);
+    /// Appends the hook's candidates to requests scheduled in this step without a pending window.
+    void _append_proposed_candidates(const ContinuousBatchingScheduler::Output& scheduler_output);
+    /// The largest window the hook may fill for a sequence with generated_len tokens.
+    size_t _max_candidates(const SequenceGroup& request, size_t generated_len) const;
+    /// Moves the processed prefix of a request that no step has scheduled yet back to at most processed_tokens.
+    /// Returns false when a linear-attention re-restore ran out of memory; the request then carries the error.
+    bool _rewind_awaiting_request_prefix(const SequenceGroup::Ptr& request, size_t processed_tokens);
+    /// Frees the blocks of a request that no step has scheduled yet and restores its prefix up to ceiling.
+    virtual void _restore_awaiting_request_prefix(const SequenceGroup::Ptr& request, size_t ceiling);
 
     virtual void drop_requests();
+
+    /// Ends the step state of request once, if it has one.
+    void _end_step_state(const SequenceGroup::Ptr& request, GenerationStatus status);
+    /// Tells m_speculation_hook once that a pulled request is removed; awaiting requests were never added.
+    void _end_speculation_request(const SequenceGroup::Ptr& request, GenerationStatus status);
+
+    /// Requests with step state that sample in this step, without a stopped or cancelled handle.
+    std::vector<SequenceGroup::Ptr> _collect_step_requests() const;
+
+    /// Checks the step hook's outcomes against its requests and applies their next inputs and endings.
+    /// @return Requests failed by an outcome with an error, kept until the end of the step.
+    std::vector<SequenceGroup::Ptr> _apply_request_outcomes(const std::vector<SequenceGroup::Ptr>& requests,
+                                                            std::vector<IStepHook::RequestOutcome> outcomes,
+                                                            SamplerOutput& sampler_output);
+
+    /// Frees the blocks of a failed request and ends it in both hooks. Keeps the first error and logs each one.
+    void _end_failed_request(const SequenceGroup::Ptr& request, const char* action, std::exception_ptr& first_error);
+
+    /// Frees and removes the requests a step hook failed in this step; the pipeline stays usable.
+    void _release_failed_requests(const std::vector<SequenceGroup::Ptr>& failed);
+
+    /// Applies a model's ending to request; finished sequences go to sampler_output.m_dropped_sequences.
+    void _apply_model_ending(const SequenceGroup::Ptr& request,
+                             const IStepHook::Ending& ending,
+                             SamplerOutput& sampler_output);
+
+    /// add_request() with the step hook payload of the request; a non-null payload must be taken by the step hook.
+    GenerationHandle _add_request(uint64_t request_id,
+                                  const ov::Tensor& input_ids,
+                                  const GenerationConfig& sampling_params,
+                                  std::optional<ov::Tensor> prompt_ids,
+                                  std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs,
+                                  std::shared_ptr<StepRequestPayload> step_payload);
 
 public:
     ContinuousBatchingImpl(const std::shared_ptr<ov::Model>& model,
@@ -178,28 +249,40 @@ public:
     // Removes a request that add_request() queued and no step has pulled yet.
     void discard_awaiting_request(uint64_t request_id);
 
-    virtual void generate_candidates_for_prompt_lookup();
-
     virtual bool supports_embedding_prefix_verification() const {
-        return false;
+        return m_speculation_hook != nullptr;
     }
 
     virtual void initialize_prefix_cache(const SequenceGroup::Ptr& group) {
         if (!m_scheduler->get_config().enable_prefix_caching) {
             return;
         }
-        if (m_hidden_state_cache && group->get_sampling_parameters().return_omni_outputs) {
+        if (m_hidden_state_cache && _hidden_state_export_of(*group) == HiddenStateExport::Accumulate) {
             _restore_prefix_with_hidden_states(group);
         } else {
             m_scheduler->restore_cached_blocks(group);
         }
     }
 
-    virtual bool sync_embeddings_after_candidates() const {
-        return !m_is_validation_mode_enabled;
-    }
-
     void step() override;
+
+    /// @brief Installs write-once step work, which supplies all embeddings and position ids without an inputs embedder.
+    /// Prefers "hidden_states" to "last_hidden_state"; throws if a hook exists, requests are queued or neither exists.
+    void set_step_hook(std::shared_ptr<IStepHook> hook);
+
+    /// @brief Installs write-once draft proposals; needs validation mode. Call it before the first step or on the
+    /// thread that drives step().
+    void set_speculation_hook(std::shared_ptr<ISpeculationHook> hook);
+
+    /// @brief The token embedding of a model with embedding inputs, else null.
+    EmbeddingsModel::Ptr get_embedding_model() const;
+
+    /// @brief The main infer request's tensor called name; the Eagle3 tree KV reorder binds caches through it.
+    ov::Tensor get_tensor_by_name(const std::string& name);
+
+    /// @brief The live paged K/V of layer_ids for request_id, whose past_len is its processed token count.
+    /// Needs one running sequence and no cache eviction; call it on the thread that drives step().
+    PagedKvView get_paged_kv_view(uint64_t request_id, const std::vector<size_t>& layer_ids);
 
     /**
      * input_ids is a batch of input ids for generation, which can be either raw prompts or already encoded token ids,
@@ -221,7 +304,8 @@ public:
         std::shared_ptr<OmniStreamerBase> omni_streamer,
         const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids_list = std::nullopt,
         const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
-        const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
+        const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt,
+        const std::vector<std::shared_ptr<StepRequestPayload>>& step_payloads = {}) override;
 
     /**
      * Updates LoRA adapters for current generation call

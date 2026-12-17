@@ -160,27 +160,23 @@ Text2SpeechDecodedResults Qwen3TTSImpl::decode_from_prefill(const ov::Tensor& ta
     return result;
 }
 
-Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>& texts,
-                                                 const ov::Tensor& speaker_embedding,
-                                                 const SpeechGenerationConfig& generation_config) {
-    Text2SpeechDecodedResults result;
-    result.output_sample_rate = m_engine.output_sample_rate();
+Qwen3TTSResolvedInputs resolve_qwen3_tts_inputs(Qwen3TTSCodecEngine& engine,
+                                                const std::vector<std::string>& texts,
+                                                const ov::Tensor& speaker_embedding,
+                                                const SpeechGenerationConfig& generation_config) {
+    Qwen3TTSResolvedInputs inputs;
 
-    auto generation_start = std::chrono::steady_clock::now();
+    const std::string language = engine.normalize_text_language(generation_config.language);
+    const std::string speaker = engine.normalize_speaker(generation_config.speaker);
+    const bool base_model = engine.is_base_model();
 
-    std::vector<bool> suppress_tokens = m_engine.compute_suppress_tokens();
-
-    const std::string language = m_engine.normalize_text_language(generation_config.language);
-    const std::string speaker = m_engine.normalize_speaker(generation_config.speaker);
-    const bool base_model = m_engine.is_base_model();
-
-    if (m_engine.tts_model_type() == "voice_design") {
+    if (engine.tts_model_type() == "voice_design") {
         OPENVINO_ASSERT(generation_config.speaker.empty(),
                         "Qwen3 VoiceDesign does not support 'speaker'. Remove speaker and use 'instruct'.");
         OPENVINO_ASSERT(!speaker_embedding,
                         "Qwen3 VoiceDesign does not accept external speaker_embedding. Use language/instruct only.");
         OPENVINO_ASSERT(!generation_config.instruct.empty(), "Qwen3 VoiceDesign requires a non-empty 'instruct' property.");
-    } else if (m_engine.tts_model_type() == "custom_voice") {
+    } else if (engine.tts_model_type() == "custom_voice") {
         OPENVINO_ASSERT( !speaker_embedding,
             "Qwen3 CustomVoice does not accept external speaker_embedding. Use 'speaker' property instead.");
         OPENVINO_ASSERT(!speaker.empty(), "Qwen3 CustomVoice requires a non-empty 'speaker' property.");
@@ -204,12 +200,12 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>&
 
     ov::Tensor effective_speaker_embedding = speaker_embedding;
     if (base_model && !effective_speaker_embedding && generation_config.ref_audio) {
-        effective_speaker_embedding = m_engine.extract_qwen3_speaker_embedding_from_audio(generation_config.ref_audio);
+        effective_speaker_embedding = engine.extract_qwen3_speaker_embedding_from_audio(generation_config.ref_audio);
     }
 
     // Surface the resolved speaker embedding so callers can persist and reuse it (x-vector mode).
     if (base_model && effective_speaker_embedding) {
-        result.speaker_embedding = effective_speaker_embedding;
+        inputs.speaker_embedding = effective_speaker_embedding;
     }
 
     // ICL voice-clone path: triggered when ref_text or ref_codec_ids is provided.
@@ -220,6 +216,7 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>&
          static_cast<bool>(generation_config.ref_audio) ||
          static_cast<bool>(generation_config.ref_codec_ids));
 
+    inputs.texts.reserve(texts.size());
     if (has_qwen_voice_clone_props) {
         OPENVINO_ASSERT(!generation_config.ref_text.empty(),
                         "Qwen3 Base ICL voice cloning requires non-empty 'ref_text'.");
@@ -230,52 +227,66 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>&
 
         ov::Tensor resolved_ref_code = generation_config.ref_codec_ids;
         if (!resolved_ref_code && generation_config.ref_audio) {
-            resolved_ref_code = m_engine.extract_qwen3_ref_code_from_audio(generation_config.ref_audio);
+            resolved_ref_code = engine.extract_qwen3_ref_code_from_audio(generation_config.ref_audio);
         }
 
         OPENVINO_ASSERT(resolved_ref_code,
                         "Qwen3 Base ICL voice cloning requires reference codec ids: pass 'ref_codec_ids' "
                         "or provide 'ref_audio' so ref codes can be extracted.");
 
-        Qwen3VoiceClonePrompt prompt;
-        prompt.ref_spk_embedding = effective_speaker_embedding;
-        prompt.ref_text = generation_config.ref_text;
-        prompt.ref_code = resolved_ref_code;
-
         // Surface the resolved clone artifacts so callers can persist and reuse them (ICL mode).
-        result.speaker_embedding = effective_speaker_embedding;
-        result.ref_codec_ids = resolved_ref_code;
+        inputs.ref_codec_ids = resolved_ref_code;
 
         for (const auto& text : texts) {
-            auto decoded = generate_voice_clone(text, prompt, generation_config);
-            result.speeches.insert(result.speeches.end(), decoded.speeches.begin(), decoded.speeches.end());
-            result.perf_metrics.num_generated_samples += decoded.perf_metrics.num_generated_samples;
+            auto prefill = engine.build_voice_clone_prefill(text,
+                                                            generation_config.ref_text,
+                                                            effective_speaker_embedding,
+                                                            resolved_ref_code,
+                                                            generation_config);
+            inputs.texts.push_back({std::move(prefill.prefill), std::move(prefill.ref_codec_ids)});
         }
-
-        auto generation_end = std::chrono::steady_clock::now();
-        result.perf_metrics.raw_metrics.generate_durations.emplace_back(
-            PerfMetrics::get_microsec(generation_end - generation_start));
-        result.perf_metrics.evaluate_statistics();
-        m_perf_metrics = result.perf_metrics;
-        m_engine.perf_print_and_reset(m_talker_prefill_tokens);
-        m_talker_prefill_tokens = 0;
-        return result;
+        return inputs;
     }
 
     for (const auto& text : texts) {
         auto tokenization_start = std::chrono::steady_clock::now();
         const std::string assistant_text = "<|im_start|>assistant\n" + text + "<|im_end|>\n<|im_start|>assistant\n";
-        auto input = m_engine.tokenizer().encode(assistant_text);
-        auto input_ids_tensor = input.input_ids;
+        auto input = engine.tokenizer().encode(assistant_text);
         auto tokenization_end = std::chrono::steady_clock::now();
-        result.perf_metrics.raw_metrics.tokenization_durations.emplace_back(
-            PerfMetrics::get_microsec(tokenization_end - tokenization_start));
+        inputs.tokenization_durations.emplace_back(PerfMetrics::get_microsec(tokenization_end - tokenization_start));
 
-        auto prefill = m_engine.build_prefill(input_ids_tensor, effective_speaker_embedding, generation_config,
-                                              language, speaker, base_model);
+        auto prefill = engine.build_prefill(input.input_ids,
+                                            effective_speaker_embedding,
+                                            generation_config,
+                                            language,
+                                            speaker,
+                                            base_model);
+        inputs.texts.push_back({std::move(prefill), ov::Tensor{}});
+    }
+    return inputs;
+}
 
-        auto decoded = decode_from_prefill(prefill.talker_prefill, prefill.tts_pad, prefill.trailing_text_hidden,
-                                          generation_config, suppress_tokens);
+Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>& texts,
+                                                 const ov::Tensor& speaker_embedding,
+                                                 const SpeechGenerationConfig& generation_config) {
+    Text2SpeechDecodedResults result;
+    result.output_sample_rate = m_engine.output_sample_rate();
+
+    auto generation_start = std::chrono::steady_clock::now();
+
+    const auto inputs = resolve_qwen3_tts_inputs(m_engine, texts, speaker_embedding, generation_config);
+    result.speaker_embedding = inputs.speaker_embedding;
+    result.ref_codec_ids = inputs.ref_codec_ids;
+    result.perf_metrics.raw_metrics.tokenization_durations = inputs.tokenization_durations;
+
+    const std::vector<bool> suppress_tokens = m_engine.compute_suppress_tokens();
+    for (const auto& text : inputs.texts) {
+        auto decoded = decode_from_prefill(text.prefill.talker_prefill,
+                                           text.prefill.tts_pad,
+                                           text.prefill.trailing_text_hidden,
+                                           generation_config,
+                                           suppress_tokens,
+                                           text.ref_codec_ids);
         result.speeches.insert(result.speeches.end(), decoded.speeches.begin(), decoded.speeches.end());
         result.perf_metrics.num_generated_samples += decoded.perf_metrics.num_generated_samples;
     }
@@ -288,23 +299,6 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>&
     m_engine.perf_print_and_reset(m_talker_prefill_tokens);
     m_talker_prefill_tokens = 0;
     return result;
-}
-
-Text2SpeechDecodedResults Qwen3TTSImpl::generate_voice_clone(const std::string& text,
-                                                             const Qwen3VoiceClonePrompt& prompt,
-                                                             const SpeechGenerationConfig& generation_config) {
-    const std::vector<bool> suppress_tokens = m_engine.compute_suppress_tokens();
-    const auto prefill = m_engine.build_voice_clone_prefill(text,
-                                                           prompt.ref_text,
-                                                           prompt.ref_spk_embedding,
-                                                           prompt.ref_code,
-                                                           generation_config);
-    return decode_from_prefill(prefill.prefill.talker_prefill,
-                               prefill.prefill.tts_pad,
-                               prefill.prefill.trailing_text_hidden,
-                               generation_config,
-                               suppress_tokens,
-                               prefill.ref_codec_ids);
 }
 
 ov::Shape Qwen3TTSImpl::get_speaker_embedding_shape() const {

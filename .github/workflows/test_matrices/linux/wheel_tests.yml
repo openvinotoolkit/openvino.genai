@@ -116,6 +116,7 @@
     # Transformers 5.5 is failing, pin 5.0 for now; tracking issue CVS-194062.
     python -m pip install transformers==5.0.0
     python -m pytest -v ./tests/python_tests/test_vlm_pipeline.py -k "not test_vlm_pipeline_match_optimum_with_resolutions and not videochat and not qwen3-vl and not qwen3.5 and not qwen35 and not eagle3" -m "not transformers_lower_v5" --override-ini cache_dir=/mount/caches/pytest/
+    python -m pytest -s -v tests/python_tests/test_vlm_chat_failure.py -k "qwen2.5-vl" --override-ini cache_dir=/mount/caches/pytest/
     python -m pytest -v ./tests/python_tests/test_logprobs.py -m vlm
   timeout: 90
   components:
@@ -161,7 +162,7 @@
     python -m pip install --no-deps "git+https://github.com/huggingface/optimum-intel.git@c46fb912366bc9d25b8395621d885a457369228d#egg=optimum-intel"
     # TODO(CVS-198293): Drop manual dependencies and the commit pin when Qwen supports a Gradio release with Pillow 13.
     python -m pip install --no-deps qwen-tts==0.1.1 "gradio @ git+https://github.com/gradio-app/gradio.git@d6972ed9d1185634cea083e0263839543d5ceb8d"
-    python -m pytest -s -v tests/python_tests/test_qwen3_tts_pipeline.py --override-ini cache_dir=/mount/caches/pytest/
+    python -m pytest -s -v tests/python_tests/test_qwen3_tts_pipeline.py tests/python_tests/test_qwen3_tts_pa.py --override-ini cache_dir=/mount/caches/pytest/
   timeout: 90
   components:
     - speech_generation
@@ -215,12 +216,13 @@
 - name: API tests
   cmd: |-
     # lfm2 conversion fails in CI: CVS-195736
-    python -m pytest -v ./tests/python_tests/test_continuous_batching.py -k "not eagle3 and not qwen35_mtp and not transformers_lower_v5 and not lfm2" -m "not vlm and not real_models and not nightly" ./tests/python_tests/test_generation_config.py ./tests/python_tests/test_sampling.py ./tests/python_tests/test_logprobs.py ./tests/python_tests/test_text_streamer.py
+    python -m pytest -v ./tests/python_tests/test_continuous_batching.py -k "not eagle3 and not qwen35_mtp and not transformers_lower_v5 and not lfm2" -m "not vlm and not real_models and not nightly" ./tests/python_tests/test_generation_config.py ./tests/python_tests/test_sampling.py ./tests/python_tests/test_logprobs.py ./tests/python_tests/test_text_streamer.py ./tests/python_tests/test_prompt_lookup.py
   timeout: 60
   components:
     - continuous_batching
     - sampling
     - text_streamer
+    - prompt_lookup
 
 - name: Rag tests
   cmd: |-
@@ -313,7 +315,7 @@
 - name: EAGLE3 speculative decoding tests
   cmd: |-
     python -m pip install transformers==4.57.6
-    python -m pytest -v ./tests/python_tests/test_continuous_batching.py -k "eagle3"
+    python -m pytest -v ./tests/python_tests/test_continuous_batching.py ./tests/python_tests/test_eagle3_tree_tiny.py -k "eagle3"
   timeout: 90
   components:
     - speculative_decoding
@@ -322,7 +324,7 @@
   cmd: |-
     python -m pip install git+https://github.com/openvino-agent/optimum-intel.git@support_mtp
     python -m pip install transformers==5.8.0
-    python -m pytest -v ./tests/python_tests/test_stateful_speculative_decoding.py -k "gemma4_mtp"
+    python -m pytest -v ./tests/python_tests/test_stateful_speculative_decoding.py ./tests/python_tests/test_gemma4_mtp_cb.py -k "gemma4_mtp"
   timeout: 90
   components:
     - speculative_decoding
@@ -497,6 +499,7 @@
     # optimum-intel commit SHA from main branch where MiniCPM-V-4.7 support was added, will be included in the next release after v2.2.0
     python -m pip install --no-deps "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@6e6bc79e206dffbd79370914bfa417fa0e7b0129"
     python -m pytest -s -v tests/python_tests/test_vlm_pipeline.py -k "minicpmv47" --override-ini cache_dir=/mount/caches/pytest/
+    python -m pytest -s -v tests/python_tests/test_vlm_chat_failure.py -k "minicpmv47" --override-ini cache_dir=/mount/caches/pytest/
   timeout: 15
   components:
     - visual_language

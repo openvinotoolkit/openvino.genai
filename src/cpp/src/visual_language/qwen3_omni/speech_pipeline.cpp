@@ -13,7 +13,9 @@
 #include <nlohmann/json.hpp>
 #include <numeric>
 #include <random>
+#include <set>
 
+#include "continuous_batching/pipeline_impl.hpp"
 #include "json_utils.hpp"
 #include "logger.hpp"
 #include "omni/speech_streamer_utils.hpp"
@@ -35,6 +37,28 @@ ov::AnyMap speech_compilation_props(const ov::AnyMap& properties,
     return props;
 }
 
+/// @brief Plugin properties of the speech submodels, and the scheduler config of a talker that runs on continuous
+/// batching.
+struct SpeechBackend {
+    ov::AnyMap plugin_properties;
+    std::optional<ov::genai::SchedulerConfig> talker_scheduler_config;
+};
+
+SpeechBackend split_speech_backend(const ov::AnyMap& properties) {
+    const bool talker_on_paged_attention = ov::genai::utils::explicitly_requires_paged_attention(properties);
+    auto [plugin_properties, attention_backend] = ov::genai::utils::extract_attention_backend(properties);
+    if (!talker_on_paged_attention) {
+        return {std::move(plugin_properties), std::nullopt};
+    }
+    auto latency_config = ov::genai::utils::get_latency_oriented_scheduler_config();
+    // A restored prefix recomputes the last prompt row alone, which changes its numerics against a full prefill;
+    // talker prompts are rarely shared anyway.
+    latency_config.enable_prefix_caching = false;
+    auto [talker_properties, scheduler_config] =
+        ov::genai::utils::extract_scheduler_config(plugin_properties, latency_config);
+    return {std::move(talker_properties), scheduler_config};
+}
+
 /// @brief Wrap a finished waveform (or nothing) into TalkerResults, stamping how long the call took.
 ov::genai::TalkerResults build_speech_result(ov::Tensor waveform,
                                             std::chrono::steady_clock::time_point start_time) {
@@ -52,6 +76,50 @@ ov::genai::TalkerResults build_speech_result(ov::Tensor waveform,
 }  // namespace
 
 namespace ov::genai {
+
+/// @brief The talker on an embedder-less continuous batching core with a step hook. It derives from
+/// ContinuousBatchingPipeline only to reach the protected core class and its request payloads.
+class Qwen3OmniTalkerContinuousBatching final : public ContinuousBatchingPipeline {
+public:
+    Qwen3OmniTalkerContinuousBatching(const std::shared_ptr<ov::Model>& model,
+                                      const SchedulerConfig& scheduler_config,
+                                      const std::string& device,
+                                      const ov::AnyMap& properties,
+                                      const GenerationConfig& generation_config,
+                                      std::shared_ptr<IStepHook> step_hook)
+        : m_core(std::make_shared<Core>(model,
+                                        /*inputs_embedder=*/nullptr,
+                                        Tokenizer{},
+                                        scheduler_config,
+                                        device,
+                                        properties,
+                                        generation_config)) {
+        m_core->set_step_hook(std::move(step_hook));
+        m_impl = m_core;
+    }
+
+    /// @brief Queues the request of payload; step() runs it.
+    GenerationHandle add_talker_request(uint64_t request_id,
+                                        const std::shared_ptr<Qwen3OmniTalkerPayload>& payload,
+                                        const GenerationConfig& generation_config) {
+        // The pipeline holds no other request: each talker call adds one and steps until it is removed.
+        return m_core->_add_request(request_id,
+                                    payload->talker_input,
+                                    generation_config,
+                                    std::nullopt,
+                                    std::nullopt,
+                                    payload);
+    }
+
+private:
+    class Core final : public ContinuousBatchingImpl {
+    public:
+        using ContinuousBatchingImpl::_add_request;
+        using ContinuousBatchingImpl::ContinuousBatchingImpl;
+    };
+
+    std::shared_ptr<Core> m_core;
+};
 
 namespace {
 
@@ -165,16 +233,22 @@ Qwen3OmniSpeechPipeline::Qwen3OmniSpeechPipeline(const std::filesystem::path& mo
                                                  const std::string& device,
                                                  const ov::AnyMap& properties)
     : m_config(Qwen3OmniSpeechConfig::from_vlm_config(config)) {
+    const SpeechBackend backend = split_speech_backend(properties);
+    auto read_model = [&](const std::string& filename) -> std::shared_ptr<ov::Model> {
+        auto path = model_dir / (filename + ".xml");
+        if (!std::filesystem::exists(path)) {
+            return nullptr;
+        }
+        return utils::singleton_core().read_model(path);
+    };
     // Load all 6 speech sub-models (all optional). See speech_compilation_props() for the
     // per-submodel GPU precision rules.
     auto load_model = [&](const std::string& filename, bool force_fp32 = false) -> ov::InferRequest {
-        auto path = model_dir / (filename + ".xml");
-        if (!std::filesystem::exists(path)) {
+        auto model = read_model(filename);
+        if (!model) {
             return {};
         }
-        auto model = utils::singleton_core().read_model(path);
-
-        auto compilation_props = speech_compilation_props(properties, device, force_fp32, filename);
+        auto compilation_props = speech_compilation_props(backend.plugin_properties, device, force_fp32, filename);
         auto compiled = utils::singleton_core().compile_model(model, device, compilation_props);
         return compiled.create_infer_request();
     };
@@ -182,7 +256,10 @@ Qwen3OmniSpeechPipeline::Qwen3OmniSpeechPipeline(const std::filesystem::path& mo
     // Load thinker text embeddings for TTS special token embedding
     m_thinker_text_embeddings = load_model("openvino_text_embeddings_model");
 
-    m_talker = load_model("openvino_talker_model");
+    load_talker(read_model("openvino_talker_model"),
+                device,
+                backend.plugin_properties,
+                backend.talker_scheduler_config);
     m_talker_text_embeddings = load_model("openvino_talker_text_embeddings_model");
     m_talker_projections = load_model("openvino_talker_projections_model");
     m_code_predictor = load_model("openvino_code_predictor_model", true);
@@ -198,27 +275,35 @@ Qwen3OmniSpeechPipeline::Qwen3OmniSpeechPipeline(const ModelsMap& models_map,
                                                  const std::string& default_device,
                                                  const ov::AnyMap& properties)
     : m_config(Qwen3OmniSpeechConfig::from_vlm_config(config)) {
+    const SpeechBackend backend = split_speech_backend(properties);
+    auto read_model = [&](const std::string& name) -> std::shared_ptr<ov::Model> {
+        auto it = models_map.find(name);
+        if (it == models_map.end()) {
+            return nullptr;
+        }
+        const auto& [ir, weights] = it->second;
+        return utils::singleton_core().read_model(ir, weights);
+    };
+    auto device_of = [&](const std::string& name) -> const std::string& {
+        auto dev_it = device_mapping.find(name);
+        return dev_it != device_mapping.end() ? dev_it->second : default_device;
+    };
     // Compile each submodel from its in-memory IR + weights, placing it on the device named in
     // device_mapping (falling back to default_device). Submodels absent from models_map stay empty
     // and trip the availability check in initialize().
     auto load_model = [&](const std::string& name, bool force_fp32 = false) -> ov::InferRequest {
-        auto it = models_map.find(name);
-        if (it == models_map.end()) {
+        auto model = read_model(name);
+        if (!model) {
             return {};
         }
-        const auto& [ir, weights] = it->second;
-        auto model = utils::singleton_core().read_model(ir, weights);
-
-        auto dev_it = device_mapping.find(name);
-        const std::string& device = dev_it != device_mapping.end() ? dev_it->second : default_device;
-
-        auto compilation_props = speech_compilation_props(properties, device, force_fp32, name);
+        const std::string& device = device_of(name);
+        auto compilation_props = speech_compilation_props(backend.plugin_properties, device, force_fp32, name);
         auto compiled = utils::singleton_core().compile_model(model, device, compilation_props);
         return compiled.create_infer_request();
     };
 
     m_thinker_text_embeddings = load_model("text_embeddings");
-    m_talker = load_model("talker");
+    load_talker(read_model("talker"), device_of("talker"), backend.plugin_properties, backend.talker_scheduler_config);
     m_talker_text_embeddings = load_model("talker_text_embeddings");
     m_talker_projections = load_model("talker_projections");
     m_code_predictor = load_model("code_predictor", true);
@@ -227,10 +312,60 @@ Qwen3OmniSpeechPipeline::Qwen3OmniSpeechPipeline(const ModelsMap& models_map,
     initialize(config_dir_path);
 }
 
+Qwen3OmniSpeechPipeline::~Qwen3OmniSpeechPipeline() = default;
+
+void Qwen3OmniSpeechPipeline::load_talker(const std::shared_ptr<ov::Model>& model,
+                                          const std::string& device,
+                                          const ov::AnyMap& properties,
+                                          const std::optional<SchedulerConfig>& scheduler_config) {
+    if (!model) {
+        return;
+    }
+    // Detect vocab_size from talker logits output and build suppress_tokens list
+    // Suppress tokens in [vocab_size-1024, vocab_size) except codec_eos_token_id
+    const auto logits_pshape = model->output("logits").get_partial_shape();
+    if (logits_pshape.rank().is_static()) {
+        auto vocab_dim = logits_pshape[logits_pshape.rank().get_length() - 1];
+        if (vocab_dim.is_static()) {
+            m_config.talker_vocab_size = static_cast<size_t>(vocab_dim.get_length());
+            auto suppress_start = static_cast<int64_t>(m_config.talker_vocab_size) - 1024;
+            if (suppress_start < 0)
+                suppress_start = 0;
+            for (int64_t i = suppress_start; i < static_cast<int64_t>(m_config.talker_vocab_size); i++) {
+                if (i != m_config.codec_eos_token_id) {
+                    m_config.talker_suppress_tokens.push_back(i);
+                }
+            }
+            GENAI_INFO("Speech: suppressing %zu special tokens in range [%lld, %zu)",
+                       m_config.talker_suppress_tokens.size(),
+                       (long long)suppress_start,
+                       m_config.talker_vocab_size);
+        }
+    }
+
+    // FP32 on GPU stays required for the speech models (see speech_compilation_props()); the continuous batching
+    // talker is not validated on GPU.
+    const auto compilation_props = speech_compilation_props(properties, device, false, "talker");
+    if (!scheduler_config) {
+        m_talker = utils::singleton_core().compile_model(model, device, compilation_props).create_infer_request();
+        return;
+    }
+    // The pipeline default EOS spares the empty tokenizer; the step hook ends a request on codec EOS itself.
+    GenerationConfig talker_defaults;
+    talker_defaults.set_eos_token_id(m_config.codec_eos_token_id);
+    m_talker_cb = std::make_unique<Qwen3OmniTalkerContinuousBatching>(model,
+                                                                      *scheduler_config,
+                                                                      device,
+                                                                      compilation_props,
+                                                                      talker_defaults,
+                                                                      std::make_shared<Qwen3OmniTalkerStepHook>(*this));
+    GENAI_INFO("Speech: talker runs on continuous batching");
+}
+
 void Qwen3OmniSpeechPipeline::initialize(const std::filesystem::path& config_dir) {
     // All speech models must be present for speech generation
-    m_talker_available = m_talker && m_talker_text_embeddings && m_talker_projections && m_code_predictor &&
-                         m_code2wav && m_thinker_text_embeddings;
+    m_talker_available = (m_talker || m_talker_cb) && m_talker_text_embeddings && m_talker_projections &&
+                         m_code_predictor && m_code2wav && m_thinker_text_embeddings;
 
     if (!m_talker_available) {
         return;
@@ -299,28 +434,6 @@ void Qwen3OmniSpeechPipeline::initialize(const std::filesystem::path& config_dir
                     m_config.talker_repetition_penalty,
                     m_config.talker_max_new_tokens);
         GENAI_INFO("Speech: code_predictor params: temp=%.2f, top_k=%zu", m_config.cp_temperature, m_config.cp_top_k);
-    }
-
-    // Detect vocab_size from talker logits output and build suppress_tokens list
-    // Suppress tokens in [vocab_size-1024, vocab_size) except codec_eos_token_id
-    auto logits_pshape = m_talker.get_compiled_model().output("logits").get_partial_shape();
-    if (logits_pshape.rank().is_static()) {
-        auto vocab_dim = logits_pshape[logits_pshape.rank().get_length() - 1];
-        if (vocab_dim.is_static()) {
-            m_config.talker_vocab_size = static_cast<size_t>(vocab_dim.get_length());
-            auto suppress_start = static_cast<int64_t>(m_config.talker_vocab_size) - 1024;
-            if (suppress_start < 0)
-                suppress_start = 0;
-            for (int64_t i = suppress_start; i < static_cast<int64_t>(m_config.talker_vocab_size); i++) {
-                if (i != m_config.codec_eos_token_id) {
-                    m_config.talker_suppress_tokens.push_back(i);
-                }
-            }
-            GENAI_INFO("Speech: suppressing %zu special tokens in range [%lld, %zu)",
-                        m_config.talker_suppress_tokens.size(),
-                        (long long)suppress_start,
-                        m_config.talker_vocab_size);
-        }
     }
 
     // Pre-compute constant embeddings. These depend only on model weights and
@@ -509,7 +622,9 @@ int64_t Qwen3OmniSpeechPipeline::sample_top_k(const float* logits,
 
     // Apply repetition penalty to previously generated tokens
     if (repetition_penalty != 1.0f && !generated_tokens.empty()) {
-        for (auto token_id : generated_tokens) {
+        // Each unique id is penalized once, however often it repeats, matching RepetitionPenaltyTransform
+        const std::set<int64_t> unique_generated_tokens(generated_tokens.begin(), generated_tokens.end());
+        for (auto token_id : unique_generated_tokens) {
             if (token_id < 0 || static_cast<size_t>(token_id) >= vocab_size)
                 continue;
             if (m_sample_scaled[token_id] >= 0.0f) {
@@ -765,7 +880,8 @@ std::pair<std::vector<int64_t>, ov::Tensor> Qwen3OmniSpeechPipeline::predict_cod
     const ov::Tensor& talker_hidden_state,
     int64_t first_code,
     float cp_temperature,
-    size_t cp_top_k) {
+    size_t cp_top_k,
+    std::mt19937& rng) {
     const size_t num_cp_steps = m_config.num_code_groups - 1;
     std::vector<int64_t> codes;
     codes.reserve(num_cp_steps);
@@ -819,8 +935,8 @@ std::pair<std::vector<int64_t>, ov::Tensor> Qwen3OmniSpeechPipeline::predict_cod
         }
 
         step_tensor.data<int64_t>()[0] = static_cast<int64_t>(step);
-        // Per-step seed drawn from the shared RNG so one rng_seed reproduces the whole audio.
-        seed_tensor.data<int64_t>()[0] = static_cast<int64_t>(m_rng());
+        // Per-step seed drawn from the caller's RNG so one rng_seed reproduces the whole audio.
+        seed_tensor.data<int64_t>()[0] = static_cast<int64_t>(rng());
 
         m_code_predictor.set_tensor("inputs_embeds", input_embeds);
         m_code_predictor.set_tensor("attention_mask", attn_mask);
@@ -1243,16 +1359,161 @@ TalkerResults Qwen3OmniSpeechPipeline::generate_speech(const std::shared_ptr<Omn
     return run_talker(talker_input, trailing, streamer_guard, talker_speech_config, speech_start_time);
 }
 
+class Qwen3OmniSpeechPipeline::AudioChunker {
+public:
+    AudioChunker(Qwen3OmniSpeechPipeline& pipeline,
+                 SpeechStreamerGuard& streamer_guard,
+                 const OmniTalkerSpeechConfig& talker_speech_config,
+                 size_t max_frames,
+                 std::chrono::steady_clock::time_point start_time)
+        : m_pipeline(pipeline),
+          m_streamer_guard(streamer_guard),
+          m_chunk_frames(talker_speech_config.audio_chunk_frames),
+          m_left_context_frames(talker_speech_config.audio_chunk_left_context_frames),
+          m_streaming(is_speech_streamer_active(streamer_guard.streamer())),
+          m_max_frames(max_frames),
+          m_start_time(start_time) {}
+
+    /// @brief Streams the frames not streamed yet once they fill a chunk.
+    /// @return Whether the speech streamer said to stop or cancel.
+    bool on_frame(const std::vector<std::vector<int64_t>>& codes) {
+        if (!m_streaming || codes.size() - m_cursor < m_chunk_frames) {
+            return false;
+        }
+        auto chunk_wav = m_pipeline.decode_chunk(codes, m_cursor, codes.size(), m_left_context_frames);
+        m_cursor = codes.size();
+        m_chunks.push_back(chunk_wav);
+
+        const auto status = invoke_speech_streamer(m_streamer_guard.streamer(), chunk_wav);
+        if (status == StreamingStatus::STOP || status == StreamingStatus::CANCEL) {
+            GENAI_INFO("Speech: streaming %s at step %zu",
+                       status == StreamingStatus::STOP ? "stopped" : "cancelled",
+                       codes.size() - 1);
+            m_stopped = true;
+        }
+        return m_stopped;
+    }
+
+    /// @brief Flushes the last chunk, closes the speech streamer and builds the waveform of all frames.
+    TalkerResults finish(const std::vector<std::vector<int64_t>>& codes) {
+        if (m_streaming && m_cursor < codes.size() && !m_stopped) {
+            auto chunk_wav = m_pipeline.decode_chunk(codes, m_cursor, codes.size(), m_left_context_frames);
+            m_chunks.push_back(chunk_wav);
+            invoke_speech_streamer(m_streamer_guard.streamer(), chunk_wav);
+        }
+
+        // Close the stream here rather than at scope exit: the consumer should not wait
+        // while the full waveform is assembled below.
+        m_streamer_guard.end();
+
+        if (codes.size() == m_max_frames) {
+            GENAI_WARN("Speech: reached max tokens (%zu) without EOS", m_max_frames);
+        }
+
+        if (codes.empty()) {
+            GENAI_WARN("Speech: no codes generated");
+            return build_speech_result(ov::Tensor{}, m_start_time);
+        }
+
+        if (m_streaming) {
+            size_t total_samples = 0;
+            for (const auto& chunk : m_chunks) {
+                total_samples += chunk.get_size();
+            }
+            if (total_samples == 0) {
+                return build_speech_result(ov::Tensor{}, m_start_time);
+            }
+            ov::Tensor full_wav(ov::element::f32, {1, 1, total_samples});
+            auto* dst = full_wav.data<float>();
+            for (const auto& chunk : m_chunks) {
+                std::memcpy(dst, chunk.data<float>(), chunk.get_size() * sizeof(float));
+                dst += chunk.get_size();
+            }
+            GENAI_INFO("Speech: %zu codec steps generated, %zu streamed chunks -> %zu samples",
+                       codes.size(),
+                       m_chunks.size(),
+                       total_samples);
+            return build_speech_result(std::move(full_wav), m_start_time);
+        }
+
+        GENAI_INFO("Speech: %zu codec steps generated, converting to waveform...", codes.size());
+
+        auto full_codes = m_pipeline.stack_codes_range(codes, 0, codes.size());
+        return build_speech_result(m_pipeline.codes_to_wav(full_codes), m_start_time);
+    }
+
+    TalkerResults abandon() {
+        return abandon_speech(m_streamer_guard, m_start_time);
+    }
+
+private:
+    Qwen3OmniSpeechPipeline& m_pipeline;
+    SpeechStreamerGuard& m_streamer_guard;
+    const size_t m_chunk_frames;
+    const size_t m_left_context_frames;
+    const bool m_streaming;
+    const size_t m_max_frames;
+    const std::chrono::steady_clock::time_point m_start_time;
+    // Index into the codes of the next chunk start.
+    size_t m_cursor = 0;
+    std::vector<ov::Tensor> m_chunks;
+    bool m_stopped = false;
+};
+
+bool Qwen3OmniSpeechPipeline::run_talker_on_continuous_batching(const std::shared_ptr<Qwen3OmniTalkerPayload>& payload,
+                                                                const GenerationConfig& generation_config,
+                                                                TrailingSupply& trailing,
+                                                                AudioChunker& chunker) {
+    const size_t hidden_size = payload->talker_input.get_shape()[2];
+    constexpr uint64_t request_id = 0;
+    const GenerationHandle handle = m_talker_cb->add_talker_request(request_id, payload, generation_config);
+    ov::Tensor trailing_row(ov::element::f32, {1, 1, hidden_size});
+    bool thinker_alive = true;
+    try {
+        while (m_talker_cb->has_non_finished_requests()) {
+            // The next frame adds row codes.size() to its successor's input; the frame that spends the budget needs
+            // none.
+            const size_t frame = payload->codes.size();
+            if (!handle->is_stopped() && !handle->is_cancelled() && !payload->has_next_trailing_row() &&
+                frame + 1 < payload->max_frames) {
+                // May block on the thinker in the streaming path; this is the talker's thread.
+                const float* row = trailing.row(frame);
+                if (!row) {
+                    GENAI_WARN("Speech: thinker stream truncated at step %zu, discarding the speech", frame);
+                    thinker_alive = false;
+                    handle->cancel();
+                } else {
+                    std::memcpy(trailing_row.data<float>(), row, hidden_size * sizeof(float));
+                    payload->set_next_trailing_row(trailing_row);
+                }
+            }
+            m_talker_cb->step();
+            if (payload->codes.size() > frame && !handle->is_stopped() && chunker.on_frame(payload->codes)) {
+                handle->stop();
+            }
+        }
+    } catch (...) {
+        // Remove the request, so the next call starts on an empty pipeline.
+        handle->cancel();
+        while (m_talker_cb->has_non_finished_requests()) {
+            m_talker_cb->step();
+        }
+        throw;
+    }
+    const GenerationStatus status = handle->get_status();
+    if (status == GenerationStatus::FAILED) {
+        // Rethrows the failure of the step hook or of the pipeline.
+        handle->read_all();
+    }
+    utils::assert_request_was_scheduled(status, request_id);
+    return thinker_alive;
+}
+
 TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input,
                                                   TrailingSupply& trailing,
                                                   SpeechStreamerGuard& streamer_guard,
                                                   const OmniTalkerSpeechConfig& talker_speech_config,
                                                   std::chrono::steady_clock::time_point speech_start_time) {
-    const OmniSpeechStreamerVariant& speech_streamer = streamer_guard.streamer();
-    auto build_result = [speech_start_time](ov::Tensor waveform) -> TalkerResults {
-        return build_speech_result(std::move(waveform), speech_start_time);
-    };
-
     // Resolve sampling overrides up front: caller-supplied std::optional<...> takes precedence
     // over the JSON-loaded checkpoint defaults at m_config.{talker,cp}_*.
     const float talker_temp = talker_speech_config.talker_temperature.value_or(m_config.talker_temperature);
@@ -1261,10 +1522,6 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
         talker_speech_config.talker_repetition_penalty.value_or(m_config.talker_repetition_penalty);
     const float cp_temp = talker_speech_config.cp_temperature.value_or(m_config.cp_temperature);
     const size_t cp_top_k_resolved = talker_speech_config.cp_top_k.value_or(m_config.cp_top_k);
-
-    const size_t chunk_frames = talker_speech_config.audio_chunk_frames;
-    const size_t left_context_frames = talker_speech_config.audio_chunk_left_context_frames;
-    const bool streaming = is_speech_streamer_active(speech_streamer);
 
     // Reseed at every entry so output depends only on inputs + seed, not prior call history.
     // Single shared stream across talker first-code sampling and all CodePredictor steps — one
@@ -1276,16 +1533,11 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
     GENAI_DEBUG("Speech: talker_input=[1, %zu, %zu], streaming=%s, chunk_frames=%zu",
                 talker_input.get_shape()[1],
                 talker_input.get_shape()[2],
-                streaming ? "true" : "false",
-                chunk_frames);
+                is_speech_streamer_active(streamer_guard.streamer()) ? "true" : "false",
+                talker_speech_config.audio_chunk_frames);
 
-    reset_talker();
-
-    // Prefill: run talker on constructed input
     auto input_len = talker_input.get_shape()[1];
     auto hidden_size = talker_input.get_shape()[2];
-
-    m_talker.set_tensor("inputs_embeds", talker_input);
 
     // Use talker generation parameters from config
     auto talker_max_tokens = talker_speech_config.max_new_tokens;
@@ -1295,6 +1547,48 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
         GENAI_WARN("Speech: max_new_tokens (%zu) exceeds model maximum (%zu) — may degrade output quality or produce excess tokens",
                    talker_max_tokens, m_config.talker_max_new_tokens);
     }
+
+    auto num_quantizers = m_config.num_code_groups;
+    // Pre-allocate codes stacking buffer at max possible size, then use set_shape per call
+    m_stack_codes_buf = ov::Tensor(ov::element::i64, {1, num_quantizers, talker_max_tokens});
+
+    AudioChunker chunker(*this, streamer_guard, talker_speech_config, talker_max_tokens, speech_start_time);
+
+    GENAI_INFO("Speech: generating codec tokens (max %zu steps, temp=%.2f, top_k=%zu, rep_penalty=%.2f)...",
+               talker_max_tokens,
+               talker_temp,
+               talker_top_k_resolved,
+               talker_rep_penalty);
+
+    if (m_talker_cb) {
+        auto payload = std::make_shared<Qwen3OmniTalkerPayload>();
+        payload->talker_input = talker_input;
+        payload->cp_temperature = cp_temp;
+        payload->cp_top_k = cp_top_k_resolved;
+        payload->codec_eos_token_id = m_config.codec_eos_token_id;
+        payload->max_frames = talker_max_tokens;
+        payload->rng_seed = talker_speech_config.rng_seed;
+
+        GenerationConfig generation_config;
+        generation_config.max_new_tokens = talker_max_tokens;
+        generation_config.repetition_penalty = talker_rep_penalty;
+        // Top-k 1 makes the stateful sampler an argmax, which greedy decoding matches.
+        if (talker_top_k_resolved != 1) {
+            generation_config.do_sample = true;
+            generation_config.temperature = talker_temp;
+            generation_config.top_k = talker_top_k_resolved;
+            generation_config.rng_seed = talker_speech_config.rng_seed;
+        }
+        if (!run_talker_on_continuous_batching(payload, generation_config, trailing, chunker)) {
+            return chunker.abandon();
+        }
+        return chunker.finish(payload->codes);
+    }
+
+    reset_talker();
+
+    // Prefill: run talker on constructed input
+    m_talker.set_tensor("inputs_embeds", talker_input);
 
     // F2: Pre-allocate attention mask at max size (input_len + talker_max_tokens)
     auto talker_max_len = input_len + talker_max_tokens;
@@ -1321,16 +1615,7 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
     std::vector<std::vector<int64_t>> all_codes;
     all_codes.reserve(talker_max_tokens);
 
-    // Streaming cursor: index into all_codes for next chunk start
-    size_t chunk_cursor = 0;
-    std::vector<ov::Tensor> streamed_chunks;
-
     auto history_len = input_len;
-    auto num_quantizers = m_config.num_code_groups;
-    bool early_stop = false;
-
-    // Pre-allocate codes stacking buffer at max possible size, then use set_shape per call
-    m_stack_codes_buf = ov::Tensor(ov::element::i64, {1, num_quantizers, talker_max_tokens});
 
     // talker_temp / talker_top_k_resolved / talker_rep_penalty resolved at function entry
     // from the OmniTalkerSpeechConfig overrides (or m_config defaults if unset).
@@ -1340,12 +1625,6 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
     // Reusable tensors for decode steps
     ov::Tensor next_input(ov::element::f32, {1, 1, hidden_size});
     ov::Tensor next_pos(ov::element::i64, {1, 1});
-
-    GENAI_INFO("Speech: generating codec tokens (max %zu steps, temp=%.2f, top_k=%zu, rep_penalty=%.2f)...",
-               talker_max_tokens,
-               talker_temp,
-               talker_top_k_resolved,
-               talker_rep_penalty);
 
     for (size_t step = 0; step < talker_max_tokens; step++) {
         auto logits = m_talker.get_tensor("logits");
@@ -1381,7 +1660,7 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
 
         // Run CodePredictor for additional code groups
         auto [additional_codes, cp_embed_sum] =
-            predict_codes(last_hidden, first_code, cp_temp, cp_top_k_resolved);
+            predict_codes(last_hidden, first_code, cp_temp, cp_top_k_resolved, m_rng);
 
         // F8: Emplace directly into all_codes (no intermediate step_codes copy)
         all_codes.emplace_back();
@@ -1390,20 +1669,8 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
         current_codes.push_back(first_code);
         current_codes.insert(current_codes.end(), additional_codes.begin(), additional_codes.end());
 
-        // F9: Streaming uses cursor into all_codes instead of separate chunk_codes
-        if (streaming && all_codes.size() - chunk_cursor >= chunk_frames) {
-            auto chunk_wav = decode_chunk(all_codes, chunk_cursor, all_codes.size(), left_context_frames);
-            chunk_cursor = all_codes.size();
-            streamed_chunks.push_back(chunk_wav);
-
-            auto status = invoke_speech_streamer(speech_streamer, chunk_wav);
-            if (status == StreamingStatus::STOP || status == StreamingStatus::CANCEL) {
-                GENAI_INFO("Speech: streaming %s at step %zu",
-                           status == StreamingStatus::STOP ? "stopped" : "cancelled",
-                           step);
-                early_stop = true;
-                break;
-            }
+        if (chunker.on_frame(all_codes)) {
+            break;
         }
 
         // The budget is spent, so the next input would never be used: don't wait for its text token.
@@ -1423,7 +1690,7 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
         const auto* trail_data = trailing.row(step);
         if (!trail_data) {
             GENAI_WARN("Speech: thinker stream truncated at step %zu, discarding the speech", step);
-            return abandon_speech(streamer_guard, speech_start_time);
+            return chunker.abandon();
         }
         for (size_t i = 0; i < hidden_size; i++) {
             next_data[i] += trail_data[i];
@@ -1442,49 +1709,7 @@ TalkerResults Qwen3OmniSpeechPipeline::run_talker(const ov::Tensor& talker_input
         m_talker.infer();
     }
 
-    // Flush remaining frames if streaming
-    if (streaming && chunk_cursor < all_codes.size() && !early_stop) {
-        auto chunk_wav = decode_chunk(all_codes, chunk_cursor, all_codes.size(), left_context_frames);
-        streamed_chunks.push_back(chunk_wav);
-        invoke_speech_streamer(speech_streamer, chunk_wav);
-    }
-
-    // Close the stream here rather than at scope exit: the consumer should not wait
-    // while the full waveform is assembled below.
-    streamer_guard.end();
-
-    if (all_codes.size() == talker_max_tokens) {
-        GENAI_WARN("Speech: reached max tokens (%zu) without EOS", talker_max_tokens);
-    }
-
-    if (all_codes.empty()) {
-        GENAI_WARN("Speech: no codes generated");
-        return build_result(ov::Tensor{});
-    }
-
-    if (streaming) {
-        size_t total_samples = 0;
-        for (const auto& chunk : streamed_chunks) {
-            total_samples += chunk.get_size();
-        }
-        if (total_samples == 0) {
-            return build_result(ov::Tensor{});
-        }
-        ov::Tensor full_wav(ov::element::f32, {1, 1, total_samples});
-        auto* dst = full_wav.data<float>();
-        for (const auto& chunk : streamed_chunks) {
-            std::memcpy(dst, chunk.data<float>(), chunk.get_size() * sizeof(float));
-            dst += chunk.get_size();
-        }
-        GENAI_INFO("Speech: %zu codec steps generated, %zu streamed chunks -> %zu samples",
-                   all_codes.size(), streamed_chunks.size(), total_samples);
-        return build_result(std::move(full_wav));
-    }
-
-    GENAI_INFO("Speech: %zu codec steps generated, converting to waveform...", all_codes.size());
-
-    auto full_codes = stack_codes_range(all_codes, 0, all_codes.size());
-    return build_result(codes_to_wav(full_codes));
+    return chunker.finish(all_codes);
 }
 
 }  // namespace ov::genai
