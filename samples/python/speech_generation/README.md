@@ -28,6 +28,7 @@ This folder contains Python examples for `openvino_genai.Text2SpeechPipeline`:
         - `qwen3_tts.py customvoice`: built-in speaker identities, with optional style `instruct`.
         - `qwen3_tts.py voice-design`: create a brand-new voice from a natural-language `instruct` description.
         - `qwen3_tts.py base`: clone a voice from a short reference recording (x-vector and ICL modes).
+    - `text2speech_streaming.py`: speaks text while it is still arriving (input streaming), for all three variants.
     - See the [Qwen3-TTS samples](#qwen3-tts-samples) section below for setup and run commands.
 
 ## Install dependencies
@@ -282,6 +283,30 @@ python qwen3_tts.py customvoice qwen3_tts_customvoice_ov "Hello from Qwen3 Custo
 ```
 
 Time to first audio includes one-time costs of the first inference after the pipeline is created (for example GPU kernel and memory setup), so the first request is slower than later ones. Add `--warmup` to run one short untimed `generate()` first, which shows the time to first audio of a steady-state application. An application should do the same once at startup, before serving requests.
+
+### 6) `text2speech_streaming` (Qwen3-TTS only)
+
+Speaks text while it is still arriving, for example the reply of an LLM, using `Text2SpeechStreamingSession`. A producer thread pushes the text word by word at `--words_per_second` (0 pushes all of it at once) while the main thread reads the audio as soon as it is ready. The sample prints one line per result, the latency of the stream, and the same text generated in one go with `generate()` as a baseline. The complete audio of the stream is written to `--output_wav_path` and the audio of the baseline to `--offline_output_wav_path`. Both use the streaming prompt layout, so with the same `--seed` they are identical, unless the model would end the utterance before the text has ended.
+
+The voice is selected like for `qwen3_tts`: `--speaker` for CustomVoice, `--instruct` for VoiceDesign, and `--speaker_embedding_file_path` or `--ref_audio_wav_path` (with `--ref_text` for ICL) for Base.
+
+```
+python text2speech_streaming.py qwen3_tts_customvoice_ov "Hello from Qwen3 CustomVoice, speaking while the text is still arriving." --speaker ryan
+```
+
+Voice cloning with a Base model:
+```
+python text2speech_streaming.py qwen3_tts_base_ov "Hello from Qwen3 Base, speaking while the text is still arriving." --ref_audio_wav_path clone.wav
+```
+
+Each line of the timeline shows the part of the audio a result holds, the time spent in `read()` since the previous result, the time since the first word arrived, and how many words were pushed so far. `--max_holdback_chars` is the length of a word-less run of text (for example Chinese) after which it is committed without waiting for a space.
+
+- **Latency:** the time from the first word to the first audio, and from the last word to the final audio. Offline `generate()` can only start once the last word has arrived, so all of its time is latency. A playback stall is a chunk that arrives after the point where real-time playback needs it, with playback starting at the first audio. Stalls also happen when the text arrives slower than it is spoken.
+- **Compute:** the total inference time per second of audio. Above 1.0 s per 1 s of audio, streaming cannot keep up with playback.
+
+Add `--warmup` to run one short untimed `generate()` first. The first inference of a pipeline pays one-time costs that would otherwise show up in the time to first audio.
+
+Qwen3-TTS serves one session at a time per pipeline, and `generate()` cannot run while a session is alive.
 
 # Text-to-speech API usage
 

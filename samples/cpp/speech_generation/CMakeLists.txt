@@ -29,10 +29,14 @@ add_executable(kokoro_phonemize_fallback kokoro_phonemize_fallback.cpp audio_uti
 # Unified Qwen3-TTS sample (all model variants via subcommands)
 add_executable(qwen3_tts qwen3_tts.cpp audio_utils.cpp)
 
+# Input streaming: speaks text while it arrives (Text2SpeechStreamingSession)
+add_executable(text2speech_streaming text2speech_streaming.cpp audio_utils.cpp)
+
 set(speech_generation_samples
     text2speech
     kokoro_phonemize_fallback
-    qwen3_tts)
+    qwen3_tts
+    text2speech_streaming)
 
 foreach(sample_target IN LISTS speech_generation_samples)
     target_include_directories(${sample_target} PRIVATE "$<BUILD_INTERFACE:${dr_libs_SOURCE_DIR}>")
