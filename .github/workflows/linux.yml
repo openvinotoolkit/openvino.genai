@@ -30,9 +30,11 @@ env:
   SCCACHE_CACHE_SIZE: 30G
   SCCACHE_AZURE_KEY_PREFIX: genai/ubuntu/22_04/x64
   HF_HOME: /mount/caches/huggingface/lin
+  HF_ENDPOINT: http://hf-proxy.hf-proxy.svc.cluster.local
+  HF_HUB_DISABLE_XET: "1"  # Disable Xet so downloads use HTTP through the proxy instead of Xet.
   # mount directory leads to issue with load_dataset lock file. It's either cannot be released or there is a deadlock. Ticket: 181288
   HF_DATASETS_CACHE: /tmp/.hf_cache/datasets/
-  OV_CACHE: /mount/caches/huggingface/.ov_cache/lin/b53e4e21/
+  OV_CACHE: /mount/caches/huggingface/.ov_cache/lin/b5cc8611/
   OPENVINO_LOG_LEVEL: 1
   GENAI_ARCHIVE_NAME: genai.tar.gz
   GENAI_SAMPLES_NAME: genai_samples.tar.gz
@@ -103,8 +105,7 @@ jobs:
       with:
         platform: ubuntu22
         commit_packages_to_provide: wheels,developer_package.tar.gz,openvino_node_npm_package.tar.gz
-        # TODO: unpin after CVS-201315 (extra output tensor names regression) is resolved
-        revision: 04e92b3839a087d25153096d694c0a0fa36eb563
+        revision: latest_available_commit
         # Set specific revision and uncomment to use OV from its PR build:
         # branch_name: master
         # event_name: pull_request
@@ -114,8 +115,7 @@ jobs:
       with:
         repository: 'openvinotoolkit/openvino'
         path: 'openvino'
-        # Must match the pinned revision above so the docker image matches the OV artifacts.
-        ref: 04e92b3839a087d25153096d694c0a0fa36eb563
+        ref: ${{ env.OV_BRANCH }}
         sparse-checkout: |
           .github/dockerfiles/docker_tag
 
@@ -585,7 +585,7 @@ jobs:
       matrix:
         build-type: [Release]
     needs: [ openvino_download ]
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -738,6 +738,12 @@ jobs:
       - name: Tests
         run: ${{ matrix.test.cmd }}
         working-directory: ${{ env.SRC_DIR }}
+        env: &wheel_test_env
+          # Reruns tests that fail on Hugging Face Hub rate limits and network errors. Keep the pattern in sync with
+          # WWB_TRANSIENT_ERROR in tools/who_what_benchmark/tests/conftest.py, which retries the failed wwb command.
+          PYTEST_ADDOPTS: >-
+            --reruns 2 --reruns-delay 30 --max-suite-reruns 2
+            --only-rerun "Too Many Requests|\b5\d\d Server Error|Gateway Time-?out|Temporary failure in name resolution|Name or service not known|nodename nor servname provided|getaddrinfo failed|Connection reset by peer|forcibly closed by the remote host|Server disconnected without sending a response|Read timed out|The read operation timed out"
 
       - name: Install dependencies for second test phase
         if: ${{ matrix.test.second_install_cmd != '' }}
@@ -748,6 +754,7 @@ jobs:
         if: ${{ matrix.test.second_cmd != '' }}
         run: ${{ matrix.test.second_cmd }}
         working-directory: ${{ env.SRC_DIR }}
+        env: *wheel_test_env
 
   genai_samples_tests:
     name: Samples ${{ matrix.test.name }} (${{ matrix.build-type }})

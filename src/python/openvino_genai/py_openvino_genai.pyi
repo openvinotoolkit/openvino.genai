@@ -3,9 +3,11 @@ Pybind11 binding for OpenVINO GenAI library
 """
 from __future__ import annotations
 import collections.abc
+import numpy
+import numpy.typing
 import openvino._pyopenvino
 import typing
-__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ClassificationActivation', 'ClassificationPipeline', 'ClassificationResult', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
+__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ClassificationActivation', 'ClassificationPipeline', 'ClassificationResult', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenLogprobs', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
 class ASRDecodedResultChunk:
     """
     
@@ -151,6 +153,18 @@ class ASRGenerationConfig(GenerationConfig):
                                 pre-configured ASRForcedAligner.
         :type word_timestamps: bool
     
+        :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                                   metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                                   divided by the number of generated tokens plus one. Not supported for non-Whisper
+                                   models, beam search, stop_strings, ignore_eos, or NPU.
+        :type return_avg_logprob: bool
+    
+        :param return_no_speech_prob: If True, report in metadata[audio]["no_speech_probs"][window] the probability of
+                                      Whisper's no-speech token at the start-of-transcript position of each processing
+                                      window, before token suppression or timestamp rules. Supported by Whisper models
+                                      only, and not by the current NPU integration.
+        :type return_no_speech_prob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                 Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
@@ -198,6 +212,8 @@ class ASRGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_avg_logprob: bool
+    return_no_speech_prob: bool
     return_timestamps: bool
     task: str | None
     use_itn: bool
@@ -328,6 +344,10 @@ class ASRPipeline:
                     chunk_length_s (int): Maximum length in seconds of an audio chunk processed by one inference.
                         Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
                         By default CPU and GPU do not split audio and NPU uses 30 seconds.
+                    mask_padding (bool): Whether the NPU model masks the padding of the audio. Defaults to True.
+                        Only supported for SenseVoiceSmall on NPU. Set to False to lower latency (for example, with a 5 s
+                        chunk the NPU inference latency is about 17% lower and the first token latency about 11% lower), but
+                        audio much shorter than chunk_length_s can be transcribed less accurately.
         """
     def generate(self, audio_inputs: collections.abc.Sequence[typing.SupportsFloat] | collections.abc.Sequence[collections.abc.Sequence[typing.SupportsFloat]], generation_config: openvino_genai.py_openvino_genai.ASRGenerationConfig | None = None, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> ASRDecodedResults:
         """
@@ -412,6 +432,18 @@ class ASRPipeline:
                                     For Qwen3-ASR, ASRPipeline must be constructed with a
                                     pre-configured ASRForcedAligner.
             :type word_timestamps: bool
+        
+            :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                                       metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                                       divided by the number of generated tokens plus one. Not supported for non-Whisper
+                                       models, beam search, stop_strings, ignore_eos, or NPU.
+            :type return_avg_logprob: bool
+        
+            :param return_no_speech_prob: If True, report in metadata[audio]["no_speech_probs"][window] the probability of
+                                          Whisper's no-speech token at the start-of-transcript position of each processing
+                                          window, before token suppression or timestamp rules. Supported by Whisper models
+                                          only, and not by the current NPU integration.
+            :type return_no_speech_prob: bool
         
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                                     Each pair represents (layer_index, head_index).
@@ -976,6 +1008,15 @@ class AutoencoderKLLTXVideo:
         @property
         def scaling_factor(self) -> float:
             ...
+        @property
+        def spatial_compression_ratio(self) -> int:
+            ...
+        @property
+        def temporal_compression_ratio(self) -> int:
+            ...
+        @property
+        def timestep_conditioning(self) -> bool:
+            ...
     @typing.overload
     def __init__(self, vae_decoder_path: os.PathLike | str | bytes) -> None:
         """
@@ -1012,10 +1053,19 @@ class AutoencoderKLLTXVideo:
                         device (str): Device to run the model on (e.g., CPU, GPU).
                         kwargs: Device properties.
         """
+    @typing.overload
     def decode(self, latent: openvino._pyopenvino.Tensor) -> openvino._pyopenvino.Tensor:
         """
                         Decodes latent video to pixel space.
                         latent (ov.Tensor): Latent video tensor.
+                        Returns: Decoded video tensor.
+        """
+    @typing.overload
+    def decode(self, latent: openvino._pyopenvino.Tensor, timestep: openvino._pyopenvino.Tensor) -> openvino._pyopenvino.Tensor:
+        """
+                        Decodes latent video with timestep conditioning to pixel space.
+                        latent (ov.Tensor): Latent video tensor.
+                        timestep (ov.Tensor): Float32 timestep tensor shaped [B].
                         Returns: Decoded video tensor.
         """
     def encode(self, video: openvino._pyopenvino.Tensor, generator: Generator = None) -> openvino._pyopenvino.Tensor:
@@ -1445,8 +1495,6 @@ class ContinuousBatchingPipeline:
     @typing.overload
     def add_request(self, request_id: typing.SupportsInt, prompt: str, images: collections.abc.Sequence[openvino._pyopenvino.Tensor], generation_config: GenerationConfig) -> GenerationHandle:
         ...
-    def finish_chat(self) -> None:
-        ...
     @typing.overload
     def generate(self, input_ids: collections.abc.Sequence[openvino._pyopenvino.Tensor], generation_config: collections.abc.Sequence[GenerationConfig], streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None) -> list[EncodedGenerationResult]:
         ...
@@ -1490,8 +1538,6 @@ class ContinuousBatchingPipeline:
     def get_tokenizer(self) -> Tokenizer:
         ...
     def has_non_finished_requests(self) -> bool:
-        ...
-    def start_chat(self, system_message: str = '') -> None:
         ...
     def step(self) -> None:
         ...
@@ -1623,6 +1669,12 @@ class EncodedGenerationResult:
     @property
     def perf_metrics(self) -> PerfMetrics:
         ...
+    @property
+    def token_id_logprobs(self) -> list[list[list[float]]]:
+        ...
+    @property
+    def top_logprobs(self) -> list[list[TokenLogprobs]]:
+        ...
 class EncodedResults:
     """
     
@@ -1638,6 +1690,9 @@ class EncodedResults:
         metrics: performance metrics with tpot, ttft, etc. of type ov::genai::PerfMetrics.
         extended_perf_metrics: performance pipeline specifics metrics,
                                applicable for pipelines with implemented extended metrics: SpeculativeDecoding Pipeline.
+        top_logprobs: GenerationConfig.top_logprobs results: top_logprobs[i][j] belongs to tokens[i][j].
+        token_id_logprobs: GenerationConfig.logprob_token_ids results: token_id_logprobs[i][j][k] is the
+                           log-probability of logprob_token_ids[k] at the position of tokens[i][j].
     """
     @property
     def extended_perf_metrics(self) -> ExtendedPerfMetrics:
@@ -1652,7 +1707,13 @@ class EncodedResults:
     def scores(self) -> list[float]:
         ...
     @property
+    def token_id_logprobs(self) -> list[list[list[float]]]:
+        ...
+    @property
     def tokens(self) -> list[list[int]]:
+        ...
+    @property
+    def top_logprobs(self) -> list[list[TokenLogprobs]]:
         ...
 class ExtendedPerfMetrics:
     """
@@ -1985,8 +2046,15 @@ class GenerationConfig:
         include_stop_str_in_output: if set to true stop string that matched generation will be included in generation output (default: false)
         stop_token_ids: a set of tokens that will cause pipeline to stop generating further tokens.
         echo:           if set to true, the model will echo the prompt in the output.
-        logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
-                        Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
+        logprobs:       if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
+                        Any logprobs > 1 is treated as logprobs == 1. The log-probabilities of other tokens are requested with top_logprobs and logprob_token_ids. (default: 0).
+        top_logprobs:   the number of most likely tokens whose log-probabilities are returned for each generated token in the top_logprobs result field.
+                        A value greater than or equal to the vocabulary size returns the whole vocabulary. (default: 0).
+        logprob_token_ids: token ids whose log-probabilities are returned for each generated token in the token_id_logprobs result field. (default: empty).
+                        top_logprobs and logprob_token_ids values are computed from the model output over the whole vocabulary, before penalties, temperature,
+                        top_k, top_p and structured output constraints are applied. They don't depend on logprobs and can be set together.
+                        Only generate() calls that return token ids and GenerationHandle return them, calls that return text raise an error.
+                        They are supported for greedy and multinomial decoding, without echo and assisting generation.
         apply_chat_template: whether to apply chat_template for non-chat scenarios
         stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                             produced instead of handing over the whole sequence once text generation has finished, so speech starts
@@ -2104,6 +2172,12 @@ class GenerationConfig:
         ...
     @length_penalty.setter
     def length_penalty(self, arg0: typing.SupportsFloat) -> None:
+        ...
+    @property
+    def logprob_token_ids(self) -> list[int]:
+        ...
+    @logprob_token_ids.setter
+    def logprob_token_ids(self, arg0: collections.abc.Sequence[typing.SupportsInt]) -> None:
         ...
     @property
     def logprobs(self) -> int:
@@ -2232,6 +2306,12 @@ class GenerationConfig:
     def top_k(self, arg0: typing.SupportsInt) -> None:
         ...
     @property
+    def top_logprobs(self) -> int:
+        ...
+    @top_logprobs.setter
+    def top_logprobs(self, arg0: typing.SupportsInt) -> None:
+        ...
+    @property
     def top_p(self) -> float:
         ...
     @top_p.setter
@@ -2332,6 +2412,12 @@ class GenerationOutput:
         ...
     @score.setter
     def score(self, arg0: typing.SupportsFloat) -> None:
+        ...
+    @property
+    def token_id_logprobs(self) -> list[list[float]]:
+        ...
+    @property
+    def top_logprobs(self) -> list[TokenLogprobs]:
         ...
 class GenerationResult:
     """
@@ -2598,8 +2684,17 @@ class Image2VideoPipeline:
     @typing.overload
     def compile(self, text_encode_device: str, denoise_device: str, vae_device: str, **kwargs) -> None:
         ...
-    def decode(self, latent: openvino._pyopenvino.Tensor) -> VideoGenerationResult:
-        ...
+    def decode(self, latent: openvino._pyopenvino.Tensor, generation_config: openvino_genai.py_openvino_genai.VideoGenerationConfig | None = None) -> VideoGenerationResult:
+        """
+                        Decode a packed latent tensor into a video.
+        
+                        :param latent: Packed latent tensor produced during denoising.
+                        :type latent: openvino.Tensor
+                        :param generation_config: Optional configuration for this decode only; defaults to the saved configuration.
+                        :type generation_config: VideoGenerationConfig | None
+                        :return: Decoded video and performance metrics.
+                        :rtype: VideoGenerationResult
+        """
     def generate(self, image: openvino._pyopenvino.Tensor, prompt: str, **kwargs) -> VideoGenerationResult:
         ...
     def get_generation_config(self) -> VideoGenerationConfig:
@@ -3029,8 +3124,15 @@ class LLMPipeline:
             include_stop_str_in_output: if set to true stop string that matched generation will be included in generation output (default: false)
             stop_token_ids: a set of tokens that will cause pipeline to stop generating further tokens.
             echo:           if set to true, the model will echo the prompt in the output.
-            logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
-                            Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
+            logprobs:       if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
+                            Any logprobs > 1 is treated as logprobs == 1. The log-probabilities of other tokens are requested with top_logprobs and logprob_token_ids. (default: 0).
+            top_logprobs:   the number of most likely tokens whose log-probabilities are returned for each generated token in the top_logprobs result field.
+                            A value greater than or equal to the vocabulary size returns the whole vocabulary. (default: 0).
+            logprob_token_ids: token ids whose log-probabilities are returned for each generated token in the token_id_logprobs result field. (default: empty).
+                            top_logprobs and logprob_token_ids values are computed from the model output over the whole vocabulary, before penalties, temperature,
+                            top_k, top_p and structured output constraints are applied. They don't depend on logprobs and can be set together.
+                            Only generate() calls that return token ids and GenerationHandle return them, calls that return text raise an error.
+                            They are supported for greedy and multinomial decoding, without echo and assisting generation.
             apply_chat_template: whether to apply chat_template for non-chat scenarios
             stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                                 produced instead of handing over the whole sequence once text generation has finished, so speech starts
@@ -3104,8 +3206,6 @@ class LLMPipeline:
                     generation_config {ov_genai.GenerationConfig} Genai GenerationConfig. Default is an empty config.
                     kwargs: Device properties.
         """
-    def finish_chat(self) -> None:
-        ...
     def generate(self, inputs: openvino._pyopenvino.Tensor | openvino_genai.py_openvino_genai.TokenizedInputs | str | collections.abc.Sequence[str] | openvino_genai.py_openvino_genai.ChatHistory, generation_config: openvino_genai.py_openvino_genai.GenerationConfig | None = None, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> openvino_genai.py_openvino_genai.EncodedResults | openvino_genai.py_openvino_genai.DecodedResults:
         """
             Generates sequences or tokens for LLMs. If input is a string or list of strings then resulting sequences will be already detokenized.
@@ -3141,8 +3241,15 @@ class LLMPipeline:
             include_stop_str_in_output: if set to true stop string that matched generation will be included in generation output (default: false)
             stop_token_ids: a set of tokens that will cause pipeline to stop generating further tokens.
             echo:           if set to true, the model will echo the prompt in the output.
-            logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
-                            Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
+            logprobs:       if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
+                            Any logprobs > 1 is treated as logprobs == 1. The log-probabilities of other tokens are requested with top_logprobs and logprob_token_ids. (default: 0).
+            top_logprobs:   the number of most likely tokens whose log-probabilities are returned for each generated token in the top_logprobs result field.
+                            A value greater than or equal to the vocabulary size returns the whole vocabulary. (default: 0).
+            logprob_token_ids: token ids whose log-probabilities are returned for each generated token in the token_id_logprobs result field. (default: empty).
+                            top_logprobs and logprob_token_ids values are computed from the model output over the whole vocabulary, before penalties, temperature,
+                            top_k, top_p and structured output constraints are applied. They don't depend on logprobs and can be set together.
+                            Only generate() calls that return token ids and GenerationHandle return them, calls that return text raise an error.
+                            They are supported for greedy and multinomial decoding, without echo and assisting generation.
             apply_chat_template: whether to apply chat_template for non-chat scenarios
             stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                                 produced instead of handing over the whole sequence once text generation has finished, so speech starts
@@ -3191,8 +3298,6 @@ class LLMPipeline:
     def get_tokenizer(self) -> Tokenizer:
         ...
     def set_generation_config(self, config: GenerationConfig) -> None:
-        ...
-    def start_chat(self, system_message: str = '') -> None:
         ...
 class LTX2TextConnectors:
     """
@@ -4340,12 +4445,24 @@ class QwenImage21Transformer2DModel:
         """
         Device on which inference will be done
         """
+    def clone(self) -> QwenImage21Transformer2DModel:
+        """
+        Creates an instance with its own infer request, and so its own prefix KV cache, on the same compiled model, e.g. for the unconditional pass of classifier-free guidance.
+        """
     def compile(self, device: str, **kwargs) -> None:
         ...
     def get_config(self) -> QwenImage21Transformer2DModel.Config:
         ...
+    def has_prefix_cache(self) -> bool:
+        """
+        Whether the graph keeps the prefix keys/values in its state. Models exported before the prefix KV cache have no state and always process the whole joint sequence.
+        """
     def infer(self, latent: openvino._pyopenvino.Tensor, timestep: openvino._pyopenvino.Tensor) -> openvino._pyopenvino.Tensor:
         ...
+    def reset_prefix_cache(self) -> None:
+        """
+        Empties the prefix KV cache, keeping the rest of the state (e.g. LoRA).
+        """
     def set_hidden_states(self, tensor_name: str, tensor: openvino._pyopenvino.Tensor) -> None:
         ...
 class QwenImageTransformer2DModel:
@@ -6345,6 +6462,19 @@ class Text2VideoPipeline:
     @typing.overload
     def compile(self, text_encode_device: str, denoise_device: str, vae_device: str, **kwargs) -> None:
         ...
+    def decode(self, latent: openvino._pyopenvino.Tensor, generation_config: openvino_genai.py_openvino_genai.VideoGenerationConfig | None = None) -> VideoGenerationResult:
+        """
+                        Decode a packed latent tensor into a video.
+        
+                        The latent tensor must be obtained from the generation callback.
+        
+                        :param latent: Packed latent tensor produced during denoising.
+                        :type latent: openvino.Tensor
+                        :param generation_config: Optional configuration for this decode only; defaults to the saved generation config.
+                        :type generation_config: VideoGenerationConfig | None
+                        :return: Decoded video and performance metrics.
+                        :rtype: VideoGenerationResult
+        """
     def generate(self, prompt: str, **kwargs) -> VideoGenerationResult:
         ...
     def get_generation_config(self) -> VideoGenerationConfig:
@@ -6581,6 +6711,22 @@ class TextStreamer(StreamerBase):
     def end(self) -> None:
         ...
     def write(self, token: typing.SupportsInt | collections.abc.Sequence[typing.SupportsInt]) -> StreamingStatus:
+        ...
+class TokenLogprobs:
+    """
+    
+        Log-probabilities GenerationConfig.top_logprobs requests for one generated token.
+    
+        Parameters:
+        token_ids: token ids, the most likely first. Empty if logprobs covers the whole vocabulary:
+                   logprobs[i] then belongs to token id i.
+        logprobs:  log-probabilities of the tokens.
+    """
+    @property
+    def logprobs(self) -> numpy.typing.NDArray[numpy.float32]:
+        ...
+    @property
+    def token_ids(self) -> numpy.typing.NDArray[numpy.int64]:
         ...
 class TokenizedInputs:
     attention_mask: openvino._pyopenvino.Tensor
@@ -6948,8 +7094,6 @@ class VLMPipeline(VLMPipelineBase):
                     generation_config (GenerationConfig | None): Device properties.
                     kwargs: Device properties
         """
-    def finish_chat(self) -> None:
-        ...
     @typing.overload
     def generate(self, prompt: str, images: collections.abc.Sequence[openvino._pyopenvino.Tensor], videos: collections.abc.Sequence[openvino._pyopenvino.Tensor], generation_config: GenerationConfig, streamer: collections.abc.Callable[[str], int | None] | openvino_genai.py_openvino_genai.StreamerBase | None = None, **kwargs) -> VLMDecodedResults:
         """
@@ -7341,8 +7485,6 @@ class VLMPipeline(VLMPipelineBase):
         ...
     def set_generation_config(self, config: GenerationConfig) -> None:
         ...
-    def start_chat(self, system_message: str = '') -> None:
-        ...
 class VLMPipelineBase:
     """
     Abstract base of VLM-style pipelines.
@@ -7459,6 +7601,18 @@ class VideoGenerationConfig:
         ...
     @audio_stg_scale.setter
     def audio_stg_scale(self, arg0: typing.SupportsFloat | None) -> None:
+        ...
+    @property
+    def decode_noise_scale(self) -> float | None:
+        ...
+    @decode_noise_scale.setter
+    def decode_noise_scale(self, arg0: typing.SupportsFloat | None) -> None:
+        ...
+    @property
+    def decode_timestep(self) -> float | None:
+        ...
+    @decode_timestep.setter
+    def decode_timestep(self, arg0: typing.SupportsFloat | None) -> None:
         ...
     @property
     def frame_rate(self) -> float | None:
@@ -7607,14 +7761,25 @@ class WhisperDecodedResults:
         language:           detected language for the input audio, e.g. "en".
         perf_metrics:       performance metrics with tpot, ttft, etc. of type ov::genai::WhisperPerfMetrics.
         chunks:             optional chunks of resulting sequences with timestamps
+        avg_logprobs:       average log-probability of generated tokens. avg_logprobs[i] corresponds to texts[i] and holds
+                            one entry per processing window in decoding order. Set only when return_avg_logprob is True.
+                            Entries do not map directly to chunks.
+        no_speech_probs:    set only when return_no_speech_prob is True: no-speech probabilities indexed by
+                            [audio][window]. Entries can't be mapped to chunks.
     """
     def __str__(self) -> str:
+        ...
+    @property
+    def avg_logprobs(self) -> list[list[float]] | None:
         ...
     @property
     def chunks(self) -> list[WhisperDecodedResultChunk] | None:
         ...
     @property
     def language(self) -> str:
+        ...
+    @property
+    def no_speech_probs(self) -> list[list[float]] | None:
         ...
     @property
     def perf_metrics(self) -> WhisperPerfMetrics:
@@ -7686,6 +7851,18 @@ class WhisperGenerationConfig(GenerationConfig):
                                 WhisperPipeline("model_path", "CPU", word_timestamps=True);
         :type word_timestamps: bool
     
+        :param return_avg_logprob: If True, report the average log-probability of the generated tokens for each
+                                   processing window in WhisperDecodedResults.avg_logprobs[i]. If the window ends with the
+                                   end-of-transcript (EOT) token, EOT is included in the average; otherwise the sum is
+                                   divided by the number of generated tokens plus one. Not supported with beam search,
+                                   stop_strings, ignore_eos, or NPU.
+        :type return_avg_logprob: bool
+    
+        :param return_no_speech_prob: If True, report in no_speech_probs[audio][window] the probability of Whisper's no-speech
+                                      token at the start-of-transcript position of each processing window, before token
+                                      suppression or timestamp rules. Not supported by the current NPU integration.
+        :type return_no_speech_prob: bool
+    
         :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
         :type alignment_heads: list[tuple[int, int]]
     
@@ -7722,8 +7899,8 @@ class WhisperGenerationConfig(GenerationConfig):
         include_stop_str_in_output: if set to true stop string that matched generation will be included in generation output (default: false)
         stop_token_ids: a set of tokens that will cause pipeline to stop generating further tokens.
         echo:           if set to true, the model will echo the prompt in the output.
-        logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
-                        Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
+        logprobs:       if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
+                        Any logprobs > 1 is treated as logprobs == 1. (default: 0).
     
         repetition_penalty: the parameter for repetition penalty. 1.0 means no penalty.
         presence_penalty: reduces absolute log prob if the token was generated at least once.
@@ -7755,6 +7932,8 @@ class WhisperGenerationConfig(GenerationConfig):
     initial_prompt: str | None
     is_multilingual: bool
     language: str | None
+    return_avg_logprob: bool
+    return_no_speech_prob: bool
     return_timestamps: bool
     task: str | None
     word_timestamps: bool
@@ -7953,6 +8132,18 @@ class WhisperPipeline:
                                     WhisperPipeline("model_path", "CPU", word_timestamps=True);
             :type word_timestamps: bool
         
+            :param return_avg_logprob: If True, report the average log-probability of the generated tokens for each
+                                       processing window in WhisperDecodedResults.avg_logprobs[i]. If the window ends with the
+                                       end-of-transcript (EOT) token, EOT is included in the average; otherwise the sum is
+                                       divided by the number of generated tokens plus one. Not supported with beam search,
+                                       stop_strings, ignore_eos, or NPU.
+            :type return_avg_logprob: bool
+        
+            :param return_no_speech_prob: If True, report in no_speech_probs[audio][window] the probability of Whisper's no-speech
+                                          token at the start-of-transcript position of each processing window, before token
+                                          suppression or timestamp rules. Not supported by the current NPU integration.
+            :type return_no_speech_prob: bool
+        
             :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction. Each pair represents (layer_index, head_index).
             :type alignment_heads: list[tuple[int, int]]
         
@@ -7989,8 +8180,8 @@ class WhisperPipeline:
             include_stop_str_in_output: if set to true stop string that matched generation will be included in generation output (default: false)
             stop_token_ids: a set of tokens that will cause pipeline to stop generating further tokens.
             echo:           if set to true, the model will echo the prompt in the output.
-            logprobs:       number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
-                            Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default: 0).
+            logprobs:       if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
+                            Any logprobs > 1 is treated as logprobs == 1. (default: 0).
         
             repetition_penalty: the parameter for repetition penalty. 1.0 means no penalty.
             presence_penalty: reduces absolute log prob if the token was generated at least once.
