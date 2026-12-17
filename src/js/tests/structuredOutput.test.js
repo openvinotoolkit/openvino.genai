@@ -5,10 +5,10 @@ import { LLMPipeline, StructuredOutputConfig } from "../dist/index.js";
 import assert from "node:assert/strict";
 import { describe, it, before } from "node:test";
 
-const { LLM_PATH } = process.env;
+const { STRUCTURED_OUTPUT_LLM_PATH } = process.env;
 
-if (!LLM_PATH) {
-  throw new Error("Please set LLM_PATH environment variable to run the tests.");
+if (!STRUCTURED_OUTPUT_LLM_PATH) {
+  throw new Error("Please set STRUCTURED_OUTPUT_LLM_PATH environment variable to run the tests.");
 }
 
 describe("LLMPipeline.generate() with generation config", () => {
@@ -25,7 +25,7 @@ describe("LLMPipeline.generate() with generation config", () => {
   };
 
   before(async function () {
-    pipeline = await LLMPipeline(LLM_PATH, "CPU");
+    pipeline = await LLMPipeline(STRUCTURED_OUTPUT_LLM_PATH, "CPU");
   });
 
   it("generate with json schema in structured_output_config", async () => {
