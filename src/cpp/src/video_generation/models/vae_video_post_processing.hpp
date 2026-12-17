@@ -22,7 +22,7 @@ inline void merge_vae_video_post_processing(const std::shared_ptr<ov::Model>& de
     ov::preprocess::PrePostProcessor ppp(decoder_model);
 
     if (scaling_factor != 1.0f)
-        ppp.input(0).preprocess().scale(scaling_factor);
+        ppp.input("latent_sample").preprocess().scale(scaling_factor);
 
     ppp.output(0).postprocess().custom([](const ov::Output<ov::Node>& port) {
         auto c_0_5 = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1}, 0.5f);

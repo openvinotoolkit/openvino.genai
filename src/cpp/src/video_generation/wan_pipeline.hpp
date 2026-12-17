@@ -209,6 +209,13 @@ class WanPipeline : public VideoPipeline {
                             !config.modality_scale.has_value() && !config.audio_modality_scale.has_value() &&
                             !config.spatio_temporal_guidance_blocks.has_value(),
                         "Audio, spatio-temporal and modality guidance are not supported by Wan pipelines");
+        check_decode_controls(config);
+    }
+
+    // The Wan VAE decoder is not timestep-conditioned.
+    static void check_decode_controls(const VideoGenerationConfig& config) {
+        OPENVINO_ASSERT(!config.decode_timestep.has_value() && !config.decode_noise_scale.has_value(),
+                        "decode_timestep and decode_noise_scale are not supported by Wan pipelines");
     }
 
     static bool do_classifier_free_guidance(float guidance_scale) {
@@ -384,7 +391,9 @@ public:
         return VideoGenerationResult{video, m_perf_metrics, ov::Tensor(ov::element::f32, ov::Shape{0})};
     }
 
-    VideoGenerationResult decode(const ov::Tensor& latent) override {
+    VideoGenerationResult decode(const ov::Tensor& latent,
+                                 const std::optional<VideoGenerationConfig>& generation_config) override {
+        check_decode_controls(generation_config ? *generation_config : m_generation_config);
         const auto decode_start = std::chrono::steady_clock::now();
         ov::Tensor video = m_vae->decode(denormalize_latents(latent));
         m_perf_metrics.vae_decoder_inference_duration =

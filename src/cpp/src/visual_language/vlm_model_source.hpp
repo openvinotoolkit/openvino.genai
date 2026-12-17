@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -11,10 +12,13 @@
 #include "openvino/core/model.hpp"
 #include "openvino/genai/common_types.hpp"
 #include "openvino/runtime/compiled_model.hpp"
+#include "temporary_directory.hpp"
 
 namespace ov::genai {
 
-// Abstracts where VLM submodels and config files come from: a model directory or a ModelsMap.
+using OVModelPtrMap = std::map<std::string, std::shared_ptr<ov::Model>>;
+
+// Abstracts where VLM submodels and config files come from: a model directory, a ModelsMap or in-memory models.
 class VLMModelSource {
 public:
     virtual ~VLMModelSource() = default;
@@ -73,6 +77,24 @@ public:
 private:
     const ModelsMap& m_models_map;
     std::filesystem::path m_config_dir;
+};
+
+// In-memory models with a temporary config directory owned by the source.
+class VLMModelPtrMapSource final : public VLMModelSource {
+public:
+    VLMModelPtrMapSource(OVModelPtrMap models, TemporaryDirectory config_dir);
+
+    bool has_model(const std::string& name) const override;
+    std::shared_ptr<ov::Model> read_model(const std::string& name,
+                                          const ov::AnyMap& read_properties = {}) const override;
+    ov::CompiledModel compile_model(const std::string& name,
+                                    const std::string& device,
+                                    const ov::AnyMap& properties) const override;
+    const std::filesystem::path& get_config_dir() const override;
+
+private:
+    OVModelPtrMap m_models;
+    TemporaryDirectory m_config_dir;
 };
 
 }  // namespace ov::genai

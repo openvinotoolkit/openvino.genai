@@ -116,6 +116,7 @@
     # Transformers 5.5 is failing, pin 5.0 for now; tracking issue CVS-194062.
     python -m pip install transformers==5.0.0
     python -m pytest -v ./tests/python_tests/test_vlm_pipeline.py -k "not test_vlm_pipeline_match_optimum_with_resolutions and not videochat and not qwen3-vl and not qwen3.5 and not qwen35 and not eagle3" -m "not transformers_lower_v5" --override-ini cache_dir=/mount/caches/pytest/
+    python -m pytest -v ./tests/python_tests/test_logprobs.py -m vlm
   timeout: 90
   components:
     - visual_language
@@ -140,7 +141,7 @@
 
 - name: Video Generation
   cmd: |-
-    # LTX-2.3 export support landed after the optimum-intel pin in tests/python_tests/requirements.txt
+    # LTX-2.3 and LTX-Video 0.9.5 export support landed after the pin in tests/python_tests/requirements.txt
     python -m pip install -U "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@60f8356bdf4fbf6a0f4ee350caa59b256a83d0e8"
     python -m pytest -v ./tests/python_tests/test_video_generation.py ./tests/python_tests/test_ltx2_rope.py --override-ini cache_dir=/mount/caches/pytest/
   timeout: 60
@@ -180,7 +181,7 @@
 
 - name: GGUF Reader tests
   cmd: |-
-    python -m pytest -v ./tests/python_tests/test_gguf_reader.py
+    python -m pytest -v ./tests/python_tests/gguf_tests/test_gguf_reader.py
   timeout: 60
   components:
     - GGUF
@@ -191,7 +192,7 @@
     # Match the regular LLM job: Optimum's Gemma-3 exporter requires Transformers <=5.0.
     # The generated GGUF reference build requires CMake >=3.24.
     python -m pip install transformers==5.0.0 cmake==3.26.4
-    python -m pytest -v ./tests/python_tests/test_gguf_frontend.py ./tests/python_tests/test_gguf_generated.py
+    python -m pytest -v ./tests/python_tests/gguf_tests/test_gguf_frontend.py ./tests/python_tests/gguf_tests/test_gguf_generated.py
   timeout: 30
   components:
     - GGUF
@@ -214,7 +215,7 @@
 - name: API tests
   cmd: |-
     # lfm2 conversion fails in CI: CVS-195736
-    python -m pytest -v ./tests/python_tests/test_continuous_batching.py -k "not eagle3 and not qwen35_mtp and not transformers_lower_v5 and not lfm2" ./tests/python_tests/test_generation_config.py ./tests/python_tests/test_sampling.py ./tests/python_tests/test_text_streamer.py
+    python -m pytest -v ./tests/python_tests/test_continuous_batching.py -k "not eagle3 and not qwen35_mtp and not transformers_lower_v5 and not lfm2" -m "not vlm and not real_models and not nightly" ./tests/python_tests/test_generation_config.py ./tests/python_tests/test_sampling.py ./tests/python_tests/test_logprobs.py ./tests/python_tests/test_text_streamer.py
   timeout: 60
   components:
     - continuous_batching
@@ -431,13 +432,13 @@
   components:
     - visual_language
 
-- name: VLM (Qwen3.8-Flash-Next)
+- name: VLM (Qwen4)
   cmd: |-
     python -m pip install --no-deps "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@5ba36cc4434291d52c436d3574ce5ef756aaa3a9"
     python -m pip install transformers==5.26.0
-    OPENVINO_LOG_LEVEL=5 python -m pytest -s -v tests/python_tests/test_vlm_pipeline.py --override-ini cache_dir=/mount/caches/pytest/ -k "qwen38-flash-next"
-    python -m pytest -s -v tests/python_tests/test_vlm_chat_template_patching.py --override-ini cache_dir=/mount/caches/pytest/ -k "qwen38-flash-next"
-  timeout: 60
+    OPENVINO_LOG_LEVEL=5 python -m pytest -s -v tests/python_tests/test_vlm_pipeline.py --override-ini cache_dir=/mount/caches/pytest/ -k "qwen4 or qwen38-flash-next"
+    python -m pytest -s -v tests/python_tests/test_vlm_chat_template_patching.py --override-ini cache_dir=/mount/caches/pytest/ -k "qwen4 or qwen38-flash-next"
+  timeout: 90
   components:
     - visual_language
 
