@@ -339,8 +339,8 @@ export type GenericGenerationConfig = {
   ignore_eos?: boolean;
   /** if set to true stop string that matched generation will be included in generation output (default?: false) */
   include_stop_str_in_output?: boolean;
-  /** number of top logprobs computed for each position, if set to 0, logprobs are not computed and value 0.0 is returned.
-   * Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs == 1. (default?: 0).
+  /** if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
+   * Any logprobs > 1 is treated as logprobs == 1. (default?: 0).
    *
    * @type Uses `number` whenever possible; if an integer value is too large for `number`, `bigint` is returned.
    * Maximum value is `2^32 - 1` on 32-bit systems and `2^64 - 1` on 64-bit systems. */

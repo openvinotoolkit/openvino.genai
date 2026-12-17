@@ -27,6 +27,9 @@
 #include "visual_language/vlm_chat_context.hpp"
 #include "visual_language/vlm_config.hpp"
 #include "visual_language/vlm_utils.hpp"
+#ifdef ENABLE_GGUF
+#    include "gguf_utils/gguf_multimodal.hpp"
+#endif
 
 using namespace ov::genai;
 
@@ -59,6 +62,25 @@ void update_npu_properties(const std::filesystem::path& models_dir, ov::AnyMap& 
 
 constexpr std::array<const char*, 3> LFM3_SPEECH_MODELS{"depth_decoder", "audio_out_embeddings", "audio_decoder"};
 
+SchedulerConfig get_vlm_scheduler_config(const ov::AnyMap& user_properties, bool bidirectional_image_attention) {
+    const auto requested_scheduler = user_properties.find(ov::genai::scheduler_config.name());
+    if (bidirectional_image_attention && requested_scheduler != user_properties.end()) {
+        const auto& scheduler_config = requested_scheduler->second.as<SchedulerConfig>();
+        OPENVINO_ASSERT(!scheduler_config.enable_prefix_caching,
+                        "Prefix caching is not supported for VLMs with bidirectional image attention; "
+                        "set scheduler_config.enable_prefix_caching to false");
+        OPENVINO_ASSERT(!scheduler_config.dynamic_split_fuse,
+                        "Chunked prefill is not supported for VLMs with bidirectional image attention; "
+                        "set scheduler_config.dynamic_split_fuse to false");
+    }
+
+    auto default_scheduler = utils::get_latency_oriented_scheduler_config();
+    if (bidirectional_image_attention) {
+        default_scheduler.enable_prefix_caching = false;
+        default_scheduler.dynamic_split_fuse = false;
+    }
+    return default_scheduler;
+}
 }
 
 VLMDecodedResults VLMPipelineBase::generate(const std::string& prompt,
@@ -111,10 +133,9 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     ov::InferRequest m_language;
     // LoRA adapter controller
     std::optional<AdapterController> m_adapter_controller;
-    // True if chat mode is activated to save conversation
-    // history between generate() calls.
+    // True while generate(ChatHistory) runs.
     bool m_is_chat_conversation = false;
-    // True if generate(ChatHistory) put m_inputs_embedder into chat mode and finish_chat() hasn't reset it.
+    // True if generate(ChatHistory) put m_inputs_embedder into chat mode and a later string generate() hasn't reset it.
     bool m_embedder_has_chat_history = false;
     // InputsEmbedder
     std::shared_ptr<InputsEmbedder> m_inputs_embedder;
@@ -123,31 +144,34 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     size_t m_max_prompt_len = std::numeric_limits<size_t>::max();
     bool m_is_npu = false;
     bool m_has_position_ids = true;
-    size_t m_image_id = 0;
-    size_t m_video_id = 0;
-    size_t m_audio_id = 0;
-    ChatHistory m_history;
 
     // if True, full history will be used as prompt on each chat generation
     bool m_use_full_chat_history = false;
-    std::weak_ptr<ChatHistoryInternalState> m_active_history;
-    // It stores encoded images, videos and vision count in case when m_use_full_chat_history is true
-    std::vector<ov::genai::EncodedImage> m_encoded_images;
-    std::vector<ov::genai::EncodedVideo> m_encoded_videos;
-    std::vector<ov::genai::EncodedAudio> m_encoded_audios;
-    std::vector<size_t> m_history_image_sequence;
-    std::vector<size_t> m_history_video_sequence;
-    // Prompt-order audio ids across turns. Unlike 0..N, keeps reversed and repeated tags.
-    std::vector<size_t> m_history_audio_sequence;
-    std::vector<std::pair<std::size_t, std::size_t>> m_history_vision_count;  // pair<video count, image count>
+    std::weak_ptr<ChatHistoryInternalState> m_active_history_state;
 
-    std::string m_system_message;
     std::shared_ptr<EmbeddingsRegistry> m_embeddings_registry;
 
     // LFM3-Omni speaks in the language model stream: the engine replaces the text decode loop. It is unset when the
     // export has no speech models, and a speech request then throws.
     std::unique_ptr<LFM3OmniSpeechEngine> m_speech_engine;
 private:
+    // Slice-before-matmul rewrites LM logits to be produced only for the last token.
+    // After this transformation, default path returns logits with seq_len == 1,
+    // i.e. [N, 1, vocab_size], not [N, conversation length, vocab_size].
+    void compile_language_model(const std::shared_ptr<ov::Model>& language_model,
+                                const std::string& device,
+                                const ov::AnyMap& properties) {
+        utils::apply_slice_before_matmul_transformation(language_model);
+        m_language = utils::singleton_core().compile_model(
+            language_model, device, properties).create_infer_request();
+        m_language.get_tensor("attention_mask").set_shape({1, 0});
+        if (m_adapter_controller) {
+            // Initialize LoRA state before the first generation and reuse constructor-prepared tensors.
+            // Subsequent unchanged applies on this request can then skip state uploads.
+            m_adapter_controller->apply(m_language);
+        }
+    }
+
     void finalize_initialization(
         const std::shared_ptr<ov::Model>& language_model,
         const utils::KVAxesPosition& kv_pos
@@ -304,18 +328,7 @@ private:
             m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
         }
 
-        // Slice-before-matmul rewrites LM logits to be produced only for the last token.
-        // After this transformation, default path returns logits with seq_len == 1,
-        // i.e. [N, 1, vocab_size], not [N, conversation length, vocab_size].
-        utils::apply_slice_before_matmul_transformation(language_model);
-        m_language = utils::singleton_core().compile_model(
-            language_model, device, lm_properties).create_infer_request();
-        m_language.get_tensor("attention_mask").set_shape({1, 0});
-        if (m_adapter_controller) {
-            // Initialize LoRA state before the first generation and reuse constructor-prepared tensors.
-            // Subsequent unchanged applies on this request can then skip state uploads.
-            m_adapter_controller->apply(m_language);
-        }
+        compile_language_model(language_model, device, lm_properties);
         finalize_initialization(language_model, kv_pos);
         if (m_vlm_config.model_type == VLMModelType::LFM3_OMNI &&
             std::all_of(LFM3_SPEECH_MODELS.begin(), LFM3_SPEECH_MODELS.end(), [&models_map](const char* name) {
@@ -330,6 +343,79 @@ private:
         }
     }
 public:
+    VLMPipelineImpl(const std::shared_ptr<ov::Model>& language_model,
+                    const VLMConfig& vlm_config,
+                    std::shared_ptr<InputsEmbedder> embedder,
+                    const GenerationConfig& generation_config,
+                    const std::string& device,
+                    const ov::AnyMap& properties)
+        : m_generation_config(generation_config),
+          m_vlm_config(vlm_config) {
+        m_inputs_embedder = std::move(embedder);
+        const auto kv_pos = utils::get_kv_axes_pos(language_model);
+        auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
+        auto lm_properties = utils::get_model_properties(*filtered_properties, "language_model", device);
+        update_adapters_from_properties(lm_properties, m_generation_config.adapters);
+        lm_properties.erase(AdaptersProperty::name());
+        if (m_generation_config.adapters) {
+            m_generation_config.adapters->set_tensor_name_prefix(
+                m_generation_config.adapters->get_tensor_name_prefix().value_or("base_model.model."));
+            set_foreign_tensor_name_prefix(*m_generation_config.adapters, m_inputs_embedder->get_lora_tensor_prefix());
+            m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
+        }
+        compile_language_model(language_model, device, lm_properties);
+        finalize_initialization(language_model, kv_pos);
+    }
+
+    // TODO: Route directory and ModelsMap loading through this source-based backend selection path.
+    static std::shared_ptr<VLMBackend> create_vlm_backend(const VLMModelSource& model_source,
+                                                          const Tokenizer& tokenizer,
+                                                          const GenerationConfig& generation_config,
+                                                          const std::string& device,
+                                                          const ov::AnyMap& properties,
+                                                          const ov::AnyMap& user_properties,
+                                                          const std::string& attention_backend) {
+        const auto vlm_config =
+            utils::from_config_json_if_exists<VLMConfig>(model_source.get_config_dir(), "config.json");
+        auto language_model = model_source.read_model("language");
+        const auto default_scheduler =
+            get_vlm_scheduler_config(user_properties, utils::has_input(language_model, "token_type_ids"));
+        const auto scheduled = utils::extract_scheduler_config(properties, default_scheduler);
+        const auto& plugin_properties = scheduled.first;
+        auto embedder_properties = forward_adapters_to_submodels(plugin_properties, std::nullopt);
+        embedder_properties.erase(ov::genai::prompt_lookup.name());
+        auto embedder = std::make_shared<InputsEmbedder>(model_source, tokenizer, device, embedder_properties);
+        const auto paged = [&]() {
+            return std::make_shared<VLMContinuousBatchingAdapter>(language_model,
+                                                                  embedder,
+                                                                  tokenizer,
+                                                                  vlm_config,
+                                                                  scheduled.second,
+                                                                  device,
+                                                                  plugin_properties,
+                                                                  generation_config);
+        };
+        if (utils::explicitly_requires_paged_attention(user_properties))
+            return paged();
+#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
+        if (attention_backend == PA_BACKEND) {
+            // The paged attention conversion rewrites its model.
+            try {
+                return paged();
+            } catch (const ov::Exception& exception) {
+                utils::log_paged_attention_fallback(exception);
+                language_model = model_source.read_model("language");
+            }
+        }
+#endif
+        return std::make_shared<VLMPipelineImpl>(language_model,
+                                                 vlm_config,
+                                                 embedder,
+                                                 generation_config,
+                                                 device,
+                                                 plugin_properties);
+    }
+
     VLMPipelineImpl(
         const std::filesystem::path& models_dir,
         const std::string& device,
@@ -448,22 +534,20 @@ public:
     ) override {
         // Local mutable copy: setup_generation_config(...) and downstream callees mutate fields
         // (rng_seed, eos_token_id, ...). The public-base signature is const-ref by contract.
-        m_active_history.reset();
+        m_active_history_state.reset();
         GenerationConfig generation_config = generation_config_in;
         auto generate_start_time = std::chrono::steady_clock::now();
         VLMPerfMetrics perf_metrics;
         auto& raw_counters = perf_metrics.raw_metrics;
 
-        if (!m_is_chat_conversation) {
-            reset_language_state();
-            m_language.get_tensor("attention_mask").set_shape({1, 0});
-            // A previous generate() that threw after tokenization skipped the cache_state.reset_state() at the end of
-            // generate().
-            m_inputs_embedder->get_cache_state().reset_state();
-            if (m_embedder_has_chat_history) {
-                m_inputs_embedder->finish_chat();
-                m_embedder_has_chat_history = false;
-            }
+        reset_language_state();
+        m_language.get_tensor("attention_mask").set_shape({1, 0});
+        // A previous generate() that threw after tokenization skipped the cache_state.reset_state() at the end of
+        // generate().
+        m_inputs_embedder->get_cache_state().reset_state();
+        if (m_embedder_has_chat_history) {
+            m_inputs_embedder->finish_chat();
+            m_embedder_has_chat_history = false;
         }
 
         setup_generation_config(generation_config);
@@ -497,55 +581,10 @@ public:
 
         vlm_utils::update_image_slice_counts(perf_metrics, encoded_images);
 
-        auto [unified_prompt, image_sequence, video_sequence, audio_sequence] = m_inputs_embedder->normalize_prompt(prompt, m_image_id, m_video_id, m_audio_id, encoded_images, encoded_videos, encoded_audios);
+        auto [unified_prompt, image_sequence, video_sequence, audio_sequence] = m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
 
-        const size_t new_image_count = encoded_images.size();
-        const auto history_image_sequence_before = m_history_image_sequence.size();
-        const auto history_video_sequence_before = m_history_video_sequence.size();
-        const auto history_audio_sequence_before = m_history_audio_sequence.size();
-        if (m_is_chat_conversation) {
-            m_history.push_back({{"role", "user"}, {"content", unified_prompt}});
-
-            const auto template_start = std::chrono::steady_clock::now();
-            unified_prompt = m_tokenizer.apply_chat_template(m_history, true);
-            PerfMetrics::emplace_duration(raw_counters.chat_template_durations, template_start);
-
-            if (m_use_full_chat_history) {
-                m_history_vision_count.emplace_back(std::make_pair(video_sequence.size(), image_sequence.size()));
-
-                m_encoded_images.reserve(m_encoded_images.size() + encoded_images.size());
-                m_encoded_images.insert(m_encoded_images.end(), encoded_images.begin(), encoded_images.end());
-                m_history_image_sequence.insert(m_history_image_sequence.end(),
-                                                image_sequence.begin(), image_sequence.end());
-                image_sequence = m_history_image_sequence;
-                encoded_images = m_encoded_images;
-
-                m_encoded_videos.reserve(m_encoded_videos.size() + encoded_videos.size());
-                m_encoded_videos.insert(m_encoded_videos.end(), encoded_videos.begin(), encoded_videos.end());
-                m_history_video_sequence.insert(m_history_video_sequence.end(),
-                                                video_sequence.begin(), video_sequence.end());
-                video_sequence = m_history_video_sequence;
-                encoded_videos = m_encoded_videos;
-
-                m_encoded_audios.reserve(m_encoded_audios.size() + encoded_audios.size());
-                m_encoded_audios.insert(m_encoded_audios.end(), encoded_audios.begin(), encoded_audios.end());
-                // Ids are absolute, so they index m_encoded_audios directly.
-                m_history_audio_sequence.insert(m_history_audio_sequence.end(),
-                                                audio_sequence.begin(),
-                                                audio_sequence.end());
-                audio_sequence = m_history_audio_sequence;
-                encoded_audios = m_encoded_audios;
-
-                m_inputs_embedder->start_chat(m_system_message);
-            } else {
-                vlm_utils::rebase_media_sequence(image_sequence, m_image_id);
-                vlm_utils::rebase_media_sequence(video_sequence, m_video_id);
-                vlm_utils::rebase_media_sequence(audio_sequence, m_audio_id);
-            }
-        } else {
-            m_inputs_embedder->set_prompt_formatting(
-                generation_config.apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
-        }
+        m_inputs_embedder->set_prompt_formatting(
+            generation_config.apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
 
         auto finish_info = prepare_inputs_and_generate(
             unified_prompt,
@@ -555,7 +594,7 @@ public:
             image_sequence,
             video_sequence,
             audio_sequence,
-            m_history_vision_count,
+            {},
             generation_config,
             perf_metrics,
             streamer,
@@ -575,61 +614,7 @@ public:
         decoded.finish_reasons = encoded_result.finish_reasons;
         auto decode_end_time = std::chrono::steady_clock::now();
 
-        std::string decoded_results = decoded.texts.at(0);
-        if (m_is_chat_conversation) {
-            // Update m_history with pruned content if pruning is enabled
-            if (generation_config.pruning_ratio > 0) {
-                auto history_state = ChatHistoryInternalState::get_or_create(m_history, m_embeddings_registry);
-                size_t last_user_idx = history_state->get_last_user_message_index();
-
-                // Replace the original prompt with the pruned prompt after CDPruner
-                auto user_message = m_history[last_user_idx];
-                std::string original_prompt = user_message["content"].get_string();
-                user_message["content"] = m_inputs_embedder->get_last_pruned_prompt(original_prompt);
-                m_history[last_user_idx] = user_message;
-            }
-
-            m_inputs_embedder->update_chat_history(decoded_results, finish_info.streaming_finish_status);
-
-            if (finish_info.streaming_finish_status != ov::genai::GenerationStatus::CANCEL) {
-                m_image_id += new_image_count;
-                m_video_id += videos.size();
-                m_audio_id += audios.size();
-                // Tail of chat template is missing in KV cache.
-                // Find the tail to concatenate it with the next input prompt.
-                m_history.push_back({{"role", "assistant"}, {"content", decoded_results}});
-            } else {
-                m_history.pop_back();
-                if (m_use_full_chat_history) {
-                    OPENVINO_ASSERT(new_image_count <= m_encoded_images.size(), "Number of images to remove is more than stored images!");
-                    m_encoded_images.resize(m_encoded_images.size() - new_image_count);
-                    m_history_image_sequence.resize(history_image_sequence_before);
-
-                    OPENVINO_ASSERT(videos.size() <= m_encoded_videos.size(), "Number of videos to remove is more than stored videos!");
-                    m_encoded_videos.resize(m_encoded_videos.size() - videos.size());
-                    m_history_video_sequence.resize(history_video_sequence_before);
-
-                    OPENVINO_ASSERT(audios.size() <= m_encoded_audios.size(), "Number of audios to remove is more than stored audios!");
-                    m_encoded_audios.resize(m_encoded_audios.size() - audios.size());
-                    m_history_audio_sequence.resize(history_audio_sequence_before);
-
-                    m_history_vision_count.pop_back();
-                }
-            }
-        } else {
-            utils::CacheState& cache_state = m_inputs_embedder->get_cache_state();
-            cache_state.reset_state();
-        }
-
-        if (!(m_is_chat_conversation && m_use_full_chat_history)) {
-            m_encoded_images.clear();
-            m_encoded_videos.clear();
-            m_encoded_audios.clear();
-            m_history_image_sequence.clear();
-            m_history_video_sequence.clear();
-            m_history_audio_sequence.clear();
-            m_history_vision_count.clear();
-        }
+        m_inputs_embedder->get_cache_state().reset_state();
 
         auto generate_end_time = std::chrono::steady_clock::now();
         decoded.perf_metrics = VLMPerfMetrics(encoded_result.perf_metrics);
@@ -740,14 +725,12 @@ public:
         auto& raw_counters = perf_metrics.raw_metrics;
 
         // ChatHistory carries the conversation, so a later string generate() must not continue it.
-        const bool was_chat_conversation = m_is_chat_conversation;
         struct ChatModeGuard {
             bool& flag;
-            const bool saved;
             ~ChatModeGuard() {
-                flag = saved;
+                flag = false;
             }
-        } chat_mode_guard{m_is_chat_conversation, was_chat_conversation};
+        } chat_mode_guard{m_is_chat_conversation};
         m_is_chat_conversation = true;
 
         setup_generation_config(generation_config);
@@ -790,15 +773,15 @@ public:
 
         const auto history_state = ChatHistoryInternalState::get_or_create(history, m_embeddings_registry);
         bool use_full_history = processed_chat_data.needs_kv_cache_reset || m_use_full_chat_history ||
-                                m_active_history.lock() != history_state ||
+                                m_active_history_state.lock() != history_state ||
                                 m_inputs_embedder->get_cache_state().get_state().empty();
-        m_active_history = history_state;
+        m_active_history_state = history_state;
 
         if (use_full_history) {
             reset_language_state();
             m_language.get_tensor("attention_mask").set_shape({1, 0});
             m_inputs_embedder->get_cache_state().reset_state();
-            m_inputs_embedder->start_chat("");
+            m_inputs_embedder->start_chat();
             m_embedder_has_chat_history = true;
         }
 
@@ -936,47 +919,14 @@ public:
         return decoded;
     }
 
-    void start_chat(const std::string& system_message) override {
-        m_active_history.reset();
-        m_is_chat_conversation = true;
-        m_system_message = system_message;
-        m_inputs_embedder->start_chat(m_system_message);
-        if (system_message.empty()) {
-            return;
-        }
-        m_history.clear();
-        m_history.push_back({{"role", "system"}, {"content", m_system_message}});
-    }
-
-    void finish_chat() override {
-        m_active_history.reset();
-        m_is_chat_conversation = false;
-        m_image_id = 0;
-        m_video_id = 0;
-        m_audio_id = 0;
-        // Resetting state may be slow.
-        reset_language_state();
-        m_language.get_tensor("attention_mask").set_shape({0, 0});
-        // clear all chat history
-        m_inputs_embedder->finish_chat();
-        m_embedder_has_chat_history = false;
-        m_history.clear();
-        m_encoded_images.clear();
-        m_encoded_videos.clear();
-        m_encoded_audios.clear();
-        m_history_image_sequence.clear();
-        m_history_video_sequence.clear();
-        m_history_audio_sequence.clear();
-        m_history_vision_count.clear();
-    }
-
     Tokenizer get_tokenizer() const override {
         return m_tokenizer;
     }
 
     void set_chat_template(const std::string& new_template) override {
-        OPENVINO_ASSERT(!m_is_chat_conversation, "Chat template cannot be changed once start_chat() is called. Please, finish current chat via finish_chat()");
         m_tokenizer.set_chat_template(new_template);
+        // The cached conversation was templated with the previous template.
+        m_active_history_state.reset();
     }
 
     GenerationConfig get_generation_config() const override {
@@ -1029,6 +979,7 @@ private:
         if (generation_config.eos_token_id == -1)
             generation_config.set_eos_token_id(m_generation_config.eos_token_id);
         generation_config.validate();
+        utils::assert_no_token_logprobs_for_text(generation_config);
         // Beam search selects tokens without the LogitProcessor, so it would sample suppressed ids
         OPENVINO_ASSERT(!generation_config.is_beam_search() || m_inputs_embedder->get_suppressed_token_ids().empty(),
                         "Beam search is not supported for this model because it has suppressed token ids");
@@ -1257,6 +1208,27 @@ VLMPipeline::VLMPipeline(
     auto start_time = std::chrono::steady_clock::now();
 
     auto [properties, attention_backend] = utils::extract_attention_backend(user_properties);
+    if (is_gguf_model(models_dir)) {
+#ifdef ENABLE_GGUF
+        OPENVINO_ASSERT(device.find("NPU") == std::string::npos,
+                        "GGUF VLMPipeline is currently supported on CPU and GPU devices only");
+        const auto models = read_gguf_multimodal(models_dir, properties);
+        m_pimpl = VLMPipelineImpl::create_vlm_backend(*models.source,
+                                                      models.tokenizer,
+                                                      models.generation_config(),
+                                                      device,
+                                                      properties,
+                                                      user_properties,
+                                                      attention_backend);
+        utils::log_attention_backend(m_pimpl->get_attention_backend());
+        m_pimpl->set_load_time(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time)
+                .count());
+        return;
+#else
+        OPENVINO_THROW("GGUF support is disabled; rebuild GenAI with ENABLE_GGUF=ON");
+#endif
+    }
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
     utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
@@ -1275,19 +1247,29 @@ VLMPipeline::VLMPipeline(
         auto language_model_path = models_dir / "openvino_language_model.xml";
         auto language_model = utils::singleton_core().read_model(
             language_model_path, {}, utils::get_model_properties(properties, "language_model"));
+        const auto default_scheduler =
+            get_vlm_scheduler_config(user_properties, utils::has_input(language_model, "token_type_ids"));
 
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         if (utils::explicitly_requires_paged_attention(user_properties)) {
-            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_dir, scheduler_config, device, plugin_properties);
+            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, default_scheduler);
+            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
+                                                                     models_dir,
+                                                                     scheduler_config,
+                                                                     device,
+                                                                     plugin_properties);
         } else if (attention_backend == PA_BACKEND && !requires_sdpa(models_dir)) {
             // try to call CB adapter one more time, but with safe guard to silent exception
             try {
-                auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-                // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
-                // but cannot perform its inference later
-    #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_dir, scheduler_config, device, plugin_properties);
+                auto [plugin_properties, scheduler_config] =
+                    utils::extract_scheduler_config(properties, default_scheduler);
+                // We need CB only for x86 and arm64. Other architectures can create a PA model but cannot run it.
+#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
+                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
+                                                                         models_dir,
+                                                                         scheduler_config,
+                                                                         device,
+                                                                         plugin_properties);
 #endif
             } catch (const ov::Exception& exception) {
                 utils::log_paged_attention_fallback(exception);
@@ -1338,20 +1320,36 @@ VLMPipeline::VLMPipeline(
         utils::extract_extensions_to_core(properties);
         const auto& [model_str, weights] = utils::get_model_weights_pair(models_map, "language");
         auto language_model = utils::singleton_core().read_model(model_str, weights);
+        const auto default_scheduler =
+            get_vlm_scheduler_config(user_properties, utils::has_input(language_model, "token_type_ids"));
 
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
         if (utils::explicitly_requires_paged_attention(user_properties)) {
-            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_map, tokenizer, config_dir_path, scheduler_config, device, plugin_properties, generation_config);
+            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, default_scheduler);
+            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
+                                                                     models_map,
+                                                                     tokenizer,
+                                                                     config_dir_path,
+                                                                     scheduler_config,
+                                                                     device,
+                                                                     plugin_properties,
+                                                                     generation_config);
         } else if (attention_backend == PA_BACKEND && !requires_sdpa(config_dir_path)) {
             // try to call CB adapter one more time, but with safe guard to silent exception
             try {
-                auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-                // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
-                // but cannot perform its inference later
-    #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_map, tokenizer, config_dir_path, scheduler_config, device, plugin_properties, generation_config);
-    #endif
+                auto [plugin_properties, scheduler_config] =
+                    utils::extract_scheduler_config(properties, default_scheduler);
+                // We need CB only for x86 and arm64. Other architectures can create a PA model but cannot run it.
+#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
+                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
+                                                                         models_map,
+                                                                         tokenizer,
+                                                                         config_dir_path,
+                                                                         scheduler_config,
+                                                                         device,
+                                                                         plugin_properties,
+                                                                         generation_config);
+#endif
             } catch (const ov::Exception& exception) {
                 utils::log_paged_attention_fallback(exception);
                 language_model = utils::singleton_core().read_model(model_str, weights);
@@ -1489,15 +1487,6 @@ VLMDecodedResults VLMPipeline::generate(
     const ov::AnyMap& config_map
 ) {
     return m_pimpl->generate(history, config_map);
-}
-
-void VLMPipeline::start_chat(const std::string& system_message) {
-    m_pimpl->finish_chat();
-    m_pimpl->start_chat(system_message);
-}
-
-void VLMPipeline::finish_chat() {
-    m_pimpl->finish_chat();
 }
 
 void VLMPipeline::set_chat_template(const std::string& new_template) {
