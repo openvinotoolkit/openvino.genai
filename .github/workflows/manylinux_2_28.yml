@@ -683,6 +683,11 @@ jobs:
           CMAKE_C_COMPILER_LAUNCHER: ""
         run: python -m pip install --prefer-binary -c "${{ env.SRC_DIR }}/tests/python_tests/constraints-wwb.txt" llama-cpp-python
 
+      - name: Install test dependencies
+        if: ${{ matrix.test.install_cmd != '' }}
+        run: ${{ matrix.test.install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
       - name: Tests
         run: ${{ matrix.test.cmd }}
         working-directory: ${{ env.SRC_DIR }}
@@ -692,6 +697,16 @@ jobs:
           PYTEST_ADDOPTS: >-
             --reruns 2 --reruns-delay 30 --max-suite-reruns 2
             --only-rerun "Too Many Requests|\b5\d\d Server Error|Gateway Time-?out|Temporary failure in name resolution|Name or service not known|nodename nor servname provided|getaddrinfo failed|Connection reset by peer|forcibly closed by the remote host|Server disconnected without sending a response|Read timed out|The read operation timed out"
+
+      - name: Install dependencies for second test phase
+        if: ${{ matrix.test.second_install_cmd != '' }}
+        run: ${{ matrix.test.second_install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
+      - name: Tests (second phase)
+        if: ${{ matrix.test.second_cmd != '' }}
+        run: ${{ matrix.test.second_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
 
   genai_nodejs_tests:
     name: Node.js bindings tests (Node ${{ matrix.nodejs-version }})
