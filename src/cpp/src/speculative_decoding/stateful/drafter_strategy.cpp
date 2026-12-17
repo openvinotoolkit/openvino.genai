@@ -479,7 +479,6 @@ EncodedResults StatefulDrafterLLMPipeline::generate_tokens(const EncodedInputs& 
         streaming_status = stream_tokens(streamer_ptr, emitted);
     }
 
-    m_streaming_was_cancelled = (streaming_status == ov::genai::StreamingStatus::CANCEL);
     if (streamer_ptr) {
         streamer_ptr->end();
     }

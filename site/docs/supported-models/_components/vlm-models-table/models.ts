@@ -30,7 +30,8 @@ export const VLM_MODELS: VLMModelType[] = [
           'https://huggingface.co/OpenGVLab/InternVL3-2B',
           'https://huggingface.co/OpenGVLab/InternVL3-8B',
           'https://huggingface.co/OpenGVLab/InternVL3-9B',
-          'https://huggingface.co/OpenGVLab/InternVL3-14B'
+          'https://huggingface.co/OpenGVLab/InternVL3-14B',
+          'https://huggingface.co/OpenGVLab/InternVL3_5-1B',
         ],
         notesLink: '#internvl2-notes',
       },
@@ -197,6 +198,7 @@ export const VLM_MODELS: VLMModelType[] = [
       {
         name: 'Mistral3',
         links: [
+          'https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512',
           'https://huggingface.co/mistralai/Ministral-3-3B-Reasoning-2512',
         ],
         notesLink: '#mistral3-notes',
@@ -308,6 +310,18 @@ export const VLM_MODELS: VLMModelType[] = [
           'https://huggingface.co/Qwen/Qwen3.8-27B',
         ],
         notesLink: '#qwen3_5-notes',
+      },
+    ],
+  },
+  {
+    architecture: 'Qwen4',
+    models: [
+      {
+        name: 'Qwen4-35B-A3B',
+        links: [
+          'https://huggingface.co/Qwen/Qwen4-35B-A3B',
+        ],
+        notesLink: '#qwen4-notes',
       },
     ],
   },
