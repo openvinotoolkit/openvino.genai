@@ -23,7 +23,8 @@
     "all": "npm run format:write && npm run package"
   },
   "dependencies": {
-    "@actions/core": "^3.0.1"
+    "@actions/core": "^3.0.1",
+    "@actions/exec": "^3.0.0"
   },
   "devDependencies": {
     "@vercel/ncc": "^0.44.1",
