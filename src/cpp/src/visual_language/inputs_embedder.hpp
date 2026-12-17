@@ -148,7 +148,7 @@ public:
     utils::CacheState& get_cache_state();
 
     // starts chat and adds optional system_message to chat history
-    void start_chat(const std::string& system_message);
+    void start_chat();
 
     // adds currently generated text to chat history
     void update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status);
@@ -195,7 +195,7 @@ public:
     ov::Tensor get_inputs_embeds(const ov::Tensor& input_ids, ov::genai::VLMPerfMetrics& metrics);
 
     /// @brief Audio-aware embeds. audios_sequence indexes audios directly, like the vision
-    /// sequences: callers rebase it with vlm_utils::rebase_media_sequence() first.
+    /// sequences.
     ov::Tensor get_inputs_embeds(const std::string& prompt,
                                  const std::vector<ov::genai::EncodedImage>& images,
                                  const std::vector<ov::genai::EncodedVideo>& videos,
@@ -371,7 +371,7 @@ private:
             m_add_special_tokens_is_set = true;
         }
 
-        virtual void start_chat(const std::string& system_message);
+        virtual void start_chat();
 
         virtual void update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status);
 

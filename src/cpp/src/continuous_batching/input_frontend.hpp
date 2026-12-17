@@ -42,9 +42,6 @@ struct PromptPrepareConfig {
     bool need_text_only_embeds = false;
     bool deep_copy_extra_inputs = false;
     bool recalculate_merged_embeddings = true;
-    size_t base_image_id = 0;
-    size_t base_video_id = 0;
-    size_t base_audio_id = 0;
 };
 
 /// Strategy-facing frontend interface abstracting token-ID vs embeddings prompt preparation.
@@ -136,7 +133,7 @@ public:
                                   VLMPerfMetrics& metrics,
                                   const PromptPrepareConfig& config = {}) override;
 
-    /// Completes `PreparedPrompt` construction for pre-templated chat turns (`start_chat` and `ChatHistory`).
+    /// Completes `PreparedPrompt` construction for a pre-templated `ChatHistory`.
     PreparedPrompt prepare_templated_chat(
         const std::string& templated_history,
         const std::vector<EncodedImage>& encoded_images,

@@ -219,13 +219,7 @@ PreparedPrompt EmbeddingsInputFrontend::prepare_prompt(const std::string& prompt
     }
 
     auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-        m_inputs_embedder->normalize_prompt(prompt,
-                                            options.base_image_id,
-                                            options.base_video_id,
-                                            options.base_audio_id,
-                                            encoded_images,
-                                            encoded_videos,
-                                            encoded_audios);
+        m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
 
     m_inputs_embedder->set_prompt_formatting(
         sampling_params.apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);

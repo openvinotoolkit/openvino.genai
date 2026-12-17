@@ -19,6 +19,7 @@ import openvino.properties.hint as hints
 import pytest
 from huggingface_hub import snapshot_download
 from openvino_genai import (
+    ChatHistory,
     ContinuousBatchingPipeline,
     GenerationConfig,
     GenerationFinishReason,
@@ -916,11 +917,11 @@ def test_text_request_on_vlm_export_reports_how_the_streamer_ended_it(model_pair
     assert len(cancelled.texts[0]) < len(full)
     assert cancelled.finish_reasons[0] == GenerationFinishReason.NONE
 
-    # A cancelled turn leaves no trace in the chat, so the next turn is the first one again.
-    llm_pipe.start_chat()
-    llm_pipe.generate(prompt, config, lambda _: StreamingStatus.CANCEL)
-    assert llm_pipe.generate(prompt, config) == full
-    llm_pipe.finish_chat()
+    # Retrying the same history after cancellation must reproduce the uninterrupted result.
+    history = ChatHistory([{"role": "user", "content": prompt}])
+    cancelled = llm_pipe.generate(history, config, lambda _: StreamingStatus.CANCEL)
+    assert cancelled.finish_reasons[0] == GenerationFinishReason.NONE
+    assert llm_pipe.generate(history, config).texts[0] == full
 
 
 @pytest.mark.parametrize("prompt", [PROMPTS[0], PROMPTS[2]])

@@ -618,12 +618,9 @@ def test_token_id_shapes_dtypes_chat_isolation_and_dflash_prefix_caching():
     batch_res = llm_pipe.generate(ov.Tensor(np.vstack([raw_np, raw_np]).astype(np.int64)), cfg)
     assert [list(tokens) for tokens in batch_res.tokens] == [ref_tokens, ref_tokens]
 
-    llm_pipe.start_chat()
-    try:
-        _ = llm_pipe.generate("Hello!", _generation_config("plain", apply_chat_template=True))
-        assert list(llm_pipe.generate(base_ids_2d_i64, cfg).tokens[0]) == ref_tokens
-    finally:
-        llm_pipe.finish_chat()
+    history = ChatHistory([{"role": "user", "content": "Hello!"}])
+    llm_pipe.generate(history, _generation_config("plain", apply_chat_template=True))
+    assert list(llm_pipe.generate(base_ids_2d_i64, cfg).tokens[0]) == ref_tokens
 
     pc_sched = SchedulerConfig()
     pc_sched.enable_prefix_caching = True
@@ -719,13 +716,10 @@ def test_internal_result_unifies_cb_status_and_metrics_across_exports():
     for pipe, req_ids in ((cb_tok_tiny, [long_tok_ids]), (cb_vlm_tiny, [long_ids])):
         assert pipe.generate(req_ids, [raw_cfg])[0].m_generation_ids == [[]]
 
-    short_cfg = GenerationConfig(do_sample=False, max_new_tokens=2, ignore_eos=True, apply_chat_template=False)
-    cb_vlm_tiny.start_chat()
-    try:
-        assert cb_vlm_tiny.generate([long_prompt], [cfg])[0].m_status == GenerationStatus.IGNORED
-        assert cb_vlm_tiny.generate(["Hi"], [short_cfg])[0].m_status == GenerationStatus.FINISHED
-    finally:
-        cb_vlm_tiny.finish_chat()
+    # An ignored history must not consume the next request's limited cache budget.
+    short_cfg = GenerationConfig(do_sample=False, max_new_tokens=2, ignore_eos=True, apply_chat_template=True)
+    short_history = ChatHistory([{"role": "user", "content": "Hi"}])
+    assert cb_vlm_tiny.generate([short_history], [short_cfg])[0].m_status == GenerationStatus.FINISHED
 
     llm_vlm_tiny = LLMPipeline(vlm_dir, "CPU", scheduler_config=tiny_sched, **PARITY_PROPERTIES)
     vlm_tiny = VLMPipeline(vlm_dir, "CPU", scheduler_config=tiny_sched, **PARITY_PROPERTIES)

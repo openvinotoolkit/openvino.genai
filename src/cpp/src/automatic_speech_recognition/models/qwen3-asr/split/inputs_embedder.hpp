@@ -51,7 +51,7 @@ public:
 
     std::pair<ov::Tensor, std::optional<int64_t>> get_position_ids(size_t inputs_embeds_size,
                                                                    size_t history_size) override;
-    void start_chat(const std::string& system_message) override;
+    void start_chat() override;
 
 private:
     void merge_audio_embeddings(ov::Tensor& inputs_embeds,
