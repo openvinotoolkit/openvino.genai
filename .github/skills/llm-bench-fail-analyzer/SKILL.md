@@ -81,7 +81,7 @@ If the logs for llm_bench don't contain failures, proceed to Step 2. Otherwise, 
 
 **Omni models (any-to-any)**:
 
-llm_bench registers the `qwen3-omni` prefix in four `USE_CASES` entries (`UseCaseVLM`, `UseCaseVLMChat`, `UseCaseSpeech2Text`, `UseCaseTextToSpeech`), all with `ov_cls=OVModelForMultimodalLM` (`llm_bench_utils/config_class.py`, #4112). Omni detection is a prefix check, `is_omni_model = model_type.startswith("qwen3-omni")` in `analyze_args()` (`llm_bench_utils/model_utils.py`). Commands: [model-checker/omni.md](../model-checker/omni.md). Environment rule (one venv per model, exporter pin, never install): [omni.md Environment notes](../model-checker/omni.md#environment-notes).
+llm_bench registers the `qwen3-omni` prefix in four `USE_CASES` entries (`UseCaseVLM`, `UseCaseVLMChat`, `UseCaseVLMSpeech2Text`, `UseCaseTextToSpeech`), all with `ov_cls=OVModelForMultimodalLM` (`llm_bench_utils/config_class.py`, #4112). Omni detection is a prefix check, `is_omni_model = model_type.startswith("qwen3-omni")` in `analyze_args()` (`llm_bench_utils/model_utils.py`). Commands: [model-checker/omni.md](../model-checker/omni.md). Environment rule (one venv per model, exporter pin, never install): [omni.md Environment notes](../model-checker/omni.md#environment-notes).
 
 | Symptom | Cause | Owner / fix |
 |---|---|---|

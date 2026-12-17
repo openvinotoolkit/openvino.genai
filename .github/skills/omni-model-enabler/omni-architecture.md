@@ -149,11 +149,9 @@ The SDPA `VLMPipelineImpl` (`src/cpp/src/visual_language/pipeline.cpp`) override
 
 Not on this branch. Open #4886 adds `continuous_batching/step_hook.hpp` with a generic `IStepHook` for models whose next input is not always the embedding of a sampled token:
 
-- `on_add_request()`: may append prompt rows.
-- `needs_hidden_states()`: checked before each forward.
-- `before_sampling(requests, logits)`: may force the next token.
-- `after_sampling(requests, sampler_output)`: returns generated embeddings to feed instead of token embeddings; may finish sequences.
-- `on_request_freed()`, `on_request_dropped()`.
+- `before_add_request(inputs, prompt_ids, sampling_overrides, payload)`: runs in `add_request()` before the request is built. It may append prompt rows, sets per-request sampling rules in `SamplingOverrides` (a forced token among them), and returns the request state, or null if the hook does not take the request.
+- `after_sampling(requests)`: one `RequestOutcome` per request: the next embedding to feed instead of the sampled token's, an ending, or a per-request error.
+- `after_remove_request(state, request, status)`: called once per removed request with state, for FINISHED, IGNORED, STOP, CANCEL or FAILED.
 
 Until it merges, class B speech runs on SDPA through `requires_sdpa`. With explicit `ATTENTION_BACKEND=PA`, `return_audio=true` throws (#4772).
 
