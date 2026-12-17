@@ -1936,17 +1936,13 @@ def test_asr_streaming_redecode_chunk_shorter_than_minimum_model_input(pipelines
 
 
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)
-@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-def test_asr_streaming_redecode_supports_repetition_penalty(pipelines_fixture, sample_from_dataset):
-    # The repetition penalty covers prompt tokens, so a streaming decode pass must hand the request's prompt ids,
-    # including the committed prefix, to the engine.
+def test_asr_streaming_redecode_rejects_repetition_penalty(pipelines_fixture):
+    # The penalty would count the committed prefix in the prompt, which is not what it is meant for.
     _, genai_pipe, model_id, _ = pipelines_fixture
-    audio = audio_of_length(sample_from_dataset, 2 * STREAMING_CHUNK_SAMPLES)
     generation_config = make_streaming_generation_config(model_id, max_new_tokens=16)
     generation_config.repetition_penalty = 1.1
-    results = stream_audio(genai_pipe, audio, make_redecode_streaming_config(), generation_config)
-    assert results
-    assert results[-1].is_final
+    with pytest.raises(RuntimeError, match="repetition_penalty"):
+        ov_genai.ASRStreamingSession(genai_pipe, make_redecode_streaming_config(), generation_config)
 
 
 @pytest.mark.parametrize("pipelines_fixture", STREAMING_REDECODE_ASR_PARAMS, indirect=True)

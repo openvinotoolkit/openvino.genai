@@ -145,10 +145,6 @@ public:
     // finishes chat and clears a chat history
     void finish_chat();
 
-    // Whether ContinuousBatchingPipeline::add_request() must capture the prompt ids of every request, whatever
-    // options it sets. The batch generate() path already does so for audio.
-    bool requires_request_prompt_ids() const;
-
     // set CDPruner setting
     virtual void set_vision_token_pruning_config(size_t pruning_ratio, float relevance_weight);
     virtual NormalizedPrompt normalize_prompt(
@@ -352,11 +348,6 @@ private:
         }
 
         virtual void finish_chat();
-
-        // The default captures prompt ids only for the options that need them (prompt lookup, assisted generation).
-        virtual bool requires_request_prompt_ids() const {
-            return false;
-        }
 
         virtual NormalizedPrompt normalize_prompt(
             const std::string& prompt,
