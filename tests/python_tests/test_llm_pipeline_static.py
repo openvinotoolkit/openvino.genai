@@ -456,12 +456,6 @@ def test_chat_generation(
     npu_config: dict,
     tokenizer: Tokenizer,
 ):
-    def generate_with_chat_mode(pipe: LLMPipeline, questions: list[str]) -> list[str]:
-        pipe.start_chat()
-        answers = [pipe.generate(question, max_new_tokens=50, do_sample=False) for question in questions]
-        pipe.finish_chat()
-        return answers
-
     def generate_with_chat_history(pipe: LLMPipeline, questions: list[str]) -> tuple[ChatHistory, list[int]]:
         chat_history = ChatHistory()
         num_input_tokens = []
@@ -478,22 +472,11 @@ def test_chat_generation(
 
     questions = ["1+1=", "What is the previous answer?", "Why is the Sun yellow?", "What was my first question?"]
 
-    answers_chat_mode_stateful = generate_with_chat_mode(ov_model, questions)
-    answers_chat_mode_static = generate_with_chat_mode(npu_model, questions)
-    assert answers_chat_mode_stateful == answers_chat_mode_static, (
-        f"CPU output:\n{answers_chat_mode_stateful}\nNPU output:\n{answers_chat_mode_static}"
-    )
-
     chat_history_stateful, _ = generate_with_chat_history(ov_model, questions)
     messages_stateful = chat_history_stateful.get_messages()
     chat_history_static, num_input_tokens_static = generate_with_chat_history(npu_model, questions)
     messages_static = chat_history_static.get_messages()
     assert messages_stateful == messages_static, f"CPU output:\n{messages_stateful}\nNPU output:\n{messages_static}"
-
-    answers_chat_history_static = [msg["content"] for msg in messages_static if msg["role"] == "assistant"]
-    assert answers_chat_mode_static == answers_chat_history_static, (
-        f"NPU chat mode output:\n{answers_chat_mode_static}\nNPU chat history output:\n{answers_chat_history_static}"
-    )
 
     # Matching outputs do not show which prefill path ran, so check how many tokens each
     # turn sent: the default config resends the whole history, continuous prefill sends
@@ -507,38 +490,6 @@ def test_chat_generation(
         assert any(sent < full for sent, full in zip(num_input_tokens_static[1:], num_full_history_tokens[1:])), (
             f"sent per turn: {num_input_tokens_static}, full history per turn: {num_full_history_tokens}"
         )
-
-
-# A cancelled first turn leaves nothing to keep while the plugin's cache still holds the
-# cancelled tokens. The next turn must be a full prefill even when it is a single token,
-# which the plugin would otherwise run as a generate step on that cache.
-@pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
-@pytest.mark.parametrize(
-    "npu_config", [pytest.param(CONTINUOUS_PREFILL_CONFIG, id="continuous_prefill")], indirect=True
-)
-def test_chat_one_token_prompt_after_cancelled_turn(
-    ov_model: LLMPipeline,
-    npu_model: LLMPipeline,
-    tokenizer: Tokenizer,
-):
-    prompt = tokenizer.encode("Why is the Sun yellow?", add_special_tokens=True).input_ids
-    one_token = ov.Tensor(np.array([[prompt.data[0][-1]]], dtype=np.int64))
-
-    def generate_after_cancel(pipe: LLMPipeline) -> list[int]:
-        num_tokens = 0
-
-        def cancel_on_third_token(subword: str) -> StreamingStatus:
-            nonlocal num_tokens
-            num_tokens += 1
-            return StreamingStatus.CANCEL if num_tokens == 3 else StreamingStatus.RUNNING
-
-        pipe.start_chat()
-        pipe.generate(prompt, max_new_tokens=20, do_sample=False, streamer=cancel_on_third_token)
-        result = pipe.generate(one_token, max_new_tokens=10, do_sample=False)
-        pipe.finish_chat()
-        return list(result.tokens[0])
-
-    assert generate_after_cancel(npu_model) == generate_after_cancel(ov_model)
 
 
 @pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)

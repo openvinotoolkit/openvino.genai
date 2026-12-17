@@ -6,6 +6,7 @@ import SpeechRecognitionModelsTable from './_components/speech-recognition-model
 import EmbeddingModelsTable from './_components/embedding-models-table';
 import SpeechGenerationModelsTable from './_components/speech-generation-models-table';
 import TextRerankModelsTable from './_components/text-rerank-models-table';
+import ClassificationModelsTable from './_components/classification-models-table';
 
 # Supported Models
 
@@ -73,6 +74,16 @@ pip install diffusers==0.41.0 transformers==5.15.1
 ## Video Generation Models
 
 <VideoGenerationModelsTable />
+
+:::warning Video Generation Models Notes
+#### LTX-Video {#ltx-video-notes}
+
+Exporting `Lightricks/LTX-Video-0.9.5` with `optimum-cli` requires an `optimum-intel` revision that includes [huggingface/optimum-intel#2024](https://github.com/huggingface/optimum-intel/pull/2024) (commit `cd3363521fdd460a756de08c6726098765672748` or newer):
+
+```bash
+pip install "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@cd3363521fdd460a756de08c6726098765672748"
+```
+:::
 
 ## Vision Language Models (VLMs)
 
@@ -143,6 +154,12 @@ generation_config.set_eos_token_id(pipe.get_tokenizer().get_eos_token_id())
 
 Apply https://huggingface.co/microsoft/Phi-4-multimodal-instruct/discussions/78/files to fix the model export for `transformers>=4.50`
 
+The model repository includes `vision-lora` and `speech-lora` adapters for the language model.
+The original model applies `vision-lora` to image inputs, `speech-lora` to audio inputs, and no adapter to text-only inputs.
+`optimum-cli` exports the language model without the adapters.
+To get the original model's results for image inputs, pass `vision-lora/adapter_model.safetensors` with `adapters`.
+Set `alpha` to `lora_alpha / r` from `vision-lora/adapter_config.json`, which is `2.0`.
+
 #### VideoChat-Flash {#videochat-flash-notes}
 
 1. The current implementation supports text and video inputs only; image inference is not supported for this model type.
@@ -168,6 +185,10 @@ The model requires `transformers>=4.57` for the export with `optimum-cli`.
 #### Qwen3.5, Qwen3.6, Qwen3.8 {#qwen3_5-notes}
 
 The model requires `transformers==5.2` for the export with `optimum-cli`.
+
+#### Qwen4 {#qwen4-notes}
+
+The model requires `transformers==5.26` for the export with `optimum-cli`.
 
 #### nanoLLaVA {#nanollava-notes}
 
@@ -248,6 +269,19 @@ Text rerank pipeline does **not** support LoRA adapters.
 
 :::warning Text Rerank Models Notes
 Text Rerank models require appropriate `--task` provided during the conversion with `optimum-cli`. Task can be found in the table above.
+:::
+
+## Classification Models
+
+:::info LoRA Support
+The classification pipeline does **not** support LoRA adapters.
+:::
+
+<ClassificationModelsTable />
+
+:::warning Classification Models Notes
+Classification models require `--task text-classification` during the conversion with `optimum-cli`.
+MiniCPM-OCR-Jev requires `transformers>=5.14` for the export with `optimum-cli`.
 :::
 
 ___
