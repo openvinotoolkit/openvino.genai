@@ -1790,12 +1790,15 @@ def test_vlm_npu_auto_config(cat_tensor):
 NPUW_PA_DEVICE_CONFIG: dict = {"NPUW_DEVICES": "CPU", "NPUW_F16IC": "NO"}
 
 
+@pytest.mark.transformers_dependent(reason="the first NPU model with transformers>=v5 is phi3-vision, CVS-175110")
 @pytest.mark.skipif(**should_skip_npuw_tests())
 @pytest.mark.parametrize(
     "npuw_pa_config",
     [
         pytest.param({"NPUW_PA": "YES", "DEVICE_PROPERTIES": {"NPU": NPUW_PA_DEVICE_CONFIG}}, id="top_level"),
-        pytest.param({"DEVICE_PROPERTIES": {"NPU": NPUW_PA_DEVICE_CONFIG | {"NPUW_PA": "YES"}}}, id="device_properties"),
+        pytest.param(
+            {"DEVICE_PROPERTIES": {"NPU": NPUW_PA_DEVICE_CONFIG | {"NPUW_PA": "YES"}}}, id="device_properties"
+        ),
         pytest.param(
             {"MODEL_PROPERTIES": {"language_model": NPUW_PA_DEVICE_CONFIG | {"NPUW_PA": "YES"}}}, id="model_properties"
         ),
@@ -1815,6 +1818,7 @@ def test_vlm_npuw_pa_runs_through_continuous_batching(npuw_pa_config: dict, cat_
     assert npu_out.texts == cpu_out.texts
 
 
+@pytest.mark.transformers_dependent(reason="the first NPU model with transformers>=v5 is phi3-vision, CVS-175110")
 @pytest.mark.skipif(**should_skip_npuw_tests())
 @pytest.mark.parametrize(
     "properties, message",
