@@ -42,7 +42,9 @@ class StreamReport:
         )
 
 
-def transcribe(pipe, config, generation_config, blocks, realtime: bool) -> StreamReport:
+def transcribe(
+    pipe, config, generation_config, blocks, realtime: bool, capture_start: list | None = None
+) -> StreamReport:
     audio_start = time.perf_counter()
     report = StreamReport(config.chunk_size_sec, audio_start)
 
@@ -59,6 +61,10 @@ def transcribe(pipe, config, generation_config, blocks, realtime: bool) -> Strea
     session = openvino_genai.ASRStreamingSession(pipe, config, generation_config)
 
     for block in blocks:
+        if capture_start:
+            # Microphone: the speech clock starts when the device went live, not when transcribe() was called,
+            # so PyAudio startup is not counted as latency.
+            report.audio_start = capture_start[0]
         report.audio_sec += len(block) / SAMPLE_RATE
         if realtime:
             # Simulate a live source: the block is delivered once it has been spoken.
@@ -126,9 +132,10 @@ def blocks_of(audio: np.ndarray, block_size: int):
         yield audio[start : start + block_size]
 
 
-def microphone_blocks(duration_sec: float, block_size: int, captured: list):
+def microphone_blocks(duration_sec: float, block_size: int, captured: list, capture_start: list):
     """Yields microphone blocks. A producer thread captures continuously, so audio is not lost while the consumer is
-    blocked in a decode pass. Blocks wait in a queue until the consumer takes them."""
+    blocked in a decode pass. Blocks wait in a queue until the consumer takes them. capture_start receives the time
+    at which the device went live."""
     import pyaudio
 
     blocks = queue.Queue()
@@ -142,6 +149,7 @@ def microphone_blocks(duration_sec: float, block_size: int, captured: list):
             stream = p.open(
                 format=pyaudio.paInt16, channels=1, rate=SAMPLE_RATE, input=True, frames_per_buffer=block_size
             )
+            capture_start.append(time.perf_counter())
             print("Microphone is live. Start speaking now.")
             for _ in range(int(duration_sec * SAMPLE_RATE) // block_size):
                 if stop.is_set():
@@ -243,8 +251,9 @@ def main():
     block_size = max(1, args.block_ms * SAMPLE_RATE // 1000)
     if args.wav is None:
         captured = []
-        blocks = microphone_blocks(args.duration, block_size, captured)
-        report = transcribe(pipe, config, generation_config, blocks, False)
+        capture_start = []
+        blocks = microphone_blocks(args.duration, block_size, captured, capture_start)
+        report = transcribe(pipe, config, generation_config, blocks, False, capture_start)
         audio = np.concatenate(captured)
     else:
         audio = librosa.load(args.wav, sr=SAMPLE_RATE, mono=True)[0].astype(np.float32)
