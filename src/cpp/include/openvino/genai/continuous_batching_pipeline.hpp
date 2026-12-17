@@ -25,6 +25,13 @@
 namespace ov::genai {
 
 class ContinuousBatchingAdapter;
+class PrefixCache;
+
+/// @brief Result of a PrefixCache retention call.
+struct OPENVINO_GENAI_EXPORTS PrefixCacheUpdateResult {
+    /// Number of prefix-cache KV blocks whose hold of the scope the call replaced or removed.
+    size_t num_blocks = 0;
+};
 
 /**
  * @brief Contains general pipeline metrics, either aggregated throughout the lifetime of the generation pipeline
@@ -161,6 +168,7 @@ protected:
     friend class PromptLookupImpl;
     friend class VLMPipeline;
     friend class ContinuousBatchingAdapter;
+    friend class PrefixCache;
 
     std::shared_ptr<IContinuousBatchingPipeline> m_impl;
 
@@ -280,6 +288,13 @@ public:
      */
     ov::genai::PipelineMetrics get_metrics() const;
 
+    /**
+     * @brief Runtime control of the prefix cache (SchedulerConfig::enable_prefix_caching), for example the retention
+     * holds that finished requests left on their cached blocks (GenerationConfig::cache_retention).
+     * The returned handle shares the pipeline's state and keeps it alive.
+     */
+    PrefixCache get_prefix_cache();
+
     /// @param request_id must be unique for every add_request() call.
     /// @note LoRA adapters are only supported in MODE_STATIC or MODE_FUSE modes.
     ///       MODE_DYNAMIC, MODE_AUTO and MODE_STATIC_RANK are not supported in the add_request() + step() flow.
@@ -365,6 +380,35 @@ public:
     ) {
         return generate(histories, AnyMap{std::forward<Properties>(properties)...});
     }
+};
+
+/**
+ * @brief Runtime control of the prefix cache of a ContinuousBatchingPipeline (ContinuousBatchingPipeline::get_prefix_cache()).
+ *
+ * The retention calls change only the order in which the cache overwrites blocks that no request uses; they never
+ * free a block or affect a running request. Each call waits for the current step() to finish and applies before the
+ * next one. Calls throw if SchedulerConfig::enable_prefix_caching is false.
+ */
+class OPENVINO_GENAI_EXPORTS PrefixCache {
+public:
+    /**
+     * @brief Replaces the hold of retention.scope on every cached block that has an unexpired hold of that scope,
+     * for example to lower an agent that waits for a tool or to raise a main agent for a new fan-out. A zero ttl
+     * removes the scope's holds, like release_retention().
+     * @param retention New hold; its scope must not be empty.
+     */
+    PrefixCacheUpdateResult update_retention(const CacheRetentionConfig& retention);
+
+    /**
+     * @brief Removes the holds of @p scope. Blocks held by other scopes keep those holds; blocks without holds go back
+     * to priority 0. Releasing a scope that holds nothing does nothing.
+     */
+    PrefixCacheUpdateResult release_retention(const std::string& scope);
+
+private:
+    friend class ContinuousBatchingPipeline;
+    explicit PrefixCache(std::shared_ptr<ContinuousBatchingPipeline::IContinuousBatchingPipeline> impl);
+    std::shared_ptr<ContinuousBatchingPipeline::IContinuousBatchingPipeline> m_impl;
 };
 
 static constexpr ov::Property<std::vector<GenerationConfig>> generation_config_batches{"generation_config_batches"};

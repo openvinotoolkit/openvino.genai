@@ -233,6 +233,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     auto cache_orchestrator =
         CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
+    // _publish_completed_cache_blocks() reports every forward pass.
+    cache_orchestrator->enable_computed_token_tracking();
 
     if (cache_orchestrator->has_kv_cache()) {
         const auto& kv_cache_manager = static_cast<const KVCacheManager&>(cache_orchestrator->get_cache_manager(CacheType::KV_CACHE));
@@ -556,6 +558,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_publish_completed_cach
         const size_t processed_after = sequence_group->get_num_processed_tokens();
         for (const Sequence::Ptr& sequence : sequence_group->get_sequences()) {
             const uint64_t seq_id = sequence->get_id();
+            if (const auto kv_data = scheduler_output.m_kv_paged_attention_data.find(seq_id);
+                kv_data != scheduler_output.m_kv_paged_attention_data.end()) {
+                m_scheduler->mark_computed_tokens(sequence, kv_data->second.num_processed_tokens_before, processed_after);
+            }
             size_t processed_before = 0;
             if (scheduler_output.has_linear_attention_paging_data(seq_id)) {
                 const auto& paging_data = scheduler_output.get_linear_attention_paging_data(seq_id);
@@ -729,7 +735,27 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_commit_linear_attentio
     }
 }
 
+PrefixCacheUpdateResult ContinuousBatchingPipeline::ContinuousBatchingImpl::update_cache_retention(
+    const CacheRetentionConfig& retention) {
+    OPENVINO_ASSERT(!retention.scope.empty(), "PrefixCache::update_retention requires a non-empty retention scope");
+    retention.validate();
+    std::lock_guard<std::mutex> lock{m_step_mutex};
+    OPENVINO_ASSERT(m_scheduler->get_config().enable_prefix_caching,
+                    "PrefixCache requires SchedulerConfig::enable_prefix_caching = true");
+    return {m_scheduler->update_retention(retention)};
+}
+
+PrefixCacheUpdateResult ContinuousBatchingPipeline::ContinuousBatchingImpl::release_cache_retention(
+    const std::string& scope) {
+    OPENVINO_ASSERT(!scope.empty(), "PrefixCache::release_retention requires a non-empty scope");
+    std::lock_guard<std::mutex> lock{m_step_mutex};
+    OPENVINO_ASSERT(m_scheduler->get_config().enable_prefix_caching,
+                    "PrefixCache requires SchedulerConfig::enable_prefix_caching = true");
+    return {m_scheduler->release_retention(scope)};
+}
+
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::step() {
+    std::lock_guard<std::mutex> step_lock{m_step_mutex};
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
@@ -912,8 +938,24 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
                 m_scheduler->fork_sequence(parent_id, child_id);
         }
 
-        for (auto seq_id : sampler_output.m_dropped_sequences)
-            m_scheduler->free_sequence(seq_id);
+        // A sequence that finished keeps its request's retention hint; a pruned beam is no longer in its group.
+        std::map<uint64_t, SequenceGroup::Ptr> finished_sequence_requests;
+        if (!sampler_output.m_dropped_sequences.empty()) {
+            for (const SequenceGroup::Ptr& request : m_requests) {
+                for (const Sequence::Ptr& sequence : request->get_sequences()) {
+                    if (sequence->has_finished()) {
+                        finished_sequence_requests.emplace(sequence->get_id(), request);
+                    }
+                }
+            }
+        }
+        for (auto seq_id : sampler_output.m_dropped_sequences) {
+            const auto finished = finished_sequence_requests.find(seq_id);
+            m_scheduler->free_sequence(seq_id,
+                                       finished != finished_sequence_requests.end()
+                                           ? finished->second->get_cache_retention_on_finish()
+                                           : std::nullopt);
+        }
 
         free_fork_timer.end();
     }
@@ -1404,9 +1446,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
                 }
             }
 
+            const std::optional<CacheRetentionConfig> retention = request->get_cache_retention_on_finish();
             for (const auto& sequence : request->get_sequences()) {
                 if (m_scheduler->has_block_table(sequence->get_id())) {
-                    m_scheduler->free_sequence(sequence->get_id());
+                    m_scheduler->free_sequence(sequence->get_id(), retention);
                 }
             }
             m_sampler->clear_request_info(request->get_request_id());

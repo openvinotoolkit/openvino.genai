@@ -23,6 +23,8 @@ using ov::genai::SparseAttentionMode;
 using ov::genai::CacheEvictionConfig;
 using ov::genai::SparseAttentionConfig;
 using ov::genai::ContinuousBatchingPipeline;
+using ov::genai::PrefixCache;
+using ov::genai::PrefixCacheUpdateResult;
 using ov::genai::GenerationResult;
 using ov::genai::EncodedGenerationResult;
 using ov::genai::GenerationHandleImpl;
@@ -133,6 +135,9 @@ auto scheduler_config_docstring = R"(
         This results in more RAM usage, maximum RAM usage is determined by cache_size or num_kv_blocks parameters.
         When turned off only KV-cache required for batch calculation is kept in memory and
         when a sequence has finished generation its cache is released.
+    share_in_flight_prefix:     Compute a shared prompt prefix once for requests that run at the same time.
+        A request whose next prompt block another running request is computing waits, without taking token
+        budget or KV blocks, and then restores that block from the prefix cache. Requires enable_prefix_caching.
     use_cache_eviction:         Whether to use cache eviction during generation.
     cache_eviction_config       Cache eviction configuration struct.
     use_sparse_attention        Whether to use sparse attention during prefill.
@@ -448,6 +453,7 @@ void init_continuous_batching_pipeline(py::module_& m) {
         .def_readwrite("dynamic_split_fuse", &SchedulerConfig::dynamic_split_fuse)
         .def_readwrite("max_num_seqs", &SchedulerConfig::max_num_seqs)
         .def_readwrite("enable_prefix_caching", &SchedulerConfig::enable_prefix_caching)
+        .def_readwrite("share_in_flight_prefix", &SchedulerConfig::share_in_flight_prefix)
         .def_readwrite("use_cache_eviction", &SchedulerConfig::use_cache_eviction)
         .def_readwrite("cache_eviction_config", &SchedulerConfig::cache_eviction_config)
         .def_readwrite("use_sparse_attention", &SchedulerConfig::use_sparse_attention)
@@ -464,6 +470,34 @@ void init_continuous_batching_pipeline(py::module_& m) {
             .def_property_readonly("kv_cache_size_in_bytes", [](const PipelineMetrics& self) { return self.kv_cache_size_in_bytes; })
             .def_readonly("max_cache_usage", &PipelineMetrics::max_cache_usage)
             .def_readonly("la_peak_pool_blocks", &PipelineMetrics::la_peak_pool_blocks);
+
+    py::class_<PrefixCacheUpdateResult>(m, "PrefixCacheUpdateResult", "Result of a PrefixCache retention call.")
+        .def_readonly("num_blocks",
+                      &PrefixCacheUpdateResult::num_blocks,
+                      "Number of prefix-cache KV blocks whose hold of the scope the call replaced or removed.");
+
+    py::class_<PrefixCache>(m, "PrefixCache", R"(
+        Runtime control of the prefix cache of a ContinuousBatchingPipeline (ContinuousBatchingPipeline.get_prefix_cache()).
+
+        The retention calls change only the order in which the cache overwrites blocks that no request uses; they never
+        free a block or affect a running request. Each call waits for the current step() to finish and applies before
+        the next one. Calls raise if SchedulerConfig.enable_prefix_caching is false.
+    )")
+        .def("update_retention",
+             &PrefixCache::update_retention,
+             py::arg("retention"),
+             R"(
+                Replaces the hold of retention.scope on every cached block that has an unexpired hold of that scope,
+                for example to lower an agent that waits for a tool or to raise a main agent for a new fan-out.
+                A zero ttl removes the scope's holds, like release_retention(). retention.scope must not be empty.
+             )")
+        .def("release_retention",
+             &PrefixCache::release_retention,
+             py::arg("scope"),
+             R"(
+                Removes the holds of scope. Blocks held by other scopes keep those holds; blocks without holds go back
+                to priority 0. Releasing a scope that holds nothing does nothing.
+             )");
 
     py::class_<ContinuousBatchingPipeline>(m, "ContinuousBatchingPipeline", "This class is used for generation with LLMs with continuous batchig")
         .def(py::init([](const std::filesystem::path& models_path, const SchedulerConfig& scheduler_config, const std::string& device, const std::map<std::string, py::object>& llm_plugin_config,
@@ -497,6 +531,9 @@ void init_continuous_batching_pipeline(py::module_& m) {
         .def("get_tokenizer", &ContinuousBatchingPipeline::get_tokenizer)
         .def("get_config", &ContinuousBatchingPipeline::get_config)
         .def("get_metrics", &ContinuousBatchingPipeline::get_metrics)
+        .def("get_prefix_cache",
+             &ContinuousBatchingPipeline::get_prefix_cache,
+             "Runtime control of the prefix cache, see PrefixCache. The returned object keeps the pipeline's state alive.")
 
         .def(
             "add_request",

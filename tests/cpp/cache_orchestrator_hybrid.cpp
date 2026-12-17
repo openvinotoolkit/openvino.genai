@@ -837,3 +837,65 @@ TEST(TestCacheOrchestratorHybrid, PartialPreemptionIsDisallowedWhenFixedSizeVict
     orchestrator->free_sequence(victim_seq->get_id());
     orchestrator->free_sequence(target_seq->get_id());
 }
+
+TEST(TestCacheOrchestratorHybrid, PrefixCacheEvictsLeastRecentlyReleasedRequestInBothPools) {
+    ov::Core core;
+    ov::InferRequest request = core.compile_model(create_hybrid_model(core, TEST_NUM_DECODER_LAYERS))
+                                      .create_infer_request();
+    constexpr size_t cache_interval = 2 * TEST_BLOCK_SIZE;
+
+    auto orchestrator = std::make_shared<CacheOrchestrator>();
+    orchestrator->register_cache_type(CacheType::KV_CACHE,
+                                      std::make_unique<KVCacheManager>(request),
+                                      std::make_unique<BlockManager>(/*num_blocks=*/4,
+                                                                     /*enable_prefix_caching=*/true,
+                                                                     TEST_BLOCK_SIZE));
+    orchestrator->register_cache_type(CacheType::LINEAR_ATTENTION_CACHE,
+                                      std::make_unique<LinearAttentionCacheManager>(request),
+                                      std::make_unique<BlockManager>(/*num_blocks=*/2,
+                                                                     /*enable_prefix_caching=*/true,
+                                                                     cache_interval,
+                                                                     /*num_layers=*/1,
+                                                                     /*fixed_blocks_per_sequence=*/0,
+                                                                     /*restore_latest_prefix_block_only=*/true));
+
+    const auto make_group = [](std::vector<int64_t> tokens, uint64_t request_id) {
+        return std::make_shared<SequenceGroup>(request_id,
+                                               ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                               utils::get_greedy_config());
+    };
+    const auto compute_prompt = [&](const std::vector<int64_t>& tokens, uint64_t request_id) {
+        auto group = make_group(tokens, request_id);
+        group->schedule_tokens(tokens.size());
+        orchestrator->append_slots(group);
+        group->finish_iteration();
+        return group->get_running_sequences().at(0)->get_id();
+    };
+    const auto restore = [&](const std::vector<int64_t>& tokens, uint64_t request_id) {
+        auto group = make_group(tokens, request_id);
+        orchestrator->restore_cached_blocks(group);
+        const size_t restored_tokens = group->get_num_processed_tokens();
+        if (restored_tokens > 0) {
+            orchestrator->free_sequence(group->get_running_sequences().at(0)->get_id());
+        }
+        return restored_tokens;
+    };
+
+    // Each request fills 2 KV blocks and leaves an LA checkpoint after cache_interval tokens.
+    // A takes the first free blocks of both pools but is released after B.
+    const std::vector<int64_t> prompt_a = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::vector<int64_t> prompt_b = {10, 11, 12, 13, 14, 15, 16, 17};
+    const uint64_t seq_a = compute_prompt(prompt_a, 0);
+    const uint64_t seq_b = compute_prompt(prompt_b, 1);
+    orchestrator->free_sequence(seq_b);
+    orchestrator->free_sequence(seq_a);
+
+    // C takes a KV block and an LA block: both pools overwrite B's, so A stays restorable.
+    const uint64_t seq_c = compute_prompt({20, 21, 22, 23}, 2);
+
+    // A restore must leave at least one prompt token to compute, so the next requests extend the prompts.
+    EXPECT_EQ(restore({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 3), cache_interval);
+    EXPECT_EQ(restore({10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, 4), 0);
+
+    orchestrator->free_sequence(seq_c);
+}

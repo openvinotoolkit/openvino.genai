@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <pybind11/pybind11.h>
+#include <pybind11/chrono.h>
 #include <pybind11/stl.h>
 #include <pybind11/stl_bind.h>
 #include <pybind11/stl/filesystem.h>
@@ -14,6 +15,7 @@ namespace py = pybind11;
 namespace pyutils = ov::genai::pybind::utils;
 
 using ov::genai::StopCriteria;
+using ov::genai::CacheRetentionConfig;
 using ov::genai::StructuralTagItem;
 using ov::genai::StructuralTagsConfig;
 using ov::genai::StructuredOutputConfig;
@@ -174,6 +176,8 @@ char generation_config_docstring[] = R"(
                     Only generate() calls that return token ids and GenerationHandle return them, calls that return text raise an error.
                     They are supported for greedy and multinomial decoding, without echo and assisting generation.
     apply_chat_template: whether to apply chat_template for non-chat scenarios
+    cache_retention: retention hint for the request's blocks in the prefix cache after it finishes, see CacheRetentionConfig.
+                     Only supported by the continuous-batching backend. (default: None)
     stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                         produced instead of handing over the whole sequence once text generation has finished, so speech starts
                         before the text is complete. Requires talker_speech_config.return_audio and the continuous-batching backend.
@@ -215,6 +219,39 @@ char generation_config_docstring[] = R"(
     num_assistant_tokens (tree search): overall number of candidate (non-root) tokens submitted to the target model for
                                         verification. Total tree nodes = num_assistant_tokens + 1 (including root).
                                         Must not exceed 100. Larger values are rejected by validate().
+)";
+
+char cache_retention_config_docstring[] = R"(
+    Retention hint for the prefix-cache blocks of a request (GenerationConfig.cache_retention).
+
+    When the request finishes, each of its blocks that stays in the prefix cache (SchedulerConfig.enable_prefix_caching)
+    gets a hold: a "keep this" note with an owner (scope), a priority and an expiry. A block can carry holds of several
+    owners, for example a system prompt shared by several agents; it counts as its highest unexpired hold, or priority
+    0 without any. When the cache needs a block, it overwrites the block with the lowest priority first, and the least
+    recently released one among blocks of the same priority. A scope's holds can be changed or removed later with
+    ContinuousBatchingPipeline.get_prefix_cache().
+
+    The hint changes only which cached block is overwritten first. It never keeps a request from being scheduled and
+    never preempts a running request. Only the continuous-batching backend supports it.
+
+    A request without a hint adds a priority-0 hold, so it lifts a block that an earlier request hinted with a negative
+    priority back to 0: a block that is used again is no longer overwritten first.
+
+    A cancelled request adds no hold: cancelling means its context isn't needed. An agent that pauses, for example to
+    wait for a tool, should let its request finish (e.g. with a tool call) so that the request's hint applies.
+
+    Parameters:
+    priority: larger values are kept longer. Negative values are overwritten before blocks without a hint, for example
+              the last call of an agent that won't be resumed. (default: 0)
+    ttl:      datetime.timedelta, how long the hold lasts after the request finishes; must not be negative. 0: the hold
+              expires at once, so the request's context isn't protected ("no pin"). None: the hold doesn't expire, it
+              lasts until the block is overwritten or the scope updates or releases it. Serving layers should set it
+              for per-session hints, so contexts that are never resumed don't outrank newer ones indefinitely.
+              (default: None)
+    scope:    owner of the hold, for example an agent or session id. A block keeps one hold per scope; a later hold of
+              the same scope replaces it, and PrefixCache.update_retention() / release_retention() change only this
+              scope's holds. Empty: an anonymous hold that can't be changed and only expires. Scope names are not
+              authenticated: a serving layer must keep the scopes of different tenants apart. (default: "")
 )";
 
 template <typename PyClass>
@@ -473,6 +510,22 @@ void init_generation_config(py::module_& m) {
                  + ", end_token_id=" + std::to_string(self.end_token_id) + ")";
         });
 
+    py::class_<CacheRetentionConfig>(m, "CacheRetentionConfig", cache_retention_config_docstring)
+        .def(py::init([](int64_t priority, std::optional<std::chrono::milliseconds> ttl, const std::string& scope) {
+                 return CacheRetentionConfig{priority, ttl, scope};
+             }),
+             py::arg("priority") = 0,
+             py::arg("ttl") = std::nullopt,
+             py::arg("scope") = "")
+        .def_readwrite("priority", &CacheRetentionConfig::priority)
+        .def_readwrite("ttl", &CacheRetentionConfig::ttl)
+        .def_readwrite("scope", &CacheRetentionConfig::scope)
+        .def("__repr__", [](const CacheRetentionConfig& self) {
+            return "CacheRetentionConfig(priority=" + std::to_string(self.priority) +
+                   ", ttl=" + py::repr(py::cast(self.ttl)).cast<std::string>() +
+                   ", scope=" + py::repr(py::cast(self.scope)).cast<std::string>() + ")";
+        });
+
     // Binding for GenerationConfig
     py::class_<GenerationConfig>(m, "GenerationConfig", generation_config_docstring)
         .def(py::init<std::filesystem::path>(), py::arg("json_path"), "path where generation_config.json is stored")
@@ -516,6 +569,7 @@ void init_generation_config(py::module_& m) {
         .def_readwrite("reasoning_config", &GenerationConfig::reasoning_config)
         .def_readwrite("parsers", &GenerationConfig::parsers)
         .def_readwrite("adapters", &GenerationConfig::adapters)
+        .def_readwrite("cache_retention", &GenerationConfig::cache_retention)
         .def_readwrite("apply_chat_template", &GenerationConfig::apply_chat_template)
         .def_readwrite("return_omni_outputs", &GenerationConfig::return_omni_outputs)
         .def_readwrite("stream_text2speech", &GenerationConfig::stream_text2speech)

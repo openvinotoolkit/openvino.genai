@@ -19,6 +19,14 @@ protected:
 
     void drop_requests();
 
+    // Held by step() and the PrefixCache calls, so they never change the cache while candidates are processed.
+    std::mutex m_step_mutex;
+
+    static void assert_in_flight_prefix_sharing_is_off(const SchedulerConfig& scheduler_config) {
+        OPENVINO_ASSERT(!scheduler_config.share_in_flight_prefix,
+                        "SchedulerConfig share_in_flight_prefix is not supported with prompt lookup decoding");
+    }
+
 public:
     PromptLookupImpl(const std::shared_ptr<ov::Model>& model,
                      const Tokenizer& tokenizer,
@@ -26,6 +34,7 @@ public:
                      const std::string& device,
                      const ov::AnyMap& properties,
                      const ov::genai::GenerationConfig& generation_config) {
+        assert_in_flight_prefix_sharing_is_off(scheduler_config);
         m_tokenizer = tokenizer;
         m_perf_metrics.raw_metrics.m_inference_durations = {{ MicroSeconds(0.0f) }};
         m_pipeline = std::make_shared<ContinuousBatchingForPromptLookupImpl>(model, tokenizer, scheduler_config, device, properties, generation_config);
@@ -38,6 +47,7 @@ public:
                      const std::string& device,
                      const ov::AnyMap& properties,
                      const ov::genai::GenerationConfig& generation_config) {
+        assert_in_flight_prefix_sharing_is_off(scheduler_config);
         m_tokenizer = tokenizer;
         m_inputs_embedder = embedder;
         m_model_input_type = ModelInputType::EMBEDDINGS;
@@ -68,6 +78,16 @@ public:
     bool has_non_finished_requests() override;
 
     void step() override;
+
+    PrefixCacheUpdateResult update_cache_retention(const CacheRetentionConfig& retention) override {
+        std::lock_guard<std::mutex> lock{m_step_mutex};
+        return m_pipeline->update_cache_retention(retention);
+    }
+
+    PrefixCacheUpdateResult release_cache_retention(const std::string& scope) override {
+        std::lock_guard<std::mutex> lock{m_step_mutex};
+        return m_pipeline->release_cache_retention(scope);
+    }
 
     std::vector<EncodedGenerationResult>
     generate(const std::vector<ov::Tensor>& input_ids,

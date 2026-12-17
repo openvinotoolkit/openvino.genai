@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <variant>
 #include <string>
 #include <sstream>
@@ -27,6 +29,48 @@ namespace genai {
           "NEVER" stops when there cannot be better candidates.
  */
 enum class StopCriteria { EARLY, HEURISTIC, NEVER };
+
+/**
+ * @brief Retention hint for the prefix-cache blocks of a request (GenerationConfig::cache_retention).
+ *
+ * When the request finishes, each of its blocks that stays in the prefix cache (SchedulerConfig::enable_prefix_caching)
+ * gets a hold: a "keep this" note with an owner (scope), a priority and an expiry. A block can carry holds of several
+ * owners, for example a system prompt shared by several agents; it counts as its highest unexpired hold, or priority 0
+ * without any. When the cache needs a block, it overwrites the block with the lowest priority first, and the least
+ * recently released one among blocks of the same priority. A scope's holds can be changed or removed later with
+ * ContinuousBatchingPipeline::get_prefix_cache().
+ *
+ * The hint changes only which cached block is overwritten first. It never keeps a request from being scheduled and
+ * never preempts a running request. Only the continuous-batching backend supports it.
+ *
+ * A request without a hint adds a priority-0 hold, so it lifts a block that an earlier request hinted with a negative
+ * priority back to 0: a block that is used again is no longer overwritten first.
+ *
+ * A cancelled request adds no hold: cancelling means its context isn't needed. An agent that pauses, for example to
+ * wait for a tool, should let its request finish (e.g. with a tool call) so that the request's hint applies.
+ */
+struct OPENVINO_GENAI_EXPORTS CacheRetentionConfig {
+    /// Larger values are kept longer. Negative values are overwritten before blocks without a hint, for example the
+    /// last call of an agent that won't be resumed.
+    int64_t priority = 0;
+    /// How long the hold lasts after the request finishes; must not be negative. 0: the hold expires at once, so the
+    /// request's context isn't protected ("no pin"). Unset: the hold doesn't expire, it lasts until the block is
+    /// overwritten or the scope updates or releases it. Serving layers should set it for per-session hints, so
+    /// contexts that are never resumed don't outrank newer ones indefinitely.
+    std::optional<std::chrono::milliseconds> ttl = std::nullopt;
+    /// Owner of the hold, for example an agent or session id. A block keeps one hold per scope; a later hold of the
+    /// same scope replaces it, and PrefixCache::update_retention() and PrefixCache::release_retention() change only
+    /// this scope's holds. Empty: an anonymous hold that can't be changed and only expires. Scope names are not
+    /// authenticated: a serving layer must keep the scopes of different tenants apart, e.g. with a tenant prefix.
+    std::string scope;
+
+    bool operator==(const CacheRetentionConfig& other) const {
+        return priority == other.priority && ttl == other.ttl && scope == other.scope;
+    }
+
+    /// Throws if ttl is negative.
+    void validate() const;
+};
 
 
 /**
@@ -677,6 +721,9 @@ struct OPENVINO_GENAI_EXPORTS ReasoningConfig {
  *
  * @param apply_chat_template whether or not to apply chat_template for non-chat scenarios
  *
+ * @param cache_retention if set, retention hint for the request's blocks in the prefix cache after it finishes;
+ *        see CacheRetentionConfig. Only supported by the continuous-batching backend.
+ *
  * @param return_omni_outputs if set to true, the pipeline accumulates per-token intermediate hidden
  *        states and full token ids in the result so a Qwen3-Omni talker can consume them. Only the
  *        continuous-batching backend supports this; OmniPipeline sets it internally on the audio path.
@@ -757,6 +804,8 @@ public:
 
     std::optional<AdapterConfig> adapters;
 
+    std::optional<CacheRetentionConfig> cache_retention = std::nullopt;
+
     // set to true if chat template should be applied for non-chat scenarios, set to false otherwise
     bool apply_chat_template = true;
 
@@ -808,6 +857,7 @@ public:
  * pipe(text, ov::genai::max_new_tokens(200), ov::genai::temperature(1.0f),...)
 */
 static constexpr ov::Property<size_t> max_new_tokens{"max_new_tokens"};
+static constexpr ov::Property<CacheRetentionConfig> cache_retention{"cache_retention"};
 static constexpr ov::Property<size_t> max_length{"max_length"};
 static constexpr ov::Property<bool> ignore_eos{"ignore_eos"};
 static constexpr ov::Property<size_t> min_new_tokens{"min_new_tokens"};

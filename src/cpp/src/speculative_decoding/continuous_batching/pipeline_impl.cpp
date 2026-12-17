@@ -19,6 +19,10 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
     const std::string& device,
     const ov::AnyMap& plugin_config,
     bool is_validation_mode_enabled) {
+    // The main and draft pipelines schedule the same requests and must stay aligned; a request waiting in one of
+    // them for an in-flight prefix would fall behind the other.
+    OPENVINO_ASSERT(!scheduler_config.share_in_flight_prefix,
+                    "SchedulerConfig share_in_flight_prefix is not supported with speculative decoding");
     m_tokenizer = tokenizer;
     m_generation_config = generation_config;
     if (m_generation_config.assistant_confidence_threshold == 0.f) {
@@ -55,9 +59,11 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
 
 void
 ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::finish_request(SequenceGroup::Ptr request) {
+    // The draft model's cached blocks follow the retention of the main request (GenerationConfig::cache_retention).
+    const std::optional<CacheRetentionConfig> retention = request->get_cache_retention_on_finish();
     for (const auto& sequence: request->get_sequences()) {
         if (m_scheduler->has_block_table(sequence->get_id())) {
-            m_scheduler->free_sequence(sequence->get_id());
+            m_scheduler->free_sequence(sequence->get_id(), retention);
         }
     }
     m_sampler->clear_request_info(request->get_request_id());

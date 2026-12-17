@@ -27,6 +27,7 @@ from openvino_genai import (
     StreamingStatus,
     ChatHistory,
     Tokenizer,
+    CacheRetentionConfig,
 )
 
 from test_sampling import RandomSamplingTestStruct, get_current_platform_ref_texts
@@ -899,6 +900,203 @@ A:""",
     )
 ]
 
+
+def _generate_with_late_prefix_reuse(
+    models_path: Path, with_concurrent_requests: bool, backend: str = "continuous_batching"
+) -> list[int]:
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.max_num_batched_tokens = 256
+    scheduler_config.num_kv_blocks = 52
+    config = GenerationConfig(max_new_tokens=16, ignore_eos=True, do_sample=False, apply_chat_template=False)
+    properties = {}
+    if backend == "speculative_decoding":
+        properties["draft_model"] = draft_model(models_path)
+        config.num_assistant_tokens = 3
+    elif backend == "prompt_lookup":
+        properties["prompt_lookup"] = True
+        config.num_assistant_tokens = 3
+        config.max_ngram_size = 3
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU", properties)
+
+    prefix = "You are the operations assistant of a hosting provider. Follow these rules in every answer. " + "".join(
+        f"Rule {rule}: be concise and factual, never invent account data, prices or dates, "
+        "and list concrete next steps the customer can take. "
+        for rule in range(1, 13)
+    )
+
+    def document(name: str) -> str:
+        return f"\nSummarize the following incident report {name}.\n" + "".join(
+            f"- 2026-11-{10 + line % 18} {name} event {line}: error rate {3 * line % 40} percent "
+            f"on node {7 * line % 64}.\n"
+            for line in range(8)
+        )
+
+    # Handles must stay alive: dropping one stops its request.
+    handles = []
+    if with_concurrent_requests:
+        handles = [
+            pipe.add_request(0, prefix + document("A"), config),
+            pipe.add_request(1, prefix + document("B"), config),
+        ]
+    # Three steps of 256 tokens prefill A and part of B, so B's last block of the shared prefix is allocated
+    # but only partly computed when the late request arrives.
+    late_request_step = 3 if with_concurrent_requests else 0
+    late = None
+    tokens = []
+    step = 0
+    while late is None or pipe.has_non_finished_requests():
+        if step == late_request_step:
+            late = pipe.add_request(2, prefix + "\nWhat should I check first when requests time out?", config)
+        pipe.step()
+        step += 1
+        while late is not None and late.can_read():
+            for output in late.read().values():
+                tokens.extend(output.generated_ids)
+    assert all(handle.get_status() == GenerationStatus.FINISHED for handle in handles)
+    return tokens
+
+
+@pytest.mark.parametrize("backend", ["speculative_decoding", "prompt_lookup"])
+def test_prefix_caching_restores_only_computed_blocks_with_candidate_decoding(
+    model_tinyllama_1_1b_chat: OVConvertedModelSchema, backend: str
+):
+    alone = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, False, backend)
+    shared = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, True, backend)
+    # Chunking can flip a near-tie token late in the answer; restoring an uncomputed block breaks the first ones.
+    assert shared[:4] == alone[:4]
+
+
+def test_prefix_caching_restores_only_computed_blocks(model_tinyllama_1_1b_chat: OVConvertedModelSchema):
+    alone = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, False)
+    shared = _generate_with_late_prefix_reuse(model_tinyllama_1_1b_chat.models_path, True)
+    # Chunking can flip a near-tie token late in the answer; restoring an uncomputed block breaks the first ones.
+    assert shared[:4] == alone[:4]
+
+
+def _generate_with_shared_prefix(
+    models_path: Path, share_in_flight_prefix: bool, dynamic_split_fuse: bool, prompts: list[ov.Tensor]
+):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.share_in_flight_prefix = share_in_flight_prefix
+    scheduler_config.dynamic_split_fuse = dynamic_split_fuse
+    scheduler_config.max_num_batched_tokens = 64 if dynamic_split_fuse else 256
+    scheduler_config.num_kv_blocks = 64
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    generation_config = GenerationConfig(max_new_tokens=8, ignore_eos=True, do_sample=False)
+    return pipe.generate(prompts, [generation_config] * len(prompts))
+
+
+@pytest.mark.parametrize("dynamic_split_fuse", [True, False])
+def test_share_in_flight_prefix(model_facebook_opt_125m: OVConvertedModelSchema, dynamic_split_fuse: bool):
+    tokenizer = model_facebook_opt_125m.hf_tokenizer
+    prefix = tokenizer("You are a support assistant. Answer briefly and list the next steps. " * 20).input_ids[:200]
+    prompts = [
+        ov.Tensor(np.array([prefix + tokenizer(question, add_special_tokens=False).input_ids], dtype=np.int64))
+        for question in (" How do I reset my password?", " Why is my invoice late?", " Can I change my plan?")
+    ]
+
+    reference = _generate_with_shared_prefix(model_facebook_opt_125m.models_path, False, dynamic_split_fuse, prompts)
+    shared = _generate_with_shared_prefix(model_facebook_opt_125m.models_path, True, dynamic_split_fuse, prompts)
+
+    for ref, res in zip(reference, shared):
+        assert res.m_generation_ids == ref.m_generation_ids
+    # All requests are added before the first step, so without sharing every request prefills the prefix.
+    assert [res.perf_metrics.get_num_prefix_cache_hit_tokens() for res in reference] == [0, 0, 0]
+    # With sharing, the first request computes the prefix and the others reuse its full blocks.
+    shared_prefix_tokens = len(prefix) // 32 * 32
+    hits = [res.perf_metrics.get_num_prefix_cache_hit_tokens() for res in shared]
+    assert hits[0] == 0
+    assert all(hit >= shared_prefix_tokens for hit in hits[1:]), hits
+
+
+def test_share_in_flight_prefix_requires_prefix_caching(model_facebook_opt_125m: OVConvertedModelSchema):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.share_in_flight_prefix = True
+    with pytest.raises(RuntimeError, match="share_in_flight_prefix requires enable_prefix_caching"):
+        ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, scheduler_config, "CPU")
+
+
+@pytest.mark.parametrize("backend", ["prompt_lookup", "speculative_decoding"])
+def test_share_in_flight_prefix_is_rejected_with_candidate_decoding(
+    model_facebook_opt_125m: OVConvertedModelSchema, backend: str
+):
+    models_path = model_facebook_opt_125m.models_path
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.share_in_flight_prefix = True
+    properties = {"prompt_lookup": True} if backend == "prompt_lookup" else {"draft_model": draft_model(models_path)}
+    with pytest.raises(RuntimeError, match="share_in_flight_prefix is not supported"):
+        ContinuousBatchingPipeline(models_path, scheduler_config, "CPU", properties)
+
+
+def _resume_hit_tokens_after_cache_pressure(
+    models_path: Path, retention: CacheRetentionConfig | None, after_agent_finished=None
+) -> int:
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.max_num_batched_tokens = 256
+    # 20 blocks of 32 tokens: two finished 256-token contexts (8 blocks each) plus a 320-token request don't fit.
+    scheduler_config.num_kv_blocks = 20
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    config = GenerationConfig(max_new_tokens=1, ignore_eos=True, do_sample=False)
+    hinted_config = GenerationConfig(max_new_tokens=1, ignore_eos=True, do_sample=False)
+    hinted_config.cache_retention = retention
+
+    def prompt(first_token: int, length: int) -> ov.Tensor:
+        return ov.Tensor(np.array([list(range(first_token, first_token + length))], dtype=np.int64))
+
+    # The agent's context finishes first, so without a hint the cache overwrites it before the later context.
+    pipe.generate([prompt(1000, 256)], [hinted_config])
+    if after_agent_finished:
+        after_agent_finished(pipe.get_prefix_cache())
+    pipe.generate([prompt(2000, 256)], [config])
+    pipe.generate([prompt(3000, 320)], [config])
+    resumed = pipe.generate([prompt(1000, 257)], [config])
+    return resumed[0].perf_metrics.get_num_prefix_cache_hit_tokens()
+
+
+def test_cache_retention_keeps_context_under_memory_pressure(model_facebook_opt_125m: OVConvertedModelSchema):
+    models_path = model_facebook_opt_125m.models_path
+    unhinted = _resume_hit_tokens_after_cache_pressure(models_path, None)
+    retained = _resume_hit_tokens_after_cache_pressure(models_path, CacheRetentionConfig(priority=10))
+    # Without a hint, eviction removes the end of the older context and keeps its start.
+    assert 0 < unhinted < 256
+    assert retained == 256
+
+
+def test_prefix_cache_retention_update_and_release(model_facebook_opt_125m: OVConvertedModelSchema):
+    models_path = model_facebook_opt_125m.models_path
+    results = {}
+
+    def release(prefix_cache):
+        results["released"] = prefix_cache.release_retention("agent").num_blocks
+
+    def raise_priority(prefix_cache):
+        results["updated"] = prefix_cache.update_retention(CacheRetentionConfig(priority=20, scope="agent")).num_blocks
+
+    unhinted = _resume_hit_tokens_after_cache_pressure(models_path, None)
+    # Released: the context is evicted like one without a hint.
+    released = _resume_hit_tokens_after_cache_pressure(
+        models_path, CacheRetentionConfig(priority=-1, scope="agent"), release
+    )
+    # Raised from "evict first" to "keep": the whole context survives.
+    updated = _resume_hit_tokens_after_cache_pressure(
+        models_path, CacheRetentionConfig(priority=-1, scope="agent"), raise_priority
+    )
+    assert released == unhinted
+    assert updated == 256
+    # The 256-token context fills 8 blocks of 32 tokens.
+    assert results == {"released": 8, "updated": 8}
+
+
+def test_prefix_cache_requires_prefix_caching(model_facebook_opt_125m: OVConvertedModelSchema):
+    pipe = ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, SchedulerConfig(), "CPU")
+    with pytest.raises(RuntimeError, match="enable_prefix_caching"):
+        pipe.get_prefix_cache().release_retention("agent")
+
+
 speculative_cases = [
     ("TinyLlama/TinyLlama-1.1B-Chat-v1.0", None, "Why is the Sun yellow?"),
     eagle_models_and_input[0],
@@ -1291,6 +1489,58 @@ def test_qwen35_mtp_sampling_rejects_prefix_caching(qwen35_mtp_model_path: Path)
 
     with pytest.raises(RuntimeError, match="set enable_prefix_caching to false"):
         mtp_pipe.generate(["OpenVINO is"], [generation_config])
+
+
+@pytest.fixture(scope="module")
+def qwen35_tiny_model_path() -> Path:
+    model_id = "optimum-intel-internal-testing/tiny-random-qwen3.5"
+    model_path = get_ov_cache_converted_models_dir() / f"{sanitize_model_id(model_id)}_image-text-to-text"
+    AtomicDownloadManager(model_path).execute(
+        lambda temp_path: export_with_optimum_cli(model_id, "image-text-to-text", temp_path, trust_remote_code=False)
+    )
+    return model_path
+
+
+def test_qwen35_share_in_flight_prefix_waits_for_linear_attention_checkpoint(qwen35_tiny_model_path: Path):
+    # A hybrid request resumes only at a saved linear-attention state (every block_size * multiplier tokens), so an
+    # agent that waits for the shared prefix must keep waiting until the state that ends the prefix is saved.
+    block_size = 32  # CPU KV cache block size
+    multiplier = 4
+    interval = block_size * multiplier
+    prefix = "You are a support agent of a hosting provider. " + "".join(
+        f"Rule {rule}: answer briefly, never invent account data, and list the next steps. " for rule in range(1, 13)
+    )
+    prompts = [prefix + question for question in ("Why is my site slow?", "How do I renew TLS?", "Where is my bill?")]
+
+    tokenizer = Tokenizer(qwen35_tiny_model_path)
+    ids = [list(tokenizer.encode(prompt, add_special_tokens=False).input_ids.data[0]) for prompt in prompts]
+    shared = min(next(i for i, (a, b) in enumerate(zip(ids[0], other)) if a != b) for other in ids[1:])
+    last_shared_state = shared // interval * interval
+    # The first step must end at least one KV block past a state and before last_shared_state, and leave budget for
+    # the waiting agents in the second step: an agent waiting only for the next KV block would then start too early.
+    max_num_batched_tokens = max(last_shared_state - interval + block_size, len(ids[0]) // 2 + 1)
+    max_num_batched_tokens += max(0, block_size - max_num_batched_tokens % interval)
+    assert max_num_batched_tokens < last_shared_state, (shared, len(ids[0]), max_num_batched_tokens)
+
+    generation_config = GenerationConfig(max_new_tokens=8, ignore_eos=True, do_sample=False, apply_chat_template=False)
+
+    def run(share_in_flight_prefix: bool, one_by_one: bool):
+        scheduler_config = get_hybrid_prefix_caching_scheduler_config(256, multiplier)
+        scheduler_config.max_num_batched_tokens = max_num_batched_tokens
+        scheduler_config.share_in_flight_prefix = share_in_flight_prefix
+        pipe = ContinuousBatchingPipeline(qwen35_tiny_model_path, scheduler_config, "CPU")
+        if one_by_one:
+            return [pipe.generate([prompt], [generation_config])[0] for prompt in prompts]
+        return pipe.generate(prompts, [generation_config] * len(prompts))
+
+    shared_results = run(share_in_flight_prefix=True, one_by_one=False)
+    one_by_one = run(share_in_flight_prefix=False, one_by_one=True)
+
+    hits = [result.perf_metrics.get_num_prefix_cache_hit_tokens() for result in shared_results]
+    assert hits == [0] + [last_shared_state] * (len(prompts) - 1), (hits, shared)
+    # One by one, the later agents restore at the same state, so the outputs match.
+    for result, reference in zip(shared_results, one_by_one):
+        assert result.m_generation_ids == reference.m_generation_ids
 
 
 @pytest.mark.parametrize(

@@ -30,6 +30,8 @@ protected:
     std::vector<SequenceGroup::Ptr> m_awaiting_requests;
     // Mutex protecting access to m_awaiting_requests, so add_request and step methods can be called from different threads
     std::mutex m_awaiting_requests_mutex;
+    // Held by step() and the PrefixCache calls, so they never change the cache during a step.
+    std::mutex m_step_mutex;
     std::exception_ptr m_failure;
 
     std::map<size_t, CacheEvictionAlgorithm> m_seq_group_id_to_cache_eviction_algo_map;
@@ -200,6 +202,9 @@ public:
     }
 
     void step() override;
+
+    PrefixCacheUpdateResult update_cache_retention(const CacheRetentionConfig& retention) override;
+    PrefixCacheUpdateResult release_cache_retention(const std::string& scope) override;
 
     /**
      * input_ids is a batch of input ids for generation, which can be either raw prompts or already encoded token ids,

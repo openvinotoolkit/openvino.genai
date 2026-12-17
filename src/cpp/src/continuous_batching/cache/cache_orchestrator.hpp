@@ -380,14 +380,42 @@ public:
         return false;
     }
 
-    void free_sequence(uint64_t seq_id) {
+    /// Frees the sequence's blocks in every cache type. @p retention is the hold a finished request adds to its blocks
+    /// in the prefix cache (GenerationConfig::cache_retention); nothing for preempted or dropped sequences.
+    /// Replaces the hold of retention.scope in every cache type (PrefixCache::update_retention).
+    /// @return Number of KV blocks updated.
+    size_t update_retention(const CacheRetentionConfig& retention) {
+        size_t num_kv_blocks = 0;
+        for (auto& [type, block_mgr] : m_block_managers) {
+            if (block_mgr->is_prefix_caching_enabled()) {
+                const size_t num_blocks = block_mgr->update_retention(retention);
+                num_kv_blocks += type == CacheType::KV_CACHE ? num_blocks : 0;
+            }
+        }
+        return num_kv_blocks;
+    }
+
+    /// Removes the holds of @p scope in every cache type (PrefixCache::release_retention).
+    /// @return Number of KV blocks that had a hold of the scope.
+    size_t release_retention(const std::string& scope) {
+        size_t num_kv_blocks = 0;
+        for (auto& [type, block_mgr] : m_block_managers) {
+            if (block_mgr->is_prefix_caching_enabled()) {
+                const size_t num_blocks = block_mgr->release_retention(scope);
+                num_kv_blocks += type == CacheType::KV_CACHE ? num_blocks : 0;
+            }
+        }
+        return num_kv_blocks;
+    }
+
+    void free_sequence(uint64_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
         for (const auto& [type, block_mgr] : m_block_managers) {
             OPENVINO_ASSERT(!block_mgr->has_temporary_blocks(seq_id),
                             "Cannot free sequence ", seq_id, " while a cache scratch lease is active");
         }
         for (auto& [type, block_mgr] : m_block_managers) {
             if (block_mgr->has_block_table(seq_id)) {
-                block_mgr->free_sequence(seq_id);
+                block_mgr->free_sequence(seq_id, retention);
             }
         }
     }
@@ -402,6 +430,46 @@ public:
         for (auto& [type, block_mgr] : m_block_managers) {
             block_mgr->fork_sequence(parent_id, child_id);
         }
+    }
+
+    /**
+     * @return Whether @p sequence_group can be restored from the prefix cache again after its first restore: it
+     * has one sequence, its blocks use the regular prefix identities (not a speculative publication policy) and it
+     * does not replay intermediate hidden states, which a repeated restore would drop.
+     */
+    static bool supports_repeated_restore(const SequenceGroup::Ptr& sequence_group) {
+        return sequence_group->num_total_seqs() == 1 &&
+               !sequence_group->get_sampling_parameters().return_omni_outputs &&
+               sequence_group->get_sequences().front()->get_prefix_publication_limit() ==
+                   std::numeric_limits<size_t>::max();
+    }
+
+    /**
+     * @return Granularity of the positions a prefix restore can end at: the KV cache block size, or the
+     * linear-attention checkpoint interval when a linear-attention state is restorable only from its checkpoints.
+     */
+    size_t get_prefix_restore_granularity() const {
+        return has_checkpointed_linear_attention_cache() ? get_block_size(CacheType::LINEAR_ATTENTION_CACHE)
+                                                         : get_block_size(CacheType::KV_CACHE);
+    }
+
+    /**
+     * Restores the prefix blocks @p sequence_group gained in the prefix cache since its last restore. The group
+     * must not have computed tokens itself (see supports_repeated_restore()). KV-only caches append the new
+     * blocks; otherwise the group's blocks are freed and its prefix is restored again.
+     */
+    void restore_more_cached_blocks(const SequenceGroup::Ptr& sequence_group) {
+        if (m_block_managers.size() == 1 && m_block_managers.count(CacheType::KV_CACHE) &&
+            m_block_managers.at(CacheType::KV_CACHE)->extend_restored_prefix(sequence_group)) {
+            return;
+        }
+        for (const Sequence::Ptr& sequence : sequence_group->get_sequences()) {
+            if (has_block_table(sequence->get_id())) {
+                free_sequence(sequence->get_id());
+            }
+        }
+        sequence_group->preempt_tokens(sequence_group->get_num_processed_tokens());
+        restore_cached_blocks(sequence_group);
     }
 
     void restore_cached_blocks(const SequenceGroup::Ptr& sequence_group,
@@ -861,6 +929,38 @@ public:
         auto prepared = block_manager.prepare_temporary_blocks(seq_id, num_blocks);
         return LinearAttentionScratchLease{
             *this, seq_id, prepared.endpoint, prepared.generation, std::move(prepared.block_indices)};
+    }
+
+    /// Makes the KV prefix cache restore only computed blocks; every forward pass must then call mark_computed_tokens().
+    void enable_computed_token_tracking() {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end() && kv_it->second->is_prefix_caching_enabled()) {
+            kv_it->second->enable_computed_token_tracking();
+        }
+    }
+
+    /// @return The running sequence that writes the KV block that ends at @p content_length tokens of @p sequence.
+    std::optional<uint64_t> get_kv_block_writer(const Sequence::Ptr& sequence, size_t content_length) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it == m_block_managers.end() || !kv_it->second->is_prefix_caching_enabled()) {
+            return std::nullopt;
+        }
+        return kv_it->second->get_block_writer(sequence, content_length);
+    }
+
+    /// @return Whether the KV prefix cache holds the computed block that ends at @p content_length tokens of @p sequence.
+    bool has_computed_kv_block(const Sequence::Ptr& sequence, size_t content_length) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        return kv_it != m_block_managers.end() && kv_it->second->is_prefix_caching_enabled() &&
+               kv_it->second->has_computed_cached_block(sequence, content_length);
+    }
+
+    /// Records the KV tokens a forward pass computed, so the prefix cache restores only computed blocks.
+    void mark_computed_tokens(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end()) {
+            kv_it->second->mark_computed_tokens(sequence, processed_before, processed_after);
+        }
     }
 
     void publish_completed_blocks(const Sequence::Ptr& sequence,

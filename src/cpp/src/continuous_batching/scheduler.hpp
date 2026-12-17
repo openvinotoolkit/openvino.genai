@@ -23,6 +23,7 @@
 #include "continuous_batching/sparse_attention.hpp"
 #include "utils.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
+#include "continuous_batching/in_flight_prefix_sharing.hpp"
 
 namespace ov::genai {
 namespace detail {
@@ -94,6 +95,8 @@ private:
 
     size_t m_snapkv_window_size = 1;
     bool m_is_validation_mode_enabled = true;
+    // Set when SchedulerConfig::share_in_flight_prefix is enabled.
+    std::optional<InFlightPrefixSharing> m_in_flight_prefix_sharing;
     std::map<uint64_t, size_t> m_expected_num_scheduled_tokens;
 
     class LinearAttentionReservationTransaction {
@@ -331,6 +334,9 @@ public:
         m_cache_orchestrator(std::move(cache_orchestrator)),
         m_snapkv_window_size(snapkv_window_size),
         m_is_validation_mode_enabled(is_validation_mode_enabled) {
+        if (config.share_in_flight_prefix) {
+            m_in_flight_prefix_sharing.emplace();
+        }
     }
 
     void release() {
@@ -356,6 +362,10 @@ public:
             // has its capacity (on top of running sequences) reserved in one reallocation rather
             // than growing in small chunks across the prefill.
             _reserve_dynamic_capacity_for_active_sequences(sequence_groups);
+        }
+
+        if (m_in_flight_prefix_sharing) {
+            m_in_flight_prefix_sharing->update(sequence_groups, *m_cache_orchestrator);
         }
 
         if (m_config.dynamic_split_fuse) {
@@ -390,6 +400,12 @@ public:
         m_cache_orchestrator->copy_blocks(typed_block_copy_map);
         scheduler_output.m_linear_attention_scratch_leases = linear_attention_reservations.take();
         return scheduler_output;
+    }
+
+    /// @return Whether @p sequence_group waits for another request's in-flight prefix in the last schedule() call
+    /// (SchedulerConfig::share_in_flight_prefix).
+    bool waits_for_in_flight_prefix(const SequenceGroup::CPtr& sequence_group) const {
+        return m_in_flight_prefix_sharing && m_in_flight_prefix_sharing->is_waiting(sequence_group);
     }
 
     /**
@@ -476,8 +492,16 @@ public:
         return m_cache_orchestrator->has_block_table(seq_id);
     }
 
-    void free_sequence(uint64_t seq_id) {
-        m_cache_orchestrator->free_sequence(seq_id);
+    size_t update_retention(const CacheRetentionConfig& retention) {
+        return m_cache_orchestrator->update_retention(retention);
+    }
+
+    size_t release_retention(const std::string& scope) {
+        return m_cache_orchestrator->release_retention(scope);
+    }
+
+    void free_sequence(uint64_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
+        m_cache_orchestrator->free_sequence(seq_id, retention);
     }
 
     void fork_sequence(uint64_t parent_id, uint64_t child_id) {
@@ -491,6 +515,10 @@ public:
 
     const SchedulerConfig& get_config() const {
         return m_config;
+    }
+
+    void mark_computed_tokens(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
+        m_cache_orchestrator->mark_computed_tokens(sequence, processed_before, processed_after);
     }
 
     void publish_completed_blocks(const Sequence::Ptr& sequence,
@@ -662,7 +690,8 @@ private:
 
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
-            if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
+            if (!sequence_group->can_generate_tokens() && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() &&
+                !waits_for_in_flight_prefix(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);
@@ -879,7 +908,8 @@ private:
         for (size_t sequence_group_id = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
             SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
             const bool recompute_evicted_sequences = sequence_group->get_num_processed_tokens() == 0 && !m_can_use_partial_preemption;
-            if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled()) {
+            if ((!sequence_group->can_generate_tokens() || recompute_evicted_sequences) && !sequence_group->is_waiting() && !sequence_group->handle_stopped() && !sequence_group->handle_cancelled() &&
+                !waits_for_in_flight_prefix(sequence_group)) {
                 size_t num_running_seqs = sequence_group->num_running_seqs();
                 // prompt phases can have a single running sequence
                 OPENVINO_ASSERT(num_running_seqs == 1);

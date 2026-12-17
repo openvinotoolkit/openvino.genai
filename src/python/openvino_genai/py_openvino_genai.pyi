@@ -7,7 +7,7 @@ import numpy
 import numpy.typing
 import openvino._pyopenvino
 import typing
-__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ClassificationActivation', 'ClassificationPipeline', 'ClassificationResult', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenLogprobs', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
+__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'CacheRetentionConfig', 'ChatHistory', 'ClassificationActivation', 'ClassificationPipeline', 'ClassificationResult', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'PrefixCache', 'PrefixCacheUpdateResult', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenLogprobs', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
 class ASRDecodedResultChunk:
     """
     
@@ -1288,6 +1288,52 @@ class CacheEvictionConfig:
     @snapkv_window_size.setter
     def snapkv_window_size(self, arg0: typing.SupportsInt) -> None:
         ...
+class CacheRetentionConfig:
+    """
+    
+        Retention hint for the prefix-cache blocks of a request (GenerationConfig.cache_retention).
+    
+        When the request finishes, each of its blocks that stays in the prefix cache (SchedulerConfig.enable_prefix_caching)
+        gets a hold: a "keep this" note with an owner (scope), a priority and an expiry. A block can carry holds of several
+        owners, for example a system prompt shared by several agents; it counts as its highest unexpired hold, or priority
+        0 without any. When the cache needs a block, it overwrites the block with the lowest priority first, and the least
+        recently released one among blocks of the same priority. A scope's holds can be changed or removed later with
+        ContinuousBatchingPipeline.get_prefix_cache().
+    
+        The hint changes only which cached block is overwritten first. It never keeps a request from being scheduled and
+        never preempts a running request. Only the continuous-batching backend supports it.
+    
+        A request without a hint adds a priority-0 hold, so it lifts a block that an earlier request hinted with a negative
+        priority back to 0: a block that is used again is no longer overwritten first.
+    
+        A cancelled request adds no hold: cancelling means its context isn't needed. An agent that pauses, for example to
+        wait for a tool, should let its request finish (e.g. with a tool call) so that the request's hint applies.
+    
+        Parameters:
+        priority: larger values are kept longer. Negative values are overwritten before blocks without a hint, for example
+                  the last call of an agent that won't be resumed. (default: 0)
+        ttl:      datetime.timedelta, how long the hold lasts after the request finishes; must not be negative. 0: the hold
+                  expires at once, so the request's context isn't protected ("no pin"). None: the hold doesn't expire, it
+                  lasts until the block is overwritten or the scope updates or releases it. Serving layers should set it
+                  for per-session hints, so contexts that are never resumed don't outrank newer ones indefinitely.
+                  (default: None)
+        scope:    owner of the hold, for example an agent or session id. A block keeps one hold per scope; a later hold of
+                  the same scope replaces it, and PrefixCache.update_retention() / release_retention() change only this
+                  scope's holds. Empty: an anonymous hold that can't be changed and only expires. Scope names are not
+                  authenticated: a serving layer must keep the scopes of different tenants apart. (default: "")
+    """
+    scope: str
+    ttl: datetime.timedelta | None
+    def __init__(self, priority: typing.SupportsInt = 0, ttl: datetime.timedelta | None = None, scope: str = '') -> None:
+        ...
+    def __repr__(self) -> str:
+        ...
+    @property
+    def priority(self) -> int:
+        ...
+    @priority.setter
+    def priority(self, arg0: typing.SupportsInt) -> None:
+        ...
 class ChatHistory:
     """
     
@@ -1535,6 +1581,10 @@ class ContinuousBatchingPipeline:
         ...
     def get_metrics(self) -> PipelineMetrics:
         ...
+    def get_prefix_cache(self) -> PrefixCache:
+        """
+        Runtime control of the prefix cache, see PrefixCache. The returned object keeps the pipeline's state alive.
+        """
     def get_tokenizer(self) -> Tokenizer:
         ...
     def has_non_finished_requests(self) -> bool:
@@ -2056,6 +2106,8 @@ class GenerationConfig:
                         Only generate() calls that return token ids and GenerationHandle return them, calls that return text raise an error.
                         They are supported for greedy and multinomial decoding, without echo and assisting generation.
         apply_chat_template: whether to apply chat_template for non-chat scenarios
+        cache_retention: retention hint for the request's blocks in the prefix cache after it finishes, see CacheRetentionConfig.
+                         Only supported by the continuous-batching backend. (default: None)
         stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                             produced instead of handing over the whole sequence once text generation has finished, so speech starts
                             before the text is complete. Requires talker_speech_config.return_audio and the continuous-batching backend.
@@ -2100,6 +2152,7 @@ class GenerationConfig:
     """
     adapters: openvino_genai.py_openvino_genai.AdapterConfig | None
     apply_chat_template: bool
+    cache_retention: openvino_genai.py_openvino_genai.CacheRetentionConfig | None
     do_sample: bool
     echo: bool
     ignore_eos: bool
@@ -3134,6 +3187,8 @@ class LLMPipeline:
                             Only generate() calls that return token ids and GenerationHandle return them, calls that return text raise an error.
                             They are supported for greedy and multinomial decoding, without echo and assisting generation.
             apply_chat_template: whether to apply chat_template for non-chat scenarios
+            cache_retention: retention hint for the request's blocks in the prefix cache after it finishes, see CacheRetentionConfig.
+                             Only supported by the continuous-batching backend. (default: None)
             stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                                 produced instead of handing over the whole sequence once text generation has finished, so speech starts
                                 before the text is complete. Requires talker_speech_config.return_audio and the continuous-batching backend.
@@ -3251,6 +3306,8 @@ class LLMPipeline:
                             Only generate() calls that return token ids and GenerationHandle return them, calls that return text raise an error.
                             They are supported for greedy and multinomial decoding, without echo and assisting generation.
             apply_chat_template: whether to apply chat_template for non-chat scenarios
+            cache_retention: retention hint for the request's blocks in the prefix cache after it finishes, see CacheRetentionConfig.
+                             Only supported by the continuous-batching backend. (default: None)
             stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                                 produced instead of handing over the whole sequence once text generation has finished, so speech starts
                                 before the text is complete. Requires talker_speech_config.return_audio and the continuous-batching backend.
@@ -4190,6 +4247,36 @@ class PipelineMetrics:
     @property
     def scheduled_requests(self) -> int:
         ...
+class PrefixCache:
+    """
+    
+            Runtime control of the prefix cache of a ContinuousBatchingPipeline (ContinuousBatchingPipeline.get_prefix_cache()).
+    
+            The retention calls change only the order in which the cache overwrites blocks that no request uses; they never
+            free a block or affect a running request. Each call waits for the current step() to finish and applies before
+            the next one. Calls raise if SchedulerConfig.enable_prefix_caching is false.
+        
+    """
+    def release_retention(self, scope: str) -> PrefixCacheUpdateResult:
+        """
+                        Removes the holds of scope. Blocks held by other scopes keep those holds; blocks without holds go back
+                        to priority 0. Releasing a scope that holds nothing does nothing.
+        """
+    def update_retention(self, retention: CacheRetentionConfig) -> PrefixCacheUpdateResult:
+        """
+                        Replaces the hold of retention.scope on every cached block that has an unexpired hold of that scope,
+                        for example to lower an agent that waits for a tool or to raise a main agent for a new fan-out.
+                        A zero ttl removes the scope's holds, like release_retention(). retention.scope must not be empty.
+        """
+class PrefixCacheUpdateResult:
+    """
+    Result of a PrefixCache retention call.
+    """
+    @property
+    def num_blocks(self) -> int:
+        """
+        Number of prefix-cache KV blocks whose hold of the scope the call replaced or removed.
+        """
 class Qwen2_5_VLForConditionalGeneration:
     """
     Qwen2_5_VLForConditionalGeneration class.
@@ -4961,6 +5048,9 @@ class SchedulerConfig:
             This results in more RAM usage, maximum RAM usage is determined by cache_size or num_kv_blocks parameters.
             When turned off only KV-cache required for batch calculation is kept in memory and
             when a sequence has finished generation its cache is released.
+        share_in_flight_prefix:     Compute a shared prompt prefix once for requests that run at the same time.
+            A request whose next prompt block another running request is computing waits, without taking token
+            budget or KV blocks, and then restores that block from the prefix cache. Requires enable_prefix_caching.
         use_cache_eviction:         Whether to use cache eviction during generation.
         cache_eviction_config       Cache eviction configuration struct.
         use_sparse_attention        Whether to use sparse attention during prefill.
@@ -4969,6 +5059,7 @@ class SchedulerConfig:
     cache_eviction_config: CacheEvictionConfig
     dynamic_split_fuse: bool
     enable_prefix_caching: bool
+    share_in_flight_prefix: bool
     sparse_attention_config: SparseAttentionConfig
     use_cache_eviction: bool
     use_sparse_attention: bool
