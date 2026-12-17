@@ -368,6 +368,13 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
                     "Beam search is not supported for this model because it has suppressed token ids");
+    if (sampling_params_copy.echo && prompt_ids) {
+        const int64_t* ids = prompt_ids->data<const int64_t>();
+        // vlm_utils::insert_image_placeholders() marks the positions of image embeddings with negative ids.
+        OPENVINO_ASSERT(std::none_of(ids, ids + prompt_ids->get_size(), [](int64_t id) { return id < 0; }),
+                        "'echo' is not supported for this model when the prompt contains images or videos "
+                        "because their positions have no token ids");
+    }
     if (utils::requests_token_logprobs(sampling_params_copy)) {
         // The pipeline that verifies draft candidates takes their tokens without the results.
         OPENVINO_ASSERT(!m_is_validation_mode_enabled,
@@ -1682,18 +1689,23 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
     for (size_t sequence_group_id = 0, currently_processed_tokens = 0; sequence_group_id < sequence_groups.size();
          ++sequence_group_id) {
         SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
-        // requests not scheduled, in decoding phase or not echoing are not processed
-        if (!sequence_group->is_scheduled() || sequence_group->get_context_len() > sequence_group->get_prompt_len() ||
-            !sequence_group->get_sampling_parameters().echo)
+        if (!sequence_group->is_scheduled())
             continue;
 
         size_t num_running_sequences = sequence_group->num_running_seqs();
-        OPENVINO_ASSERT(num_running_sequences == 1);
         size_t output_seq_len = sequence_group->get_output_seq_len();
+        float* sequence_group_logits_data = logits_data + vocab_size * currently_processed_tokens;
+        // logits hold the rows of every scheduled request
+        currently_processed_tokens += output_seq_len * num_running_sequences;
+
+        // requests in decoding phase or not echoing are not processed
+        if (sequence_group->get_context_len() > sequence_group->get_prompt_len() ||
+            !sequence_group->get_sampling_parameters().echo)
+            continue;
+
+        OPENVINO_ASSERT(num_running_sequences == 1);
         const bool are_token_logprobs_requested =
             utils::requests_token_logprobs(sequence_group->get_sampling_parameters());
-
-        float* sequence_group_logits_data = logits_data + vocab_size * currently_processed_tokens;
 
         size_t num_prompt_tokens_processed = sequence_group->get_num_processed_tokens();
         OPENVINO_ASSERT(num_prompt_tokens_processed + output_seq_len <= sequence_group->get_prompt_len());
@@ -1743,7 +1755,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
                                                     std::move(position_logprobs.token_ids));
             }
         }
-        currently_processed_tokens += output_seq_len * num_running_sequences;
     }
 }
 

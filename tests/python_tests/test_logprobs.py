@@ -307,6 +307,31 @@ def test_echo_of_prompt_processed_in_chunks(
     assert_echo_logprobs_match_reference(model, prompt_ids, (streamed_tokens, streamed_top, streamed_token_ids))
 
 
+@pytest.mark.parametrize("num_steps_before_echo", [0, 1], ids=["prompt", "decoding"])
+def test_echo_after_another_request(
+    model: OVConvertedModelSchema,
+    prompt_ids: list[int],
+    input_ids: ov.Tensor,
+    cb_pipe: ContinuousBatchingPipeline,
+    num_steps_before_echo: int,
+):
+    other_ids = ov.Tensor(np.array([model.hf_tokenizer("Why is the sky blue?")["input_ids"]], dtype=np.int64))
+    other_handle = cb_pipe.add_request(0, other_ids, GenerationConfig(max_new_tokens=4))
+    for _ in range(num_steps_before_echo):
+        cb_pipe.step()
+    config = GenerationConfig(
+        max_new_tokens=2, echo=True, top_logprobs=TOP_LOGPROBS, logprob_token_ids=LOGPROB_TOKEN_IDS
+    )
+    handle = cb_pipe.add_request(1, input_ids, config)
+    while cb_pipe.has_non_finished_requests():
+        cb_pipe.step()
+    assert len(other_handle.read_all()[0].generated_ids) == 4
+    output = handle.read_all()[0]
+    assert_echo_logprobs_match_reference(
+        model, prompt_ids, (output.generated_ids, output.top_logprobs, output.token_id_logprobs)
+    )
+
+
 def test_echo_whole_vocabulary(
     model: OVConvertedModelSchema, prompt_ids: list[int], input_ids: ov.Tensor, cb_pipe: ContinuousBatchingPipeline
 ):

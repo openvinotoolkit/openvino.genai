@@ -3767,6 +3767,18 @@ def test_vlm_continuous_batching_generate_vs_add_request_for_videochat(
         )
 
 
+def test_vlm_continuous_batching_echo_is_rejected_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+):
+    # VideoChat-Flash has no token ids for the positions of video embeddings.
+    config = GenerationConfig(max_new_tokens=1, echo=True)
+    with pytest.raises(RuntimeError, match="'echo' is not supported for this model"):
+        ov_continuous_batching_pipe_videochat.add_request(
+            0, "describe this video", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+        )
+
+
 def test_vlm_pipeline_add_extension(cat_tensor, tmp_path: Path) -> None:
     models_path = _get_ov_model(MODEL_IDS[0])
     myadd_model_path = get_extension_model(models_path, tmp_path, "MyAdd")
