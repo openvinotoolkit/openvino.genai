@@ -132,4 +132,28 @@ public:
  */
 static constexpr ov::Property<std::shared_ptr<ASRForcedAligner>> forced_aligner{"forced_aligner"};
 
+/**
+ * @brief Maximum length in seconds of an audio chunk processed by one model inference.
+ *
+ * Constructor-only property. Longer audio is split into chunks of at most this length, and the results are merged.
+ * Supported only for SenseVoiceSmall. If not set, CPU and GPU do not split audio and NPU uses 30 seconds.
+ */
+static constexpr ov::Property<size_t> chunk_length_s{"chunk_length_s"};
+
+/**
+ * @brief Whether the NPU model masks the padding of the audio.
+ *
+ * Constructor-only property, `true` by default. Supported only for SenseVoiceSmall on NPU.
+ * NPU runs a fixed input size, so shorter audio is padded and the padding is masked.
+ * Set to `false` to skip masking the padding. This lowers latency (for example, with a 5 s chunk the NPU inference
+ * latency is about 17% lower and the first token latency about 11% lower), but audio much shorter than
+ * `chunk_length_s` can be transcribed less accurately.
+ *
+ * Example, for speech segments of about 5 s:
+ * @code
+ * ov::genai::ASRPipeline pipe(models_path, "NPU", ov::genai::chunk_length_s(5), ov::genai::mask_padding(false));
+ * @endcode
+ */
+static constexpr ov::Property<bool> mask_padding{"mask_padding"};
+
 }  // namespace ov::genai

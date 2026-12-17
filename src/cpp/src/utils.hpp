@@ -78,6 +78,24 @@ inline void assert_request_was_scheduled(GenerationStatus status, uint64_t reque
                     "cache_interval_multiplier to lower per-token cache usage.");
 }
 
+inline bool requests_token_logprobs(const GenerationConfig& config) {
+    return config.top_logprobs > 0 || !config.logprob_token_ids.empty();
+}
+
+// For generate() calls that return text: text results have no token ids to match the log-probabilities with.
+inline void assert_no_token_logprobs_for_text(const GenerationConfig& config) {
+    OPENVINO_ASSERT(!requests_token_logprobs(config),
+                    "'top_logprobs' and 'logprob_token_ids' results are not returned with text. Pass token ids to "
+                    "generate() or use ContinuousBatchingPipeline::add_request() to get them.");
+}
+
+inline void assert_logprob_token_ids_in_vocab(const GenerationConfig& config, size_t vocab_size) {
+    for (const int64_t token_id : config.logprob_token_ids) {
+        OPENVINO_ASSERT(token_id >= 0 && static_cast<size_t>(token_id) < vocab_size,
+                        "'logprob_token_ids' must be within [0, ", vocab_size, "), but it contains a value ", token_id);
+    }
+}
+
 Tensor init_attention_mask(const Tensor& position_ids);
 
 void initialize_position_ids(ov::Tensor& position_ids, const ov::Tensor& attention_mask, int64_t start_pos = 0);
@@ -165,6 +183,12 @@ ov::genai::TokenizedInputs subtract_chat_tokenized_inputs(const ov::genai::Token
 
 void apply_slice_before_matmul_transformation(std::shared_ptr<ov::Model> model);
 
+/// [batch, seq_len, hidden] -> [batch, hidden]: the last non-padded token of each sequence.
+/// With left padding the last position is taken directly; otherwise the token at sum(attention_mask) - 1.
+std::shared_ptr<ov::Node> last_token_pooling(const ov::Output<ov::Node>& hidden_states,
+                                             const ov::Output<ov::Node>& attention_mask,
+                                             bool left_padding);
+
 void apply_gather_before_matmul_transformation(std::shared_ptr<ov::Model> model);
 
 std::tuple<std::shared_ptr<ov::Node>, int64_t> find_llm_matmul(const std::shared_ptr<ov::Model>& model);
@@ -200,7 +224,9 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
 
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);
 
-std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,  const ov::AnyMap& config);
+std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
+                                      const ov::AnyMap& config,
+                                      const ExtensionList& frontend_extensions);
 
 void release_core_plugin(const std::string& device);
 
@@ -438,6 +464,7 @@ ExtensionList extract_extensions(ov::AnyMap& properties);
  * @param properties Properties map that may contain the "extensions" key.
  */
 void extract_extensions_to_core(ov::AnyMap& properties);
+ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_frontend_registers_extensions_separately);
 
 void clear_false_prompt_lookup_from_config(ov::AnyMap& properties);
 

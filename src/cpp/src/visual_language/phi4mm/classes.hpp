@@ -27,37 +27,18 @@ class VisionEncoderPhi4MM : public VisionEncoder {
     VLMConfig m_vlm_config;
 
 public:
-    VisionEncoderPhi4MM(
-        const std::filesystem::path& model_dir,
-        const std::string& device,
-        const ov::AnyMap properties);
-
-    VisionEncoderPhi4MM(
-        const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap properties);
+    VisionEncoderPhi4MM(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
 };
 
 class InputsEmbedderPhi4MM : public InputsEmbedder::IInputsEmbedder {
 public:
-    InputsEmbedderPhi4MM(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config
-    );
-
-    InputsEmbedderPhi4MM(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    InputsEmbedderPhi4MM(const VLMConfig& vlm_config,
+                         const VLMModelSource& source,
+                         const Tokenizer& tokenizer,
+                         const std::string& device,
+                         const ov::AnyMap device_config);
 
     ov::Tensor get_inputs_embeds(const std::string& image_prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) override;
 
