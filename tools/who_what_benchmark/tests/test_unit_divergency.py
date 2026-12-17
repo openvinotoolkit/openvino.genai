@@ -61,15 +61,24 @@ def test_fdt_norm_empty_reference_does_not_warn():
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        _, both_empty = evaluate_divergency(
+        both_metric, both_empty = evaluate_divergency(
             _WordTokenizer(),
             pd.DataFrame({"answers": [""]}),
             pd.DataFrame({"answers": [""]}),
         )
-        _, gold_empty = evaluate_divergency(
+        gold_metric, gold_empty = evaluate_divergency(
             _WordTokenizer(),
             pd.DataFrame({"answers": [""]}),
             pd.DataFrame({"answers": ["Yes"]}),
         )
+        mixed_metric, _ = evaluate_divergency(
+            _WordTokenizer(),
+            pd.DataFrame({"answers": ["", "Yes"]}),
+            pd.DataFrame({"answers": ["", "Yes"]}),
+        )
     assert list(both_empty["FDT norm"]) == pytest.approx([1.0])
+    assert both_metric["FDT norm"] == pytest.approx(1.0)
     assert list(gold_empty["FDT norm"]) == pytest.approx([0.0])
+    assert gold_metric["FDT norm"] == pytest.approx(0.0)
+    # An empty pair does not change a real full match: sum(FDT) / sum(reference length) = 1/1.
+    assert mixed_metric["FDT norm"] == pytest.approx(1.0)
