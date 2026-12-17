@@ -118,7 +118,7 @@ def create_text_gen_model(model_path, device, memory_data_collector, **kwargs):
     model_path = Path(model_path)
     # specify the model path
     if model_path.name.endswith('xml'):
-        model_path = model_path.parents[2]
+        model_path = model_path.parent
 
     ov_config = kwargs['config']
 
@@ -935,7 +935,7 @@ def create_image_text_gen_model(model_path, device, memory_data_collector, **kwa
     model_path = Path(model_path)
     # specify the model path
     if model_path.name.endswith('xml'):
-        model_path = model_path.parents[2]
+        model_path = model_path.parent
 
     ov_config = kwargs['config']
 
@@ -1050,7 +1050,7 @@ def create_text_2_speech_model(model_path, device, memory_data_collector, **kwar
     model_path = Path(model_path)
     # specify the model path
     if model_path.name.endswith('xml'):
-        model_path = model_path.parents[2]
+        model_path = model_path.parent
 
     ov_config = kwargs['config']
 
@@ -1438,7 +1438,7 @@ def create_genai_text_reranker_model(
 
 def create_text_reranker_model(model_path: Path, device: str, memory_monitor, **kwargs):
     if model_path.name.endswith('xml'):
-        model_path = model_path.parents[2]
+        model_path = model_path.parent
 
     ov_config = kwargs['config']
 
