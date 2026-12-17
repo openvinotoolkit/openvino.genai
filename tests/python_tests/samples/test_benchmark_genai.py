@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import subprocess  # nosec B404
 import sys
 
 from conftest import SAMPLES_PY_DIR, SAMPLES_CPP_DIR, SAMPLES_C_DIR, SAMPLES_JS_DIR
@@ -27,6 +28,22 @@ class TestBenchmarkGenAI:
         py_script = SAMPLES_PY_DIR / "text_generation/benchmark_genai.py"
         py_command = [sys.executable, py_script, '-m', convert_model, '-p', f'"{prompt}"'] + sample_args
         run_sample(py_command)
+
+    @pytest.mark.llm
+    @pytest.mark.samples
+    def test_py_sample_benchmark_genai_rejects_empty_prompt(self, tmp_path):
+        # The empty-prompt check runs before the pipeline is built, so a fake model path is enough.
+        py_script = SAMPLES_PY_DIR / "text_generation/benchmark_genai.py"
+        empty_file = tmp_path / "empty.txt"
+        empty_file.write_text("", encoding="utf-8")
+        commands = [
+            [sys.executable, str(py_script), "-m", "fake_model", "-p", ""],
+            [sys.executable, str(py_script), "-m", "fake_model", "-F", str(empty_file)],
+        ]
+        for command in commands:
+            with pytest.raises(subprocess.CalledProcessError) as error:
+                run_sample(command)
+            assert "Prompt is empty!" in error.value.output
 
     @pytest.mark.llm
     @pytest.mark.samples
