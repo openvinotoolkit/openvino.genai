@@ -1,7 +1,7 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "visual_language/qwen4_exp/classes.hpp"
+#include "visual_language/qwen4/classes.hpp"
 #include "logger.hpp"
 
 #include <algorithm>
@@ -9,12 +9,12 @@
 
 namespace ov::genai {
 
-InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(const VLMConfig& vlm_config,
-                                                 const VLMModelSource& source,
-                                                 const Tokenizer& tokenizer,
-                                                 const std::string& device,
-                                                 const ov::AnyMap device_config,
-                                                 InputsEmbedder::ModalityFlags requested_modalities)
+InputsEmbedderQwen4::InputsEmbedderQwen4(const VLMConfig& vlm_config,
+                                         const VLMModelSource& source,
+                                         const Tokenizer& tokenizer,
+                                         const std::string& device,
+                                         const ov::AnyMap device_config,
+                                         InputsEmbedder::ModalityFlags requested_modalities)
     : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
     m_has_ngram_embeddings = source.has_model("ngram_embeddings");
 
@@ -25,7 +25,7 @@ InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(const VLMConfig& vlm_config,
     init_ngram_embeddings_model(source.read_model("ngram_embeddings"), device, device_config);
 }
 
-void InputsEmbedderQwen4_Exp::init_ngram_embeddings_model(
+void InputsEmbedderQwen4::init_ngram_embeddings_model(
     const std::shared_ptr<ov::Model>& model,
     const std::string& device,
     const ov::AnyMap& device_config
@@ -61,7 +61,7 @@ void InputsEmbedderQwen4_Exp::init_ngram_embeddings_model(
     );
 }
 
-std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen4_Exp::get_ngram_embeddings(
+std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen4::get_ngram_embeddings(
     const ov::Tensor& input_ids,
     const ov::Tensor& ngram_history
 ) {
@@ -86,8 +86,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen4_Exp::get_ngram_embeddings(
     return {std::move(ngram_embeddings), std::move(new_ngram_history)};
 }
 
-void InputsEmbedderQwen4_Exp::prepare_inputs_for_token_ids(const ov::Tensor& input_ids,
-                                                           const ov::Tensor& inputs_embeds) {
+void InputsEmbedderQwen4::prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor& inputs_embeds) {
     InputsEmbedderQwen3_5::prepare_inputs_for_token_ids(input_ids, inputs_embeds);
     if (m_has_ngram_embeddings) {
         const int64_t ngram_eos_token_id = m_vlm_config.text_config_eos_token_id;
@@ -100,7 +99,7 @@ void InputsEmbedderQwen4_Exp::prepare_inputs_for_token_ids(const ov::Tensor& inp
     }
 }
 
-ov::Tensor InputsEmbedderQwen4_Exp::get_inputs_embeds(
+ov::Tensor InputsEmbedderQwen4::get_inputs_embeds(
     const std::string& prompt,
     const std::vector<EncodedImage>& images,
     const std::vector<EncodedVideo>& videos,
@@ -171,7 +170,7 @@ ov::Tensor InputsEmbedderQwen4_Exp::get_inputs_embeds(
 }
 
 std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
-InputsEmbedderQwen4_Exp::get_ngram_embeddings_callback() {
+InputsEmbedderQwen4::get_ngram_embeddings_callback() {
     if (!m_has_ngram_embeddings) {
         return nullptr;
     }
@@ -181,7 +180,7 @@ InputsEmbedderQwen4_Exp::get_ngram_embeddings_callback() {
     };
 }
 
-std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4_Exp::get_position_ids(
+std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4::get_position_ids(
     size_t inputs_embeds_size, size_t
 ) {
     OPENVINO_ASSERT(m_position_ids.get_shape()[2] == inputs_embeds_size,
@@ -189,17 +188,17 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4_Exp::get_posit
     return {m_position_ids, m_rope_delta};
 }
 
-void InputsEmbedderQwen4_Exp::start_chat(const std::string& system_message) {
+void InputsEmbedderQwen4::start_chat(const std::string& system_message) {
     InputsEmbedderQwen3_5::start_chat(system_message);
     m_lm_extra_inputs.clear();
 }
 
-void InputsEmbedderQwen4_Exp::finish_chat() {
+void InputsEmbedderQwen4::finish_chat() {
     InputsEmbedderQwen3_5::finish_chat();
     m_lm_extra_inputs.clear();
 }
 
-std::pair<ov::Tensor, int64_t> InputsEmbedderQwen4_Exp::create_position_ids(
+std::pair<ov::Tensor, int64_t> InputsEmbedderQwen4::create_position_ids(
     const ov::Tensor& input_ids_tensor,
     const std::vector<std::array<size_t, 3>>& images_grid_thw,
     const std::vector<size_t>& images_sequence,
@@ -273,7 +272,7 @@ std::pair<ov::Tensor, int64_t> InputsEmbedderQwen4_Exp::create_position_ids(
     return {position_ids, maximum_position + 1 - static_cast<int64_t>(sequence_length)};
 }
 
-std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4_Exp::get_generation_phase_position_ids(
+std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4::get_generation_phase_position_ids(
     const size_t inputs_embeds_size,
     const size_t history_size,
     int64_t rope_delta
@@ -289,7 +288,7 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4_Exp::get_gener
     return {position_ids, rope_delta};
 }
 
-const std::unordered_map<std::string, ov::Tensor>& InputsEmbedderQwen4_Exp::get_lm_extra_inputs() const {
+const std::unordered_map<std::string, ov::Tensor>& InputsEmbedderQwen4::get_lm_extra_inputs() const {
     return m_lm_extra_inputs;
 }
 

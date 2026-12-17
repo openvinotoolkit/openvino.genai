@@ -51,4 +51,31 @@ ov::CompiledModel VLMModelsMapSource::compile_model(const std::string& name,
     return utils::singleton_core().compile_model(model, weights, device, properties);
 }
 
+VLMModelPtrMapSource::VLMModelPtrMapSource(OVModelPtrMap models, TemporaryDirectory config_dir)
+    : m_models(std::move(models)),
+      m_config_dir(std::move(config_dir)) {}
+
+const std::filesystem::path& VLMModelPtrMapSource::get_config_dir() const {
+    return m_config_dir.path();
+}
+
+bool VLMModelPtrMapSource::has_model(const std::string& name) const {
+    return m_models.count(name) != 0;
+}
+
+std::shared_ptr<ov::Model> VLMModelPtrMapSource::read_model(const std::string& name, const ov::AnyMap&) const {
+    // Callers may transform the returned model, so the shared in-memory model is cloned.
+    const auto it = m_models.find(name);
+    OPENVINO_ASSERT(it != m_models.end() && it->second, "VLM model '", name, "' is missing");
+    return it->second->clone();
+}
+
+ov::CompiledModel VLMModelPtrMapSource::compile_model(const std::string& name,
+                                                      const std::string& device,
+                                                      const ov::AnyMap& properties) const {
+    const auto it = m_models.find(name);
+    OPENVINO_ASSERT(it != m_models.end() && it->second, "VLM model '", name, "' is missing");
+    return utils::singleton_core().compile_model(it->second, device, properties);
+}
+
 }  // namespace ov::genai

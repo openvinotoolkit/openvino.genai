@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "continuous_batching/pipeline_base.hpp"
 #include "continuous_batching/strategy_factory.hpp"
 #include "model_resolver.hpp"

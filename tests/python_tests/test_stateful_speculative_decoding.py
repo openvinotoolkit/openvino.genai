@@ -485,6 +485,15 @@ def test_qwen38_flash_next_mtp_cb_add_request(qwen38_flash_next_mtp_cb_pipe: ov_
     assert len(outputs[0].generated_ids) == generation_config.max_new_tokens
 
 
+@pytest.mark.parametrize("requested", [{"top_logprobs": 1}, {"logprob_token_ids": [100, 200]}])
+def test_gemma4_mtp_token_logprobs_rejected(gemma4_mtp_pipeline, gemma4_mtp_model_input, requested):
+    _, prompt = gemma4_mtp_model_input
+    # The config has no assisting generation parameters, so validate() accepts it.
+    generation_config = ov_genai.GenerationConfig(max_new_tokens=4, **requested)
+    with pytest.raises(RuntimeError, match="are not supported with assisting generation"):
+        gemma4_mtp_pipeline.generate(prompt, generation_config=generation_config)
+
+
 # Eagle3 specific tests
 eagle3_models_and_input = [
     (

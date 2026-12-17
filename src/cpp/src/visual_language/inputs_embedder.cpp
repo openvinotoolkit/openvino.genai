@@ -12,7 +12,7 @@
 #include "visual_language/qwen2_5_vl/classes.hpp"
 #include "visual_language/qwen3_vl/classes.hpp"
 #include "visual_language/qwen3_5/classes.hpp"
-#include "visual_language/qwen4_exp/classes.hpp"
+#include "visual_language/qwen4/classes.hpp"
 #include "visual_language/qwen3_omni/classes.hpp"
 #include "automatic_speech_recognition/models/qwen3-asr/split/inputs_embedder.hpp"
 #include "visual_language/phi3_vision/classes.hpp"
@@ -436,10 +436,12 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
         m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_VL) {
         m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
-    } else if (vlm_config.model_type == VLMModelType::QWEN4_EXP) {
-        m_impl = std::make_shared<InputsEmbedderQwen4_Exp>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_5 || vlm_config.model_type == VLMModelType::QWEN3_5_MOE) {
         m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
+    } else if (vlm_config.model_type == VLMModelType::QWEN4 || vlm_config.model_type == VLMModelType::QWEN4_EXP ||
+               vlm_config.model_type == VLMModelType::QWEN4_MOE) {
+        m_impl = std::make_shared<InputsEmbedderQwen4>(
+            vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_OMNI) {
         m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_ASR) {
@@ -449,10 +451,9 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
         m_impl = std::make_shared<InputsEmbedderGemma3>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::GEMMA3N) {
         m_impl = std::make_shared<InputsEmbedderGemma3n>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
-    } else if (vlm_config.model_type == VLMModelType::GEMMA4) {
-        m_impl = std::make_shared<InputsEmbedderGemma4>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
-    } else if (vlm_config.model_type == VLMModelType::GEMMA4_UNIFIED) {
-        m_impl = std::make_shared<InputsEmbedderGemma4>(vlm_config, source, tokenizer, device, device_config, requested_modalities);
+    } else if (vlm_config.model_type == VLMModelType::GEMMA4 || vlm_config.model_type == VLMModelType::GEMMA4_UNIFIED) {
+        m_impl = std::make_shared<InputsEmbedderGemma4>(
+            vlm_config, source, tokenizer, device, device_config, requested_modalities);
     } else if (vlm_config.model_type == VLMModelType::VIDEOCHAT_FLASH_QWEN) {
         m_impl = std::make_shared<InputsEmbedderVideoChatFlashQwen>(
             vlm_config, source, tokenizer, device, device_config, requested_modalities);

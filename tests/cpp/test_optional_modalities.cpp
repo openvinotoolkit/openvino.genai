@@ -277,6 +277,29 @@ TEST(OptionalModalitiesTest, LlmAndCbPipelinesPackStridedBatchAndTokenIdTensors)
               (std::vector<std::vector<int64_t>>{expected_vlm_tokens[0]}));
 }
 
+TEST(OptionalModalitiesTest, BidirectionalImageAttentionRejectsIncompatibleSchedulersBeforeEmbeddingCompilation) {
+    ScopedTempDir dir;
+    write_vlm_configs(dir);
+    const auto language = make_stateful_sdpa_language_model(true);
+    auto token_types = std::make_shared<ov::opset13::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+    token_types->output(0).set_names({"token_type_ids"});
+    language->add_parameters({token_types});
+    // No embedding models: scheduler validation must happen before the second construction phase.
+    const ModelsMap models = {{"language", serialize_model(language)}};
+    const auto tokenizer = make_test_tokenizer();
+    auto scheduler = make_tiny_scheduler_config();
+    const auto construct = [&]() {
+        VLMPipeline pipe(models, tokenizer, dir.path(), "CPU", ov::AnyMap{ov::genai::scheduler_config(scheduler)});
+    };
+
+    scheduler.enable_prefix_caching = true;
+    scheduler.dynamic_split_fuse = false;
+    expect_throw_contains(construct, "Prefix caching is not supported for VLMs with bidirectional image attention");
+    scheduler.enable_prefix_caching = false;
+    scheduler.dynamic_split_fuse = true;
+    expect_throw_contains(construct, "Chunked prefill is not supported for VLMs with bidirectional image attention");
+}
+
 TEST(OptionalModalitiesTest, EmbeddingsPipelinesSupportEchoOnChatHistory) {
     const auto tokenizer = make_test_tokenizer();
     const auto sched = make_tiny_scheduler_config();

@@ -54,6 +54,8 @@ public:
                                                                              properties,
                                                                              generation_config,
                                                                              cb_properties);
+        // The child resolves language-model LoRA overrides, including those on a GGUF VLM.
+        m_generation_config = m_pipeline->get_config();
     };
 
     GenerationHandle add_prepared_request(uint64_t request_id,

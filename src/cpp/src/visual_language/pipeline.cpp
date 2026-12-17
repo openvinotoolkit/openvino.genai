@@ -29,6 +29,7 @@
 #include "visual_language/vlm_chat_context.hpp"
 #include "visual_language/vlm_config.hpp"
 #include "visual_language/vlm_utils.hpp"
+#include "gguf_utils/gguf_tokenizer.hpp"
 
 using namespace ov::genai;
 
@@ -158,6 +159,23 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     // export has no speech models, and a speech request then throws.
     std::unique_ptr<LFM3OmniSpeechEngine> m_speech_engine;
 private:
+    // Slice-before-matmul rewrites LM logits to be produced only for the last token.
+    // After this transformation, default path returns logits with seq_len == 1,
+    // i.e. [N, 1, vocab_size], not [N, conversation length, vocab_size].
+    void compile_language_model(const std::shared_ptr<ov::Model>& language_model,
+                                const std::string& device,
+                                const ov::AnyMap& properties) {
+        utils::apply_slice_before_matmul_transformation(language_model);
+        m_language = utils::singleton_core().compile_model(
+            language_model, device, properties).create_infer_request();
+        m_language.get_tensor("attention_mask").set_shape({1, 0});
+        if (m_adapter_controller) {
+            // Initialize LoRA state before the first generation and reuse constructor-prepared tensors.
+            // Subsequent unchanged applies on this request can then skip state uploads.
+            m_adapter_controller->apply(m_language);
+        }
+    }
+
     void finalize_initialization(
         const std::shared_ptr<ov::Model>& language_model,
         const utils::KVAxesPosition& kv_pos
@@ -317,18 +335,7 @@ private:
             m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
         }
 
-        // Slice-before-matmul rewrites LM logits to be produced only for the last token.
-        // After this transformation, default path returns logits with seq_len == 1,
-        // i.e. [N, 1, vocab_size], not [N, conversation length, vocab_size].
-        utils::apply_slice_before_matmul_transformation(language_model);
-        m_language = utils::singleton_core().compile_model(
-            language_model, device, lm_properties).create_infer_request();
-        m_language.get_tensor("attention_mask").set_shape({1, 0});
-        if (m_adapter_controller) {
-            // Initialize LoRA state before the first generation and reuse constructor-prepared tensors.
-            // Subsequent unchanged applies on this request can then skip state uploads.
-            m_adapter_controller->apply(m_language);
-        }
+        compile_language_model(language_model, device, lm_properties);
         finalize_initialization(language_model, kv_pos);
         if (m_vlm_config.model_type == VLMModelType::LFM3_OMNI &&
             std::all_of(LFM3_SPEECH_MODELS.begin(), LFM3_SPEECH_MODELS.end(), [&models_map](const char* name) {
@@ -343,6 +350,30 @@ private:
         }
     }
 public:
+    VLMPipelineImpl(const std::shared_ptr<ov::Model>& language_model,
+                    const VLMConfig& vlm_config,
+                    std::shared_ptr<InputsEmbedder> embedder,
+                    const GenerationConfig& generation_config,
+                    const std::string& device,
+                    const ov::AnyMap& properties)
+        : m_generation_config(generation_config),
+          m_vlm_config(vlm_config) {
+        m_inputs_embedder = std::move(embedder);
+        const auto kv_pos = utils::get_kv_axes_pos(language_model);
+        auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
+        auto lm_properties = utils::get_model_properties(*filtered_properties, "language_model", device);
+        update_adapters_from_properties(lm_properties, m_generation_config.adapters);
+        lm_properties.erase(AdaptersProperty::name());
+        if (m_generation_config.adapters) {
+            m_generation_config.adapters->set_tensor_name_prefix(
+                m_generation_config.adapters->get_tensor_name_prefix().value_or("base_model.model."));
+            set_foreign_tensor_name_prefix(*m_generation_config.adapters, m_inputs_embedder->get_lora_tensor_prefix());
+            m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
+        }
+        compile_language_model(language_model, device, lm_properties);
+        finalize_initialization(language_model, kv_pos);
+    }
+
     VLMPipelineImpl(
         const std::filesystem::path& models_dir,
         const std::string& device,
@@ -1040,6 +1071,7 @@ private:
         if (generation_config.eos_token_id == -1)
             generation_config.set_eos_token_id(m_generation_config.eos_token_id);
         generation_config.validate();
+        utils::assert_no_token_logprobs_for_text(generation_config);
         // Beam search selects tokens without the LogitProcessor, so it would sample suppressed ids
         OPENVINO_ASSERT(!generation_config.is_beam_search() || m_inputs_embedder->get_suppressed_token_ids().empty(),
                         "Beam search is not supported for this model because it has suppressed token ids");
@@ -1257,11 +1289,26 @@ auto build_vlm_pipeline(ResolvedModel& resolved,
     if (requires_sdpa(config_dir)) {
         backend_input.flags.set(AttentionBackendFlag::MODEL_REQUIRES_SDPA);
     }
-    const AttentionBackendSelection selection = select_attention_backend(
+    auto selection = select_attention_backend(
         resolved.genai_properties,
         resolved.device,
         resolved.plugin_properties,
         backend_input);
+
+    // Bidirectional image attention needs the complete image in one prefill, without prefix reuse.
+    if (utils::has_input(resolved.language_model, "token_type_ids")) {
+        auto& scheduler = selection.scheduler_config;
+        if (!resolved.genai_properties.scheduler_config) {
+            scheduler.enable_prefix_caching = false;
+            scheduler.dynamic_split_fuse = false;
+        }
+        OPENVINO_ASSERT(!scheduler.enable_prefix_caching,
+                        "Prefix caching is not supported for VLMs with bidirectional image attention; "
+                        "set scheduler_config.enable_prefix_caching to false");
+        OPENVINO_ASSERT(!scheduler.dynamic_split_fuse,
+                        "Chunked prefill is not supported for VLMs with bidirectional image attention; "
+                        "set scheduler_config.dynamic_split_fuse to false");
+    }
 
     switch (selection.type) {
     case AttentionBackendType::STATEFUL:
@@ -1300,11 +1347,25 @@ VLMPipeline::VLMPipeline(
 
     m_pimpl = build_vlm_pipeline(
         resolved,
-        models_dir,
+        resolved.config_dir,
         [&](const SchedulerConfig& sched) -> std::shared_ptr<VLMBackend> {
             return std::make_shared<VLMContinuousBatchingAdapter>(resolved, sched);
         },
         [&]() -> std::shared_ptr<VLMBackend> {
+            if (is_gguf_model(models_dir)) {
+                auto embedder = std::make_shared<InputsEmbedder>(
+                    *resolved.vlm_model_source,
+                    resolved.tokenizer,
+                    device,
+                    forward_adapters_to_submodels(resolved.submodel_properties, resolved.generation_config.adapters));
+                return std::make_shared<VLMPipelineImpl>(
+                    resolved.language_model,
+                    utils::from_config_json_if_exists<VLMConfig>(resolved.config_dir, "config.json"),
+                    std::move(embedder),
+                    resolved.generation_config,
+                    device,
+                    resolved.plugin_properties);
+            }
             return std::make_shared<VLMPipelineImpl>(resolved.language_model,
                                                      models_dir,
                                                      resolved.tokenizer,

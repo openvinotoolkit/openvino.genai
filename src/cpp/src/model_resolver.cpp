@@ -4,6 +4,9 @@
 #include "model_resolver.hpp"
 
 #include "continuous_batching/strategy_factory.hpp"
+#ifdef ENABLE_GGUF
+#    include "gguf_utils/gguf_multimodal.hpp"
+#endif
 #include "gguf_utils/gguf_tokenizer.hpp"
 #include "gguf_utils/gguf_utils.hpp"
 #include "les_predictor/les_predictor.hpp"
@@ -116,6 +119,30 @@ ResolvedModel ModelResolver::resolve_directory(
 
     ov::AnyMap working_props = user_properties;
     resolved.genai_properties = extract_genai_properties(working_props, device);
+    if (require_language_submodel && is_gguf_model(models_path)) {
+#ifdef ENABLE_GGUF
+        OPENVINO_ASSERT(device.find("NPU") == std::string::npos,
+                        "GGUF VLMPipeline is currently supported on CPU and GPU devices only");
+        OPENVINO_ASSERT(!resolved.genai_properties.draft, "draft_model is not supported for GGUF VLMPipeline");
+        auto models = read_gguf_multimodal(models_path, working_props);
+        resolved.generation_config = models.generation_config();
+        resolved.tokenizer = std::move(models.tokenizer);
+        resolved.model_input_type = ModelInputType::EMBEDDINGS;
+        // The source owns the projector models and their temporary configs. Fallback needs a fresh language graph.
+        resolved.vlm_model_source = std::move(models.source);
+        resolved.config_dir = resolved.vlm_model_source->get_config_dir();
+        resolved.set_cache_model_path = false;
+        resolved.reread_language_model = [source = resolved.vlm_model_source]() {
+            return source->read_model("language");
+        };
+        resolved.language_model = resolved.reread_language_model();
+        resolved.submodel_properties = working_props;
+        resolved.plugin_properties = std::move(working_props);
+        return resolved;
+#else
+        OPENVINO_THROW("GGUF support is disabled; rebuild GenAI with ENABLE_GGUF=ON");
+#endif
+    }
     if (validate_vlm_roles) {
         utils::validate_vlm_model_properties(working_props);
     }
