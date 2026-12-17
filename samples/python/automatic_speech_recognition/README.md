@@ -272,10 +272,10 @@ You can also use `recorder.py` to create a compatible recording or FFmpeg to con
 
 ## Streaming input audio
 
-[`asr_streaming.py`](asr_streaming.py) transcribes audio while it is being spoken with `ASRStreamingSession` (Qwen3-ASR). Audio comes from the microphone, or from a WAV file fed at real-time speed:
+[`asr_streaming.py`](asr_streaming.py) transcribes audio while it is being spoken with `ASRStreamingSession` (Qwen3-ASR). It feeds a WAV file to the session in 0.5 s blocks at real-time speed, as a live microphone would deliver it, and prints the text as it becomes stable:
 
 ```python
-session = openvino_genai.ASRStreamingSession(pipe, config)
+session = openvino_genai.ASRStreamingSession(pipe, generation_config=generation_config)
 for block in audio_blocks:
     session.push(block)                       # only buffers audio
     while (result := session.read()) is not None:  # runs inference once a full chunk is buffered
@@ -285,16 +285,24 @@ while (result := session.read()) is not None:  # remaining audio; the last resul
     print(result.new_committed_text)
 ```
 
+```sh
+python asr_streaming.py qwen3-asr-ov how_are_you_doing_today.wav
+```
+
+### Streaming benchmark
+
+[`asr_streaming_benchmark.py`](asr_streaming_benchmark.py) is a longer sample that exposes the streaming options and reports latency. Audio comes from the microphone, or from a WAV file fed at real-time speed.
+
 Stream from a WAV file:
 
 ```sh
-python asr_streaming.py qwen3-asr-ov --wav how_are_you_doing_today.wav
+python asr_streaming_benchmark.py qwen3-asr-ov --wav how_are_you_doing_today.wav
 ```
 
 Stream from a microphone for 10 seconds:
 
 ```sh
-python asr_streaming.py qwen3-asr-ov --duration 10
+python asr_streaming_benchmark.py qwen3-asr-ov --duration 10
 ```
 
 Streaming options, which set the matching `ASRStreamingConfig` fields:
@@ -316,7 +324,7 @@ Each result exposes:
 - `partial_text`: unstable tail that may change in the next result. Empty in the final result.
 - `is_final`: true for the last result after `end()`.
 
-The sample prints one timeline line per result: the newly committed text after `+`, and the unstable tail in `[ ]`. Then it compares latency with offline `generate()` over the same audio:
+The benchmark sample prints one timeline line per result: the newly committed text after `+`, and the unstable tail in `[ ]`. Then it compares latency with offline `generate()` over the same audio:
 
 ```text
 partial audio   0.0-  2.0 s | read    986 ms | latency    986 ms | +"" [Streaming transcription turns speech]

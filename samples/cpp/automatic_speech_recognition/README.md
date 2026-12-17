@@ -255,10 +255,10 @@ You can use FFmpeg to convert an existing recording.
 
 ## Streaming input audio
 
-[`asr_streaming.cpp`](asr_streaming.cpp) transcribes audio while it is being spoken with `ov::genai::ASRStreamingSession` (Qwen3-ASR). The WAV file is fed at real-time speed, as a live microphone would deliver it:
+[`asr_streaming.cpp`](asr_streaming.cpp) transcribes audio while it is being spoken with `ov::genai::ASRStreamingSession` (Qwen3-ASR). It feeds a WAV file to the session in 0.5 s blocks at real-time speed, as a live microphone would deliver it, and prints the text as it becomes stable:
 
 ```c++
-ov::genai::ASRStreamingSession session(pipeline, streaming_config);
+ov::genai::ASRStreamingSession session(pipeline, streaming_config, generation_config);
 for (const auto& piece : audio_pieces) {
     session.push(piece);                 // only buffers audio
     while (auto result = session.read())  // runs inference once a full chunk is buffered
@@ -270,15 +270,29 @@ while (auto result = session.read())      // remaining audio; the last result ha
 ```
 
 ```sh
-asr_streaming <MODEL_DIR> <WAV_FILE> [--device DEVICE] [--chunk-size-sec SEC] [--block-ms MS]
-              [--window-max-chunk-num N] [--window-rollback-chunk-num N] [--warmup-pass-num N]
-              [--context-rollback-token-num N] [--streaming-max-new-tokens N] [--attention-backend PA|SDPA]
+asr_streaming <MODEL_DIR> "<WAV_FILE_PATH>" <DEVICE>
 ```
 
 For example:
 
 ```sh
 asr_streaming qwen3-asr-ov how_are_you_doing_today.wav
+```
+
+### Streaming benchmark
+
+[`asr_streaming_benchmark.cpp`](asr_streaming_benchmark.cpp) is a longer sample that exposes the streaming options and reports latency:
+
+```sh
+asr_streaming_benchmark <MODEL_DIR> <WAV_FILE> [--device DEVICE] [--chunk-size-sec SEC] [--block-ms MS]
+                        [--window-max-chunk-num N] [--window-rollback-chunk-num N] [--warmup-pass-num N]
+                        [--context-rollback-token-num N] [--streaming-max-new-tokens N] [--attention-backend PA|SDPA]
+```
+
+For example:
+
+```sh
+asr_streaming_benchmark qwen3-asr-ov how_are_you_doing_today.wav
 ```
 
 Streaming options, which set the matching `ASRStreamingConfig` fields:
@@ -300,7 +314,7 @@ Each result exposes:
 - `partial_text`: unstable tail that may change in the next result. Empty in the final result.
 - `is_final`: true for the last result after `end()`.
 
-The sample prints one timeline line per result: the newly committed text after `+`, and the unstable tail in `[ ]`. Then it compares latency with offline `generate()` over the same audio:
+The benchmark sample prints one timeline line per result: the newly committed text after `+`, and the unstable tail in `[ ]`. Then it compares latency with offline `generate()` over the same audio:
 
 ```text
 partial audio   0.0-  2.0 s | read    986 ms | latency    986 ms | +"" [Streaming transcription turns speech]
