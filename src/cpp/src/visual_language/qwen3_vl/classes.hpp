@@ -44,7 +44,7 @@ public:
         
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override;
 
-    void start_chat(const std::string& system_message) override;
+    void start_chat() override;
 
     void finish_chat() override;
 

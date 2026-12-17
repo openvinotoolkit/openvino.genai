@@ -21,9 +21,9 @@ if(NOT TARGET gtest)
 endif()
 
 file(GLOB tests_src "*.cpp")
-if(NOT ENABLE_GGUF)
-    file(GLOB gguf_tests_src "test_gguf_*.cpp")
-    list(REMOVE_ITEM tests_src ${gguf_tests_src})
+if(ENABLE_GGUF)
+    file(GLOB gguf_tests_src "gguf/*.cpp")
+    list(APPEND tests_src ${gguf_tests_src})
 endif()
 
 set(TEST_TARGET_NAME "tests_continuous_batching")
@@ -36,6 +36,7 @@ add_subdirectory(custom_op)
 
 if(ENABLE_GGUF)
     target_compile_definitions(${TEST_TARGET_NAME} PRIVATE ENABLE_GGUF)
+    add_dependencies(${TEST_TARGET_NAME} openvino_custom_add_extension openvino_gguf_projector_test_extension)
 endif()
 
 target_link_libraries(${TEST_TARGET_NAME} PRIVATE $<TARGET_PROPERTY:openvino::genai,LINK_LIBRARIES> gtest_main gmock_main)

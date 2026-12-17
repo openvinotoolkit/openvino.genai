@@ -254,7 +254,7 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen3ASR::get_positi
     return {position_ids, 0};
 }
 
-void InputsEmbedderQwen3ASR::start_chat(const std::string& system_message) {
+void InputsEmbedderQwen3ASR::start_chat() {
     OPENVINO_THROW("Qwen3-ASR does not support chat mode");
 }
 

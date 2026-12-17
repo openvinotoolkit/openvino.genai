@@ -6,6 +6,7 @@
 
 import argparse
 from dataclasses import dataclass, field
+import importlib.metadata
 import logging
 import os
 import re
@@ -19,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 FAIL_TAIL_LINES = 10  # Lines of output to show on failure (full output goes to per-step log file)
 
-# Embedded task mapping: optimum-cli export task → (llm_bench --task, wwb --model-type)
+# Embedded task mapping: export task (optimum-cli names, genai-cli takes the same) → (llm_bench --task, wwb --model-type)
 # wwb_type=None means WWB step is skipped for that task.
 TASK_MAPPING = {
     "text-generation-with-past": ("text_gen", "text"),
@@ -44,10 +45,33 @@ def _is_huggingface_model_id(model_id: str) -> bool:
     return HF_MODEL_ID_PATTERN.match(model_id) is not None
 
 
+def _contains_openvino_ir(directory: Path) -> bool:
+    """Whether a local directory holds exported OpenVINO IRs rather than a PyTorch checkpoint."""
+    return any(directory.rglob("openvino*.xml"))
+
+
+def _installed_version(distribution: str) -> str | None:
+    try:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _native_genai_cli_exporter(model: str) -> tuple[str, str] | None:
+    """``(model_type, transformers version)`` when genai-cli converts ``model`` with a native exporter, else None.
+    genai-cli exports every other model through optimum-intel."""
+    from openvino_genai._cli.main import native_exporter_for_model
+
+    model_type, exporter = native_exporter_for_model(model)
+    return None if exporter is None else (model_type, exporter.TRANSFORMERS_VERSION)
+
+
 def log_header(args: argparse.Namespace, bench_task: str, wwb_task: str, work_dir: str, log_file: str) -> None:
     logger.info("GenAI Model Checker")
     logger.info("  model_id:    %s", args.model_id)
     logger.info("  task:        %s", args.task)
+    logger.info("  exporter:    %s", args.exporter)
+    logger.info("  hf_model:    %s", args.hf_model)
     logger.info("  device:      %s", args.device)
     logger.info("  bench_task:  %s", bench_task)
     logger.info("  wwb_type:    %s", wwb_task)
@@ -56,13 +80,7 @@ def log_header(args: argparse.Namespace, bench_task: str, wwb_task: str, work_di
     logger.info("Python: %s", sys.version)
     logger.info("Executable: %s", sys.executable)
     for pkg in ["openvino", "openvino_genai", "openvino_tokenizers", "optimum-intel", "transformers", "diffusers"]:
-        version = subprocess.run(
-            [sys.executable, "-c", f"import importlib.metadata; print(importlib.metadata.version('{pkg}'))"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        logger.info("  %-25s %s", pkg, version.stdout.strip() if version.returncode == 0 else "NOT INSTALLED")
+        logger.info("  %-25s %s", pkg, _installed_version(pkg) or "NOT INSTALLED")
 
 
 @dataclass
@@ -161,8 +179,35 @@ class ToolWrapper:
         return self._post_run_hook(result)
 
 
+def _export_options(task: str, trust_remote_code: bool) -> list[str]:
+    options = ["--task", task, "--weight-format", "fp32"]
+    return [*options, "--trust-remote-code"] if trust_remote_code else options
+
+
+class GenAICliExportTool(ToolWrapper):
+    """genai-cli takes the options of optimum-cli. It converts the models it has a native exporter for itself, with the
+    transformers version that exporter pins, and every other model through optimum-intel."""
+
+    NAME = "genai_cli_export"
+
+    def __init__(self, model_id: str, task: str, model_dir: Path, work_dir: Path, trust_remote_code: bool = False):
+        cmd = [
+            sys.executable,
+            "-m",
+            "openvino_genai._cli",
+            "export",
+            "-m",
+            model_id,
+            str(model_dir),
+            *_export_options(task, trust_remote_code),
+        ]
+        super().__init__(name=self.NAME, commands_list=cmd, work_dir=work_dir)
+
+
 class OptimumExportTool(ToolWrapper):
-    def __init__(self, model_id: str, task: str, model_dir: Path, work_dir: Path):
+    NAME = "optimum_export"
+
+    def __init__(self, model_id: str, task: str, model_dir: Path, work_dir: Path, trust_remote_code: bool = False):
         cmd = [
             "optimum-cli",
             "export",
@@ -170,12 +215,12 @@ class OptimumExportTool(ToolWrapper):
             "-m",
             model_id,
             str(model_dir),
-            "--task",
-            task,
-            "--weight-format",
-            "fp32",
+            *_export_options(task, trust_remote_code),
         ]
-        super().__init__(name="optimum_export", commands_list=cmd, work_dir=work_dir)
+        super().__init__(name=self.NAME, commands_list=cmd, work_dir=work_dir)
+
+
+EXPORT_TOOLS = {"genai-cli": GenAICliExportTool, "optimum-cli": OptimumExportTool}
 
 
 class GenAILlmBenchTool(ToolWrapper):
@@ -441,12 +486,14 @@ def _get_arguments() -> argparse.Namespace:
         description=(
             "End-to-end validation of a HuggingFace model with OpenVINO GenAI.\n\n"
             "Steps:\n"
-            "  1. Export model to OpenVINO IR via optimum-cli.\n"
-            "  2. Inference test via llm_bench (1 iteration).\n"
+            "  1. Export model to OpenVINO IR via genai-cli (default) or optimum-cli (--exporter).\n"
+            "  2. Inference test via llm_bench (1 iteration), with GenAI and Optimum backends.\n"
             f"  3. Accuracy check via who-what-benchmark (similarity threshold: {WWB_SIMILARITY_THRESHOLD}):\n"
             "       a. Generate ground truth with HuggingFace backend.\n"
             "       b. Evaluate with Optimum backend.\n"
-            "       c. Evaluate with GenAI backend."
+            "       c. Evaluate with GenAI backend.\n\n"
+            "genai-cli converts a model with its native exporter when the model type has one, and through optimum-intel\n"
+            "otherwise. The Optimum backend steps are skipped for a native export: optimum-intel cannot load those IRs."
         ),
         epilog=(
             "Examples:\n"
@@ -459,6 +506,20 @@ def _get_arguments() -> argparse.Namespace:
             "      --model-id /path/to/model_ir \\\n"
             "      --task text-generation-with-past\n\n"
             "  # Local paths shaped like org/model must be passed as ./org/model or absolute paths.\n\n"
+            "  # Export a local PyTorch checkpoint (a directory without OpenVINO IRs):\n"
+            "  python check_model.py \\\n"
+            "      --model-id /path/to/checkpoint \\\n"
+            "      --task text-generation-with-past\n\n"
+            "  # Validate an existing IR directory against the checkpoint it was exported from:\n"
+            "  python check_model.py \\\n"
+            "      --model-id /path/to/model_ir \\\n"
+            "      --hf-model /path/to/checkpoint \\\n"
+            "      --task text-generation-with-past\n\n"
+            "  # Export with optimum-cli instead of genai-cli:\n"
+            "  python check_model.py \\\n"
+            "      --model-id tencent/HY-MT1.5-1.8B \\\n"
+            "      --task text-generation-with-past \\\n"
+            "      --exporter optimum-cli\n\n"
             "  # Reuse existing IR, skip accuracy check:\n"
             "  python check_model.py \\\n"
             "      --model-id tencent/HY-MT1.5-1.8B \\\n"
@@ -476,15 +537,36 @@ def _get_arguments() -> argparse.Namespace:
         "--model-id",
         type=model_id_validator,
         required=True,
-        help="HuggingFace model identifier (e.g. tencent/HY-MT1.5-1.8B) or path to existing OpenVINO IR directory",
+        help=(
+            "HuggingFace model identifier (e.g. tencent/HY-MT1.5-1.8B), path to existing OpenVINO IR directory, "
+            "or path to a local checkpoint directory (no OpenVINO IRs inside), which is exported"
+        ),
     )
     parser.add_argument(
         "--task",
         required=True,
         choices=sorted(TASK_MAPPING.keys()),
-        help="optimum-cli export task (e.g. text-generation-with-past)",
+        help="export task, as named by optimum-cli (e.g. text-generation-with-past)",
     )
 
+    parser.add_argument(
+        "--exporter",
+        choices=list(EXPORT_TOOLS),
+        default="genai-cli",
+        help="Tool that exports the model. genai-cli uses optimum-intel for models without a native exporter.",
+    )
+    parser.add_argument(
+        "--hf-model",
+        help=(
+            "HuggingFace model identifier or local checkpoint for the WWB ground truth. Default: --model-id. "
+            "Needed when --model-id is an OpenVINO IR directory without the PyTorch weights."
+        ),
+    )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Pass --trust-remote-code to the export (models whose code is in the checkpoint repository)",
+    )
     parser.add_argument("--work-dir", default="/tmp/genai-model-check", help="Working directory for outputs")
     parser.add_argument("--device", default="CPU", help="Inference device")
     parser.add_argument(
@@ -503,6 +585,8 @@ def _get_arguments() -> argparse.Namespace:
 
 def main():
     args = _get_arguments()
+    if args.hf_model is None:
+        args.hf_model = args.model_id
 
     bench_task, wwb_task = TASK_MAPPING[args.task]
 
@@ -512,23 +596,50 @@ def main():
     log_file = work_dir / "check_model.log"
     _setup_logging(log_file)
 
-    # Detect local model path: auto-skip export and use it as model_dir
+    # Detect local model path: a directory with OpenVINO IRs is used as model_dir and export is skipped, any other
+    # directory is a checkpoint to export.
     model_path = Path(args.model_id)
-    if model_path.is_dir() and not _is_huggingface_model_id(args.model_id):
+    if model_path.is_dir() and not _is_huggingface_model_id(args.model_id) and _contains_openvino_ir(model_path):
         model_dir = model_path.resolve()
         args.skip_export = True
         logger.info("Local model path detected: %s. Skipping export.", model_dir)
+        if args.hf_model == args.model_id and not (args.skip_wwb or args.skip_wwb_ground_truth or wwb_task is None):
+            logger.warning(
+                "WWB ground truth is generated from the IR directory itself. Pass --hf-model <checkpoint> when the "
+                "directory does not contain the PyTorch weights."
+            )
     else:
         model_dir = work_dir / "model_ir"
 
     log_header(args, bench_task, wwb_task, work_dir, log_file)
 
+    # The Optimum backend cannot load the IRs of a native genai-cli exporter, and those IRs are exported with the
+    # transformers version the exporter pins.
+    native_exporter = _native_genai_cli_exporter(args.hf_model) if args.exporter == "genai-cli" else None
+    if native_exporter is not None:
+        model_type, transformers_version = native_exporter
+        logger.info(
+            "genai-cli converts `%s` natively with transformers %s. Skipping the Optimum backend steps.",
+            model_type,
+            transformers_version,
+        )
+        installed_transformers = _installed_version("transformers")
+        if installed_transformers != transformers_version:
+            logger.warning(
+                "The HF ground truth runs with the installed transformers %s, not %s. Use an environment with "
+                "transformers %s if the HF reference differs.",
+                installed_transformers,
+                transformers_version,
+                transformers_version,
+            )
+
     # Step 1: Export
     if args.skip_export:
         logger.info("Skipping model export. Reusing existing IR: %s", model_dir)
     else:
-        optimum_export_work_dir = work_dir / "optimum_export"
-        result = OptimumExportTool(args.model_id, args.task, model_dir, optimum_export_work_dir).run()
+        export_tool = EXPORT_TOOLS[args.exporter]
+        export_work_dir = work_dir / export_tool.NAME
+        result = export_tool(args.model_id, args.task, model_dir, export_work_dir, args.trust_remote_code).run()
         result.raise_if_failed()
 
     tools_results = ToolResultCollector()
@@ -541,8 +652,9 @@ def main():
         genai_llm_bench_result = GenAILlmBenchTool(model_dir, bench_task, args.device, llm_bench_work_dir).run()
         tools_results.add_result(genai_llm_bench_result)
 
-        optimum_llm_bench_result = OptimumLlmBenchTool(model_dir, bench_task, args.device, llm_bench_work_dir).run()
-        tools_results.add_result(optimum_llm_bench_result)
+        if native_exporter is None:
+            optimum_llm_bench_result = OptimumLlmBenchTool(model_dir, bench_task, args.device, llm_bench_work_dir).run()
+            tools_results.add_result(optimum_llm_bench_result)
 
     # Step 3: WWB accuracy
     if args.skip_wwb or wwb_task is None:
@@ -556,14 +668,15 @@ def main():
             _log_csv_listing("[wwb_hf_ground_truth]", wwb_work_dir)
         else:
             hf_gt_result = HFWWBGroundTruthTool(
-                args.model_id, wwb_task, wwb_work_dir, args.num_samples, args.device
+                args.hf_model, wwb_task, wwb_work_dir, args.num_samples, args.device
             ).run()
             tools_results.add_result(hf_gt_result)
 
-        optimum_result = OptimumWWBTargetEvaluationTool(
-            model_dir, wwb_task, wwb_work_dir, args.num_samples, args.device
-        ).run()
-        tools_results.add_result(optimum_result)
+        if native_exporter is None:
+            optimum_result = OptimumWWBTargetEvaluationTool(
+                model_dir, wwb_task, wwb_work_dir, args.num_samples, args.device
+            ).run()
+            tools_results.add_result(optimum_result)
 
         genai_result = GenAIWWBTargetEvaluationTool(
             model_dir, wwb_task, wwb_work_dir, args.num_samples, args.device

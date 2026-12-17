@@ -82,6 +82,8 @@ ASRPipeline::ASRPipeline(const std::filesystem::path& models_path,
                     "'forced_aligner' is only supported for Qwen3-ASR models.");
     OPENVINO_ASSERT(!properties.count(ov::genai::chunk_length_s.name()) || model_type == ASRModelType::sense_voice,
                     "'chunk_length_s' is only supported for SenseVoiceSmall models.");
+    OPENVINO_ASSERT(!properties.count(ov::genai::mask_padding.name()) || model_type == ASRModelType::sense_voice,
+                    "'mask_padding' is only supported for SenseVoiceSmall models.");
 
     // Split export: audio encoder, text embeddings and language model.
     if (model_type == ASRModelType::qwen3_asr && is_qwen3_asr_split_export(models_path)) {
