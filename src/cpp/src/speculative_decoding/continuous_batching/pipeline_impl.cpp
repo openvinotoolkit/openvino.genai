@@ -59,9 +59,11 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
 
 void
 ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::finish_request(SequenceGroup::Ptr request) {
+    // The draft model's cached blocks follow the retention of the main request (GenerationConfig::cache_retention).
+    const std::optional<CacheRetentionConfig> retention = request->get_cache_retention_on_finish();
     for (const auto& sequence: request->get_sequences()) {
         if (m_scheduler->has_block_table(sequence->get_id())) {
-            m_scheduler->free_sequence(sequence->get_id());
+            m_scheduler->free_sequence(sequence->get_id(), retention);
         }
     }
     m_sampler->clear_request_info(request->get_request_id());

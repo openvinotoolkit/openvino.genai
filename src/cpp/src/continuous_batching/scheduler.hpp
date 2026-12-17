@@ -492,8 +492,16 @@ public:
         return m_cache_orchestrator->has_block_table(seq_id);
     }
 
-    void free_sequence(uint64_t seq_id) {
-        m_cache_orchestrator->free_sequence(seq_id);
+    size_t update_retention(const CacheRetentionConfig& retention) {
+        return m_cache_orchestrator->update_retention(retention);
+    }
+
+    size_t release_retention(const std::string& scope) {
+        return m_cache_orchestrator->release_retention(scope);
+    }
+
+    void free_sequence(uint64_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
+        m_cache_orchestrator->free_sequence(seq_id, retention);
     }
 
     void fork_sequence(uint64_t parent_id, uint64_t child_id) {

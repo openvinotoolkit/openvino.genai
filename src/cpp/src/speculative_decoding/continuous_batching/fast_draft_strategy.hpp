@@ -246,6 +246,19 @@ public:
 
     void step() override;
 
+    // The draft model's blocks carry the same holds as the main model's (finish_request).
+    PrefixCacheUpdateResult update_cache_retention(const CacheRetentionConfig& retention) override {
+        std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
+        m_draft_pipeline->update_cache_retention(retention);
+        return m_main_pipeline->update_cache_retention(retention);
+    }
+
+    PrefixCacheUpdateResult release_cache_retention(const std::string& scope) override {
+        std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
+        m_draft_pipeline->release_cache_retention(scope);
+        return m_main_pipeline->release_cache_retention(scope);
+    }
+
     std::vector<EncodedGenerationResult>
     generate(const std::vector<ov::Tensor>& input_ids,
              const std::vector<GenerationConfig>& sampling_params,

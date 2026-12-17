@@ -4,8 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <limits>
 #include <numeric>
+#include <thread>
 
 #include "continuous_batching/scheduler.hpp"
 #include "openvino/genai/generation_config.hpp"
@@ -64,6 +66,24 @@ ov::genai::SequenceGroup::Ptr compute_prompt(ov::genai::BlockManager& block_mana
     block_manager.append_slots(group);
     group->finish_iteration();
     return group;
+}
+
+/// Restores what the prefix cache holds for @p tokens, then computes the rest of the prompt like compute_prompt().
+ov::genai::SequenceGroup::Ptr compute_prompt_after_restore(ov::genai::BlockManager& block_manager,
+                                                           const std::vector<int64_t>& tokens,
+                                                           uint64_t request_id) {
+    auto group = create_sequence_group(tokens, request_id);
+    block_manager.restore_cached_blocks(group);
+    group->schedule_tokens(tokens.size() - group->get_num_processed_tokens());
+    block_manager.append_slots(group);
+    group->finish_iteration();
+    return group;
+}
+
+std::vector<int64_t> token_range(int64_t start, size_t count) {
+    std::vector<int64_t> tokens(count);
+    std::iota(tokens.begin(), tokens.end(), start);
+    return tokens;
 }
 
 uint64_t get_sequence_id(const ov::genai::SequenceGroup::Ptr& group) {
@@ -2001,4 +2021,165 @@ TEST(TestBlockManager, PrefixCacheRestoredPrefixCountsAsReleasedWhenItsRequestFi
     EXPECT_EQ(get_restorable_tokens(block_manager, prompt_b, 5), 4);
 
     block_manager.free_sequence(get_sequence_id(request_c));
+}
+
+TEST(TestBlockManager, PrefixCacheRetentionPriorityOrdersEvictionBeforeReleaseOrder) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/4, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto request_a = compute_prompt(block_manager, token_range(0, 8), 0);
+    const auto request_b = compute_prompt(block_manager, token_range(100, 8), 1);
+    // A is released first but holds a higher retention priority.
+    block_manager.free_sequence(get_sequence_id(request_a), ov::genai::CacheRetentionConfig{5});
+    block_manager.free_sequence(get_sequence_id(request_b), ov::genai::CacheRetentionConfig{});
+
+    const auto request_c = compute_prompt(block_manager, token_range(200, 8), 2);
+
+    EXPECT_EQ(get_restorable_tokens(block_manager, token_range(0, 8), 3), 8);
+    EXPECT_EQ(get_restorable_tokens(block_manager, token_range(100, 8), 4), 0);
+    block_manager.free_sequence(get_sequence_id(request_c));
+}
+
+TEST(TestBlockManager, PrefixCacheNegativeRetentionIsEvictedBeforeUnhintedBlocks) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/4, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto request_a = compute_prompt(block_manager, token_range(0, 8), 0);
+    const auto request_b = compute_prompt(block_manager, token_range(100, 8), 1);
+    block_manager.free_sequence(get_sequence_id(request_a), ov::genai::CacheRetentionConfig{});
+    block_manager.free_sequence(get_sequence_id(request_b), ov::genai::CacheRetentionConfig{-1});
+
+    const auto request_c = compute_prompt(block_manager, token_range(200, 4), 2);
+
+    EXPECT_EQ(get_restorable_tokens(block_manager, token_range(0, 8), 3), 8);
+    EXPECT_EQ(get_restorable_tokens(block_manager, token_range(100, 8), 4), 4);
+    block_manager.free_sequence(get_sequence_id(request_c));
+}
+
+TEST(TestBlockManager, PrefixCacheExpiredRetentionFallsBackToReleaseOrder) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/4, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto request_a = compute_prompt(block_manager, token_range(0, 8), 0);
+    const auto request_b = compute_prompt(block_manager, token_range(100, 8), 1);
+    block_manager.free_sequence(get_sequence_id(request_a),
+                                ov::genai::CacheRetentionConfig{5, std::chrono::milliseconds(1)});
+    block_manager.free_sequence(get_sequence_id(request_b), ov::genai::CacheRetentionConfig{});
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    const auto request_c = compute_prompt(block_manager, token_range(200, 4), 2);
+
+    EXPECT_EQ(get_restorable_tokens(block_manager, token_range(0, 8), 3), 4);
+    EXPECT_EQ(get_restorable_tokens(block_manager, token_range(100, 8), 4), 8);
+    block_manager.free_sequence(get_sequence_id(request_c));
+}
+
+TEST(TestBlockManager, PrefixCacheSharedBlockKeepsHighestRetention) {
+    const std::vector<int64_t> a_tokens = token_range(0, 8);
+    std::vector<int64_t> b_tokens = token_range(0, 4);
+    const std::vector<int64_t> b_suffix = token_range(100, 4);
+    b_tokens.insert(b_tokens.end(), b_suffix.begin(), b_suffix.end());
+
+    // A and B share their first block. B finishes without a hint, then A finishes with an "evict first" hint.
+    const auto restorable_after_pressure = [&](size_t pressure_tokens) {
+        ov::genai::BlockManager block_manager(/*num_blocks=*/3, /*enable_prefix_caching=*/true, /*block_size=*/4);
+        const auto request_a = compute_prompt_after_restore(block_manager, a_tokens, 0);
+        const auto request_b = compute_prompt_after_restore(block_manager, b_tokens, 1);
+        block_manager.free_sequence(get_sequence_id(request_b), ov::genai::CacheRetentionConfig{});
+        block_manager.free_sequence(get_sequence_id(request_a), ov::genai::CacheRetentionConfig{-1});
+        const auto pressure = compute_prompt(block_manager, token_range(200, pressure_tokens), 2);
+        const auto restorable = std::make_pair(get_restorable_tokens(block_manager, a_tokens, 3),
+                                               get_restorable_tokens(block_manager, b_tokens, 4));
+        block_manager.free_sequence(get_sequence_id(pressure));
+        return restorable;
+    };
+
+    // A's private block goes first although A was released last.
+    EXPECT_EQ(restorable_after_pressure(4), std::make_pair(size_t{4}, size_t{8}));
+    // Then B's private block: the shared block keeps B's priority 0, not A's -1.
+    EXPECT_EQ(restorable_after_pressure(8), std::make_pair(size_t{4}, size_t{4}));
+}
+
+TEST(TestBlockManager, BlockRetentionKeepsHighestUnexpiredHold) {
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::steady_clock::now();
+    ov::genai::BlockRetention retention;
+    EXPECT_EQ(retention.get_priority(now), 0);
+
+    retention.add("", -1, std::nullopt, now);
+    EXPECT_EQ(retention.get_priority(now), -1);
+    retention.add("", 5, now + 10s, now);
+    retention.add("", 3, std::nullopt, now);
+    EXPECT_EQ(retention.get_priority(now), 5);
+    EXPECT_EQ(retention.get_priority(now + 11s), 3);
+
+    // A lower hold that expires earlier than a higher one changes nothing.
+    retention.add("", 4, now + 5s, now);
+    EXPECT_EQ(retention.get_priority(now + 11s), 3);
+
+    ov::genai::CacheBlock block(0);
+    block.set_hash(1);
+    block.get_retention().add("", 7, std::nullopt, now);
+    block.set_hash(1);
+    EXPECT_EQ(block.get_retention().get_priority(now), 7);
+    block.set_hash(2);
+    EXPECT_EQ(block.get_retention().get_priority(now), 0);
+}
+
+TEST(TestBlockManager, BlockRetentionKeepsOneHoldPerScope) {
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::steady_clock::now();
+    ov::genai::BlockRetention retention;
+
+    retention.add("main", 30, now + 10s, now);
+    retention.add("agent", 20, now + 10s, now);
+    EXPECT_EQ(retention.get_priority(now), 30);
+
+    // A later hold of a scope replaces that scope's hold, also with a lower priority.
+    retention.add("main", 10, now + 10s, now);
+    EXPECT_EQ(retention.get_priority(now), 20);
+
+    retention.remove("agent");
+    EXPECT_FALSE(retention.has_hold("agent", now));
+    EXPECT_EQ(retention.get_priority(now), 10);
+    EXPECT_FALSE(retention.has_hold("main", now + 11s));
+}
+
+TEST(TestBlockManager, PrefixCacheRetentionUpdateAndReleaseChangeOnlyTheirScope) {
+    const std::vector<int64_t> a_tokens = token_range(0, 8);
+    std::vector<int64_t> b_tokens = token_range(0, 4);
+    const std::vector<int64_t> b_suffix = token_range(100, 4);
+    b_tokens.insert(b_tokens.end(), b_suffix.begin(), b_suffix.end());
+
+    // A and B share their first block; both finish with the same scoped priority, B first.
+    ov::genai::BlockManager block_manager(/*num_blocks=*/3, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto request_a = compute_prompt_after_restore(block_manager, a_tokens, 0);
+    const auto request_b = compute_prompt_after_restore(block_manager, b_tokens, 1);
+    block_manager.free_sequence(get_sequence_id(request_b), ov::genai::CacheRetentionConfig{10, std::nullopt, "b"});
+    block_manager.free_sequence(get_sequence_id(request_a), ov::genai::CacheRetentionConfig{10, std::nullopt, "a"});
+
+    // B's shared and private blocks.
+    EXPECT_EQ(block_manager.update_retention(ov::genai::CacheRetentionConfig{20, std::nullopt, "b"}), 2);
+    // A's shared and private blocks.
+    EXPECT_EQ(block_manager.release_retention("a"), 2);
+    EXPECT_EQ(block_manager.release_retention("a"), 0);
+    EXPECT_EQ(block_manager.release_retention("unknown"), 0);
+
+    // A's private block lost its only hold, so it goes first; the shared block keeps B's hold.
+    const auto pressure = compute_prompt(block_manager, token_range(200, 4), 2);
+    EXPECT_EQ(get_restorable_tokens(block_manager, a_tokens, 3), 4);
+    EXPECT_EQ(get_restorable_tokens(block_manager, b_tokens, 4), 8);
+    block_manager.free_sequence(get_sequence_id(pressure));
+}
+
+TEST(TestBlockManager, PrefixCacheLaterRequestWithoutHintLiftsNegativeRetention) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/4, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto request_a = compute_prompt(block_manager, token_range(0, 8), 0);
+    block_manager.free_sequence(get_sequence_id(request_a), ov::genai::CacheRetentionConfig{-1});
+    const auto request_c = compute_prompt(block_manager, token_range(100, 8), 1);
+    block_manager.free_sequence(get_sequence_id(request_c), ov::genai::CacheRetentionConfig{});
+    // B uses A's blocks again and finishes without a hint, as the pipeline applies it.
+    const auto request_b = compute_prompt_after_restore(block_manager, token_range(0, 8), 2);
+    block_manager.free_sequence(get_sequence_id(request_b), ov::genai::CacheRetentionConfig{});
+
+    const auto pressure = compute_prompt(block_manager, token_range(200, 8), 3);
+
+    // A's blocks have B's priority-0 hold and the newest release, so C's older blocks go first.
+    EXPECT_EQ(get_restorable_tokens(block_manager, token_range(0, 8), 4), 8);
+    EXPECT_EQ(get_restorable_tokens(block_manager, token_range(100, 8), 5), 0);
+    block_manager.free_sequence(get_sequence_id(pressure));
 }

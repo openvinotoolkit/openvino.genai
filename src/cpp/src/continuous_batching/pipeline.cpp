@@ -561,6 +561,21 @@ PipelineMetrics ContinuousBatchingPipeline::get_metrics() const{
     return m_impl->get_metrics();
 }
 
+PrefixCache ContinuousBatchingPipeline::get_prefix_cache() {
+    return PrefixCache(m_impl);
+}
+
+PrefixCache::PrefixCache(std::shared_ptr<ContinuousBatchingPipeline::IContinuousBatchingPipeline> impl)
+    : m_impl(std::move(impl)) {}
+
+PrefixCacheUpdateResult PrefixCache::update_retention(const CacheRetentionConfig& retention) {
+    return m_impl->update_cache_retention(retention);
+}
+
+PrefixCacheUpdateResult PrefixCache::release_retention(const std::string& scope) {
+    return m_impl->release_cache_retention(scope);
+}
+
 GenerationHandle ContinuousBatchingPipeline::add_request(uint64_t request_id, const std::string& prompt, const ov::genai::GenerationConfig& sampling_params) {
     assert_supported_add_request_lora_modes(m_impl->get_pipeline_adapters(), sampling_params);
     return m_impl->add_request(request_id, prompt, sampling_params);

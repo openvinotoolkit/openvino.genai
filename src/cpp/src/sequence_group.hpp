@@ -1125,6 +1125,15 @@ public:
         return m_generation_stream->get_status() == GenerationStatus::CANCEL;
     }
 
+    /// @return The retention hold the request adds to its prefix-cache blocks when it finishes
+    /// (GenerationConfig::cache_retention): its hint, or priority 0 without one. A cancelled request adds none.
+    std::optional<CacheRetentionConfig> get_cache_retention_on_finish() const {
+        if (handle_cancelled()) {
+            return std::nullopt;
+        }
+        return m_sampling_params.cache_retention.value_or(CacheRetentionConfig{});
+    }
+
     void push_empty_outputs() {
         m_generation_stream->push({});
     }

@@ -27,6 +27,7 @@ from openvino_genai import (
     StreamingStatus,
     ChatHistory,
     Tokenizer,
+    CacheRetentionConfig,
 )
 
 from test_sampling import RandomSamplingTestStruct, get_current_platform_ref_texts
@@ -1045,6 +1046,72 @@ def test_share_in_flight_prefix_is_rejected_with_candidate_decoding(
     properties = {"prompt_lookup": True} if backend == "prompt_lookup" else {"draft_model": draft_model(models_path)}
     with pytest.raises(RuntimeError, match="share_in_flight_prefix is not supported"):
         ContinuousBatchingPipeline(models_path, scheduler_config, "CPU", properties)
+
+
+def _resume_hit_tokens_after_cache_pressure(
+    models_path: Path, retention: CacheRetentionConfig | None, after_agent_finished=None
+) -> int:
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.max_num_batched_tokens = 256
+    # 20 blocks of 32 tokens: two finished 256-token contexts (8 blocks each) plus a 320-token request don't fit.
+    scheduler_config.num_kv_blocks = 20
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    config = GenerationConfig(max_new_tokens=1, ignore_eos=True, do_sample=False)
+    hinted_config = GenerationConfig(max_new_tokens=1, ignore_eos=True, do_sample=False)
+    hinted_config.cache_retention = retention
+
+    def prompt(first_token: int, length: int) -> ov.Tensor:
+        return ov.Tensor(np.array([list(range(first_token, first_token + length))], dtype=np.int64))
+
+    # The agent's context finishes first, so without a hint the cache overwrites it before the later context.
+    pipe.generate([prompt(1000, 256)], [hinted_config])
+    if after_agent_finished:
+        after_agent_finished(pipe.get_prefix_cache())
+    pipe.generate([prompt(2000, 256)], [config])
+    pipe.generate([prompt(3000, 320)], [config])
+    resumed = pipe.generate([prompt(1000, 257)], [config])
+    return resumed[0].perf_metrics.get_num_prefix_cache_hit_tokens()
+
+
+def test_cache_retention_keeps_context_under_memory_pressure(model_facebook_opt_125m: OVConvertedModelSchema):
+    models_path = model_facebook_opt_125m.models_path
+    unhinted = _resume_hit_tokens_after_cache_pressure(models_path, None)
+    retained = _resume_hit_tokens_after_cache_pressure(models_path, CacheRetentionConfig(priority=10))
+    # Without a hint, eviction removes the end of the older context and keeps its start.
+    assert 0 < unhinted < 256
+    assert retained == 256
+
+
+def test_prefix_cache_retention_update_and_release(model_facebook_opt_125m: OVConvertedModelSchema):
+    models_path = model_facebook_opt_125m.models_path
+    results = {}
+
+    def release(prefix_cache):
+        results["released"] = prefix_cache.release_retention("agent").num_blocks
+
+    def raise_priority(prefix_cache):
+        results["updated"] = prefix_cache.update_retention(CacheRetentionConfig(priority=20, scope="agent")).num_blocks
+
+    unhinted = _resume_hit_tokens_after_cache_pressure(models_path, None)
+    # Released: the context is evicted like one without a hint.
+    released = _resume_hit_tokens_after_cache_pressure(
+        models_path, CacheRetentionConfig(priority=-1, scope="agent"), release
+    )
+    # Raised from "evict first" to "keep": the whole context survives.
+    updated = _resume_hit_tokens_after_cache_pressure(
+        models_path, CacheRetentionConfig(priority=-1, scope="agent"), raise_priority
+    )
+    assert released == unhinted
+    assert updated == 256
+    # The 256-token context fills 8 blocks of 32 tokens.
+    assert results == {"released": 8, "updated": 8}
+
+
+def test_prefix_cache_requires_prefix_caching(model_facebook_opt_125m: OVConvertedModelSchema):
+    pipe = ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, SchedulerConfig(), "CPU")
+    with pytest.raises(RuntimeError, match="enable_prefix_caching"):
+        pipe.get_prefix_cache().release_retention("agent")
 
 
 speculative_cases = [

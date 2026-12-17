@@ -146,6 +146,7 @@ void GenerationConfig::update_generation_config(const ov::AnyMap& properties) {
     read_anymap_param(properties, "logprobs", logprobs);
     read_anymap_param(properties, "num_return_sequences", num_return_sequences);
     read_anymap_param(properties, "adapters", adapters);
+    read_anymap_param(properties, "cache_retention", cache_retention);
     read_anymap_param(properties, "apply_chat_template", apply_chat_template);
     read_anymap_param(properties, "return_omni_outputs", return_omni_outputs);
     read_anymap_param(properties, "stream_text2speech", stream_text2speech);
@@ -446,6 +447,16 @@ void GenerationConfig::validate() const {
         OPENVINO_ASSERT(!is_beam_search(), "reasoning_config is not supported by beam search");
         OPENVINO_ASSERT(!is_tree_search(), "reasoning_config is not supported by tree search (EAGLE)");
         OPENVINO_ASSERT(!is_assisting_generation(), "reasoning_config is not supported by assistant generation");
+    }
+
+    if (cache_retention.has_value()) {
+        cache_retention->validate();
+    }
+}
+
+void CacheRetentionConfig::validate() const {
+    if (ttl.has_value()) {
+        OPENVINO_ASSERT(ttl->count() > 0, "cache_retention.ttl must be positive when set, got ", ttl->count(), " ms");
     }
 }
 

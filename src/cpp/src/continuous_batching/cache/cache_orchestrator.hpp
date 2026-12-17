@@ -380,14 +380,42 @@ public:
         return false;
     }
 
-    void free_sequence(uint64_t seq_id) {
+    /// Frees the sequence's blocks in every cache type. @p retention is the hold a finished request adds to its blocks
+    /// in the prefix cache (GenerationConfig::cache_retention); nothing for preempted or dropped sequences.
+    /// Replaces the hold of retention.scope in every cache type (PrefixCache::update_retention).
+    /// @return Number of KV blocks updated.
+    size_t update_retention(const CacheRetentionConfig& retention) {
+        size_t num_kv_blocks = 0;
+        for (auto& [type, block_mgr] : m_block_managers) {
+            if (block_mgr->is_prefix_caching_enabled()) {
+                const size_t num_blocks = block_mgr->update_retention(retention);
+                num_kv_blocks += type == CacheType::KV_CACHE ? num_blocks : 0;
+            }
+        }
+        return num_kv_blocks;
+    }
+
+    /// Removes the holds of @p scope in every cache type (PrefixCache::release_retention).
+    /// @return Number of KV blocks that had a hold of the scope.
+    size_t release_retention(const std::string& scope) {
+        size_t num_kv_blocks = 0;
+        for (auto& [type, block_mgr] : m_block_managers) {
+            if (block_mgr->is_prefix_caching_enabled()) {
+                const size_t num_blocks = block_mgr->release_retention(scope);
+                num_kv_blocks += type == CacheType::KV_CACHE ? num_blocks : 0;
+            }
+        }
+        return num_kv_blocks;
+    }
+
+    void free_sequence(uint64_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
         for (const auto& [type, block_mgr] : m_block_managers) {
             OPENVINO_ASSERT(!block_mgr->has_temporary_blocks(seq_id),
                             "Cannot free sequence ", seq_id, " while a cache scratch lease is active");
         }
         for (auto& [type, block_mgr] : m_block_managers) {
             if (block_mgr->has_block_table(seq_id)) {
-                block_mgr->free_sequence(seq_id);
+                block_mgr->free_sequence(seq_id, retention);
             }
         }
     }

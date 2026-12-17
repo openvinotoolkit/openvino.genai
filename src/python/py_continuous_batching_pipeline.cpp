@@ -23,6 +23,8 @@ using ov::genai::SparseAttentionMode;
 using ov::genai::CacheEvictionConfig;
 using ov::genai::SparseAttentionConfig;
 using ov::genai::ContinuousBatchingPipeline;
+using ov::genai::PrefixCache;
+using ov::genai::PrefixCacheUpdateResult;
 using ov::genai::GenerationResult;
 using ov::genai::EncodedGenerationResult;
 using ov::genai::GenerationHandleImpl;
@@ -465,6 +467,34 @@ void init_continuous_batching_pipeline(py::module_& m) {
             .def_readonly("max_cache_usage", &PipelineMetrics::max_cache_usage)
             .def_readonly("la_peak_pool_blocks", &PipelineMetrics::la_peak_pool_blocks);
 
+    py::class_<PrefixCacheUpdateResult>(m, "PrefixCacheUpdateResult", "Result of a PrefixCache retention call.")
+        .def_readonly("num_blocks",
+                      &PrefixCacheUpdateResult::num_blocks,
+                      "Number of prefix-cache KV blocks whose hold of the scope the call replaced or removed.");
+
+    py::class_<PrefixCache>(m, "PrefixCache", R"(
+        Runtime control of the prefix cache of a ContinuousBatchingPipeline (ContinuousBatchingPipeline.get_prefix_cache()).
+
+        The retention calls change only the order in which the cache overwrites blocks that no request uses; they never
+        free a block or affect a running request. Each call waits for the current step() to finish and applies before
+        the next one. Calls raise if SchedulerConfig.enable_prefix_caching is false.
+    )")
+        .def("update_retention",
+             &PrefixCache::update_retention,
+             py::arg("retention"),
+             R"(
+                Replaces the hold of retention.scope on every cached block that has an unexpired hold of that scope,
+                for example to lower an agent that waits for a tool or to raise a main agent for a new fan-out.
+                retention.scope must not be empty.
+             )")
+        .def("release_retention",
+             &PrefixCache::release_retention,
+             py::arg("scope"),
+             R"(
+                Removes the holds of scope. Blocks held by other scopes keep those holds; blocks without holds go back
+                to priority 0. Releasing a scope that holds nothing does nothing.
+             )");
+
     py::class_<ContinuousBatchingPipeline>(m, "ContinuousBatchingPipeline", "This class is used for generation with LLMs with continuous batchig")
         .def(py::init([](const std::filesystem::path& models_path, const SchedulerConfig& scheduler_config, const std::string& device, const std::map<std::string, py::object>& llm_plugin_config,
                          const std::map<std::string, py::object>& tokenizer_plugin_config, const std::map<std::string, py::object>& inputs_embedder_plugin_config) {
@@ -497,6 +527,9 @@ void init_continuous_batching_pipeline(py::module_& m) {
         .def("get_tokenizer", &ContinuousBatchingPipeline::get_tokenizer)
         .def("get_config", &ContinuousBatchingPipeline::get_config)
         .def("get_metrics", &ContinuousBatchingPipeline::get_metrics)
+        .def("get_prefix_cache",
+             &ContinuousBatchingPipeline::get_prefix_cache,
+             "Runtime control of the prefix cache, see PrefixCache. The returned object keeps the pipeline's state alive.")
 
         .def(
             "add_request",

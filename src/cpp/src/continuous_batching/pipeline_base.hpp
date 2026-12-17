@@ -181,6 +181,12 @@ public:
      */
     virtual void step() = 0;
 
+    /// Replaces the holds of retention.scope on the prefix-cache blocks (PrefixCache::update_retention).
+    virtual PrefixCacheUpdateResult update_cache_retention(const CacheRetentionConfig& retention) = 0;
+
+    /// Removes the holds of @p scope from the prefix-cache blocks (PrefixCache::release_retention).
+    virtual PrefixCacheUpdateResult release_cache_retention(const std::string& scope) = 0;
+
     /**
      * Performs monolithic generation based on encoded prompts
      */

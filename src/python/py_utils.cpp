@@ -436,6 +436,8 @@ ov::Any py_object_to_any(const py::object& py_obj, std::string property_name) {
         return py::cast<ov::genai::SchedulerConfig>(py_obj);
     } else if (py::isinstance<ov::genai::AdapterConfig>(py_obj)) {
         return py::cast<ov::genai::AdapterConfig>(py_obj);
+    } else if (py::isinstance<ov::genai::CacheRetentionConfig>(py_obj)) {
+        return py::cast<ov::genai::CacheRetentionConfig>(py_obj);
     } else if (py::isinstance<ov::genai::LESPredictor>(py_obj)) {
         return py::cast<ov::genai::LESPredictor>(py_obj);
     } else if (py::isinstance<ov::genai::OmniTalkerSpeechConfig>(py_obj)) {

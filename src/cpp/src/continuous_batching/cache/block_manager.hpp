@@ -8,7 +8,9 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -18,6 +20,92 @@
 
 namespace ov::genai {
 
+/**
+ * Retention holds on a prefix-cache block (GenerationConfig::cache_retention). A hold is a "keep this" note with an
+ * owner (scope), a priority and an optional expiry. Each request that finishes while holding the block adds its hold;
+ * the block keeps one hold per scope, and its retention priority is the highest unexpired hold, 0 without any.
+ */
+class BlockRetention {
+public:
+    using TimePoint = std::chrono::time_point<std::chrono::steady_clock>;
+
+    /// Adds a hold. A hold of a non-empty @p scope replaces that scope's hold. Anonymous holds (empty scope) can't
+    /// be changed later, so an anonymous hold that another anonymous hold dominates is dropped.
+    void add(const std::string& scope, int64_t priority, std::optional<TimePoint> expiry, TimePoint now) {
+        remove_expired(now);
+        if (!scope.empty()) {
+            remove_holds([&](const Hold& hold) {
+                return hold.scope == scope;
+            });
+            m_holds.push_back({scope, priority, expiry});
+            return;
+        }
+        const auto covers = [](const std::optional<TimePoint>& longer, const std::optional<TimePoint>& shorter) {
+            return !longer || (shorter && *longer >= *shorter);
+        };
+        if (std::any_of(m_holds.begin(), m_holds.end(), [&](const Hold& hold) {
+                return hold.scope.empty() && hold.priority >= priority && covers(hold.expiry, expiry);
+            })) {
+            return;
+        }
+        remove_holds([&](const Hold& hold) {
+            return hold.scope.empty() && priority >= hold.priority && covers(expiry, hold.expiry);
+        });
+        m_holds.push_back({scope, priority, expiry});
+    }
+
+    /// @return Whether @p scope has an unexpired hold.
+    bool has_hold(const std::string& scope, TimePoint now) const {
+        return std::any_of(m_holds.begin(), m_holds.end(), [&](const Hold& hold) {
+            return hold.scope == scope && (!hold.expiry || *hold.expiry > now);
+        });
+    }
+
+    /// Removes the hold of @p scope.
+    void remove(const std::string& scope) {
+        remove_holds([&](const Hold& hold) {
+            return hold.scope == scope;
+        });
+    }
+
+    int64_t get_priority(TimePoint now) const {
+        std::optional<int64_t> priority;
+        for (const Hold& hold : m_holds) {
+            if (!hold.expiry || *hold.expiry > now) {
+                priority = std::max(priority.value_or(hold.priority), hold.priority);
+            }
+        }
+        return priority.value_or(0);
+    }
+
+    void clear() {
+        m_holds.clear();
+    }
+
+private:
+    struct Hold {
+        // Empty: anonymous.
+        std::string scope;
+        int64_t priority;
+        // Unset: the hold doesn't expire.
+        std::optional<TimePoint> expiry;
+    };
+    template <typename Predicate>
+    void remove_holds(Predicate predicate) {
+        m_holds.erase(std::remove_if(m_holds.begin(), m_holds.end(), predicate), m_holds.end());
+    }
+
+    void remove_expired(TimePoint now) {
+        remove_holds([&](const Hold& hold) {
+            return hold.expiry && *hold.expiry <= now;
+        });
+    }
+
+    // One hold per scope, plus the anonymous holds that no other anonymous hold dominates (higher or equal priority
+    // and no earlier expiry); usually a few entries.
+    std::vector<Hold> m_holds;
+};
+
 class CacheBlock {
     int m_ref_count;
     int m_live_ref_count;
@@ -26,6 +114,7 @@ class CacheBlock {
     bool m_has_published_hash;
     size_t m_num_computed_tokens;
     uint64_t m_release_order;
+    BlockRetention m_retention;
 public:
     using Ptr = std::shared_ptr<CacheBlock>;
     // Value of get_num_computed_tokens() for blocks whose content is complete.
@@ -85,6 +174,9 @@ public:
     }
 
     void set_hash(size_t hash) {
+        if (!m_has_published_hash || m_hash != hash) {
+            m_retention.clear();
+        }
         m_hash = hash;
         m_has_published_hash = true;
     }
@@ -95,6 +187,16 @@ public:
 
     void clear_published_hash() {
         m_has_published_hash = false;
+        m_retention.clear();
+    }
+
+    /// Retention holds of the block's current content; cleared when the block gets new content.
+    BlockRetention& get_retention() {
+        return m_retention;
+    }
+
+    const BlockRetention& get_retention() const {
+        return m_retention;
     }
 
     /// @return Number of the block's leading tokens whose KV is computed. A block registered in the prefix cache
@@ -178,10 +280,18 @@ class OverwritableBlocksHashStore {
     }
 
     /**
-     * @return Whether the store overwrites @p lhs before @p rhs: the blocks that entered the store earlier go first.
+     * @return Whether the store overwrites @p lhs before @p rhs: lower retention priority at @p now first
+     * (GenerationConfig::cache_retention), then the blocks that entered the store earlier.
      * BlockManager::free_sequence() sets the order in which one sequence's blocks enter the store.
      */
-    static bool is_evicted_before(const BlocksPerLayer& lhs, const BlocksPerLayer& rhs) {
+    static bool is_evicted_before(const BlocksPerLayer& lhs,
+                                  const BlocksPerLayer& rhs,
+                                  std::chrono::steady_clock::time_point now) {
+        const int64_t lhs_priority = lhs.front()->get_retention().get_priority(now);
+        const int64_t rhs_priority = rhs.front()->get_retention().get_priority(now);
+        if (lhs_priority != rhs_priority) {
+            return lhs_priority < rhs_priority;
+        }
         return lhs.front()->get_release_order() < rhs.front()->get_release_order();
     }
 
@@ -195,9 +305,10 @@ class OverwritableBlocksHashStore {
         if (m_blocks.empty()) {
             return {};
         }
+        const auto now = std::chrono::steady_clock::now();
         auto hash_and_blocks_for_all_layers =
-            std::min_element(std::begin(m_blocks), std::end(m_blocks), [](const auto& lhs, const auto& rhs) {
-                return is_evicted_before(lhs.second, rhs.second);
+            std::min_element(std::begin(m_blocks), std::end(m_blocks), [now](const auto& lhs, const auto& rhs) {
+                return is_evicted_before(lhs.second, rhs.second, now);
             });
         auto blocks_for_all_layers = hash_and_blocks_for_all_layers->second;
         for (auto& block_ptr : blocks_for_all_layers) {
@@ -321,6 +432,7 @@ public:
         BlocksPerLayer blocks;
         std::optional<uint64_t> evicted_hash;
         std::optional<uint64_t> evicted_release_order;
+        BlockRetention evicted_retention;
         std::optional<uint64_t> erased_hash;
 
         operator BlocksPerLayer&() {
@@ -434,6 +546,14 @@ public:
         return m_overwriteable_blocks.num_blocks();
     }
 
+    /// Calls @p visitor with the blocks (one per layer) of each entry of the prefix cache that no sequence uses.
+    template <typename Visitor>
+    void for_each_overwritable_block(Visitor&& visitor) const {
+        for (const auto& [hash, blocks] : m_overwriteable_blocks.m_blocks) {
+            visitor(blocks);
+        }
+    }
+
     /**
      * Returns a boolean describing whether a given number of blocks can be allocated, based on the number of currently
      * available free blocks.
@@ -494,9 +614,10 @@ public:
                  iterator != m_overwriteable_blocks.m_blocks.end(); ++iterator) {
                 candidates.push_back(iterator);
             }
+            const auto now = std::chrono::steady_clock::now();
             std::partial_sort(candidates.begin(), candidates.begin() + eviction_count, candidates.end(),
-                              [](const StoreIterator& left, const StoreIterator& right) {
-                                  return OverwritableBlocksHashStore::is_evicted_before(left->second, right->second);
+                              [now](const StoreIterator& left, const StoreIterator& right) {
+                                  return OverwritableBlocksHashStore::is_evicted_before(left->second, right->second, now);
                               });
         }
         std::vector<UncachedBlockAllocation> allocations(num_blocks);
@@ -592,6 +713,7 @@ public:
         result.blocks = m_overwriteable_blocks.get_lru_block_to_overwrite();
         result.evicted_hash = result.blocks.front()->get_hash();
         result.evicted_release_order = result.blocks.front()->get_release_order();
+        result.evicted_retention = result.blocks.front()->get_retention();
         if (erase_registration_if_owned(*result.evicted_hash, result.blocks, cached_blocks)) {
             result.erased_hash = result.evicted_hash;
         }
@@ -612,6 +734,7 @@ public:
         for (auto& block : allocation.blocks) {
             block->set_hash(*allocation.evicted_hash);
             block->set_release_order(*allocation.evicted_release_order);
+            block->get_retention() = allocation.evicted_retention;
             block->release();
         }
         if (allocation.erased_hash.has_value()) {
@@ -1373,6 +1496,36 @@ public:
      */
     void enable_computed_token_tracking() {
         m_track_computed_tokens = true;
+    }
+
+    /**
+     * Replaces the hold of retention.scope on every prefix-cache block that has an unexpired hold of that scope
+     * (PrefixCache::update_retention).
+     * @return Number of blocks (per layer sets) updated.
+     */
+    size_t update_retention(const CacheRetentionConfig& retention) {
+        const auto now = std::chrono::steady_clock::now();
+        std::optional<BlockRetention::TimePoint> expiry;
+        if (retention.ttl) {
+            expiry = now + *retention.ttl;
+        }
+        return for_each_block_held_by(retention.scope, now, [&](const BlocksPerLayer& blocks) {
+            for (const CacheBlock::Ptr& block : blocks) {
+                block->get_retention().add(retention.scope, retention.priority, expiry, now);
+            }
+        });
+    }
+
+    /**
+     * Removes the holds of @p scope (PrefixCache::release_retention).
+     * @return Number of blocks (per layer sets) that had an unexpired hold of the scope.
+     */
+    size_t release_retention(const std::string& scope) {
+        return for_each_block_held_by(scope, std::chrono::steady_clock::now(), [&](const BlocksPerLayer& blocks) {
+            for (const CacheBlock::Ptr& block : blocks) {
+                block->get_retention().remove(scope);
+            }
+        });
     }
 
     /**
@@ -2345,8 +2498,10 @@ public:
      * @brief Frees all blocks for a given sequence. With prefix caching, the blocks enter the prefix cache in the
      * order get_release_position() gives, which is the order in which the cache overwrites them.
      * @param seq_id Identifier of the sequence to free.
+     * @param retention Hold that a finished request adds to its blocks in the prefix cache
+     * (GenerationConfig::cache_retention); nothing for preempted or dropped sequences.
      */
-    void free_sequence(size_t seq_id) {
+    void free_sequence(size_t seq_id, const std::optional<CacheRetentionConfig>& retention = std::nullopt) {
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         OPENVINO_ASSERT(m_temporary_block_table.count(seq_id) == 0,
                         "Cannot free linear-attention sequence ", seq_id, " while a scratch lease is active");
@@ -2366,6 +2521,9 @@ public:
         auto& block_table = m_block_table[seq_id];
         size_t effective_num_layers = block_table.size();
         size_t num_allocated_blocks = block_table[0].size();
+        if (retention) {
+            add_retention_hold(block_table, *retention);
+        }
         const auto restored = m_prefix_restore_releases.find(seq_id);
         if (restored != m_prefix_restore_releases.end()) {
             bool unchanged = restored->second.size() == num_allocated_blocks;
@@ -3486,6 +3644,47 @@ private:
      */
     size_t get_release_position(size_t i, size_t num_blocks) const {
         return m_enable_prefix_caching && !m_restore_latest_prefix_block_only ? num_blocks - 1 - i : i;
+    }
+
+    /**
+     * Calls @p visitor with each prefix-cache block (per layer set) that has an unexpired hold of @p scope. Scans the
+     * cached blocks instead of keeping a scope index: these calls are rare, and eviction scans the same blocks.
+     * @return Number of blocks visited.
+     */
+    template <typename Visitor>
+    size_t for_each_block_held_by(const std::string& scope, BlockRetention::TimePoint now, Visitor&& visitor) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        std::set<const CacheBlock*> visited;
+        size_t num_blocks = 0;
+        const auto visit = [&](const BlocksPerLayer& blocks) {
+            if (blocks.empty() || !visited.insert(blocks.front().get()).second ||
+                !blocks.front()->get_retention().has_hold(scope, now)) {
+                return;
+            }
+            visitor(blocks);
+            ++num_blocks;
+        };
+        for (const auto& [hash, blocks] : m_prefix_hash_to_cached_blocks) {
+            visit(blocks);
+        }
+        m_allocator.for_each_overwritable_block(visit);
+        return num_blocks;
+    }
+
+    /// Adds the retention hold of a finished request to its blocks that are in the prefix cache.
+    static void add_retention_hold(const std::vector<BlocksPerLayer>& block_table, const CacheRetentionConfig& retention) {
+        const auto now = std::chrono::steady_clock::now();
+        std::optional<BlockRetention::TimePoint> expiry;
+        if (retention.ttl) {
+            expiry = now + *retention.ttl;
+        }
+        for (const BlocksPerLayer& layer_blocks : block_table) {
+            for (const CacheBlock::Ptr& block : layer_blocks) {
+                if (block->has_published_hash()) {
+                    block->get_retention().add(retention.scope, retention.priority, expiry, now);
+                }
+            }
+        }
     }
 
     BlocksPerLayer allocate_cached_block(uint64_t hash, size_t content_length) {

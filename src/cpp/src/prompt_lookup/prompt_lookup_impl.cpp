@@ -39,6 +39,7 @@ bool ContinuousBatchingPipeline::PromptLookupImpl::has_non_finished_requests() {
 }
 
 void ContinuousBatchingPipeline::PromptLookupImpl::step() {
+    std::lock_guard<std::mutex> step_lock{m_step_mutex};
     auto& raw_perf_counters = m_perf_metrics.raw_metrics;
 
     ManualTimer step_timer("prompt_lookup_decoding: step()");
