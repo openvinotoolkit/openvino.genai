@@ -96,6 +96,11 @@ UniPCMultistepScheduler::UniPCMultistepScheduler(const Config& scheduler_config)
     OPENVINO_ASSERT(m_config.predict_x0 || m_config.prediction_type != "flow_prediction",
                     "UniPCMultistepScheduler: 'flow_prediction' requires 'predict_x0'");
     OPENVINO_ASSERT(m_config.solver_order > 0, "UniPCMultistepScheduler: 'solver_order' must be positive");
+    OPENVINO_ASSERT(
+        m_config.final_sigmas_type != FinalSigmaType::ZERO || m_config.lower_order_final || m_config.solver_order == 1,
+        "UniPCMultistepScheduler: 'lower_order_final' is false with 'solver_order' = ",
+        m_config.solver_order,
+        "; a zero final sigma requires 'lower_order_final': true or 'solver_order': 1");
 }
 
 void UniPCMultistepScheduler::set_timesteps(size_t num_inference_steps, float strength) {

@@ -1879,6 +1879,18 @@ class TestWanPipeline:
         with pytest.raises(RuntimeError, match="not supported by Wan pipelines"):
             pipe.generate("a cat", **dict(self.WAN_KWARGS, **{field: value}))
 
+    def test_zero_final_sigma_requires_lower_order_final(self, video_generation_model, tmp_path):
+        """With a zero final sigma, a second-order last step divides by zero: the scheduler config is rejected."""
+        model_path = tmp_path / "model"
+        shutil.copytree(video_generation_model, model_path)
+        config_path = model_path / "scheduler" / "scheduler_config.json"
+        config = json.loads(config_path.read_text())
+        assert config["final_sigmas_type"] == "zero" and config["solver_order"] > 1
+        config["lower_order_final"] = False
+        config_path.write_text(json.dumps(config))
+        with pytest.raises(RuntimeError, match="a zero final sigma requires 'lower_order_final': true"):
+            ov_genai.Text2VideoPipeline(model_path, "CPU")
+
     @pytest.mark.parametrize("field", ["decode_timestep", "decode_noise_scale"])
     def test_decode_rejects_decode_controls(self, video_generation_model, field):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
