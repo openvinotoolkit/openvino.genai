@@ -668,8 +668,23 @@ jobs:
           CMAKE_C_COMPILER_LAUNCHER: ""
         run: python -m pip install --prefer-binary -c "${{ env.SRC_DIR }}/tests/python_tests/constraints-wwb.txt" llama-cpp-python
 
+      - name: Install test dependencies
+        if: ${{ matrix.test.install_cmd != '' }}
+        run: ${{ matrix.test.install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
       - name: Tests
         run: ${{ matrix.test.cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
+      - name: Install dependencies for second test phase
+        if: ${{ matrix.test.second_install_cmd != '' }}
+        run: ${{ matrix.test.second_install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
+      - name: Tests (second phase)
+        if: ${{ matrix.test.second_cmd != '' }}
+        run: ${{ matrix.test.second_cmd }}
         working-directory: ${{ env.SRC_DIR }}
 
   genai_nodejs_tests:
