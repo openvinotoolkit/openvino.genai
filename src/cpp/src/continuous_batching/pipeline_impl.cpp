@@ -376,6 +376,10 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
         OPENVINO_ASSERT(sampling_params_copy.logprob_token_ids.empty() || m_vocab_size > 0,
                         "'logprob_token_ids' requires a model with a static vocabulary size");
         utils::assert_logprob_token_ids_in_vocab(sampling_params_copy, m_vocab_size);
+        // Prompt tokens restored from the prefix cache are not computed, so they have no results: CVS-199582.
+        OPENVINO_ASSERT(!sampling_params_copy.echo || !m_scheduler->get_config().enable_prefix_caching,
+                        "'top_logprobs' and 'logprob_token_ids' are not supported with 'echo' when "
+                        "SchedulerConfig::enable_prefix_caching is true. Set it to false");
     }
     size_t prompt_len;
     if (input_ids.get_shape().size() > 1) {
@@ -1339,13 +1343,20 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                                                                  : sequence->get_cumulative_log_prob();
             const auto& generated_ids = sequence->get_generated_ids();
 
-            if (sampling_params.echo)
+            if (sampling_params.echo) {
                 result.m_generation_ids[i] = request->get_prompt_ids();
+                result.m_top_logprobs[i] = request->get_prompt_top_logprobs();
+                result.m_token_id_logprobs[i] = request->get_prompt_token_id_logprobs();
+            }
             std::copy(generated_ids.begin(), generated_ids.end(), std::back_inserter(result.m_generation_ids[i]));
             result.m_scores[i] = score;
             result.m_finish_reasons[i] = sequence->get_finish_reason();
-            result.m_top_logprobs[i] = sequence->get_top_logprobs();
-            result.m_token_id_logprobs[i] = sequence->get_token_id_logprobs();
+            const auto& top_logprobs = sequence->get_top_logprobs();
+            result.m_top_logprobs[i].insert(result.m_top_logprobs[i].end(), top_logprobs.begin(), top_logprobs.end());
+            const auto& token_id_logprobs = sequence->get_token_id_logprobs();
+            result.m_token_id_logprobs[i].insert(result.m_token_id_logprobs[i].end(),
+                                                 token_id_logprobs.begin(),
+                                                 token_id_logprobs.end());
             if (result.m_finish_reasons[i] == GenerationFinishReason::NONE && request->handle_stopped()) {
                 result.m_finish_reasons[i] = request->get_generation_stream()->get_finish_reason();
             }
@@ -1664,7 +1675,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_set_adaptive_rkv_diver
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
     std::vector<SequenceGroup::Ptr>& sequence_groups,
     ov::Tensor& logits) {
-    const float* logits_data = logits.data<float>();
+    float* logits_data = logits.data<float>();
     ov::Shape logits_shape = logits.get_shape();
     OPENVINO_ASSERT(logits_shape.size() == 3);
     size_t vocab_size = logits_shape[2];
@@ -1679,8 +1690,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
         size_t num_running_sequences = sequence_group->num_running_seqs();
         OPENVINO_ASSERT(num_running_sequences == 1);
         size_t output_seq_len = sequence_group->get_output_seq_len();
+        const bool are_token_logprobs_requested =
+            utils::requests_token_logprobs(sequence_group->get_sampling_parameters());
 
-        const float* sequence_group_logits_data = logits_data + vocab_size * currently_processed_tokens;
+        float* sequence_group_logits_data = logits_data + vocab_size * currently_processed_tokens;
 
         size_t num_prompt_tokens_processed = sequence_group->get_num_processed_tokens();
         OPENVINO_ASSERT(num_prompt_tokens_processed + output_seq_len <= sequence_group->get_prompt_len());
@@ -1698,7 +1711,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
         for (int token_logits_offset = 0, token_id_offset = num_prompt_tokens_processed + 1;
              token_logits_offset < output_seq_len - exclude_last_logprob;
              token_logits_offset++, token_id_offset++) {
-            const float* token_logits = (sequence_group_logits_data + token_logits_offset * vocab_size);
+            float* token_logits = (sequence_group_logits_data + token_logits_offset * vocab_size);
             int64_t token_id = sequence_group->get_prompt_ids()[token_id_offset];
             float token_logit = token_logits[token_id];
 
@@ -1721,6 +1734,14 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
                                                      }));
 
             sequence_group->append_prompt_log_prob(token_logit - max_value - log_sum);
+            if (are_token_logprobs_requested) {
+                PositionLogprobs position_logprobs = get_position_logprobs(Logits{token_logits, vocab_size},
+                                                                           max_value + log_sum,
+                                                                           sequence_group->get_sampling_parameters());
+                sequence_group->set_prompt_logprobs(token_id_offset,
+                                                    std::move(position_logprobs.top),
+                                                    std::move(position_logprobs.token_ids));
+            }
         }
         currently_processed_tokens += output_seq_len * num_running_sequences;
     }

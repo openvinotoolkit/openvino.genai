@@ -172,7 +172,9 @@ char generation_config_docstring[] = R"(
                     top_logprobs and logprob_token_ids values are computed from the model output over the whole vocabulary, before penalties, temperature,
                     top_k, top_p and structured output constraints are applied. They don't depend on logprobs and can be set together.
                     Only generate() calls that return token ids and GenerationHandle return them, calls that return text raise an error.
-                    They are supported for greedy and multinomial decoding, without echo and assisting generation.
+                    They are supported for greedy and multinomial decoding, without assisting generation.
+                    With echo they are also returned for the prompt tokens. The result of the first prompt token is empty, because no token precedes it.
+                    echo with them requires SchedulerConfig.enable_prefix_caching to be False.
     apply_chat_template: whether to apply chat_template for non-chat scenarios
     stream_text2speech: if set to true, OmniPipeline streams the thinker's tokens and hidden states to the talker as they are
                         produced instead of handing over the whole sequence once text generation has finished, so speech starts
