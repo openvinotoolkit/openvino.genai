@@ -73,10 +73,9 @@ class Sequence {
     uint64_t m_id = _get_next_global_sequence_id();
     ov::Tensor m_hidden_state = ov::Tensor();
     size_t m_hidden_state_first_position = 0;
-    // When enabled, one intermediate hidden state is kept per token position
-    // (prefill batches are sliced into per-token tensors before accumulation)
+    // One intermediate hidden state per token position for requests that export Accumulate;
+    // a prefill batch is sliced per token.
     static constexpr size_t kMaxAccumulatedHiddenStates = 512;
-    bool m_accumulate_hidden_states = false;
     bool m_hidden_state_cap_warned = false;
     std::vector<ov::Tensor> m_all_intermediate_hidden_states;
     SequenceStatus m_status = SequenceStatus::RUNNING;
@@ -114,7 +113,6 @@ class Sequence {
         m_grouped_id(id),
         m_hidden_state(seq.m_hidden_state),
         m_hidden_state_first_position(seq.m_hidden_state_first_position),
-        m_accumulate_hidden_states(seq.m_accumulate_hidden_states),
         m_hidden_state_cap_warned(seq.m_hidden_state_cap_warned),
         m_all_intermediate_hidden_states(seq.m_all_intermediate_hidden_states),
         m_status(seq.m_status),
@@ -228,7 +226,7 @@ public:
     // A position computed again after preemption replaces its earlier state, so the vector stays
     // indexed by absolute token position.
     void set_intermediate_hidden_state(size_t position, const ov::Tensor& tensor) {
-        if (!m_accumulate_hidden_states || tensor.get_size() == 0) {
+        if (tensor.get_size() == 0) {
             return;
         }
         if (position >= kMaxAccumulatedHiddenStates && !m_hidden_state_cap_warned) {
@@ -260,14 +258,6 @@ public:
             hidden_states.resize(kMaxAccumulatedHiddenStates);
         }
         m_all_intermediate_hidden_states = std::move(hidden_states);
-    }
-
-    void set_accumulate_hidden_states(bool enable) {
-        m_accumulate_hidden_states = enable;
-        m_hidden_state_cap_warned = false;
-        if (enable) {
-            m_all_intermediate_hidden_states.reserve(256);
-        }
     }
 
     const std::vector<ov::Tensor>& get_all_intermediate_hidden_states() const {

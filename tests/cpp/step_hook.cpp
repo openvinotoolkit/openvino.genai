@@ -41,6 +41,11 @@ namespace {
 // Greedy picks 7 and 6 is the unique second best, so no test depends on tie-breaking.
 const std::vector<float> LOGITS_ROW{0, 0, 0, 0, 0, 0, 0.5f, 1};
 
+constexpr float INTERMEDIATE_ROW_OFFSET = 100.0f;
+
+// Which hidden outputs the fixture model has besides logits.
+enum class FixtureOutputs { HIDDEN_STATES, NONE, HIDDEN_AND_INTERMEDIATE };
+
 // 0 is never the argmax, so only max_new_tokens or the hook ends a request.
 GenerationConfig make_config(size_t max_new_tokens) {
     auto config = utils::get_greedy_config();
@@ -229,18 +234,24 @@ protected:
     public:
         explicit PipelineTestInstance(const std::shared_ptr<IStepHook>& step_hook,
                                       size_t max_num_batched_tokens = 16,
-                                      bool enable_prefix_caching = false) {
+                                      bool enable_prefix_caching = false,
+                                      FixtureOutputs outputs = FixtureOutputs::HIDDEN_STATES) {
             SchedulerConfig scheduler_config;
             scheduler_config.num_kv_blocks = 16;
             scheduler_config.max_num_batched_tokens = max_num_batched_tokens;
             scheduler_config.max_num_seqs = 4;
             scheduler_config.enable_prefix_caching = enable_prefix_caching;
-            m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, 4, 1),
-                                                                        scheduler_config);
+            m_orchestrator = init_cache_orchestrator(scheduler_config, 4, 1);
+            m_scheduler = std::make_shared<ContinuousBatchingScheduler>(m_orchestrator, scheduler_config);
             m_sampler = std::make_shared<Sampler>();
-            const auto request = ov::Core().compile_model(make_model(), "CPU").create_infer_request();
+            const auto request = ov::Core().compile_model(make_model(outputs), "CPU").create_infer_request();
             m_model_runner = std::make_shared<ModelRunner>(request, 4, 1);
-            set_step_hook(step_hook);
+            if (step_hook) {
+                set_step_hook(step_hook);
+            } else {
+                // initialize_pipeline installs the policy with or without a hook.
+                _install_hidden_state_export_policy();
+            }
         }
 
         ~PipelineTestInstance() override {
@@ -320,7 +331,7 @@ protected:
 
     private:
         // The hidden row of a token is its id, so a test can tell which rows reached a sequence.
-        static std::shared_ptr<ov::Model> make_model() {
+        static std::shared_ptr<ov::Model> make_model(FixtureOutputs outputs) {
             ov::ParameterVector parameters;
             const auto add_input = [&parameters](const std::string& name,
                                                  const ov::element::Type& type,
@@ -340,15 +351,29 @@ protected:
             const auto ids = std::make_shared<ov::op::v0::Convert>(parameters[0], ov::element::f32);
             const auto column = std::make_shared<ov::op::v1::Reshape>(
                 ids, ov::op::v0::Constant::create(ov::element::i64, {3}, {-1, 1, 1}), false);
-            column->output(0).get_tensor().set_names({"hidden_states"});
+            if (outputs != FixtureOutputs::NONE) {
+                column->output(0).get_tensor().set_names({"hidden_states"});
+            }
             const auto zeros = ov::op::v0::Constant::create(ov::element::f32, {1, 1, LOGITS_ROW.size()}, {0.0f});
             const auto bias = ov::op::v0::Constant::create(ov::element::f32, {1, 1, LOGITS_ROW.size()}, LOGITS_ROW);
             const auto logits =
                 std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(column, zeros), bias);
             logits->output(0).get_tensor().set_names({"logits"});
+            if (outputs == FixtureOutputs::NONE) {
+                return std::make_shared<ov::Model>(ov::OutputVector{logits}, parameters);
+            }
+            if (outputs == FixtureOutputs::HIDDEN_AND_INTERMEDIATE) {
+                const auto shifted = std::make_shared<ov::op::v1::Add>(
+                    ids, ov::op::v0::Constant::create(ov::element::f32, {1}, {INTERMEDIATE_ROW_OFFSET}));
+                const auto intermediate = std::make_shared<ov::op::v1::Reshape>(
+                    shifted, ov::op::v0::Constant::create(ov::element::i64, {3}, {-1, 1, 1}), false);
+                intermediate->output(0).get_tensor().set_names({"intermediate_hidden_states"});
+                return std::make_shared<ov::Model>(ov::OutputVector{logits, column, intermediate}, parameters);
+            }
             return std::make_shared<ov::Model>(ov::OutputVector{logits, column}, parameters);
         }
 
+        std::shared_ptr<CacheOrchestrator> m_orchestrator;
         std::exception_ptr m_pull_failure;
         std::vector<GenerationHandle> m_handles;
     };
@@ -379,6 +404,19 @@ TEST(SequenceGroupStepState, state_dies_with_group) {
     group.reset();
 
     EXPECT_EQ(*destroyed, 1);
+}
+
+TEST(StepHookHiddenStateExport, default_exports_window_only_when_sampling) {
+    FakeStepHook hook;
+    const auto group = std::make_shared<SequenceGroup>(0, TokenIds{1, 2, 3}, make_config(4));
+
+    group->schedule_tokens(2);
+    ASSERT_FALSE(group->requires_sampling());
+    EXPECT_EQ(hook.hidden_state_export(*group), HiddenStateExport::None);
+
+    group->schedule_tokens(3);
+    ASSERT_TRUE(group->requires_sampling());
+    EXPECT_EQ(hook.hidden_state_export(*group), HiddenStateExport::Window);
 }
 
 namespace {
@@ -489,6 +527,90 @@ TEST_F(CBStepHookAddRequestTest, hooked_request_keeps_hidden_state) {
 
     ASSERT_TRUE(static_cast<bool>(sequence->get_hidden_state()));
     EXPECT_EQ(last_hidden_value(sequence), 5.0f);
+}
+
+TEST_F(CBStepHookAddRequestTest, plain_request_beside_hooked_one_keeps_no_hidden_state) {
+    PipelineTestInstance pipeline(hook);
+    pipeline.add(0, {1, 2, 5}, make_config(4), payload(1));
+    pipeline.add(1, {1, 2, 3}, make_config(4));
+    const auto hooked = pipeline.awaiting()[0]->get_sequences().front();
+    const auto plain = pipeline.awaiting()[1]->get_sequences().front();
+
+    pipeline.step();
+
+    ASSERT_TRUE(static_cast<bool>(hooked->get_hidden_state()));
+    EXPECT_EQ(last_hidden_value(hooked), 5.0f);
+    EXPECT_FALSE(static_cast<bool>(plain->get_hidden_state()));
+}
+
+// The fixture model has hidden_states but no intermediate_hidden_states, as LFM3-Omni does.
+class CBStepHookOmniTest : public CBStepHookTest {};
+
+TEST_F(CBStepHookOmniTest, omni_outputs_request_without_intermediate_output_returns_token_ids_only) {
+    PipelineTestInstance pipeline(nullptr);
+    auto omni_config = make_config(3);
+    omni_config.return_omni_outputs = true;
+
+    const auto results = pipeline.generate({token_tensor({1}, {1, 1})}, {omni_config}, std::monostate{});
+
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].m_status, GenerationStatus::FINISHED);
+    ASSERT_EQ(results[0].m_intermediate_hidden_states.size(), 1u);
+    EXPECT_TRUE(results[0].m_intermediate_hidden_states[0].empty());
+    ASSERT_EQ(results[0].m_generation_ids.size(), 1u);
+    std::vector<int64_t> expected_full_ids{1};
+    expected_full_ids.insert(expected_full_ids.end(),
+                             results[0].m_generation_ids[0].begin(),
+                             results[0].m_generation_ids[0].end());
+    ASSERT_EQ(results[0].m_full_token_ids.size(), 1u);
+    EXPECT_EQ(results[0].m_full_token_ids[0], expected_full_ids);
+}
+
+TEST_F(CBStepHookOmniTest, omni_outputs_request_beside_plain_one_accumulates_only_its_rows) {
+    PipelineTestInstance pipeline(nullptr, 16, false, FixtureOutputs::HIDDEN_AND_INTERMEDIATE);
+    auto omni_config = make_config(4);
+    omni_config.return_omni_outputs = true;
+    pipeline.add(0, {1, 2, 5}, omni_config);
+    pipeline.add(1, {1, 2, 3}, make_config(4));
+    const auto omni = pipeline.awaiting()[0]->get_sequences().front();
+    const auto plain = pipeline.awaiting()[1]->get_sequences().front();
+    const auto intermediate_values = [](const Sequence::Ptr& sequence) {
+        std::vector<float> values;
+        for (const ov::Tensor& row : sequence->get_all_intermediate_hidden_states()) {
+            values.push_back(row.data<const float>()[0]);
+        }
+        return values;
+    };
+
+    pipeline.step();
+
+    EXPECT_EQ(intermediate_values(omni), (std::vector<float>{101, 102, 105}));
+    EXPECT_EQ(last_hidden_value(omni), 5.0f);
+    EXPECT_TRUE(plain->get_all_intermediate_hidden_states().empty());
+    EXPECT_FALSE(static_cast<bool>(plain->get_hidden_state()));
+
+    pipeline.step();
+
+    EXPECT_EQ(intermediate_values(omni), (std::vector<float>{101, 102, 105, 107}));
+    EXPECT_TRUE(plain->get_all_intermediate_hidden_states().empty());
+    EXPECT_FALSE(static_cast<bool>(plain->get_hidden_state()));
+}
+
+TEST_F(CBStepHookTest, set_step_hook_needs_a_hidden_output) {
+    PipelineTestInstance pipeline(nullptr, 16, false, FixtureOutputs::NONE);
+
+    expect_ov_failure_mentioning(
+        capture_failure([this, &pipeline] {
+            pipeline.set_step_hook(hook);
+        }),
+        "The language model has neither a hidden_states nor a last_hidden_state output to export");
+
+    // The rejected hook must leave nothing installed, so a plain request runs without hook calls or hidden rows.
+    pipeline.add(0, {1}, make_config(1));
+    const auto sequence = pipeline.awaiting().front()->get_sequences().front();
+    EXPECT_NO_THROW(pipeline.step());
+    EXPECT_TRUE(hook->after_sampling_calls.empty());
+    EXPECT_FALSE(static_cast<bool>(sequence->get_hidden_state()));
 }
 
 class CBStepHookRemoveRequestTest : public CBStepHookTest, public testing::WithParamInterface<GenerationStatus> {};
@@ -803,6 +925,20 @@ TEST_F(CBStepHookStepTest, chunked_prefill_calls_hook_only_when_sampling) {
     pipeline.step();
 
     EXPECT_EQ(hook->after_sampling_calls, (std::vector<std::vector<uint64_t>>{{0}}));
+}
+
+TEST_F(CBStepHookStepTest, hooked_request_prefilling_beside_sampling_one_keeps_no_hidden_state) {
+    PipelineTestInstance pipeline(hook, 4);
+    pipeline.add(0, {1}, make_config(4), payload(1));
+    pipeline.add(1, {1, 2, 3, 4, 5, 6}, make_config(4), payload(2));
+    const auto prefilling = pipeline.awaiting()[1];
+
+    pipeline.step();
+
+    // Request 0 samples, so this step exports; request 1 only prefills part of its prompt.
+    ASSERT_EQ(hook->after_sampling_calls, (std::vector<std::vector<uint64_t>>{{0}}));
+    ASSERT_GT(prefilling->get_num_processed_tokens(), 0u);
+    EXPECT_FALSE(static_cast<bool>(prefilling->get_sequences().front()->get_hidden_state()));
 }
 
 TEST_F(CBStepHookStepTest, plain_request_reaches_no_hook_call) {

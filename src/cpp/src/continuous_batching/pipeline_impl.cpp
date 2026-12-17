@@ -87,21 +87,6 @@ struct overloaded : Ts... {
 
 namespace {
 
-// RAII guard so the flag is restored on every exit path (including exceptions).
-struct HiddenStateExportGuard {
-    std::shared_ptr<ModelRunner>& m_runner;
-    explicit HiddenStateExportGuard(std::shared_ptr<ModelRunner>& runner) : m_runner(runner) {
-        if (m_runner)
-            m_runner->enable_hidden_state_export(true);
-    }
-    ~HiddenStateExportGuard() {
-        if (m_runner)
-            m_runner->enable_hidden_state_export(false);
-    }
-    HiddenStateExportGuard(const HiddenStateExportGuard&) = delete;
-    HiddenStateExportGuard& operator=(const HiddenStateExportGuard&) = delete;
-};
-
 GenerationFinishReason model_stop_reason(GenerationFinishReason reason) {
     return reason == GenerationFinishReason::TOOL_CALL || reason == GenerationFinishReason::LENGTH
                ? reason
@@ -326,6 +311,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                                                        is_use_xattention,
                                                        /* is_use_adaptive_rkv = */ false);
     }
+    _install_hidden_state_export_policy();
 
     if (hidden_state_bytes_per_token > 0) {
         m_hidden_state_cache = std::make_unique<HiddenStateCache>([cache_orchestrator, kv_block_size] {
@@ -484,12 +470,6 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
     sequence_group->set_sampling_overrides(std::move(sampling_overrides));
     // Until the queue push below, a throw destroys the state without after_remove_request().
     sequence_group->set_step_state(std::move(step_state));
-
-    // Enable hidden state accumulation for speech output (Qwen3-Omni).
-    // Always collect when model outputs hidden states.
-    for (auto& seq : sequence_group->get_running_sequences()) {
-        seq->set_accumulate_hidden_states(true);
-    }
 
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
@@ -896,11 +876,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
 
     {
         static ManualTimer timer("forward");
-        // The step hook reads hidden states only in steps where one of its requests samples.
-        std::optional<HiddenStateExportGuard> step_hook_export;
-        if (!step_requests.empty() && !m_model_runner->is_hidden_state_export_enabled()) {
-            step_hook_export.emplace(m_model_runner);
-        }
         const auto infer_start = std::chrono::steady_clock::now();
         timer.start();
         logits = m_model_runner->forward(m_requests, scheduler_output);
@@ -1063,7 +1038,26 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_step_hook(std::shared_ptr<IStepHook> hook) {
     OPENVINO_ASSERT(hook, "A step hook must not be null");
     m_model_runner->use_hidden_states_output();
+    _install_hidden_state_export_policy();
     m_step_hook = std::move(hook);
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_hidden_state_export_policy() {
+    m_model_runner->set_hidden_state_export_policy([this](const SequenceGroup& request) {
+        return _hidden_state_export_of(request);
+    });
+}
+
+HiddenStateExport ContinuousBatchingPipeline::ContinuousBatchingImpl::_hidden_state_export_of(
+    const SequenceGroup& request) const {
+    // Omni outputs and the hidden-state prefix cache read every row, with or without a step hook. A model without
+    // intermediate_hidden_states, such as LFM3-Omni, has no rows, so its omni outputs are the full token ids only.
+    if (request.get_sampling_parameters().return_omni_outputs &&
+        m_model_runner->can_export(HiddenStateExport::Accumulate)) {
+        return HiddenStateExport::Accumulate;
+    }
+    return m_step_hook && request.get_step_state() ? m_step_hook->hidden_state_export(request)
+                                                   : HiddenStateExport::None;
 }
 
 EmbeddingsModel::Ptr ContinuousBatchingPipeline::ContinuousBatchingImpl::get_embedding_model() const {
@@ -1256,17 +1250,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
     }
     set_adapters(sampling_params[0].adapters);
 
-    // Enable hidden state export only when a request opts in via GenerationConfig::return_omni_outputs
-    // (set by OmniPipeline on the audio path).
-    const bool collect_hidden_states = std::any_of(sampling_params.begin(), sampling_params.end(),
-                                                   [](const GenerationConfig& params) {
-                                                       return params.return_omni_outputs;
-                                                   });
-    std::optional<HiddenStateExportGuard> hidden_state_guard;
-    if (collect_hidden_states) {
-        hidden_state_guard.emplace(m_model_runner);
-    }
-
     const auto streamer_ptr = std::make_shared<ThreadedStreamerWrapper>(streamer, m_tokenizer);
 
     OPENVINO_ASSERT(
@@ -1432,7 +1415,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         result.m_token_id_logprobs.resize(num_outputs);
         result.m_status = request->get_generation_stream()->get_status();
 
-        // Always collect intermediate hidden states when model outputs them.
+        // Rows exist only for requests that exported Accumulate (return_omni_outputs).
         result.m_intermediate_hidden_states.resize(num_outputs);
         result.m_full_token_ids.resize(num_outputs);
         const auto& prompt_ids = request->get_prompt_ids();

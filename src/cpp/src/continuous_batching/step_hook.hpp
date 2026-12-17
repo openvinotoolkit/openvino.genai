@@ -8,6 +8,7 @@
 #include <optional>
 #include <vector>
 
+#include "continuous_batching/hidden_state_export.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "sampling/sampling_overrides.hpp"
 #include "sequence_group.hpp"
@@ -70,6 +71,12 @@ public:
     /// @brief After sampling, before handles are notified: one outcome per request, in order. requests have state,
     /// sampled in this step and have exactly one sequence, get_sequences().front(), which may have finished.
     virtual std::vector<RequestOutcome> after_sampling(const std::vector<SequenceGroup::Ptr>& requests) = 0;
+
+    /// @brief Asked per forward and once at add time per request with state; must be cheap and not change it.
+    /// get_hidden_state() is valid only in a step where the request exported; answer Accumulate from the first forward.
+    virtual HiddenStateExport hidden_state_export(const SequenceGroup& request) const {
+        return request.requires_sampling() ? HiddenStateExport::Window : HiddenStateExport::None;
+    }
 };
 
 }  // namespace ov::genai
