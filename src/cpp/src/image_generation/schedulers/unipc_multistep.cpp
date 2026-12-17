@@ -250,7 +250,7 @@ void UniPCMultistepScheduler::multistep_uni_p_bh_update(const float* x,
 
     const bool predict_x0 = m_config.predict_x0;
     const float x_coef = predict_x0 ? sigma_t / sigma_s0 : alpha_t / alpha_s0;
-    const float m0_coef = predict_x0 ? alpha_t * h_phi_1 : sigma_t * h_phi_1;
+    const float m0_coef = predict_x0 ? alpha_t * h_phi_1 : alpha_t * sigma_s0 / alpha_s0 - sigma_t;
     const float res_coef = predict_x0 ? alpha_t * B_h : sigma_t * B_h;
     const size_t num_history = rhos_p.size();
     for (size_t j = 0; j < size; ++j) {
@@ -306,7 +306,7 @@ void UniPCMultistepScheduler::multistep_uni_c_bh_update(const std::vector<float>
 
     const bool predict_x0 = m_config.predict_x0;
     const float x_coef = predict_x0 ? sigma_t / sigma_s0 : alpha_t / alpha_s0;
-    const float m0_coef = predict_x0 ? alpha_t * h_phi_1 : sigma_t * h_phi_1;
+    const float m0_coef = predict_x0 ? alpha_t * h_phi_1 : alpha_t * sigma_s0 / alpha_s0 - sigma_t;
     const float res_coef = predict_x0 ? alpha_t * B_h : sigma_t * B_h;
     const float rho_t = rhos_c.back();
     const size_t num_history = rks.size();
