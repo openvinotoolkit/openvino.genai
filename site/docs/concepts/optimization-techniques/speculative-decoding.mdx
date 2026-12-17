@@ -582,7 +582,7 @@ For Gemma4 MTP, export the target and its assistant separately.
 
 ### Configuration and Usage
 
-Setup folder the draft model with the folder where draft model are placed. For Qwen model famuly it will be the same model as target model, the folder should include `openvino_mtp_model.xml`. For the Gemma4 the model will be placed in the separate folder(`openvino_model.xml`). And setup `num_assistant_tokens`, which must be positive.
+Pass the directory containing the draft model to `draft_model`. For the Qwen model family, use the target model's directory, which must contain `openvino_mtp_model.xml`. For Gemma4, use the separate assistant directory containing `openvino_model.xml`. Set `num_assistant_tokens` to a positive value.
 
 <LanguageTabs>
     <TabItemPython>

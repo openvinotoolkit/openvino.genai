@@ -465,28 +465,6 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_vlm(
         results.emplace_back(gen_result);
         statuses.push_back(result.m_status);
     }
-    if (m_is_chat_conversation) {
-        m_inputs_embedder->update_chat_history(results[0].texts[0], encoded_results[0].m_status);
-        if (encoded_results[0].m_status != ov::genai::GenerationStatus::CANCEL) {
-            m_image_id += encoded_images.size();
-            m_video_id += encoded_videos.size();
-            m_audio_id += encoded_audios.size();
-            m_history.push_back({{"role", "assistant"}, {"content", results[0].texts[0]}});
-        } else {
-            m_history.pop_back();
-            for (size_t idx = 0; idx < encoded_images.size(); idx++) {
-                m_history_image_ids.pop_back();
-                m_history_images.pop_back();
-            }
-            for (size_t idx = 0; idx < encoded_videos.size(); idx++) {
-                m_history_video_ids.pop_back();
-                m_history_videos.pop_back();
-            }
-            m_history_audios.resize(history_audios_before);
-            m_history_audio_ids.resize(history_audio_ids_before);
-            m_history_vision_count.pop_back();
-        }
-    }
     return {std::move(results), std::move(statuses)};
 }
 

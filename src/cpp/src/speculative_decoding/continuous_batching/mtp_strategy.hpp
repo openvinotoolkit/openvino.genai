@@ -11,6 +11,15 @@
 
 namespace ov::genai {
 
+namespace detail {
+
+// Returns the PA cache layers of model whose key cache width (num_k_heads * k_head_size) is widths[0] and widths[1].
+// For each width, the layer is the last PagedAttentionExtension in the model with that width.
+std::array<size_t, 2> find_gemma4_pa_cache_layers(const std::shared_ptr<ov::Model>& model,
+                                                  const std::array<size_t, 2>& widths);
+
+}  // namespace detail
+
 // MTP strategy: draft consumes main last_hidden_state plus shifted token embeddings.
 class ContinuousBatchingPipeline::MtpDecodingImpl : public ContinuousBatchingPipeline::SpeculativeDecodingImpl {
 public:

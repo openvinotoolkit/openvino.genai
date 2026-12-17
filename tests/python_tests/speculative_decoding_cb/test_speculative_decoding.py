@@ -969,7 +969,9 @@ def test_gemma4_mtp_pa_streamer_end_returns_verified_tokens(gemma4_mtp_vlm_model
         {"draft_model": draft_model(assistant_path, "CPU")},
     )
     # The random assistant drafts tokens the target rejects, so unverified candidates break the prefix.
-    actual = pipeline.generate([prompt], [config], lambda _: status)[0].m_generation_ids[0]
+    result = pipeline.generate([prompt], [config], lambda _: status)[0]
+    actual = result.m_generation_ids[0]
+    assert result.m_status == (GenerationStatus.STOP if status == StreamingStatus.STOP else GenerationStatus.CANCEL)
     assert len(actual) < len(expected)
     assert expected.startswith(actual)
 

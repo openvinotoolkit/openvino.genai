@@ -25,8 +25,10 @@ constexpr std::array<const char*, 4> gemma4_shared_kv_names = {
     "full_attention_key", "full_attention_value", "sliding_attention_key", "sliding_attention_value"
 };
 
-std::array<size_t, 2> find_gemma4_pa_cache_layers(const std::shared_ptr<ov::Model>& model,
-                                                  const std::array<size_t, 2>& widths) {
+}  // namespace
+
+std::array<size_t, 2> detail::find_gemma4_pa_cache_layers(const std::shared_ptr<ov::Model>& model,
+                                                          const std::array<size_t, 2>& widths) {
     std::map<size_t, size_t> last_layer_by_width;
     constexpr char cache_prefix[] = "key_cache.";
     for (const auto& node : model->get_ordered_ops()) {
@@ -52,6 +54,8 @@ std::array<size_t, 2> find_gemma4_pa_cache_layers(const std::shared_ptr<ov::Mode
                     "Gemma4 MTP target PA must have matching full and sliding cache widths.");
     return {last_layer_by_width.at(widths[0]), last_layer_by_width.at(widths[1])};
 }
+
+namespace {
 
 void validate_mtp_generation_config(const GenerationConfig& config) {
     OPENVINO_ASSERT(config.assistant_confidence_threshold == 0.f,
@@ -383,8 +387,8 @@ ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::Gemma4MtpDecodingImpl(
         const auto shape = draft_model->input(gemma4_shared_kv_names[i]).get_partial_shape();
         shared_kv_widths[i] = shape[1].get_length() * shape[3].get_length();
     }
-    m_main_cache_layers = find_gemma4_pa_cache_layers(main_desc.model,
-                                                      {shared_kv_widths[0], shared_kv_widths[2]});
+    m_main_cache_layers = detail::find_gemma4_pa_cache_layers(main_desc.model,
+                                                              {shared_kv_widths[0], shared_kv_widths[2]});
     utils::apply_gather_before_matmul_transformation(main_desc.model);
 
     m_main_pipeline = std::make_shared<ContinuousBatchingForMtpDecodingImpl>(
@@ -435,8 +439,8 @@ ContinuousBatchingPipeline::Gemma4MtpDecodingImpl::Gemma4MtpDecodingImpl(
         OPENVINO_ASSERT(!ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(node),
                         "Gemma4 MTP draft still contains SDPA after the PA transformation.");
     }
-    const auto draft_layers = find_gemma4_pa_cache_layers(draft_model,
-                                                           {shared_kv_widths[0], shared_kv_widths[2]});
+    const auto draft_layers = detail::find_gemma4_pa_cache_layers(draft_model,
+                                                                   {shared_kv_widths[0], shared_kv_widths[2]});
     for (size_t i = 0; i < m_draft_cache_names.size(); ++i) {
         m_draft_cache_names[i] = (i % 2 == 0 ? "key_cache." : "value_cache.") +
                                   std::to_string(draft_layers[i / 2]);

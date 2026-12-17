@@ -82,7 +82,7 @@ SchedulerConfig get_vlm_scheduler_config(const ov::AnyMap& user_properties, bool
                         "set scheduler_config.dynamic_split_fuse to false");
     }
 
-    auto default_scheduler = utils::get_latency_oriented_scheduler_config();
+    auto default_scheduler = utils::get_latency_oriented_scheduler_config(user_properties);
     if (bidirectional_image_attention) {
         default_scheduler.enable_prefix_caching = false;
         default_scheduler.dynamic_split_fuse = false;
