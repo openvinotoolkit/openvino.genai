@@ -76,12 +76,6 @@ public:
     VLMDecodedResults generate(const std::string& prompt, const ov::AnyMap& config_map) override;
     VLMDecodedResults generate(const ChatHistory& history, const ov::AnyMap& config_map) override;
 
-    /// @brief Activate chat mode (legacy stateful path; deprecated on `VLMPipeline` itself
-    /// but kept on the internal base because OmniPipeline / pipeline_base.cpp still calls
-    /// these to thread through impls).
-    virtual void start_chat(const std::string& system_message) = 0;
-    virtual void finish_chat() = 0;
-
     void set_attention_backend(const std::string& attention_backend) {
         m_attention_backend = attention_backend;
     }
