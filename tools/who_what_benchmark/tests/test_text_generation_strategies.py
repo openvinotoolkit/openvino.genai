@@ -6,6 +6,7 @@ import logging
 import pytest
 
 import pandas as pd
+import torch
 
 from pathlib import Path
 from whowhatbench import GenerationResults, TextEvaluator, TextGenerationContext, TextGenerationFn
@@ -25,6 +26,7 @@ from whowhatbench.text_generation_strategies import (  # noqa: E402
 )
 
 from whowhatbench.artifacts_manager import Metrics  # noqa: E402
+from whowhatbench.text_evaluator import prepare_kld_prompt_blocks  # noqa: E402
 
 from conftest import run_wwb  # noqa: E402
 from test_cli_text import base_model_path, target_model_path  # noqa: E402
@@ -152,6 +154,27 @@ def test_cli_genai_self_sufficient_strategy(chdir_tmp):
     assert "similarity" in metrics.columns
     assert metrics["similarity"].values[0] > 0.99
     assert "kl_divergency" not in metrics.columns
+
+
+class _RuntimeBlockTokenizer:
+    def __call__(self, text, return_tensors=None):
+        del return_tensors
+        return {"input_ids": torch.tensor([[ord(char) for char in text]], dtype=torch.long)}
+
+    def decode(self, token_ids, clean_up_tokenization_spaces=False):
+        del clean_up_tokenization_spaces
+        return "".join(chr(int(value)) for value in token_ids)
+
+
+def test_prepare_kld_prompt_blocks_runtime_limit():
+    tokenizer = _RuntimeBlockTokenizer()
+    blocks = prepare_kld_prompt_blocks(
+        tokenizer,
+        ["abcd", "efgh"],
+        block_size=4,
+        limit=1,
+    )
+    assert blocks == ["abcd"]
 
 
 def test_cli_reference_strategy_kl_divergency(tmp_path):

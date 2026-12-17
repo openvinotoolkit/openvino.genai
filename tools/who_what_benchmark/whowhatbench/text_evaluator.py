@@ -20,6 +20,22 @@ PROMPTS_FILE = 'text_prompts.yaml'
 LONG_PROMPTS_FILE = 'text_long_prompts.yaml'
 
 
+def prepare_kld_prompt_blocks(tokenizer, prompts, block_size=512, limit=None):
+    row_separator = "\n\n"
+    text = row_separator.join(row for row in prompts if isinstance(row, str) and row.strip())
+    token_ids = tokenizer(text, return_tensors="pt")["input_ids"][0]
+    block_count = token_ids.numel() // block_size
+    if limit is not None:
+        block_count = min(block_count, int(limit))
+    return [
+        tokenizer.decode(
+            token_ids[index * block_size:(index + 1) * block_size],
+            clean_up_tokenization_spaces=False,
+        )
+        for index in range(block_count)
+    ]
+
+
 @register_evaluator("text")
 class TextEvaluator(BaseEvaluator):
     def __init__(
@@ -225,7 +241,18 @@ class TextEvaluator(BaseEvaluator):
             data = pd.DataFrame.from_dict(prompt_data[self.language])
 
         prompt_data = data["prompts"]
-        prompts = prompt_data.values if self.num_samples is None else prompt_data.values[: self.num_samples]
+        prompts = prompt_data.values
+
+        if Metrics.KL_DIVERGENCY.value in self.metrics_list and self.tokenizer is not None:
+            prompts = prepare_kld_prompt_blocks(
+                self.tokenizer,
+                prompts,
+                block_size=self.kld_ctx or 512,
+                limit=self.num_samples,
+            )
+            prompts = pd.Series(prompts).values
+        elif self.num_samples is not None:
+            prompts = prompts[: self.num_samples]
 
         sd_metrics = SDMetricsCollector()
         artifacts_collector = ArtifactsManager(self.requisted_artifacts, output_dir)
