@@ -1,9 +1,12 @@
 import os
+import random
+import re
 import pytest
 import logging
 import shutil
 import subprocess  # nosec B404
 import sys
+import time
 
 from pathlib import Path
 from typing import Any, Callable, Dict
@@ -92,6 +95,10 @@ MODELS: Dict[str, Dict[str, Any]] = {
     "stable-diffusion-3-tiny-random": {"name": "yujiepan/stable-diffusion-3-tiny-random", "convert_args": []},
     "tiny-random-flux": {"name": "optimum-intel-internal-testing/tiny-random-flux", "convert_args": []},
     "tiny-random-flux-fill": {"name": "optimum-intel-internal-testing/tiny-random-flux-fill", "convert_args": []},
+    "tiny-random-qwen-image-2.1": {
+        "name": "optimum-intel-internal-testing/tiny-random-qwen-image-2.1",
+        "convert_args": ["--trust-remote-code", "--task", "image-to-image"],
+    },
     "tiny-random-ltx-video": {"name": "optimum-intel-internal-testing/tiny-random-ltx-video", "convert_args": []},
     "tiny-random-ltx2": {"name": "optimum-intel-internal-testing/tiny-random-ltx2", "convert_args": []},
     "tiny-videochat-flash-qwen": {
@@ -228,19 +235,97 @@ def session_setup_teardown():
             logger.info(f"Skipped temporary directory cleanup because it doesn't exist: {ov_cache_dir}")
 
 
+# wwb output of a run that failed on a Hugging Face Hub rate limit or a network error, which a later run can pass.
+# Keep in sync with the --only-rerun pattern of PYTEST_ADDOPTS in the "Tests" step of the genai_tests_wheel jobs.
+WWB_TRANSIENT_ERROR = re.compile(
+    r"Too Many Requests|\b5\d\d Server Error|Gateway Time-?out|Temporary failure in name resolution"
+    r"|Name or service not known|nodename nor servname provided|getaddrinfo failed|Connection reset by peer"
+    r"|forcibly closed by the remote host|Server disconnected without sending a response|Read timed out"
+    r"|The read operation timed out"
+)
+# The Hugging Face Hub reports when the rate limit window frees up: "Retry after 45 seconds (0/3000 requests ...)".
+WWB_RETRY_AFTER = re.compile(r"Retry after (\d+) seconds")
+WWB_DEFAULT_RETRY_DELAY_SECONDS = 30
+WWB_MAX_RETRY_DELAY_SECONDS = 120
+# CI jobs share one Hugging Face token, so jobs rate-limited together get the same Retry-After.
+# A random extra delay spreads their reruns instead of starting them all at the same moment.
+WWB_MAX_RETRY_JITTER_SECONDS = 30
+WWB_MAX_ATTEMPTS = 3
+# Caps the total wait of a session, so that a long outage fails the job instead of running into its timeout.
+WWB_MAX_SESSION_RETRIES = 2
+_wwb_session_retries = 0
+
+
+def _wwb_retry_delay(output: str) -> float | None:
+    """Returns the seconds to wait before rerunning a failed wwb command, or None if the failure is not transient."""
+    if not output or not WWB_TRANSIENT_ERROR.search(output):
+        return None
+    retry_after = [int(seconds) for seconds in WWB_RETRY_AFTER.findall(output)]
+    # A few extra seconds so the rerun does not start right at the window boundary
+    delay = max(retry_after) + 5 if retry_after else WWB_DEFAULT_RETRY_DELAY_SECONDS
+    delay += random.uniform(0, WWB_MAX_RETRY_JITTER_SECONDS)  # nosec B311
+    return round(min(delay, WWB_MAX_RETRY_DELAY_SECONDS), 1)
+
+
+def write_les_predictor(path: Path, hidden_size: int = 8, num_experts: int = 4, decoder_layers=(2,)) -> Path:
+    """Writes a random LES predictor file (expert_predictors.<layer>.* tensors in safetensors format).
+
+    Devices without LES support (e.g. CPU) only read the file and ignore the predictor, so the file does not need to
+    match the model: it checks that --les-predictor reaches the pipeline.
+    """
+    import json
+    import struct
+
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    tensors = {}
+    for layer in decoder_layers:
+        prefix = f"expert_predictors.{layer}."
+        tensors[prefix + "weight"] = rng.standard_normal((num_experts, hidden_size), dtype=np.float32)
+        tensors[prefix + "previous_weight"] = rng.standard_normal((num_experts, hidden_size), dtype=np.float32)
+        tensors[prefix + "selection_bias"] = rng.standard_normal(num_experts, dtype=np.float32)
+        tensors[prefix + "input_mode_code"] = np.array(2, dtype=np.int64)  # current + previous token
+
+    header, data = {}, b""
+    for name, tensor in tensors.items():
+        raw = tensor.tobytes()
+        header[name] = {
+            "dtype": "F32" if tensor.dtype == np.float32 else "I64",
+            "shape": list(tensor.shape),
+            "data_offsets": [len(data), len(data) + len(raw)],
+        }
+        data += raw
+    header_bytes = json.dumps(header).encode()
+    header_bytes += b" " * (-len(header_bytes) % 8)
+    path = Path(path)
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + data)
+    return path
+
+
 def run_wwb(args: list[str], env=None):
+    global _wwb_session_retries
+
     command = ["wwb"] + args
     base_env = {"TRANSFORMERS_VERBOSITY": "debug", "PYTHONIOENCODING": "utf-8", **os.environ}
     if env:
         base_env.update(env)
 
-    try:
-        return subprocess.check_output(
-            command,
-            stderr=subprocess.STDOUT,
-            encoding="utf-8",
-            env=base_env,
-        )
-    except subprocess.CalledProcessError as error:
-        logger.error(f"'{' '.join(map(str, command))}' returned {error.returncode}. Output:\n{error.output}")
-        raise
+    for attempt in range(1, WWB_MAX_ATTEMPTS + 1):
+        try:
+            return subprocess.check_output(
+                command,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                env=base_env,
+            )
+        except subprocess.CalledProcessError as error:
+            logger.error(f"'{' '.join(map(str, command))}' returned {error.returncode}. Output:\n{error.output}")
+            delay = _wwb_retry_delay(error.output)
+            if delay is None or attempt == WWB_MAX_ATTEMPTS or _wwb_session_retries >= WWB_MAX_SESSION_RETRIES:
+                raise
+            _wwb_session_retries += 1
+            logger.warning(
+                f"wwb failed on a transient error (attempt {attempt}/{WWB_MAX_ATTEMPTS}), retrying in {delay} s"
+            )
+            time.sleep(delay)

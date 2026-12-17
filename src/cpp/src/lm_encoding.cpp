@@ -313,7 +313,7 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
         }
 
         for (size_t i = 0; i < active_sequence_groups.size(); i++) {
-            beam_offsets[active_sequence_groups.at(i)->get_request_id()] = i == 0 ? 0 : (active_sequence_groups.at(i - 1)->num_running_seqs() + beam_offsets[i - 1]);
+            beam_offsets[active_sequence_groups.at(i)->get_request_id()] = i == 0 ? 0 : (active_sequence_groups.at(i - 1)->num_running_seqs() + beam_offsets.at(active_sequence_groups.at(i - 1)->get_request_id()));
         }
 
         if (m_embedding) {
@@ -421,6 +421,8 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
             finish_info.results.tokens.push_back(sequence->get_generated_ids());
             finish_info.results.scores.push_back(score);
             finish_info.results.finish_reasons.push_back(finish_reason);
+            finish_info.results.top_logprobs.push_back(sequence->get_top_logprobs());
+            finish_info.results.token_id_logprobs.push_back(sequence->get_token_id_logprobs());
         }
     }
 

@@ -31,7 +31,7 @@ struct Logits {
     // SamplingDistribution owns the max scan and the expf().
     bool m_defer_expf = false;
 
-    // Set by FullVocabLogSumExpTransform when logprobs > 0 for multinomial sampling.
+    // Set when logprobs > 0 by FullVocabLogSumExpTransform, or before it by get_position_logprobs() of the sampler.
     // Holds log(Σ exp(raw_logit_i)) over ALL N vocabulary tokens computed from the original
     // model output, before any penalty, filter, or temperature transform.
     //
@@ -99,6 +99,11 @@ public:
     virtual void accept_tokens(const TokenIds& input_ids) = 0;
 };
 
+// Ties are ordered by index, so the order does not depend on the sort implementation.
+inline bool is_more_likely(const Token& lhs, const Token& rhs) {
+    return lhs.m_log_prob > rhs.m_log_prob || (lhs.m_log_prob == rhs.m_log_prob && lhs.m_index < rhs.m_index);
+}
+
 
 // The nucleus is the shortest prefix of the tokens sorted by descending probability whose mass exceeds top_p, or every
 // token if no prefix does. The tokens with p >= threshold form a prefix of the same order, so once their mass exceeds
@@ -144,10 +149,7 @@ public:
                         selected.push_back(logits.m_vector[i]);
             }
             // Ties are ordered by index, so the nucleus and the sampled token do not depend on the sort implementation.
-            std::sort(selected.begin(), selected.end(), [](const Token& lhs, const Token& rhs) {
-                return lhs.m_log_prob > rhs.m_log_prob ||
-                       (lhs.m_log_prob == rhs.m_log_prob && lhs.m_index < rhs.m_index);
-            });
+            std::sort(selected.begin(), selected.end(), is_more_likely);
             float sum = 0.0f;
             for (size_t i = 0; i < selected.size(); ++i) {
                 sum += selected[i].m_log_prob;
@@ -312,6 +314,15 @@ protected:
     size_t m_top_k = 0;
 };
 
+// log(Σ exp(logit_i)) of the model output of one position.
+inline float log_sum_exp(const float* logits, size_t size) {
+    const float max_logit = *std::max_element(logits, logits + size);
+    float sum = 0.0f;
+    for (size_t i = 0; i < size; ++i)
+        sum += exp_flush_tail(logits[i] - max_logit);
+    return logf(sum) + max_logit;
+}
+
 // Computes log(Σ exp(raw_logit_i)) over the full vocabulary and stores it in
 // Logits::m_full_vocab_log_sum_exp.  Must run first, before m_data is modified or m_vector
 // is created, so it captures the original model logits.
@@ -328,11 +339,10 @@ public:
     void apply(Logits& logits) override {
         OPENVINO_ASSERT(!logits.is_vector_initialized(),
             "FullVocabLogSumExpTransform must run before any transform that modifies m_data or creates m_vector");
-        const float max_logit = *std::max_element(logits.m_data, logits.m_data + logits.m_size);
-        float sum = 0.0f;
-        for (size_t i = 0; i < logits.m_size; ++i)
-            sum += exp_flush_tail(logits.m_data[i] - max_logit);
-        logits.m_full_vocab_log_sum_exp = logf(sum) + max_logit;
+        // The sampler has already computed it if it also returns top_logprobs or logprob_token_ids results.
+        if (std::isnan(logits.m_full_vocab_log_sum_exp)) {
+            logits.m_full_vocab_log_sum_exp = log_sum_exp(logits.m_data, logits.m_size);
+        }
     }
 };
 
@@ -525,6 +535,71 @@ public:
 protected:
     size_t m_applicable_tensor_len = std::numeric_limits<size_t>::max();
     std::set<int64_t> m_stop_token_ids;
+};
+
+/// Caps the reasoning (thinking) section at `budget` generated tokens: once the budget is
+/// spent and the end-of-reasoning token has not been generated, every logit except
+/// `end_token_id` is suppressed so the reasoning section is force-closed and the model
+/// continues with the visible answer.
+///
+/// The count starts with the first generated token, NOT with a reasoning-opening tag:
+/// some models reason without emitting the opening tag (abliterated weights) and a
+/// prefilled closed reasoning block in the prompt does not stop them from rambling
+/// (see https://github.com/openvinotoolkit/openvino.genai/issues/4368), so relying on
+/// tag detection would miss exactly the pathological cases the budget exists for.
+///
+/// Must be the last transform in the pipeline: by then filters like top_k/top_p have
+/// already truncated the candidate set (m_vector), so the forced token replaces the
+/// candidates rather than being masked away by them.
+class ThinkingBudgetTransform : public IStatefulLogitTransformer {
+public:
+    ThinkingBudgetTransform(size_t budget, int64_t end_token_id) :
+        m_budget(budget), m_end_token_id(end_token_id) {
+        OPENVINO_ASSERT(end_token_id >= 0, "ThinkingBudgetTransform requires a non-negative end_token_id");
+    }
+
+    // Notified with every newly generated token while the transform is applicable.
+    void accept_tokens(const TokenIds& input_ids) override {
+        for (const auto token_id : input_ids) {
+            if (token_id == m_end_token_id) {
+                // The reasoning section closed naturally within the budget: never intervene.
+                m_closed = true;
+                return;
+            }
+        }
+    }
+
+    void apply(Logits& logits) override {
+        if (m_generated_tokens_cnt < m_budget) {
+            return;  // still within the budget, do not touch the logits
+        }
+        // Force-close: only the end-of-reasoning token can be generated this step.
+        if (logits.is_vector_initialized()) {
+            // The candidate set was truncated by upstream filters (top_k/top_p), so replace
+            // it: the end token must be drawable even if the filters would have dropped it.
+            logits.m_vector[0] = Token(1.0f, m_end_token_id);
+            logits.resize(1);
+        } else {
+            const float minus_inf = -std::numeric_limits<float>::infinity();
+            for (size_t i = 0; i < logits.m_size; ++i) {
+                logits.m_data[i] = minus_inf;
+            }
+            logits.m_data[m_end_token_id] = 1.0f;
+        }
+    }
+
+    // Called with the engine's count of already generated tokens before every apply()
+    // and before every accept_tokens(); stash it since apply() does not receive the count.
+    bool is_applicable(size_t generated_tokens_cnt) override {
+        m_generated_tokens_cnt = generated_tokens_cnt;
+        return !m_closed;  // stay applicable to keep receiving accept_tokens while active
+    }
+
+protected:
+    size_t m_budget;
+    int64_t m_end_token_id;
+    bool m_closed = false;
+    size_t m_generated_tokens_cnt = 0;
 };
 
 class SuppressTokensTransform : public ILogitTransformer {

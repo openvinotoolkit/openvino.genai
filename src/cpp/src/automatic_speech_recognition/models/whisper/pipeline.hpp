@@ -61,6 +61,8 @@ private:
         config.task = asr_config.task;
         config.return_timestamps = asr_config.return_timestamps;
         config.word_timestamps = asr_config.word_timestamps;
+        config.return_avg_logprob = asr_config.return_avg_logprob;
+        config.return_no_speech_prob = asr_config.return_no_speech_prob;
         config.alignment_heads = asr_config.alignment_heads;
         config.initial_prompt = asr_config.initial_prompt;
         config.hotwords = asr_config.hotwords;
@@ -107,6 +109,43 @@ private:
                 words.push_back({word.start_ts, word.end_ts, std::move(word.word), std::move(word.token_ids)});
             }
             result.words = {std::move(words)};
+        }
+
+        if (whisper_result.avg_logprobs.has_value()) {
+            auto& avg_logprobs = *whisper_result.avg_logprobs;
+            const size_t num_texts = result.texts.size();
+            OPENVINO_ASSERT(avg_logprobs.size() == num_texts,
+                            "Whisper avg_logprobs has ",
+                            avg_logprobs.size(),
+                            " rows, but there are ",
+                            num_texts,
+                            " transcriptions.");
+            if (!result.metadata.has_value()) {
+                result.metadata = std::vector<ov::AnyMap>(num_texts);
+            }
+            OPENVINO_ASSERT(result.metadata->size() == num_texts,
+                            "ASR metadata has ",
+                            result.metadata->size(),
+                            " entries, but there are ",
+                            num_texts,
+                            " transcriptions.");
+            for (size_t i = 0; i < num_texts; ++i) {
+                (*result.metadata)[i]["avg_logprobs"] = std::move(avg_logprobs[i]);
+            }
+        }
+
+        if (whisper_result.no_speech_probs.has_value()) {
+            auto& no_speech_probs = *whisper_result.no_speech_probs;
+            OPENVINO_ASSERT(no_speech_probs.size() == result.texts.size(),
+                            "Whisper no_speech_probs must have one entry per transcription.");
+            if (!result.metadata.has_value()) {
+                result.metadata.emplace(result.texts.size());
+            }
+            OPENVINO_ASSERT(result.metadata->size() == result.texts.size(),
+                            "ASR metadata must have one entry per transcription.");
+            for (size_t i = 0; i < no_speech_probs.size(); ++i) {
+                (*result.metadata)[i]["no_speech_probs"] = std::move(no_speech_probs[i]);
+            }
         }
 
         return result;

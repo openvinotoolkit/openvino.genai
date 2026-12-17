@@ -4,8 +4,10 @@
 
 #include "llm/pipeline_stateful.hpp"
 
+#include "les_predictor/les_predictor.hpp"
 #include "lora/helper.hpp"
 #include "lm_encoding.hpp"
+#include "logger.hpp"
 #include "openvino/genai/text_streamer.hpp"
 
 #include "utils.hpp"
@@ -34,7 +36,7 @@ StatefulLLMPipeline::StatefulLLMPipeline(
     const std::string& device,
     const ov::AnyMap& properties)
     : StatefulLLMPipeline{
-        utils::read_model(models_path, properties),
+        utils::read_model(models_path, properties, ov::genai::ExtensionList{}),
         tokenizer,
         device,
         properties,
@@ -69,6 +71,16 @@ StatefulLLMPipeline::StatefulLLMPipeline(
     if (m_generation_config.adapters) {
         m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
         m_adapter_controller = AdapterController(model, *m_generation_config.adapters, device);   // TODO: Make the prefix name configurable
+    }
+    // lookahead expert scheduling: the LES predictor heads run in the device plugin, apart from the model
+    std::optional<LESPredictor> les_predictor;
+    if (les::extract_from_properties(filtered_properties, les_predictor)) {
+        if (m_is_npu) {
+            // a performance hint that does not change the results: ignored like on other devices without LES support
+            GENAI_WARN("LES predictor: device %s does not support LES, the predictor is not used", device.c_str());
+        } else {
+            les::add_plugin_properties(filtered_properties, device, model, *les_predictor);
+        }
     }
     ov::CompiledModel compiled_model;
     if (m_is_npu) {
@@ -157,6 +169,7 @@ DecodedResults StatefulLLMPipeline::generate(
     auto start_time = std::chrono::steady_clock::now();
 
     GenerationConfig config = resolve_generation_config(generation_config);
+    utils::assert_no_token_logprobs_for_text(config);
 
     TokenizedInputs encoded_input;
     auto tokenization_start_time = start_time;
@@ -274,6 +287,7 @@ DecodedResults StatefulLLMPipeline::generate(
     auto start_time = std::chrono::steady_clock::now();
 
     GenerationConfig config = resolve_generation_config(generation_config);
+    utils::assert_no_token_logprobs_for_text(config);
 
     OPENVINO_ASSERT(config.apply_chat_template, "Chat template must be applied when using ChatHistory in generate method.");
     OPENVINO_ASSERT(!m_tokenizer.get_chat_template().empty(), "Chat template must not be empty when using ChatHistory in generate method.");
