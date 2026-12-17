@@ -44,12 +44,10 @@ void keep_last_tokens(std::vector<int64_t>& tokens, size_t max_size) {
         tokens.erase(tokens.begin(), tokens.end() - max_size);
     }
 }
-}  // namespace
 
-namespace ov {
-namespace genai {
-
-void truncate_context_tokens(WhisperContextTokens& context_tokens, size_t max_target_positions) {
+// Keeps only the last tokens of the context so that it takes less than half of the decoder positions.
+// The initial prompt is placed before the hotwords, so it is shortened first.
+void truncate_context_tokens(ov::genai::WhisperContextTokens& context_tokens, size_t max_target_positions) {
     // same limit as in openai-whisper, one position is taken by <|startofprev|>
     const size_t max_context_size = std::max<size_t>(max_target_positions / 2, 1) - 1;
     const size_t context_size = context_tokens.initial_prompt.size() + context_tokens.hotwords.size();
@@ -64,6 +62,10 @@ void truncate_context_tokens(WhisperContextTokens& context_tokens, size_t max_ta
     keep_last_tokens(context_tokens.hotwords, max_context_size);
     keep_last_tokens(context_tokens.initial_prompt, max_context_size - context_tokens.hotwords.size());
 }
+}  // namespace
+
+namespace ov {
+namespace genai {
 
 std::pair<WhisperContextTokens, float> prepare_context_tokens(const WhisperGenerationConfig& config,
                                                               const WhisperConfig& model_config,

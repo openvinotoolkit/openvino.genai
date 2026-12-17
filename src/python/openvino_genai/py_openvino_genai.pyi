@@ -169,6 +169,8 @@ class ASRGenerationConfig(GenerationConfig):
     
         :param initial_prompt: Initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing
                                window. Can be used to steer the model to use particular spellings or styles.
+                               For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. When their
+                               combined length exceeds it, tokens are removed from the beginning of `initial_prompt` first.
     
                                Example::
     
@@ -181,6 +183,8 @@ class ASRGenerationConfig(GenerationConfig):
     
         :param hotwords: Hotwords tokens passed as a previous transcription (after `<|startofprev|>` token) to all processing windows.
                          Can be used to steer the model to use particular spellings or styles.
+                         For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. If `hotwords`
+                         alone exceeds it, `initial_prompt` is omitted and only the last 223 tokens of `hotwords` are used.
     
                          Example::
     
@@ -449,6 +453,8 @@ class ASRPipeline:
         
             :param initial_prompt: Initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing
                                    window. Can be used to steer the model to use particular spellings or styles.
+                                   For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. When their
+                                   combined length exceeds it, tokens are removed from the beginning of `initial_prompt` first.
         
                                    Example::
         
@@ -461,6 +467,8 @@ class ASRPipeline:
         
             :param hotwords: Hotwords tokens passed as a previous transcription (after `<|startofprev|>` token) to all processing windows.
                              Can be used to steer the model to use particular spellings or styles.
+                             For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. If `hotwords`
+                             alone exceeds it, `initial_prompt` is omitted and only the last 223 tokens of `hotwords` are used.
         
                              Example::
         
@@ -7756,6 +7764,8 @@ class WhisperGenerationConfig(GenerationConfig):
     
         :param initial_prompt: Initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing
         window. Can be used to steer the model to use particular spellings or styles.
+        For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. When their
+        combined length exceeds it, tokens are removed from the beginning of `initial_prompt` first.
     
         Example:
           auto result = pipeline.generate(raw_speech);
@@ -7767,6 +7777,8 @@ class WhisperGenerationConfig(GenerationConfig):
     
         :param hotwords:  Hotwords tokens passed as a previous transcription (after `<|startofprev|>` token) to the all processing windows.
         Can be used to steer the model to use particular spellings or styles.
+        For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. If `hotwords`
+        alone exceeds it, `initial_prompt` is omitted and only the last 223 tokens of `hotwords` are used.
     
         Example:
           auto result = pipeline.generate(raw_speech);
@@ -8037,6 +8049,8 @@ class WhisperPipeline:
         
             :param initial_prompt: Initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing
             window. Can be used to steer the model to use particular spellings or styles.
+            For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. When their
+            combined length exceeds it, tokens are removed from the beginning of `initial_prompt` first.
         
             Example:
               auto result = pipeline.generate(raw_speech);
@@ -8048,6 +8062,8 @@ class WhisperPipeline:
         
             :param hotwords:  Hotwords tokens passed as a previous transcription (after `<|startofprev|>` token) to the all processing windows.
             Can be used to steer the model to use particular spellings or styles.
+            For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. If `hotwords`
+            alone exceeds it, `initial_prompt` is omitted and only the last 223 tokens of `hotwords` are used.
         
             Example:
               auto result = pipeline.generate(raw_speech);

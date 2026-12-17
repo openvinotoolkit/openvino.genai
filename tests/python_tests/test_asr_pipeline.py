@@ -1319,36 +1319,76 @@ def test_beam_search(model_descr, sample_from_dataset, pipeline_type, return_tim
     compare_results(hf_result, genai_result)
 
 
+STEERING_CONTEXT = "Mr. Kwilter is known for his work."
+FILLER_CONTEXT = "We met at the office on Monday and talked about the plan for the next quarter. "
+
+
+def keep_last_context_tokens(tokenizer, text: str, max_tokens: int) -> str:
+    # GenAI adds a leading space before tokenizing the context
+    tokens = tokenizer.encode(" " + text, add_special_tokens=False)
+    assert len(tokens) > max_tokens
+    suffix = tokens[-max_tokens:]
+    shortened = tokenizer.decode(suffix).removeprefix(" ")
+    assert tokenizer.encode(" " + shortened, add_special_tokens=False) == suffix
+    return shortened
+
+
 @pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-def test_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type):
+@pytest.mark.parametrize(
+    "oversized_context, generate_kwargs",
+    [
+        pytest.param({}, {}, id="short"),
+        # Without the limit the model repeats the prompt. max_new_tokens makes such a failure fast.
+        pytest.param(
+            {"initial_prompt": FILLER_CONTEXT * 20 + STEERING_CONTEXT},
+            {"max_new_tokens": 30},
+            id="oversized_initial_prompt",
+        ),
+        # Without the limit the context exceeds max_length, which is checked only if max_new_tokens is not set.
+        pytest.param(
+            {
+                "initial_prompt": FILLER_CONTEXT * 20 + STEERING_CONTEXT,
+                "hotwords": (FILLER_CONTEXT * 7).strip(),
+            },
+            {},
+            id="oversized_initial_prompt_and_hotwords",
+        ),
+    ],
+)
+def test_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type, oversized_context, generate_kwargs):
     model_id, path, hf_pipe, genai_pipe = read_asr_model(model_descr, pipeline_type=pipeline_type)
+
+    if oversized_context:
+        tokenizer = hf_pipe.tokenizer
+        budget = hf_pipe.model.config.max_target_positions // 2 - 1
+        shortened_context = dict(oversized_context)
+        if "hotwords" in oversized_context:
+            # hotwords fit in the budget and are kept, initial_prompt gets the rest
+            budget -= len(tokenizer.encode(" " + oversized_context["hotwords"], add_special_tokens=False))
+        shortened_context["initial_prompt"] = keep_last_context_tokens(
+            tokenizer, oversized_context["initial_prompt"], budget
+        )
+
+        result = genai_pipe.generate(sample_from_dataset, **oversized_context, **generate_kwargs)
+        reference = genai_pipe.generate(sample_from_dataset, **shortened_context, **generate_kwargs)
+        assert result.texts[0] == reference.texts[0]
+        assert "Kwilter" in result.texts[0]
+        assert "Quilter" not in result.texts[0]
+        return
 
     result = genai_pipe.generate(sample_from_dataset)
     assert "Kwilter" not in result.texts[0]
     assert "Quilter" in result.texts[0]
 
     # initial_prompt steers spelling of proper nouns
-    result = genai_pipe.generate(sample_from_dataset, initial_prompt="Mr. Kwilter is known for his work.")
+    result = genai_pipe.generate(sample_from_dataset, initial_prompt=STEERING_CONTEXT)
     assert "Kwilter" in result.texts[0]
     assert "Quilter" not in result.texts[0]
 
-    result = genai_pipe.generate(sample_from_dataset, hotwords="Mr. Kwilter is known for his work.")
+    result = genai_pipe.generate(sample_from_dataset, hotwords=STEERING_CONTEXT)
     assert "Kwilter" in result.texts[0]
     assert "Quilter" not in result.texts[0]
-
-
-@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
-@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
-@pytest.mark.parametrize("parameter", ["initial_prompt", "hotwords"])
-@pytest.mark.parametrize("repeats", [20, 40])
-def test_long_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type, parameter, repeats):
-    _, _, _, genai_pipe = read_asr_model(model_descr, pipeline_type=pipeline_type)
-
-    # 17 tokens per sentence: 20 repeats take more than half of the 448 decoder positions, 40 repeats exceed them
-    context = "We met at the office on Monday and talked about the plan for the next quarter. " * repeats
-    result = genai_pipe.generate(sample_from_dataset, **{parameter: context.strip()})
-    assert "Quilter" in result.texts[0]
 
 
 NO_SPEECH_PROB_REFERENCE_CASES = {
