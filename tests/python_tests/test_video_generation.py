@@ -1807,7 +1807,9 @@ class TestImage2VideoPipeline:
 
 @pytest.mark.parametrize("video_generation_model", [WAN2_2_TI2V_MODEL_ID], indirect=True)
 class TestWanPipeline:
-    WAN_KWARGS = dict(height=32, width=64, num_frames=9, num_inference_steps=3, guidance_scale=3.0, max_sequence_length=16)
+    WAN_KWARGS = dict(
+        height=32, width=64, num_frames=9, num_inference_steps=3, guidance_scale=3.0, max_sequence_length=16
+    )
 
     def test_default_config(self, video_generation_model):
         """'expand_timesteps' in model_index.json selects the Wan2.2 TI2V-5B model card defaults."""
