@@ -126,6 +126,7 @@ DecodedResults StatefulLLMPipeline::generate(
     auto start_time = std::chrono::steady_clock::now();
 
     GenerationConfig config = generation_config.value_or(m_generation_config);
+    utils::assert_no_token_logprobs_for_text(config);
     std::string prompt;
     if (auto input_vector = std::get_if<std::vector<std::string>>(&inputs)) {
         OPENVINO_ASSERT(input_vector->size() == 1u, "Currently only batch size=1 is supported");
@@ -206,6 +207,7 @@ DecodedResults StatefulLLMPipeline::generate(
     auto start_time = std::chrono::steady_clock::now();
 
     GenerationConfig config = generation_config.value_or(m_generation_config);
+    utils::assert_no_token_logprobs_for_text(config);
 
     OPENVINO_ASSERT(config.apply_chat_template, "Chat template must be applied when using ChatHistory in generate method.");
     OPENVINO_ASSERT(!m_tokenizer.get_chat_template().empty(), "Chat template must not be empty when using ChatHistory in generate method.");
@@ -386,6 +388,8 @@ EncodedResults StatefulLLMPipeline::generate(
     results.tokens[0] = sequence->get_generated_ids();
     results.scores[0] = sequence->get_cumulative_log_prob();
     results.finish_reasons[0] = sequence->get_finish_reason();
+    results.top_logprobs = {sequence->get_top_logprobs()};
+    results.token_id_logprobs = {sequence->get_token_id_logprobs()};
     if (results.finish_reasons[0] == GenerationFinishReason::NONE && sequence_group->handle_stopped()) {
         results.finish_reasons[0] = sequence_group->get_generation_stream()->get_finish_reason();
     }
