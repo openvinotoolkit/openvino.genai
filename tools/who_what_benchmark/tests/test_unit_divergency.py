@@ -43,8 +43,9 @@ def test_divergency_does_not_treat_token_id_zero_as_empty():
     assert list(per_question["SDT"]) == [0]
 
 
-def test_fdt_norm_is_the_mean_of_per_answer_shares():
-    # Shares are 4/4 and 0/2. Dividing by the mean reference length (3) would report 1.333 and 0.667.
+def test_fdt_norm_per_row_uses_that_rows_length_and_keeps_the_aggregate():
+    # Per row the shares are 4/4 and 0/2. The aggregate stays sum(FDT) / sum(reference length) = 4/6.
+    # 2/3 is that aggregate, not the second row.
     metric, per_question = evaluate_divergency(
         _WordTokenizer(),
         pd.DataFrame({"answers": ["Yes Yes Yes Yes", "No No"]}),
@@ -52,14 +53,23 @@ def test_fdt_norm_is_the_mean_of_per_answer_shares():
     )
     assert list(per_question["FDT"]) == [4, 0]
     assert list(per_question["FDT norm"]) == pytest.approx([1.0, 0.0])
-    assert metric["FDT norm"] == pytest.approx(0.5)
+    assert metric["FDT norm"] == pytest.approx(2 / 3)
 
 
-def test_fdt_norm_is_zero_when_the_reference_is_empty():
-    metric, per_question = evaluate_divergency(
-        _WordTokenizer(),
-        pd.DataFrame({"answers": [""]}),
-        pd.DataFrame({"answers": ["Yes"]}),
-    )
-    assert list(per_question["FDT norm"]) == pytest.approx([0.0])
-    assert metric["FDT norm"] == pytest.approx(0.0)
+def test_fdt_norm_empty_reference_does_not_warn():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        _, both_empty = evaluate_divergency(
+            _WordTokenizer(),
+            pd.DataFrame({"answers": [""]}),
+            pd.DataFrame({"answers": [""]}),
+        )
+        _, gold_empty = evaluate_divergency(
+            _WordTokenizer(),
+            pd.DataFrame({"answers": [""]}),
+            pd.DataFrame({"answers": ["Yes"]}),
+        )
+    assert list(both_empty["FDT norm"]) == pytest.approx([1.0])
+    assert list(gold_empty["FDT norm"]) == pytest.approx([0.0])
