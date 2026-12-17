@@ -25,6 +25,8 @@ class CacheBlock {
     int m_index;
     size_t m_hash;
     bool m_has_published_hash;
+    // See defer_publication().
+    bool m_publication_deferred;
     std::chrono::time_point<std::chrono::steady_clock> m_timestamp;
 public:
     using Ptr = std::shared_ptr<CacheBlock>;
@@ -34,6 +36,7 @@ public:
           m_index(index),
           m_hash(0),
           m_has_published_hash(false),
+          m_publication_deferred(false),
           m_timestamp(std::chrono::steady_clock::now()) { }
 
     int get_index() const {
@@ -83,6 +86,7 @@ public:
     void set_hash(size_t hash) {
         m_hash = hash;
         m_has_published_hash = true;
+        m_publication_deferred = false;
     }
 
     bool has_published_hash() const {
@@ -91,6 +95,21 @@ public:
 
     void clear_published_hash() {
         m_has_published_hash = false;
+        m_publication_deferred = false;
+    }
+
+    /**
+     * Marks a private block that a prompt chunk stops inside of. The block is published once all its tokens are
+     * scheduled, see BlockManager::publish_last_block(). Other private blocks (copy-on-write copies, speculative
+     * blocks) are not marked and stay private.
+     */
+    void defer_publication() {
+        OPENVINO_ASSERT(!m_has_published_hash, "A published cache block can't defer its publication");
+        m_publication_deferred = true;
+    }
+
+    bool is_publication_deferred() const {
+        return m_publication_deferred;
     }
 
     void set_timestamp(const std::chrono::time_point<std::chrono::steady_clock>& timestamp) {
@@ -2073,11 +2092,12 @@ public:
 
     /**
      * Allocates cache blocks to accommodate the given number of additional tokens for a sequence,
-     * accounting for unused slots in already-allocated blocks. With prefix caching, the blocks that hold the new
-     * tokens are registered under the identity of the tokens computed once these tokens are, see allocate().
+     * accounting for unused slots in already-allocated blocks. The scheduler calls it for prompt tokens before
+     * seq_group->schedule_tokens(num_tokens).
+     * With prefix caching, a block is published once all its tokens are scheduled. The last block of a prompt
+     * chunk that stops inside it stays private and is published by a later chunk, see publish_last_block().
      * @param sequence The sequence to allocate blocks for.
-     * @param seq_group The sequence group to which this sequence belongs. Its scheduled tokens must not include
-     * the num_tokens tokens yet.
+     * @param seq_group The sequence group to which this sequence belongs.
      * @param num_tokens The number of additional tokens to accommodate.
      * @param prompt_size Prompt size for this sequence.
      */
@@ -2087,7 +2107,7 @@ public:
                                                         size_t prompt_size = 0) {
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         std::map<size_t, std::list<size_t>> copy_blocks_map;
-        const size_t scheduled_context_len = seq_group->get_context_len() + num_tokens;
+        const size_t scheduled_len = seq_group->get_context_len() + num_tokens;
         if (m_fixed_blocks_per_sequence > 0) {
             auto seq_id = sequence->get_id();
             size_t current_blocks = 0;
@@ -2098,7 +2118,7 @@ public:
                                        ? m_fixed_blocks_per_sequence - current_blocks
                                        : 0;
             if (blocks_needed > 0) {
-                allocate(sequence, blocks_needed, prompt_size, scheduled_context_len);
+                allocate(sequence, blocks_needed, prompt_size, scheduled_len);
             }
             return copy_blocks_map;
         }
@@ -2109,11 +2129,10 @@ public:
             copy_last_block_if_shared(sequence,
                                       seq_group->get_num_processed_tokens(),
                                       copy_blocks_map);
+            publish_last_block(sequence, sequence->get_generated_len() + prompt_size, scheduled_len);
         }
         if (num_blocks > 0) {
-            allocate(sequence, num_blocks, prompt_size, scheduled_context_len);
-        } else {
-            update_last_block_hash(sequence, scheduled_context_len);
+            allocate(sequence, num_blocks, prompt_size, scheduled_len);
         }
         return copy_blocks_map;
     }
@@ -2594,13 +2613,17 @@ public:
                                           copy_blocks_map);
             }
 
+            if (m_enable_prefix_caching && !private_new_blocks) {
+                publish_last_block(sequence,
+                                   sequence->get_generated_len() + seq_group->get_prompt_len(),
+                                   seq_group->get_context_len());
+            }
             if (num_required_blocks > num_physical_blocks) {
                 OPENVINO_ASSERT(can_allocate_blocks(num_required_blocks - num_physical_blocks));
                 allocate(sequence, num_required_blocks - num_physical_blocks, seq_group->get_prompt_len(),
                          seq_group->get_context_len(), private_new_blocks);
             } else {
                 OPENVINO_ASSERT(num_required_blocks == num_physical_blocks, "A number of physical and logic blocks must be the same in this code path");
-                update_last_block_hash(sequence, seq_group->get_context_len());
             }
         }
 
@@ -2825,7 +2848,6 @@ private:
                                                    size_t capped_token_position,
                                                    size_t prompt_len) const {
         PrefixRestorePlan plan;
-        size_t num_planned_stored_blocks = 0;
         size_t content_len = 0;
         while (content_len < capped_token_position) {
             size_t prev_iteration_content_len = content_len;
@@ -2834,7 +2856,7 @@ private:
                 content_len = capped_token_position;
             }
             const auto full_block_hash = sequence->get_hash(content_len, m_block_size);
-            if (is_restorable_cached_block(full_block_hash, content_len, num_planned_stored_blocks)) {
+            if (m_allocator.has_cached_block(full_block_hash, m_prefix_hash_to_cached_blocks)) {
                 plan.block_content_lengths.push_back(content_len);
                 plan.cache_token_position = content_len;
                 plan.processed_tokens = get_processed_tokens_after_restore(content_len, prompt_len);
@@ -2845,7 +2867,7 @@ private:
                     }
                     const size_t partial_content_len = prev_iteration_content_len + i;
                     const auto hash = sequence->get_hash(partial_content_len, m_block_size);
-                    if (is_restorable_cached_block(hash, partial_content_len, num_planned_stored_blocks)) {
+                    if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
                         plan.block_content_lengths.push_back(partial_content_len);
                         plan.cache_token_position = partial_content_len;
                         plan.processed_tokens = get_processed_tokens_after_restore(partial_content_len, prompt_len);
@@ -2856,27 +2878,6 @@ private:
             }
         }
         return plan;
-    }
-
-    /**
-     * @return Whether the cached block registered under @p hash can be restored for its first @p content_length
-     * tokens. A partly filled block that a running sequence holds needs a copy-on-write block before either sequence
-     * writes into it, so it is restored only while a block for that copy is available. Otherwise neither sequence
-     * could run.
-     * @param num_planned_stored_blocks Number of blocks the restore plan already takes from the overwritable store,
-     * which therefore can't hold the copy. Incremented when this block is restorable and comes from that store.
-     */
-    bool is_restorable_cached_block(uint64_t hash, size_t content_length, size_t& num_planned_stored_blocks) const {
-        const BlocksPerLayer blocks = m_allocator.peek_cached_block(hash, m_prefix_hash_to_cached_blocks);
-        if (blocks.empty()) {
-            return false;
-        }
-        // Blocks that no sequence holds are in the overwritable store.
-        if (blocks.front()->get_references_count() == 0) {
-            ++num_planned_stored_blocks;
-            return true;
-        }
-        return content_length % m_block_size == 0 || m_allocator.num_free_blocks(0) > num_planned_stored_blocks;
     }
 
     PrefixRestorePlan get_latest_prefix_restore_plan(const Sequence::Ptr& sequence,
@@ -2994,6 +2995,20 @@ private:
         return {};
     }
 
+    void unregister_published_blocks(uint64_t published_hash, const BlocksPerLayer& blocks) {
+        const auto cached_blocks_it = m_prefix_hash_to_cached_blocks.find(published_hash);
+        if (cached_blocks_it != m_prefix_hash_to_cached_blocks.end() && cached_blocks_it->second == blocks) {
+            m_prefix_hash_to_cached_blocks.erase(cached_blocks_it);
+            BlocksPerLayer alternative_blocks = find_alternative_published_blocks(published_hash, blocks);
+            if (!alternative_blocks.empty()) {
+                m_prefix_hash_to_cached_blocks.emplace(published_hash, std::move(alternative_blocks));
+            }
+        }
+        if (!m_allocator.has_cached_block(published_hash, m_prefix_hash_to_cached_blocks)) {
+            unregister_cached_hash(published_hash);
+        }
+    }
+
     void invalidate_rolled_back_last_block(uint64_t seq_id, size_t retained_content_length) {
         if (!m_enable_prefix_caching || retained_content_length == 0 ||
             retained_content_length % m_block_size == 0) {
@@ -3038,16 +3053,7 @@ private:
             return;
         }
 
-        if (owns_registration) {
-            m_prefix_hash_to_cached_blocks.erase(cached_blocks_it);
-            BlocksPerLayer alternative_blocks = find_alternative_published_blocks(published_hash, latest_blocks);
-            if (!alternative_blocks.empty()) {
-                m_prefix_hash_to_cached_blocks.emplace(published_hash, std::move(alternative_blocks));
-            }
-        }
-        if (!m_allocator.has_cached_block(published_hash, m_prefix_hash_to_cached_blocks)) {
-            unregister_cached_hash(published_hash);
-        }
+        unregister_published_blocks(published_hash, latest_blocks);
         for (const CacheBlock::Ptr& block : latest_blocks) {
             block->clear_published_hash();
         }
@@ -3292,37 +3298,57 @@ private:
     }
 
     /**
-     * Re-registers the last block of the sequence in the prefix cache under the identity of its first
-     * @p content_length tokens, when the scheduled tokens grow inside that block. Only a published block that no
-     * other sequence shares is re-registered; copy-on-write gives a shared block a private copy first.
+     * Publishes the last block of the sequence once all its tokens are scheduled, that is when
+     * scheduled_len >= min(block_end, sequence_len):
+     * - a published partial block that has grown is published again under its new hash. The previous hash is
+     *   removed only if this sequence owns its registration, see unregister_published_blocks();
+     * - a private block with a deferred publication (CacheBlock::defer_publication()) is published for the first
+     *   time. If another block already holds the same content, the block stays private.
+     * Other private blocks, shared blocks and blocks of a sequence with a prefix publication limit are not changed.
      */
-    void update_last_block_hash(const Sequence::Ptr& sequence, size_t content_length) {
-        if (!m_enable_prefix_caching) {
+    void publish_last_block(const Sequence::Ptr& sequence, size_t sequence_len, size_t scheduled_len) {
+        if (!m_enable_prefix_caching ||
+            sequence->get_prefix_publication_limit() != std::numeric_limits<size_t>::max()) {
             return;
         }
-        const auto table_it = m_block_table.find(sequence->get_id());
+        const uint64_t seq_id = sequence->get_id();
+        const auto table_it = m_block_table.find(seq_id);
         if (table_it == m_block_table.end() || table_it->second.empty() || table_it->second[0].empty()) {
             return;
         }
         const CacheBlock::Ptr& last_block = table_it->second[0].back();
-        if (!last_block->has_published_hash() || last_block->copy_on_write()) {
+        if (last_block->copy_on_write() ||
+            (!last_block->has_published_hash() && !last_block->is_publication_deferred())) {
             return;
         }
-        const uint64_t hash = sequence->get_hash(content_length, m_block_size);
-        const uint64_t prev_hash = last_block->get_hash();
-        if (prev_hash == hash) {
+        const size_t logical_start = get_block_table_logical_start_unlocked(seq_id);
+        const size_t block_end = (logical_start + table_it->second[0].size()) * m_block_size;
+        const size_t block_content_len = std::min(block_end, sequence_len);
+        if (scheduled_len < block_content_len) {
+            return;
+        }
+        const uint64_t hash = sequence->get_hash(block_content_len, m_block_size);
+        if (last_block->has_published_hash() && last_block->get_hash() == hash) {
             return;
         }
         BlocksPerLayer last_blocks;
         last_blocks.reserve(m_num_layers);
         for (const BlocksPerLayer& layer_table : table_it->second) {
-            layer_table.back()->set_hash(hash);
             last_blocks.push_back(layer_table.back());
         }
-        m_prefix_hash_to_cached_blocks.erase(prev_hash);
+        if (last_block->has_published_hash()) {
+            unregister_published_blocks(last_block->get_hash(), last_blocks);
+        } else if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
+            for (const CacheBlock::Ptr& block : last_blocks) {
+                block->clear_published_hash();
+            }
+            return;
+        }
+        for (const CacheBlock::Ptr& block : last_blocks) {
+            block->set_hash(hash);
+        }
         m_prefix_hash_to_cached_blocks[hash] = std::move(last_blocks);
-        unregister_cached_hash(prev_hash);
-        register_cached_content_length(hash, content_length);
+        register_cached_content_length(hash, block_content_len);
     }
 
     BlocksPerLayer allocate_cached_block(uint64_t hash, size_t content_length) {
@@ -3335,17 +3361,16 @@ private:
     }
 
     /**
-     * Allocates blocks for the sequence. With prefix caching, a block is registered in the prefix cache when it is
-     * allocated, before the forward pass writes it, under the identity of the tokens that forward pass computes.
-     * This is safe because a request that restores the block runs no earlier than the next step: requests added
-     * during step N are pulled at the start of step N+1, after the forward pass of step N. A scheduler that
-     * restores a request into the same step as the forward pass that writes the block would break this.
-     * @param scheduled_context_len Number of the sequence's tokens computed once the scheduled forward pass runs.
-     * A block where a prompt chunk ends is registered under the identity of these tokens only, and
-     * update_last_block_hash() extends it when a later chunk computes the rest.
+     * Appends num_blocks new blocks to the block table of the sequence. With prefix caching, a new block is
+     * published when all its tokens are scheduled, that is when scheduled_len >= min(block_end, sequence_len).
+     * Otherwise a prompt chunk stops inside the block: the block stays private and publish_last_block() publishes
+     * it when a later chunk schedules the rest of its tokens.
+     * Publishing before the forward pass is safe: a request added during step N first runs in step N+1, after the
+     * forward pass of step N has written the block.
+     * @param scheduled_len Number of tokens of the sequence that are computed after the scheduled forward pass.
      */
     void allocate(ov::genai::Sequence::Ptr sequence, size_t num_blocks, size_t prompt_size,
-                  size_t scheduled_context_len, bool private_new_blocks = false) {
+                  size_t scheduled_len, bool private_new_blocks = false) {
         OPENVINO_ASSERT(num_blocks > 0 && can_allocate_blocks(num_blocks));
 
         auto sequence_id = sequence->get_id();
@@ -3354,7 +3379,7 @@ private:
         }
 
         auto& block_table = m_block_table[sequence_id][0];
-        const size_t hashed_context_len = std::min(sequence->get_generated_len() + prompt_size, scheduled_context_len);
+        const size_t sequence_len = sequence->get_generated_len() + prompt_size;
         const size_t logical_start = get_block_table_logical_start_unlocked(sequence_id);
         size_t allocated_blocks = block_table.size();
         size_t num_hashed_tokens = (logical_start + allocated_blocks) * m_block_size;
@@ -3397,19 +3422,24 @@ private:
                 set_empty_linear_attention_live_state(sequence_id, live_rows);
             }
         } else {
-            if (!block_table.empty()) {
-                // The new blocks follow the last block, so all its tokens are scheduled.
-                update_last_block_hash(sequence, (logical_start + block_table.size()) * m_block_size);
-            }
             for (size_t i = 0; i < num_blocks; ++i) {
                 num_hashed_tokens += m_block_size;
-                if (num_hashed_tokens > hashed_context_len) {
-                    num_hashed_tokens = hashed_context_len;
-                }
-                auto hash = sequence->get_hash(num_hashed_tokens, m_block_size);
-                auto blocks_for_all_layers = allocate_cached_block(hash, num_hashed_tokens);
-                for (size_t layer_idx = 0; layer_idx < blocks_for_all_layers.size(); layer_idx++) {
-                    m_block_table[sequence_id][layer_idx].push_back(blocks_for_all_layers[layer_idx]);
+                const size_t block_content_len = std::min(num_hashed_tokens, sequence_len);
+                if (scheduled_len < block_content_len) {
+                    std::optional<size_t> erased_content_length;
+                    BlockAllocator::CacheBlockAllocationResult allocation =
+                        acquire_unpublished_block(erased_content_length);
+                    OPENVINO_ASSERT(!allocation.blocks.empty());
+                    for (size_t layer_idx = 0; layer_idx < allocation.blocks.size(); ++layer_idx) {
+                        allocation.blocks[layer_idx]->defer_publication();
+                        m_block_table[sequence_id][layer_idx].push_back(allocation.blocks[layer_idx]);
+                    }
+                } else {
+                    const uint64_t hash = sequence->get_hash(block_content_len, m_block_size);
+                    BlocksPerLayer blocks_for_all_layers = allocate_cached_block(hash, block_content_len);
+                    for (size_t layer_idx = 0; layer_idx < blocks_for_all_layers.size(); ++layer_idx) {
+                        m_block_table[sequence_id][layer_idx].push_back(blocks_for_all_layers[layer_idx]);
+                    }
                 }
             }
             if (m_restore_latest_prefix_block_only && m_linear_attention_live_states.count(sequence_id) == 0) {

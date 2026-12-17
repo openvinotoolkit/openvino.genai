@@ -1958,44 +1958,25 @@ size_t count_restored_tokens(ov::genai::BlockManager& block_manager,
 
 }  // namespace
 
-TEST(TestBlockManager, PrefixCachingRegistersPromptChunkOnlyUpToItsScheduledTokens) {
-    ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
-    const auto writer = create_sequence_group(prompt_with_shared_prefix(100), 0);
-
-    // The chunk ends in the middle of the second block, so the next chunk computes its last 2 tokens.
-    schedule_prompt_chunk(block_manager, writer, 6);
-    writer->finish_iteration();
-    EXPECT_EQ(count_restored_tokens(block_manager, prompt_with_shared_prefix(200), 1), 6);
-
-    schedule_prompt_chunk(block_manager, writer, 6);
-    writer->finish_iteration();
-    EXPECT_EQ(count_restored_tokens(block_manager, prompt_with_shared_prefix(200), 2), 12);
-
-    block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
-}
-
-TEST(TestBlockManager, PrefixCachingCopiesPartlyComputedBlockSharedWithRunningWriter) {
+TEST(TestBlockManager, PrefixCachingPublishesOnlyCompletedBlocksOfPromptChunk) {
     ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
     const auto writer = create_sequence_group(prompt_with_shared_prefix(100), 0);
     const uint64_t writer_seq_id = writer->get_running_sequences().at(0)->get_id();
+
+    // The chunk ends in the middle of the second block, so that block stays unpublished until its rest is scheduled.
     schedule_prompt_chunk(block_manager, writer, 6);
     writer->finish_iteration();
+    EXPECT_TRUE(block_manager.get_block_table(writer_seq_id, 0).at(0)->has_published_hash());
+    EXPECT_FALSE(block_manager.get_block_table(writer_seq_id, 0).at(1)->has_published_hash());
+    EXPECT_EQ(count_restored_tokens(block_manager, prompt_with_shared_prefix(200), 1), 4);
 
-    const auto reader = create_sequence_group(prompt_with_shared_prefix(200), 1);
-    block_manager.restore_cached_blocks(reader);
-    ASSERT_EQ(reader->get_num_processed_tokens(), 6);
-    const uint64_t reader_seq_id = reader->get_running_sequences().at(0)->get_id();
-    const int shared_block_idx = block_manager.get_block_table(writer_seq_id, 0).at(1)->get_index();
-    ASSERT_EQ(block_manager.get_block_table(reader_seq_id, 0).at(1)->get_index(), shared_block_idx);
-
-    // The writer's next chunk writes into the shared block, so the writer gets its own copy of it.
-    const auto copy_map = schedule_prompt_chunk(block_manager, writer, 6);
-    ASSERT_EQ(copy_map.count(shared_block_idx), 1);
-    EXPECT_NE(block_manager.get_block_table(writer_seq_id, 0).at(1)->get_index(), shared_block_idx);
-    EXPECT_EQ(block_manager.get_block_table(reader_seq_id, 0).at(1)->get_index(), shared_block_idx);
+    schedule_prompt_chunk(block_manager, writer, 6);
+    writer->finish_iteration();
+    EXPECT_TRUE(block_manager.get_block_table(writer_seq_id, 0).at(1)->has_published_hash());
+    EXPECT_TRUE(block_manager.get_block_table(writer_seq_id, 0).at(2)->has_published_hash());
+    EXPECT_EQ(count_restored_tokens(block_manager, prompt_with_shared_prefix(200), 2), 12);
 
     block_manager.free_sequence(writer_seq_id);
-    block_manager.free_sequence(reader_seq_id);
 }
 
 TEST(TestBlockManager, PrefixCachingRegistersBlockFilledByNextChunkWithoutNewBlock) {
@@ -2004,14 +1985,76 @@ TEST(TestBlockManager, PrefixCachingRegistersBlockFilledByNextChunkWithoutNewBlo
     const auto writer = create_sequence_group(prompt, 0);
     schedule_prompt_chunk(block_manager, writer, 6);
     writer->finish_iteration();
+    std::vector<int64_t> reader_prompt = prompt;
+    reader_prompt.push_back(100);
+    EXPECT_EQ(count_restored_tokens(block_manager, reader_prompt, 1), 4);
 
-    // The second chunk fits in the already allocated second block, so no new block is allocated.
+    // The second chunk fits in the already allocated second block, completing and publishing it.
     schedule_prompt_chunk(block_manager, writer, 2);
+    writer->finish_iteration();
+    EXPECT_EQ(count_restored_tokens(block_manager, reader_prompt, 2), 8);
+
+    block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
+}
+
+TEST(TestBlockManager, PrefixCachingPublishesPartialLastBlockOncePromptCompletes) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const std::vector<int64_t> prompt = {0, 1, 2, 3, 4, 5, 6};
+    const auto writer = create_sequence_group(prompt, 0);
+    schedule_prompt_chunk(block_manager, writer, 5);
     writer->finish_iteration();
     std::vector<int64_t> reader_prompt = prompt;
     reader_prompt.push_back(100);
-    EXPECT_EQ(count_restored_tokens(block_manager, reader_prompt, 1), 8);
+    EXPECT_EQ(count_restored_tokens(block_manager, reader_prompt, 1), 4);
 
+    schedule_prompt_chunk(block_manager, writer, 2);
+    writer->finish_iteration();
+    EXPECT_EQ(count_restored_tokens(block_manager, reader_prompt, 2), 7);
+
+    block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
+}
+
+TEST(TestBlockManager, PrefixCachingPublishesRecomputeChunkTailOnceNextChunkSchedulesIt) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    // A sequence with generated tokens recomputes in chunks through append_slots(), for example after preemption.
+    const auto group = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3, 4, 5}, 0);
+    const auto sequence = group->get_running_sequences().at(0);
+    sequence->append_token(6, 0.0f);
+    sequence->append_token(7, 0.0f);
+    const std::vector<int64_t> reader_prompt = {0, 1, 2, 3, 4, 5, 6, 7, 99};
+
+    group->schedule_tokens(5);
+    block_manager.append_slots(group);
+    group->finish_iteration();
+    EXPECT_EQ(count_restored_tokens(block_manager, reader_prompt, 1), 4);
+
+    group->schedule_tokens(3);
+    block_manager.append_slots(group);
+    group->finish_iteration();
+    EXPECT_EQ(count_restored_tokens(block_manager, reader_prompt, 2), 8);
+
+    block_manager.free_sequence(sequence->get_id());
+}
+
+TEST(TestBlockManager, PrefixCachingKeepsCopyOfRestoredPartialBlockPrivate) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const auto writer = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3, 4, 5}, 0);
+    schedule_prompt_chunk(block_manager, writer, 6);
+    writer->finish_iteration();
+
+    // The reader restores the writer's partial block and completes its prompt in a private copy of that block.
+    const auto reader = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6}, 1);
+    const uint64_t reader_seq_id = reader->get_running_sequences().at(0)->get_id();
+    block_manager.restore_cached_blocks(reader);
+    ASSERT_EQ(reader->get_num_processed_tokens(), 6);
+    const auto copy_map = schedule_prompt_chunk(block_manager, reader, 1);
+    reader->finish_iteration();
+    EXPECT_FALSE(copy_map.empty());
+
+    // Only a block whose publication a prompt chunk deferred is published later; a copy stays private, as on master.
+    EXPECT_FALSE(block_manager.get_block_table(reader_seq_id, 0).at(1)->has_published_hash());
+
+    block_manager.free_sequence(reader_seq_id);
     block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
 }
 
@@ -2032,7 +2075,7 @@ TEST(TestBlockManager, PrefixCachingDoesNotShareLastFreeBlockWithRunningWriter) 
     schedule_prompt_chunk(block_manager, writer, 2);
     writer->finish_iteration();
 
-    // Restoring the writer's partly filled block would make both sequences need a copy of it, with no free block.
+    // The writer's incomplete mid-chunk block stays unpublished, so the reader cannot share the last free block.
     const auto reader = create_sequence_group(std::vector<int64_t>{0, 1, 5}, 1);
     block_manager.restore_cached_blocks(reader);
     EXPECT_EQ(reader->get_num_processed_tokens(), 0);
@@ -2041,23 +2084,65 @@ TEST(TestBlockManager, PrefixCachingDoesNotShareLastFreeBlockWithRunningWriter) 
     block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
 }
 
-TEST(TestBlockManager, PrefixCachingKeepsCopyBlockFreeAfterRestoringStoredBlocks) {
-    ov::genai::BlockManager block_manager(/*num_blocks=*/3, /*enable_prefix_caching=*/true, /*block_size=*/4);
-    const auto finished = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3}, 0);
-    schedule_prompt_chunk(block_manager, finished, 4);
-    finished->finish_iteration();
-    const auto writer = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6}, 1);
-    schedule_prompt_chunk(block_manager, writer, 6);
+TEST(TestBlockManager, PrefixCachingLinearAttentionMidIntervalPromptChunkStaysUnpublished) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/2,
+                                          /*enable_prefix_caching=*/true,
+                                          /*block_size=*/4,
+                                          /*num_layers=*/1,
+                                          /*fixed_blocks_per_sequence=*/0,
+                                          /*restore_latest_prefix_block_only=*/true);
+
+    // Freeing a sequence mid-prefill before the interval boundary leaves no uncomputed checkpoint in the cache.
+    const auto cancelled_writer = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3, 4, 5}, 0);
+    schedule_prompt_chunk(block_manager, cancelled_writer, 2);
+    cancelled_writer->finish_iteration();
+    block_manager.free_sequence(cancelled_writer->get_running_sequences().at(0)->get_id());
+    EXPECT_EQ(count_restored_tokens(block_manager, std::vector<int64_t>{0, 1, 9}, 1), 0);
+    EXPECT_EQ(count_restored_tokens(block_manager, std::vector<int64_t>{0, 1, 2, 3, 9}, 2), 0);
+
+    // While running mid-interval, the live row stays unpublished and finishes the interval in place without CoW.
+    const auto writer = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3, 4, 5}, 3);
+    const uint64_t writer_seq_id = writer->get_running_sequences().at(0)->get_id();
+    schedule_prompt_chunk(block_manager, writer, 2);
     writer->finish_iteration();
-    // The finished request's block goes to the overwritable store, the only block that isn't held.
-    block_manager.free_sequence(finished->get_running_sequences().at(0)->get_id());
+    const int initial_row_idx = block_manager.get_block_table(writer_seq_id, 0).at(0)->get_index();
+    EXPECT_FALSE(block_manager.get_block_table(writer_seq_id, 0).at(0)->has_published_hash());
+    EXPECT_EQ(count_restored_tokens(block_manager, std::vector<int64_t>{0, 1, 9}, 4), 0);
 
-    // A restore that takes the stored block can't also share the writer's partly filled block: no block would be
-    // left for the copy that both sequences then need.
-    const auto reader = create_sequence_group(std::vector<int64_t>{0, 1, 2, 3, 4, 5, 8}, 2);
-    block_manager.restore_cached_blocks(reader);
-    EXPECT_EQ(reader->get_num_processed_tokens(), 4);
+    const auto copy_map = schedule_prompt_chunk(block_manager, writer, 2);
+    writer->finish_iteration();
+    EXPECT_TRUE(copy_map.empty());
+    EXPECT_EQ(block_manager.get_block_table(writer_seq_id, 0).at(0)->get_index(), initial_row_idx);
+    EXPECT_TRUE(block_manager.get_block_table(writer_seq_id, 0).at(0)->has_published_hash());
+    EXPECT_EQ(count_restored_tokens(block_manager, std::vector<int64_t>{0, 1, 2, 3, 9}, 5), 4);
 
-    block_manager.free_sequence(writer->get_running_sequences().at(0)->get_id());
-    block_manager.free_sequence(reader->get_running_sequences().at(0)->get_id());
+    block_manager.free_sequence(writer_seq_id);
+}
+
+TEST(TestBlockManager, PrefixCachingRehashPreservesDuplicatePartialOwner) {
+    ov::genai::BlockManager block_manager(/*num_blocks=*/16, /*enable_prefix_caching=*/true, /*block_size=*/4);
+    const std::vector<int64_t> prompt = {0, 1, 2, 3, 4, 5};
+    const auto first = create_sequence_group(prompt, 0);
+    const auto second = create_sequence_group(prompt, 1);
+    schedule_prompt_chunk(block_manager, first, prompt.size());
+    first->finish_iteration();
+    schedule_prompt_chunk(block_manager, second, prompt.size());
+    second->finish_iteration();
+
+    // Extending either owner's partial block in decode must keep the other sequence's partial hash restorable.
+    second->get_running_sequences().at(0)->append_token(6, 0.0f);
+    second->schedule_tokens(1);
+    block_manager.append_slots(second);
+    second->finish_iteration();
+    EXPECT_EQ(count_restored_tokens(block_manager, std::vector<int64_t>{0, 1, 2, 3, 4, 5, 99}, 2), 6);
+
+    first->get_running_sequences().at(0)->append_token(7, 0.0f);
+    first->schedule_tokens(1);
+    block_manager.append_slots(first);
+    first->finish_iteration();
+    EXPECT_EQ(count_restored_tokens(block_manager, std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 99}, 3), 7);
+    EXPECT_EQ(count_restored_tokens(block_manager, std::vector<int64_t>{0, 1, 2, 3, 4, 5, 7, 99}, 4), 7);
+
+    block_manager.free_sequence(first->get_running_sequences().at(0)->get_id());
+    block_manager.free_sequence(second->get_running_sequences().at(0)->get_id());
 }
