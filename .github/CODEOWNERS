@@ -8,7 +8,7 @@
 /samples/js/ @Retribution98
 
 # samples
-/samples/cpp/automatic_speech_recognition/ @as-suvorov
+/samples/cpp/automatic_speech_recognition/ @as-suvorov @RyanMetcalfeInt8
 /samples/cpp/classification/ @as-suvorov
 /samples/cpp/image_generation/ @likholat
 /samples/cpp/omni/ @sgonorov
@@ -18,7 +18,7 @@
 /samples/cpp/video_generation/ @likholat
 /samples/cpp/visual_language_chat/ @yatarkan
 
-/samples/python/automatic_speech_recognition/ @as-suvorov
+/samples/python/automatic_speech_recognition/ @as-suvorov @RyanMetcalfeInt8
 /samples/python/classification/ @as-suvorov
 /samples/python/image_generation/ @likholat
 /samples/python/omni/ @sgonorov
@@ -32,7 +32,7 @@
 /site/ @yatarkan
 
 # C++
-/src/cpp/include/openvino/genai/automatic_speech_recognition/ @as-suvorov
+/src/cpp/include/openvino/genai/automatic_speech_recognition/ @as-suvorov @RyanMetcalfeInt8
 /src/cpp/include/openvino/genai/classification/ @as-suvorov
 /src/cpp/include/openvino/genai/image_generation/ @likholat
 /src/cpp/include/openvino/genai/omni/ @sgonorov
@@ -43,7 +43,7 @@
 /src/cpp/include/openvino/genai/visual_language/ @yatarkan
 
 
-/src/cpp/src/automatic_speech_recognition/ @as-suvorov
+/src/cpp/src/automatic_speech_recognition/ @as-suvorov @RyanMetcalfeInt8
 /src/cpp/src/classification/ @as-suvorov
 /src/cpp/src/continuous_batching/ @apaniukov
 /src/cpp/src/gguf_utils/ @apaniukov
@@ -71,3 +71,4 @@
 
 # Tests
 /tests/python_tests/test_classification_pipeline.py @as-suvorov
+/tests/python_tests/test_asr_streaming.py @as-suvorov @RyanMetcalfeInt8
