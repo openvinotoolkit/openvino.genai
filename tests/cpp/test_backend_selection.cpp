@@ -38,6 +38,8 @@ enum class DraftKind {
     NPU_PLAIN,
     NPU_DFLASH,
     NPU_EAGLE3,
+    CPU_MTP_EAGLE3,
+    NPU_MTP_EAGLE3,
 };
 
 constexpr AttentionBackendFlag kPaSupported = AttentionBackendFlag::PA_PLATFORM_SUPPORTED;
@@ -88,6 +90,12 @@ TEST_P(BackendSelectionTableTest, SelectsExpectedBackendOrThrows) {
             props[utils::DRAFT_MODEL_ARG_NAME] =
                 ov::Any::make<ModelDesc>(make_draft_desc("NPU", {{"eagle3_mode", true}}));
             break;
+        case DraftKind::CPU_MTP_EAGLE3:
+        case DraftKind::NPU_MTP_EAGLE3:
+            props[utils::DRAFT_MODEL_ARG_NAME] = ov::Any::make<ModelDesc>(
+                make_draft_desc(tc.draft_kind == DraftKind::CPU_MTP_EAGLE3 ? "CPU" : "NPU",
+                                {{"mtp_mode", true}, {"eagle3_mode", true}}));
+            break;
         }
         GenAIProperties genai_properties = ModelResolver::extract_genai_properties(props, tc.device);
         return select_attention_backend(genai_properties,
@@ -133,6 +141,12 @@ std::vector<BackendCase> make_backend_cases() {
          .expected_error = "Continuous batching backend requires PagedAttention"},
         {.name = "LlmTokenDraftWithSdpaAllowsGemma4MtpPair", .attention_backend = "SDPA",
          .draft_kind = DraftKind::CPU_PLAIN, .flags = {kPaSupported, kGemma4Mtp}, .expected_type = B::STATEFUL},
+        {.name = "LlmTokenGemma4MtpSdpaRejectsPromptLookup", .attention_backend = "SDPA",
+         .draft_kind = DraftKind::CPU_PLAIN, .extra_props = {{"prompt_lookup", true}}, .flags = {kPaSupported, kGemma4Mtp},
+         .expected_error = "Speculative decoding and prompt lookup decoding are mutually exclusive"},
+        {.name = "LlmTokenGemma4MtpSdpaRejectsMultipleDraftMethods", .attention_backend = "SDPA",
+         .draft_kind = DraftKind::CPU_MTP_EAGLE3, .flags = {kPaSupported, kGemma4Mtp},
+         .expected_error = "more than one speculative decoding method: mtp_mode eagle3_mode"},
         {.name = "LlmTokenDraftWithSdpaRejectsNonGemma4Pair", .attention_backend = "SDPA",
          .draft_kind = DraftKind::CPU_PLAIN, .expected_error = "only supported for Gemma4 MTP model pairs"},
         {.name = "LlmTokenNpuDefaultUsesStateful", .device = "NPU", .expected_type = B::STATEFUL},
@@ -150,6 +164,11 @@ std::vector<BackendCase> make_backend_cases() {
          .expected_error = "scheduler config on NPU needs NPUW_PA=YES"},
         {.name = "LlmTokenCpuMainWithNpuDraftAndExplicitPaKeepsStateful", .attention_backend = "PA",
          .draft_kind = DraftKind::NPU_PLAIN, .expected_type = B::STATEFUL},
+        {.name = "LlmTokenCpuMainWithNpuDraftRejectsPromptLookup", .draft_kind = DraftKind::NPU_PLAIN,
+         .extra_props = {{"prompt_lookup", true}},
+         .expected_error = "Speculative decoding and prompt lookup decoding are mutually exclusive"},
+        {.name = "LlmTokenCpuMainWithNpuDraftRejectsMultipleDraftMethods", .draft_kind = DraftKind::NPU_MTP_EAGLE3,
+         .expected_error = "more than one speculative decoding method: mtp_mode eagle3_mode"},
         {.name = "LlmTokenCpuMainWithNpuDFlashDraftThrows", .draft_kind = DraftKind::NPU_DFLASH,
          .expected_error = "DFlash speculative decoding requires the Continuous Batching/Paged Attention backend"},
         {.name = "LlmTokenCpuMainWithNpuEagle3DraftSelectsStateful", .draft_kind = DraftKind::NPU_EAGLE3, .expected_type = B::STATEFUL},

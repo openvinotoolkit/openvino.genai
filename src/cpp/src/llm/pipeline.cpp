@@ -104,11 +104,11 @@ std::pair<std::string, Any> draft_model(
     const ov::AnyMap& properties) {
     auto [plugin_config, scheduler_config] = utils::extract_scheduler_config(properties);
     ContinuousBatchingProperties cb_properties;
-    if (auto sampler_it = plugin_config.find("sampler_num_threads"); sampler_it != plugin_config.end()) {
-        cb_properties.sampler_num_threads = sampler_it->second.as<size_t>();
-        plugin_config.erase(sampler_it);
+    utils::strip_sampler_num_threads(plugin_config, device, cb_properties.sampler_num_threads);
+    // For an inherited device, let ModelResolver apply all predictor overrides together.
+    if (!device.empty()) {
+        les::extract_from_properties(plugin_config, cb_properties.les_predictor, device);
     }
-    les::extract_from_properties(plugin_config, cb_properties.les_predictor);
 
     const bool is_mtp = std::filesystem::exists(models_path / "openvino_mtp_model.xml");
     const std::filesystem::path openvino_model_name = is_mtp ? "openvino_mtp_model.xml" : "openvino_model.xml";
@@ -133,11 +133,10 @@ std::pair<std::string, Any> draft_model(
     const ov::genai::GenerationConfig& generation_config) {
     auto [plugin_config, scheduler_config] = utils::extract_scheduler_config(properties);
     ContinuousBatchingProperties cb_properties;
-    if (auto sampler_it = plugin_config.find("sampler_num_threads"); sampler_it != plugin_config.end()) {
-        cb_properties.sampler_num_threads = sampler_it->second.as<size_t>();
-        plugin_config.erase(sampler_it);
+    utils::strip_sampler_num_threads(plugin_config, device, cb_properties.sampler_num_threads);
+    if (!device.empty()) {
+        les::extract_from_properties(plugin_config, cb_properties.les_predictor, device);
     }
-    les::extract_from_properties(plugin_config, cb_properties.les_predictor);
 
     auto model = utils::singleton_core().read_model(model_str, weights_tensor);
     ContinuousBatchingStrategyFactory::apply_draft_rt_info(model, plugin_config);

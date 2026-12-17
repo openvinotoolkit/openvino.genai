@@ -56,7 +56,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForPromptLookupImpl::generate
             // the validation window of the candidates has not run yet
             continue;
         }
-        const auto prompt = request->get_prompt_ids();
+        const auto& prompt = request->get_text_prompt_ids();
 
         size_t max_validation_len = 0;
         for (auto& running_sequence : request->get_running_sequences()) {

@@ -467,10 +467,19 @@ def test_strategy_requirements_table_matches_cpp_header():
     assert _parse_cpp_strategy_requirements(header_path) == REQUIREMENTS
 
 
-def test_cb_properties_are_extracted_before_vlm_submodels_and_reach_main_pipeline(tmp_path):
+@pytest.mark.parametrize("scope", ["global", "device", "language_model"])
+def test_cb_properties_are_extracted_before_vlm_submodels_and_reach_main_pipeline(tmp_path, scope):
     main, _ = _models(EMBEDDINGS, "plain")
     predictor = write_les_predictor(tmp_path / "les_predictor.safetensors")
-    extra = {"sampler_num_threads": 2, "les_predictor": predictor}
+    options = {"sampler_num_threads": 2, "les_predictor": str(predictor)}
+    extra = options
+    if scope == "device":
+        extra = {"DEVICE_PROPERTIES": {"CPU": options}}
+    elif scope == "language_model":
+        extra = {
+            "DEVICE_PROPERTIES": {"CPU": {"les_predictor": str(tmp_path / "must-not-be-read.safetensors")}},
+            "MODEL_PROPERTIES": {"language_model": options},
+        }
 
     outputs = [
         _generate(kind, _create(kind, main, "plain", None, extra), "plain", TEXT)[0] for kind in ("cb", "llm", "vlm")
@@ -478,11 +487,12 @@ def test_cb_properties_are_extracted_before_vlm_submodels_and_reach_main_pipelin
     assert len(outputs[0]) > 0
     assert outputs[0] == outputs[1] == outputs[2]
 
+    # Retain the pathlib.Path overload for the global case.
+    predictor_arg = f"les_predictor=Path({str(predictor)!r})" if scope == "global" else f"**{extra!r}"
     code = (
         "from pathlib import Path; "
         "from openvino_genai import LLMPipeline, SchedulerConfig; "
-        f"LLMPipeline(Path({str(main)!r}), 'CPU', scheduler_config=SchedulerConfig(), "
-        f"les_predictor=Path({str(predictor)!r}))"
+        f"LLMPipeline(Path({str(main)!r}), 'CPU', scheduler_config=SchedulerConfig(), {predictor_arg})"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -492,6 +502,63 @@ def test_cb_properties_are_extracted_before_vlm_submodels_and_reach_main_pipelin
         check=True,
     )
     assert "[WARNING] LES predictor: device CPU does not support" in (proc.stdout + proc.stderr)
+
+
+def test_zero_sampler_threads_rejected_before_generation():
+    main, _ = _models(TOKEN_IDS, "plain")
+    with pytest.raises(RuntimeError, match="sampler_num_threads must be greater than zero"):
+        LLMPipeline(main, "CPU", ATTENTION_BACKEND="PA", sampler_num_threads=0)
+    with pytest.raises(RuntimeError, match="sampler_num_threads must be greater than zero"):
+        draft_model(main, "CPU", sampler_num_threads=0)
+
+
+def test_embeddings_batch_rejects_mixed_representations_before_admission():
+    main, _ = _models(EMBEDDINGS, "plain")
+    pipe = _create("cb", main, "plain", None)
+    ids = pipe.get_tokenizer().encode(PROMPT).input_ids
+    embeddings = ov.Tensor(np.zeros((1, 3, 8), dtype=np.float32))
+    cfg = _generation_config("plain", apply_chat_template=False)
+    for batch in ([ids, embeddings], [embeddings, ids]):
+        with pytest.raises(RuntimeError, match="Cannot mix token IDs and embeddings"):
+            pipe.generate(batch, [cfg, cfg])
+        assert not pipe.has_non_finished_requests()
+    assert len(pipe.generate([ids], [cfg])[0].m_generation_ids[0]) == cfg.max_new_tokens
+
+
+def test_embeddings_prompt_penalties_are_independent_of_echo_and_input_form():
+    main, _ = _models(EMBEDDINGS, "plain")
+    pipe = _create("cb", main, "plain", None)
+    prompt = "Why is the Sun yellow?"
+    history = ChatHistory([{"role": "user", "content": prompt}])
+    # Favor prompt tokens so that omitting them from the penalty changes the greedy result.
+    cfg = GenerationConfig(
+        do_sample=False, max_new_tokens=1, ignore_eos=True, apply_chat_template=True, repetition_penalty=0.01
+    )
+    expected = pipe.generate([prompt], [cfg])[0].m_generation_ids[0]
+    assert pipe.generate([history], [cfg])[0].m_generation_ids[0] == expected
+    assert pipe.get_tokenizer().decode(_step_until_done(pipe, prompt, cfg)) == expected
+    cfg.echo = True
+    assert pipe.generate([history], [cfg])[0].m_generation_ids[0].endswith(expected)
+
+
+def test_dflash_cached_chat_batch_with_target_only_request():
+    main, draft = _models(EMBEDDINGS, "dflash")
+    scheduler = SchedulerConfig()
+    scheduler.enable_prefix_caching = True
+    pipe = ContinuousBatchingPipeline(
+        main, scheduler, "CPU", {**PARITY_PROPERTIES, "draft_model": draft_model(draft, "CPU", **PARITY_PROPERTIES)}
+    )
+    prompts = (PROMPT, "What is the capital of France?")
+    histories = [ChatHistory([{"role": "user", "content": text}]) for text in prompts]
+    configs = [
+        GenerationConfig(
+            do_sample=False, max_new_tokens=4, ignore_eos=True, apply_chat_template=True, num_assistant_tokens=n
+        )
+        for n in (2, 0)
+    ]
+    results = pipe.generate(histories, configs)
+    assert len(results) == 2
+    assert all(result.m_status == GenerationStatus.FINISHED for result in results)
 
 
 def test_embeddings_batch_prompt_ids_alignment_repetition_penalty_and_echo():

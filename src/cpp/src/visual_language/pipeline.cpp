@@ -1282,6 +1282,8 @@ auto build_vlm_pipeline(ResolvedModel& resolved,
                         const std::filesystem::path& config_dir,
                         MakeCbFn&& make_cb,
                         MakeStatefulFn&& make_stateful) {
+    OPENVINO_ASSERT(resolved.model_input_type == ModelInputType::EMBEDDINGS,
+                    "VLMPipeline requires a language model with an 'inputs_embeds' input");
     AttentionBackendSelectionInput backend_input{
         .pipeline_type = GenAIPipelineType::VLM,
         .model_input_type = resolved.model_input_type,
@@ -1341,7 +1343,7 @@ VLMPipeline::VLMPipeline(
                                                      device,
                                                      user_properties,
                                                      std::nullopt,
-                                                     ov::AnyMap{},
+                                                     /*tokenizer_properties=*/std::nullopt,
                                                      /*validate_vlm_roles=*/true,
                                                      /*require_language_submodel=*/true);
 

@@ -191,6 +191,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(
     ov::AnyMap cleaned_properties = properties;
     std::optional<size_t> sampler_threads = cb_properties.sampler_num_threads;
     utils::strip_sampler_num_threads(cleaned_properties, device, sampler_threads);
+    std::optional<LESPredictor> les_predictor = cb_properties.les_predictor;
+    les::extract_from_properties(cleaned_properties, les_predictor, device);
     const auto language_model_properties = utils::get_model_properties(cleaned_properties, "language_model", device);
 
     // apply LoRA
@@ -202,12 +204,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(
         m_adapter_controller = AdapterController(model, *m_generation_config.adapters, device);
     }
     // lookahead expert scheduling: the LES predictor heads run in the device plugin, apart from the model
-    std::optional<LESPredictor> les_predictor = cb_properties.les_predictor;
-    les::extract_from_properties(filtered_properties, les_predictor);
     if (les_predictor) {
         les::add_plugin_properties(filtered_properties, device, model, *les_predictor);
     }
-    size_t sampler_num_threads = sampler_threads.value_or(std::thread::hardware_concurrency());
+    // hardware_concurrency() may return zero when the implementation cannot determine the count.
+    const size_t sampler_num_threads = sampler_threads.value_or(std::max(1u, std::thread::hardware_concurrency()));
 
     ov::CompiledModel compiled_model = utils::singleton_core().compile_model(model, device, *filtered_properties);
     std::vector<std::string> execution_devices = compiled_model.get_property(ov::execution_devices);

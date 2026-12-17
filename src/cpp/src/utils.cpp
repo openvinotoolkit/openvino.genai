@@ -512,71 +512,69 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
     return result;
 }
 
+std::optional<ov::Any> extract_language_model_property(ov::AnyMap& properties,
+                                                       const std::string& device,
+                                                       const std::string& name) {
+    std::optional<ov::Any> value;
+    auto pop = [&](ov::AnyMap& map) {
+        auto it = map.find(name);
+        if (it == map.end()) {
+            return false;
+        }
+        // Defer parsing (and any file I/O) until the winning override is known.
+        value = std::move(it->second);
+        map.erase(it);
+        return true;
+    };
+
+    auto pop_overlay = [&](const std::string& key, const std::string& scope = {}) {
+        auto it = properties.find(key);
+        if (it == properties.end()) {
+            return;
+        }
+        auto overlay = it->second.as<ov::AnyMap>();
+        if (scope.empty()) {
+            if (!pop(overlay)) {
+                return;
+            }
+        } else {
+            auto entry = overlay.find(scope);
+            if (entry == overlay.end()) {
+                return;
+            }
+            auto scoped = entry->second.as<ov::AnyMap>();
+            if (!pop(scoped)) {
+                return;
+            }
+            if (scoped.empty()) {
+                overlay.erase(entry);
+            } else {
+                entry->second = std::move(scoped);
+            }
+        }
+        if (overlay.empty()) {
+            properties.erase(it);
+        } else {
+            it->second = std::move(overlay);
+        }
+    };
+
+    pop(properties);
+    if (!device.empty()) {
+        pop_overlay(ov::device::properties.name(), device);
+        pop_overlay(std::string(ov::device::properties.name()) + "_" + device);
+    }
+    pop_overlay(PER_MODEL_PROPERTIES, "language_model");
+    return value;
+}
+
 void strip_sampler_num_threads(ov::AnyMap& properties,
                                const std::string& device,
                                std::optional<size_t>& sampler_num_threads) {
-    auto pop_sampler_threads = [&](ov::AnyMap& map) {
-        if (auto it = map.find("sampler_num_threads"); it != map.end()) {
-            sampler_num_threads = it->second.as<size_t>();
-            map.erase(it);
-            return true;
-        }
-        return false;
-    };
-
-    pop_sampler_threads(properties);
-
-    if (!device.empty()) {
-        if (auto dp_it = properties.find(ov::device::properties.name()); dp_it != properties.end()) {
-            auto dp_map = dp_it->second.as<ov::AnyMap>();
-            if (auto dev_it = dp_map.find(device); dev_it != dp_map.end()) {
-                auto dev_props = dev_it->second.as<ov::AnyMap>();
-                if (pop_sampler_threads(dev_props)) {
-                    if (dev_props.empty()) {
-                        dp_map.erase(dev_it);
-                    } else {
-                        dev_it->second = std::move(dev_props);
-                    }
-                    if (dp_map.empty()) {
-                        properties.erase(dp_it);
-                    } else {
-                        dp_it->second = std::move(dp_map);
-                    }
-                }
-            }
-        }
-
-        const std::string keyed_device_prop = std::string(ov::device::properties.name()) + "_" + device;
-        if (auto keyed_it = properties.find(keyed_device_prop); keyed_it != properties.end()) {
-            auto dev_props = keyed_it->second.as<ov::AnyMap>();
-            if (pop_sampler_threads(dev_props)) {
-                if (dev_props.empty()) {
-                    properties.erase(keyed_it);
-                } else {
-                    keyed_it->second = std::move(dev_props);
-                }
-            }
-        }
+    if (auto value = extract_language_model_property(properties, device, "sampler_num_threads")) {
+        sampler_num_threads = value->as<size_t>();
     }
-
-    if (auto mp_it = properties.find(PER_MODEL_PROPERTIES); mp_it != properties.end()) {
-        auto model_map = mp_it->second.as<ov::AnyMap>();
-        if (auto lm_it = model_map.find("language_model"); lm_it != model_map.end()) {
-            auto lm_props = lm_it->second.as<ov::AnyMap>();
-            if (pop_sampler_threads(lm_props)) {
-                if (lm_props.empty()) {
-                    model_map.erase(lm_it);
-                } else {
-                    lm_it->second = std::move(lm_props);
-                }
-                if (model_map.empty()) {
-                    properties.erase(mp_it);
-                } else {
-                    mp_it->second = std::move(model_map);
-                }
-            }
-        }
-    }
+    OPENVINO_ASSERT(!sampler_num_threads || *sampler_num_threads > 0, "sampler_num_threads must be greater than zero");
 }
 
 std::pair<ov::AnyMap, bool> extract_gguf_properties(const ov::AnyMap& external_properties) {
@@ -1469,8 +1467,82 @@ std::string patch_chat_template_multiline_strings(const std::string& chat_templa
 }
 
 std::string patch_chat_template_undefined_tests(const std::string& chat_template) {
-    const std::regex var_is_undefined{R"((\b[\w\.]+)\s+is\s+undefined)"};
-    return std::regex_replace(chat_template, var_is_undefined, "not $1 is defined");
+    if (chat_template.find("undefined") == std::string::npos) {
+        return chat_template;
+    }
+    static const std::regex var_is_undefined{R"((\b[\w.]+)\s+is\s+undefined\b)"};
+    static const std::regex raw_start{R"(\{%[-+]?\s*raw\s*[-+]?%\})"};
+    static const std::regex raw_end{R"(\{%[-+]?\s*endraw\s*[-+]?%\})"};
+    const std::string_view source = chat_template;
+    std::string patched;
+    size_t copied = 0;
+    size_t pos = 0;
+    while ((pos = source.find('{', pos)) != std::string_view::npos) {
+        const auto tag = source.substr(pos, 2);
+        if (tag == "{#") {
+            const auto end = source.find("#}", pos + 2);
+            if (end == std::string_view::npos) {
+                break;
+            }
+            pos = end + 2;
+            continue;
+        }
+        if (tag != "{{" && tag != "{%") {
+            ++pos;
+            continue;
+        }
+        if (tag == "{%" && std::regex_search(chat_template.begin() + pos, chat_template.end(), raw_start,
+                                             std::regex_constants::match_continuous)) {
+            std::smatch end;
+            if (!std::regex_search(chat_template.begin() + pos, chat_template.end(), end, raw_end)) {
+                break;
+            }
+            pos = end[0].second - chat_template.begin();
+            continue;
+        }
+
+        // Rewrite only unquoted spans. Tag delimiters inside strings are literal text.
+        const auto close = tag == "{{" ? "}}" : "%}";
+        pos += 2;
+        size_t start = pos;
+        size_t braces = 0;
+        while (pos < source.size()) {
+            const char ch = source[pos];
+            const bool closing = braces == 0 && source.substr(pos, 2) == close;
+            if (!closing && ch != '\'' && ch != '"') {
+                if (ch == '{') {
+                    ++braces;
+                } else if (ch == '}' && braces > 0) {
+                    --braces;
+                }
+                ++pos;
+                continue;
+            }
+            const auto code = source.substr(start, pos - start);
+            if (code.find("undefined") != std::string_view::npos) {
+                patched.append(chat_template, copied, start - copied);
+                patched += std::regex_replace(std::string(code), var_is_undefined, "not $1 is defined");
+                copied = pos;
+            }
+            if (closing) {
+                pos += 2;
+                break;
+            }
+            ++pos;
+            while (pos < source.size()) {
+                const char next = source[pos++];
+                if (next == ch) {
+                    break;
+                }
+                if (next == '\\' && pos < source.size()) {
+                    ++pos;
+                }
+            }
+            start = pos;
+        }
+    }
+    patched.append(chat_template, copied);
+    return patched;
 }
 
 std::string patch_chat_template_pending_sort(const std::string& chat_template) {

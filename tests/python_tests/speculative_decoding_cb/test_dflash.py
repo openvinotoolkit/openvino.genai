@@ -82,17 +82,13 @@ def test_vlm_echo_and_logprobs_match_target(model_pair, cat_tensor):
     assert result.scores == pytest.approx(reference.scores, abs=1e-4)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=RuntimeError,
-    reason="VLM add_request and generate(ChatHistory) keep prompt token IDs only when the request config already "
-    "assists generation, so DFlash prefix caching rejects requests with num_assistant_tokens unset or 0, CVS-199580",
-)
+@pytest.mark.parametrize("num_assistant_tokens", [None, 0], ids=["unset", "zero"])
 @pytest.mark.parametrize("model_pair", VLM_TARGET_PAIRS, indirect=True)
-def test_vlm_prefix_caching_without_explicit_assistant_tokens(model_pair, cat_tensor):
-    # num_assistant_tokens is unset, so the draft drafts with its default; with 0 the request fails the same way.
-    # Both need prompt token IDs for prefix caching on embedding inputs.
+def test_vlm_prefix_caching_without_explicit_assistant_tokens(model_pair, cat_tensor, num_assistant_tokens):
+    # Both paths need prompt IDs before DFlash applies its default or honors an explicit zero.
     config = GenerationConfig(max_new_tokens=20, do_sample=False, ignore_eos=True)
+    if num_assistant_tokens is not None:
+        config.num_assistant_tokens = num_assistant_tokens
     history = ChatHistory()
     history.append({"role": "user", "content": PROMPTS[2]})
 
@@ -102,12 +98,14 @@ def test_vlm_prefix_caching_without_explicit_assistant_tokens(model_pair, cat_te
             pipe.step()
         assert handle.get_status() == GenerationStatus.FINISHED
         generated_ids = list(handle.read_all()[0].generated_ids)
-        chat_text = pipe.generate([history], images=[[cat_tensor]], generation_config=[config])[0].texts[0]
-        return generated_ids, chat_text
+        chat_result = pipe.generate([history], images=[[cat_tensor]], generation_config=[config])[0]
+        return generated_ids, chat_result
 
     no_prefix_config = SchedulerConfig()
     no_prefix_config.enable_prefix_caching = False
-    reference = run(ContinuousBatchingPipeline(model_pair.target_path, no_prefix_config, "CPU", PARITY_PROPERTIES))
+    reference_ids, reference_chat = run(
+        ContinuousBatchingPipeline(model_pair.target_path, no_prefix_config, "CPU", PARITY_PROPERTIES)
+    )
     prefix_config = SchedulerConfig()
     prefix_config.enable_prefix_caching = True
     draft = draft_model(model_pair.draft_path, "CPU", **PARITY_PROPERTIES, **model_pair.draft_properties)
@@ -115,7 +113,14 @@ def test_vlm_prefix_caching_without_explicit_assistant_tokens(model_pair, cat_te
         model_pair.target_path, prefix_config, "CPU", {**PARITY_PROPERTIES, "draft_model": draft}
     )
 
-    assert run(pipe) == reference
+    generated_ids, chat_result = run(pipe)
+    assert generated_ids == reference_ids
+    assert chat_result.texts == reference_chat.texts
+    drafted = chat_result.extended_perf_metrics.get_num_draft_tokens()
+    if num_assistant_tokens is None:
+        assert drafted > 0
+    else:
+        assert drafted == 0
 
 
 @pytest.mark.parametrize("model_pair", [QWEN35_DFLASH], indirect=True)

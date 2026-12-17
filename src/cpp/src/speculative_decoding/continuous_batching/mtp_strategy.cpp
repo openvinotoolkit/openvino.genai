@@ -241,8 +241,8 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_prepared_reque
             main_prompt.position_ids = m_inputs_embedder->get_position_ids(prompt.inputs.get_shape()[1], 0);
         }
         if (m_draft_pipeline->has_mrope_position_ids()) {
-            draft_prompt.position_ids =
-                PreparedPrompt::PositionIds{create_draft_position_ids(main_prompt.position_ids->first), std::nullopt};
+            const auto& [positions, rope_delta] = *main_prompt.position_ids;
+            draft_prompt.position_ids = PreparedPrompt::PositionIds{create_draft_position_ids(positions), rope_delta};
         }
     }
 

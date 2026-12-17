@@ -223,6 +223,11 @@ extern const std::string FORWARDED_ADAPTERS_PROPERTY;
 ///         untouched so callers may continue using the meta keys.
 ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string& model_role, const std::string& device = "");
 
+/// Remove a pipeline-only option from all applicable layers and return the highest-priority value.
+std::optional<ov::Any> extract_language_model_property(ov::AnyMap& properties,
+                                                       const std::string& device,
+                                                       const std::string& name);
+
 void strip_sampler_num_threads(ov::AnyMap& properties,
                                const std::string& device,
                                std::optional<size_t>& sampler_num_threads);

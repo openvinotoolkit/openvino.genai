@@ -120,6 +120,30 @@ TEST(TokenizerChatTemplatePatcher, NoPatcherKeepsTemplateUnchanged) {
     EXPECT_EQ(impl.get_chat_template(), "RAW");
 }
 
+TEST(TokenizerChatTemplatePatcher, QwenPreservesRenderedUndefinedLiterals) {
+    const ChatHistory history({{{"role", "user"}, {"content", "hi"}}});
+    for (const auto* model_type : {"qwen3_5", "qwen4"}) {
+        SCOPED_TRACE(model_type);
+        TokenizerImpl impl;
+        impl.set_chat_template_patcher(ov::genai::utils::get_chat_template_patcher_for_model_type(model_type));
+        impl.set_chat_template(R"(value is undefined|{{ "value is undefined" }}|)"
+                               R"({% if value is undefined %}{{ 'value is undefined' }}{% endif %})");
+
+        EXPECT_EQ(impl.apply_chat_template(history, false, {}, std::nullopt, std::nullopt, {}),
+                  "value is undefined|value is undefined|value is undefined");
+    }
+}
+
+TEST(TokenizerChatTemplatePatcher, QwenSkipsCommentsRawBlocksAndEscapedStrings) {
+    const std::string literals = R"({# {{ value is undefined }} #}{%- raw -%}{{ value is undefined }}{% endraw %})";
+    const std::string input = R"({%- set x = 'it\'s %} value is undefined' if item.value is undefined else '\\' -%}
+{{- "quoted \" }} value is undefined" if a is undefined or b is undefined else x -}})";
+    const std::string expected = R"({%- set x = 'it\'s %} value is undefined' if not item.value is defined else '\\' -%}
+{{- "quoted \" }} value is undefined" if not a is defined or not b is defined else x -}})";
+
+    EXPECT_EQ(ov::genai::utils::patch_chat_template_undefined_tests(literals + input), literals + expected);
+}
+
 TEST_P(ModelTypePatcherTableTest, ResolvesExpectedPatcher) {
     const auto& tc = GetParam();
     EXPECT_EQ(ov::genai::utils::get_chat_template_patcher_for_model_type(tc.model_type), tc.expected_patcher);

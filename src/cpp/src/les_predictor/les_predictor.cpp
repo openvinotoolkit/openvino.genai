@@ -222,14 +222,15 @@ LESPredictor parse_les_predictor_property(const ov::Any& value, const std::strin
 
 }  // namespace
 
-bool extract_from_properties(ov::AnyMap& properties, std::optional<LESPredictor>& predictor) {
+bool extract_from_properties(ov::AnyMap& properties,
+                             std::optional<LESPredictor>& predictor,
+                             const std::string& device) {
     const std::string name = ov::genai::les_predictor.name();
-    auto it = properties.find(name);
-    if (it == properties.end()) {
+    auto value = utils::extract_language_model_property(properties, device, name);
+    if (!value) {
         return false;
     }
-    predictor = parse_les_predictor_property(it->second, name);
-    properties.erase(it);
+    predictor = parse_les_predictor_property(*value, name);
     return true;
 }
 

@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -96,6 +97,45 @@ TEST(StrategyFactoryTest, ExtractsCbPropertiesAndInheritsOnlySamplerThreads) {
     EXPECT_FALSE(explicit_draft.les_predictor.has_value());
 }
 
+TEST(StrategyFactoryTest, DevicePredictorOverridesGlobalAndPreservesOtherPluginProperties) {
+    const ov::AnyMap cpu{{"les_predictor", ov::genai::LESPredictor{}}, {"NUM_STREAMS", 1}};
+    const ov::AnyMap gpu{{"les_predictor", std::string("other-device.safetensors")}};
+    ov::AnyMap properties{
+        {"les_predictor", std::string("overridden.safetensors")},
+        {"DEVICE_PROPERTIES", ov::AnyMap{{"CPU", cpu}, {"GPU", gpu}}},
+    };
+    const auto config = ov::genai::ModelResolver::extract_genai_properties(properties, "CPU");
+    EXPECT_TRUE(config.les_predictor.has_value());
+    EXPECT_EQ(properties.count("les_predictor"), 0u);
+    const auto devices = properties.at("DEVICE_PROPERTIES").as<ov::AnyMap>();
+    const auto remaining_cpu = devices.at("CPU").as<ov::AnyMap>();
+    EXPECT_EQ(remaining_cpu.count("les_predictor"), 0u);
+    EXPECT_EQ(remaining_cpu.at("NUM_STREAMS").as<int>(), 1);
+    EXPECT_EQ(devices.at("GPU").as<ov::AnyMap>().count("les_predictor"), 1u);
+}
+
+TEST(StrategyFactoryTest, LanguagePredictorWinsForTargetAndDraftWithoutLoadingShadowedFiles) {
+    const ov::AnyMap shadowed{{"les_predictor", std::string("overridden.safetensors")}};
+    const ov::AnyMap language{{"les_predictor", ov::genai::LESPredictor{}}};
+    const ov::AnyMap overlays{
+        {"DEVICE_PROPERTIES", ov::AnyMap{{"CPU", shadowed}}},
+        ov::device::properties("CPU", shadowed),
+        {"MODEL_PROPERTIES", ov::AnyMap{{"language_model", language}}},
+    };
+    auto [xml, weights] = serialize_model(make_stateful_sdpa_language_model(false));
+    for (const auto* draft_device : {"CPU", ""}) {
+        SCOPED_TRACE(draft_device);
+        ov::AnyMap properties = overlays;
+        properties.insert(ov::genai::draft_model(xml, weights, make_test_tokenizer(), draft_device, overlays));
+        const auto config = ov::genai::ModelResolver::extract_genai_properties(properties, "CPU");
+        EXPECT_TRUE(config.les_predictor.has_value());
+        EXPECT_TRUE(properties.empty());
+        ASSERT_TRUE(config.draft.has_value());
+        EXPECT_TRUE(config.draft->cb_properties.les_predictor.has_value());
+        EXPECT_TRUE(config.draft->properties.empty());
+    }
+}
+
 TEST(StrategyFactoryTest, RejectsConflictingStrategyFlagsAndEnforcesNpuTable) {
     const auto draft_ir = make_stateful_sdpa_language_model(false);
     const auto tokenizer = make_test_tokenizer();
@@ -135,6 +175,30 @@ TEST(StrategyFactoryTest, RejectsConflictingStrategyFlagsAndEnforcesNpuTable) {
                 ov::genai::ContinuousBatchingStrategyFactory::reject_unsupported_npu_draft(tc.is_npu, props));
         }
     }
+}
+
+TEST(StrategyFactoryTest, FlagValidationLeavesMethodOptionsForResolution) {
+    using Factory = ov::genai::ContinuousBatchingStrategyFactory;
+    ov::genai::GenAIProperties props;
+    props.pipeline_strategy_properties = {{"prompt_lookup", false}};
+    props.draft.emplace();
+    props.draft->model = make_stateful_sdpa_language_model(false);
+    props.draft->properties = {{"mtp_mode", true},
+                               {"eagle3_mode", false},
+                               {"hidden_layers_list", std::vector<int32_t>{1, 2}},
+                               {"NUM_STREAMS", 1}};
+
+    EXPECT_EQ(Factory::validate_strategy_flags(props), ov::genai::DecodingStrategyType::MTP);
+    EXPECT_EQ(props.draft->properties.size(), 4u);
+    const auto config = Factory::resolve_strategy(props, {});
+    EXPECT_EQ(config.strategy, ov::genai::DecodingStrategyType::MTP);
+    ASSERT_EQ(config.draft.properties.size(), 1u);
+    EXPECT_EQ(config.draft.properties.count("NUM_STREAMS"), 1u);
+
+    // An enabled EAGLE3 draft needs layer metadata only when its options are extracted.
+    props.draft->properties = {{"mtp_mode", false}, {"eagle3_mode", true}};
+    EXPECT_EQ(Factory::validate_strategy_flags(props), ov::genai::DecodingStrategyType::EAGLE3);
+    expect_throw_contains([&]() { Factory::resolve_strategy(props, {}); }, "hidden_layers_list");
 }
 
 TEST_P(UnboundCbConstructorTest, PlainAndPromptLookupBatchParity) {

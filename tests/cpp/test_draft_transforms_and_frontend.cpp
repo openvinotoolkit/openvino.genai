@@ -9,8 +9,10 @@
 #include <vector>
 
 #include "continuous_batching/input_frontend.hpp"
+#include "continuous_batching/strategy_factory.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "pipeline_test_utils.hpp"
+#include "sequence_group.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 #include "speculative_decoding/draft_model_transforms.hpp"
 #include "speculative_decoding/speculative_decoding_config.hpp"
@@ -236,6 +238,52 @@ INSTANTIATE_TEST_SUITE_P(
                               DraftStepSchedule::SINGLE_PASS_BLOCK_WINDOW,
                               DraftPositionMode::SEQUENTIAL_TEXT_POSITIONS}),
     [](const ::testing::TestParamInfo<SpeculativeConfigCase>& info) { return info.param.name; });
+
+TEST(InputFrontendTest, ImagePlaceholdersStayAlignedButAreNotVocabularyTokens) {
+    ov::Tensor embeddings(ov::element::f32, {1, 5, kHiddenSize});
+    std::fill_n(embeddings.data<float>(), embeddings.get_size(), 0.f);
+    const auto ids = make_prompt_ids({8, -1, -1, -2, 9});
+    GenerationConfig cfg;
+    cfg.max_new_tokens = 5;
+    cfg.ignore_eos = true;
+    cfg.repetition_penalty = 1.1f;
+    cfg.max_ngram_size = 3;
+    cfg.num_assistant_tokens = 2;
+    const SequenceGroup group(0, embeddings, cfg, std::nullopt, std::nullopt, std::nullopt, ids);
+    EXPECT_EQ(group.get_prompt_len(), 5u);
+    EXPECT_EQ(group.get_prompt_ids(), (TokenIds{8, -1, -1, -2, 9}));
+    EXPECT_EQ(group.get_text_prompt_ids(), (TokenIds{8, 9}));
+
+    // Exercise lookup and the repetition penalty without needing a Phi vision export.
+    ScopedTempDir dir;
+    write_vlm_configs(dir);
+    const ModelsMap models = {{"language", serialize_model(make_stateful_sdpa_language_model(true))},
+                              {"text_embeddings", serialize_model(make_text_embeddings_model())}};
+    auto resolved =
+        ModelResolver::resolve_models_map(models, make_test_tokenizer(), dir.path(), "CPU", {{"prompt_lookup", true}});
+    auto pipeline = ContinuousBatchingStrategyFactory::create_from_resolved(
+        resolved, make_tiny_scheduler_config(), InputsEmbedder::ModalityFlags{});
+    PreparedPrompt prompt;
+    prompt.inputs = embeddings;
+    prompt.prompt_ids = ids;
+    const auto results = pipeline->generate_prepared({prompt}, {cfg}, std::monostate{});
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results.front().m_status, GenerationStatus::FINISHED);
+
+    cfg.echo = true;
+    expect_throw_contains(
+        [&]() { SequenceGroup(1, embeddings, cfg, std::nullopt, std::nullopt, std::nullopt, ids); },
+        "synthetic image placeholders");
+}
+
+TEST(InputFrontendTest, EmbeddingSequencesDefaultToZeroRopeDeltaAndPreserveExplicitOffsets) {
+    ov::Tensor embeddings(ov::element::f32, {1, 2, kHiddenSize});
+    std::fill_n(embeddings.data<float>(), embeddings.get_size(), 0.f);
+    const SequenceGroup plain(0, embeddings, GenerationConfig{});
+    const SequenceGroup shifted(1, embeddings, GenerationConfig{}, std::nullopt, std::nullopt, -4);
+    EXPECT_EQ(plain.get_sequences().front()->get_rope_delta(), 0);
+    EXPECT_EQ(shifted.get_sequences().front()->get_rope_delta(), -4);
+}
 
 TEST(InputFrontendTest, TokenAndEmbeddingsFrontendsProduceSelfContainedPreparedPrompts) {
     auto tokenizer = make_test_tokenizer();

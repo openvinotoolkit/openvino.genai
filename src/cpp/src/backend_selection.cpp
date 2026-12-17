@@ -39,6 +39,7 @@ AttentionBackendSelection select_attention_backend(const GenAIProperties& genai_
     if (npu_requested) {
         ContinuousBatchingStrategyFactory::reject_unsupported_npu_draft(true, genai_properties);
     }
+    ContinuousBatchingStrategyFactory::validate_strategy_flags(genai_properties);
 
     if (input.pipeline_type == GenAIPipelineType::LLM && device == "NPU") {
         const auto model_properties = utils::get_model_properties(plugin_properties, "language_model", device);

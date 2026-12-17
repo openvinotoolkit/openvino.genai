@@ -6,9 +6,11 @@
 #include <string>
 #include <vector>
 
+#include "model_resolver.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/llm_pipeline.hpp"
 #include "openvino/genai/visual_language/pipeline.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "pipeline_test_utils.hpp"
 #include "visual_language/inputs_embedder.hpp"
 #include "visual_language/vision_encoder.hpp"
@@ -131,6 +133,65 @@ INSTANTIATE_TEST_SUITE_P(
                          "The pipeline was created without vision modality support, so the vision encoder is not loaded",
                          nullptr}),
     [](const ::testing::TestParamInfo<OmniModalityCase>& info) { return info.param.name; });
+
+TEST(OptionalModalitiesTest, TokenLanguageModelIgnoresUnrelatedTextEmbeddings) {
+    ScopedTempDir dir;
+    const auto language = make_stateful_sdpa_language_model(false);
+    const auto embeddings = make_text_embeddings_model();
+    save_model_to_dir(language, dir.path(), "openvino_model");
+    save_model_to_dir(embeddings, dir.path(), "openvino_text_embeddings_model");
+
+    const auto tokenizer = make_test_tokenizer();
+    const ov::AnyMap sdpa{{"ATTENTION_BACKEND", std::string("SDPA")}};
+    EXPECT_NO_THROW(LLMPipeline(dir.path(), tokenizer, "CPU", sdpa));
+
+    const auto preloaded = ModelResolver::resolve_model_with_directory(language, dir.path(), "CPU", {}, tokenizer);
+    EXPECT_EQ(preloaded.model_input_type, ModelInputType::TOKENS);
+
+    const ModelsMap models{{"language", serialize_model(language)}, {"text_embeddings", serialize_model(embeddings)}};
+    const auto mapped = ModelResolver::resolve_models_map(models, tokenizer, dir.path(), "CPU", {});
+    EXPECT_EQ(mapped.model_input_type, ModelInputType::TOKENS);
+}
+
+TEST(OptionalModalitiesTest, AliasedLanguageInputUsesItsElementType) {
+    const auto tokenizer = make_test_tokenizer();
+    for (const bool embeddings : {false, true}) {
+        const auto language = make_stateful_sdpa_language_model(embeddings);
+        language->input(embeddings ? "inputs_embeds" : "input_ids").set_names({"input_ids", "inputs_embeds"});
+        const auto resolved = ModelResolver::resolve_model_with_directory(language, {}, "CPU", {}, tokenizer);
+        EXPECT_EQ(resolved.model_input_type, embeddings ? ModelInputType::EMBEDDINGS : ModelInputType::TOKENS);
+    }
+}
+
+TEST(OptionalModalitiesTest, EmbeddingsInputRequiresTextEmbeddingsOnlyWhenBuildingEmbedder) {
+    ScopedTempDir dir;
+    const auto language = make_stateful_sdpa_language_model(true);
+    save_model_to_dir(language, dir.path(), "openvino_language_model");
+    const auto tokenizer = make_test_tokenizer();
+    const auto from_dir = ModelResolver::resolve_directory(dir.path(), "CPU", {}, tokenizer);
+    EXPECT_EQ(from_dir.model_input_type, ModelInputType::EMBEDDINGS);
+
+    const auto [xml, weights] = serialize_model(language);
+    const auto from_string = ModelResolver::resolve_model_str(xml, weights, tokenizer, "CPU", {});
+    EXPECT_EQ(from_string.model_input_type, ModelInputType::EMBEDDINGS);
+    for (const auto* resolved : {&from_dir, &from_string}) {
+        expect_throw_contains([&]() { ModelResolver::build_cb_model_desc(*resolved, make_tiny_scheduler_config()); },
+                              "openvino_text_embeddings_model.xml");
+    }
+}
+
+TEST(OptionalModalitiesTest, VlmDirectoryForwardsRuntimePropertiesUnlessTokenizerPropertiesAreExplicit) {
+    ScopedTempDir dir;
+    write_vlm_configs(dir);
+    save_model_to_dir(make_stateful_sdpa_language_model(true), dir.path(), "openvino_language_model");
+    // Only the detokenizer is compiled: its warmup just needs an i64 token-ID input.
+    save_model_to_dir(make_text_embeddings_model(), dir.path(), "openvino_detokenizer");
+    const ov::AnyMap properties{{"ATTENTION_BACKEND", std::string("SDPA")}, ov::inference_num_threads(-1)};
+
+    EXPECT_NO_THROW(ModelResolver::resolve_directory(dir.path(), "CPU", properties, std::nullopt, ov::AnyMap{}));
+    // Invalid thread count must reach the CPU tokenizer before the missing embedding models are read.
+    expect_throw_contains([&]() { VLMPipeline pipe(dir.path(), "CPU", properties); }, ov::inference_num_threads.name());
+}
 
 TEST(OptionalModalitiesTest, LLMPipelineRunsOnDecomposedVLMDirectoryWithoutVisionModelOnDisk) {
     ScopedTempDir dir;

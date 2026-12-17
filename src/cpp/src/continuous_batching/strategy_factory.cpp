@@ -203,85 +203,77 @@ void ContinuousBatchingStrategyFactory::reject_unsupported_npu_draft(bool is_npu
     }
 }
 
-StrategyConfig ContinuousBatchingStrategyFactory::resolve_strategy(GenAIProperties& genai_properties,
-                                                                   const std::filesystem::path& main_model_dir) {
-    StrategyConfig config;
-    config.cb_properties = genai_properties.cb_properties();
-    if (genai_properties.draft.has_value()) {
-        config.draft = *genai_properties.draft;
-    }
-    const bool has_draft = config.draft.model != nullptr;
-
-    auto collect_active_descriptors = [&](StrategyPropertySourceType source_type, ov::AnyMap& source_props) {
-        std::vector<const StrategyDescriptor*> matched;
+DecodingStrategyType ContinuousBatchingStrategyFactory::validate_strategy_flags(const GenAIProperties& genai_properties) {
+    auto active_strategy = [](StrategyPropertySourceType source_type, const ov::AnyMap& source_props) {
+        std::vector<const StrategyRequirements*> matched;
         for (const StrategyRequirements& req : STRATEGY_REQUIREMENTS) {
             if (req.property_source != source_type || req.flag_name == nullptr) {
                 continue;
             }
-            const StrategyDescriptor& desc = descriptor_of(req.strategy);
             const auto it = source_props.find(req.flag_name);
-            if (it == source_props.end()) {
-                continue;
-            }
-            if (it->second.as<bool>()) {
-                if (desc.extract_options == nullptr) {
-                    source_props.erase(it);
-                }
-                matched.push_back(&desc);
-            } else if (desc.extract_options != nullptr) {
-                // Strip explicitly disabled strategy flags/options before plugin compilation.
-                desc.extract_options(source_props, main_model_dir);
-            } else {
-                source_props.erase(it);
+            if (it != source_props.end() && it->second.as<bool>()) {
+                matched.push_back(&req);
             }
         }
-        return matched;
+        if (matched.size() > 1) {
+            std::string flags;
+            for (const auto* req : matched) {
+                flags += " ";
+                flags += req->flag_name;
+            }
+            if (source_type == StrategyPropertySourceType::PIPELINE_PROPERTY) {
+                OPENVINO_THROW("More than one pipeline decoding strategy is enabled:", flags);
+            }
+            OPENVINO_THROW("The draft model is marked as the draft of more than one speculative decoding method:", flags);
+        }
+        return matched.empty() ? nullptr : matched.front();
     };
 
-    ov::AnyMap pipeline_props = genai_properties.pipeline_strategy_properties;
-    const auto matched_pipeline = collect_active_descriptors(StrategyPropertySourceType::PIPELINE_PROPERTY, pipeline_props);
-    if (matched_pipeline.size() > 1) {
-        std::string flags;
-        for (const StrategyDescriptor* desc : matched_pipeline) {
-            flags += " ";
-            flags += desc->requirements.flag_name;
-        }
-        OPENVINO_THROW("More than one pipeline decoding strategy is enabled:", flags);
-    }
-    if (matched_pipeline.size() == 1) {
+    const bool has_draft = genai_properties.draft.has_value() && genai_properties.draft->model != nullptr;
+    const auto* pipeline = active_strategy(StrategyPropertySourceType::PIPELINE_PROPERTY,
+                                           genai_properties.pipeline_strategy_properties);
+    if (pipeline) {
         OPENVINO_ASSERT(!has_draft,
                         "Speculative decoding and ",
-                        matched_pipeline[0]->requirements.name,
+                        pipeline->name,
                         " decoding are mutually exclusive");
-        config.strategy = matched_pipeline[0]->requirements.strategy;
-        if (matched_pipeline[0]->extract_options != nullptr) {
-            config.method_options = matched_pipeline[0]->extract_options(pipeline_props, main_model_dir);
-        }
-        return config;
+        return pipeline->strategy;
     }
-
     if (!has_draft) {
-        config.strategy = DecodingStrategyType::PLAIN;
-        return config;
+        return DecodingStrategyType::PLAIN;
+    }
+    const auto* draft = active_strategy(StrategyPropertySourceType::DRAFT_PROPERTY, genai_properties.draft->properties);
+    return draft ? draft->strategy : DecodingStrategyType::STANDALONE_DRAFT;
+}
+
+StrategyConfig ContinuousBatchingStrategyFactory::resolve_strategy(GenAIProperties& genai_properties,
+                                                                   const std::filesystem::path& main_model_dir) {
+    StrategyConfig config;
+    config.strategy = validate_strategy_flags(genai_properties);
+    config.cb_properties = genai_properties.cb_properties();
+    if (genai_properties.draft.has_value()) {
+        config.draft = *genai_properties.draft;
     }
 
-    const auto matched_draft = collect_active_descriptors(StrategyPropertySourceType::DRAFT_PROPERTY, config.draft.properties);
-    if (matched_draft.size() > 1) {
-        std::string flags;
-        for (const StrategyDescriptor* desc : matched_draft) {
-            flags += " ";
-            flags += desc->requirements.flag_name;
+    ov::AnyMap pipeline_props = genai_properties.pipeline_strategy_properties;
+    auto& source = config.draft.model ? config.draft.properties : pipeline_props;
+    const auto source_type = config.draft.model ? StrategyPropertySourceType::DRAFT_PROPERTY
+                                                : StrategyPropertySourceType::PIPELINE_PROPERTY;
+    // Strip disabled flags and their options before extracting the selected method's options.
+    for (const StrategyRequirements& req : STRATEGY_REQUIREMENTS) {
+        if (req.property_source != source_type || req.flag_name == nullptr || source.count(req.flag_name) == 0) {
+            continue;
         }
-        OPENVINO_THROW("The draft model is marked as the draft of more than one speculative decoding method:", flags);
+        const auto& desc = descriptor_of(req.strategy);
+        if (desc.extract_options == nullptr) {
+            source.erase(req.flag_name);
+        } else if (req.strategy != config.strategy) {
+            desc.extract_options(source, main_model_dir);
+        }
     }
-
-    if (matched_draft.size() == 1) {
-        config.strategy = matched_draft[0]->requirements.strategy;
-        if (matched_draft[0]->extract_options != nullptr) {
-            config.method_options = matched_draft[0]->extract_options(config.draft.properties, main_model_dir);
-        }
-    } else {
-        config.strategy = DecodingStrategyType::STANDALONE_DRAFT;
+    const auto& selected = descriptor_of(config.strategy);
+    if (selected.extract_options != nullptr) {
+        config.method_options = selected.extract_options(source, main_model_dir);
     }
     return config;
 }

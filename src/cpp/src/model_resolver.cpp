@@ -18,8 +18,27 @@ namespace ov::genai {
 
 namespace {
 
-void populate_weights_path_submodels(ResolvedModel& resolved) {
-    if (!resolved.language_model) {
+void resolve_model_inputs(ResolvedModel& resolved) {
+    OPENVINO_ASSERT(resolved.language_model, "Language model must not be null");
+    // Replacing the embedding Gather can leave both names on the same parameter.
+    // Count physical ports, and use the element type to disambiguate aliases.
+    std::optional<ModelInputType> input_type;
+    for (const auto& port : resolved.language_model->inputs()) {
+        const auto& names = port.get_names();
+        const bool ids = names.count("input_ids") != 0;
+        const bool embeds = names.count("inputs_embeds") != 0;
+        if (!ids && !embeds) {
+            continue;
+        }
+        OPENVINO_ASSERT(!input_type, "Language model has separate 'input_ids' and 'inputs_embeds' inputs");
+        input_type = embeds && (!ids || port.get_element_type().is_real()) ? ModelInputType::EMBEDDINGS
+                                                                          : ModelInputType::TOKENS;
+    }
+    OPENVINO_ASSERT(input_type, "Language model must have an 'input_ids' or 'inputs_embeds' input");
+    resolved.model_input_type = *input_type;
+
+    // In-memory exports can point back to their submodels when no explicit source was supplied.
+    if (resolved.model_input_type == ModelInputType::TOKENS || resolved.vlm_model_source) {
         return;
     }
     const auto& rt_info = resolved.language_model->get_rt_info();
@@ -29,13 +48,9 @@ void populate_weights_path_submodels(ResolvedModel& resolved) {
     }
     const std::filesystem::path directory =
         std::filesystem::path(weights_it->second.as<std::string>()).parent_path();
-    auto dir_source = std::make_shared<VLMDirectoryModelSource>(directory);
-    if (dir_source->has_model("text_embeddings")) {
-        resolved.vlm_model_source = std::move(dir_source);
-        resolved.model_input_type = ModelInputType::EMBEDDINGS;
-        if (resolved.config_dir.empty()) {
-            resolved.config_dir = directory;
-        }
+    resolved.vlm_model_source = std::make_shared<VLMDirectoryModelSource>(directory);
+    if (resolved.config_dir.empty()) {
+        resolved.config_dir = directory;
     }
 }
 
@@ -74,7 +89,7 @@ GenAIProperties ModelResolver::extract_genai_properties(ov::AnyMap& properties, 
     }
 
     utils::strip_sampler_num_threads(properties, device, genai_props.sampler_num_threads);
-    les::extract_from_properties(properties, genai_props.les_predictor);
+    les::extract_from_properties(properties, genai_props.les_predictor, device);
 
     for (const StrategyRequirements& req : STRATEGY_REQUIREMENTS) {
         if (req.property_source != StrategyPropertySourceType::PIPELINE_PROPERTY || req.flag_name == nullptr) {
@@ -94,7 +109,7 @@ GenAIProperties ModelResolver::extract_genai_properties(ov::AnyMap& properties, 
         ModelDesc draft = extract_draft_model_from_config(properties);
         const std::string draft_device = draft.device.empty() ? device : draft.device;
         utils::strip_sampler_num_threads(draft.properties, draft_device, draft.cb_properties.sampler_num_threads);
-        les::extract_from_properties(draft.properties, draft.cb_properties.les_predictor);
+        les::extract_from_properties(draft.properties, draft.cb_properties.les_predictor, draft_device);
         if (draft.model) {
             genai_props.draft = std::move(draft);
         }
@@ -127,7 +142,6 @@ ResolvedModel ModelResolver::resolve_directory(
         auto models = read_gguf_multimodal(models_path, working_props);
         resolved.generation_config = models.generation_config();
         resolved.tokenizer = std::move(models.tokenizer);
-        resolved.model_input_type = ModelInputType::EMBEDDINGS;
         // The source owns the projector models and their temporary configs. Fallback needs a fresh language graph.
         resolved.vlm_model_source = std::move(models.source);
         resolved.config_dir = resolved.vlm_model_source->get_config_dir();
@@ -136,6 +150,7 @@ ResolvedModel ModelResolver::resolve_directory(
             return source->read_model("language");
         };
         resolved.language_model = resolved.reread_language_model();
+        resolve_model_inputs(resolved);
         resolved.submodel_properties = working_props;
         resolved.plugin_properties = std::move(working_props);
         return resolved;
@@ -188,10 +203,8 @@ ResolvedModel ModelResolver::resolve_directory(
     resolved.submodel_properties = working_props;
     resolved.plugin_properties = gguf_utils::extract_gguf_properties(working_props).rest;
 
-    if (dir_source->has_model("text_embeddings")) {
-        resolved.model_input_type = ModelInputType::EMBEDDINGS;
-    }
     resolved.vlm_model_source = std::move(dir_source);
+    resolve_model_inputs(resolved);
     return resolved;
 }
 
@@ -233,12 +246,9 @@ ResolvedModel ModelResolver::resolve_model_with_directory(
     resolved.plugin_properties = gguf_utils::extract_gguf_properties(working_props).rest;
 
     if (!models_path.empty()) {
-        auto dir_source = std::make_shared<VLMDirectoryModelSource>(models_path);
-        if (dir_source->has_model("text_embeddings")) {
-            resolved.model_input_type = ModelInputType::EMBEDDINGS;
-        }
-        resolved.vlm_model_source = std::move(dir_source);
+        resolved.vlm_model_source = std::make_shared<VLMDirectoryModelSource>(models_path);
     }
+    resolve_model_inputs(resolved);
     return resolved;
 }
 
@@ -266,7 +276,7 @@ ResolvedModel ModelResolver::resolve_model_str(
     resolved.submodel_properties = working_props;
     resolved.plugin_properties = gguf_utils::extract_gguf_properties(working_props).rest;
 
-    populate_weights_path_submodels(resolved);
+    resolve_model_inputs(resolved);
     utils::apply_chat_template_patcher_from_config_dir(resolved.tokenizer, resolved.config_dir);
     return resolved;
 }
@@ -307,10 +317,8 @@ ResolvedModel ModelResolver::resolve_models_map(
 
     if (embedder_config_dir_path.has_value()) {
         resolved.vlm_model_source = std::make_shared<VLMModelsMapSource>(models_map, *embedder_config_dir_path);
-        resolved.model_input_type = ModelInputType::EMBEDDINGS;
-    } else {
-        populate_weights_path_submodels(resolved);
     }
+    resolve_model_inputs(resolved);
     utils::apply_chat_template_patcher_from_config_dir(resolved.tokenizer, resolved.config_dir);
     return resolved;
 }
@@ -321,8 +329,9 @@ ModelDesc ModelResolver::build_cb_model_desc(
     InputsEmbedder::ModalityFlags requested_modalities) {
     std::shared_ptr<InputsEmbedder> embedder;
     if (resolved.model_input_type == ModelInputType::EMBEDDINGS) {
-        OPENVINO_ASSERT(resolved.vlm_model_source != nullptr,
-                        "ModelInputType::EMBEDDINGS requires a VLMModelSource for InputsEmbedder");
+        OPENVINO_ASSERT(resolved.vlm_model_source && resolved.vlm_model_source->has_model("text_embeddings"),
+                        "Language model with 'inputs_embeds' requires openvino_text_embeddings_model.xml "
+                        "or a 'text_embeddings' entry in ModelsMap with an embedder config directory");
         embedder = std::make_shared<InputsEmbedder>(
             *resolved.vlm_model_source,
             resolved.tokenizer,

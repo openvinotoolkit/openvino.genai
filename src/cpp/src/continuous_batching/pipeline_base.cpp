@@ -829,16 +829,10 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_on_embeddings_
         );
         PerfMetrics::emplace_duration(vlm_perf_metrics[i].raw_metrics.chat_template_durations, template_start);
 
-        // Capture the exact prompt-token slice from InputsEmbedder without forcing ChatHistory
-        // through the string path (which would misplace multimodal tokens).
+        // Keep prompt IDs even for target-only turns: penalties and speculative prefix caches
+        // consume them independently of echo and the number of draft tokens.
         PromptPrepareConfig opts;
         opts.need_text_only_embeds = needs_text_only_prompt_embeddings(generation_config);
-        opts.capture_prompt_ids = omni_streamer != nullptr ||
-                                  generation_config.return_omni_outputs ||
-                                  generation_config.is_prompt_lookup() ||
-                                  generation_config.is_assisting_generation() ||
-                                  generation_config.echo ||
-                                  opts.need_text_only_embeds;
         opts.strict_prompt_id_length = generation_config.echo;
         opts.deep_copy_extra_inputs = true;
         opts.recalculate_merged_embeddings = recalculate_merged_embeddings;
@@ -935,9 +929,8 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
         std::lock_guard<std::mutex> lock(m_embeddings_mutex);
         auto embeddings_frontend = ensure_embeddings_frontend();
         PromptPrepareConfig opts;
-        opts.capture_prompt_ids =
+        opts.strict_prompt_id_length =
             sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation() || sampling_params.echo;
-        opts.strict_prompt_id_length = opts.capture_prompt_ids;
         opts.need_text_only_embeds = needs_text_only_prompt_embeddings(sampling_params);
         opts.deep_copy_extra_inputs = false;
         opts.recalculate_merged_embeddings = true;

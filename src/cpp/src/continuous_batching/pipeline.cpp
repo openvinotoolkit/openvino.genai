@@ -247,10 +247,14 @@ bool ContinuousBatchingPipeline::has_non_finished_requests() {
 }
 
 std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::generate(const std::vector<ov::Tensor>& input_ids, const std::vector<ov::genai::GenerationConfig>& sampling_params, const StreamerVariant& streamer) {
-    // The implementation takes its input for what the model takes, so token IDs for a model that takes embeddings
-    // are embedded first.
-    const bool embed_token_ids = m_impl->m_model_input_type == ModelInputType::EMBEDDINGS && !input_ids.empty() &&
-                                 std::all_of(input_ids.begin(), input_ids.end(), are_token_ids);
+    // ModelRunner uses one input representation for the entire batch.
+    OPENVINO_ASSERT(!input_ids.empty(), "At least one input tensor is required");
+    const bool token_ids = are_token_ids(input_ids.front());
+    OPENVINO_ASSERT(std::all_of(input_ids.begin(), input_ids.end(), [token_ids](const ov::Tensor& input) {
+                        return are_token_ids(input) == token_ids;
+                    }),
+                    "Cannot mix token IDs and embeddings in the same batch");
+    const bool embed_token_ids = m_impl->m_model_input_type == ModelInputType::EMBEDDINGS && token_ids;
     auto encoded_results = embed_token_ids ? m_impl->generate_from_token_ids(input_ids, sampling_params, streamer)
                                            : m_impl->generate(input_ids, sampling_params, streamer);
 

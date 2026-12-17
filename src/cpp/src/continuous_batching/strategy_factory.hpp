@@ -120,6 +120,9 @@ public:
     static void reject_unsupported_npu_draft(bool is_npu_requested, const ov::AnyMap& properties);
     static void reject_unsupported_npu_draft(bool is_npu_requested, const GenAIProperties& genai_properties);
 
+    /// Check mutual exclusion before backend dispatch without consuming properties or extracting method options.
+    static DecodingStrategyType validate_strategy_flags(const GenAIProperties& genai_properties);
+
     static StrategyConfig resolve_strategy(GenAIProperties& genai_properties,
                                            const std::filesystem::path& main_model_dir);
 
