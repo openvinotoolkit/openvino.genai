@@ -493,6 +493,10 @@ public:
         return m_config;
     }
 
+    void mark_computed_tokens(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
+        m_cache_orchestrator->mark_computed_tokens(sequence, processed_before, processed_after);
+    }
+
     void publish_completed_blocks(const Sequence::Ptr& sequence,
                                   size_t processed_before,
                                   size_t processed_after) {

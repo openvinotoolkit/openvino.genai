@@ -24,15 +24,20 @@ class CacheBlock {
     int m_index;
     size_t m_hash;
     bool m_has_published_hash;
+    size_t m_num_computed_tokens;
     uint64_t m_release_order;
 public:
     using Ptr = std::shared_ptr<CacheBlock>;
+    // Value of get_num_computed_tokens() for blocks whose content is complete.
+    static constexpr size_t ALL_TOKENS_COMPUTED = std::numeric_limits<size_t>::max();
+
     explicit CacheBlock(int index)
         : m_ref_count(0),
           m_live_ref_count(0),
           m_index(index),
           m_hash(0),
           m_has_published_hash(false),
+          m_num_computed_tokens(ALL_TOKENS_COMPUTED),
           m_release_order(0) { }
 
     int get_index() const {
@@ -90,6 +95,16 @@ public:
 
     void clear_published_hash() {
         m_has_published_hash = false;
+    }
+
+    /// @return Number of the block's leading tokens whose KV is computed. A block registered in the prefix cache
+    /// when it is allocated starts at 0 and grows after each forward pass; other blocks are complete.
+    size_t get_num_computed_tokens() const {
+        return m_num_computed_tokens;
+    }
+
+    void set_num_computed_tokens(size_t num_computed_tokens) {
+        m_num_computed_tokens = num_computed_tokens;
     }
 
     void set_release_order(uint64_t release_order) {
@@ -917,6 +932,8 @@ private:
     size_t m_fixed_blocks_per_sequence = 0;  /// When > 0, each sequence gets exactly this many blocks.
     size_t m_max_total_blocks = 0;  /// When > 0, the pool may never grow beyond this many blocks.
     bool m_restore_latest_prefix_block_only = false;
+    // Set by enable_computed_token_tracking(); see there.
+    bool m_track_computed_tokens = false;
     // TODO: caching time can probably be improved if we use the prefix tree
     std::map<uint64_t, BlocksPerLayer> m_prefix_hash_to_cached_blocks;
     std::map<size_t, size_t> m_cached_content_length_ref_counts;
@@ -1342,6 +1359,16 @@ public:
     size_t get_block_table_logical_start(uint64_t seq_id) const {
         auto it = m_block_table_logical_start.find(seq_id);
         return it == m_block_table_logical_start.end() ? 0 : it->second;
+    }
+
+    /**
+     * Restores prefix-cache blocks only up to the tokens a forward pass has computed. Blocks are registered in the
+     * prefix cache when they are allocated, so without tracking a request added while another request is in the
+     * middle of prefill can restore blocks whose KV is not written yet. The owner of the manager must then report
+     * every forward pass with mark_computed_tokens(). Without tracking, an allocated block counts as computed.
+     */
+    void enable_computed_token_tracking() {
+        m_track_computed_tokens = true;
     }
 
     bool is_prefix_caching_enabled() const {
@@ -2646,6 +2673,38 @@ public:
         return copy_blocks_map;
     }
 
+    /**
+     * Records that the forward pass computed tokens [processed_before, processed_after) of @p sequence, so that
+     * the prefix cache restores its blocks only up to the computed tokens.
+     */
+    void mark_computed_tokens(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
+        if (!m_track_computed_tokens || processed_after <= processed_before) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        const auto block_table_it = m_block_table.find(sequence->get_id());
+        if (block_table_it == m_block_table.end() || block_table_it->second.empty()) {
+            return;
+        }
+        const size_t logical_start = get_block_table_logical_start_unlocked(sequence->get_id());
+        const size_t last_logical_block = (processed_after - 1) / m_block_size;
+        for (size_t logical_block_idx = std::max(processed_before / m_block_size, logical_start);
+             logical_block_idx <= last_logical_block; ++logical_block_idx) {
+            const size_t physical_block_idx = logical_block_idx - logical_start;
+            if (physical_block_idx >= block_table_it->second[0].size()) {
+                break;
+            }
+            const size_t block_start = logical_block_idx * m_block_size;
+            const size_t computed_tokens = std::min(processed_after - block_start, m_block_size);
+            for (const BlocksPerLayer& layer_table : block_table_it->second) {
+                const CacheBlock::Ptr& block = layer_table[physical_block_idx];
+                if (block->get_num_computed_tokens() < computed_tokens) {
+                    block->set_num_computed_tokens(computed_tokens);
+                }
+            }
+        }
+    }
+
     void publish_completed_blocks(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
         OPENVINO_ASSERT(processed_after >= processed_before,
                         "Cache block publication cannot precede the scheduled forward pass");
@@ -2723,6 +2782,7 @@ public:
         for (const auto& [hash, blocks] : prepared_blocks) {
             for (const CacheBlock::Ptr& block : blocks) {
                 block->set_hash(hash);
+                block->set_num_computed_tokens(CacheBlock::ALL_TOKENS_COMPUTED);
             }
         }
         m_prefix_hash_to_cached_blocks.merge(prepared_blocks);
@@ -2868,7 +2928,7 @@ private:
                 content_len = capped_token_position;
             }
             const auto full_block_hash = sequence->get_hash(content_len, m_block_size);
-            if (m_allocator.has_cached_block(full_block_hash, m_prefix_hash_to_cached_blocks)) {
+            if (has_computed_cached_block(full_block_hash, content_len)) {
                 plan.block_content_lengths.push_back(content_len);
                 plan.cache_token_position = content_len;
                 plan.processed_tokens = get_processed_tokens_after_restore(content_len, prompt_len);
@@ -2879,7 +2939,7 @@ private:
                     }
                     const size_t partial_content_len = prev_iteration_content_len + i;
                     const auto hash = sequence->get_hash(partial_content_len, m_block_size);
-                    if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
+                    if (has_computed_cached_block(hash, partial_content_len)) {
                         plan.block_content_lengths.push_back(partial_content_len);
                         plan.cache_token_position = partial_content_len;
                         plan.processed_tokens = get_processed_tokens_after_restore(partial_content_len, prompt_len);
@@ -2890,6 +2950,16 @@ private:
             }
         }
         return plan;
+    }
+
+    /// @return Whether a cached block holds @p content_length tokens' identity and its tokens are computed.
+    bool has_computed_cached_block(uint64_t hash, size_t content_length) const {
+        const BlocksPerLayer blocks = m_allocator.peek_cached_block(hash, m_prefix_hash_to_cached_blocks);
+        if (blocks.empty()) {
+            return false;
+        }
+        const size_t tokens_in_block = content_length - (content_length - 1) / m_block_size * m_block_size;
+        return blocks.front()->get_num_computed_tokens() >= tokens_in_block;
     }
 
     PrefixRestorePlan get_latest_prefix_restore_plan(const Sequence::Ptr& sequence,
@@ -3404,6 +3474,11 @@ private:
                 auto hash = sequence->get_hash(num_hashed_tokens, m_block_size);
                 auto blocks_for_all_layers = allocate_cached_block(hash, num_hashed_tokens);
                 for (size_t layer_idx = 0; layer_idx < blocks_for_all_layers.size(); layer_idx++) {
+                    // The block is registered before the forward pass writes it; mark_computed_tokens() records
+                    // the computed part. Linear-attention rows keep their own checkpoint validity rules.
+                    if (m_track_computed_tokens && !m_restore_latest_prefix_block_only) {
+                        blocks_for_all_layers[layer_idx]->set_num_computed_tokens(0);
+                    }
                     m_block_table[sequence_id][layer_idx].push_back(blocks_for_all_layers[layer_idx]);
                 }
             }

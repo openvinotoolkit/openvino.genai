@@ -233,6 +233,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     auto cache_orchestrator =
         CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
+    // _publish_completed_cache_blocks() reports every forward pass.
+    cache_orchestrator->enable_computed_token_tracking();
 
     if (cache_orchestrator->has_kv_cache()) {
         const auto& kv_cache_manager = static_cast<const KVCacheManager&>(cache_orchestrator->get_cache_manager(CacheType::KV_CACHE));
@@ -539,6 +541,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_publish_completed_cach
         const size_t processed_after = sequence_group->get_num_processed_tokens();
         for (const Sequence::Ptr& sequence : sequence_group->get_sequences()) {
             const uint64_t seq_id = sequence->get_id();
+            if (const auto kv_data = scheduler_output.m_kv_paged_attention_data.find(seq_id);
+                kv_data != scheduler_output.m_kv_paged_attention_data.end()) {
+                m_scheduler->mark_computed_tokens(sequence, kv_data->second.num_processed_tokens_before, processed_after);
+            }
             size_t processed_before = 0;
             if (scheduler_output.has_linear_attention_paging_data(seq_id)) {
                 const auto& paging_data = scheduler_output.get_linear_attention_paging_data(seq_id);

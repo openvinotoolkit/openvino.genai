@@ -3968,3 +3968,110 @@ TEST_P(ValidationWindowSchedulerTest, recompute_runs_its_validation_window_after
 }
 
 INSTANTIATE_TEST_SUITE_P(WithAndWithoutDynamicSplitFuse, ValidationWindowSchedulerTest, ::testing::Bool());
+
+namespace {
+
+struct ComputedBlockRestoreRun {
+    explicit ComputedBlockRestoreRun(size_t max_num_batched_tokens) : config(make_config(max_num_batched_tokens)),
+                                                                     orchestrator(init_cache_orchestrator(config)),
+                                                                     scheduler(orchestrator, config) {
+        orchestrator->enable_computed_token_tracking();
+    }
+
+    ~ComputedBlockRestoreRun() {
+        for (const SequenceGroup::Ptr& group : groups) {
+            for (const Sequence::Ptr& sequence : group->get_sequences()) {
+                if (scheduler.has_block_table(sequence->get_id())) {
+                    scheduler.free_sequence(sequence->get_id());
+                }
+            }
+        }
+    }
+
+    static SchedulerConfig make_config(size_t max_num_batched_tokens) {
+        SchedulerConfig config;
+        config.max_num_batched_tokens = max_num_batched_tokens;
+        config.num_kv_blocks = 100;
+        config.dynamic_split_fuse = true;
+        config.max_num_seqs = 5;
+        config.enable_prefix_caching = true;
+        return config;
+    }
+
+    SequenceGroup::Ptr make_group(uint64_t request_id, const std::vector<int64_t>& tokens) {
+        prompts.push_back(tokens);
+        std::vector<int64_t>& stored = prompts.back();
+        auto group = std::make_shared<SequenceGroup>(request_id,
+                                                     ov::Tensor(ov::element::i64, {stored.size()}, stored.data()),
+                                                     utils::get_greedy_config());
+        groups.push_back(group);
+        return group;
+    }
+
+    /// @return Prompt tokens a new request with @p tokens restores from the prefix cache.
+    size_t restorable_tokens(const std::vector<int64_t>& tokens) {
+        const SequenceGroup::Ptr reader = make_group(1000 + groups.size(), tokens);
+        scheduler.restore_cached_blocks(reader);
+        const size_t restored = reader->get_num_processed_tokens();
+        for (const Sequence::Ptr& sequence : reader->get_sequences()) {
+            if (scheduler.has_block_table(sequence->get_id())) {
+                scheduler.free_sequence(sequence->get_id());
+            }
+        }
+        return restored;
+    }
+
+    /// Simulates the forward pass of @p writer's scheduled chunk the way ContinuousBatchingImpl reports it.
+    void complete_forward_pass(const SequenceGroup::Ptr& writer, const ContinuousBatchingScheduler::Output& output) {
+        const Sequence::Ptr sequence = writer->get_running_sequences().front();
+        const size_t processed_before =
+            output.m_kv_paged_attention_data.at(sequence->get_id()).num_processed_tokens_before;
+        writer->finish_iteration();
+        scheduler.mark_computed_tokens(sequence, processed_before, writer->get_num_processed_tokens());
+        scheduler.publish_completed_blocks(sequence, processed_before, writer->get_num_processed_tokens());
+    }
+
+    SchedulerConfig config;
+    std::shared_ptr<CacheOrchestrator> orchestrator;
+    ContinuousBatchingScheduler scheduler;
+    std::list<std::vector<int64_t>> prompts;
+    std::vector<SequenceGroup::Ptr> groups;
+};
+
+// 16 tokens: the first 12 (3 blocks of TEST_BLOCK_SIZE) are shared by prompts with a different suffix_start.
+std::vector<int64_t> prompt_with_suffix(int64_t suffix_start) {
+    std::vector<int64_t> tokens(12);
+    std::iota(tokens.begin(), tokens.end(), 0);
+    for (int64_t token = suffix_start; token < suffix_start + 4; ++token) {
+        tokens.push_back(token);
+    }
+    return tokens;
+}
+
+}  // namespace
+
+TEST(TestScheduler, prefix_caching_restores_only_computed_blocks) {
+    ComputedBlockRestoreRun run(8);
+    std::vector<SequenceGroup::Ptr> requests{run.make_group(0, prompt_with_suffix(100))};
+    const auto output = run.scheduler.schedule(requests);
+
+    // The writer's first 2 blocks are allocated and registered, but the forward pass hasn't computed them yet.
+    EXPECT_EQ(run.restorable_tokens(prompt_with_suffix(200)), 0);
+
+    run.complete_forward_pass(requests[0], output);
+    EXPECT_EQ(run.restorable_tokens(prompt_with_suffix(200)), 8);
+}
+
+TEST(TestScheduler, prefix_caching_restores_a_block_once_a_later_chunk_completes_it) {
+    // A chunk of 6 tokens ends in the middle of the second block.
+    ComputedBlockRestoreRun run(6);
+    std::vector<SequenceGroup::Ptr> requests{run.make_group(0, prompt_with_suffix(100))};
+    auto output = run.scheduler.schedule(requests);
+    run.complete_forward_pass(requests[0], output);
+    EXPECT_EQ(run.restorable_tokens(prompt_with_suffix(200)), 4);
+
+    output = run.scheduler.schedule(requests);
+    EXPECT_EQ(run.restorable_tokens(prompt_with_suffix(200)), 4);
+    run.complete_forward_pass(requests[0], output);
+    EXPECT_EQ(run.restorable_tokens(prompt_with_suffix(200)), 12);
+}

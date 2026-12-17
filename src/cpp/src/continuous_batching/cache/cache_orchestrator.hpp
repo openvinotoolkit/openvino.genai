@@ -863,6 +863,22 @@ public:
             *this, seq_id, prepared.endpoint, prepared.generation, std::move(prepared.block_indices)};
     }
 
+    /// Makes the KV prefix cache restore only computed blocks; every forward pass must then call mark_computed_tokens().
+    void enable_computed_token_tracking() {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end() && kv_it->second->is_prefix_caching_enabled()) {
+            kv_it->second->enable_computed_token_tracking();
+        }
+    }
+
+    /// Records the KV tokens a forward pass computed, so the prefix cache restores only computed blocks.
+    void mark_computed_tokens(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
+        const auto kv_it = m_block_managers.find(CacheType::KV_CACHE);
+        if (kv_it != m_block_managers.end()) {
+            kv_it->second->mark_computed_tokens(sequence, processed_before, processed_after);
+        }
+    }
+
     void publish_completed_blocks(const Sequence::Ptr& sequence,
                                   size_t processed_before,
                                   size_t processed_after) {
