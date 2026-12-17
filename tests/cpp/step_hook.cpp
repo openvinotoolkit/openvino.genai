@@ -259,6 +259,7 @@ protected:
         }
 
         using ContinuousBatchingImpl::_apply_model_ending;
+        using ContinuousBatchingImpl::_release_failed_requests;
         using ContinuousBatchingImpl::drop_requests;
 
         GenerationHandle add(uint64_t request_id,
@@ -297,6 +298,18 @@ protected:
 
         bool has_block_table(uint64_t sequence_id) const {
             return m_scheduler->has_block_table(sequence_id);
+        }
+
+        // An active scratch lease makes free_sequence() throw, which a test cannot cause otherwise.
+        void lease_scratch_block(uint64_t sequence_id) {
+            auto& block_manager = m_orchestrator->get_block_manager(CacheType::KV_CACHE);
+            std::ignore = block_manager.reserve_temporary_blocks(sequence_id, 1);
+        }
+
+        // Frees a sequence whose free failed under a lease, so the block manager does not report a leak.
+        void release_leased_sequence(uint64_t sequence_id) {
+            m_orchestrator->get_block_manager(CacheType::KV_CACHE).release_temporary_blocks(sequence_id);
+            m_scheduler->free_sequence(sequence_id);
         }
 
         Sampler& sampler() {
@@ -784,6 +797,106 @@ TEST_F(CBStepHookRemoveRequestTest, discarded_request_ends_once) {
     EXPECT_TRUE(pipeline.awaiting().empty());
     ASSERT_EQ(hook->remove_calls.size(), 1);
     EXPECT_EQ(hook->remove_calls[0].status, GenerationStatus::FAILED);
+}
+
+TEST_F(CBStepHookRemoveRequestTest, failing_release_ends_every_failed_request) {
+    PipelineTestInstance pipeline(hook);
+    pipeline.add(0, {1}, make_config(4), payload(1));
+    pipeline.add(1, {2}, make_config(4), payload(2));
+    pipeline.step();
+    const std::vector<SequenceGroup::Ptr> failed = pipeline.requests();
+    ASSERT_EQ(failed.size(), 2);
+    std::vector<uint64_t> sequence_ids;
+    for (const auto& request : failed) {
+        sequence_ids.push_back(request->get_sequences().front()->get_id());
+    }
+    hook->failing_status = GenerationStatus::FAILED;
+    hook->remove_failures_by_tag[1] = std::make_exception_ptr(std::runtime_error("remove failure 1"));
+
+    expect_same_exception(capture_failure([&pipeline, &failed] {
+                              pipeline._release_failed_requests(failed);
+                          }),
+                          hook->remove_failures_by_tag.at(1));
+
+    EXPECT_EQ(hook->remove_count(1), 1);
+    EXPECT_EQ(hook->remove_count(2), 1);
+    EXPECT_TRUE(pipeline.requests().empty());
+    for (const auto sequence_id : sequence_ids) {
+        EXPECT_FALSE(pipeline.has_block_table(sequence_id)) << sequence_id;
+    }
+    for (const uint64_t request_id : {0, 1}) {
+        EXPECT_THROW(pipeline.sampler().get_logit_processor(request_id), ov::Exception) << request_id;
+    }
+    hook->remove_failures_by_tag.clear();
+}
+
+class CBStepHookFailedFreeTest : public CBStepHookTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(CBStepHookFailedFreeTest, failed_free_still_ends_every_step_state_once) {
+    const bool drop = GetParam();
+    PipelineTestInstance pipeline(hook);
+    pipeline.add(0, {1}, make_config(4), payload(1));
+    pipeline.add(1, {2}, make_config(4), payload(2));
+    pipeline.step();
+    const std::vector<SequenceGroup::Ptr> requests = pipeline.requests();
+    ASSERT_EQ(requests.size(), 2);
+    const uint64_t leased_sequence = requests.front()->get_sequences().front()->get_id();
+    pipeline.lease_scratch_block(leased_sequence);
+    const std::string lease_message =
+        "Cannot free sequence " + std::to_string(leased_sequence) + " while a cache scratch lease is active";
+
+    if (drop) {
+        // drop_requests() fails the pipeline with the free error after every request is ended.
+        EXPECT_NO_THROW(pipeline.drop_requests());
+        expect_ov_failure_mentioning(capture_failure([&pipeline] {
+                                         pipeline.step();
+                                     }),
+                                     lease_message);
+    } else {
+        expect_ov_failure_mentioning(capture_failure([&pipeline, &requests] {
+                                         pipeline._release_failed_requests(requests);
+                                     }),
+                                     lease_message);
+    }
+
+    EXPECT_EQ(hook->remove_count(1), 1);
+    EXPECT_EQ(hook->remove_count(2), 1);
+    EXPECT_EQ(*hook->destroyed, 2);
+    EXPECT_TRUE(pipeline.requests().empty());
+    for (const uint64_t request_id : {0, 1}) {
+        EXPECT_THROW(pipeline.sampler().get_logit_processor(request_id), ov::Exception) << request_id;
+    }
+    pipeline.release_leased_sequence(leased_sequence);
+}
+
+INSTANTIATE_TEST_SUITE_P(DropOrRelease,
+                         CBStepHookFailedFreeTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "drop" : "release";
+                         });
+
+TEST_F(CBStepHookRemoveRequestTest, failing_discard_removes_request_and_fails_pipeline) {
+    PipelineTestInstance pipeline(hook);
+    pipeline.add(0, {1}, make_config(4), payload(1));
+    const auto other_handle = pipeline.add(1, {2}, make_config(4), payload(2));
+    const auto sequence_id = pipeline.awaiting().front()->get_sequences().front()->get_id();
+    hook->failing_status = GenerationStatus::FAILED;
+    hook->remove_failures_by_tag[1] = std::make_exception_ptr(std::runtime_error("remove failure 1"));
+
+    // generate() discards every added request in a loop, so a hook error must not escape and cut the loop short.
+    EXPECT_NO_THROW(pipeline.discard_awaiting_request(0));
+
+    EXPECT_EQ(hook->remove_count(1), 1);
+    EXPECT_EQ(hook->remove_count(2), 1);
+    EXPECT_TRUE(pipeline.awaiting().empty());
+    EXPECT_FALSE(pipeline.has_block_table(sequence_id));
+    EXPECT_EQ(other_handle->get_status(), GenerationStatus::FAILED);
+    expect_same_exception(capture_failure([&pipeline] {
+                              pipeline.step();
+                          }),
+                          hook->remove_failures_by_tag.at(1));
+    hook->remove_failures_by_tag.clear();
 }
 
 TEST_F(CBStepHookRemoveRequestTest, out_of_memory_ends_with_ignored) {

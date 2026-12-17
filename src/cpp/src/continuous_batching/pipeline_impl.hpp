@@ -163,7 +163,10 @@ protected:
                                                             std::vector<IStepHook::RequestOutcome> outcomes,
                                                             SamplerOutput& sampler_output);
 
-    /// Frees and removes the requests a step hook failed in this step; the pipeline stays usable.
+    /// Frees the blocks of a failed request and ends its step state. Keeps the first error and logs each one.
+    void _end_failed_request(const SequenceGroup::Ptr& request, const char* action, std::exception_ptr& first_error);
+
+    /// Frees and removes the requests a step hook failed in this step, then rethrows the first cleanup error.
     void _release_failed_requests(const std::vector<SequenceGroup::Ptr>& failed);
 
     /// Applies a model's ending to request; finished sequences go to sampler_output.m_dropped_sequences.
