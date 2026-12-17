@@ -357,6 +357,14 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
             ", got use_cache_eviction=", normalized_config.use_cache_eviction,
             ", use_sparse_attention=", normalized_config.use_sparse_attention);
     }
+    // The sampler reads logprob_token_ids from the "logits" output, so they are checked against its vocabulary size.
+    const auto logits_pshape = model->output("logits").get_partial_shape();
+    if (logits_pshape.rank().is_static()) {
+        const auto& vocab_dim = logits_pshape[logits_pshape.rank().get_length() - 1];
+        if (vocab_dim.is_static()) {
+            m_vocab_size = static_cast<size_t>(vocab_dim.get_length());
+        }
+    }
 
     bool can_use_partial_preemption = true;
     if (execution_device.find("GPU") != std::string::npos && !normalized_config.dynamic_split_fuse) {
@@ -493,6 +501,16 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_reques
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
                     "Beam search is not supported for this model because it has suppressed token ids");
+
+    if (utils::requests_token_logprobs(sampling_params_copy)) {
+        // The pipeline that verifies draft candidates takes their tokens without the results.
+        OPENVINO_ASSERT(!m_is_validation_mode_enabled,
+                        "'top_logprobs' and 'logprob_token_ids' are not supported with assisting generation");
+        // A failure in step() would fail every running request.
+        OPENVINO_ASSERT(sampling_params_copy.logprob_token_ids.empty() || m_vocab_size > 0,
+                        "'logprob_token_ids' requires a model with a static vocabulary size");
+        utils::assert_logprob_token_ids_in_vocab(sampling_params_copy, m_vocab_size);
+    }
 
     StepRequestInputs request_inputs{input_ids, std::move(prompt_ids), {}, std::nullopt};
     std::unique_ptr<StepRequestState> step_state;
@@ -1674,6 +1692,8 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         result.m_generation_ids.resize(num_outputs);
         result.m_scores.resize(num_outputs);
         result.m_finish_reasons.resize(num_outputs, GenerationFinishReason::NONE);
+        result.m_top_logprobs.resize(num_outputs);
+        result.m_token_id_logprobs.resize(num_outputs);
         result.m_status = request->get_generation_stream()->get_status();
 
         // Rows exist only for requests that exported Accumulate (return_omni_outputs or the omni streamer hook).
@@ -1692,6 +1712,8 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
             std::copy(generated_ids.begin(), generated_ids.end(), std::back_inserter(result.m_generation_ids[i]));
             result.m_scores[i] = score;
             result.m_finish_reasons[i] = sequence->get_finish_reason();
+            result.m_top_logprobs[i] = sequence->get_top_logprobs();
+            result.m_token_id_logprobs[i] = sequence->get_token_id_logprobs();
             if (result.m_finish_reasons[i] == GenerationFinishReason::NONE && request->handle_stopped()) {
                 result.m_finish_reasons[i] = request->get_generation_stream()->get_finish_reason();
             }
