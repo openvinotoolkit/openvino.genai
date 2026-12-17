@@ -3,10 +3,19 @@
 
 #include "word_level_timestamps.hpp"
 
-#include <fstream>
-#include <sstream>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <iterator>
+#include <limits>
+#include <set>
+#include <string>
+#include <utility>
 
-#include "debug_utils.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/openvino.hpp"
 #include "whisper/alignment_heads.hpp"
 #include "whisper/transformations/scaled_dot_product_attention_decomposition.hpp"
@@ -605,6 +614,22 @@ std::vector<ov::Tensor> infer_alignments_heads_qks(const std::vector<int64_t>& t
     ov::Tensor beam_idx = decoder->create_host_tensor(ov::element::i32, {batch_size});
     std::fill_n(beam_idx.data<int32_t>(), batch_size, 0);
 
+    // Clears the head indices if the alignment pass or the explicit clear below throws; cleanup errors must not escape.
+    struct AlignmentHeadsGuard {
+        std::shared_ptr<ov::genai::WhisperDecoder> decoder;
+        bool armed = true;
+        ~AlignmentHeadsGuard() {
+            if (!armed) {
+                return;
+            }
+            try {
+                decoder->set_alignment_heads({});
+            } catch (...) {
+            }
+        }
+    } guard{decoder};
+    decoder->set_alignment_heads(alignment_heads);
+
     const ov::Tensor input_ids_tensor{ov::element::i64,
                                       {batch_size, tokens.size()},
                                       const_cast<int64_t*>(tokens.data())};
@@ -613,6 +638,8 @@ std::vector<ov::Tensor> infer_alignments_heads_qks(const std::vector<int64_t>& t
     decoder->wait();
 
     const auto& alignment_heads_qks = decoder->get_alignments_heads_qks(alignment_heads);
+    decoder->set_alignment_heads({});
+    guard.armed = false;
     decoder->reset_state();
 
     return alignment_heads_qks;
@@ -758,5 +785,69 @@ void add_cross_attention_qk_scaled_scores_outputs_for_whisper(std::shared_ptr<ov
         model->add_output(op->output(0)).add_names({"cross_attention_qk_scaled_scores_" + std::to_string(idx)});
         idx++;
     }
+}
+
+namespace {
+std::vector<std::shared_ptr<ov::Node>> find_cross_attention_score_ops(const std::shared_ptr<ov::Model>& model) {
+    const auto is_score_name = [](const std::string& name) {
+        return name.find("cross_attention_qk_scaled_scores") != std::string::npos;
+    };
+    std::vector<std::shared_ptr<ov::Node>> qk_ops;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (op->get_type_info().name == std::string("Add") &&
+            std::ranges::any_of(op->output(0).get_names(), is_score_name)) {
+            qk_ops.push_back(op);
+        }
+    }
+    return qk_ops;
+}
+
+ov::Dimension get_num_heads(const std::shared_ptr<ov::Node>& qk_op) {
+    const auto& shape = qk_op->get_output_partial_shape(0);
+    if (shape.rank().is_dynamic() || shape.size() != 4) {
+        return ov::Dimension::dynamic();
+    }
+    return shape[1];
+}
+
+std::vector<ov::Dimension> get_head_counts(const std::vector<std::shared_ptr<ov::Node>>& qk_ops) {
+    std::vector<ov::Dimension> num_heads;
+    num_heads.reserve(qk_ops.size());
+    std::ranges::transform(qk_ops, std::back_inserter(num_heads), get_num_heads);
+    return num_heads;
+}
+}  // namespace
+
+std::vector<ov::Dimension> get_cross_attention_head_counts(const std::shared_ptr<ov::Model>& model) {
+    return get_head_counts(find_cross_attention_score_ops(model));
+}
+
+bool can_gather_alignment_heads(const std::vector<ov::Dimension>& num_heads) {
+    return !num_heads.empty() && std::ranges::all_of(num_heads, &ov::Dimension::is_static);
+}
+
+void add_alignment_head_outputs(std::shared_ptr<ov::Model> model) {
+    const auto qk_ops = find_cross_attention_score_ops(model);
+    OPENVINO_ASSERT(can_gather_alignment_heads(get_head_counts(qk_ops)),
+                    "Cross-attention QK heads can be gathered only when every layer has a static number of heads");
+
+    // The gathered results must precede the original results: otherwise the CPU plugin schedules each Gather
+    // after the last decoder layer, keeping every layer's full score tensor alive until the end of inference.
+    const ov::ResultVector original_results = model->get_results();
+    for (const auto& result : original_results) {
+        model->remove_result(result);
+    }
+    for (size_t idx = 0; idx < qk_ops.size(); ++idx) {
+        const std::string suffix = std::to_string(idx);
+        auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+        indices->set_friendly_name("alignment_head_indices_" + suffix);
+        indices->output(0).set_names({"alignment_head_indices_" + suffix});
+        model->add_parameters({indices});
+
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+        auto gathered = std::make_shared<ov::op::v8::Gather>(qk_ops[idx]->output(0), indices, axis);
+        model->add_output(gathered->output(0)).add_names({"cross_attention_qk_scaled_scores_" + suffix});
+    }
+    model->add_results(original_results);
 }
 }  // namespace ov::genai
