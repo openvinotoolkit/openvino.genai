@@ -392,8 +392,9 @@ InputsEmbedderLLaVANextVideo::InputsEmbedderLLaVANextVideo(const VLMConfig& vlm_
                                                            const VLMModelSource& source,
                                                            const Tokenizer& tokenizer,
                                                            const std::string& device,
-                                                           const ov::AnyMap device_config)
-    : InputsEmbedderLLaVANext(vlm_config, source, tokenizer, device, device_config) {}
+                                                           const ov::AnyMap device_config,
+                                                           InputsEmbedder::ModalityFlags requested_modalities)
+    : InputsEmbedderLLaVANext(vlm_config, source, tokenizer, device, device_config, requested_modalities) {}
 
 ov::Tensor InputsEmbedderLLaVANextVideo::get_inputs_embeds(
     const std::string& prompt,
@@ -490,7 +491,10 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderLLaVANextVideo::encode_videos
     OPENVINO_ASSERT(videos.size() == videos_metadata.size() || videos_metadata.empty(),
         "Number of videos and videos metadata must match if metadata provided.");
 
-    auto vision_encoder = std::static_pointer_cast<VisionEncoderLLaVANextVideo>(m_vision_encoder);
+    if (videos.empty()) {
+        return {};
+    }
+    auto vision_encoder = std::static_pointer_cast<VisionEncoderLLaVANextVideo>(require_vision_encoder());
     auto config = vision_encoder->get_processor_config();
 
     std::vector<ov::genai::EncodedVideo> encoded_videos;

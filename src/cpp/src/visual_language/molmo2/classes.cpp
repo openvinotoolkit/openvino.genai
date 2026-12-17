@@ -712,9 +712,12 @@ InputsEmbedderMolmo2::InputsEmbedderMolmo2(const VLMConfig& vlm_config,
                                            const VLMModelSource& source,
                                            const Tokenizer& tokenizer,
                                            const std::string& device,
-                                           const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
-    validate_video_config(source.get_config_dir());
+                                           const ov::AnyMap device_config,
+                                           InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
+    if (requested_modalities.is_set(InputsEmbedder::ModalityFlag::VISION)) {
+        validate_video_config(source.get_config_dir());
+    }
 }
 
 void InputsEmbedderMolmo2::validate_video_config(const std::filesystem::path& config_dir) const {
@@ -728,7 +731,7 @@ void InputsEmbedderMolmo2::validate_video_config(const std::filesystem::path& co
     }
     // sample_frames divides by the frame rates and selects up to num_frames frames: invalid values would make it select
     // no frames or never stop adding indices. A non-positive max_fps disables the frame rate limit.
-    const VideoProcessorConfig config = m_vision_encoder->get_video_processor_config();
+    const VideoProcessorConfig& config = get_video_processor_config();
     OPENVINO_ASSERT(std::isfinite(config.sampling_fps) && config.sampling_fps > 0.0f,
                     "Molmo2 video preprocessing: sampling_fps must be a positive number, got ", config.sampling_fps);
     OPENVINO_ASSERT(std::isfinite(config.max_fps),
@@ -743,7 +746,7 @@ std::string InputsEmbedderMolmo2::build_image_tokens(size_t resized_h, size_t re
     const std::string& im_col = m_vlm_config.molmo2_im_col;
     const std::string& low_res_im_start = m_vlm_config.molmo2_low_res_im_start;
 
-    const ProcessorConfig config = m_vision_encoder->get_processor_config();
+    const ProcessorConfig& config = get_processor_config();
     std::string result;
     // Low-resolution (global) section.
     {
@@ -770,12 +773,16 @@ std::string InputsEmbedderMolmo2::build_image_tokens(size_t resized_h, size_t re
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderMolmo2::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedImage> embeds;
     ov::AnyMap vision_config = {{"patch_size", m_vlm_config.vision_config_patch_size}};
     std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
     embeds.reserve(single_images.size());
     for (const ov::Tensor& image : single_images) {
-        embeds.emplace_back(m_vision_encoder->encode(image, vision_config));
+        embeds.emplace_back(encoder->encode(image, vision_config));
     }
     return embeds;
 }
@@ -788,7 +795,11 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderMolmo2::encode_videos(const s
                                                                          const std::vector<VideoMetadata>& videos_metadata) {
     OPENVINO_ASSERT(videos_metadata.empty() || videos_metadata.size() == videos.size(),
                     "Number of videos and videos metadata must match if metadata provided.");
-    const VideoProcessorConfig config = m_vision_encoder->get_video_processor_config();
+    if (videos.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
+    const VideoProcessorConfig& config = get_video_processor_config();
     // The number of frames Molmo2 samples when the video processor config does not set num_frames.
     constexpr size_t default_num_frames = 4;
     const size_t num_frames = config.num_frames > 0 ? config.num_frames : default_num_frames;
@@ -808,7 +819,7 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderMolmo2::encode_videos(const s
                 sample_frames(total_frames, metadata.fps, config.frame_sample_mode, num_frames, config.max_fps);
         }
         const ov::Tensor sampled = sample_video_if_needed(videos[i], metadata);
-        EncodedVideo encoded = m_vision_encoder->encode_frames(to_single_image_tensors({sampled}));
+        EncodedVideo encoded = encoder->encode_frames(to_single_image_tensors({sampled}));
         encoded.metadata = std::move(metadata);
         encoded_videos.emplace_back(std::move(encoded));
     }
@@ -816,7 +827,7 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderMolmo2::encode_videos(const s
 }
 
 std::string InputsEmbedderMolmo2::build_video_tokens(const EncodedVideo& video) const {
-    const VideoProcessorConfig config = m_vision_encoder->get_video_processor_config();
+    const VideoProcessorConfig& config = get_video_processor_config();
     const std::string start = config.use_frame_special_tokens ? "<frame_start>" : m_vlm_config.molmo2_im_start;
     const std::string end = config.use_frame_special_tokens ? "<frame_end>" : m_vlm_config.molmo2_im_end;
     const size_t grid_h = video.resized_source_size.height;
@@ -923,6 +934,18 @@ ov::Tensor InputsEmbedderMolmo2::apply_chat_template_tokenize(const std::string&
         metrics.raw_metrics.tokenization_durations.emplace_back(encode_timer.get_duration_microsec());
     }
     return input_ids;
+}
+
+void InputsEmbedderMolmo2::prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor&) {
+    m_segment_types.clear();
+    const size_t seq_len = input_ids.get_size();
+    const int64_t* ids = input_ids.data<const int64_t>();
+    ov::Tensor token_type_ids(ov::element::i64, ov::Shape{1, seq_len});
+    int64_t* tt = token_type_ids.data<int64_t>();
+    for (size_t i = 0; i < seq_len; ++i) {
+        tt[i] = is_image_token(ids[i]) ? 1 : 0;
+    }
+    m_lm_extra_inputs["token_type_ids"] = std::move(token_type_ids);
 }
 
 bool InputsEmbedderMolmo2::is_image_token(int64_t id) const {

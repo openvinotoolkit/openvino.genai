@@ -24,7 +24,8 @@ public:
                             const VLMModelSource& source,
                             const Tokenizer& tokenizer,
                             const std::string& device,
-                            const ov::AnyMap device_config);
+                            const ov::AnyMap device_config,
+                            InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override;
 
@@ -60,6 +61,7 @@ public:
     ) override;
 
 protected:
+    void prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor& inputs_embeds) override;
     std::pair<ov::Tensor, int64_t> create_position_ids(
         const ov::Tensor& input_ids_tensor,
         const std::vector<std::array<size_t, 3>>& images_grid_thw,

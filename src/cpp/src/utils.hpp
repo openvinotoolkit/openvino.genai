@@ -6,6 +6,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <tuple>
 #include <cstdint>
@@ -214,6 +215,15 @@ extern const std::string FORWARDED_ADAPTERS_PROPERTY;
 /// @return A new ov::AnyMap with the merged result. The input map is left
 ///         untouched so callers may continue using the meta keys.
 ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string& model_role, const std::string& device = "");
+
+/// Remove a pipeline-only option from all applicable layers and return the highest-priority value.
+std::optional<ov::Any> extract_language_model_property(ov::AnyMap& properties,
+                                                       const std::string& device,
+                                                       const std::string& name);
+
+void strip_sampler_num_threads(ov::AnyMap& properties,
+                               const std::string& device,
+                               std::optional<size_t>& sampler_num_threads);
 
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);
 
@@ -525,6 +535,8 @@ ov::genai::GenerationConfig get_beam_search_config();
 ov::genai::GenerationConfig get_greedy_config();
 ov::genai::GenerationConfig get_multinomial_config();
 
+using ChatTemplatePatcher = std::string (*)(const std::string&);
+
 /**
  * @brief Removes implicit concatenation of adjacent multiline string literals from a chat template.
  */
@@ -534,6 +546,29 @@ std::string patch_chat_template_multiline_strings(const std::string& chat_templa
  * @brief Rewrites "var is undefined" tests, which minja does not support, to the equivalent "not var is defined".
  */
 std::string patch_chat_template_undefined_tests(const std::string& chat_template);
+
+/**
+ * @brief Rewrites `order.pending | sort(attribute='position')`, which minja does not support, into an explicit loop.
+ */
+std::string patch_chat_template_pending_sort(const std::string& chat_template);
+
+/**
+ * @brief Applies both `is undefined` and `sort(attribute='position')` rewrites required by Qwen4 / Qwen3.8 chat templates.
+ */
+std::string patch_qwen4_chat_template(const std::string& chat_template);
+
+/**
+ * @brief Looks up the minja syntax compatibility chat-template patcher for a HuggingFace `config.json` `model_type`.
+ *
+ * Returns nullptr if no minja compatibility patch is needed for `model_type`.
+ */
+ChatTemplatePatcher get_chat_template_patcher_for_model_type(std::string_view model_type);
+
+/**
+ * @brief Reads `model_type` (falling back to `text_config.model_type`) from `config_dir / "config.json"` if present,
+ * and registers the matching chat-template patcher on `tokenizer`.
+ */
+void apply_chat_template_patcher_from_config_dir(Tokenizer& tokenizer, const std::filesystem::path& config_dir);
 
 }  // namespace utils
 }  // namespace genai

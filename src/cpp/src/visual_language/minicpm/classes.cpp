@@ -810,7 +810,7 @@ ov::Tensor InputsEmbedderMiniCPM::resample_video_group(const EncodedVideo& video
                                    ? static_cast<size_t>(std::round(source_index / metadata.fps * TEMPORAL_UNITS_PER_SECOND))
                                    : source_index);
     }
-    return std::static_pointer_cast<VisionEncoderMiniCPM>(m_vision_encoder)
+    return std::static_pointer_cast<VisionEncoderMiniCPM>(require_vision_encoder())
         ->resample(group_frames, video.resized_source_size, pad_to_max, temporal_ids);
 }
 
@@ -914,7 +914,7 @@ ov::Tensor InputsEmbedderMiniCPM::get_inputs_embeds(
                                           video.resized_source_size.height * video.resized_source_size.width);
                 }
             }
-            aligned_resampled_source = std::static_pointer_cast<VisionEncoderMiniCPM>(m_vision_encoder)
+            aligned_resampled_source = std::static_pointer_cast<VisionEncoderMiniCPM>(require_vision_encoder())
                                            ->resample(encoded_image.resized_source, encoded_image.resized_source_size, pad_to_max);
             resampled_source = &aligned_resampled_source;
         }
@@ -962,6 +962,10 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderMiniCPM::encode_videos(
     OPENVINO_ASSERT(videos_metadata.empty() || videos.size() == videos_metadata.size(),
                     "Number of videos and video metadata entries must match.");
 
+    if (videos.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedVideo> encoded_videos;
     encoded_videos.reserve(videos.size());
 
@@ -969,7 +973,7 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderMiniCPM::encode_videos(
         VideoMetadata metadata = videos_metadata.empty() ? VideoMetadata{} : videos_metadata[video_idx];
         const ov::Tensor sampled_video = sample_video_if_needed(videos[video_idx], metadata);
         std::vector<ov::Tensor> frames = to_single_image_tensors({sampled_video});
-        EncodedVideo encoded_video = m_vision_encoder->encode_frames(frames);
+        EncodedVideo encoded_video = encoder->encode_frames(frames);
         encoded_video.metadata = std::move(metadata);
         encoded_videos.push_back(std::move(encoded_video));
     }
@@ -1077,7 +1081,8 @@ InputsEmbedderMiniCPM::InputsEmbedderMiniCPM(const VLMConfig& vlm_config,
                                              const VLMModelSource& source,
                                              const Tokenizer& tokenizer,
                                              const std::string& device,
-                                             const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
+                                             const ov::AnyMap device_config,
+                                             InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {}
 
 } // namespace ov::genai

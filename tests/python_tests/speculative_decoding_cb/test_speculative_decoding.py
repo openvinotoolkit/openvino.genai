@@ -19,12 +19,14 @@ import openvino.properties.hint as hints
 import pytest
 from huggingface_hub import snapshot_download
 from openvino_genai import (
+    ChatHistory,
     ContinuousBatchingPipeline,
     GenerationConfig,
     GenerationFinishReason,
     GenerationStatus,
     LLMPipeline,
     SchedulerConfig,
+    StreamingStatus,
     Tokenizer,
     VLMPipeline,
     draft_model,
@@ -512,7 +514,7 @@ def test_zero_assistant_tokens_generate_matches_target(model_pair):
     assert sd_result[0].m_generation_ids[0] == main_only_result[0].m_generation_ids[0]
 
 
-@pytest.mark.parametrize("model_pair", TEXT_TARGET_PAIRS, indirect=True)
+@pytest.mark.parametrize("model_pair", PAIRS, indirect=True)
 def test_zero_assistant_tokens_llm_pipeline_matches_target(model_pair):
     scheduler_config = _scheduler_config(dynamic_split_fuse=False, max_num_batched_tokens=sys.maxsize)
     sd_pipe = _llm_pipeline(model_pair, scheduler_config)
@@ -809,7 +811,11 @@ def test_greedy_requests_with_penalties_match_target(model_pair):
 
 
 # The draft gets no properties, so the Markov step pair would repeat the plain DSpark run.
-@pytest.mark.parametrize("model_pair", [QWEN3_DFLASH, QWEN3_DEEPSPEC, QWEN3_DSPARK, QWEN3_DFLASH2], indirect=True)
+@pytest.mark.parametrize(
+    "model_pair",
+    [QWEN3_DFLASH, QWEN3_DEEPSPEC, QWEN3_DSPARK, QWEN3_DFLASH2, QWEN35_DFLASH, MINICPMV47_DSPARK],
+    indirect=True,
+)
 def test_llm_pipeline_draft_without_properties_matches_target(model_pair):
     # A draft without properties compiles with the target's, to which LLMPipeline adds the GenAI-only
     # sampler_num_threads.
@@ -817,9 +823,105 @@ def test_llm_pipeline_draft_without_properties_matches_target(model_pair):
         model_pair.target_path, "CPU", draft_model=draft_model(model_pair.draft_path, "CPU"), **PARITY_PROPERTIES
     )
     for prompt, target in zip(_block_prompts(model_pair), _block_target_outputs(model_pair)):
-        result = pipe.generate(prompt, _block_config())
-        assert list(result.tokens[0]) == target
+        result = pipe.generate([prompt] if model_pair.is_vlm else prompt, _block_config())
+        assert (result.texts[0] if model_pair.is_vlm else list(result.tokens[0])) == target
         assert result.extended_perf_metrics.get_num_draft_tokens() > 0
+
+
+# LLMPipeline runs a VLM export as its text-only view: the language model, the text embeddings and the decoding
+# strategy are the ones VLMPipeline uses for a prompt without images.
+@pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("model_pair", VLM_TARGET_PAIRS, indirect=True)
+def test_llm_pipeline_on_vlm_export_matches_vlm_pipeline_without_images(model_pair, speculative):
+    scheduler_config = _scheduler_config()
+    vlm_pipe = _vlm_pipeline(model_pair, scheduler_config, speculative=speculative)
+    llm_pipe = _llm_pipeline(model_pair, scheduler_config, speculative=speculative)
+    config = GenerationConfig(do_sample=False, max_new_tokens=20, ignore_eos=True)
+    if speculative:
+        config.num_assistant_tokens = 3
+
+    for prompt in PROMPTS_4[:2]:
+        expected = vlm_pipe.generate(prompt, generation_config=config)
+        result = llm_pipe.generate([prompt], config)
+        assert len(result.texts[0]) > 0
+        assert result.texts[0] == expected.texts[0]
+        if speculative:
+            assert result.extended_perf_metrics.get_num_draft_tokens() > 0
+
+
+@pytest.mark.parametrize("model_pair", [QWEN35_DFLASH], indirect=True)
+def test_llm_pipeline_on_vlm_export_loads_no_vision_model(model_pair, monkeypatch, capfd):
+    # At this log level every model is named when it is compiled.
+    monkeypatch.setenv("OPENVINO_LOG_LEVEL", "3")
+    vision_models = ("VLM vision embeddings model", "VLM vision embeddings merger", "VLM vision embeddings position")
+
+    capfd.readouterr()
+    _vlm_pipeline(model_pair, _scheduler_config(), speculative=False)
+    compiled = capfd.readouterr().out
+    assert all(model in compiled for model in vision_models)
+
+    pipe = _llm_pipeline(model_pair, _scheduler_config(), speculative=False)
+    compiled = capfd.readouterr().out
+    assert "text embeddings model" in compiled
+    assert not any(model in compiled for model in vision_models)
+    assert len(pipe.generate(["Why is the Sun yellow?"], GenerationConfig(max_new_tokens=5)).texts[0]) > 0
+
+
+# Token IDs for a VLM export are embedded the way the text they encode is, so both generate the same.
+@pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("model_pair", [QWEN35_DFLASH], indirect=True)
+def test_token_ids_on_vlm_export_generate_what_their_text_does(model_pair, speculative):
+    # Without the chat template the text path tokenizes the prompt as Tokenizer.encode() does.
+    config = GenerationConfig(do_sample=False, max_new_tokens=20, ignore_eos=True, apply_chat_template=False)
+    if speculative:
+        config.num_assistant_tokens = 3
+    prompts = PROMPTS_4[:2]
+    llm_pipe = _llm_pipeline(model_pair, _scheduler_config(), speculative=speculative)
+    tokenizer = llm_pipe.get_tokenizer()
+    expected = [llm_pipe.generate([prompt], config).texts[0] for prompt in prompts]
+    assert all(len(text) > 0 for text in expected) and expected[0] != expected[1]
+
+    one = llm_pipe.generate(tokenizer.encode(prompts[0]).input_ids, config)
+    assert tokenizer.decode(one.tokens[0]) == expected[0]
+    batch = llm_pipe.generate(tokenizer.encode(prompts), config)
+    assert [tokenizer.decode(tokens) for tokens in batch.tokens] == expected
+    if speculative:
+        assert batch.extended_perf_metrics.get_num_draft_tokens() > 0
+
+    cb_pipe = _cb_pipeline(model_pair) if speculative else _target_pipeline(model_pair)
+    input_ids = [tokenizer.encode(prompt).input_ids for prompt in prompts]
+    results = cb_pipe.generate(input_ids, [config] * len(prompts))
+    assert [tokenizer.decode(result.m_generation_ids[0]) for result in results] == expected
+    generated = _run_add_requests(cb_pipe, input_ids, config, {0: 0, 1: 1})
+    assert [tokenizer.decode(tokens) for tokens in generated] == expected
+
+
+# A text request on a VLM export returns the status its request ended with. The status used to be rebuilt from the
+# finish reasons, which made a cancelled request look unfinished, and LLMPipeline threw.
+@pytest.mark.parametrize("model_pair", [QWEN35_DFLASH], indirect=True)
+def test_text_request_on_vlm_export_reports_how_the_streamer_ended_it(model_pair):
+    config = GenerationConfig(do_sample=False, max_new_tokens=20, ignore_eos=True)
+    prompt = PROMPTS_4[0]
+    cb_pipe = _target_pipeline(model_pair)
+    for streaming_status, status in (
+        (StreamingStatus.RUNNING, GenerationStatus.FINISHED),
+        (StreamingStatus.STOP, GenerationStatus.STOP),
+        (StreamingStatus.CANCEL, GenerationStatus.CANCEL),
+    ):
+        result = cb_pipe.generate([prompt], [config], lambda _, returned=streaming_status: returned)[0]
+        assert result.m_status == status
+
+    llm_pipe = _llm_pipeline(model_pair, _scheduler_config(), speculative=False)
+    full = llm_pipe.generate([prompt], config).texts[0]
+    cancelled = llm_pipe.generate([prompt], config, lambda _: StreamingStatus.CANCEL)
+    assert len(cancelled.texts[0]) < len(full)
+    assert cancelled.finish_reasons[0] == GenerationFinishReason.NONE
+
+    # Retrying the same history after cancellation must reproduce the uninterrupted result.
+    history = ChatHistory([{"role": "user", "content": prompt}])
+    cancelled = llm_pipe.generate(history, config, lambda _: StreamingStatus.CANCEL)
+    assert cancelled.finish_reasons[0] == GenerationFinishReason.NONE
+    assert llm_pipe.generate(history, config).texts[0] == full
 
 
 @pytest.mark.parametrize("prompt", [PROMPTS[0], PROMPTS[2]])

@@ -51,6 +51,8 @@ class VLMConfig {
 public:
     /// @brief A enum denoting model type.
     VLMModelType model_type;
+    /// @brief Raw `model_type` string from `config.json`.
+    std::string model_type_str;
     /// @brief A size of a single embedding returned by a resampler.
     /// Used to initialize positional embeddings for resampler input.
     size_t hidden_size = 3584;

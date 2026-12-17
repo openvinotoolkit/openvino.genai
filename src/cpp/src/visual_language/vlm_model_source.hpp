@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/model.hpp"
@@ -59,10 +60,15 @@ private:
 
 class VLMModelsMapSource final : public VLMModelSource {
 public:
-    // models_map is referenced, not copied; it must outlive the source.
-    VLMModelsMapSource(const ModelsMap& models_map, const std::filesystem::path& config_dir_path)
-        : m_models_map(models_map),
-          m_config_dir(config_dir_path) {}
+    // Owns a shared copy of models_map (ov::Tensor buffers are reference-counted) so a VLMModelSource stored on
+    // ResolvedModel never dangles after the caller's ModelsMap goes out of scope.
+    VLMModelsMapSource(ModelsMap models_map, std::filesystem::path config_dir_path)
+        : m_models_map(std::make_shared<const ModelsMap>(std::move(models_map))),
+          m_config_dir(std::move(config_dir_path)) {}
+
+    VLMModelsMapSource(std::shared_ptr<const ModelsMap> models_map, std::filesystem::path config_dir_path)
+        : m_models_map(std::move(models_map)),
+          m_config_dir(std::move(config_dir_path)) {}
 
     bool has_model(const std::string& name) const override;
     std::shared_ptr<ov::Model> read_model(const std::string& name,
@@ -74,8 +80,12 @@ public:
         return m_config_dir;
     }
 
+    const ModelsMap& get_models_map() const {
+        return *m_models_map;
+    }
+
 private:
-    const ModelsMap& m_models_map;
+    std::shared_ptr<const ModelsMap> m_models_map;
     std::filesystem::path m_config_dir;
 };
 

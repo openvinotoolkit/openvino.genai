@@ -70,33 +70,30 @@ InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
                                                const VLMModelSource& source,
                                                const Tokenizer& tokenizer,
                                                const std::string& device,
-                                               const ov::AnyMap& properties)
-    : InputsEmbedderQwen3ASR(config,
-                             tokenizer,
-                             EmbeddingsModel::create(source, config.scale_emb, device, properties),
-                             source.read_model("audio_encoder"),
-                             source.get_config_dir(),
-                             device,
-                             properties) {}
-
-InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
-                                               const Tokenizer& tokenizer,
-                                               EmbeddingsModel::Ptr embedding,
-                                               const std::shared_ptr<ov::Model>& audio_model,
-                                               const std::filesystem::path& config_dir,
-                                               const std::string& device,
-                                               const ov::AnyMap& properties)
-    : IInputsEmbedder(config, tokenizer, std::move(embedding)),
-      m_audio_encoder(config, audio_model, config_dir, device, properties) {
-    const auto vocab = tokenizer.get_vocab();
-    const auto audio_token = vocab.find(AUDIO_PAD);
-    OPENVINO_ASSERT(audio_token != vocab.end() && audio_token->second == config.audio_token_id,
-                    "Qwen3-ASR audio_token_id must match tokenizer token <|audio_pad|>");
+                                               const ov::AnyMap& properties,
+                                               InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(config, tokenizer, EmbeddingsModel::create(source, config.scale_emb, device, properties)),
+      m_is_text_only_mode(requested_modalities == InputsEmbedder::ModalityFlags{}) {
+    if (requested_modalities.is_set(InputsEmbedder::ModalityFlag::AUDIO)) {
+        m_audio_encoder = std::make_unique<AudioEncoderQwen3ASR>(
+            config, source.read_model("audio_encoder"), source.get_config_dir(), device, properties);
+        const auto vocab = tokenizer.get_vocab();
+        const auto audio_token = vocab.find(AUDIO_PAD);
+        OPENVINO_ASSERT(audio_token != vocab.end() && audio_token->second == config.audio_token_id,
+                        "Qwen3-ASR audio_token_id must match tokenizer token <|audio_pad|>");
+    }
     set_add_special_tokens(false);
 }
 
 std::vector<EncodedAudio> InputsEmbedderQwen3ASR::encode_audios(const std::vector<ov::Tensor>& audios) {
-    return m_audio_encoder.encode(audios);
+    if (audios.empty()) {
+        return {};
+    }
+    OPENVINO_ASSERT(m_audio_encoder != nullptr,
+                    m_is_text_only_mode
+                        ? "The pipeline was created for text input only, so the audio encoder is not loaded."
+                        : "The pipeline was created without audio modality support, so the audio encoder is not loaded.");
+    return m_audio_encoder->encode(audios);
 }
 
 std::vector<EncodedImage> InputsEmbedderQwen3ASR::encode_images(const std::vector<ov::Tensor>& images) {

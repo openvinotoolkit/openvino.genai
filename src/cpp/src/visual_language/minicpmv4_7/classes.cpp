@@ -483,9 +483,12 @@ InputsEmbedderMiniCPMv4_7::InputsEmbedderMiniCPMv4_7(const VLMConfig& vlm_config
                                                      const VLMModelSource& source,
                                                      const Tokenizer& tokenizer,
                                                      const std::string& device,
-                                                     const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
-    static_cast<VisionEncoderMiniCPMv4_7&>(*m_vision_encoder).update_vision_config(m_vlm_config);
+                                                     const ov::AnyMap device_config,
+                                                     InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
+    if (m_vision_encoder) {
+        static_cast<VisionEncoderMiniCPMv4_7&>(*m_vision_encoder).update_vision_config(m_vlm_config);
+    }
 }
 
 void InputsEmbedderMiniCPMv4_7::encode_vision_token_ids() {
@@ -509,13 +512,17 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderMiniCPMv4_7::encode_videos(
         "Number of videos and videos metadata must match if metadata provided."
     );
 
+    if (videos.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedVideo> encoded_videos;
     encoded_videos.reserve(videos.size());
     for (size_t i = 0; i < videos.size(); ++i) {
         VideoMetadata video_metadata = i < videos_metadata.size() ? videos_metadata[i] : VideoMetadata{};
         const ov::Tensor sampled_video = sample_video_if_needed(videos[i], video_metadata);
         std::vector<ov::Tensor> frames = to_single_image_tensors({sampled_video});
-        EncodedVideo encoded_video = m_vision_encoder->encode_frames(frames);
+        EncodedVideo encoded_video = encoder->encode_frames(frames);
         encoded_video.metadata = std::move(video_metadata);
         encoded_videos.emplace_back(std::move(encoded_video));
     }
@@ -756,6 +763,14 @@ void InputsEmbedderMiniCPMv4_7::finish_chat() {
     IInputsEmbedder::finish_chat();
     m_position_ids = ov::Tensor();
     m_rope_delta = 0;
+}
+
+void InputsEmbedderMiniCPMv4_7::prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor&) {
+    encode_vision_token_ids();
+    const size_t downsample_factor =
+        calc_vision_downsample_factor(m_vlm_config.vision_config_window_kernel_size, m_vlm_config.merge_kernel_size);
+    std::tie(m_position_ids, m_rope_delta) =
+        create_position_ids(input_ids, {}, {}, m_image_token_id, m_video_token_id, downsample_factor);
 }
 
 }  // namespace ov::genai

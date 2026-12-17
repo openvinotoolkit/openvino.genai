@@ -49,7 +49,9 @@ VisionEncoder::VisionEncoder(const VLMModelSource& source, const std::string& de
     resolve_processor_configs(source.get_config_dir());
 }
 
-void VisionEncoder::resolve_processor_configs(const std::filesystem::path& config_dir_path) {
+std::pair<ProcessorConfig, VideoProcessorConfig> VisionEncoder::load_processor_configs(
+    const std::filesystem::path& config_dir_path,
+    bool log_video_fallback) {
     const std::string processor_config_filename = "processor_config.json";
     const std::string preprocessor_config_filename = "preprocessor_config.json";
     const std::string video_preprocessor_config_filename = "video_preprocessor_config.json";
@@ -63,27 +65,36 @@ void VisionEncoder::resolve_processor_configs(const std::filesystem::path& confi
         parsed_processor_config = nlohmann::json::parse(stream);
     }
 
-    m_processor_config = parsed_processor_config.contains("image_processor")
+    ProcessorConfig processor_config = parsed_processor_config.contains("image_processor")
         ? ProcessorConfig(parsed_processor_config.at("image_processor"))
         : utils::from_config_json_if_exists<ProcessorConfig>(config_dir_path, preprocessor_config_filename.c_str());
 
+    VideoProcessorConfig video_processor_config;
     const auto video_config_path = config_dir_path / video_preprocessor_config_filename;
     if (parsed_processor_config.contains("video_processor")) {
-        m_video_processor_config = VideoProcessorConfig(parsed_processor_config.at("video_processor"));
+        video_processor_config = VideoProcessorConfig(parsed_processor_config.at("video_processor"));
     } else if (std::filesystem::exists(video_config_path)) {
-        m_video_processor_config = VideoProcessorConfig(video_config_path);
+        video_processor_config = VideoProcessorConfig(video_config_path);
     } else if (parsed_processor_config.contains("image_processor") &&
                !std::filesystem::exists(config_dir_path / preprocessor_config_filename)) {
-        m_video_processor_config = VideoProcessorConfig(parsed_processor_config.at("image_processor"));
+        video_processor_config = VideoProcessorConfig(parsed_processor_config.at("image_processor"));
     } else {
-        GENAI_INFO(video_preprocessor_config_filename + " not found in '" + config_dir_path.string() +
-            "'. Falling back to " + preprocessor_config_filename + " for video processing configuration.");
-        m_video_processor_config = utils::from_config_json_if_exists<VideoProcessorConfig>(config_dir_path, preprocessor_config_filename.c_str());
+        if (log_video_fallback) {
+            GENAI_INFO(video_preprocessor_config_filename + " not found in '" + config_dir_path.string() +
+                "'. Falling back to " + preprocessor_config_filename + " for video processing configuration.");
+        }
+        video_processor_config =
+            utils::from_config_json_if_exists<VideoProcessorConfig>(config_dir_path, preprocessor_config_filename.c_str());
     }
 
     // Processor-level options are saved at the top level of processor_config.json.
-    m_processor_config.read_processor_options(parsed_processor_config);
-    m_video_processor_config.read_processor_options(parsed_processor_config);
+    processor_config.read_processor_options(parsed_processor_config);
+    video_processor_config.read_processor_options(parsed_processor_config);
+    return {std::move(processor_config), std::move(video_processor_config)};
+}
+
+void VisionEncoder::resolve_processor_configs(const std::filesystem::path& config_dir_path) {
+    std::tie(m_processor_config, m_video_processor_config) = load_processor_configs(config_dir_path);
 }
 
 VisionEncoder::VisionEncoder(const VLMModelSource& source, ConfigOnlyTag) {
@@ -98,12 +109,36 @@ VideoProcessorConfig VisionEncoder::get_video_processor_config() const {
     return m_video_processor_config;
 }
 
-VisionEncoder::Ptr VisionEncoder::create(
-    const VLMModelSource& source,
-    const VLMModelType model_type,
-    const std::string& device,
-    const ov::AnyMap properties
-) {
+namespace {
+
+constexpr char TEXT_ONLY_MESSAGE[] =
+    "The pipeline was created for text input only, so the vision encoder is not loaded. "
+    "Use VLMPipeline for image and video input";
+
+class VisionEncoderWithoutModel : public VisionEncoder {
+public:
+    explicit VisionEncoderWithoutModel(const VLMModelSource& source)
+        : VisionEncoder(source, ConfigOnlyTag{}) {}
+
+    EncodedImage encode(const ov::Tensor&, const ov::AnyMap&) override {
+        OPENVINO_THROW(TEXT_ONLY_MESSAGE);
+    }
+
+    EncodedVideo encode_frames(const std::vector<ov::Tensor>&) override {
+        OPENVINO_THROW(TEXT_ONLY_MESSAGE);
+    }
+};
+
+}  // namespace
+
+VisionEncoder::Ptr VisionEncoder::create_without_model(const VLMModelSource& source) {
+    return std::make_shared<VisionEncoderWithoutModel>(source);
+}
+
+VisionEncoder::Ptr VisionEncoder::create(const VLMModelSource& source,
+                                         const VLMModelType model_type,
+                                         const std::string& device,
+                                         const ov::AnyMap properties) {
     if (model_type == VLMModelType::MINICPM) {
         return std::make_shared<VisionEncoderMiniCPM>(source, device, properties);
     } else if (model_type == VLMModelType::MINICPMV4_6 || model_type == VLMModelType::MINICPM_OCR) {

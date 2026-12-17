@@ -366,8 +366,9 @@ InputsEmbedderDeepseekOCR2::InputsEmbedderDeepseekOCR2(const VLMConfig& vlm_conf
                                                        const VLMModelSource& source,
                                                        const Tokenizer& tokenizer,
                                                        const std::string& device,
-                                                       const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+                                                       const ov::AnyMap device_config,
+                                                       InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
     if (m_vlm_config.image_token_id >= 0) {
         m_image_token_id = m_vlm_config.image_token_id;
     } else {

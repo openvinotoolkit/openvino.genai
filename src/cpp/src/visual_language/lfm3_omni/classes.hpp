@@ -55,7 +55,8 @@ public:
                            const VLMModelSource& source,
                            const Tokenizer& tokenizer,
                            const std::string& device,
-                           const ov::AnyMap device_config);
+                           const ov::AnyMap device_config,
+                           InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     std::vector<EncodedAudio> encode_audios(const std::vector<ov::Tensor>& audios) override;
 

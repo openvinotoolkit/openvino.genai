@@ -331,10 +331,12 @@ InputsEmbedderGemma4::InputsEmbedderGemma4(const VLMConfig& vlm_config,
                                            const VLMModelSource& source,
                                            const Tokenizer& tokenizer,
                                            const std::string& device,
-                                           const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
-    patch_chat_template();
-    m_audio_encoder = AudioEncoderGemma4::create(source, vlm_config.model_type, device, device_config);
+                                           const ov::AnyMap device_config,
+                                           InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
+    if (requested_modalities.is_set(InputsEmbedder::ModalityFlag::AUDIO)) {
+        m_audio_encoder = AudioEncoderGemma4::create(source, vlm_config.model_type, device, device_config);
+    }
 
     // per-layer embeddings model is optional, large MOE models don't have it
     if (!has_per_layer_embeddings()) {
@@ -354,6 +356,10 @@ InputsEmbedderGemma4::InputsEmbedderGemma4(const VLMConfig& vlm_config,
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderGemma4::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedImage> embeds;
 
     ov::AnyMap vision_config = {{"patch_size", m_vlm_config.vision_config_patch_size}};
@@ -361,7 +367,7 @@ std::vector<ov::genai::EncodedImage> InputsEmbedderGemma4::encode_images(const s
     std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
     embeds.reserve(single_images.size());
     for (const ov::Tensor& image : single_images) {
-        embeds.emplace_back(m_vision_encoder->encode(image, vision_config));
+        embeds.emplace_back(encoder->encode(image, vision_config));
     }
 
     return embeds;
@@ -372,6 +378,10 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderGemma4::encode_videos(
     const std::vector<VideoMetadata>& videos_metadata) {
     OPENVINO_ASSERT(videos.size() == videos_metadata.size() || videos_metadata.empty(),
                     "Number of videos and videos metadata must match if metadata provided.");
+    if (videos.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
 
     std::vector<EncodedVideo> encoded_videos;
     encoded_videos.reserve(videos.size());
@@ -380,10 +390,10 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderGemma4::encode_videos(
         const ov::Tensor& video = videos[i];
         const size_t video_num_frames = video.get_shape()[0];
         VideoMetadata video_metadata = i < videos_metadata.size() ? videos_metadata[i] : VideoMetadata{};
-        fill_video_metadata(video_metadata, video_num_frames, m_vision_encoder->get_video_processor_config());
+        fill_video_metadata(video_metadata, video_num_frames, get_video_processor_config());
         const auto sampled_video = sample_video_if_needed(video, video_metadata);
         std::vector<ov::Tensor> frames = to_single_image_tensors({sampled_video});
-        auto encoded_video = m_vision_encoder->encode_frames(frames);
+        auto encoded_video = encoder->encode_frames(frames);
         encoded_video.metadata = video_metadata;
         encoded_videos.emplace_back(std::move(encoded_video));
     }
@@ -703,6 +713,16 @@ ov::Tensor InputsEmbedderGemma4::get_inputs_embeds(
     return inputs_embeds;
 }
 
+void InputsEmbedderGemma4::prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor&) {
+    encode_vision_token_ids();
+    if (has_per_layer_embeddings()) {
+        m_lm_extra_inputs["per_layer_inputs"] = get_per_layer_embeddings(input_ids);
+    }
+    if (has_token_type_ids()) {
+        m_lm_extra_inputs["token_type_ids"] = get_token_type_ids(input_ids);
+    }
+}
+
 bool InputsEmbedderGemma4::has_token_type_ids() const {
     // Optimum-intel exports `token_type_ids` as an LM input when
     // `text_config.use_bidirectional_attention == "vision"` (see Gemma4OpenVINOConfig.with_behavior).
@@ -736,14 +756,6 @@ void InputsEmbedderGemma4::encode_vision_token_ids() {
 
 const std::unordered_map<std::string, ov::Tensor>& InputsEmbedderGemma4::get_lm_extra_inputs() const {
     return m_lm_extra_inputs;
-}
-
-void InputsEmbedderGemma4::patch_chat_template() {
-    // minja does not support Python-style implicit concatenation of adjacent multiline string literals:
-    //     "first "
-    //     "second"
-    // Normalize the pair to "first second" before parsing.
-    set_chat_template_patcher(m_tokenizer, utils::patch_chat_template_multiline_strings);
 }
 
 }  // namespace ov::genai

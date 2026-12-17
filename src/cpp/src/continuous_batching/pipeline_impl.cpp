@@ -115,13 +115,14 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::ContinuousBatchingImpl(
     const std::string& device,
     const ov::AnyMap& properties,
     const ov::genai::GenerationConfig& generation_config,
-    bool is_validation_mode_enabled) {
+    bool is_validation_mode_enabled,
+    const ContinuousBatchingProperties& cb_properties) {
     m_tokenizer = tokenizer;
     m_generation_config = generation_config;
     m_is_validation_mode_enabled = is_validation_mode_enabled;
 
     prepare_model_for_paged_attention(model, scheduler_config);
-    initialize_pipeline(model, scheduler_config, device, properties);
+    initialize_pipeline(model, scheduler_config, device, properties, cb_properties);
 }
 
 ContinuousBatchingPipeline::ContinuousBatchingImpl::ContinuousBatchingImpl(
@@ -132,14 +133,15 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::ContinuousBatchingImpl(
     const std::string& device,
     const ov::AnyMap& properties,
     const ov::genai::GenerationConfig& generation_config,
-    bool is_validation_mode_enabled) {
+    bool is_validation_mode_enabled,
+    const ContinuousBatchingProperties& cb_properties) {
     m_tokenizer = tokenizer;
     m_generation_config = generation_config;
     m_is_validation_mode_enabled = is_validation_mode_enabled;
     m_inputs_embedder = inputs_embedder;
 
     prepare_model_for_paged_attention(model, scheduler_config);
-    initialize_pipeline(model, scheduler_config, device, properties);
+    initialize_pipeline(model, scheduler_config, device, properties, cb_properties);
     m_sampler->set_suppressed_token_ids(inputs_embedder->get_suppressed_token_ids());
 
     // Note: set_inputs_embedder also sets the embedding model internally.
@@ -174,17 +176,24 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests
     m_pipeline_metrics.requests = m_requests.size();
 }
 
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std::shared_ptr<ov::Model> model,
-                                                                             const SchedulerConfig& scheduler_config,
-                                                                             const std::string& device,
-                                                                             const ov::AnyMap& properties) {
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(
+    std::shared_ptr<ov::Model> model,
+    const SchedulerConfig& scheduler_config,
+    const std::string& device,
+    const ov::AnyMap& properties,
+    const ContinuousBatchingProperties& cb_properties) {
     m_device = device;
     SchedulerConfig normalized_config = scheduler_config;
     normalized_config.validate();
 
     // Resolve per-role MODEL_PROPERTIES overlay for the language model and
-    // strip the GenAI-only MODEL_PROPERTIES meta key before reaching the OV plugin.
-    const auto language_model_properties = utils::get_model_properties(properties, "language_model", device);
+    // strip GenAI-only keys before reaching the OV plugin.
+    ov::AnyMap cleaned_properties = properties;
+    std::optional<size_t> sampler_threads = cb_properties.sampler_num_threads;
+    utils::strip_sampler_num_threads(cleaned_properties, device, sampler_threads);
+    std::optional<LESPredictor> les_predictor = cb_properties.les_predictor;
+    les::extract_from_properties(cleaned_properties, les_predictor, device);
+    const auto language_model_properties = utils::get_model_properties(cleaned_properties, "language_model", device);
 
     // apply LoRA
     auto filtered_properties = extract_adapters_from_properties(language_model_properties, &m_generation_config.adapters);
@@ -195,18 +204,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         m_adapter_controller = AdapterController(model, *m_generation_config.adapters, device);
     }
     // lookahead expert scheduling: the LES predictor heads run in the device plugin, apart from the model
-    std::optional<LESPredictor> les_predictor;
-    if (les::extract_from_properties(filtered_properties, les_predictor)) {
+    if (les_predictor) {
         les::add_plugin_properties(filtered_properties, device, model, *les_predictor);
     }
-    // Extract sampler_num_threads property if exists and remove it from properties
-    size_t sampler_num_threads = std::thread::hardware_concurrency();
-    auto sampler_num_threads_it = filtered_properties->find("sampler_num_threads");
-    if (sampler_num_threads_it != filtered_properties->end()) {
-        sampler_num_threads = sampler_num_threads_it->second.as<size_t>();
-        filtered_properties.fork().erase("sampler_num_threads");  // do not use iterator sampler_num_threads_it because
-                                                                  // a forked container may not be the same container
-    }
+    // hardware_concurrency() may return zero when the implementation cannot determine the count.
+    const size_t sampler_num_threads = sampler_threads.value_or(std::max(1u, std::thread::hardware_concurrency()));
 
     ov::CompiledModel compiled_model = utils::singleton_core().compile_model(model, device, *filtered_properties);
     std::vector<std::string> execution_devices = compiled_model.get_property(ov::execution_devices);
@@ -345,17 +347,16 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_prepare_rotation_data_
     m_model_runner->set_cache_rotation_trig_lut(std::move(rotation_trig_lut));
 }
 
-GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request(
+GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_prepared_request(
     uint64_t request_id,
-    const ov::Tensor& input_ids,
-    const ov::genai::GenerationConfig& sampling_params,
-    std::optional<ov::Tensor> prompt_ids,
-    std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
+    const PreparedPrompt& prompt,
+    const ov::genai::GenerationConfig& sampling_params) {
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
     }
 
+    const ov::Tensor& input_ids = prompt.inputs;
     auto sampling_params_copy = sampling_params;
     // If stop_token_ids were not provided, take value from default m_generation_config
     if (sampling_params_copy.stop_token_ids.empty())
@@ -402,16 +403,21 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
 
     std::shared_ptr<SequenceGroup> sequence_group;
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
-        const auto [position_ids, rope_delta] = m_inputs_embedder->get_position_ids(input_ids.get_shape()[1], 0);
+        const auto [position_ids, rope_delta] =
+            prompt.position_ids.has_value() ? *prompt.position_ids
+                                            : m_inputs_embedder->get_position_ids(input_ids.get_shape()[1], 0);
+        std::optional<PreparedPrompt::ExtraInputs> extra_inputs;
+        if (!prompt.lm_extra_inputs.empty()) {
+            extra_inputs = prompt.lm_extra_inputs;
+        }
         sequence_group = std::make_shared<SequenceGroup>(request_id,
                                                          input_ids,
                                                          sampling_params_copy,
-                                                         lm_extra_inputs,
+                                                         extra_inputs,
                                                          position_ids,
                                                          rope_delta,
-                                                         prompt_ids);
-    }
-    else {
+                                                         prompt.prompt_ids);
+    } else {
         sequence_group = std::make_shared<SequenceGroup>(request_id,
                                                          input_ids,
                                                          sampling_params_copy);
@@ -432,6 +438,21 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     }
 
     return std::make_shared<GenerationHandleImpl>(sequence_group->get_generation_stream(), sampling_params_copy);
+}
+
+GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request(
+    uint64_t request_id,
+    const ov::Tensor& input_ids,
+    const ov::genai::GenerationConfig& sampling_params,
+    std::optional<ov::Tensor> prompt_ids,
+    std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
+    PreparedPrompt prepared;
+    prepared.inputs = input_ids;
+    prepared.prompt_ids = std::move(prompt_ids);
+    if (lm_extra_inputs.has_value()) {
+        prepared.lm_extra_inputs = std::move(*lm_extra_inputs);
+    }
+    return add_prepared_request(request_id, prepared, sampling_params);
 }
 
 GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request(
@@ -1095,30 +1116,18 @@ private:
 
 }  // namespace
 
-std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatchingImpl::generate(
-    const std::vector<ov::Tensor>& input_ids,
+std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatchingImpl::generate_prepared(
+    const std::vector<PreparedPrompt>& prompts,
     const std::vector<GenerationConfig>& sampling_params,
-    const StreamerVariant& streamer,
-    const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids_list,
-    const std::optional<std::vector<ov::Tensor>>& prompt_ids,
-    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
-    return generate_with_omni_streamer(input_ids,
-                                       sampling_params,
-                                       streamer,
-                                       nullptr,
-                                       position_ids_list,
-                                       prompt_ids,
-                                       lm_extra_inputs_list);
+    const StreamerVariant& streamer) {
+    return generate_prepared_with_omni_streamer(prompts, sampling_params, streamer, nullptr);
 }
 
-std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatchingImpl::generate_with_omni_streamer(
-    const std::vector<ov::Tensor>& input_ids,
+std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatchingImpl::generate_prepared_with_omni_streamer(
+    const std::vector<PreparedPrompt>& prompts,
     const std::vector<GenerationConfig>& sampling_params,
     const StreamerVariant& streamer,
-    std::shared_ptr<OmniStreamerBase> omni_streamer,
-    const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids_list,
-    const std::optional<std::vector<ov::Tensor>>& prompt_ids,
-    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
+    std::shared_ptr<OmniStreamerBase> omni_streamer) {
     PendingOmniStreamerGuard bridge_guard{omni_streamer};
     _reset_cache_usage_statistics();
     ManualTimer generate_timer("generate()");
@@ -1127,14 +1136,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
     OPENVINO_ASSERT(!has_non_finished_requests(),
                     "Generate cannot be called while ContinuousBatchingPipeline is already in running state. Use "
                     "ContinuousBatchingPipeline::add_request");
-    OPENVINO_ASSERT(input_ids.size() == sampling_params.size());
-
-    if (position_ids_list.has_value()) {
-        OPENVINO_ASSERT((*position_ids_list).size() == input_ids.size());
-    }
-    if (lm_extra_inputs_list.has_value()) {
-        OPENVINO_ASSERT((*lm_extra_inputs_list).size() == input_ids.size());
-    }
+    OPENVINO_ASSERT(prompts.size() == sampling_params.size());
 
     auto start_time = std::chrono::steady_clock::now();
     PerfMetrics perf_metrics;
@@ -1178,14 +1180,14 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
 
     OPENVINO_ASSERT(
         !streamer_ptr->has_callback() ||
-            input_ids.size() == 1 && sampling_params[0].num_return_sequences == 1 &&
+            prompts.size() == 1 && sampling_params[0].num_return_sequences == 1 &&
                 (sampling_params[0].is_greedy_decoding() || sampling_params[0].is_multinomial()),
         "Currently streaming is possible only with batch size=1 and only for greedy or multinomial decoding");
 
     // Checked before add_request so a rejected call leaves no request behind.
-    OPENVINO_ASSERT(!omni_streamer || input_ids.size() == 1,
+    OPENVINO_ASSERT(!omni_streamer || prompts.size() == 1,
                     "Streaming the thinker's output to a talker requires batch size 1, got ",
-                    input_ids.size(), " requests");
+                    prompts.size(), " requests");
     OPENVINO_ASSERT(!omni_streamer ||
                         sampling_params[0].num_return_sequences == 1 && !sampling_params[0].is_beam_search(),
                     "Streaming the thinker's output to a talker requires a single sequence per request "
@@ -1193,26 +1195,9 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
 
     std::vector<GenerationHandle> generations;
     try {
-        for (size_t request_id = 0; request_id < input_ids.size(); ++request_id) {
-            OPENVINO_ASSERT(1 == input_ids[request_id].get_shape().at(0), "Use multiple tensors to pass a batch.");
-            if (position_ids_list.has_value()) {
-                const auto [position_ids, rope_delta] = (*position_ids_list)[request_id];
-                m_inputs_embedder->set_position_ids(position_ids);
-                if (rope_delta.has_value()) {
-                    m_inputs_embedder->set_rope_delta(*rope_delta);
-                }
-            }
-
-            const bool has_valid_prompt_ids = prompt_ids.has_value() && request_id < prompt_ids->size();
-            const bool has_valid_lm_extra_inputs =
-                lm_extra_inputs_list.has_value() && request_id < lm_extra_inputs_list->size();
-
-            generations.push_back(add_request(
-                request_id,
-                input_ids[request_id],
-                sampling_params[request_id],
-                has_valid_prompt_ids ? std::make_optional((*prompt_ids)[request_id]) : std::nullopt,
-                has_valid_lm_extra_inputs ? std::make_optional((*lm_extra_inputs_list)[request_id]) : std::nullopt));
+        for (size_t request_id = 0; request_id < prompts.size(); ++request_id) {
+            OPENVINO_ASSERT(1 == prompts[request_id].inputs.get_shape().at(0), "Use multiple tensors to pass a batch.");
+            generations.push_back(add_prepared_request(request_id, prompts[request_id], sampling_params[request_id]));
         }
     } catch (...) {
         for (size_t request_id = 0; request_id < generations.size(); ++request_id) {
@@ -1374,7 +1359,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         results.push_back(std::move(result));
     }
 
-    OPENVINO_ASSERT(results.size() == input_ids.size());
+    OPENVINO_ASSERT(results.size() == prompts.size());
 
     generate_timer.end();
 
@@ -1694,6 +1679,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
         // if we start processing the prompt we add "fake" log prob for the first position (begin of sequence)
         if (num_prompt_tokens_processed == 0)
             sequence_group->append_prompt_log_prob(1.0);
+
+        OPENVINO_ASSERT(sequence_group->get_prompt_ids().size() >= sequence_group->get_prompt_len(),
+                        "Prompt token IDs must be populated and match prompt length when echo is enabled.");
 
         for (int token_logits_offset = 0, token_id_offset = num_prompt_tokens_processed + 1;
              token_logits_offset < output_seq_len - exclude_last_logprob;

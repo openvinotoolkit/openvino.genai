@@ -455,16 +455,20 @@ InputsEmbedderQwen3Omni::InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
                                                  const VLMModelSource& source,
                                                  const Tokenizer& tokenizer,
                                                  const std::string& device,
-                                                 const ov::AnyMap device_config)
-    : InputsEmbedderQwen3VL(vlm_config, source, tokenizer, device, device_config),
+                                                 const ov::AnyMap device_config,
+                                                 InputsEmbedder::ModalityFlags requested_modalities)
+    : InputsEmbedderQwen3VL(vlm_config, source, tokenizer, device, device_config, requested_modalities),
       m_audio_token_id(vlm_config.audio_token_id),
       m_tokenizer_encodes_audio_pad(encodes_audio_pad_as_single_token(m_tokenizer, m_audio_token_id)) {
     // Audio encoder is optional — check is_available() / has_audio_encoder() before encoding
-    m_audio_encoder = std::make_unique<AudioEncoderQwen3Omni>(source, vlm_config, device, device_config);
+    if (requested_modalities.is_set(InputsEmbedder::ModalityFlag::AUDIO)) {
+        m_audio_encoder = std::make_unique<AudioEncoderQwen3Omni>(source, vlm_config, device, device_config);
+    }
 
     // Merged vision model is optional — check has_merged_vision_model() before calling
     // run_video_image_embeddings_merger(). Without it the model works as text+audio only.
-    if (source.has_model("vision_embeddings")) {
+    if (requested_modalities.is_set(InputsEmbedder::ModalityFlag::VISION) &&
+        source.has_model("vision_embeddings")) {
         auto model = source.read_model("vision_embeddings");
         // Enable VLSDPA (CM flash-attention) fusion on the vision transformer's self-attention.
         // Sets rt_info "model_type_hint"="QWenVL" so the GPU SDPAToVLSDPA pass can replace the dense
@@ -750,7 +754,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen3Omni::run_video_image_embed
 }
 
 ov::Tensor InputsEmbedderQwen3Omni::get_rotary_pos_emb(const std::vector<std::array<size_t, 3>>& grids_thw) const {
-    const auto spatial_merge_size = m_vision_encoder->get_processor_config().merge_size;
+    const auto spatial_merge_size = get_processor_config().merge_size;
 
     std::vector<std::vector<size_t>> all_pos_ids;
     size_t max_grid_size = 0;
@@ -834,7 +838,7 @@ std::pair<ov::Tensor, int64_t> InputsEmbedderQwen3Omni::create_position_ids(
     const int64_t vision_start_token_id,
     const std::vector<std::pair<std::size_t, std::size_t>>& history_vision_count) {
     // Create 4D position_ids for Qwen3-Omni's multimodal RoPE: [temporal, height, width, text]
-    const size_t spatial_merge_size = m_vision_encoder->get_processor_config().merge_size;
+    const size_t spatial_merge_size = get_processor_config().merge_size;
     const size_t tokens_per_second = m_vlm_config.vision_config_tokens_per_second;
 
     auto reordered_vision_grid_thw = get_vision_grid_thw_for_position_ids(images_grid_thw,

@@ -8,6 +8,7 @@
 #include "openvino/genai/speculative_decoding/perf_metrics.hpp"
 #include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
+#include "pipeline_test_utils.hpp"
 #include "utils.hpp"
 
 class CBForSDTest : public testing::Test, public ov::genai::ContinuousBatchingPipeline {
@@ -41,7 +42,7 @@ protected:
         }
 
         void enable_mtp_mode() {
-            mtp_mode_enabled = true;
+            set_speculative_config(ov::genai::SpeculativeDecodingConfig::mtp(false));
         }
 
         void enable_validation_mode() {
@@ -73,6 +74,9 @@ protected:
     class MtpPipelineTestInstance : public ContinuousBatchingPipeline::MtpDecodingImpl {
     public:
         MtpPipelineTestInstance() = default;
+        void set_token_input_mode() {
+            m_model_input_type = ov::genai::ModelInputType::TOKENS;
+        }
         using MtpDecodingImpl::make_draft_generation_config;
         using MtpDecodingImpl::make_draft_sampling_params;
     };
@@ -343,6 +347,15 @@ TEST_F(CBForSDTest, MtpSupportedConfigPassesAdmissionValidation) {
             EXPECT_NE(std::string(exception.what()).find("MTP draft input embeds expect shape"), std::string::npos)
                 << exception.what();
         }
+    }
+
+    pipeline.set_token_input_mode();
+    ov::Tensor single_token_ids(ov::element::i64, ov::Shape{1, 1});
+    single_token_ids.data<int64_t>()[0] = 42;
+    for (const auto& config : {valid_mtp_config(), sampled_config}) {
+        ov::genai::test_utils::expect_throw_contains<ov::Exception>(
+            [&]() { pipeline.add_request(0, single_token_ids, config); },
+            "MTP draft input ids expect seq_len > 1");
     }
 }
 

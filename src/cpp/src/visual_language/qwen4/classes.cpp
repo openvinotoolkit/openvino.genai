@@ -9,39 +9,13 @@
 
 namespace ov::genai {
 
-namespace {
-
-std::string patch_qwen4_chat_template(const std::string& chat_template) {
-    const std::string pending_sort = "{%- set order.pending = order.pending | sort(attribute='position') -%}";
-    const std::string replacement =
-        "{%- set order.sorted_pending = [] -%}"
-        "{%- for call_id in order.call_ids -%}"
-        "{%-     set position = loop.index0 -%}"
-        "{%-     for item in order.pending -%}"
-        "{%-         if item.position == position -%}"
-        "{%-             set order.sorted_pending = order.sorted_pending + [item] -%}"
-        "{%-         endif -%}"
-        "{%-     endfor -%}"
-        "{%- endfor -%}"
-        "{%- set order.pending = order.sorted_pending -%}";
-    std::string patched = utils::patch_chat_template_undefined_tests(chat_template);
-    size_t position = 0;
-    while ((position = patched.find(pending_sort, position)) != std::string::npos) {
-        patched.replace(position, pending_sort.size(), replacement);
-        position += replacement.size();
-    }
-    return patched;
-}
-
-}  // namespace
-
 InputsEmbedderQwen4::InputsEmbedderQwen4(const VLMConfig& vlm_config,
-                                                 const VLMModelSource& source,
-                                                 const Tokenizer& tokenizer,
-                                                 const std::string& device,
-                                                 const ov::AnyMap device_config)
-    : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config) {
-    set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
+                                         const VLMModelSource& source,
+                                         const Tokenizer& tokenizer,
+                                         const std::string& device,
+                                         const ov::AnyMap device_config,
+                                         InputsEmbedder::ModalityFlags requested_modalities)
+    : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
     m_has_ngram_embeddings = source.has_model("ngram_embeddings");
 
     if (!m_has_ngram_embeddings) {
@@ -110,6 +84,19 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen4::get_ngram_embeddings(
     ngram_embeddings_view.copy_to(ngram_embeddings);
 
     return {std::move(ngram_embeddings), std::move(new_ngram_history)};
+}
+
+void InputsEmbedderQwen4::prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor& inputs_embeds) {
+    InputsEmbedderQwen3_5::prepare_inputs_for_token_ids(input_ids, inputs_embeds);
+    if (m_has_ngram_embeddings) {
+        const int64_t ngram_eos_token_id = m_vlm_config.text_config_eos_token_id;
+        OPENVINO_ASSERT(ngram_eos_token_id > 0, "EOS token id for ngram history padding must be set.");
+        ov::Tensor ngram_history(ov::element::i64, {1, m_ngram_context_length});
+        std::fill_n(ngram_history.data<int64_t>(), m_ngram_context_length, ngram_eos_token_id);
+        auto [ngram_embeddings, new_ngram_history] = get_ngram_embeddings(m_last_input_ids, ngram_history);
+        m_lm_extra_inputs["ngram_embeddings"] = std::move(ngram_embeddings);
+        m_lm_extra_inputs["ngram_history"] = std::move(new_ngram_history);
+    }
 }
 
 ov::Tensor InputsEmbedderQwen4::get_inputs_embeds(
@@ -226,7 +213,7 @@ std::pair<ov::Tensor, int64_t> InputsEmbedderQwen4::create_position_ids(
                     "Qwen4Exp prompt positions currently support batch size one.");
     const size_t sequence_length = input_ids_tensor.get_shape()[1];
     OPENVINO_ASSERT(sequence_length > 0, "Qwen4Exp prompt must contain at least one token.");
-    const size_t merge_size = m_vision_encoder->get_processor_config().merge_size;
+    const size_t merge_size = get_processor_config().merge_size;
     OPENVINO_ASSERT(merge_size > 0, "Qwen4Exp spatial merge size must be positive.");
     const int64_t image_token_id = m_vision_token_ids.at("image_pad");
     const int64_t video_token_id = m_vision_token_ids.at("video_pad");

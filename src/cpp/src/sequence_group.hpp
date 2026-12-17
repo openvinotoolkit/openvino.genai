@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <vector>
 #include <cassert>
 #include <chrono>
@@ -89,7 +90,7 @@ class Sequence {
     SequenceGroupType m_type;
     size_t m_hidden_size;
     std::vector<ov::Tensor> m_position_ids_list;
-    int64_t m_rope_delta;
+    int64_t m_rope_delta = 0;
     TreeMetaData m_tree_metadata;
 
     // Embeddings hash calculation params
@@ -543,6 +544,7 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     std::vector<Sequence::Ptr> m_sequences;
     ov::genai::GenerationConfig m_sampling_params;
     TokenIds m_prompt_ids;
+    std::optional<TokenIds> m_text_prompt_ids;
     std::vector<std::vector<float>> m_input_embeds;
     std::optional<std::vector<int64_t>> m_token_type_ids;
 
@@ -629,7 +631,13 @@ public:
 
         if (input_ids.get_element_type() == ov::element::i64) {
             m_prompt_ids.resize(prompt_len);
-            std::copy_n(input_ids.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
+            if (input_ids.is_continuous()) {
+                std::copy_n(input_ids.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
+            } else {
+                ov::Tensor packed(ov::element::i64, input_ids.get_shape());
+                input_ids.copy_to(packed);
+                std::copy_n(packed.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
+            }
             m_sequence_group_type = SequenceGroupType::TOKENS;
         } else if (input_ids.get_element_type() == ov::element::f32) {
             hidden_size = input_ids.get_shape()[2];
@@ -642,7 +650,21 @@ public:
                 const ov::Tensor& tokens = prompt_ids.value();
                 OPENVINO_ASSERT(tokens.get_element_type() == ov::element::i64);
                 m_prompt_ids.resize(tokens.get_size());
-                std::copy_n(tokens.data<const int64_t>(), tokens.get_size(), m_prompt_ids.begin());
+                if (tokens.is_continuous()) {
+                    std::copy_n(tokens.data<const int64_t>(), tokens.get_size(), m_prompt_ids.begin());
+                } else {
+                    ov::Tensor packed_tokens(ov::element::i64, tokens.get_shape());
+                    tokens.copy_to(packed_tokens);
+                    std::copy_n(packed_tokens.data<const int64_t>(), packed_tokens.get_size(), m_prompt_ids.begin());
+                }
+                // Phi uses negative image placeholders to align the cache with embedding positions.
+                // They have no vocabulary entry and cannot be sampled, proposed, or scored for echo.
+                const auto placeholder = [](int64_t id) { return id < 0; };
+                if (std::any_of(m_prompt_ids.begin(), m_prompt_ids.end(), placeholder)) {
+                    OPENVINO_ASSERT(!sampling_params.echo, "Echo is not supported for synthetic image placeholders");
+                    m_text_prompt_ids = m_prompt_ids;
+                    std::erase_if(*m_text_prompt_ids, placeholder);
+                }
             }
 
             if (lm_extra_inputs.has_value()) {
@@ -998,6 +1020,10 @@ public:
 
     const TokenIds& get_prompt_ids() const {
         return m_prompt_ids;
+    }
+
+    const TokenIds& get_text_prompt_ids() const {
+        return m_text_prompt_ids ? *m_text_prompt_ids : m_prompt_ids;
     }
 
     const std::vector<std::vector<float>>& get_input_embeds() const {

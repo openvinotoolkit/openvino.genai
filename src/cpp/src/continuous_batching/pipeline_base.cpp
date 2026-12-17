@@ -13,40 +13,175 @@
 
 namespace {
 
-std::unordered_map<std::string, ov::Tensor> deep_copy_tensors_map(
-    const std::unordered_map<std::string, ov::Tensor>& src) {
-    std::unordered_map<std::string, ov::Tensor> dst;
-    dst.reserve(src.size());
-    for (const auto& [name, tensor] : src) {
-        ov::Tensor tensor_copy(tensor.get_element_type(), tensor.get_shape());
-        tensor.copy_to(tensor_copy);
-        dst.emplace(name, std::move(tensor_copy));
+using ov::genai::InternalGenerationResult;
+
+std::vector<ov::genai::GenerationResult> to_generation_results(
+    std::vector<InternalGenerationResult>&& internal) {
+    std::vector<ov::genai::GenerationResult> results;
+    results.reserve(internal.size());
+    for (auto& item : internal) {
+        ov::genai::GenerationResult result;
+        result.m_request_id = item.request_id;
+        result.m_generation_ids = std::move(item.texts);
+        result.m_scores = std::move(item.scores);
+        result.m_finish_reasons = std::move(item.finish_reasons);
+        result.m_status = item.status;
+        result.perf_metrics = static_cast<ov::genai::PerfMetrics&&>(std::move(item.perf_metrics));
+        result.extended_perf_metrics = std::move(item.extended_perf_metrics);
+        results.push_back(std::move(result));
     }
-    return dst;
+    return results;
 }
 
-ov::genai::GenerationStatus status_from_vlm_finish_reasons(
-    const std::vector<ov::genai::GenerationFinishReason>& reasons) {
-    if (!reasons.empty() &&
-        std::all_of(reasons.begin(), reasons.end(), [](ov::genai::GenerationFinishReason reason) {
-            return reason != ov::genai::GenerationFinishReason::NONE;
-        })) {
-        return ov::genai::GenerationStatus::FINISHED;
+std::vector<ov::genai::VLMDecodedResults> to_vlm_decoded_results(
+    std::vector<InternalGenerationResult>&& internal) {
+    std::vector<ov::genai::VLMDecodedResults> results;
+    results.reserve(internal.size());
+    for (auto& item : internal) {
+        ov::genai::utils::assert_request_was_scheduled(item.status, item.request_id);
+        ov::genai::VLMDecodedResults result;
+        result.texts = std::move(item.texts);
+        result.scores = std::move(item.scores);
+        result.finish_reasons = std::move(item.finish_reasons);
+        result.perf_metrics = std::move(item.perf_metrics);
+        result.extended_perf_metrics = std::move(item.extended_perf_metrics);
+        result.intermediate_hidden_states = std::move(item.intermediate_hidden_states);
+        result.full_token_ids = std::move(item.full_token_ids);
+        results.push_back(std::move(result));
     }
-    return ov::genai::GenerationStatus::RUNNING;
+    return results;
 }
 
 }  // namespace
 
 namespace ov::genai {
 
-void ContinuousBatchingPipeline::IContinuousBatchingPipeline::prepare_inputs_embedder(
-    const GenerationConfig&) const {}
+std::vector<InternalGenerationResult>
+ContinuousBatchingPipeline::IContinuousBatchingPipeline::decode_results(
+    std::vector<EncodedGenerationResult>&& encoded_results,
+    std::vector<VLMPerfMetrics>&& frontend_metrics,
+    const std::vector<GenerationConfig>& sampling_params,
+    std::chrono::steady_clock::time_point generate_start_time) {
+    OPENVINO_ASSERT(encoded_results.size() == frontend_metrics.size(),
+                    "Number of encoded results must match frontend metrics.");
+    OPENVINO_ASSERT(encoded_results.size() == sampling_params.size(),
+                    "Number of encoded results must match sampling params.");
 
-std::unordered_map<std::string, ov::Tensor>
-ContinuousBatchingPipeline::IContinuousBatchingPipeline::prepare_lm_extra_inputs(
-    std::unordered_map<std::string, ov::Tensor> lm_extra_inputs) const {
-    return lm_extra_inputs;
+    std::vector<InternalGenerationResult> results;
+    results.reserve(encoded_results.size());
+    for (size_t i = 0; i < encoded_results.size(); ++i) {
+        auto& encoded = encoded_results[i];
+        InternalGenerationResult item;
+        item.request_id = encoded.m_request_id;
+        item.status = encoded.m_status;
+        item.scores = std::move(encoded.m_scores);
+        item.finish_reasons = std::move(encoded.m_finish_reasons);
+        item.perf_metrics = VLMPerfMetrics(std::move(encoded.perf_metrics));
+        item.extended_perf_metrics = std::move(encoded.extended_perf_metrics);
+
+        item.perf_metrics.vlm_raw_metrics = std::move(frontend_metrics[i].vlm_raw_metrics);
+        item.perf_metrics.raw_metrics.tokenization_durations =
+            std::move(frontend_metrics[i].raw_metrics.tokenization_durations);
+        item.perf_metrics.raw_metrics.chat_template_durations =
+            std::move(frontend_metrics[i].raw_metrics.chat_template_durations);
+        item.perf_metrics.raw_metrics.detokenization_durations =
+            std::move(frontend_metrics[i].raw_metrics.detokenization_durations);
+
+        item.texts.reserve(encoded.m_generation_ids.size());
+        for (size_t idx = 0; idx < encoded.m_generation_ids.size(); ++idx) {
+            const auto decode_start = std::chrono::steady_clock::now();
+            item.texts.push_back(m_tokenizer.decode(encoded.m_generation_ids.at(idx)));
+            PerfMetrics::emplace_duration(item.perf_metrics.raw_metrics.detokenization_durations, decode_start);
+        }
+
+        // Propagate hidden states for speech generation (Qwen3-Omni). The outer vectors are always
+        // sized to num_return_sequences and full_token_ids is filled unconditionally, so gate on the
+        // request flag rather than emptiness to keep text-only results free of speech-only payload.
+        if (sampling_params[i].return_omni_outputs) {
+            item.intermediate_hidden_states = std::move(encoded.m_intermediate_hidden_states);
+            item.full_token_ids = std::move(encoded.m_full_token_ids);
+        }
+
+        // The same perf metrics for each sequence, only frontend/detokenization durations differ.
+        item.perf_metrics.raw_metrics.generate_durations.clear();
+        PerfMetrics::emplace_duration(item.perf_metrics.raw_metrics.generate_durations, generate_start_time);
+        item.perf_metrics.m_evaluated = false;
+        item.perf_metrics.evaluate_statistics(generate_start_time);
+
+        results.push_back(std::move(item));
+    }
+    return results;
+}
+
+const std::shared_ptr<IInputFrontend>&
+ContinuousBatchingPipeline::IContinuousBatchingPipeline::ensure_frontend() const {
+    const ModelInputType desired_type = m_inputs_embedder ? ModelInputType::EMBEDDINGS : ModelInputType::TOKENS;
+    if (!m_frontend || m_frontend->get_input_type() != desired_type) {
+        m_frontend = IInputFrontend::create(m_tokenizer, m_inputs_embedder);
+    }
+    return m_frontend;
+}
+
+std::shared_ptr<TokenInputFrontend>
+ContinuousBatchingPipeline::IContinuousBatchingPipeline::ensure_token_frontend() const {
+    auto frontend = std::dynamic_pointer_cast<TokenInputFrontend>(ensure_frontend());
+    OPENVINO_ASSERT(frontend, "Expected TokenInputFrontend on token-ID pipeline.");
+    return frontend;
+}
+
+std::shared_ptr<EmbeddingsInputFrontend>
+ContinuousBatchingPipeline::IContinuousBatchingPipeline::ensure_embeddings_frontend() const {
+    auto frontend = std::dynamic_pointer_cast<EmbeddingsInputFrontend>(ensure_frontend());
+    OPENVINO_ASSERT(frontend, "Expected EmbeddingsInputFrontend on embeddings pipeline.");
+    return frontend;
+}
+
+bool ContinuousBatchingPipeline::IContinuousBatchingPipeline::needs_text_only_prompt_embeddings(
+    const GenerationConfig&) const {
+    return false;
+}
+
+std::vector<PreparedPrompt> ContinuousBatchingPipeline::IContinuousBatchingPipeline::pack_prepared_prompts(
+    const std::vector<ov::Tensor>& input_ids,
+    const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
+    const std::optional<std::vector<ov::Tensor>>& prompt_ids,
+    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
+    if (position_ids.has_value()) {
+        OPENVINO_ASSERT(position_ids->size() == input_ids.size(), "position_ids size must match input_ids size.");
+    }
+    if (lm_extra_inputs_list.has_value()) {
+        OPENVINO_ASSERT(lm_extra_inputs_list->size() == input_ids.size(),
+                        "lm_extra_inputs_list size must match input_ids size.");
+    }
+
+    std::vector<PreparedPrompt> prompts;
+    prompts.reserve(input_ids.size());
+    for (size_t i = 0; i < input_ids.size(); ++i) {
+        PreparedPrompt item;
+        item.inputs = input_ids[i];
+        if (prompt_ids.has_value() && i < prompt_ids->size()) {
+            item.prompt_ids = (*prompt_ids)[i];
+        }
+        if (position_ids.has_value()) {
+            item.position_ids = (*position_ids)[i];
+        }
+        if (lm_extra_inputs_list.has_value()) {
+            item.lm_extra_inputs = (*lm_extra_inputs_list)[i];
+        }
+        prompts.push_back(std::move(item));
+    }
+    return prompts;
+}
+
+GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_prepared_request(
+    uint64_t request_id,
+    const PreparedPrompt& prompt,
+    const GenerationConfig& sampling_params) {
+    std::optional<PreparedPrompt::ExtraInputs> extra_inputs;
+    if (!prompt.lm_extra_inputs.empty()) {
+        extra_inputs = prompt.lm_extra_inputs;
+    }
+    return add_request(request_id, prompt.inputs, sampling_params, prompt.prompt_ids, std::move(extra_inputs));
 }
 
 GenerationConfig ContinuousBatchingPipeline::IContinuousBatchingPipeline::get_config() const {
@@ -77,96 +212,36 @@ std::vector<GenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPip
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         // TODO: remove this code and within model runner add check: if sequence group type is tokens,
         // but embedding model is available => compute embeddings first, then pass to LLM
-        std::vector<std::vector<ov::Tensor>> images(prompts.size());
-        auto results_vlm = generate(prompts, images, sampling_params, streamer);
-        std::vector<GenerationResult> results;
-        for (auto& vlm_result : results_vlm) {
-            GenerationResult result;
-            result.m_generation_ids = std::move(vlm_result.texts);
-            result.m_scores = std::move(vlm_result.scores);
-            result.m_finish_reasons = std::move(vlm_result.finish_reasons);
-            result.m_status = status_from_vlm_finish_reasons(result.m_finish_reasons);
-            result.perf_metrics = std::move(vlm_result.perf_metrics);
-            result.extended_perf_metrics = std::move(vlm_result.extended_perf_metrics);
-            results.push_back(result);
-        }
-        return results;
+        const std::vector<std::vector<ov::Tensor>> no_media(prompts.size());
+        const std::vector<std::vector<VideoMetadata>> no_videos_metadata(prompts.size());
+        return to_generation_results(generate_on_embeddings_path(prompts,
+                                                                 no_media,
+                                                                 no_media,
+                                                                 no_videos_metadata,
+                                                                 no_media,
+                                                                 sampling_params,
+                                                                 streamer,
+                                                                 nullptr));
     }
-    std::vector<ov::Tensor> input_ids;
+    std::vector<PreparedPrompt> prepared_prompts;
     auto start_time = std::chrono::steady_clock::now();
 
-    std::vector<MicroSeconds> tokenization_durations;
-    std::vector<std::optional<MicroSeconds>> template_durations;
-    tokenization_durations.reserve(prompts.size());
-    template_durations.reserve(prompts.size());
+    std::vector<VLMPerfMetrics> frontend_metrics(prompts.size());
+    auto token_frontend = ensure_token_frontend();
     static ManualTimer timer("tokenize");
-    input_ids.reserve(prompts.size());
+    prepared_prompts.reserve(prompts.size());
     timer.start();
     for (size_t i = 0; i < prompts.size(); i++) {
-        const std::string& prompt = prompts.at(i);
-        ov::Tensor encoded_inputs;
-        if (sampling_params.at(i).apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
-            ChatHistory history({{{"role", "user"}, {"content", prompt}}});
-            constexpr bool add_generation_prompt = true;
-            const auto template_start = std::chrono::steady_clock::now();
-            auto templated_prompt = m_tokenizer.apply_chat_template(history, add_generation_prompt);
-            const auto encode_start = std::chrono::steady_clock::now();
-            encoded_inputs = m_tokenizer.encode(templated_prompt, ov::genai::add_special_tokens(false)).input_ids;
-            tokenization_durations.emplace_back(PerfMetrics::get_microsec(std::chrono::steady_clock::now() - encode_start));
-            template_durations.emplace_back(PerfMetrics::get_microsec(encode_start - template_start));
-        } else {
-            // in case when chat_template was not found in tokenizer_config.json or set
-            std::string input_str(prompt);
-            const auto encode_start = std::chrono::steady_clock::now();
-            encoded_inputs = m_tokenizer.encode(input_str, ov::genai::add_special_tokens(true)).input_ids;
-            tokenization_durations.emplace_back(PerfMetrics::get_microsec(std::chrono::steady_clock::now() - encode_start));
-            template_durations.emplace_back(std::nullopt);
-        }
-        input_ids.push_back(encoded_inputs);
+        prepared_prompts.push_back(
+            token_frontend->prepare_prompt(prompts[i], {}, {}, {}, {}, sampling_params.at(i), frontend_metrics[i]));
     }
     timer.end();
 
-    // TODO Consider moving to method and reuse
-    std::vector<EncodedGenerationResult> encoded = generate(input_ids, sampling_params, streamer);
-
-    std::vector<GenerationResult> decoded;
-    decoded.reserve(encoded.size());
-    for (size_t i = 0; i < encoded.size(); ++i) {
-        EncodedGenerationResult res = encoded[i];
-        auto& perf_metrics = res.perf_metrics;
-        auto& raw_counters = perf_metrics.raw_metrics;
-        raw_counters.tokenization_durations.emplace_back(tokenization_durations[i]);
-        if (template_durations[i].has_value()) {
-            raw_counters.chat_template_durations.emplace_back(*template_durations[i]);
-        }
-
-        std::vector<std::string> generated;
-        generated.reserve(res.m_generation_ids.size());
-        for (size_t idx = 0; idx < res.m_generation_ids.size(); ++idx) {
-            const auto decode_start = std::chrono::steady_clock::now();
-            generated.push_back(m_tokenizer.decode(res.m_generation_ids.at(idx)));
-            PerfMetrics::emplace_duration(raw_counters.detokenization_durations, decode_start);
-        }
-
-        // The same perf metrics for each sequence, only tokenization/detokenization will differ.
-        perf_metrics.raw_metrics.generate_durations.clear();
-        PerfMetrics::emplace_duration(perf_metrics.raw_metrics.generate_durations, start_time);
-        // Reevaluate taking into account tokenization/detokenization times.
-        perf_metrics.m_evaluated = false;
-        perf_metrics.evaluate_statistics(start_time);
-
-        decoded.push_back(GenerationResult{
-            res.m_request_id,
-            std::move(generated),
-            std::move(res.m_scores),
-            std::move(res.m_finish_reasons),
-            res.m_status,
-            perf_metrics,
-            res.extended_perf_metrics
-        });
-    }
-
-    return decoded;
+    return to_generation_results(decode_results(
+        generate_prepared(prepared_prompts, sampling_params, streamer),
+        std::move(frontend_metrics),
+        sampling_params,
+        start_time));
 }
 
 std::vector<GenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
@@ -181,95 +256,41 @@ std::vector<GenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPip
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         // TODO: remove this code and within model runner add check: if sequence group type is tokens,
         // but embedding model is available => compute embeddings first, then pass to LLM
-        std::vector<std::vector<ov::Tensor>> images(histories.size());
-        auto results_vlm = generate(histories, images, sampling_params, streamer);
-        std::vector<GenerationResult> results;
-        for (auto& vlm_result : results_vlm) {
-            GenerationResult result;
-            result.m_generation_ids = std::move(vlm_result.texts);
-            result.m_scores = std::move(vlm_result.scores);
-            result.m_finish_reasons = std::move(vlm_result.finish_reasons);
-            result.m_status = status_from_vlm_finish_reasons(result.m_finish_reasons);
-            result.perf_metrics = std::move(vlm_result.perf_metrics);
-            result.extended_perf_metrics = std::move(vlm_result.extended_perf_metrics);
-            results.push_back(result);
-        }
-        return results;
+        const std::vector<std::vector<ov::Tensor>> no_media(histories.size());
+        const std::vector<std::vector<VideoMetadata>> no_videos_metadata(histories.size());
+        return to_generation_results(generate_on_embeddings_path(histories,
+                                                                 no_media,
+                                                                 no_media,
+                                                                 no_videos_metadata,
+                                                                 no_media,
+                                                                 sampling_params,
+                                                                 streamer,
+                                                                 nullptr));
     }
 
     auto start_time = std::chrono::steady_clock::now();
 
-    std::vector<ov::Tensor> input_ids;
-    input_ids.reserve(histories.size());
+    std::vector<PreparedPrompt> prepared_prompts;
+    prepared_prompts.reserve(histories.size());
 
-    std::vector<MicroSeconds> tokenization_durations;
-    std::vector<MicroSeconds> template_durations;
-    tokenization_durations.reserve(histories.size());
-    template_durations.reserve(histories.size());
+    std::vector<VLMPerfMetrics> frontend_metrics(histories.size());
+    auto token_frontend = ensure_token_frontend();
 
     static ManualTimer timer("tokenize");
     timer.start();
 
     for (size_t i = 0; i < histories.size(); i++) {
-        OPENVINO_ASSERT(sampling_params[i].apply_chat_template, "Chat template must be applied when using ChatHistory in generate method.");
-        OPENVINO_ASSERT(!histories[i].empty(), "Chat history must not be empty when using ChatHistory in generate method.");
-
-        constexpr bool add_generation_prompt = true;
-
-        const auto template_start = std::chrono::steady_clock::now();
-        std::string templated_history = m_tokenizer.apply_chat_template(histories[i], add_generation_prompt);
-
-        const auto encode_start = std::chrono::steady_clock::now();
-        input_ids.push_back(
-            m_tokenizer.encode(templated_history, add_special_tokens(false)).input_ids
-        );
-        const auto encode_end = std::chrono::steady_clock::now();
-
-        tokenization_durations.emplace_back(PerfMetrics::get_microsec(encode_end - encode_start));
-        template_durations.emplace_back(PerfMetrics::get_microsec(encode_start - template_start));
+        prepared_prompts.push_back(
+            token_frontend->prepare_chat_history(histories[i], sampling_params[i], frontend_metrics[i]));
     }
 
     timer.end();
 
-    std::vector<EncodedGenerationResult> encoded_results = generate(input_ids, sampling_params, streamer);
-
-    std::vector<GenerationResult> decoded_results;
-    decoded_results.reserve(encoded_results.size());
-    for (size_t i = 0; i < encoded_results.size(); ++i) {
-        EncodedGenerationResult encoded_result = encoded_results[i];
-
-        auto& perf_metrics = encoded_result.perf_metrics;
-        auto& raw_counters = perf_metrics.raw_metrics;
-        raw_counters.tokenization_durations.emplace_back(tokenization_durations[i]);
-        raw_counters.chat_template_durations.emplace_back(template_durations[i]);
-
-        std::vector<std::string> decoded_outputs;
-        decoded_outputs.reserve(encoded_result.m_generation_ids.size());
-        for (size_t idx = 0; idx < encoded_result.m_generation_ids.size(); ++idx) {
-            const auto decode_start = std::chrono::steady_clock::now();
-            decoded_outputs.push_back(m_tokenizer.decode(encoded_result.m_generation_ids.at(idx)));
-            PerfMetrics::emplace_duration(raw_counters.detokenization_durations, decode_start);
-        }
-
-        // The same perf metrics for each sequence, only tokenization/detokenization will differ.
-        perf_metrics.raw_metrics.generate_durations.clear();
-        PerfMetrics::emplace_duration(perf_metrics.raw_metrics.generate_durations, start_time);
-        // Reevaluate taking into account tokenization/detokenization times.
-        perf_metrics.m_evaluated = false;
-        perf_metrics.evaluate_statistics(start_time);
-
-        decoded_results.push_back(GenerationResult{
-            encoded_result.m_request_id,
-            std::move(decoded_outputs),
-            std::move(encoded_result.m_scores),
-            std::move(encoded_result.m_finish_reasons),
-            encoded_result.m_status,
-            std::move(perf_metrics),
-            std::move(encoded_result.extended_perf_metrics)
-        });
-    }
-
-    return decoded_results;
+    return to_generation_results(decode_results(
+        generate_prepared(prepared_prompts, sampling_params, streamer),
+        std::move(frontend_metrics),
+        sampling_params,
+        start_time));
 }
 
 std::vector<VLMDecodedResults> ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
@@ -295,14 +316,35 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
 
 std::vector<VLMDecodedResults>
 ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
-             const std::vector<std::string>& prompts,
-             const std::vector<std::vector<ov::Tensor>>& images_vector,
-             const std::vector<std::vector<ov::Tensor>>& videos_vector,
-             const std::vector<std::vector<VideoMetadata>>& videos_metadata_vector,
-             const std::vector<std::vector<ov::Tensor>>& audios_vector,
-             const std::vector<GenerationConfig>& sampling_params,
-             const StreamerVariant& streamer,
-             std::shared_ptr<OmniStreamerBase> omni_streamer) {
+    const std::vector<std::string>& prompts,
+    const std::vector<std::vector<ov::Tensor>>& images_vector,
+    const std::vector<std::vector<ov::Tensor>>& videos_vector,
+    const std::vector<std::vector<VideoMetadata>>& videos_metadata_vector,
+    const std::vector<std::vector<ov::Tensor>>& audios_vector,
+    const std::vector<GenerationConfig>& sampling_params,
+    const StreamerVariant& streamer,
+    std::shared_ptr<OmniStreamerBase> omni_streamer
+) {
+    return to_vlm_decoded_results(generate_on_embeddings_path(prompts,
+                                                              images_vector,
+                                                              videos_vector,
+                                                              videos_metadata_vector,
+                                                              audios_vector,
+                                                              sampling_params,
+                                                              streamer,
+                                                              std::move(omni_streamer)));
+}
+
+std::vector<InternalGenerationResult>
+ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_on_embeddings_path(
+    const std::vector<std::string>& prompts,
+    const std::vector<std::vector<ov::Tensor>>& images_vector,
+    const std::vector<std::vector<ov::Tensor>>& videos_vector,
+    const std::vector<std::vector<VideoMetadata>>& videos_metadata_vector,
+    const std::vector<std::vector<ov::Tensor>>& audios_vector,
+    const std::vector<GenerationConfig>& sampling_params,
+    const StreamerVariant& streamer,
+    std::shared_ptr<OmniStreamerBase> omni_streamer) {
     PendingOmniStreamerGuard bridge_guard{omni_streamer};
     auto generate_start_time = std::chrono::steady_clock::now();
     OPENVINO_ASSERT(m_model_input_type == ModelInputType::EMBEDDINGS);
@@ -317,10 +359,8 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     OPENVINO_ASSERT(prompts.size() == audios_vector.size(),
         "Number of prompts should be equal to the number of audios vector.");
 
-    std::vector<ov::Tensor> input_embeds_list;
-    std::vector<std::pair<ov::Tensor, std::optional<int64_t>>> position_ids_list;
-    std::vector<ov::Tensor> original_prompt_ids_list;
-    std::vector<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs_list;
+    std::vector<PreparedPrompt> prepared_prompts;
+    prepared_prompts.reserve(prompts.size());
 
     std::vector<VLMPerfMetrics> vlm_perf_metrics(prompts.size());
     bool recalculate_merged_embeddings = images_vector.size() > 0 || videos_vector.size() > 0;
@@ -330,134 +370,36 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     m_inputs_embedder->set_vision_token_pruning_config(generation_config.pruning_ratio,
                                                        generation_config.relevance_weight);
     m_inputs_embedder->set_adapters(generation_config.adapters);
+    auto embeddings_frontend = ensure_embeddings_frontend();
     // Every request carries its full prompt, so the embedder keeps no tokens from earlier calls.
     m_inputs_embedder->get_cache_state().reset_state();
 
-    // Cache-state size is captured pre-embedding so the new prompt-ids slice can be sent
-    // downstream for speech when needed.
-    auto prepare_prompt_ids = [&](const std::string& prompt, const GenerationConfig& params) -> size_t {
-        if (params.is_prompt_lookup()) {
-            original_prompt_ids_list.push_back(m_inputs_embedder->encode_prompt(prompt));
-        }
-        return m_inputs_embedder->get_cache_state().get_state().size();
-    };
-
-    auto extract_audio_prompt_ids = [&](const GenerationConfig& /*params*/, size_t cache_size_before) {
-        const auto& cache_ids = m_inputs_embedder->get_cache_state().get_state();
-        const size_t new_tokens = cache_ids.size() - cache_size_before;
-        ov::Tensor prompt_ids_tensor(ov::element::i64, {1, new_tokens});
-        std::copy(cache_ids.begin() + cache_size_before, cache_ids.end(), prompt_ids_tensor.data<int64_t>());
-        original_prompt_ids_list.push_back(prompt_ids_tensor);
-    };
-
     for (size_t i = 0; i < prompts.size(); i++) {
-        const auto& prompt = prompts[i];
-        const auto start_get_inputs_embeds = std::chrono::steady_clock::now();
+        PromptPrepareConfig opts;
+        opts.need_text_only_embeds = needs_text_only_prompt_embeddings(sampling_params[i]);
+        opts.deep_copy_extra_inputs = true;
+        opts.recalculate_merged_embeddings = recalculate_merged_embeddings;
 
-        const auto vision_encoding_start = std::chrono::steady_clock::now();
-        auto images_to_encode = images_vector.size() > 0 ? images_vector[i] : std::vector<ov::Tensor>{};
-        const auto encoded_images = m_inputs_embedder->encode_images(images_to_encode);
-
-        auto videos_to_encode = videos_vector.size() > 0 ? videos_vector[i] : std::vector<ov::Tensor>{};
-        auto videos_metadata = videos_metadata_vector.size() > 0 ? videos_metadata_vector[i] : std::vector<ov::genai::VideoMetadata>{};
-        const auto encoded_videos = m_inputs_embedder->encode_videos(videos_to_encode, videos_metadata);
-        PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.vision_encoding_durations, vision_encoding_start);
-
-        vlm_utils::update_image_slice_counts(vlm_perf_metrics[i], encoded_images);
-
-        // Per-prompt local: each prompt in the batch gets its own encodings, so one prompt's
-        // audio cannot leak into the next.
-        std::vector<ov::genai::EncodedAudio> encoded_audios;
-        if (!audios_vector[i].empty()) {
-            const auto audio_encoding_start = std::chrono::steady_clock::now();
-            encoded_audios = m_inputs_embedder->encode_audios(audios_vector[i]);
-            PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.audio_encoding_durations, audio_encoding_start);
-        }
-
-        auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-            m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
-
-        m_inputs_embedder->set_prompt_formatting(
-            sampling_params[i].apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
-
-        size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[i]);
-
-        prepare_inputs_embedder(sampling_params[i]);
-        input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
-            unified_prompt,
-            encoded_images,
-            encoded_videos,
-            encoded_audios,
+        prepared_prompts.push_back(embeddings_frontend->prepare_prompt(
+            prompts[i],
+            images_vector[i],
+            videos_vector[i],
+            videos_metadata_vector[i],
+            audios_vector[i],
+            sampling_params[i],
             vlm_perf_metrics[i],
-            recalculate_merged_embeddings,
-            image_sequence,
-            video_sequence,
-            audio_sequence,
-            {}
-        ));
-
-        extract_audio_prompt_ids(sampling_params[i], cache_size_before);
-
-        position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[i].get_shape()[1], 0));
-
-        lm_extra_inputs_list.push_back(
-            prepare_lm_extra_inputs(deep_copy_tensors_map(m_inputs_embedder->get_lm_extra_inputs())));
-
-        PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
+            opts));
     }
-    std::vector<VLMDecodedResults> results;
     std::vector<EncodedGenerationResult> encoded_results;
     if (omni_streamer) {
-        encoded_results = generate_with_omni_streamer(input_embeds_list,
-                                                      sampling_params,
-                                                      streamer,
-                                                      std::exchange(omni_streamer, nullptr),
-                                                      position_ids_list,
-                                                      original_prompt_ids_list,
-                                                      lm_extra_inputs_list);
+        encoded_results = generate_prepared_with_omni_streamer(prepared_prompts,
+                                                               sampling_params,
+                                                               streamer,
+                                                               std::exchange(omni_streamer, nullptr));
     } else {
-        encoded_results = generate(input_embeds_list,
-                                   sampling_params,
-                                   streamer,
-                                   position_ids_list,
-                                   original_prompt_ids_list,
-                                   lm_extra_inputs_list);
+        encoded_results = generate_prepared(prepared_prompts, sampling_params, streamer);
     }
-    for (size_t i = 0; i < prompts.size(); i++) {
-        utils::assert_request_was_scheduled(encoded_results[i].m_status, encoded_results[i].m_request_id);
-        auto result = encoded_results[i];
-        VLMDecodedResults gen_result;
-        gen_result.perf_metrics = VLMPerfMetrics(result.perf_metrics);
-        gen_result.extended_perf_metrics = result.extended_perf_metrics;
-
-        gen_result.perf_metrics.vlm_raw_metrics = vlm_perf_metrics[i].vlm_raw_metrics;
-        gen_result.perf_metrics.raw_metrics.tokenization_durations = vlm_perf_metrics[i].raw_metrics.tokenization_durations;
-        gen_result.perf_metrics.raw_metrics.chat_template_durations = vlm_perf_metrics[i].raw_metrics.chat_template_durations;
-        gen_result.perf_metrics.raw_metrics.detokenization_durations = vlm_perf_metrics[i].raw_metrics.detokenization_durations;
-
-
-        auto decode_start_time = std::chrono::steady_clock::now();
-        for (size_t idx = 0; idx < result.m_generation_ids.size(); ++idx) {
-            gen_result.texts.push_back(m_tokenizer.decode(result.m_generation_ids.at(idx)));
-            gen_result.scores.push_back(result.m_scores.at(idx));
-        }
-        gen_result.finish_reasons = result.m_finish_reasons;
-        PerfMetrics::emplace_duration(gen_result.perf_metrics.raw_metrics.detokenization_durations, decode_start_time);
-
-        gen_result.perf_metrics.m_evaluated = false;
-        gen_result.perf_metrics.evaluate_statistics(generate_start_time);
-
-        // Propagate hidden states for speech generation (Qwen3-Omni). The outer vectors are always
-        // sized to num_return_sequences and full_token_ids is filled unconditionally, so gate on the
-        // request flag rather than emptiness to keep text-only results free of speech-only payload.
-        if (sampling_params[i].return_omni_outputs) {
-            gen_result.intermediate_hidden_states = std::move(result.m_intermediate_hidden_states);
-            gen_result.full_token_ids = std::move(result.m_full_token_ids);
-        }
-
-        results.emplace_back(gen_result);
-    }
-    return results;
+    return decode_results(std::move(encoded_results), std::move(vlm_perf_metrics), sampling_params, generate_start_time);
 }
 
 std::vector<VLMDecodedResults>
@@ -521,6 +463,68 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
                     streamer);
 }
 
+std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_from_token_ids(
+    const std::vector<ov::Tensor>& input_ids,
+    const std::vector<GenerationConfig>& sampling_params,
+    const StreamerVariant& streamer) {
+    const auto generate_start_time = std::chrono::steady_clock::now();
+    OPENVINO_ASSERT(m_model_input_type == ModelInputType::EMBEDDINGS);
+    OPENVINO_ASSERT(input_ids.size() == sampling_params.size(),
+                    "Number of prompts should be equal to the number of generation configs.");
+
+    std::vector<PreparedPrompt> prepared_prompts;
+    prepared_prompts.reserve(input_ids.size());
+    {
+        std::lock_guard<std::mutex> lock(m_embeddings_mutex);
+        auto embeddings_frontend = ensure_embeddings_frontend();
+        if (!sampling_params.empty()) {
+            m_inputs_embedder->set_adapters(sampling_params[0].adapters);
+        }
+        for (size_t i = 0; i < input_ids.size(); ++i) {
+            VLMPerfMetrics unused_vlm_metrics;
+            PromptPrepareConfig opts;
+            opts.capture_prompt_ids = true;
+            opts.need_text_only_embeds = needs_text_only_prompt_embeddings(sampling_params[i]);
+            opts.deep_copy_extra_inputs = true;
+            prepared_prompts.push_back(
+                embeddings_frontend->prepare_token_ids(input_ids[i], sampling_params[i], unused_vlm_metrics, opts));
+        }
+    }
+
+    std::vector<EncodedGenerationResult> encoded_results =
+        generate_prepared(prepared_prompts, sampling_params, streamer);
+    for (size_t i = 0; i < encoded_results.size(); ++i) {
+        encoded_results[i].perf_metrics.raw_metrics.generate_durations.clear();
+        PerfMetrics::emplace_duration(encoded_results[i].perf_metrics.raw_metrics.generate_durations,
+                                      generate_start_time);
+        encoded_results[i].perf_metrics.m_evaluated = false;
+        encoded_results[i].perf_metrics.evaluate_statistics(generate_start_time);
+    }
+    return encoded_results;
+}
+
+GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_request_from_token_ids(
+    uint64_t request_id,
+    const ov::Tensor& input_ids,
+    GenerationConfig sampling_params) {
+    OPENVINO_ASSERT(m_model_input_type == ModelInputType::EMBEDDINGS, "Model doesn't support embeddings.");
+    ov::genai::VLMPerfMetrics metrics;
+    GenerationHandle handle;
+    {
+        std::lock_guard<std::mutex> lock(m_embeddings_mutex);
+        auto embeddings_frontend = ensure_embeddings_frontend();
+        PromptPrepareConfig opts;
+        opts.capture_prompt_ids = true;
+        opts.need_text_only_embeds = needs_text_only_prompt_embeddings(sampling_params);
+        opts.deep_copy_extra_inputs = false;
+        PreparedPrompt prepared =
+            embeddings_frontend->prepare_token_ids(input_ids, sampling_params, metrics, opts);
+        handle = add_prepared_request(request_id, prepared, sampling_params);
+        handle->m_generation_stream->set_vlm_perf_metrics(std::move(metrics));
+    }
+    return handle;
+}
+
 namespace {
 
 constexpr char OMNI_STREAMER_UNSUPPORTED_BACKEND[] =
@@ -528,6 +532,31 @@ constexpr char OMNI_STREAMER_UNSUPPORTED_BACKEND[] =
     "backend; disable speculative decoding, prompt lookup, Eagle3, DFlash and MTP";
 
 }  // namespace
+
+std::vector<EncodedGenerationResult>
+ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_prepared_with_omni_streamer(
+    const std::vector<PreparedPrompt>& prompts,
+    const std::vector<GenerationConfig>& sampling_params,
+    const StreamerVariant& streamer,
+    std::shared_ptr<OmniStreamerBase> omni_streamer) {
+    PendingOmniStreamerGuard bridge_guard{omni_streamer};
+    OPENVINO_ASSERT(!omni_streamer, OMNI_STREAMER_UNSUPPORTED_BACKEND);
+    return generate_prepared(prompts, sampling_params, streamer);
+}
+
+std::vector<EncodedGenerationResult>
+ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
+    const std::vector<ov::Tensor>& input_ids,
+    const std::vector<GenerationConfig>& sampling_params,
+    const StreamerVariant& streamer,
+    const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
+    const std::optional<std::vector<ov::Tensor>>& prompt_ids,
+    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
+    return generate_prepared(
+        pack_prepared_prompts(input_ids, position_ids, prompt_ids, lm_extra_inputs_list),
+        sampling_params,
+        streamer);
+}
 
 std::vector<EncodedGenerationResult>
 ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_with_omni_streamer(
@@ -539,13 +568,36 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_with_omni_stre
     const std::optional<std::vector<ov::Tensor>>& prompt_ids,
     const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list
 ) {
-    PendingOmniStreamerGuard bridge_guard{omni_streamer};
-    OPENVINO_ASSERT(!omni_streamer, OMNI_STREAMER_UNSUPPORTED_BACKEND);
-    return generate(input_ids, sampling_params, streamer, position_ids, prompt_ids, lm_extra_inputs_list);
+    return generate_prepared_with_omni_streamer(
+        pack_prepared_prompts(input_ids, position_ids, prompt_ids, lm_extra_inputs_list),
+        sampling_params,
+        streamer,
+        std::move(omni_streamer));
 }
 
 std::vector<VLMDecodedResults>
 ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
+    const std::vector<ChatHistory>& histories,
+    const std::vector<std::vector<ov::Tensor>>& images_vector,
+    const std::vector<std::vector<ov::Tensor>>& videos_vector,
+    const std::vector<std::vector<VideoMetadata>>& videos_metadata_vector,
+    const std::vector<std::vector<ov::Tensor>>& audios_vector,
+    const std::vector<GenerationConfig>& sampling_params,
+    const StreamerVariant& streamer,
+    std::shared_ptr<OmniStreamerBase> omni_streamer
+) {
+    return to_vlm_decoded_results(generate_on_embeddings_path(histories,
+                                                              images_vector,
+                                                              videos_vector,
+                                                              videos_metadata_vector,
+                                                              audios_vector,
+                                                              sampling_params,
+                                                              streamer,
+                                                              std::move(omni_streamer)));
+}
+
+std::vector<InternalGenerationResult>
+ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate_on_embeddings_path(
     const std::vector<ChatHistory>& histories,
     const std::vector<std::vector<ov::Tensor>>& images_vector,
     const std::vector<std::vector<ov::Tensor>>& videos_vector,
@@ -569,24 +621,15 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     OPENVINO_ASSERT(histories.size() == audios_vector.size(),
         "Number of chat histories should be equal to the number of audios vector.");
 
-    std::vector<ov::Tensor> input_embeds_list;
-    std::vector<std::pair<ov::Tensor, std::optional<int64_t>>> position_ids_list;
-    std::vector<ov::Tensor> original_prompt_ids_list;
-    std::vector<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs_list;
+    std::vector<PreparedPrompt> prepared_prompts;
+    prepared_prompts.reserve(histories.size());
 
     std::vector<VLMPerfMetrics> vlm_perf_metrics(histories.size());
     bool recalculate_merged_embeddings = images_vector.size() > 0 || videos_vector.size() > 0;
-    // Omni speech needs the exact prompt-token slice the Thinker consumed, but collecting it must
-    // not force ChatHistory through the string path (which would misplace multimodal tokens).
-    const bool capture_prompt_ids = omni_streamer ||
-                                    std::any_of(sampling_params.begin(), sampling_params.end(),
-                                                [](const GenerationConfig& params) {
-                                                    return params.return_omni_outputs ||
-                                                           params.is_assisting_generation();
-                                                });
 
     std::vector<VLMChatContext> chat_contexts;
     chat_contexts.reserve(histories.size());
+    auto embeddings_frontend = ensure_embeddings_frontend();
     // Every request carries its full history, so the embedder keeps no tokens from earlier calls.
     m_inputs_embedder->get_cache_state().reset_state();
 
@@ -629,107 +672,57 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
         );
         PerfMetrics::emplace_duration(vlm_perf_metrics[i].raw_metrics.chat_template_durations, template_start);
 
-        m_inputs_embedder->set_prompt_formatting(PromptFormatting::AlreadyTemplated);
+        // Keep prompt IDs even for target-only turns: penalties and speculative prefix caches
+        // consume them independently of echo and the number of draft tokens.
+        PromptPrepareConfig opts;
+        opts.need_text_only_embeds = needs_text_only_prompt_embeddings(generation_config);
+        opts.strict_prompt_id_length = generation_config.echo;
+        opts.deep_copy_extra_inputs = true;
+        opts.recalculate_merged_embeddings = recalculate_merged_embeddings;
 
-        // Snapshot the embedder's token cache so the newly added prompt slice can be recovered
-        // after tokenization (used by the Omni Talker via original_prompt_ids_list).
-        const size_t cache_size_before =
-            capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
-
-        prepare_inputs_embedder(sampling_params[i]);
-        input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
+        prepared_prompts.push_back(embeddings_frontend->prepare_templated_chat(
             templated_history,
             processed_chat_data.encoded_images,
             processed_chat_data.encoded_videos,
             processed_chat_data.encoded_audios,
-            vlm_perf_metrics[i],
-            recalculate_merged_embeddings,
             processed_chat_data.image_sequence,
             processed_chat_data.video_sequence,
             processed_chat_data.audio_sequence,
-            processed_chat_data.vision_counts
-        ));
-
-        if (capture_prompt_ids) {
-            const auto& cache_ids = m_inputs_embedder->get_cache_state().get_state();
-            OPENVINO_ASSERT(cache_ids.size() >= cache_size_before,
-                            "Inputs embedder token cache unexpectedly shrank while processing ChatHistory");
-            const size_t new_tokens = cache_ids.size() - cache_size_before;
-            ov::Tensor prompt_ids_tensor(ov::element::i64, {1, new_tokens});
-            std::copy(cache_ids.begin() + cache_size_before, cache_ids.end(), prompt_ids_tensor.data<int64_t>());
-            original_prompt_ids_list.push_back(std::move(prompt_ids_tensor));
-        }
-
-        position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[i].get_shape()[1], 0));
-
-        lm_extra_inputs_list.push_back(
-            prepare_lm_extra_inputs(deep_copy_tensors_map(m_inputs_embedder->get_lm_extra_inputs())));
+            processed_chat_data.vision_counts,
+            vlm_perf_metrics[i],
+            opts));
 
         PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
     }
 
     std::vector<EncodedGenerationResult> encoded_results;
     if (omni_streamer) {
-        encoded_results = generate_with_omni_streamer(input_embeds_list,
-                                                      sampling_params,
-                                                      streamer,
-                                                      std::exchange(omni_streamer, nullptr),
-                                                      position_ids_list,
-                                                      original_prompt_ids_list,
-                                                      lm_extra_inputs_list);
+        encoded_results = generate_prepared_with_omni_streamer(prepared_prompts,
+                                                               sampling_params,
+                                                               streamer,
+                                                               std::exchange(omni_streamer, nullptr));
     } else {
-        encoded_results = generate(input_embeds_list,
-                                   sampling_params,
-                                   streamer,
-                                   position_ids_list,
-                                   original_prompt_ids_list,
-                                   lm_extra_inputs_list);
+        encoded_results = generate_prepared(prepared_prompts, sampling_params, streamer);
     }
-    std::vector<VLMDecodedResults> results;
-    results.reserve(encoded_results.size());
+    auto internal = decode_results(std::move(encoded_results),
+                                   std::move(vlm_perf_metrics),
+                                   sampling_params,
+                                   generate_start_time);
 
-    for (size_t i = 0; i < encoded_results.size(); ++i) {
-        utils::assert_request_was_scheduled(encoded_results.at(i).m_status, encoded_results.at(i).m_request_id);
-        auto result = encoded_results.at(i);
-        VLMDecodedResults gen_result;
-        gen_result.perf_metrics = VLMPerfMetrics(result.perf_metrics);
-        gen_result.extended_perf_metrics = result.extended_perf_metrics;
+    for (size_t i = 0; i < internal.size(); ++i) {
+        const bool dropped_or_cancelled = internal[i].status == ov::genai::GenerationStatus::CANCEL ||
+                                          internal[i].status == ov::genai::GenerationStatus::IGNORED;
+        const std::string assistant_reply = internal[i].texts.empty() ? std::string{} : internal[i].texts[0];
+        m_inputs_embedder->update_chat_history(
+            assistant_reply,
+            dropped_or_cancelled ? ov::genai::GenerationStatus::CANCEL : internal[i].status);
 
-        gen_result.perf_metrics.vlm_raw_metrics = vlm_perf_metrics[i].vlm_raw_metrics;
-        gen_result.perf_metrics.raw_metrics.tokenization_durations = vlm_perf_metrics[i].raw_metrics.tokenization_durations;
-        gen_result.perf_metrics.raw_metrics.chat_template_durations = vlm_perf_metrics[i].raw_metrics.chat_template_durations;
-        gen_result.perf_metrics.raw_metrics.detokenization_durations = vlm_perf_metrics[i].raw_metrics.detokenization_durations;
-
-
-        auto decode_start_time = std::chrono::steady_clock::now();
-        for (size_t idx = 0; idx < result.m_generation_ids.size(); ++idx) {
-            gen_result.texts.push_back(m_tokenizer.decode(result.m_generation_ids.at(idx)));
-            gen_result.scores.push_back(result.m_scores.at(idx));
-        }
-        gen_result.finish_reasons = result.m_finish_reasons;
-        PerfMetrics::emplace_duration(gen_result.perf_metrics.raw_metrics.detokenization_durations, decode_start_time);
-
-        gen_result.perf_metrics.m_evaluated = false;
-        gen_result.perf_metrics.evaluate_statistics(generate_start_time);
-
-        // Propagate hidden states for speech generation (Qwen3-Omni). The outer vectors are always
-        // sized to num_return_sequences and full_token_ids is filled unconditionally, so gate on the
-        // request flag rather than emptiness to keep text-only results free of speech-only payload.
-        if (sampling_params[i].return_omni_outputs) {
-            gen_result.intermediate_hidden_states = std::move(result.m_intermediate_hidden_states);
-            gen_result.full_token_ids = std::move(result.m_full_token_ids);
-        }
-
-        results.emplace_back(gen_result);
-
-        m_inputs_embedder->update_chat_history(results[i].texts[0], encoded_results[i].m_status);
-
-        if (encoded_results[i].m_status == ov::genai::GenerationStatus::CANCEL) {
+        if (dropped_or_cancelled) {
             chat_contexts[i].rollback();
         }
     }
 
-    return results;
+    return internal;
 }
 
 GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_request(
@@ -774,66 +767,20 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
 ) {
     OPENVINO_ASSERT(m_model_input_type == ModelInputType::EMBEDDINGS, "Model doesn't support embeddings.");
     ov::genai::VLMPerfMetrics metrics;
-    ov::Tensor inputs;
-    std::optional<ov::Tensor> prompt_ids;
     GenerationHandle handle;
     {
         std::lock_guard<std::mutex> lock(m_embeddings_mutex);
-        const auto start_get_inputs_embeds = std::chrono::steady_clock::now();
-        m_inputs_embedder->set_prompt_formatting(
-            sampling_params.apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
-        
-        const auto vision_encoding_start = std::chrono::steady_clock::now();
-        const auto encoded_images = m_inputs_embedder->encode_images(images);
-        const auto encoded_videos = m_inputs_embedder->encode_videos(videos, videos_metadata);
-        PerfMetrics::emplace_duration(metrics.vlm_raw_metrics.vision_encoding_durations, vision_encoding_start);
+        auto embeddings_frontend = ensure_embeddings_frontend();
+        PromptPrepareConfig opts;
+        opts.strict_prompt_id_length =
+            sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation() || sampling_params.echo;
+        opts.need_text_only_embeds = needs_text_only_prompt_embeddings(sampling_params);
+        opts.deep_copy_extra_inputs = false;
+        opts.recalculate_merged_embeddings = true;
 
-        vlm_utils::update_image_slice_counts(metrics, encoded_images);
-
-        const auto audio_encoding_start = std::chrono::steady_clock::now();
-        const auto encoded_audios = m_inputs_embedder->encode_audios(audios);
-        if (!audios.empty()) {
-            PerfMetrics::emplace_duration(metrics.vlm_raw_metrics.audio_encoding_durations, audio_encoding_start);
-        }
-
-        const auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-            m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
-        const bool capture_prompt_ids = sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation();
-        const size_t cache_size_before =
-            capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
-
-        prepare_inputs_embedder(sampling_params);
-        inputs = m_inputs_embedder->get_inputs_embeds(
-            unified_prompt,
-            encoded_images,
-            encoded_videos,
-            encoded_audios,
-            metrics,
-            true,
-            image_sequence,
-            video_sequence,
-            audio_sequence,
-            {}
-        );
-
-        if (capture_prompt_ids) {
-            const auto& cache_ids = m_inputs_embedder->get_cache_state().get_state();
-            OPENVINO_ASSERT(cache_ids.size() >= cache_size_before,
-                            "VLM prompt preparation cannot shrink token history");
-            const size_t prompt_length = cache_ids.size() - cache_size_before;
-            OPENVINO_ASSERT(prompt_length == inputs.get_shape()[1],
-                            "VLM prompt preparation requires one token ID per embedding");
-            prompt_ids.emplace(ov::element::i64, ov::Shape{1, prompt_length});
-            std::copy(cache_ids.begin() + cache_size_before, cache_ids.end(), prompt_ids->data<int64_t>());
-        }
-        PerfMetrics::emplace_duration(metrics.vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
-        handle = add_request(
-            request_id,
-            inputs,
-            sampling_params,
-            prompt_ids,
-            prepare_lm_extra_inputs(m_inputs_embedder->get_lm_extra_inputs())
-        );
+        PreparedPrompt prepared = embeddings_frontend->prepare_prompt(
+            prompt, images, videos, videos_metadata, audios, sampling_params, metrics, opts);
+        handle = add_prepared_request(request_id, prepared, sampling_params);
         handle->m_generation_stream->set_vlm_perf_metrics(std::move(metrics));
     }
     return handle;

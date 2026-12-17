@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "openvino/genai/continuous_batching_pipeline.hpp"
+#include "continuous_batching/input_frontend.hpp"
 #include "visual_language/inputs_embedder.hpp"
 #include "visual_language/embeddings_registry.hpp"
 
@@ -17,9 +18,17 @@
 
 namespace ov::genai {
 
-enum class ModelInputType {
-    TOKENS,
-    EMBEDDINGS
+/// Unified internal result for one request before converting to GenerationResult or VLMDecodedResults.
+struct InternalGenerationResult {
+    uint64_t request_id = 0;
+    std::vector<std::string> texts;
+    std::vector<float> scores;
+    std::vector<GenerationFinishReason> finish_reasons;
+    GenerationStatus status = GenerationStatus::RUNNING;
+    VLMPerfMetrics perf_metrics;
+    std::shared_ptr<ExtendedPerfMetrics> extended_perf_metrics;
+    std::vector<std::vector<ov::Tensor>> intermediate_hidden_states;
+    std::vector<std::vector<int64_t>> full_token_ids;
 };
 
 /// @brief Abandon a thinker -> talker bridge still owned by the current generate() scope. Once
@@ -70,9 +79,11 @@ protected:
     float m_load_time_ms = 0.0f;
     // to access m_load_time_ms
     friend class ContinuousBatchingPipeline;
+    friend class ContinuousBatchingStrategyFactory;
 
     ModelInputType m_model_input_type = ModelInputType::TOKENS;
     std::shared_ptr<InputsEmbedder> m_inputs_embedder;
+    mutable std::shared_ptr<IInputFrontend> m_frontend;
     std::mutex m_embeddings_mutex;
 
     std::shared_ptr<EmbeddingsRegistry> m_embeddings_registry;
@@ -80,9 +91,15 @@ protected:
     void stream_tokens(const std::shared_ptr<ThreadedStreamerWrapper>& streamer_ptr, const GenerationHandle& handle);
 
 protected:
-    virtual void prepare_inputs_embedder(const GenerationConfig& sampling_params) const;
-    virtual std::unordered_map<std::string, ov::Tensor> prepare_lm_extra_inputs(
-        std::unordered_map<std::string, ov::Tensor> lm_extra_inputs) const;
+    const std::shared_ptr<IInputFrontend>& ensure_frontend() const;
+    std::shared_ptr<TokenInputFrontend> ensure_token_frontend() const;
+    std::shared_ptr<EmbeddingsInputFrontend> ensure_embeddings_frontend() const;
+    virtual bool needs_text_only_prompt_embeddings(const GenerationConfig& sampling_params) const;
+    static std::vector<PreparedPrompt> pack_prepared_prompts(
+        const std::vector<ov::Tensor>& input_ids,
+        const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
+        const std::optional<std::vector<ov::Tensor>>& prompt_ids,
+        const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list);
 public:
     GenerationConfig get_config() const;
     void set_config(const GenerationConfig& config);
@@ -94,6 +111,13 @@ public:
      * Wrapper pipelines forward the call to the pipeline actually holding the adapters.
      */
     virtual std::optional<AdapterConfig> get_pipeline_adapters() const;
+
+    /**
+     * Adds a self-contained `PreparedPrompt` to the awaiting queue without mutating shared embedder state.
+     */
+    virtual GenerationHandle add_prepared_request(uint64_t request_id,
+                                                  const PreparedPrompt& prompt,
+                                                  const GenerationConfig& sampling_params);
 
     /**
      * Adds requests to awaiting queue using encoded inputs.
@@ -169,6 +193,21 @@ public:
     virtual void step() = 0;
 
     /**
+     * Performs monolithic generation based on self-contained prepared prompts.
+     */
+    virtual std::vector<EncodedGenerationResult>
+    generate_prepared(const std::vector<PreparedPrompt>& prompts,
+                      const std::vector<GenerationConfig>& sampling_params,
+                      const StreamerVariant& streamer) = 0;
+
+    /// @brief Low-level generation on prepared prompts with a thinker -> talker bridge.
+    virtual std::vector<EncodedGenerationResult> generate_prepared_with_omni_streamer(
+        const std::vector<PreparedPrompt>& prompts,
+        const std::vector<GenerationConfig>& sampling_params,
+        const StreamerVariant& streamer,
+        std::shared_ptr<OmniStreamerBase> omni_streamer);
+
+    /**
      * Performs monolithic generation based on encoded prompts
      */
     virtual std::vector<EncodedGenerationResult>
@@ -177,7 +216,7 @@ public:
              const StreamerVariant& streamer,
              const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids = std::nullopt,
              const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
-             const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) = 0;
+             const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt);
 
     /// @brief Low-level generation with a thinker -> talker bridge. Backends that do not support
     ///        bridge streaming reject it; the plain continuous batching implementation overrides it.
@@ -278,6 +317,42 @@ public:
         const StreamerVariant& streamer,
         std::shared_ptr<OmniStreamerBase> omni_streamer = nullptr
     );
+
+    std::vector<InternalGenerationResult> decode_results(
+        std::vector<EncodedGenerationResult>&& encoded_results,
+        std::vector<VLMPerfMetrics>&& frontend_metrics,
+        const std::vector<GenerationConfig>& sampling_params,
+        std::chrono::steady_clock::time_point generate_start_time);
+
+    /// The generate() overloads for a model that takes embeddings convert what these two return.
+    std::vector<InternalGenerationResult> generate_on_embeddings_path(
+        const std::vector<std::string>& prompts,
+        const std::vector<std::vector<ov::Tensor>>& images,
+        const std::vector<std::vector<ov::Tensor>>& videos,
+        const std::vector<std::vector<VideoMetadata>>& videos_metadata,
+        const std::vector<std::vector<ov::Tensor>>& audios,
+        const std::vector<GenerationConfig>& sampling_params,
+        const StreamerVariant& streamer,
+        std::shared_ptr<OmniStreamerBase> omni_streamer);
+
+    /// Token ID prompts for a model that takes embeddings: they are embedded as the text prompts they encode are.
+    std::vector<EncodedGenerationResult> generate_from_token_ids(const std::vector<ov::Tensor>& input_ids,
+                                                                 const std::vector<GenerationConfig>& sampling_params,
+                                                                 const StreamerVariant& streamer);
+
+    GenerationHandle add_request_from_token_ids(uint64_t request_id,
+                                                const ov::Tensor& input_ids,
+                                                GenerationConfig sampling_params);
+
+    std::vector<InternalGenerationResult> generate_on_embeddings_path(
+        const std::vector<ChatHistory>& histories,
+        const std::vector<std::vector<ov::Tensor>>& images,
+        const std::vector<std::vector<ov::Tensor>>& videos,
+        const std::vector<std::vector<VideoMetadata>>& videos_metadata,
+        const std::vector<std::vector<ov::Tensor>>& audios,
+        const std::vector<GenerationConfig>& sampling_params,
+        const StreamerVariant& streamer,
+        std::shared_ptr<OmniStreamerBase> omni_streamer);
 
     ~IContinuousBatchingPipeline();
 };

@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include "continuous_batching/strategy_factory.hpp"
 #include "llm/pipeline_base.hpp"
+#include "model_resolver.hpp"
 #include "utils.hpp"
 
 #include "openvino/genai/continuous_batching_pipeline.hpp"
@@ -28,7 +30,18 @@ public:
         OptionalGenerationConfig generation_config
         ): LLMPipelineImplBase{dont_construct(), GenerationConfig{}},
         m_impl{std::make_unique<ContinuousBatchingPipeline>(std::filesystem::path{}, SchedulerConfig{}, std::string{})} { }
-        
+
+    ContinuousBatchingAdapter(
+        ResolvedModel& resolved,
+        const SchedulerConfig& scheduler_config
+    ): LLMPipelineImplBase{resolved.tokenizer, GenerationConfig()} {
+        set_attention_backend(PA_BACKEND);
+        resolved.genai_properties.sampler_num_threads = resolved.genai_properties.sampler_num_threads.value_or(1);
+        m_impl = ContinuousBatchingStrategyFactory::build_pipeline(
+            resolved, scheduler_config, InputsEmbedder::ModalityFlags{});
+        m_generation_config = m_impl->get_config();
+    }
+
     ContinuousBatchingAdapter(
         const std::filesystem::path& models_path,
         const Tokenizer& tokenizer,
@@ -37,11 +50,12 @@ public:
         const ov::AnyMap& plugin_config
         ): LLMPipelineImplBase{tokenizer, GenerationConfig()} {
         set_attention_backend(PA_BACKEND);
-        auto mutable_plugin_config = plugin_config;
-        mutable_plugin_config["sampler_num_threads"] = 1;
-        m_impl = std::make_unique<ContinuousBatchingPipeline>(models_path, tokenizer, scheduler_config, device, mutable_plugin_config);
+        auto resolved = ModelResolver::resolve_directory(models_path, device, plugin_config, tokenizer);
+        resolved.genai_properties.sampler_num_threads = resolved.genai_properties.sampler_num_threads.value_or(1);
+        m_impl = ContinuousBatchingStrategyFactory::build_pipeline(
+            resolved, scheduler_config, InputsEmbedder::ModalityFlags{});
         m_generation_config = m_impl->get_config();
-        }
+    }
 
     ContinuousBatchingAdapter(
         const std::shared_ptr<ov::Model>& model,
@@ -53,9 +67,17 @@ public:
         const std::filesystem::path& model_config_dir = {}
         ): LLMPipelineImplBase{tokenizer, GenerationConfig()} {
         set_attention_backend(PA_BACKEND);
-        auto mutable_plugin_config = plugin_config;
-        mutable_plugin_config["sampler_num_threads"] = 1;
-        m_impl.reset(new ContinuousBatchingPipeline(model, tokenizer, scheduler_config, device, mutable_plugin_config, generation_config, model_config_dir));
+        auto resolved = ModelResolver::resolve_model_with_directory(model,
+                                                                    model_config_dir,
+                                                                    device,
+                                                                    plugin_config,
+                                                                    tokenizer,
+                                                                    std::nullopt,
+                                                                    generation_config,
+                                                                    /*validate_vlm_roles=*/false);
+        resolved.genai_properties.sampler_num_threads = resolved.genai_properties.sampler_num_threads.value_or(1);
+        m_impl = ContinuousBatchingStrategyFactory::build_pipeline(
+            resolved, scheduler_config, InputsEmbedder::ModalityFlags{});
         m_generation_config = m_impl->get_config();
     }
 
@@ -69,9 +91,12 @@ public:
         const ov::genai::GenerationConfig& generation_config
     ): LLMPipelineImplBase{tokenizer, GenerationConfig()} {
         set_attention_backend(PA_BACKEND);
-        auto mutable_plugin_config = plugin_config;
-        mutable_plugin_config["sampler_num_threads"] = 1;
-        m_impl = std::make_unique<ContinuousBatchingPipeline>(model_str, weights_tensor, tokenizer, scheduler_config, device, mutable_plugin_config, generation_config);
+        auto resolved = ModelResolver::resolve_model_str(
+            model_str, weights_tensor, tokenizer, device, plugin_config, generation_config);
+        resolved.genai_properties.sampler_num_threads = resolved.genai_properties.sampler_num_threads.value_or(1);
+        m_impl = ContinuousBatchingStrategyFactory::build_pipeline(
+            resolved, scheduler_config, InputsEmbedder::ModalityFlags{});
+        m_generation_config = m_impl->get_config();
     }
 
     ContinuousBatchingAdapter(
@@ -81,9 +106,10 @@ public:
         const ov::AnyMap& plugin_config
     ): LLMPipelineImplBase{Tokenizer(models_path, plugin_config), GenerationConfig()} {
         set_attention_backend(PA_BACKEND);
-        auto mutable_plugin_config = plugin_config;
-        mutable_plugin_config["sampler_num_threads"] = 1;
-        m_impl = std::make_unique<ContinuousBatchingPipeline>(models_path, m_tokenizer, scheduler_config, device, mutable_plugin_config);
+        auto resolved = ModelResolver::resolve_directory(models_path, device, plugin_config, m_tokenizer);
+        resolved.genai_properties.sampler_num_threads = resolved.genai_properties.sampler_num_threads.value_or(1);
+        m_impl = ContinuousBatchingStrategyFactory::build_pipeline(
+            resolved, scheduler_config, InputsEmbedder::ModalityFlags{});
         m_generation_config = m_impl->get_config();
     }
 
@@ -224,34 +250,69 @@ public:
         // Get the current timestamp in order to evaluate total generate duration.
         auto start_time =  std::chrono::steady_clock::now();
 
+        auto ensure_contiguous = [](const ov::Tensor& tensor) {
+            if (tensor.is_continuous()) {
+                return tensor;
+            }
+            ov::Tensor packed(tensor.get_element_type(), tensor.get_shape());
+            tensor.copy_to(packed);
+            return packed;
+        };
+
         std::vector<ov::Tensor> input_ids = std::visit(overloaded{
-            [](const ov::Tensor& inp) {
-                size_t batch_size = inp.get_shape().at(0);
-                if (1 == batch_size) {
-                    return std::vector{inp};
+            [&ensure_contiguous](const ov::Tensor& inp) {
+                const auto& shape = inp.get_shape();
+                if (shape.size() == 3 && shape[0] == 1 && inp.get_element_type() == ov::element::f32) {
+                    return std::vector{ensure_contiguous(inp)};
                 }
+                if (shape.size() == 1 || (shape.size() == 2 && shape[0] == 1)) {
+                    return std::vector{InputsEmbedder::normalize_token_ids(inp)};
+                }
+                OPENVINO_ASSERT(shape.size() == 2,
+                                "Token ID input tensor must be 1D [seq_len] or 2D [batch, seq_len], got ",
+                                shape);
+                const auto elem_type = inp.get_element_type();
+                OPENVINO_ASSERT(elem_type == ov::element::i64 || elem_type == ov::element::i32,
+                                "Token ID input tensor must have element type i64 or i32, got ",
+                                elem_type);
+                const size_t batch_size = shape[0];
+                const size_t max_len = shape[1];
+                OPENVINO_ASSERT(batch_size > 0 && max_len > 0, "Prompt length cannot be 0");
+
+                const ov::Tensor packed = ensure_contiguous(inp);
                 std::vector<ov::Tensor> input_ids;
                 input_ids.reserve(batch_size);
-                size_t max_len = inp.get_shape().at(1);
-                const int64_t* const source = inp.data<const int64_t>();
-                for (size_t batch_id = 0; batch_id < batch_size; ++batch_id) {
-                    input_ids.emplace_back(ov::element::i64, ov::Shape(1, max_len));
-                    int64_t* destination = input_ids.back().data<int64_t>();
-                    std::copy_n(source + batch_id * max_len, max_len, destination);
+                if (elem_type == ov::element::i64) {
+                    const int64_t* const source = packed.data<const int64_t>();
+                    for (size_t batch_id = 0; batch_id < batch_size; ++batch_id) {
+                        input_ids.emplace_back(ov::element::i64, ov::Shape{1, max_len});
+                        std::copy_n(source + batch_id * max_len, max_len, input_ids.back().data<int64_t>());
+                    }
+                } else {
+                    const int32_t* const source = packed.data<const int32_t>();
+                    for (size_t batch_id = 0; batch_id < batch_size; ++batch_id) {
+                        input_ids.emplace_back(ov::element::i64, ov::Shape{1, max_len});
+                        int64_t* destination = input_ids.back().data<int64_t>();
+                        for (size_t idx = 0; idx < max_len; ++idx) {
+                            destination[idx] = static_cast<int64_t>(source[batch_id * max_len + idx]);
+                        }
+                    }
                 }
                 return input_ids;
             },
-            [](const TokenizedInputs& inp) {
-                size_t batch_size = inp.input_ids.get_shape().at(0);
+            [&ensure_contiguous](const TokenizedInputs& inp) {
+                const ov::Tensor packed_ids = ensure_contiguous(inp.input_ids);
+                const ov::Tensor packed_mask = ensure_contiguous(inp.attention_mask);
+                size_t batch_size = packed_ids.get_shape().at(0);
                 std::vector<ov::Tensor> input_ids;
                 input_ids.reserve(batch_size);
-                size_t max_len = inp.input_ids.get_shape().at(1);
+                size_t max_len = packed_ids.get_shape().at(1);
                 OPENVINO_SUPPRESS_DEPRECATED_START
-                const int64_t* const source = inp.input_ids.data<const int64_t>();
-                const int64_t* const attention_mask = inp.attention_mask.data<const int64_t>();
+                const int64_t* const source = packed_ids.data<const int64_t>();
+                const int64_t* const attention_mask = packed_mask.data<const int64_t>();
                 OPENVINO_SUPPRESS_DEPRECATED_END
                 for (size_t batch_id = 0; batch_id < batch_size; ++batch_id) {
-                    input_ids.emplace_back(ov::element::i64, ov::Shape(1, max_len));
+                    input_ids.emplace_back(ov::element::i64, ov::Shape{1, max_len});
                     int64_t* destination = input_ids.back().data<int64_t>();
                     size_t copy_count = 0;
                     for (size_t idx = 0; idx < max_len; ++idx) {

@@ -82,7 +82,8 @@ public:
                             const VLMModelSource& source,
                             const Tokenizer& tokenizer,
                             const std::string& device,
-                            const ov::AnyMap device_config);
+                            const ov::AnyMap device_config,
+                            InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     using InputsEmbedderQwen3VL::get_inputs_embeds;
 

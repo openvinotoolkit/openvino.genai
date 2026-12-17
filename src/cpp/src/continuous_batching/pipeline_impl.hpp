@@ -8,6 +8,7 @@
 #include "openvino/genai/lora_adapter.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
 #include "continuous_batching/cache/hidden_state_cache.hpp"
+#include "model_desc.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
 namespace ov::genai {
@@ -72,7 +73,8 @@ protected:
     void initialize_pipeline(std::shared_ptr<ov::Model> model,
                              const SchedulerConfig& scheduler_config,
                              const std::string& device,
-                             const ov::AnyMap& plugin_config);
+                             const ov::AnyMap& plugin_config,
+                             const ContinuousBatchingProperties& cb_properties = {});
 
     /**
      * Pulls requests from awaiting queue to running queue
@@ -150,7 +152,8 @@ public:
                            const std::string& device,
                            const ov::AnyMap& properties,
                            const ov::genai::GenerationConfig& generation_config,
-                           bool is_validation_mode_enabled = false);
+                           bool is_validation_mode_enabled = false,
+                           const ContinuousBatchingProperties& cb_properties = {});
 
     ContinuousBatchingImpl(const std::shared_ptr<ov::Model>& model,
                            std::shared_ptr<InputsEmbedder> inputs_embedder,
@@ -159,9 +162,14 @@ public:
                            const std::string& device,
                            const ov::AnyMap& properties,
                            const ov::genai::GenerationConfig& generation_config,
-                           bool is_validation_mode_enabled = false);
+                           bool is_validation_mode_enabled = false,
+                           const ContinuousBatchingProperties& cb_properties = {});
 
     virtual ~ContinuousBatchingImpl();
+
+    GenerationHandle add_prepared_request(uint64_t request_id,
+                                          const PreparedPrompt& prompt,
+                                          const ov::genai::GenerationConfig& sampling_params) override;
 
     GenerationHandle add_request(uint64_t request_id,
                                  const ov::Tensor& input_ids,
@@ -201,27 +209,16 @@ public:
 
     void step() override;
 
-    /**
-     * input_ids is a batch of input ids for generation, which can be either raw prompts or already encoded token ids,
-     * depending on the pipeline configuration. prompt_ids is an optional batch of prompt ids, which represents the
-     * token IDs of the prompt portion for each sequence in the batch.
-     */
     std::vector<EncodedGenerationResult>
-    generate(const std::vector<ov::Tensor>& input_ids,
-             const std::vector<GenerationConfig>& sampling_params,
-             const StreamerVariant& streamer,
-             const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids_list = std::nullopt,
-             const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
-             const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
+    generate_prepared(const std::vector<PreparedPrompt>& prompts,
+                      const std::vector<GenerationConfig>& sampling_params,
+                      const StreamerVariant& streamer) override;
 
-    std::vector<EncodedGenerationResult> generate_with_omni_streamer(
-        const std::vector<ov::Tensor>& input_ids,
+    std::vector<EncodedGenerationResult> generate_prepared_with_omni_streamer(
+        const std::vector<PreparedPrompt>& prompts,
         const std::vector<GenerationConfig>& sampling_params,
         const StreamerVariant& streamer,
-        std::shared_ptr<OmniStreamerBase> omni_streamer,
-        const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids_list = std::nullopt,
-        const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
-        const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
+        std::shared_ptr<OmniStreamerBase> omni_streamer) override;
 
     /**
      * Updates LoRA adapters for current generation call

@@ -48,7 +48,8 @@ StatefulLLMPipeline::StatefulLLMPipeline(
     const ov::genai::Tokenizer& tokenizer,
     const std::string& device,
     const ov::AnyMap& properties,
-    const ov::genai::GenerationConfig& generation_config)
+    const ov::genai::GenerationConfig& generation_config,
+    std::optional<LESPredictor> pre_extracted_les_predictor)
     : LLMPipelineImplBase(tokenizer, generation_config), m_sampler(m_tokenizer), m_cache_state(model) {
     if (device.find("NPU") != std::string::npos) {
         m_is_npu = true;
@@ -73,8 +74,9 @@ StatefulLLMPipeline::StatefulLLMPipeline(
         m_adapter_controller = AdapterController(model, *m_generation_config.adapters, device);   // TODO: Make the prefix name configurable
     }
     // lookahead expert scheduling: the LES predictor heads run in the device plugin, apart from the model
-    std::optional<LESPredictor> les_predictor;
-    if (les::extract_from_properties(filtered_properties, les_predictor)) {
+    std::optional<LESPredictor> les_predictor = std::move(pre_extracted_les_predictor);
+    les::extract_from_properties(filtered_properties, les_predictor);
+    if (les_predictor) {
         if (m_is_npu) {
             // a performance hint that does not change the results: ignored like on other devices without LES support
             GENAI_WARN("LES predictor: device %s does not support LES, the predictor is not used", device.c_str());

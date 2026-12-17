@@ -23,7 +23,8 @@ public:
                           const VLMModelSource& source,
                           const Tokenizer& tokenizer,
                           const std::string& device,
-                          const ov::AnyMap device_config);
+                          const ov::AnyMap device_config,
+                          InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override;
 
@@ -45,8 +46,6 @@ protected:
         const int64_t vision_start_token_id,
         const std::vector<std::pair<std::size_t, std::size_t>>& history_vision_count
     ) override;
-
-    void patch_chat_template();
 };
 
 } // namespace ov::genai
