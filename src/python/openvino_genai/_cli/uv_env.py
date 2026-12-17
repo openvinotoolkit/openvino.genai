@@ -28,6 +28,7 @@ import tempfile
 from collections.abc import Iterable
 from importlib import metadata
 from pathlib import Path
+from types import ModuleType
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +150,12 @@ def install_to_target(requirements: list[str], target: Path) -> None:
     marker.touch()
 
 
+def _is_loaded_from(module: ModuleType | None, directory: Path) -> bool:
+    locations = [getattr(module, "__file__", None), *(getattr(module, "__path__", None) or [])]
+    locations = [location for location in locations if location]
+    return bool(locations) and all(Path(location).is_relative_to(directory) for location in locations)
+
+
 def provide_packages(requirements: list[str]) -> None:
     """Makes exact requirements (``name==version``) importable in the current process.
 
@@ -163,11 +170,13 @@ def provide_packages(requirements: list[str]) -> None:
     logger.info(f"Providing {', '.join(missing)} from {target}")
     install_to_target(missing, target)
     packages = {path.stem for path in target.iterdir() if path.suffix == ".py" or (path / "__init__.py").is_file()}
-    imported = [
-        name
-        for name in sorted(packages)
-        if name in sys.modules and not Path(getattr(sys.modules[name], "__file__", None) or "").is_relative_to(target)
-    ]
+    imported = sorted(
+        {
+            name.partition(".")[0]
+            for name, module in list(sys.modules.items())
+            if name.partition(".")[0] in packages and not _is_loaded_from(module, target)
+        }
+    )
     if imported:
         raise RuntimeError(
             f"Cannot provide {', '.join(missing)}: {', '.join(imported)} is already imported from another installation."

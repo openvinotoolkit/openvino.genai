@@ -584,16 +584,17 @@ def test_uv_provides_packages_in_process(tmp_path, monkeypatch):
     assert installs == [["genai-cli-provided==1.0"]]
 
 
-def test_uv_does_not_provide_a_package_imported_from_elsewhere(tmp_path, monkeypatch):
+@pytest.mark.parametrize("module_name", ["genai_cli_provided", "genai_cli_provided.sub"])
+def test_uv_does_not_provide_a_package_imported_from_elsewhere(tmp_path, monkeypatch, module_name):
     import types
 
     installs = []
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setattr(uv_env, "install_to_target", partial(_install_provided_package, installs))
     monkeypatch.setattr(sys, "path", list(sys.path))
-    imported = types.ModuleType("genai_cli_provided")
+    imported = types.ModuleType(module_name)
     imported.__file__ = str(tmp_path / "site-packages" / "genai_cli_provided" / "__init__.py")
-    monkeypatch.setitem(sys.modules, "genai_cli_provided", imported)
+    monkeypatch.setitem(sys.modules, module_name, imported)
     path = list(sys.path)
 
     with pytest.raises(RuntimeError, match="genai_cli_provided is already imported from another installation"):
