@@ -6,6 +6,7 @@
 #include "gtest/gtest.h"
 
 #include "openvino/genai/speculative_decoding/perf_metrics.hpp"
+#include "speculative_decoding/continuous_batching/eagle3_strategy.hpp"
 #include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 #include "utils.hpp"
@@ -14,7 +15,8 @@ class CBForSDTest : public testing::Test, public ov::genai::ContinuousBatchingPi
 protected:
     class PipelineTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl {
     public:
-        PipelineTestInstance() {
+        explicit PipelineTestInstance(ov::genai::ModelInputType input_type = ov::genai::ModelInputType::TOKENS) {
+            m_model_input_type = input_type;
             m_sampler = std::make_shared<ov::genai::Sampler>();
         };
 
@@ -77,8 +79,65 @@ protected:
         using MtpDecodingImpl::make_draft_sampling_params;
     };
 
+    class Eagle3PipelineTestInstance : public Eagle3DecodingImpl {
+    public:
+        explicit Eagle3PipelineTestInstance(ov::genai::ModelInputType input_type) {
+            m_model_input_type = input_type;
+            m_main_pipeline = std::make_shared<PipelineTestInstance>(input_type);
+            m_draft_pipeline = std::make_shared<PipelineTestInstance>(input_type);
+            auto defaults = ov::genai::utils::get_greedy_config();
+            defaults.set_eos_token_id(0);
+            m_main_pipeline->set_config(defaults);
+            m_draft_pipeline->set_config(defaults);
+        }
+    };
+
     PipelineTestInstance m_pipeline = PipelineTestInstance();
 };
+
+TEST_F(CBForSDTest, ValidationReturnsStopTokenDefaultsWithoutChangingCallerConfig) {
+    auto defaults = ov::genai::utils::get_greedy_config();
+    defaults.set_eos_token_id(7);
+    defaults.stop_token_ids.insert(8);
+    m_pipeline.set_config(defaults);
+    const auto config = ov::genai::utils::get_greedy_config();
+    const auto validated = m_pipeline.validate_request(0, ov::Tensor(ov::element::i64, {1, 3}), config);
+    EXPECT_EQ(validated.eos_token_id, defaults.eos_token_id);
+    EXPECT_EQ(validated.stop_token_ids, defaults.stop_token_ids);
+    EXPECT_EQ(config.eos_token_id, -1);
+    EXPECT_TRUE(config.stop_token_ids.empty());
+}
+
+TEST_F(CBForSDTest, Eagle3ValidatesDraftTokenTypeAndShapeBeforeAdmission) {
+    Eagle3PipelineTestInstance pipeline(ov::genai::ModelInputType::TOKENS);
+    auto config = ov::genai::utils::get_greedy_config();
+    config.num_assistant_tokens = 2;
+    const auto validate = [&](const ov::Tensor& input) {
+        pipeline.validate_request(0, input, config, std::nullopt, std::nullopt);
+    };
+    EXPECT_NO_THROW(validate(ov::Tensor(ov::element::i64, {3})));
+    EXPECT_NO_THROW(validate(ov::Tensor(ov::element::i64, {1, 3})));
+    EXPECT_THROW(validate(ov::Tensor(ov::element::f32, {1, 3, 4})), ov::Exception);
+    EXPECT_THROW(validate(ov::Tensor(ov::element::i64, {1, 3, 4})), ov::Exception);
+    EXPECT_THROW(validate(ov::Tensor(ov::element::i64, {2, 3})), ov::Exception);
+}
+
+TEST_F(CBForSDTest, Eagle3ValidatesDraftOnlyEmbeddingsBeforeAdmission) {
+    Eagle3PipelineTestInstance pipeline(ov::genai::ModelInputType::EMBEDDINGS);
+    auto config = ov::genai::utils::get_greedy_config();
+    config.num_assistant_tokens = 2;
+    const ov::Tensor main(ov::element::f32, {1, 3, 4});
+    const auto validate = [&](const ov::Tensor& draft) {
+        const std::unordered_map<std::string, ov::Tensor> extra{{"__ov_genai_internal_draft_embeddings", draft}};
+        pipeline.validate_request(0, main, config, std::nullopt, extra);
+    };
+    EXPECT_NO_THROW(validate(main));
+    EXPECT_THROW(validate(ov::Tensor(ov::element::i64, {1, 3, 4})), ov::Exception);
+    EXPECT_THROW(validate(ov::Tensor(ov::element::f32, {0, 3, 4})), ov::Exception);
+    EXPECT_THROW(validate(ov::Tensor(ov::element::f32, {1, 3, 0})), ov::Exception);
+    config.num_assistant_tokens = 0;
+    EXPECT_NO_THROW(validate(ov::Tensor(ov::element::f32, {1, 1, 4})));
+}
 
 TEST(SDPerModelsPerfMetrics, DraftOverheadDiagnostics) {
     ov::genai::SDPerModelsPerfMetrics metrics;

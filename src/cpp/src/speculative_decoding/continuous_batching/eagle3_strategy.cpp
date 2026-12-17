@@ -30,17 +30,22 @@ ov::Tensor extract_draft_embeddings(std::optional<std::unordered_map<std::string
 
 // The shape of the input IDs of a request, which the draft needs with more than one token.
 ov::Shape get_input_ids_shape(const ov::Tensor& input_ids) {
+    OPENVINO_ASSERT(input_ids.get_element_type() == ov::element::i64,
+                    "Eagle3 draft input_ids must have element type i64");
     const auto shape = input_ids.get_shape();
-    OPENVINO_ASSERT(shape.size() != 0u && shape.back() > 1u,
+    OPENVINO_ASSERT((shape.size() == 1 || (shape.size() == 2 && shape[0] == 1)) && shape.back() > 1,
                     "input_ids shape is invalid for creating eagle3 draft input_ids");
     return shape;
 }
 
 // The shape of the input embeddings of a request, which the draft needs with more than one row.
 ov::Shape get_input_embeddings_shape(const ov::Tensor& input_embeddings) {
+    OPENVINO_ASSERT(input_embeddings.get_element_type() == ov::element::f32,
+                    "Eagle3 draft embeddings must have element type f32");
     const auto shape = input_embeddings.get_shape();
     OPENVINO_ASSERT(shape.size() == 3u, "Input embedding tensor shape size should be 3.");
     OPENVINO_ASSERT(shape[0] == 1u, "Input embedding tensor only supports batch == 1.");
+    OPENVINO_ASSERT(shape[2] > 0, "Eagle3 draft embeddings must have a nonzero hidden size");
     OPENVINO_ASSERT(shape[1] > 1u,
                     "Input embedding tensor sequence length must be greater than 1 for creating eagle3 draft input "
                     "embeddings.");
@@ -402,31 +407,20 @@ GenerationHandle
 ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
                                                                  const std::string& prompt,
                                                                  const ov::genai::GenerationConfig& sampling_params) {
-    validate_single_sequence(sampling_params);
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
+        validate_single_sequence(sampling_params);
         return ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_request(request_id, prompt, {}, sampling_params);
     }
 
-    std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
-
-    if (sampling_params.num_assistant_tokens.has_value() && sampling_params.num_assistant_tokens.value() == 0) {
+    if (sampling_params.num_assistant_tokens == 0) {
+        validate_single_sequence(sampling_params);
+        std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
         return m_main_pipeline->add_request(request_id, prompt, sampling_params);
     }
 
-    const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
-    // remove first token from input_ids to create draft_input_ids
     // add_special_tokens is false for better compression rate
     auto input_ids = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(false)).input_ids;
-    validate_request(request_id, input_ids, sampling_params, std::nullopt, std::nullopt);
-    ov::Tensor draft_input_ids = create_draft_input(input_ids);
-    RollbackGuard discard_request{[this, request_id] {
-        discard_awaiting_request(request_id);
-    }};
-    m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, draft_input_ids, draft_sampling_params)});
-    auto main_generation = m_main_pipeline->add_request(request_id, input_ids, sampling_params);
-    align_request_pair_processed_prefix(request_id);
-    discard_request.dismiss();
-    return main_generation;
+    return add_request(request_id, input_ids, sampling_params);
 }
 
 void ContinuousBatchingPipeline::Eagle3DecodingImpl::validate_request(
@@ -441,6 +435,9 @@ void ContinuousBatchingPipeline::Eagle3DecodingImpl::validate_request(
     const ov::Tensor draft_embeddings = extract_draft_embeddings(main_lm_extra_inputs);
     m_main_pipeline->validate_request(request_id, input_ids, sampling_params, prompt_ids, main_lm_extra_inputs);
     if (!sampling_params.num_assistant_tokens.has_value() || sampling_params.num_assistant_tokens.value() != 0) {
+        if (draft_embeddings) {
+            SequenceGroup::validate_inputs(draft_embeddings);
+        }
         // The draft prompt is the prompt without its first token, see create_draft_input().
         const ov::Tensor& draft_source = draft_embeddings ? draft_embeddings : input_ids;
         const size_t prompt_len = m_model_input_type == ModelInputType::TOKENS

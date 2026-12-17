@@ -84,6 +84,7 @@ public:
         const std::optional<ov::Tensor>& prompt_ids,
         const std::optional<std::unordered_map<std::string, ov::Tensor>>& lm_extra_inputs) const override;
 protected:
+    Eagle3DecodingImpl() = default;
     void align_request_pair_processed_prefix(uint64_t request_id) override;
     void validate_awaiting_requests(const std::vector<SequenceGroup::Ptr>& main_awaiting_requests,
                                     const std::vector<SequenceGroup::Ptr>& draft_awaiting_requests) const override;

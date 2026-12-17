@@ -365,14 +365,36 @@ protected:
     template <typename Base>
     class WithScheduler : public Base {
     public:
-        explicit WithScheduler(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler) {
-            this->m_scheduler = scheduler;
+        WithScheduler(std::shared_ptr<CacheOrchestrator> cache, bool prefix_caching) : m_cache(std::move(cache)) {
+            ov::genai::SchedulerConfig config;
+            config.enable_prefix_caching = prefix_caching;
+            this->m_scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(m_cache, config);
             this->m_sampler = std::make_shared<ov::genai::Sampler>();
         }
 
         size_t awaiting_count() const {
             return this->m_awaiting_requests.size();
         }
+
+        void check_and_release_cache(bool admitted) {
+            // A successful admission must actually restore the seeded prefix. No real step will release it.
+            if (admitted) {
+                const size_t expected_prefix = this->m_scheduler->get_config().enable_prefix_caching ? 4 : 0;
+                const auto requests = this->get_awaiting_requests();
+                ASSERT_FALSE(requests.empty());
+                for (const auto& group : requests) {
+                    EXPECT_EQ(group->get_num_processed_tokens(), expected_prefix);
+                    this->discard_awaiting_request(group->get_request_id());
+                }
+            }
+            for (const CacheType type : {CacheType::KV_CACHE, CacheType::LINEAR_ATTENTION_CACHE}) {
+                const auto& manager = m_cache->get_block_manager(type);
+                EXPECT_EQ(manager.num_free_blocks(), manager.get_total_block_count());
+            }
+        }
+
+    private:
+        std::shared_ptr<CacheOrchestrator> m_cache;
     };
     using GeneratePipeline = WithScheduler<ContinuousBatchingImpl>;
     using GenerateChild = WithScheduler<ContinuousBatchingForSpeculativeDecodingImpl>;
@@ -390,14 +412,15 @@ protected:
             return main_child->awaiting_count() + draft_child->awaiting_count() + m_draft_generations.size();
         }
 
+        void check_and_release_cache(bool admitted) {
+            main_child->check_and_release_cache(admitted);
+            draft_child->check_and_release_cache(admitted);
+        }
+
     private:
         std::shared_ptr<GenerateChild> main_child;
         std::shared_ptr<GenerateChild> draft_child;
     };
-
-    std::shared_ptr<ov::genai::ContinuousBatchingScheduler> make_scheduler() {
-        return std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_orchestrator(), ov::genai::SchedulerConfig{});
-    }
 
     // Runs admit(pipeline), failing the allocations after the first allocation_index ones, for each allocation_index
     // until admit() returns or the pipeline steps. make_pipeline gives a StopsAtFirstStep pipeline without requests;
@@ -423,23 +446,26 @@ protected:
             if (!admitted) {
                 ASSERT_EQ(pipeline->awaiting_count(), 0u);
             }
+            pipeline->check_and_release_cache(admitted);
         }
         EXPECT_TRUE(admitted);
         EXPECT_GT(failures, 0u);
     }
 
-    std::shared_ptr<CacheOrchestrator> make_orchestrator() {
+    std::shared_ptr<CacheOrchestrator> make_orchestrator(bool prefix_caching = false) {
         auto orchestrator = std::make_shared<CacheOrchestrator>();
         for (const CacheType type : {CacheType::KV_CACHE, CacheType::LINEAR_ATTENTION_CACHE}) {
-            orchestrator->register_cache_type(
-                type,
-                std::make_unique<testing::NiceMock<RowOnlyCacheManager>>(),
-                std::make_unique<BlockManager>(24,
-                                               false,
-                                               4,
-                                               GetParam(),
-                                               type == CacheType::LINEAR_ATTENTION_CACHE ? 1 : 0),
-                GetParam() > 1);
+            const bool linear = type == CacheType::LINEAR_ATTENTION_CACHE;
+            auto manager = std::make_unique<BlockManager>(24, prefix_caching, 4, GetParam(),
+                                                         linear && !prefix_caching ? 1 : 0, linear && prefix_caching);
+            if (prefix_caching) {
+                auto producer = make_group(10);
+                producer->schedule_tokens(4);
+                manager->append_slots(producer);
+                manager->free_sequence(producer->get_sequences().front()->get_id());
+            }
+            orchestrator->register_cache_type(type, std::make_unique<testing::NiceMock<RowOnlyCacheManager>>(),
+                                              std::move(manager), GetParam() > 1);
         }
         return orchestrator;
     }
@@ -735,7 +761,7 @@ TEST_P(PreparedCacheAllocationFailure, FailedAdmissionLeavesNoRequestAcrossInjec
     ov::genai::GenerationConfig config;
     config.max_new_tokens = 8;
     config.set_eos_token_id(0);
-    ov::Tensor prompt(ov::element::i64, {1, 4});
+    ov::Tensor prompt(ov::element::i64, {1, 5});
     std::iota(prompt.data<int64_t>(), prompt.data<int64_t>() + prompt.get_size(), int64_t{1});
     // a failed generate() of two requests could leave the first one queued
     const auto run_generate = [&](auto& pipeline) {
@@ -743,33 +769,44 @@ TEST_P(PreparedCacheAllocationFailure, FailedAdmissionLeavesNoRequestAcrossInjec
         const std::vector<ov::genai::GenerationConfig> configs(2, config);
         pipeline.generate(prompts, configs, std::monostate{});
     };
-    // a failed add_request() of a speculative pipeline could leave the draft request queued
+    // A direct add_request() has no generate() guard to clean up after it.
     const auto run_add_request = [&](auto& pipeline) {
         const auto handle = pipeline.add_request(0, prompt, config);
         // the budget ends here: releasing the handle and the queued request is not under test
         allocations_remaining = std::numeric_limits<size_t>::max();
     };
-    const auto make_speculative_pipeline = [this] {
-        return std::make_shared<StopsAtFirstStep<SpeculativeGeneratePipeline>>(
-            std::make_shared<GenerateChild>(make_scheduler()),
-            std::make_shared<GenerateChild>(make_scheduler()));
-    };
-    {
-        SCOPED_TRACE("continuous batching generate()");
-        expect_failed_admission_leaves_no_request(
-            [this] {
-                return std::make_shared<StopsAtFirstStep<GeneratePipeline>>(make_scheduler());
-            },
-            run_generate);
-    }
-    config.num_assistant_tokens = 4;
-    {
-        SCOPED_TRACE("speculative decoding generate()");
-        expect_failed_admission_leaves_no_request(make_speculative_pipeline, run_generate);
-    }
-    {
-        SCOPED_TRACE("speculative decoding add_request()");
-        expect_failed_admission_leaves_no_request(make_speculative_pipeline, run_add_request);
+    for (const bool prefix_caching : {false, true}) {
+        if (!prefix_caching && GetParam() > 1) {
+            continue;  // Without a prefix, admission does not touch any cache layers.
+        }
+        SCOPED_TRACE(prefix_caching);
+        const auto make_pipeline = [&] {
+            return std::make_shared<StopsAtFirstStep<GeneratePipeline>>(make_orchestrator(prefix_caching),
+                                                                        prefix_caching);
+        };
+        const auto make_speculative_pipeline = [&] {
+            return std::make_shared<StopsAtFirstStep<SpeculativeGeneratePipeline>>(
+                std::make_shared<GenerateChild>(make_orchestrator(prefix_caching), prefix_caching),
+                std::make_shared<GenerateChild>(make_orchestrator(prefix_caching), prefix_caching));
+        };
+        config.num_assistant_tokens.reset();
+        {
+            SCOPED_TRACE("continuous batching generate()");
+            expect_failed_admission_leaves_no_request(make_pipeline, run_generate);
+        }
+        {
+            SCOPED_TRACE("continuous batching add_request()");
+            expect_failed_admission_leaves_no_request(make_pipeline, run_add_request);
+        }
+        config.num_assistant_tokens = 4;
+        {
+            SCOPED_TRACE("speculative decoding generate()");
+            expect_failed_admission_leaves_no_request(make_speculative_pipeline, run_generate);
+        }
+        {
+            SCOPED_TRACE("speculative decoding add_request()");
+            expect_failed_admission_leaves_no_request(make_speculative_pipeline, run_add_request);
+        }
     }
 }
 

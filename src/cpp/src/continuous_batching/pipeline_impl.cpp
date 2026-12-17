@@ -331,20 +331,15 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_prepare_rotation_data_
     m_model_runner->set_cache_rotation_trig_lut(std::move(rotation_trig_lut));
 }
 
-GenerationConfig ContinuousBatchingPipeline::ContinuousBatchingImpl::_with_default_stop_tokens(
-    GenerationConfig sampling_params) const {
-    if (sampling_params.stop_token_ids.empty())
-        sampling_params.stop_token_ids = m_generation_config.stop_token_ids;
-    if (sampling_params.eos_token_id == -1)
-        sampling_params.set_eos_token_id(m_generation_config.eos_token_id);
-    return sampling_params;
-}
-
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::validate_request(
+GenerationConfig ContinuousBatchingPipeline::ContinuousBatchingImpl::validate_request(
     uint64_t request_id,
     size_t prompt_len,
     const ov::genai::GenerationConfig& sampling_params) const {
-    const auto config = _with_default_stop_tokens(sampling_params);
+    auto config = sampling_params;
+    if (config.stop_token_ids.empty())
+        config.stop_token_ids = m_generation_config.stop_token_ids;
+    if (config.eos_token_id == -1)
+        config.set_eos_token_id(m_generation_config.eos_token_id);
     config.validate();
     // Beam search selects tokens without the LogitProcessor, so it would sample suppressed ids
     OPENVINO_ASSERT(!config.is_beam_search() || !m_inputs_embedder ||
@@ -365,9 +360,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::validate_request(
                         " tokens each (1 base + ", num_candidates, " candidates) for request ", request_id,
                         "; increase max_num_batched_tokens to at least (num_assistant_tokens + 1) * num_return_sequences");
     }
+    return config;
 }
 
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::validate_request(
+GenerationConfig ContinuousBatchingPipeline::ContinuousBatchingImpl::validate_request(
     uint64_t request_id,
     const ov::Tensor& input_ids,
     const ov::genai::GenerationConfig& sampling_params,
@@ -381,7 +377,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::validate_request(
     }
     // input_ids have shape [seq_len], [1, seq_len] or [1, seq_len, hidden_size]
     const size_t prompt_len = input_ids.get_shape().size() > 1 ? input_ids.get_shape()[1] : input_ids.get_size();
-    validate_request(request_id, prompt_len, sampling_params);
+    return validate_request(request_id, prompt_len, sampling_params);
 }
 
 GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request(
@@ -395,24 +391,21 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
         _throw_if_failed();
     }
 
-    const auto sampling_params_copy = _with_default_stop_tokens(sampling_params);
-    validate_request(request_id, input_ids, sampling_params_copy, prompt_ids, lm_extra_inputs);
+    const auto config = validate_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
 
     std::shared_ptr<SequenceGroup> sequence_group;
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         const auto [position_ids, rope_delta] = m_inputs_embedder->get_position_ids(input_ids.get_shape()[1], 0);
         sequence_group = std::make_shared<SequenceGroup>(request_id,
                                                          input_ids,
-                                                         sampling_params_copy,
+                                                         config,
                                                          lm_extra_inputs,
                                                          position_ids,
                                                          rope_delta,
                                                          prompt_ids);
     }
     else {
-        sequence_group = std::make_shared<SequenceGroup>(request_id,
-                                                         input_ids,
-                                                         sampling_params_copy);
+        sequence_group = std::make_shared<SequenceGroup>(request_id, input_ids, config);
     }
 
     // Enable hidden state accumulation for speech output (Qwen3-Omni).
@@ -421,15 +414,23 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
         seq->set_accumulate_hidden_states(true);
     }
 
+    auto handle = std::make_shared<GenerationHandleImpl>(sequence_group->get_generation_stream(), config);
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
+        // Until push_back succeeds, discard_awaiting_request() cannot find the restored blocks.
+        RollbackGuard release_prefix{[&] {
+            for (const auto& sequence : sequence_group->get_sequences()) {
+                m_scheduler->free_sequence(sequence->get_id());
+            }
+        }};
         initialize_prefix_cache(sequence_group);
         sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
         m_awaiting_requests.push_back(sequence_group);
+        release_prefix.dismiss();
     }
 
-    return std::make_shared<GenerationHandleImpl>(sequence_group->get_generation_stream(), sampling_params_copy);
+    return handle;
 }
 
 GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request(
