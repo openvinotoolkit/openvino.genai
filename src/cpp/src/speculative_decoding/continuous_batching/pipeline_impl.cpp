@@ -19,6 +19,10 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
     const std::string& device,
     const ov::AnyMap& plugin_config,
     bool is_validation_mode_enabled) {
+    // The main and draft pipelines schedule the same requests and must stay aligned; a request waiting in one of
+    // them for an in-flight prefix would fall behind the other.
+    OPENVINO_ASSERT(!scheduler_config.share_in_flight_prefix,
+                    "SchedulerConfig share_in_flight_prefix is not supported with speculative decoding");
     m_tokenizer = tokenizer;
     m_generation_config = generation_config;
     if (m_generation_config.assistant_confidence_threshold == 0.f) {

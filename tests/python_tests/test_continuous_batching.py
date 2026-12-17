@@ -990,6 +990,63 @@ def test_prefix_caching_restores_only_computed_blocks(model_tinyllama_1_1b_chat:
     assert shared[:4] == alone[:4]
 
 
+def _generate_with_shared_prefix(
+    models_path: Path, share_in_flight_prefix: bool, dynamic_split_fuse: bool, prompts: list[ov.Tensor]
+):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.share_in_flight_prefix = share_in_flight_prefix
+    scheduler_config.dynamic_split_fuse = dynamic_split_fuse
+    scheduler_config.max_num_batched_tokens = 64 if dynamic_split_fuse else 256
+    scheduler_config.num_kv_blocks = 64
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU")
+    generation_config = GenerationConfig(max_new_tokens=8, ignore_eos=True, do_sample=False)
+    return pipe.generate(prompts, [generation_config] * len(prompts))
+
+
+@pytest.mark.parametrize("dynamic_split_fuse", [True, False])
+def test_share_in_flight_prefix(model_facebook_opt_125m: OVConvertedModelSchema, dynamic_split_fuse: bool):
+    tokenizer = model_facebook_opt_125m.hf_tokenizer
+    prefix = tokenizer("You are a support assistant. Answer briefly and list the next steps. " * 20).input_ids[:200]
+    prompts = [
+        ov.Tensor(np.array([prefix + tokenizer(question, add_special_tokens=False).input_ids], dtype=np.int64))
+        for question in (" How do I reset my password?", " Why is my invoice late?", " Can I change my plan?")
+    ]
+
+    reference = _generate_with_shared_prefix(model_facebook_opt_125m.models_path, False, dynamic_split_fuse, prompts)
+    shared = _generate_with_shared_prefix(model_facebook_opt_125m.models_path, True, dynamic_split_fuse, prompts)
+
+    for ref, res in zip(reference, shared):
+        assert res.m_generation_ids == ref.m_generation_ids
+    # All requests are added before the first step, so without sharing every request prefills the prefix.
+    assert [res.perf_metrics.get_num_prefix_cache_hit_tokens() for res in reference] == [0, 0, 0]
+    # With sharing, the first request computes the prefix and the others reuse its full blocks.
+    shared_prefix_tokens = len(prefix) // 32 * 32
+    hits = [res.perf_metrics.get_num_prefix_cache_hit_tokens() for res in shared]
+    assert hits[0] == 0
+    assert all(hit >= shared_prefix_tokens for hit in hits[1:]), hits
+
+
+def test_share_in_flight_prefix_requires_prefix_caching(model_facebook_opt_125m: OVConvertedModelSchema):
+    scheduler_config = SchedulerConfig()
+    scheduler_config.share_in_flight_prefix = True
+    with pytest.raises(RuntimeError, match="share_in_flight_prefix requires enable_prefix_caching"):
+        ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, scheduler_config, "CPU")
+
+
+@pytest.mark.parametrize("backend", ["prompt_lookup", "speculative_decoding"])
+def test_share_in_flight_prefix_is_rejected_with_candidate_decoding(
+    model_facebook_opt_125m: OVConvertedModelSchema, backend: str
+):
+    models_path = model_facebook_opt_125m.models_path
+    scheduler_config = SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    scheduler_config.share_in_flight_prefix = True
+    properties = {"prompt_lookup": True} if backend == "prompt_lookup" else {"draft_model": draft_model(models_path)}
+    with pytest.raises(RuntimeError, match="share_in_flight_prefix is not supported"):
+        ContinuousBatchingPipeline(models_path, scheduler_config, "CPU", properties)
+
+
 speculative_cases = [
     ("TinyLlama/TinyLlama-1.1B-Chat-v1.0", None, "Why is the Sun yellow?"),
     eagle_models_and_input[0],
@@ -1382,6 +1439,58 @@ def test_qwen35_mtp_sampling_rejects_prefix_caching(qwen35_mtp_model_path: Path)
 
     with pytest.raises(RuntimeError, match="set enable_prefix_caching to false"):
         mtp_pipe.generate(["OpenVINO is"], [generation_config])
+
+
+@pytest.fixture(scope="module")
+def qwen35_tiny_model_path() -> Path:
+    model_id = "optimum-intel-internal-testing/tiny-random-qwen3.5"
+    model_path = get_ov_cache_converted_models_dir() / f"{sanitize_model_id(model_id)}_image-text-to-text"
+    AtomicDownloadManager(model_path).execute(
+        lambda temp_path: export_with_optimum_cli(model_id, "image-text-to-text", temp_path, trust_remote_code=False)
+    )
+    return model_path
+
+
+def test_qwen35_share_in_flight_prefix_waits_for_linear_attention_checkpoint(qwen35_tiny_model_path: Path):
+    # A hybrid request resumes only at a saved linear-attention state (every block_size * multiplier tokens), so an
+    # agent that waits for the shared prefix must keep waiting until the state that ends the prefix is saved.
+    block_size = 32  # CPU KV cache block size
+    multiplier = 4
+    interval = block_size * multiplier
+    prefix = "You are a support agent of a hosting provider. " + "".join(
+        f"Rule {rule}: answer briefly, never invent account data, and list the next steps. " for rule in range(1, 13)
+    )
+    prompts = [prefix + question for question in ("Why is my site slow?", "How do I renew TLS?", "Where is my bill?")]
+
+    tokenizer = Tokenizer(qwen35_tiny_model_path)
+    ids = [list(tokenizer.encode(prompt, add_special_tokens=False).input_ids.data[0]) for prompt in prompts]
+    shared = min(next(i for i, (a, b) in enumerate(zip(ids[0], other)) if a != b) for other in ids[1:])
+    last_shared_state = shared // interval * interval
+    # The first step must end at least one KV block past a state and before last_shared_state, and leave budget for
+    # the waiting agents in the second step: an agent waiting only for the next KV block would then start too early.
+    max_num_batched_tokens = max(last_shared_state - interval + block_size, len(ids[0]) // 2 + 1)
+    max_num_batched_tokens += max(0, block_size - max_num_batched_tokens % interval)
+    assert max_num_batched_tokens < last_shared_state, (shared, len(ids[0]), max_num_batched_tokens)
+
+    generation_config = GenerationConfig(max_new_tokens=8, ignore_eos=True, do_sample=False, apply_chat_template=False)
+
+    def run(share_in_flight_prefix: bool, one_by_one: bool):
+        scheduler_config = get_hybrid_prefix_caching_scheduler_config(256, multiplier)
+        scheduler_config.max_num_batched_tokens = max_num_batched_tokens
+        scheduler_config.share_in_flight_prefix = share_in_flight_prefix
+        pipe = ContinuousBatchingPipeline(qwen35_tiny_model_path, scheduler_config, "CPU")
+        if one_by_one:
+            return [pipe.generate([prompt], [generation_config])[0] for prompt in prompts]
+        return pipe.generate(prompts, [generation_config] * len(prompts))
+
+    shared_results = run(share_in_flight_prefix=True, one_by_one=False)
+    one_by_one = run(share_in_flight_prefix=False, one_by_one=True)
+
+    hits = [result.perf_metrics.get_num_prefix_cache_hit_tokens() for result in shared_results]
+    assert hits == [0] + [last_shared_state] * (len(prompts) - 1), (hits, shared)
+    # One by one, the later agents restore at the same state, so the outputs match.
+    for result, reference in zip(shared_results, one_by_one):
+        assert result.m_generation_ids == reference.m_generation_ids
 
 
 @pytest.mark.parametrize(

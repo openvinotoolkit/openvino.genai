@@ -934,6 +934,10 @@ private:
     bool m_restore_latest_prefix_block_only = false;
     // Set by enable_computed_token_tracking(); see there.
     bool m_track_computed_tokens = false;
+    // Prefix hash -> sequence that registered the block in the prefix cache and writes it. Requires computed-token
+    // tracking. Entries are dropped when the sequence is freed; get_block_writer() also checks that the registration
+    // is still that sequence's block.
+    std::map<uint64_t, uint64_t> m_in_flight_writers;
     // TODO: caching time can probably be improved if we use the prefix tree
     std::map<uint64_t, BlocksPerLayer> m_prefix_hash_to_cached_blocks;
     std::map<size_t, size_t> m_cached_content_length_ref_counts;
@@ -1369,6 +1373,101 @@ public:
      */
     void enable_computed_token_tracking() {
         m_track_computed_tokens = true;
+    }
+
+    /**
+     * @return The running sequence that registered and writes the prefix-cache block identified by the first
+     * @p content_length tokens of @p sequence, or nothing. Requires computed-token tracking.
+     */
+    std::optional<uint64_t> get_block_writer(const Sequence::Ptr& sequence, size_t content_length) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        const uint64_t hash = sequence->get_hash(content_length, m_block_size);
+        const auto writer_it = m_in_flight_writers.find(hash);
+        if (writer_it == m_in_flight_writers.end()) {
+            return std::nullopt;
+        }
+        const uint64_t writer_id = writer_it->second;
+        const BlocksPerLayer blocks = m_allocator.peek_cached_block(hash, m_prefix_hash_to_cached_blocks);
+        const auto table_it = m_block_table.find(writer_id);
+        const size_t logical_block_idx = (content_length - 1) / m_block_size;
+        const size_t logical_start = get_block_table_logical_start_unlocked(writer_id);
+        const bool valid = !blocks.empty() && table_it != m_block_table.end() && !table_it->second.empty() &&
+                           logical_block_idx >= logical_start &&
+                           logical_block_idx - logical_start < table_it->second[0].size() &&
+                           table_it->second[0][logical_block_idx - logical_start] == blocks.front();
+        if (!valid) {
+            m_in_flight_writers.erase(writer_it);
+            return std::nullopt;
+        }
+        return writer_id;
+    }
+
+    /// @return Whether the first @p content_length tokens of @p sequence end in a prefix-cache block whose tokens
+    /// are computed.
+    bool has_computed_cached_block(const Sequence::Ptr& sequence, size_t content_length) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        return has_computed_cached_block(sequence->get_hash(content_length, m_block_size), content_length);
+    }
+
+    /**
+     * Appends the prefix-cache blocks that @p group can restore beyond the blocks it already restored, for
+     * example blocks another request has computed since. The group must not have computed tokens itself.
+     * @return Whether the group's blocks are a prefix of its current restore plan, so the restore was extended
+     * or nothing new is available; false when the caller has to free the group and restore it again.
+     */
+    bool extend_restored_prefix(const SequenceGroup::Ptr& group) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        if (!m_enable_prefix_caching || m_restore_latest_prefix_block_only) {
+            return false;
+        }
+        const auto sequences = group->get_not_finished_sequences();
+        if (sequences.size() != 1) {
+            return false;
+        }
+        const Sequence::Ptr& sequence = sequences.front();
+        const uint64_t seq_id = sequence->get_id();
+        const auto table_it = m_block_table.find(seq_id);
+        if (table_it == m_block_table.end() || m_temporary_block_table.count(seq_id) != 0 ||
+            get_block_table_logical_start_unlocked(seq_id) != 0) {
+            return false;
+        }
+        std::vector<BlocksPerLayer>& tables = table_it->second;
+        const size_t num_restored = tables.front().size();
+        const PrefixRestorePlan plan = get_prefix_restore_plan_unlocked(group, group->get_prompt_len());
+        if (plan.block_content_lengths.size() < num_restored) {
+            return false;
+        }
+        const size_t restored_tokens = num_restored == 0 ? 0 : plan.block_content_lengths[num_restored - 1];
+        if (group->get_num_processed_tokens() != restored_tokens) {
+            return false;
+        }
+        for (size_t position = 0; position < num_restored; ++position) {
+            const auto rows = m_allocator.peek_cached_block(
+                sequence->get_hash(plan.block_content_lengths[position], m_block_size), m_prefix_hash_to_cached_blocks);
+            if (rows.empty() || rows.front() != tables.front()[position]) {
+                return false;
+            }
+        }
+        if (plan.block_content_lengths.size() == num_restored) {
+            return true;
+        }
+        const auto releases_it = m_prefix_restore_releases.find(seq_id);
+        const bool track_releases = releases_it != m_prefix_restore_releases.end() &&
+                                    releases_it->second.size() == num_restored;
+        for (size_t position = num_restored; position < plan.block_content_lengths.size(); ++position) {
+            const uint64_t hash = sequence->get_hash(plan.block_content_lengths[position], m_block_size);
+            const BlocksPerLayer rows = m_allocator.peek_cached_block(hash, m_prefix_hash_to_cached_blocks);
+            OPENVINO_ASSERT(rows.size() == m_num_layers, "Prefix restore plan row is not cached");
+            if (track_releases) {
+                releases_it->second.push_back(m_allocator.prepare_block_release(rows, m_prefix_hash_to_cached_blocks));
+            }
+            m_allocator.acquire_prepared_cached_block(hash, rows);
+            for (size_t layer = 0; layer < m_num_layers; ++layer) {
+                tables[layer].push_back(rows[layer]);
+            }
+        }
+        group->update_processed_tokens_num(plan.processed_tokens);
+        return true;
     }
 
     bool is_prefix_caching_enabled() const {
@@ -2261,6 +2360,9 @@ public:
             m_linear_attention_headroom.erase(headroom);
         }
         release_linear_attention_live_rows(seq_id);
+        for (auto it = m_in_flight_writers.begin(); it != m_in_flight_writers.end();) {
+            it = it->second == seq_id ? m_in_flight_writers.erase(it) : std::next(it);
+        }
         auto& block_table = m_block_table[seq_id];
         size_t effective_num_layers = block_table.size();
         size_t num_allocated_blocks = block_table[0].size();
@@ -2839,6 +2941,7 @@ public:
         m_temporary_block_table.clear();
         m_allocator.clear();
         m_inexact_restored_checkpoint.clear();
+        m_in_flight_writers.clear();
         m_prefix_hash_to_cached_blocks.clear();
         m_cached_content_length_ref_counts.clear();
         m_cached_hash_to_content_length.clear();
@@ -3464,6 +3567,10 @@ private:
                     m_prefix_hash_to_cached_blocks[hash] = last_blocks_vec;
                     unregister_cached_hash(prev_hash);
                     register_cached_content_length(hash, content_length);
+                    if (m_track_computed_tokens && !m_restore_latest_prefix_block_only) {
+                        m_in_flight_writers.erase(prev_hash);
+                        m_in_flight_writers[hash] = sequence_id;
+                    }
                 }
             }
             for (size_t i = 0; i < num_blocks; ++i) {
@@ -3480,6 +3587,9 @@ private:
                         blocks_for_all_layers[layer_idx]->set_num_computed_tokens(0);
                     }
                     m_block_table[sequence_id][layer_idx].push_back(blocks_for_all_layers[layer_idx]);
+                }
+                if (m_track_computed_tokens && !m_restore_latest_prefix_block_only) {
+                    m_in_flight_writers[hash] = sequence_id;
                 }
             }
             if (m_restore_latest_prefix_block_only && m_linear_attention_live_states.count(sequence_id) == 0) {

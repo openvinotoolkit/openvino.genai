@@ -88,6 +88,14 @@ struct SchedulerConfig {
      */
     SparseAttentionConfig sparse_attention_config;
 
+    /** Compute a shared prompt prefix once for requests that run at the same time. A request whose next prompt
+     * block another running request is computing waits, without taking token budget or KV blocks, and then
+     * restores that block from the prefix cache. It stops waiting when the block is computed, or when the other
+     * request finishes, is cancelled or is preempted. Sharing works on whole KV cache blocks.
+     * Requires enable_prefix_caching.
+     */
+    bool share_in_flight_prefix = false;
+
     std::size_t get_cache_interval(std::size_t kv_block_size) const {
         const std::size_t effective_cache_interval_multiplier =
             cache_interval_multiplier.value_or(DEFAULT_LINEAR_ATTENTION_CACHE_INTERVAL_MULTIPLIER);
@@ -103,6 +111,8 @@ struct SchedulerConfig {
     void validate() const {
         OPENVINO_ASSERT(!enable_prefix_caching || !cache_interval_multiplier.has_value() || cache_interval_multiplier.value() > 0,
                 "SchedulerConfig cache_interval_multiplier must be greater than 0 when prefix caching is enabled");
+        OPENVINO_ASSERT(!share_in_flight_prefix || enable_prefix_caching,
+                        "SchedulerConfig share_in_flight_prefix requires enable_prefix_caching = true, got false");
     }
 
     bool operator==(const SchedulerConfig& other) const {
@@ -110,7 +120,8 @@ struct SchedulerConfig {
                cache_size == other.cache_size && num_linear_attention_blocks == other.num_linear_attention_blocks &&
                dynamic_split_fuse == other.dynamic_split_fuse && use_cache_eviction == other.use_cache_eviction &&
                max_num_seqs == other.max_num_seqs && enable_prefix_caching == other.enable_prefix_caching &&
-               cache_interval_multiplier == other.cache_interval_multiplier;
+               cache_interval_multiplier == other.cache_interval_multiplier &&
+               share_in_flight_prefix == other.share_in_flight_prefix;
     }
 
     /**
@@ -139,6 +150,7 @@ struct SchedulerConfig {
         }
         oss << "  max_num_seqs: " << max_num_seqs << "\n";
         oss << "  enable_prefix_caching: " << std::boolalpha << enable_prefix_caching << "\n";
+        oss << "  share_in_flight_prefix: " << std::boolalpha << share_in_flight_prefix << "\n";
         oss << "  use_sparse_attention: " << std::boolalpha << use_sparse_attention << "\n";
         if (use_sparse_attention) {
             oss << sparse_attention_config.to_string() << "\n";
