@@ -489,19 +489,34 @@ def test_cb_properties_are_extracted_before_vlm_submodels_and_reach_main_pipelin
 
     # Retain the pathlib.Path overload for the global case.
     predictor_arg = f"les_predictor=Path({str(predictor)!r})" if scope == "global" else f"**{extra!r}"
-    code = (
-        "from pathlib import Path; "
-        "from openvino_genai import LLMPipeline, SchedulerConfig; "
-        f"LLMPipeline(Path({str(main)!r}), 'CPU', scheduler_config=SchedulerConfig(), {predictor_arg})"
+    # CPU reports an unsupported predictor only if it reaches language-model compilation.
+    for pipeline, backend in (("LLMPipeline", "PA"), ("VLMPipeline", "SDPA")):
+        code = (
+            "from pathlib import Path; "
+            f"from openvino_genai import {pipeline}; "
+            f"{pipeline}(Path({str(main)!r}), 'CPU', ATTENTION_BACKEND={backend!r}, {predictor_arg})"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, "OPENVINO_LOG_LEVEL": "1"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "[WARNING] LES predictor: device CPU does not support" in (proc.stdout + proc.stderr), pipeline
+
+
+def test_directory_draft_resolves_sampler_overrides_after_inheriting_device():
+    main, draft = _models(TOKEN_IDS, "standalone_draft")
+    inherited = draft_model(
+        draft,
+        "",
+        DEVICE_PROPERTIES={"CPU": {"sampler_num_threads": 0}},
+        MODEL_PROPERTIES={"language_model": {"sampler_num_threads": 2}},
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        env={**os.environ, "OPENVINO_LOG_LEVEL": "1"},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "[WARNING] LES predictor: device CPU does not support" in (proc.stdout + proc.stderr)
+    pipe = LLMPipeline(main, "CPU", scheduler_config=SchedulerConfig(), draft_model=inherited)
+    result = pipe.generate([PROMPT], _generation_config("standalone_draft", apply_chat_template=True))
+    assert result.extended_perf_metrics.get_num_draft_tokens() > 0
 
 
 def test_zero_sampler_threads_rejected_before_generation():

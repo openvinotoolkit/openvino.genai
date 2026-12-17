@@ -114,9 +114,10 @@ TEST(StrategyFactoryTest, DevicePredictorOverridesGlobalAndPreservesOtherPluginP
     EXPECT_EQ(devices.at("GPU").as<ov::AnyMap>().count("les_predictor"), 1u);
 }
 
-TEST(StrategyFactoryTest, LanguagePredictorWinsForTargetAndDraftWithoutLoadingShadowedFiles) {
-    const ov::AnyMap shadowed{{"les_predictor", std::string("overridden.safetensors")}};
-    const ov::AnyMap language{{"les_predictor", ov::genai::LESPredictor{}}};
+TEST(StrategyFactoryTest, LanguageOverridesWinBeforeValidatingTargetAndDraftProperties) {
+    const ov::AnyMap shadowed{{"les_predictor", std::string("overridden.safetensors")},
+                              {"sampler_num_threads", size_t{0}}};
+    const ov::AnyMap language{{"les_predictor", ov::genai::LESPredictor{}}, {"sampler_num_threads", size_t{3}}};
     const ov::AnyMap overlays{
         {"DEVICE_PROPERTIES", ov::AnyMap{{"CPU", shadowed}}},
         ov::device::properties("CPU", shadowed),
@@ -129,9 +130,11 @@ TEST(StrategyFactoryTest, LanguagePredictorWinsForTargetAndDraftWithoutLoadingSh
         properties.insert(ov::genai::draft_model(xml, weights, make_test_tokenizer(), draft_device, overlays));
         const auto config = ov::genai::ModelResolver::extract_genai_properties(properties, "CPU");
         EXPECT_TRUE(config.les_predictor.has_value());
+        EXPECT_EQ(config.sampler_num_threads, 3u);
         EXPECT_TRUE(properties.empty());
         ASSERT_TRUE(config.draft.has_value());
         EXPECT_TRUE(config.draft->cb_properties.les_predictor.has_value());
+        EXPECT_EQ(config.draft->cb_properties.sampler_num_threads, 3u);
         EXPECT_TRUE(config.draft->properties.empty());
     }
 }

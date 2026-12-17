@@ -8,7 +8,9 @@
 #include <optional>
 #include <random>
 
+#include "les_predictor/les_predictor.hpp"
 #include "lm_encoding.hpp"
+#include "logger.hpp"
 #include "lora/helper.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/tokenizer.hpp"
@@ -144,15 +146,30 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     // export has no speech models, and a speech request then throws.
     std::unique_ptr<LFM3OmniSpeechEngine> m_speech_engine;
 private:
-    // Slice-before-matmul rewrites LM logits to be produced only for the last token.
-    // After this transformation, default path returns logits with seq_len == 1,
-    // i.e. [N, 1, vocab_size], not [N, conversation length, vocab_size].
     void compile_language_model(const std::shared_ptr<ov::Model>& language_model,
                                 const std::string& device,
-                                const ov::AnyMap& properties) {
-        utils::apply_slice_before_matmul_transformation(language_model);
-        m_language = utils::singleton_core().compile_model(
-            language_model, device, properties).create_infer_request();
+                                const ov::AnyMap& properties,
+                                const utils::KVAxesPosition& kv_pos,
+                                const std::optional<LESPredictor>& predictor) {
+        ov::CompiledModel compiled_language_model;
+        if (m_is_npu) {
+            if (predictor) {
+                GENAI_WARN("LES predictor: device %s does not support LES, the predictor is not used", device.c_str());
+            }
+            utils::KVDesc kv_desc;
+            std::tie(compiled_language_model, kv_desc) = utils::compile_decoder_for_npu(language_model, properties, kv_pos);
+            m_max_prompt_len = kv_desc.max_prompt_len;
+        } else {
+            // Slice-before-matmul restricts logits to the last token on non-NPU devices.
+            utils::apply_slice_before_matmul_transformation(language_model);
+            utils::SharedOptional<const ov::AnyMap> lm_properties(&properties);
+            if (predictor) {
+                les::add_plugin_properties(lm_properties, device, language_model, *predictor);
+            }
+            compiled_language_model = utils::singleton_core().compile_model(language_model, device, *lm_properties);
+        }
+        utils::print_compiled_model_properties(compiled_language_model, "VLM language model");
+        m_language = compiled_language_model.create_infer_request();
         m_language.get_tensor("attention_mask").set_shape({1, 0});
         if (m_adapter_controller) {
             // Initialize LoRA state before the first generation and reuse constructor-prepared tensors.
@@ -196,7 +213,8 @@ private:
         const std::filesystem::path& models_dir,
         const std::string& device,
         const ov::AnyMap& properties,
-        const std::optional<Tokenizer>& tokenizer = std::nullopt
+        const std::optional<Tokenizer>& tokenizer = std::nullopt,
+        const std::optional<LESPredictor>& predictor = std::nullopt
     ) {
         m_is_npu = device.find("NPU") != std::string::npos;
 
@@ -245,33 +263,10 @@ private:
             m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
         }
 
-        ov::CompiledModel compiled_language_model;
         if (m_is_npu) {
-            utils::KVDesc kv_desc;
             update_npu_properties(models_dir, lm_properties);
-            std::tie(compiled_language_model, kv_desc) = utils::compile_decoder_for_npu(
-                language_model,
-                lm_properties,
-                kv_pos);
-            m_max_prompt_len = kv_desc.max_prompt_len;
-        } else {
-            // Slice-before-matmul rewrites LM logits to be produced only for the last token.
-            // After this transformation, the non-NPU path returns logits with seq_len == 1,
-            // i.e. [N, 1, vocab_size], not [N, conversation length, vocab_size].
-            utils::apply_slice_before_matmul_transformation(language_model);
-            compiled_language_model = utils::singleton_core().compile_model(
-                language_model, device, lm_properties);
         }
-        ov::genai::utils::print_compiled_model_properties(compiled_language_model, "VLM language model");
-
-        m_language = compiled_language_model.create_infer_request();
-        m_language.get_tensor("attention_mask").set_shape({1, 0});
-        if (m_adapter_controller) {
-            // Initialize LoRA state before the first generation and reuse constructor-prepared tensors.
-            // Subsequent unchanged applies on this request can then skip state uploads.
-            m_adapter_controller->apply(m_language);
-        }
-
+        compile_language_model(language_model, device, lm_properties, kv_pos, predictor);
         finalize_initialization(language_model, kv_pos);
         if (m_vlm_config.model_type == VLMModelType::LFM3_OMNI && !m_is_npu &&
             std::all_of(LFM3_SPEECH_MODELS.begin(), LFM3_SPEECH_MODELS.end(), [&models_dir](const char* name) {
@@ -288,7 +283,8 @@ private:
         const Tokenizer& tokenizer,
         const std::filesystem::path& config_dir_path,
         const std::string& device,
-        const ov::AnyMap& properties
+        const ov::AnyMap& properties,
+        const std::optional<LESPredictor>& predictor = std::nullopt
     ) {
         m_is_npu = device.find("NPU") != std::string::npos;
         OPENVINO_ASSERT(!m_is_npu,
@@ -320,7 +316,7 @@ private:
             m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
         }
 
-        compile_language_model(language_model, device, lm_properties);
+        compile_language_model(language_model, device, lm_properties, kv_pos, predictor);
         finalize_initialization(language_model, kv_pos);
         if (m_vlm_config.model_type == VLMModelType::LFM3_OMNI &&
             std::all_of(LFM3_SPEECH_MODELS.begin(), LFM3_SPEECH_MODELS.end(), [&models_map](const char* name) {
@@ -340,7 +336,8 @@ public:
                     std::shared_ptr<InputsEmbedder> embedder,
                     const GenerationConfig& generation_config,
                     const std::string& device,
-                    const ov::AnyMap& properties)
+                    const ov::AnyMap& properties,
+                    const std::optional<LESPredictor>& predictor)
         : m_generation_config(generation_config),
           m_vlm_config(vlm_config) {
         m_inputs_embedder = std::move(embedder);
@@ -355,7 +352,7 @@ public:
             set_foreign_tensor_name_prefix(*m_generation_config.adapters, m_inputs_embedder->get_lora_tensor_prefix());
             m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
         }
-        compile_language_model(language_model, device, lm_properties);
+        compile_language_model(language_model, device, lm_properties, kv_pos, predictor);
         finalize_initialization(language_model, kv_pos);
     }
 
@@ -406,13 +403,14 @@ public:
         const Tokenizer& tokenizer,
         const std::string& device,
         const ov::AnyMap& properties,
-        const GenerationConfig& generation_config
+        const GenerationConfig& generation_config,
+        const std::optional<LESPredictor>& predictor
     ) :
         m_generation_config{generation_config},
         m_vlm_config{
             utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json")
         } {
-        initialize_from_model_and_dir(language_model, models_dir, device, properties, tokenizer);
+        initialize_from_model_and_dir(language_model, models_dir, device, properties, tokenizer, predictor);
     }
 
     VLMPipelineImpl(
@@ -422,13 +420,14 @@ public:
         const std::filesystem::path& config_dir_path,
         const std::string& device,
         const ov::AnyMap& properties,
-        const GenerationConfig& generation_config
+        const GenerationConfig& generation_config,
+        const std::optional<LESPredictor>& predictor
     ) :
         m_generation_config{generation_config},
         m_vlm_config{
             utils::from_config_json_if_exists<VLMConfig>(config_dir_path, "config.json")
         } {
-        initialize_from_model_and_map(language_model, models_map, tokenizer, config_dir_path, device, properties);
+        initialize_from_model_and_map(language_model, models_map, tokenizer, config_dir_path, device, properties, predictor);
     }
 
     VLMDecodedResults generate(
@@ -1215,14 +1214,16 @@ VLMPipeline::VLMPipeline(
                     std::move(embedder),
                     resolved.generation_config,
                     device,
-                    resolved.plugin_properties);
+                    resolved.plugin_properties,
+                    resolved.genai_properties.les_predictor);
             }
             return std::make_shared<VLMPipelineImpl>(resolved.language_model,
                                                      models_dir,
                                                      resolved.tokenizer,
                                                      device,
                                                      resolved.submodel_properties,
-                                                     resolved.generation_config);
+                                                     resolved.generation_config,
+                                                     resolved.genai_properties.les_predictor);
         });
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());
@@ -1256,7 +1257,8 @@ VLMPipeline::VLMPipeline(
                                                      config_dir_path,
                                                      device,
                                                      resolved.submodel_properties,
-                                                     generation_config);
+                                                     generation_config,
+                                                     resolved.genai_properties.les_predictor);
         });
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());

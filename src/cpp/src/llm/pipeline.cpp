@@ -98,17 +98,24 @@ std::pair<std::string, Any> generation_config(const GenerationConfig& config) {
     return {utils::CONFIG_ARG_NAME, Any::make<GenerationConfig>(config)};
 }
 
+namespace {
+ContinuousBatchingProperties extract_draft_cb_properties(ov::AnyMap& properties, const std::string& device) {
+    ContinuousBatchingProperties result;
+    // For an inherited device, ModelResolver must see all layers together to apply language-model overrides last.
+    if (!device.empty()) {
+        utils::strip_sampler_num_threads(properties, device, result.sampler_num_threads);
+        les::extract_from_properties(properties, result.les_predictor, device);
+    }
+    return result;
+}
+}  // namespace
+
 std::pair<std::string, Any> draft_model(
     const std::filesystem::path& models_path,
     const std::string& device,
     const ov::AnyMap& properties) {
     auto [plugin_config, scheduler_config] = utils::extract_scheduler_config(properties);
-    ContinuousBatchingProperties cb_properties;
-    utils::strip_sampler_num_threads(plugin_config, device, cb_properties.sampler_num_threads);
-    // For an inherited device, let ModelResolver apply all predictor overrides together.
-    if (!device.empty()) {
-        les::extract_from_properties(plugin_config, cb_properties.les_predictor, device);
-    }
+    auto cb_properties = extract_draft_cb_properties(plugin_config, device);
 
     const bool is_mtp = std::filesystem::exists(models_path / "openvino_mtp_model.xml");
     const std::filesystem::path openvino_model_name = is_mtp ? "openvino_mtp_model.xml" : "openvino_model.xml";
@@ -132,11 +139,7 @@ std::pair<std::string, Any> draft_model(
     const ov::AnyMap& properties,
     const ov::genai::GenerationConfig& generation_config) {
     auto [plugin_config, scheduler_config] = utils::extract_scheduler_config(properties);
-    ContinuousBatchingProperties cb_properties;
-    utils::strip_sampler_num_threads(plugin_config, device, cb_properties.sampler_num_threads);
-    if (!device.empty()) {
-        les::extract_from_properties(plugin_config, cb_properties.les_predictor, device);
-    }
+    auto cb_properties = extract_draft_cb_properties(plugin_config, device);
 
     auto model = utils::singleton_core().read_model(model_str, weights_tensor);
     ContinuousBatchingStrategyFactory::apply_draft_rt_info(model, plugin_config);
