@@ -169,6 +169,7 @@ DecodedResults StatefulLLMPipeline::generate(
     auto start_time = std::chrono::steady_clock::now();
 
     GenerationConfig config = resolve_generation_config(generation_config);
+    utils::assert_no_token_logprobs_for_text(config);
 
     TokenizedInputs encoded_input;
     auto tokenization_start_time = start_time;
@@ -286,6 +287,7 @@ DecodedResults StatefulLLMPipeline::generate(
     auto start_time = std::chrono::steady_clock::now();
 
     GenerationConfig config = resolve_generation_config(generation_config);
+    utils::assert_no_token_logprobs_for_text(config);
 
     OPENVINO_ASSERT(config.apply_chat_template, "Chat template must be applied when using ChatHistory in generate method.");
     OPENVINO_ASSERT(!m_tokenizer.get_chat_template().empty(), "Chat template must not be empty when using ChatHistory in generate method.");

@@ -23,6 +23,13 @@ class Text2VideoEvaluator(BaseEvaluator):
     DEF_HEIGHT = 480
     DEF_GUIDANCE_SCALE = 3
     DEF_GUIDANCE_RESCALE = 0
+    DEF_DECODE_TIMESTEP = None
+    DEF_DECODE_NOISE_SCALE = None
+
+    @staticmethod
+    def _get_optional_data_value(row, key, default):
+        value = row.get(key, default)
+        return default if pd.isna(value) else value
 
     def __init__(
         self,
@@ -38,6 +45,8 @@ class Text2VideoEvaluator(BaseEvaluator):
         seed=42,
         is_genai=False,
         empty_adapters=False,
+        decode_timestep=DEF_DECODE_TIMESTEP,
+        decode_noise_scale=DEF_DECODE_NOISE_SCALE,
     ) -> None:
         assert base_model is not None or gt_data is not None, (
             "Video generation pipeline for evaluation or ground truth data must be defined"
@@ -57,6 +66,8 @@ class Text2VideoEvaluator(BaseEvaluator):
         self.empty_adapters = empty_adapters
         self.num_frames = num_frames or self.DEF_NUM_FRAMES
         self.frame_rate = self.DEF_FRAME_RATE
+        self.decode_timestep = decode_timestep
+        self.decode_noise_scale = decode_noise_scale
 
         if base_model:
             self.gt_data = self._generate_data(base_model, gen_video_fn, os.path.join(self.gt_dir, "reference"))
@@ -126,10 +137,16 @@ class Text2VideoEvaluator(BaseEvaluator):
             frame_rate=self.DEF_FRAME_RATE,
             guidance_scale=self.DEF_GUIDANCE_SCALE,
             guidance_rescale=self.DEF_GUIDANCE_RESCALE,
+            decode_timestep=None,
+            decode_noise_scale=None,
             generator=None,
             empty_adapters=False,
         ):
             kwargs = {"negative_prompt": negative_prompt} if guidance_scale > 1 else {}
+            if decode_timestep is not None:
+                kwargs["decode_timestep"] = decode_timestep
+            if decode_noise_scale is not None:
+                kwargs["decode_noise_scale"] = decode_noise_scale
             with torch.no_grad():
                 output = model(
                     prompt=prompt,
@@ -162,8 +179,22 @@ class Text2VideoEvaluator(BaseEvaluator):
         else:
             data = pd.DataFrame.from_dict(self.collect_default_data())
 
-        inputs = data.values if self.num_samples is None else data.values[: self.num_samples]
-        res_data = dict(zip(data_keys, map(list, zip(*inputs))))
+        optional_data_defaults = {
+            "negative_prompt": "",
+            "width": self.DEF_WIDTH,
+            "height": self.DEF_HEIGHT,
+            "guidance_scale": self.DEF_GUIDANCE_SCALE,
+        }
+        for key, default_value in optional_data_defaults.items():
+            if key not in data:
+                data[key] = default_value
+
+        if self.num_samples is not None:
+            data = data.iloc[: self.num_samples]
+
+        res_data = {key: data[key].tolist() for key in data_keys}
+        decode_timesteps = []
+        decode_noise_scales = []
         videos = []
 
         rng = torch.Generator(device="cpu")
@@ -171,28 +202,41 @@ class Text2VideoEvaluator(BaseEvaluator):
         if not os.path.exists(videos_dir):
             os.makedirs(videos_dir)
 
-        for i, input in tqdm(enumerate(inputs), total=len(inputs), desc="Evaluate pipeline"):
+        for i, (_, row) in tqdm(enumerate(data.iterrows()), total=len(data), desc="Evaluate pipeline"):
             set_seed(self.seed)
             rng = rng.manual_seed(self.seed)
-            guidance_rescale = input[5] if len(input) > 5 else self.DEF_GUIDANCE_RESCALE
+            decode_timestep = self._get_optional_data_value(row, "decode_timestep", self.decode_timestep)
+            decode_noise_scale = self._get_optional_data_value(row, "decode_noise_scale", self.decode_noise_scale)
+            decode_kwargs = {}
+            if decode_timestep is not None:
+                decode_kwargs["decode_timestep"] = decode_timestep
+            if decode_noise_scale is not None:
+                decode_kwargs["decode_noise_scale"] = decode_noise_scale
             frames = generation_fn(
                 model,
-                prompt=input[0],
-                negative_prompt=input[1],
+                prompt=row["prompt"],
+                negative_prompt=row["negative_prompt"],
                 num_inference_steps=self.num_inference_steps,
-                width=input[2],
-                height=input[3],
+                width=row["width"],
+                height=row["height"],
                 num_frames=self.num_frames,
                 frame_rate=self.frame_rate,
-                guidance_scale=input[4],
-                guidance_rescale=guidance_rescale,
+                guidance_scale=row["guidance_scale"],
+                guidance_rescale=row.get("guidance_rescale", self.DEF_GUIDANCE_RESCALE),
                 generator=openvino_genai.TorchGenerator(self.seed) if self.is_genai else rng,
                 empty_adapters=self.empty_adapters,
+                **decode_kwargs,
             )
+            decode_timesteps.append(decode_timestep)
+            decode_noise_scales.append(decode_noise_scale)
             video_path = os.path.join(videos_dir, f"video_{i}.mp4")
             export_to_video(frames, video_path, self.frame_rate)
             videos.append(video_path)
 
+        if any(value is not None for value in decode_timesteps):
+            res_data["decode_timestep"] = decode_timesteps
+        if any(value is not None for value in decode_noise_scales):
+            res_data["decode_noise_scale"] = decode_noise_scales
         res_data["videos"] = videos
         df = pd.DataFrame(res_data)
 

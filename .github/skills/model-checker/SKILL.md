@@ -1,16 +1,16 @@
 ---
 name: model-checker
-description: "Validate a newly supported optimum-intel model with OpenVINO GenAI. Use when: checking new model support, verifying model export to OpenVINO IR, running GenAI inference test with llm_bench, benchmarking model accuracy with who-what-benchmark."
+description: "Validate a newly supported genai-cli or optimum-intel model with OpenVINO GenAI. Use when: checking new model support, verifying model export to OpenVINO IR with genai-cli or optimum-cli, running GenAI inference test with llm_bench, benchmarking model accuracy with who-what-benchmark."
 argument-hint: "model_id and task (e.g. tencent/HY-MT1.5-1.8B text-generation-with-past)"
 ---
 
 # Model Checker
 
-Validates that a HuggingFace model exported via optimum-intel works correctly with OpenVINO GenAI pipelines and passes accuracy benchmarks.
+Validates that a HuggingFace model exported via genai-cli (default) or optimum-cli works correctly with OpenVINO GenAI pipelines and passes accuracy benchmarks. genai-cli converts a model with its native exporter when the model type has one, and through optimum-intel otherwise.
 
 ## When to Use
 
-- A new model was added to optimum-intel and needs GenAI validation
+- A new model was added to genai-cli or optimum-intel and needs GenAI validation
 - Verify a HuggingFace model exports to OpenVINO IR and runs inference
 - Check model accuracy after conversion using who-what-benchmark
 
@@ -18,8 +18,8 @@ Validates that a HuggingFace model exported via optimum-intel works correctly wi
 
 The user must provide:
 
-- **model_id**: HuggingFace model identifier (e.g. `tencent/HY-MT1.5-1.8B`) **or** path to an existing OpenVINO IR directory (e.g. `/tmp/my_model_ir`). When a local path is provided, export is skipped automatically.
-- **task**: optimum-cli export task. Supported values:
+- **model_id**: HuggingFace model identifier (e.g. `tencent/HY-MT1.5-1.8B`), path to an existing OpenVINO IR directory (e.g. `/tmp/my_model_ir`), **or** path to a local checkpoint directory. A directory with OpenVINO IRs (`openvino*.xml`) skips the export; any other directory is exported as a checkpoint.
+- **task**: export task, as named by optimum-cli (genai-cli takes the same). Supported values:
   - `text-generation-with-past`
   - `image-text-to-text`
   - `text-to-image`
@@ -28,6 +28,8 @@ The user must provide:
   - `text-classification`
   - `text-to-video`
   - `automatic-speech-recognition`
+- Optional **exporter**: `genai-cli` (default) or `optimum-cli`.
+- Optional **hf_model**: HuggingFace model identifier or local checkpoint used as the WWB reference when **model_id** is an IR directory without the PyTorch weights.
 
 ## Prerequisites
 
@@ -55,8 +57,11 @@ python3 .github/skills/model-checker/scripts/check_model.py \
 ```
 
 Determine `<model_type>` from the model's `config.json`. When `--model-id` is a
-path to an existing directory, the script treats it as a pre-converted OpenVINO
-IR model and automatically skips the export step. Keep each model type in its
+path to a directory with OpenVINO IRs, the script uses it as the pre-converted
+model and automatically skips the export step. Add `--exporter optimum-cli` to export
+with optimum-cli instead of genai-cli, `--hf-model <checkpoint>` to give an IR directory
+its HF reference, and `--trust-remote-code` only when the user agreed to run the
+model's remote code. Keep each model type in its
 own work directory so parallel or resumed enablement runs do not overwrite one
 another's artifacts.
 
@@ -66,7 +71,7 @@ Run `python3 .github/skills/model-checker/scripts/check_model.py --help` for the
 
 When a previous run already passed some steps (e.g. export succeeded but inference test failed), use skip flags to avoid repeating expensive passed steps:
 
-- `--skip-export` — reuse existing IR in `<work-dir>/model_ir` instead of re-exporting (avoids re-downloading weights). When `--model-id` is a local path, export is bypassed automatically and that directory is used directly instead of `<work-dir>/model_ir`.
+- `--skip-export` — reuse existing IR in `<work-dir>/model_ir` instead of re-exporting (avoids re-downloading weights). When `--model-id` is a local IR directory, export is bypassed automatically and that directory is used directly instead of `<work-dir>/model_ir`.
 - `--skip-llm-bench` — skip the llm_bench inference test
 - `--skip-wwb` — skip the who-what-benchmark accuracy check
 - `--skip-wwb-ground-truth` — skip WWB ground-truth collection and reuse `<work-dir>/wwb/gt.csv`; useful when iterating on GenAI target evaluation after ground truth was already collected
@@ -79,18 +84,16 @@ The script logs progress for each step and exits with code 0 (pass) or non-zero 
 
 **Pass criteria:**
 
-- Export: exit code 0
-- Inference test (llm_bench): exit code 0, metrics line logged
-- WWB accuracy (depends on `--wwb-base` mode):
-  - `--wwb-base optimum` (default):
-    1. Optimum ground truth generation: exit code 0
-    2. GenAI target evaluation: similarity ≥ `SIMILARITY_THRESHOLD`
-  - `--wwb-base hf`:
-    1. HF ground truth generation: exit code 0
-    2. Optimum target evaluation: similarity ≥ `SIMILARITY_THRESHOLD`
-    3. GenAI target evaluation: similarity ≥ `SIMILARITY_THRESHOLD`
+- Export (`genai_cli_export` or `optimum_export`): exit code 0
+- Inference test (llm_bench, GenAI and Optimum backends): exit code 0, metrics line logged
+- WWB accuracy:
+  1. HF ground truth generation: exit code 0
+  2. Optimum target evaluation: similarity ≥ `WWB_SIMILARITY_THRESHOLD`
+  3. GenAI target evaluation: similarity ≥ `WWB_SIMILARITY_THRESHOLD`
 
   Note: the WWB step is skipped automatically for `automatic-speech-recognition` (no WWB support).
+
+  With genai-cli, a model that genai-cli converts natively skips the Optimum backend steps (`llm_bench_optimum`, `wwb_optimum_target_eval`): optimum-intel cannot load those IRs. The log names the transformers version of the native exporter and warns when the installed one differs, because the HF ground truth runs with the installed one. genai-cli exports every other model through optimum-intel, and all steps run.
 
 **Log files:** each tool writes its own dedicated log; paths are printed during execution. When a step fails, read the corresponding log for the full traceback and context before drawing any conclusions.
 
