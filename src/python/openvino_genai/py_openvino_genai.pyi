@@ -2050,6 +2050,7 @@ class GenerationConfig:
         include_stop_str_in_output: if set to true stop string that matched generation will be included in generation output (default: false)
         stop_token_ids: a set of tokens that will cause pipeline to stop generating further tokens.
         echo:           if set to true, the model will echo the prompt in the output.
+                        Image and video embeddings of visual language models that have no tokens for them are returned as negative token ids with log probability 1.
         logprobs:       if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
                         Any logprobs > 1 is treated as logprobs == 1. The log-probabilities of other tokens are requested with top_logprobs and logprob_token_ids. (default: 0).
         top_logprobs:   the number of most likely tokens whose log-probabilities are returned for each generated token in the top_logprobs result field.
@@ -3130,6 +3131,7 @@ class LLMPipeline:
             include_stop_str_in_output: if set to true stop string that matched generation will be included in generation output (default: false)
             stop_token_ids: a set of tokens that will cause pipeline to stop generating further tokens.
             echo:           if set to true, the model will echo the prompt in the output.
+                            Image and video embeddings of visual language models that have no tokens for them are returned as negative token ids with log probability 1.
             logprobs:       if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
                             Any logprobs > 1 is treated as logprobs == 1. The log-probabilities of other tokens are requested with top_logprobs and logprob_token_ids. (default: 0).
             top_logprobs:   the number of most likely tokens whose log-probabilities are returned for each generated token in the top_logprobs result field.
@@ -3251,6 +3253,7 @@ class LLMPipeline:
             include_stop_str_in_output: if set to true stop string that matched generation will be included in generation output (default: false)
             stop_token_ids: a set of tokens that will cause pipeline to stop generating further tokens.
             echo:           if set to true, the model will echo the prompt in the output.
+                            Image and video embeddings of visual language models that have no tokens for them are returned as negative token ids with log probability 1.
             logprobs:       if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
                             Any logprobs > 1 is treated as logprobs == 1. The log-probabilities of other tokens are requested with top_logprobs and logprob_token_ids. (default: 0).
             top_logprobs:   the number of most likely tokens whose log-probabilities are returned for each generated token in the top_logprobs result field.

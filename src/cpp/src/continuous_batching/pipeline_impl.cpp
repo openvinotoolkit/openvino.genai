@@ -368,13 +368,6 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
                     "Beam search is not supported for this model because it has suppressed token ids");
-    if (sampling_params_copy.echo && prompt_ids) {
-        const int64_t* ids = prompt_ids->data<const int64_t>();
-        // vlm_utils::insert_image_placeholders() marks the positions of image embeddings with negative ids.
-        OPENVINO_ASSERT(std::none_of(ids, ids + prompt_ids->get_size(), [](int64_t id) { return id < 0; }),
-                        "'echo' is not supported for this model when the prompt contains images or videos "
-                        "because their positions have no token ids");
-    }
     if (utils::requests_token_logprobs(sampling_params_copy)) {
         // The pipeline that verifies draft candidates takes their tokens without the results.
         OPENVINO_ASSERT(!m_is_validation_mode_enabled,
@@ -1725,7 +1718,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
              token_logits_offset++, token_id_offset++) {
             float* token_logits = (sequence_group_logits_data + token_logits_offset * vocab_size);
             int64_t token_id = sequence_group->get_prompt_ids()[token_id_offset];
-            float token_logit = token_logits[token_id];
 
             // find max value for log softmax
             float max_value = -std::numeric_limits<float>::infinity();
@@ -1745,7 +1737,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fill_prompt_log_probs(
                                                          return accumulated + std::exp(to_add - max_value);
                                                      }));
 
-            sequence_group->append_prompt_log_prob(token_logit - max_value - log_sum);
+            // a negative id is a placeholder of an image embedding, it gets the "fake" log prob of the first position
+            sequence_group->append_prompt_log_prob(token_id < 0 ? 1.0f
+                                                                : token_logits[token_id] - max_value - log_sum);
             if (are_token_logprobs_requested) {
                 PositionLogprobs position_logprobs = get_position_logprobs(Logits{token_logits, vocab_size},
                                                                            max_value + log_sum,

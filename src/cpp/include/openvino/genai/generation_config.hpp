@@ -608,6 +608,7 @@ struct OPENVINO_GENAI_EXPORTS ReasoningConfig {
  * @param include_stop_str_in_output if set to true stop string that matched generation will be included in generation output (default: false)
  * @param stop_token_ids A set of tokens that will cause pipeline to stop generating further tokens.
  * @param echo if set to true, output will include user prompt (default: false).
+ *        Image and video embeddings of visual language models that have no tokens for them are returned as negative token ids with log probability 1.
  * @param logprobs if greater than 0, the log-probability of each generated token is computed, if set to 0, logprobs are not computed and value 0.0 is returned.
  *                 Any logprobs > 1 is treated as logprobs == 1. The log-probabilities of other tokens are requested with top_logprobs and logprob_token_ids. (default: 0).
  * @param top_logprobs the number of most likely tokens whose log-probabilities are returned for each generated token in the top_logprobs result field.
