@@ -25,6 +25,8 @@ namespace gguf_utils {
 extern const std::string GGUF_MODEL_PART;
 extern const std::string GGUF_MODEL_PART_MTP;
 
+inline constexpr char LOGITS_VOCAB_EXTENSION[] = "genai_logits_vocab_extension";
+
 struct GGUFProperties {
     ov::AnyMap rest;
     bool enable_save_ov_model = false;

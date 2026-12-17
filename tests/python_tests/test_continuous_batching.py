@@ -52,7 +52,6 @@ from utils.ov_genai_pipelines import (
     generate_and_compare,
     prepare_generation_config_by_pipe_type,
     convert_decoded_results_to_generation_result,
-    GenerationChatInputsType,
 )
 from utils.comparation import compare_generation_results
 from data.models import CHAT_MODELS_LIST, LINEAR_ATTENTION_MODELS_LIST
@@ -298,14 +297,10 @@ def test_cb_streamer_vs_return_vs_stateful(model_facebook_opt_125m: OVConvertedM
         PipelineType.SPECULATIVE_DECODING,
     ] 
 )
-@pytest.mark.parametrize("input_type", [
-    GenerationChatInputsType.STRING,
-    GenerationChatInputsType.CHAT_HISTORY])
 def test_chat_scenario_vs_stateful(
     llm_model: OVConvertedModelSchema, 
     generation_config_kwargs: dict, 
     pipeline_type: PipelineType,
-    input_type: GenerationChatInputsType
 ):
     models_path = llm_model.models_path
 
@@ -323,28 +318,16 @@ def test_chat_scenario_vs_stateful(
     )
 
     ov_pipe.set_generation_config(generation_config)
-    
-    if input_type == GenerationChatInputsType.STRING:
-        ov_pipe.start_chat()
-        cb_pipe.start_chat()
-    
-        for question in COMMON_QUESTIONS:
-            generated = cb_pipe.generate(question, generation_config=generation_config)
-            reference = ov_pipe.generate(question)
-            assert generated == reference
 
-        # Test that finish_chat() doesn't fail just in case.
-        cb_pipe.finish_chat()
-    elif input_type == GenerationChatInputsType.CHAT_HISTORY:
-        chat_history = ChatHistory()
-        for question in COMMON_QUESTIONS:
-            chat_history.append({"role": "user", "content": question})
-            cb_decoded_results = cb_pipe.generate(chat_history, generation_config=generation_config)
-            generated = cb_decoded_results.texts[0]
-            stateful_decoded_results = ov_pipe.generate(chat_history)
-            reference = stateful_decoded_results.texts[0]
-            chat_history.append({"role": "assistant", "content": generated})
-            assert generated == reference
+    chat_history = ChatHistory()
+    for question in COMMON_QUESTIONS:
+        chat_history.append({"role": "user", "content": question})
+        cb_decoded_results = cb_pipe.generate(chat_history, generation_config=generation_config)
+        generated = cb_decoded_results.texts[0]
+        stateful_decoded_results = ov_pipe.generate(chat_history)
+        reference = stateful_decoded_results.texts[0]
+        chat_history.append({"role": "assistant", "content": generated})
+        assert generated == reference
 
 
 @pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)

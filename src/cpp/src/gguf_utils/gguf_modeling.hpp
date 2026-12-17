@@ -9,16 +9,26 @@
 #include "openvino/openvino.hpp"
 #include "openvino/genai/extensions.hpp"
 
-/// \brief Load a .gguf file with the OpenVINO GGUF frontend and adapt it to GenAI.
+namespace ov::frontend {
+class FrontEnd;
+class FrontEndManager;
+}
+
+/// \brief Load the GGUF frontend from \p manager and register the GGUF frontend extensions on it.
+std::shared_ptr<ov::frontend::FrontEnd> load_gguf_frontend(ov::frontend::FrontEndManager& manager,
+                                                           const ov::genai::ExtensionList& extensions);
+
+/// \brief Load a .gguf file with the given GGUF frontend and adapt it to GenAI.
 ///
 /// Returns the named models from ov::frontend::gguf::adapt_to_genai for a decoder GGUF.
-/// Extensions are registered with this frontend instance before loading the model. Non-empty
-/// load_options are passed to FrontEnd::load (e.g. gguf_model_part); options.input selects the
-/// language model's input contract (EMBEDS_TO_LOGITS also returns "text_embeddings").
-ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model_path,
-                                                        const ov::genai::ExtensionList& frontend_extensions,
-                                                        const ov::AnyMap& load_options = {},
-                                                        const ov::frontend::gguf::GenAIAdaptOptions& options = {});
+/// Non-empty load_options are forwarded to FrontEnd::load to select a model part.
+ov::frontend::gguf::ModelMap convert_gguf_with_frontend(ov::frontend::FrontEnd& frontend,
+                                                        const std::string& model_path,
+                                                        const ov::frontend::gguf::GenAIAdaptOptions& options = {},
+                                                        const ov::AnyMap& load_options = {});
+
+std::shared_ptr<ov::Model> get_gguf_language_model(const ov::frontend::gguf::ModelMap& models,
+                                                   const std::string& model_path);
 
 /// \brief Convert a decoder .gguf for an embeddings-input pipeline (MTP): returns "language" (inputs_embeds ->
 /// logits) and "text_embeddings" (the token lookup), with the tokenizer rt_info on "language".

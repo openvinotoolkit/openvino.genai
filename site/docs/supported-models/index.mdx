@@ -75,6 +75,16 @@ pip install diffusers==0.41.0 transformers==5.15.1
 
 <VideoGenerationModelsTable />
 
+:::warning Video Generation Models Notes
+#### LTX-Video {#ltx-video-notes}
+
+Exporting `Lightricks/LTX-Video-0.9.5` with `optimum-cli` requires an `optimum-intel` revision that includes [huggingface/optimum-intel#2024](https://github.com/huggingface/optimum-intel/pull/2024) (commit `cd3363521fdd460a756de08c6726098765672748` or newer):
+
+```bash
+pip install "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@cd3363521fdd460a756de08c6726098765672748"
+```
+:::
+
 ## Vision Language Models (VLMs)
 
 :::tip LoRA Support
@@ -143,6 +153,12 @@ generation_config.set_eos_token_id(pipe.get_tokenizer().get_eos_token_id())
 #### phi4mm {#phi4mm-notes}
 
 Apply https://huggingface.co/microsoft/Phi-4-multimodal-instruct/discussions/78/files to fix the model export for `transformers>=4.50`
+
+The model repository includes `vision-lora` and `speech-lora` adapters for the language model.
+The original model applies `vision-lora` to image inputs, `speech-lora` to audio inputs, and no adapter to text-only inputs.
+`optimum-cli` exports the language model without the adapters.
+To get the original model's results for image inputs, pass `vision-lora/adapter_model.safetensors` with `adapters`.
+Set `alpha` to `lora_alpha / r` from `vision-lora/adapter_config.json`, which is `2.0`.
 
 #### VideoChat-Flash {#videochat-flash-notes}
 

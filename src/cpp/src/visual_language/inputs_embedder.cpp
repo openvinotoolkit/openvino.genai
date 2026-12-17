@@ -12,7 +12,7 @@
 #include "visual_language/qwen2_5_vl/classes.hpp"
 #include "visual_language/qwen3_vl/classes.hpp"
 #include "visual_language/qwen3_5/classes.hpp"
-#include "visual_language/qwen4_exp/classes.hpp"
+#include "visual_language/qwen4/classes.hpp"
 #include "visual_language/qwen3_omni/classes.hpp"
 #include "automatic_speech_recognition/models/qwen3-asr/split/inputs_embedder.hpp"
 #include "visual_language/phi3_vision/classes.hpp"
@@ -62,14 +62,11 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedder::IInputsEmbedder::g
     return get_position_ids(inputs_embeds_size, history_size);
 }
 
-void InputsEmbedder::IInputsEmbedder::start_chat(const std::string& system_message) {
+void InputsEmbedder::IInputsEmbedder::start_chat() {
     m_is_chat_conversation = true;
     m_cached_text_embeds = ov::Tensor();
     if (!m_cache_state.get_state().empty()) {
         m_cache_state.reset_state();
-    }
-    if (system_message.empty()) {
-        return;
     }
 }
 
@@ -384,8 +381,10 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
 
     if (vlm_config.model_type == VLMModelType::MINICPM) {
         m_impl = std::make_shared<InputsEmbedderMiniCPM>(vlm_config, source, tokenizer, device, device_config);
-    } else if (vlm_config.model_type == VLMModelType::MINICPMV4_6 ||
-               vlm_config.model_type == VLMModelType::MINICPM_OCR) {
+    } else if (
+        vlm_config.model_type == VLMModelType::MINICPMV4_6 ||
+        vlm_config.model_type == VLMModelType::MINICPM_OCR
+    ) {
         m_impl = std::make_shared<InputsEmbedderMiniCPMV4_6>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::LFM3_VL) {
         m_impl = std::make_shared<InputsEmbedderLFM3VL>(vlm_config, source, tokenizer, device, device_config);
@@ -411,10 +410,14 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
         m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_VL) {
         m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, source, tokenizer, device, device_config);
-    } else if (vlm_config.model_type == VLMModelType::QWEN4_EXP) {
-        m_impl = std::make_shared<InputsEmbedderQwen4_Exp>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_5 || vlm_config.model_type == VLMModelType::QWEN3_5_MOE) {
         m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, source, tokenizer, device, device_config);
+    } else if (
+        vlm_config.model_type == VLMModelType::QWEN4 ||
+        vlm_config.model_type == VLMModelType::QWEN4_EXP ||
+        vlm_config.model_type == VLMModelType::QWEN4_MOE
+    ) {
+        m_impl = std::make_shared<InputsEmbedderQwen4>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_OMNI) {
         m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_ASR) {
@@ -423,9 +426,7 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
         m_impl = std::make_shared<InputsEmbedderGemma3>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::GEMMA3N) {
         m_impl = std::make_shared<InputsEmbedderGemma3n>(vlm_config, source, tokenizer, device, device_config);
-    } else if (vlm_config.model_type == VLMModelType::GEMMA4) {
-        m_impl = std::make_shared<InputsEmbedderGemma4>(vlm_config, source, tokenizer, device, device_config);
-    } else if (vlm_config.model_type == VLMModelType::GEMMA4_UNIFIED) {
+    } else if (vlm_config.model_type == VLMModelType::GEMMA4 || vlm_config.model_type == VLMModelType::GEMMA4_UNIFIED) {
         m_impl = std::make_shared<InputsEmbedderGemma4>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::VIDEOCHAT_FLASH_QWEN) {
         m_impl =
@@ -570,8 +571,8 @@ Tokenizer InputsEmbedder::get_tokenizer() const {
     return m_impl->get_tokenizer();
 }
 
-void InputsEmbedder::start_chat(const std::string& system_message) {
-    m_impl->start_chat(system_message);
+void InputsEmbedder::start_chat() {
+    m_impl->start_chat();
 }
 
 void InputsEmbedder::update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status) {

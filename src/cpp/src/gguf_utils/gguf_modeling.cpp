@@ -1,24 +1,25 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include <map>
-#include <vector>
-#include <string>
-#include <iostream>
+#include "gguf_utils/gguf_modeling.hpp"
+
 #include <chrono>
+#include <iostream>
+#include <map>
+#include <openvino/openvino.hpp>
 #include <sstream>
 #include <stdexcept>
-
-#include <openvino/openvino.hpp>
-#include "openvino/runtime/core.hpp"
-#include "openvino/opsets/opset13.hpp"
-#include "openvino/frontend/gguf/adapt_to_genai.hpp"
-#include "openvino/frontend/manager.hpp"
+#include <string>
+#include <vector>
 
 #include "gguf_utils/building_blocks.hpp"
 #include "gguf_utils/gguf_frontend_extensions.hpp"
-#include "gguf_utils/gguf_modeling.hpp"
 #include "gguf_utils/gguf_utils.hpp"
+#include "openvino/frontend/gguf/adapt_to_genai.hpp"
+#include "openvino/frontend/gguf/frontend.hpp"
+#include "openvino/frontend/manager.hpp"
+#include "openvino/opsets/opset13.hpp"
+#include "openvino/runtime/core.hpp"
 #include "utils.hpp"
 
 using namespace ov;
@@ -143,26 +144,40 @@ std::shared_ptr<ov::Model> create_language_model(
 
 } // namespace
 
-ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model_path,
-                                                        const ov::genai::ExtensionList& frontend_extensions,
-                                                        const ov::AnyMap& load_options,
-                                                        const ov::frontend::gguf::GenAIAdaptOptions& options) {
-    // The manager's frontend wrapper retains registered extensions on converted models.
-    ov::frontend::FrontEndManager manager;
+// The manager's frontend wrapper retains registered extensions on converted models.
+std::shared_ptr<ov::frontend::FrontEnd> load_gguf_frontend(ov::frontend::FrontEndManager& manager,
+                                                           const ov::genai::ExtensionList& extensions) {
     auto frontend = manager.load_by_framework("gguf");
-    if (!frontend_extensions.empty()) {
+    if (!extensions.empty()) {
         std::stringstream ss;
-        ss << "Registering " << frontend_extensions.size() << " user extension(s) with the GGUF frontend";
+        ss << "Registering " << extensions.size() << " user extension(s) with the GGUF frontend";
         ov::genai::utils::print_gguf_debug_info(ss.str());
     }
-    ov::genai::register_gguf_extensions(*frontend, frontend_extensions);
-    auto input_model = load_options.empty() ? frontend->load(model_path) : frontend->load(model_path, load_options);
-    auto converted_model = frontend->convert(input_model);
+    ov::genai::register_gguf_extensions(*frontend, extensions);
+    return frontend;
+}
+
+ov::frontend::gguf::ModelMap convert_gguf_with_frontend(ov::frontend::FrontEnd& frontend,
+                                                        const std::string& model_path,
+                                                        const ov::frontend::gguf::GenAIAdaptOptions& options,
+                                                        const ov::AnyMap& load_options) {
+    auto input_model = load_options.empty() ? frontend.load(model_path) : frontend.load(model_path, load_options);
+    auto converted_model = frontend.convert(input_model);
     OPENVINO_ASSERT(!converted_model->has_rt_info("gguf_mmproj"),
                     "GGUF file '",
                     model_path,
                     "' is an mmproj and cannot be loaded as a language model.");
     return ov::frontend::gguf::adapt_to_genai(converted_model, options);
+}
+
+std::shared_ptr<ov::Model> get_gguf_language_model(const ov::frontend::gguf::ModelMap& models,
+                                                   const std::string& model_path) {
+    const auto language = models.find("language");
+    OPENVINO_ASSERT(language != models.end() && language->second,
+                    "GGUF file '",
+                    model_path,
+                    "' does not contain a language model; expected a decoder GGUF, not an mmproj file.");
+    return language->second;
 }
 
 std::map<std::string, std::shared_ptr<ov::Model>> create_models_from_gguf(const std::string& model_path,
@@ -173,7 +188,9 @@ std::map<std::string, std::shared_ptr<ov::Model>> create_models_from_gguf(const 
     ov::genai::utils::print_gguf_debug_info(ss.str());
     ov::frontend::gguf::GenAIAdaptOptions options;
     options.input = ov::frontend::gguf::pass::AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS;
-    auto models = convert_gguf_with_frontend(model_path, frontend_extensions, load_options, options);
+    ov::frontend::FrontEndManager manager;
+    auto frontend = load_gguf_frontend(manager, frontend_extensions);
+    auto models = convert_gguf_with_frontend(*frontend, model_path, options, load_options);
     OPENVINO_ASSERT(models.count("language") && models.count("text_embeddings"),
                     "[GGUF] adaptation of '", model_path, "' with inputs_embeds input did not produce the language and "
                     "text_embeddings models.");
@@ -210,13 +227,9 @@ std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
         ss << "Loading and converting GGUF model via the OpenVINO GGUF frontend: " << model_path;
         ov::genai::utils::print_gguf_debug_info(ss.str());
 
-        auto models = convert_gguf_with_frontend(model_path, frontend_extensions, load_options);
-        auto language = models.find("language");
-        OPENVINO_ASSERT(language != models.end(),
-                        "[GGUF] adaptation of decoder file '",
-                        model_path,
-                        "' did not produce the required language model.");
-        model = language->second;
+        ov::frontend::FrontEndManager manager;
+        auto frontend = load_gguf_frontend(manager, frontend_extensions);
+        model = get_gguf_language_model(convert_gguf_with_frontend(*frontend, model_path, {}, load_options), model_path);
     }
 
     if (enable_save_ov_model) {

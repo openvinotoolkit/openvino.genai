@@ -46,6 +46,11 @@ struct NormalizedPrompt {
 
 class InputsEmbedder {
 public:
+    InputsEmbedder(const VLMModelSource& source,
+                   const Tokenizer& tokenizer,
+                   const std::string& device,
+                   const ov::AnyMap device_config);
+
     InputsEmbedder(const std::filesystem::path& model_dir,
                    const Tokenizer& tokenizer,
                    const std::string& device,
@@ -139,7 +144,7 @@ public:
     utils::CacheState& get_cache_state();
 
     // starts chat and adds optional system_message to chat history
-    void start_chat(const std::string& system_message);
+    void start_chat();
 
     // adds currently generated text to chat history
     void update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status);
@@ -178,7 +183,7 @@ public:
         const std::vector<EncodedAudio>& audios) const;
 
     /// @brief Audio-aware embeds. audios_sequence indexes audios directly, like the vision
-    /// sequences: callers rebase it with vlm_utils::rebase_media_sequence() first.
+    /// sequences.
     ov::Tensor get_inputs_embeds(const std::string& prompt,
                                  const std::vector<ov::genai::EncodedImage>& images,
                                  const std::vector<ov::genai::EncodedVideo>& videos,
@@ -344,7 +349,7 @@ private:
             m_add_special_tokens_is_set = true;
         }
 
-        virtual void start_chat(const std::string& system_message);
+        virtual void start_chat();
 
         virtual void update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status);
 
@@ -478,11 +483,6 @@ private:
                                                 m_prev_hist_length);
         }
     };
-
-    InputsEmbedder(const VLMModelSource& source,
-                   const Tokenizer& tokenizer,
-                   const std::string& device,
-                   const ov::AnyMap device_config);
 
     std::shared_ptr<IInputsEmbedder> m_impl;
 
