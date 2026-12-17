@@ -11,14 +11,8 @@ namespace ov::genai {
 class InputsEmbedderQwen3ASR : public InputsEmbedder::IInputsEmbedder {
 public:
     InputsEmbedderQwen3ASR(const VLMConfig& config,
-                           const std::filesystem::path& model_dir,
+                           const VLMModelSource& source,
                            const Tokenizer& tokenizer,
-                           const std::string& device,
-                           const ov::AnyMap& properties);
-    InputsEmbedderQwen3ASR(const VLMConfig& config,
-                           const ModelsMap& models_map,
-                           const Tokenizer& tokenizer,
-                           const std::filesystem::path& config_dir,
                            const std::string& device,
                            const ov::AnyMap& properties);
 
@@ -54,7 +48,7 @@ public:
 
     std::pair<ov::Tensor, std::optional<int64_t>> get_position_ids(size_t inputs_embeds_size,
                                                                    size_t history_size) override;
-    void start_chat(const std::string& system_message) override;
+    void start_chat() override;
 
 private:
     InputsEmbedderQwen3ASR(const VLMConfig& config,
