@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import shutil
+import time
 
 import numpy as np
 import pytest
@@ -16,6 +17,7 @@ MODEL_ID = "HuggingFaceTB/SmolLM2-360M-Instruct"
 PROMPT = "Alan Turing was a"
 MAX_NEW_TOKENS = 20
 MAX_DRAFT_TOKENS = 4
+ACCEPT_DELAY_S = 0.02
 
 
 def get_npu_llm_properties_for_test():
@@ -36,7 +38,8 @@ class ScriptedDrafter(ov_genai.Drafter):
 
     Modes: "chain" proposes the next tokens as a chain, "branch" adds a wrong first child of the root before the
     chain, "empty" proposes nothing, "invalid" returns a node whose parent is not an earlier node, "raise" raises in
-    propose(), "raise_in_start" raises in start() and "raise_in_finish" raises in finish().
+    propose(), "raise_in_start" raises in start() and "raise_in_finish" raises in finish(). accept_delay makes accept()
+    take that many seconds, like a drafter that runs its own model there.
     """
 
     def __init__(self):
@@ -46,6 +49,7 @@ class ScriptedDrafter(ov_genai.Drafter):
     def reset(self, mode, reference):
         self.mode = mode
         self.reference = list(reference)
+        self.accept_delay = 0.0
         self.prompt_len = 0
         self.started = []
         self.accepted = []
@@ -81,6 +85,8 @@ class ScriptedDrafter(ov_genai.Drafter):
         return ov_genai.DraftTree(chain, list(range(-1, len(chain) - 1)))
 
     def accept(self, tokens, positions, features):
+        if self.accept_delay:
+            time.sleep(self.accept_delay)
         self.accepted.append((list(tokens), list(positions), features.size))
         # The tensor is valid only during the call.
         self.features.append(np.array(features.data, dtype=np.float32))
@@ -168,6 +174,24 @@ def test_drafter_output_matches_greedy(drafter_pipe, reference, mode):
         # Every step proposes one wrong branch next to the right one.
         assert 0 < metrics.get_num_accepted_tokens() < metrics.get_num_draft_tokens()
     assert drafter.finished == 1
+
+
+def test_drafter_time_includes_accept(drafter_pipe, reference):
+    pipe, drafter = drafter_pipe
+    inputs, reference_tokens = reference
+    drafter.reset("chain", reference_tokens)
+    drafter.accept_delay = ACCEPT_DELAY_S
+
+    # The first step accepts all 4 nodes and reaches 6 tokens, so the last step has no room for a proposal.
+    result = pipe.generate(inputs, greedy_config(max_new_tokens=7))
+
+    assert list(result.tokens[0]) == reference_tokens[:7]
+    assert drafter.proposals == 1 and len(drafter.accepted) == 3
+    metrics = result.extended_perf_metrics
+    draft = metrics.draft_model_metrics
+    # accept() after the prompt and in both steps is drafter time, but it adds no candidates.
+    assert draft.get_inference_duration().mean >= 0.9 * len(drafter.accepted) * ACCEPT_DELAY_S * 1000
+    assert draft.get_num_generated_tokens() == metrics.get_num_draft_tokens() == MAX_DRAFT_TOKENS
 
 
 def test_drafter_receives_prompt_and_accepted_tokens(drafter_pipe, reference):
@@ -329,6 +353,7 @@ def test_sampling_rejected(drafter_pipe, reference):
         {"stop_strings": {"Turing"}},
         {"logprobs": 2},
         {"echo": True},
+        {"reasoning_config": ov_genai.ReasoningConfig(budget=5, end_token_id=1)},
     ],
 )
 def test_unsupported_options_rejected(drafter_pipe, reference, option):

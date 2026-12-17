@@ -329,6 +329,8 @@ GenerationConfig StatefulDrafterLLMPipeline::resolve_generation_config(OptionalG
         {config.echo, "echo"},
         {config.structured_output_config.has_value(), "structured output"},
         {config.adapters.has_value(), "LoRA adapters"},
+        // validate() rejects it only when num_assistant_tokens is set: this pipeline sets the default later.
+        {config.is_reasoning_budget_enabled(), "reasoning_config"},
     };
     for (const auto& [is_set, option] : unsupported_options) {
         OPENVINO_ASSERT(!is_set, "Speculative decoding with a drafter doesn't support ", option);
@@ -434,10 +436,11 @@ EncodedResults StatefulDrafterLLMPipeline::generate_tokens(const EncodedInputs& 
         const size_t max_nodes = std::min({node_limit, room - 1, max_new_tokens - tokens.size() - 1});
         const int64_t root = tokens.back();
         DraftTree tree;
+        double propose_ms = 0.0;
         if (max_nodes > 0) {
             start = SteadyClock::now();
             tree = impl.drafter->propose(root, static_cast<int64_t>(context), max_nodes);
-            Impl::record(impl.draft_raw, elapsed_ms(start), tree.tokens.size());
+            propose_ms = elapsed_ms(start);
         }
         const std::vector<size_t> depths = drafter_utils::tree_depths(tree, max_nodes);
         const size_t rows = tree.tokens.size() + 1;
@@ -467,7 +470,11 @@ EncodedResults StatefulDrafterLLMPipeline::generate_tokens(const EncodedInputs& 
                 accepted_tokens[i] = ids[accepted_rows[i]];
                 accepted_positions[i] = pos[accepted_rows[i]];
             }
+            start = SteadyClock::now();
             impl.drafter->accept(accepted_tokens, accepted_positions, impl.picked_features(rows, accepted_rows));
+            // The drafter's time of a step includes accept(), where a drafter can run its own models. The step
+            // counts the proposed nodes only, so a step without a proposal adds time but no candidates.
+            Impl::record(impl.draft_raw, propose_ms + elapsed_ms(start), tree.tokens.size());
         }
         context += accepted_rows.size();
         total_accepted += accepted_rows.size() - 1;
