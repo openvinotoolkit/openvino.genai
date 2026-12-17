@@ -83,6 +83,112 @@ ov::Tensor Qwen3TTSImpl::infer_talker(const ov::Tensor& inputs_embeds,
     return m_talker.get_tensor("logits");
 }
 
+Qwen3TTSImpl::TalkerRun::TalkerRun(Qwen3TTSImpl& impl,
+                                   const ov::Tensor& talker_prefill,
+                                   const ov::Tensor& tts_pad,
+                                   const ov::Tensor& trailing_text_hidden,
+                                   const SpeechGenerationConfig& generation_config,
+                                   const std::vector<bool>& suppress_tokens,
+                                   const ov::Tensor& ref_codec_ids,
+                                   bool stream_audio,
+                                   bool incremental_text)
+    : m_impl(impl),
+      m_engine(impl.m_engine),
+      m_config(generation_config),
+      m_suppress_tokens(suppress_tokens),
+      m_text(generation_config.non_streaming_mode, tts_pad, trailing_text_hidden),
+      m_frames(impl.m_engine, stream_audio, generation_config, ref_codec_ids),
+      m_rng(generation_config.rng_seed != 0 ? static_cast<uint32_t>(generation_config.rng_seed)
+                                            : std::random_device{}()),
+      m_absolute_pos(talker_prefill.get_shape()[1]) {
+    auto prefill_mask = make_causal_attention_mask_4d(talker_prefill.get_shape()[1]);
+    auto prefill_pos = make_position_ids_prefill(talker_prefill.get_shape()[1]);
+    m_logits = impl.infer_talker(talker_prefill, prefill_mask, prefill_pos, true);
+    // Hold the talker's own last_hidden_state output (no clone). We only read its last
+    // row into past_hidden in step(), which happens before the next m_talker.infer().
+    m_hidden_states = impl.m_talker.get_tensor("last_hidden_state");
+    OPENVINO_ASSERT(m_hidden_states.get_shape().size() == 3, "Talker last_hidden_state must have rank 3");
+    m_hidden = m_hidden_states.get_shape()[2];
+    OPENVINO_ASSERT(tts_pad.get_shape().size() == 3 && tts_pad.get_shape()[2] == m_hidden,
+                    "tts_pad hidden size (", tts_pad.get_shape()[2], ") must match talker hidden size (", m_hidden, ")");
+
+    if (incremental_text) {
+        OPENVINO_ASSERT(!generation_config.non_streaming_mode,
+                        "Incremental text needs the streaming prompt layout (non_streaming_mode = false)");
+        m_text = qwen3_tts::TrailingText::incremental(tts_pad);
+        m_gate_eos = true;
+        m_suppress_tokens_and_eos = m_suppress_tokens;
+        m_suppress_tokens_and_eos.at(static_cast<size_t>(m_engine.ids().codec_eos_token_id)) = true;
+    }
+
+    m_max_steps = generation_config.get_max_new_tokens();
+    if (m_max_steps == SIZE_MAX) {
+        m_max_steps = 2048;
+    }
+    // Reference HF generate() computes a token's residual codes on the NEXT forward call (fed
+    // that token as input), and its loop stops as soon as max_new_tokens is reached -- before
+    // that extra call happens -- so the last sampled token's codes are silently dropped whenever
+    // generation is capped by length rather than natural EOS. Mirror that here so max_new_tokens
+    // yields the same number of audio-code frames as optimum-intel / native HF.
+    if (m_max_steps > 0) {
+        --m_max_steps;
+    }
+    m_generated_main.reserve(std::min(m_max_steps, size_t(8192)));
+    m_frames.reserve(std::min(m_max_steps, size_t(8192)));
+}
+
+Qwen3TTSImpl::TalkerRun::Status Qwen3TTSImpl::TalkerRun::step(std::vector<float>& chunk) {
+    if (m_done || m_step >= m_max_steps) {
+        m_done = true;
+        return Status::DONE;
+    }
+    if (m_pending) {
+        if (!m_text.available(m_step - 1)) {
+            return Status::NEED_TEXT;
+        }
+        advance();
+    }
+
+    // The logits come from a talker input that contained text rows 0 .. m_step - 1, so the row that ends the text
+    // (the last one) has been seen once m_step >= rows. Before that the talker must not end the utterance.
+    const bool eos_allowed = !m_gate_eos || (m_text.finished() && m_step >= m_text.rows());
+    int64_t token = m_engine.sample_token_from_logits(m_logits, m_config, m_generated_main, m_suppress_tokens,
+                                                      m_rng);
+    if (token == m_engine.ids().codec_eos_token_id && !eos_allowed) {
+        // The model wants to end the utterance, but the text has not been spoken yet. The first draw is made from the
+        // distribution generate() uses, so the audio matches it whenever it would not have ended here; only now is
+        // EOS removed and the token drawn again.
+        token = m_engine.sample_token_from_logits(m_logits, m_config, m_generated_main, m_suppress_tokens_and_eos,
+                                                  m_rng);
+    }
+    if (token == m_engine.ids().codec_eos_token_id) {
+        m_done = true;
+        m_eos = true;
+        return Status::DONE;
+    }
+    m_generated_main.push_back(token);
+
+    const size_t hs_len = m_hidden_states.get_shape()[1];
+    ov::Tensor past_hidden(m_hidden_states, ov::Coordinate{0, hs_len - 1, 0}, ov::Coordinate{1, hs_len, m_hidden});
+
+    m_groups = m_engine.generate_codec_groups(past_hidden, token, m_config, m_rng);
+    chunk = m_frames.push_frame(m_groups);
+    m_pending = true;
+    ++m_step;
+    return Status::FRAME;
+}
+
+void Qwen3TTSImpl::TalkerRun::advance() {
+    auto token_embed = m_engine.build_talker_step_input(m_groups, m_text, m_step - 1);
+
+    auto attn = make_decode_attention_mask_4d(m_absolute_pos + 1);
+    auto pos = make_position_ids_decode(m_absolute_pos);
+    m_logits = m_impl.infer_talker(token_embed, attn, pos, false);
+    m_hidden_states = m_impl.m_talker.get_tensor("last_hidden_state");
+    ++m_absolute_pos;
+    m_pending = false;
+}
+
 Text2SpeechDecodedResults Qwen3TTSImpl::decode_from_prefill(const ov::Tensor& talker_prefill,
                                                             const ov::Tensor& tts_pad,
                                                             const ov::Tensor& trailing_text_hidden,
@@ -93,48 +199,13 @@ Text2SpeechDecodedResults Qwen3TTSImpl::decode_from_prefill(const ov::Tensor& ta
     Text2SpeechDecodedResults result;
     result.output_sample_rate = m_engine.output_sample_rate();
 
-    auto prefill_mask = make_causal_attention_mask_4d(talker_prefill.get_shape()[1]);
-    auto prefill_pos = make_position_ids_prefill(talker_prefill.get_shape()[1]);
-    auto logits = infer_talker(talker_prefill, prefill_mask, prefill_pos, true);
-    // Hold the talker's own last_hidden_state output (no clone). We only read its last
-    // row into past_hidden below, which happens before the next m_talker.infer().
-    const char* hidden_out_name = "last_hidden_state";
-    auto hidden_states = m_talker.get_tensor(hidden_out_name);
-    OPENVINO_ASSERT(hidden_states.get_shape().size() == 3, "Talker last_hidden_state must have rank 3");
-    const size_t hidden = hidden_states.get_shape()[2];
-    OPENVINO_ASSERT(tts_pad.get_shape().size() == 3 && tts_pad.get_shape()[2] == hidden,
-                    "tts_pad hidden size (", tts_pad.get_shape()[2], ") must match talker hidden size (", hidden, ")");
-
-    std::vector<int64_t> generated_main;
-    std::vector<int64_t> all_codes;
-    size_t max_steps = generation_config.get_max_new_tokens();
-    if (max_steps == SIZE_MAX) {
-        max_steps = 2048;
-    }
-    // Reference HF generate() computes a token's residual codes on the NEXT forward call (fed
-    // that token as input), and its loop stops as soon as max_new_tokens is reached -- before
-    // that extra call happens -- so the last sampled token's codes are silently dropped whenever
-    // generation is capped by length rather than natural EOS. Mirror that here so max_new_tokens
-    // yields the same number of audio-code frames as optimum-intel / native HF.
-    if (max_steps > 0) {
-        --max_steps;
-    }
-    generated_main.reserve(std::min(max_steps, size_t(8192)));
-    all_codes.reserve(std::min(max_steps, size_t(8192)) * m_engine.ids().num_code_groups);
-
-    std::mt19937 rng(generation_config.rng_seed != 0 ? static_cast<uint32_t>(generation_config.rng_seed) : std::random_device{}());
-    size_t absolute_pos = talker_prefill.get_shape()[1];
-
     // Audio output streaming: decode codec frames in small chunks while the talker keeps running.
     const bool streaming = is_speech_streamer_active(streamer);
-    std::optional<AudioChunker> chunker;
+    TalkerRun run(*this, talker_prefill, tts_pad, trailing_text_hidden, generation_config, suppress_tokens,
+                  ref_codec_ids, streaming);
+
     std::vector<float> streamed_waveform;
     bool stopped_by_streamer = false;
-    if (streaming) {
-        chunker.emplace(m_engine,
-                        generation_config.audio_chunk_frames,
-                        ref_codec_ids);
-    }
     auto emit_chunk = [&](const std::vector<float>& samples) {
         if (samples.empty()) {
             return StreamingStatus::RUNNING;
@@ -143,47 +214,20 @@ Text2SpeechDecodedResults Qwen3TTSImpl::decode_from_prefill(const ov::Tensor& ta
         return invoke_speech_streamer(streamer, make_chunk_tensor(samples));
     };
 
-    for (size_t step = 0; step < max_steps; ++step) {
-        int64_t token = m_engine.sample_token_from_logits(logits, generation_config, generated_main, suppress_tokens, rng);
-        if (token == m_engine.ids().codec_eos_token_id) {
+    std::vector<float> chunk;
+    for (auto status = run.step(chunk); status != TalkerRun::Status::DONE; status = run.step(chunk)) {
+        OPENVINO_ASSERT(status == TalkerRun::Status::FRAME, "fixed text never waits for more");
+        if (emit_chunk(chunk) != StreamingStatus::RUNNING) {
+            stopped_by_streamer = true;
             break;
         }
-        generated_main.push_back(token);
-
-        const size_t hs_len = hidden_states.get_shape()[1];
-        ov::Tensor past_hidden(hidden_states, ov::Coordinate{0, hs_len - 1, 0}, ov::Coordinate{1, hs_len, hidden});
-
-        auto groups = m_engine.generate_codec_groups(past_hidden, token, generation_config, rng);
-        all_codes.insert(all_codes.end(), groups.begin(), groups.end());
-        if (chunker) {
-            chunker->push_frame(groups);
-            if (chunker->chunk_ready()) {
-                const auto status = emit_chunk(chunker->take_pending());
-                if (status != StreamingStatus::RUNNING) {
-                    stopped_by_streamer = true;
-                    break;
-                }
-            }
-        }
-
-        const ov::Tensor token_embed = m_engine.make_next_talker_embedding(
-            groups, step, tts_pad, trailing_text_hidden, generation_config.non_streaming_mode);
-
-        auto attn = make_decode_attention_mask_4d(absolute_pos + 1);
-        auto pos = make_position_ids_decode(absolute_pos);
-        logits = infer_talker(token_embed, attn, pos, false);
-        hidden_states = m_talker.get_tensor(hidden_out_name);
-        ++absolute_pos;
     }
 
-    if (chunker && !stopped_by_streamer) {
-        emit_chunk(chunker->flush());  // the tail
+    if (streaming && !stopped_by_streamer) {
+        emit_chunk(run.finish());  // flush the tail
     }
 
-    auto waveform = streaming
-        ? std::move(streamed_waveform)
-        : (ref_codec_ids ? m_engine.decode_speech_tokenizer_with_reference(ref_codec_ids, all_codes)
-                         : m_engine.decode_speech_tokenizer(all_codes));
+    auto waveform = streaming ? std::move(streamed_waveform) : run.finish();
 
     ov::Tensor wav_tensor(ov::element::f32, ov::Shape{waveform.size()});
     if (!waveform.empty()) {
@@ -203,6 +247,9 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>&
                                                  const OmniSpeechStreamerVariant& streamer) {
     // Constructed first so end() is called exactly once on every exit path, including validation errors.
     SpeechStreamerGuard streamer_guard(streamer, is_speech_streamer_active(streamer));
+    OPENVINO_ASSERT(m_live_streaming_sessions.load() == 0,
+                    "generate() cannot run while a Text2SpeechStreamingSession is alive: they share the talker. "
+                    "Destroy the session first.");
     OPENVINO_ASSERT(!is_speech_streamer_active(streamer) || texts.size() == 1,
                     "Audio output streaming supports exactly one input text per generate() call.");
     Text2SpeechDecodedResults result;
@@ -212,42 +259,11 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>&
 
     std::vector<bool> suppress_tokens = m_engine.compute_suppress_tokens();
 
-    const std::string language = m_engine.normalize_text_language(generation_config.language);
-    const std::string speaker = m_engine.normalize_speaker(generation_config.speaker);
-    const bool base_model = m_engine.is_base_model();
-
-    if (m_engine.tts_model_type() == "voice_design") {
-        OPENVINO_ASSERT(generation_config.speaker.empty(),
-                        "Qwen3 VoiceDesign does not support 'speaker'. Remove speaker and use 'instruct'.");
-        OPENVINO_ASSERT(!speaker_embedding,
-                        "Qwen3 VoiceDesign does not accept external speaker_embedding. Use language/instruct only.");
-        OPENVINO_ASSERT(!generation_config.instruct.empty(), "Qwen3 VoiceDesign requires a non-empty 'instruct' property.");
-    } else if (m_engine.tts_model_type() == "custom_voice") {
-        OPENVINO_ASSERT( !speaker_embedding,
-            "Qwen3 CustomVoice does not accept external speaker_embedding. Use 'speaker' property instead.");
-        OPENVINO_ASSERT(!speaker.empty(), "Qwen3 CustomVoice requires a non-empty 'speaker' property.");
-    } else if (base_model) {
-        OPENVINO_ASSERT(speaker_embedding || generation_config.ref_audio,
-                        "Qwen3 Base requires a voice source: provide either 'speaker_embedding' or 'ref_audio'.");
-    }
-
-    if (!base_model &&
-        (!generation_config.ref_text.empty() || static_cast<bool>(generation_config.ref_audio) ||
-         static_cast<bool>(generation_config.ref_codec_ids))) {
-        OPENVINO_THROW("ref_text/ref_audio/ref_codec_ids are supported only for Qwen3 Base models");
-    }
-
-    // Derive x-vector-only vs ICL mode from the inputs provided.
-    // ICL mode requires ref_text (transcript) or pre-computed ref_codec_ids.
-    // ref_audio alone implies x-vector-only mode (embedding extraction only, no ICL prompt).
-    const bool x_vector_only_mode = base_model &&
-        generation_config.ref_text.empty() &&
-        !static_cast<bool>(generation_config.ref_codec_ids);
-
-    ov::Tensor effective_speaker_embedding = speaker_embedding;
-    if (base_model && !effective_speaker_embedding && generation_config.ref_audio) {
-        effective_speaker_embedding = m_engine.extract_qwen3_speaker_embedding_from_audio(generation_config.ref_audio);
-    }
+    const VoiceSetup voice = resolve_voice(speaker_embedding, generation_config);
+    const std::string& language = voice.language;
+    const std::string& speaker = voice.speaker;
+    const bool base_model = voice.base_model;
+    const ov::Tensor& effective_speaker_embedding = voice.speaker_embedding;
 
     // Surface the resolved speaker embedding so callers can persist and reuse it (x-vector mode).
     if (base_model && effective_speaker_embedding) {
@@ -255,38 +271,15 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>&
     }
 
     // ICL voice-clone path: triggered when ref_text or ref_codec_ids is provided.
-    const bool has_qwen_voice_clone_props =
-        base_model &&
-        !x_vector_only_mode &&
-        (!generation_config.ref_text.empty() ||
-         static_cast<bool>(generation_config.ref_audio) ||
-         static_cast<bool>(generation_config.ref_codec_ids));
-
-    if (has_qwen_voice_clone_props) {
-        OPENVINO_ASSERT(!generation_config.ref_text.empty(),
-                        "Qwen3 Base ICL voice cloning requires non-empty 'ref_text'.");
-
-        OPENVINO_ASSERT(effective_speaker_embedding,
-                        "Qwen3 Base ICL voice cloning requires a speaker source: pass 'speaker_embedding' "
-                        "or provide 'ref_audio'.");
-
-        ov::Tensor resolved_ref_code = generation_config.ref_codec_ids;
-        if (!resolved_ref_code && generation_config.ref_audio) {
-            resolved_ref_code = m_engine.extract_qwen3_ref_code_from_audio(generation_config.ref_audio);
-        }
-
-        OPENVINO_ASSERT(resolved_ref_code,
-                        "Qwen3 Base ICL voice cloning requires reference codec ids: pass 'ref_codec_ids' "
-                        "or provide 'ref_audio' so ref codes can be extracted.");
-
+    if (voice.icl) {
         Qwen3VoiceClonePrompt prompt;
         prompt.ref_spk_embedding = effective_speaker_embedding;
-        prompt.ref_text = generation_config.ref_text;
-        prompt.ref_code = resolved_ref_code;
+        prompt.ref_text = voice.ref_text;
+        prompt.ref_code = voice.ref_codec_ids;
 
         // Surface the resolved clone artifacts so callers can persist and reuse them (ICL mode).
         result.speaker_embedding = effective_speaker_embedding;
-        result.ref_codec_ids = resolved_ref_code;
+        result.ref_codec_ids = voice.ref_codec_ids;
 
         for (const auto& text : texts) {
             auto decoded = generate_voice_clone(text, prompt, generation_config, streamer);
@@ -299,8 +292,7 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>&
             PerfMetrics::get_microsec(generation_end - generation_start));
         result.perf_metrics.evaluate_statistics();
         m_perf_metrics = result.perf_metrics;
-        m_engine.perf_print_and_reset(m_talker_prefill_tokens);
-        m_talker_prefill_tokens = 0;
+        report_perf();
         return result;
     }
 
@@ -327,8 +319,7 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate(const std::vector<std::string>&
         PerfMetrics::get_microsec(generation_end - generation_start));
     result.perf_metrics.evaluate_statistics();
     m_perf_metrics = result.perf_metrics;
-    m_engine.perf_print_and_reset(m_talker_prefill_tokens);
-    m_talker_prefill_tokens = 0;
+    report_perf();
     return result;
 }
 
@@ -349,6 +340,11 @@ Text2SpeechDecodedResults Qwen3TTSImpl::generate_voice_clone(const std::string& 
                                suppress_tokens,
                                streamer,
                                prefill.ref_codec_ids);
+}
+
+void Qwen3TTSImpl::report_perf() {
+    m_engine.perf_print_and_reset(m_talker_prefill_tokens);
+    m_talker_prefill_tokens = 0;
 }
 
 ov::Shape Qwen3TTSImpl::get_speaker_embedding_shape() const {

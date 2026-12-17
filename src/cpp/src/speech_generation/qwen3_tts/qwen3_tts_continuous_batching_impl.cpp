@@ -3,6 +3,7 @@
 
 #include "speech_generation/qwen3_tts/qwen3_tts_continuous_batching_impl.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -271,7 +272,34 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
                                          speaker,
                                          base_model);
     }
-    const size_t prompt_len = prefill.talker_prefill.get_shape()[1];
+    return register_request(request_id,
+                            prefill.talker_prefill,
+                            prefill.tts_pad,
+                            prefill.trailing_text_hidden,
+                            false,
+                            generation_config,
+                            effective_speaker_embedding,
+                            effective_ref_codec_ids,
+                            tokenization_duration,
+                            request_start_time,
+                            stream_audio,
+                            state_lock);
+}
+
+SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::register_request(
+    uint64_t request_id,
+    const ov::Tensor& talker_prefill,
+    const ov::Tensor& tts_pad,
+    const ov::Tensor& trailing_text_hidden,
+    bool incremental_text,
+    const SpeechGenerationConfig& generation_config,
+    const ov::Tensor& effective_speaker_embedding,
+    const ov::Tensor& effective_ref_codec_ids,
+    MicroSeconds tokenization_duration,
+    std::chrono::steady_clock::time_point request_start_time,
+    bool stream_audio,
+    std::unique_lock<std::mutex>& state_lock) {
+    const size_t prompt_len = talker_prefill.get_shape()[1];
 
     // Mirror decode_from_prefill()'s max_steps adjustment: the reference implementation computes a
     // token's residual codes while forwarding the NEXT token, so a length-capped generation never
@@ -314,7 +342,10 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
     GenerationConfig sampling_params = generation_config;
     sampling_params.set_eos_token_id(static_cast<size_t>(m_engine.ids().codec_eos_token_id));
     sampling_params.max_new_tokens = max_new_tokens;
-    sampling_params.min_new_tokens = std::min(sampling_params.min_new_tokens, max_new_tokens);
+    // Input streaming: codec EOS is masked for the whole run (min_new_tokens == max_new_tokens) until the text has
+    // ended; finish_session_text() then lowers the threshold to the number of text rows.
+    sampling_params.min_new_tokens = incremental_text ? max_new_tokens
+                                                      : std::min(sampling_params.min_new_tokens, max_new_tokens);
     sampling_params.max_length = SIZE_MAX;
     if (sampling_params.rng_seed == 0) {
         sampling_params.rng_seed = std::random_device{}();
@@ -323,7 +354,7 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
 
     const ov::Tensor position_ids = make_position_ids_prefill(prompt_len);
     auto sequence_group = std::make_shared<SequenceGroup>(request_id,
-                                                          prefill.talker_prefill,
+                                                          talker_prefill,
                                                           sampling_params,
                                                           std::nullopt,
                                                           position_ids,
@@ -339,15 +370,13 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
     state.generation_config.ref_codec_ids = ov::Tensor();
     state.generation_config.ref_text.clear();
     state.speaker_embedding = effective_speaker_embedding;
-    state.tts_pad = prefill.tts_pad;
-    state.trailing_text_hidden = prefill.trailing_text_hidden;
+    state.trailing_text = incremental_text
+        ? qwen3_tts::TrailingText::incremental(tts_pad)
+        : qwen3_tts::TrailingText(generation_config.non_streaming_mode, tts_pad, trailing_text_hidden);
     state.ref_codec_ids = effective_ref_codec_ids;
     state.stream = SpeechGenerationStream::create();
-    if (stream_audio) {
-        state.chunker.emplace(m_engine,
-                              generation_config.audio_chunk_frames,
-                              effective_ref_codec_ids);
-    }
+    state.frames.emplace(m_engine, stream_audio, generation_config, effective_ref_codec_ids);
+    state.group = sequence_group;
     SpeechGenerationStream::Ptr stream = state.stream;
 
     auto handle = std::make_shared<SpeechGenerationHandleImpl>(stream);
@@ -360,6 +389,10 @@ SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImp
         }
     });
     m_request_state.emplace(request_id, std::move(state));
+    if (incremental_text) {
+        // Make the request's logit processor now, so finish_session_text() can reach it at any time.
+        m_sampler->create_logit_processor(request_id, sampling_params, sequence_group->get_prompt_ids());
+    }
     state_lock.unlock();
     try {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
@@ -577,20 +610,21 @@ IStepHook::RequestOutcome ContinuousBatchingPipeline::Qwen3TTSContinuousBatching
     }
 
     const std::vector<int64_t>& groups = *generated_groups;
-    state.all_codes.insert(state.all_codes.end(), groups.begin(), groups.end());
-    if (state.chunker) {
-        state.chunker->push_frame(groups);
-        if (state.chunker->chunk_ready()) {
-            push_audio_chunk(state, state.chunker->take_pending());
-        }
-    }
+    push_audio_chunk(state, state.frames->push_frame(groups));
 
     const size_t step_index = position_id - sequence_group->get_prompt_len();
-    outcome.next_embedding = m_engine.make_next_talker_embedding(groups,
-                                                                  step_index,
-                                                                  state.tts_pad,
-                                                                  state.trailing_text_hidden,
-                                                                  state.generation_config.non_streaming_mode);
+    ov::Tensor token_embed = m_engine.build_codec_embed(groups);
+    if (state.trailing_text.available(step_index)) {
+        state.trailing_text.add_to(token_embed.data<float>(), hidden, step_index);
+    } else if (!sequence->has_finished()) {
+        // Input streaming: the text of this step has not arrived. The sequence gets the codec embedding as a
+        // placeholder (it must hold one embedding per generated id) and the group is paused; resume_if_text_ready()
+        // adds the text term and lets it go on.
+        state.awaiting_step = step_index;
+        state.pending_codec_embed.assign(token_embed.data<const float>(), token_embed.data<const float>() + hidden);
+        sequence_group->pause_generation(true);
+    }
+    outcome.next_embedding = std::move(token_embed);
     return outcome;
 }
 
@@ -612,14 +646,9 @@ void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::finalize_reques
     RequestState& state) {
     // Streaming requests have already delivered everything but the tail; the final output carries
     // only that tail, so the concatenation of all reads equals the full waveform.
-    std::vector<float> waveform;
-    if (state.chunker) {
-        waveform = state.chunker->flush();
+    std::vector<float> waveform = state.frames->finish();
+    if (state.frames->streaming()) {
         state.streamed_samples += waveform.size();
-    } else {
-        waveform = state.ref_codec_ids
-            ? m_engine.decode_speech_tokenizer_with_reference(state.ref_codec_ids, state.all_codes)
-            : m_engine.decode_speech_tokenizer(state.all_codes);
     }
 
     ov::Tensor wav_tensor(ov::element::f32, ov::Shape{waveform.size()});
@@ -635,7 +664,7 @@ void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::finalize_reques
     output.ref_codec_ids = state.ref_codec_ids;
 
     SpeechGenerationPerfMetrics perf_metrics;
-    perf_metrics.num_generated_samples = state.chunker ? state.streamed_samples : wav_tensor.get_size();
+    perf_metrics.num_generated_samples = state.frames->streaming() ? state.streamed_samples : wav_tensor.get_size();
     perf_metrics.num_prefix_cache_hit_tokens = sequence_group->get_num_prefix_cache_hit_tokens();
     perf_metrics.raw_metrics.generate_durations.emplace_back(
         PerfMetrics::get_microsec(std::chrono::steady_clock::now() - state.start_time));
@@ -688,6 +717,128 @@ void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::report_perf_if_
     m_talker_scheduled_request_groups = 0;
     m_subtalker_codec_frames = 0;
     m_subtalker_frames_per_step.clear();
+}
+
+Qwen3TTSCodecEngine::VoiceSetup ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::resolve_voice(
+    const ov::Tensor& speaker_embedding,
+    const SpeechGenerationConfig& generation_config) {
+    std::lock_guard<std::mutex> lock{m_request_state_mutex};
+    return m_engine.resolve_voice(speaker_embedding, generation_config);
+}
+
+SpeechGenerationHandle ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::add_session_request(
+    uint64_t request_id,
+    const ov::Tensor& talker_prefill,
+    const ov::Tensor& tts_pad,
+    const SpeechGenerationConfig& generation_config,
+    const ov::Tensor& speaker_embedding,
+    const ov::Tensor& ref_codec_ids) {
+    {
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        _throw_if_failed();
+    }
+    std::unique_lock<std::mutex> state_lock{m_request_state_mutex};
+    return register_request(request_id,
+                            talker_prefill,
+                            tts_pad,
+                            ov::Tensor(),
+                            true,
+                            generation_config,
+                            speaker_embedding,
+                            ref_codec_ids,
+                            MicroSeconds{0},
+                            std::chrono::steady_clock::now(),
+                            true,
+                            state_lock);
+}
+
+void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::resume_if_text_ready(RequestState& state) {
+    if (!state.awaiting_step || !state.trailing_text.available(*state.awaiting_step)) {
+        return;
+    }
+    const size_t hidden = m_engine.talker_hidden_size();
+    ov::Tensor embed(ov::element::f32, ov::Shape{1, 1, hidden});
+    std::copy(state.pending_codec_embed.begin(), state.pending_codec_embed.end(), embed.data<float>());
+    state.trailing_text.add_to(embed.data<float>(), hidden, *state.awaiting_step);
+
+    const Sequence::Ptr sequence = state.group->get_sequences().front();
+    sequence->truncate_generated_ids_embeds(1);  // the placeholder
+    sequence->append_generated_ids_embeds(embed);
+    state.awaiting_step.reset();
+    state.pending_codec_embed.clear();
+    state.group->pause_generation(false);
+}
+
+void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::append_session_text(uint64_t request_id,
+                                                                                    const float* rows,
+                                                                                    size_t count) {
+    std::lock_guard<std::mutex> lock{m_request_state_mutex};
+    const auto it = m_request_state.find(request_id);
+    if (it == m_request_state.end()) {
+        return;  // the request has already ended (the model ended the utterance before the text)
+    }
+    it->second.trailing_text.append(rows, count);
+    resume_if_text_ready(it->second);
+}
+
+void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::finish_session_text(uint64_t request_id) {
+    std::lock_guard<std::mutex> lock{m_request_state_mutex};
+    const auto it = m_request_state.find(request_id);
+    if (it == m_request_state.end()) {
+        return;
+    }
+    it->second.trailing_text.finish();
+    // The text is complete: the model may end the utterance once it has generated a frame for every text row
+    // (the last row is tts_eos), the rule the SDPA driver applies.
+    m_sampler->get_logit_processor(request_id).set_min_new_tokens(it->second.trailing_text.rows());
+    resume_if_text_ready(it->second);
+}
+
+bool ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::session_awaits_text(uint64_t request_id) {
+    std::lock_guard<std::mutex> lock{m_request_state_mutex};
+    const auto it = m_request_state.find(request_id);
+    return it != m_request_state.end() && it->second.awaiting_step.has_value();
+}
+
+std::vector<float> ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::take_session_decoded(
+    uint64_t request_id) {
+    std::lock_guard<std::mutex> lock{m_request_state_mutex};
+    const auto it = m_request_state.find(request_id);
+    if (it == m_request_state.end()) {
+        return {};
+    }
+    std::vector<float> samples = it->second.frames->take_decoded();
+    it->second.streamed_samples += samples.size();
+    return samples;
+}
+
+void ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::abort_session_request(uint64_t request_id) {
+    {
+        std::lock_guard<std::mutex> lock{m_request_state_mutex};
+        m_request_state.erase(request_id);
+    }
+    {
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        m_awaiting_requests.erase(std::remove_if(m_awaiting_requests.begin(),
+                                                 m_awaiting_requests.end(),
+                                                 [request_id](const SequenceGroup::Ptr& request) {
+                                                     return request->get_request_id() == request_id;
+                                                 }),
+                                  m_awaiting_requests.end());
+    }
+    for (auto it = m_requests.begin(); it != m_requests.end();) {
+        if ((*it)->get_request_id() != request_id) {
+            ++it;
+            continue;
+        }
+        for (const auto& sequence : (*it)->get_sequences()) {
+            if (m_scheduler->has_block_table(sequence->get_id())) {
+                m_scheduler->free_sequence(sequence->get_id());
+            }
+        }
+        m_sampler->clear_request_info(request_id);
+        it = m_requests.erase(it);
+    }
 }
 
 ov::Shape ContinuousBatchingPipeline::Qwen3TTSContinuousBatchingImpl::get_speaker_embedding_shape() const {

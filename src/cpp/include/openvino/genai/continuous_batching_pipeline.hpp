@@ -163,6 +163,7 @@ protected:
     friend class VLMPipeline;
     friend class ContinuousBatchingAdapter;
     friend class Qwen3TTSSyncContinuousBatchingAdapter;
+    friend struct Qwen3TTSCbEngineAccess;
 
     std::shared_ptr<IContinuousBatchingPipeline> m_impl;
 

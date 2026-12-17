@@ -185,4 +185,7 @@ from .py_openvino_genai import (
     SpeechGenerationPerfMetrics,
     Text2SpeechDecodedResults,
     Text2SpeechPipeline,
+    Text2SpeechStreamingConfig,
+    Text2SpeechStreamingResult,
+    Text2SpeechStreamingSession,
 )

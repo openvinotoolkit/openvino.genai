@@ -14,6 +14,7 @@
 #include "openvino/genai/perf_metrics.hpp"
 #include "openvino/genai/speech_generation/speech_generation_config.hpp"
 #include "openvino/genai/tokenizer.hpp"
+#include "speech_generation/qwen3_tts/qwen3_tts_trailing_text.hpp"
 
 namespace ov {
 namespace genai {
@@ -143,12 +144,14 @@ public:
                                                std::mt19937& rng);
     std::vector<std::vector<int64_t>> generate_codec_groups_batch(
         const std::vector<CodecGroupBatchItem>& batch_items);
-
-    ov::Tensor make_next_talker_embedding(const std::vector<int64_t>& codec_groups,
-                                          size_t generation_step,
-                                          const ov::Tensor& tts_pad,
-                                          const ov::Tensor& trailing_text_hidden,
-                                          bool non_streaming_mode);
+    // Talker input of the frame that follows a generated frame: the codec embedding of group 0, plus the code
+    // predictor embeddings of groups 1.., plus the text term of generation step `step`. Shared by the SDPA and
+    // the continuous-batching drivers. The result is [1, 1, talker_hidden_size].
+    ov::Tensor build_talker_step_input(const std::vector<int64_t>& groups,
+                                       const qwen3_tts::TrailingText& text,
+                                       size_t step);
+    // The codec part of build_talker_step_input() alone, for a driver that has to wait for the text term of the step.
+    ov::Tensor build_codec_embed(const std::vector<int64_t>& groups);
 
     std::vector<float> decode_speech_tokenizer(const std::vector<int64_t>& codes);
 
@@ -179,6 +182,21 @@ public:
     ov::Tensor extract_qwen3_speaker_embedding_from_audio(const ov::Tensor& ref_audio) const;
     ov::Tensor extract_qwen3_ref_code_from_audio(const ov::Tensor& ref_audio) const;
 
+    // What a request needs to know about the voice, checked and resolved. Shared by the SDPA and the
+    // continuous-batching drivers.
+    struct VoiceSetup {
+        std::string language;  // normalized
+        std::string speaker;   // normalized
+        bool base_model = false;
+        ov::Tensor speaker_embedding;  // the effective one: the x-vector is extracted from ref_audio when needed
+        bool icl = false;              // Base voice cloning with a reference transcript and reference codes
+        std::string ref_text;          // ICL only
+        ov::Tensor ref_codec_ids;      // ICL only, [T, G]
+    };
+
+    // Validates the voice-related part of a request and resolves what is derived from it. Throws on a bad request.
+    VoiceSetup resolve_voice(const ov::Tensor& speaker_embedding, const SpeechGenerationConfig& generation_config);
+
     SpecialEmbeds infer_special_embeds();
     ov::Tensor prepend_instruct_embed(ov::Tensor talker_prefill, const std::string& instruct);
 
@@ -197,6 +215,32 @@ public:
         MicroSeconds tokenization_duration{0};
     };
 
+    // The streaming-layout prefill of the non-ICL path is built in two parts so that a caller who receives the target
+    // text over time can start as soon as it has the first text token: the head holds everything that does not
+    // depend on the text, build_streaming_prefill() adds the first text token to it. The text tokens after the first
+    // one, and the final tts_eos, then go to the talker one per generated frame (see TrailingText).
+    struct PrefillHead {
+        ov::Tensor role_embed;      // [1, 3, H]
+        ov::Tensor left_codec_sum;  // [1, codec_len - 1, H]
+        ov::Tensor codec_last;      // [1, 1, H]: the codec side of the position the first text token is added to
+        ov::Tensor tts_pad;         // [1, 1, H]
+        ov::Tensor tts_eos;         // [1, 1, H]
+    };
+
+    // `role_tokens` are the three tokens of "<|im_start|>assistant\n"; `language` / `speaker` are already normalized.
+    PrefillHead build_prefill_head(const std::vector<int64_t>& role_tokens,
+                                   const ov::Tensor& effective_speaker_embedding,
+                                   const std::string& language,
+                                   const std::string& speaker,
+                                   bool base_model);
+
+    // Talker text embedding of target text tokens: [1, N, H].
+    ov::Tensor embed_text_tokens(const std::vector<int64_t>& token_ids);
+
+    // role + codec side + the first target text token ([1, 1, H]). The instruct prefix is not included
+    // (prepend_instruct_embed()).
+    ov::Tensor build_streaming_prefill(const PrefillHead& head, const ov::Tensor& first_text_row);
+
     // Builds the talker prefill embedding for the non-ICL path (CustomVoice / VoiceDesign / Base
     // x-vector). Keeping prefill construction here lets alternate backends reuse it.
     // `input_ids_tensor` is the already-tokenized "<|im_start|>assistant\n...<|im_start|>assistant\n"
@@ -208,6 +252,45 @@ public:
                                const std::string& language,
                                const std::string& speaker,
                                bool base_model);
+
+    // The streaming-layout ICL prefill, split like the non-ICL one: the context holds everything that depends only on
+    // the voice and the reference (speaker, reference codes, reference transcript), assemble_icl_prefill() adds
+    // the target text. The prefill lays the text rows (reference transcript, target text, then tts_eos) over the
+    // reference codec side (codec bos + reference codes), one row per position, so it needs
+    // target_rows_needed() target tokens before it can be built, unless the text has ended.
+    struct IclContext {
+        ov::Tensor role_embed;          // [1, 3, H]
+        ov::Tensor codec_input_part;    // [1, codec_input_len, H]
+        ov::Tensor codec_bos_plus_ref;  // [1, 1 + ref frames, H]: the codec side the text rows are laid over
+        ov::Tensor ref_content_embed;   // [1, reference transcript tokens, H]
+        ov::Tensor tts_pad;             // [1, 1, H]
+        ov::Tensor tts_eos;             // [1, 1, H]
+        ov::Tensor ref_codec_ids;
+
+        size_t target_rows_needed() const {
+            const size_t side = codec_bos_plus_ref.get_shape()[1];
+            const size_t ref = ref_content_embed.get_shape()[1];
+            return side > ref ? side - ref : 0;
+        }
+    };
+
+    // `role_ids`: the three tokens of "<|im_start|>assistant\n"; `ref_content_embed`: [1, R, H] talker text embedding
+    // of the reference transcript tokens (without the chat template).
+    IclContext prepare_voice_clone(const std::vector<int64_t>& role_ids,
+                                   const ov::Tensor& ref_content_embed,
+                                   const ov::Tensor& speaker_embedding,
+                                   const ov::Tensor& ref_codec_ids,
+                                   const SpeechGenerationConfig& generation_config);
+
+    // Streaming-layout prefill. `target_rows`: [1, N, H] embeddings of the target text tokens so far (may be empty).
+    // `text_ended` adds tts_eos after them. Without it the text rows must already cover the codec side
+    // (target_rows_needed()); the prefill is then the same whatever follows, and the rows past the codec side
+    // (`trailing_text_hidden`, possibly zero rows) are the rest of the text. Once ended, the result equals the
+    // prefill of the complete text.
+    PrefillResult assemble_icl_prefill(const IclContext& context,
+                                       const ov::Tensor& target_rows,
+                                       bool text_ended,
+                                       const std::string& instruct);
 
     VoiceClonePrefillResult build_voice_clone_prefill(const std::string& text,
                                                       const std::string& ref_text,
