@@ -110,11 +110,12 @@ Qwen3ASRContinuousBatchingAdapter::Qwen3ASRContinuousBatchingAdapter(const std::
     : Qwen3ASRPipelineBase(models_path, properties),
       m_impl{create_continuous_batching_pipeline(models_path, m_tokenizer, device, properties)} {}
 
-std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vector<AudioChunk>& chunks,
-                                                                  const ASRGenerationConfig& config,
-                                                                  ASRPerfMetrics& perf_metrics,
-                                                                  const std::shared_ptr<StreamerBase>& streamer,
-                                                                  const std::string& streaming_prefix) {
+std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer_streaming(
+    const std::vector<AudioChunk>& chunks,
+    const ASRGenerationConfig& config,
+    ASRPerfMetrics& perf_metrics,
+    const std::shared_ptr<StreamerBase>& streamer,
+    const std::string& streaming_prefix) {
     // Only reached from a streaming session's decode pass (see the class comment), which always submits exactly one
     // chunk at a time. ASRStreamingSession's own read()/push() is how its caller observes results incrementally, so
     // this path never has a streamer of its own either.
@@ -123,7 +124,7 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
 
     {
         const std::lock_guard<std::mutex> lock{m_step_mutex};
-        OPENVINO_ASSERT(m_active_exclusive_calls == 0,
+        OPENVINO_ASSERT(m_active_infer_calls == 0,
                         "Qwen3-ASR: a streaming decode cannot run on this pipeline while a non-streaming generate() "
                         "call is using it.");
         ++m_active_streaming_calls;
@@ -141,7 +142,7 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
                                                        std::vector<ov::Tensor>{wrap_chunk_audio(chunks.front())},
                                                        chunk_config);
 
-    // Concurrent infer() calls take turns: one runs step(), which advances the requests of all calls, and the others
+    // Concurrent infer_streaming() calls take turns: one runs step(), which advances the requests of all calls, and the others
     // wait for that step to end and then re-check their own requests.
     std::unique_lock<std::mutex> lock{m_step_mutex};
     while (handle->get_status() == GenerationStatus::RUNNING) {
@@ -188,19 +189,19 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vec
     return {text};
 }
 
-std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer_exclusive(const std::vector<AudioChunk>& chunks,
-                                                                            const ASRGenerationConfig& config,
-                                                                            ASRPerfMetrics& perf_metrics,
-                                                                            const std::shared_ptr<StreamerBase>& streamer,
-                                                                            const std::string& streaming_prefix) {
+std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer(const std::vector<AudioChunk>& chunks,
+                                                                  const ASRGenerationConfig& config,
+                                                                  ASRPerfMetrics& perf_metrics,
+                                                                  const std::shared_ptr<StreamerBase>& streamer,
+                                                                  const std::string& streaming_prefix) {
     {
         const std::lock_guard<std::mutex> lock{m_step_mutex};
-        OPENVINO_ASSERT(m_active_streaming_calls == 0 && m_active_exclusive_calls == 0,
+        OPENVINO_ASSERT(m_active_streaming_calls == 0 && m_active_infer_calls == 0,
                         "Qwen3-ASR: this generate() call cannot run while another generate() call or a streaming "
                         "session is using this pipeline.");
-        ++m_active_exclusive_calls;
+        ++m_active_infer_calls;
     }
-    const CounterDecrementGuard active_call_guard{m_step_mutex, m_active_exclusive_calls};
+    const CounterDecrementGuard active_call_guard{m_step_mutex, m_active_infer_calls};
 
     const std::string prompt = build_text_prompt(config, streaming_prefix);
 
@@ -213,7 +214,7 @@ std::vector<std::string> Qwen3ASRContinuousBatchingAdapter::infer_exclusive(cons
     // Qwen3ASRPipelineBase::generate() allows a streamer only for a single chunk.
     const StreamerVariant chunk_streamer =
         streamer ? StreamerVariant{create_chunk_streamer(streamer, config)} : StreamerVariant{std::monostate{}};
-    // No other call is using the pipeline here (see the exclusive-call check above), so no lock is needed.
+    // No other call is using the pipeline here (see the check above), so no lock is needed.
     const std::vector<VLMDecodedResults> results =
         m_impl.generate(std::vector<std::string>(chunks.size(), prompt),
                         audios_batches(audios),

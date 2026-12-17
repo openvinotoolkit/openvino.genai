@@ -84,7 +84,7 @@ ASRDecodedResults Qwen3ASRPipelineBase::generate(const AudiosView& audios,
                     chunks.size(),
                     " chunks. Call generate() without a streamer.");
 
-    const auto infer_results = infer_exclusive(chunks, config, results.perf_metrics, streamer);
+    const auto infer_results = infer(chunks, config, results.perf_metrics, streamer);
     if (streamer) {
         streamer->end();
     }
@@ -157,7 +157,7 @@ std::string Qwen3ASRPipelineBase::infer_streaming_chunk(const std::vector<float>
         wav.resize(min_samples, 0.0f);
     }
     const std::vector<AudioChunk> chunks{{0, 0, std::move(wav), sampling_rate, 0.0f}};
-    return infer(chunks, config, perf_metrics, nullptr, streaming_prefix).at(0);
+    return infer_streaming(chunks, config, perf_metrics, nullptr, streaming_prefix).at(0);
 }
 
 std::shared_ptr<StreamerBase> Qwen3ASRPipelineBase::create_chunk_streamer(const std::shared_ptr<StreamerBase>& streamer,

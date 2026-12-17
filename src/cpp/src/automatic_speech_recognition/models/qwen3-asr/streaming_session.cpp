@@ -301,7 +301,7 @@ ASRStreamingResult Qwen3ASRStreamingSessionImpl::process(const std::vector<float
     m_current_new_committed_text.clear();
     if (!audio.empty()) {
         // decode_current_accum() calls into infer_streaming_chunk(), which can throw (e.g. a PA backend
-        // rejecting a decode that races a concurrent exclusive generate() call). Snapshot every piece of
+        // rejecting a decode that races a concurrent generate() call). Snapshot every piece of
         // state this block mutates ahead of that call and restore it on failure, so a caller that retries
         // with the same audio (see ASRStreamingSessionImpl::read()) sees exactly the pre-pass state rather
         // than this audio being accounted for twice.

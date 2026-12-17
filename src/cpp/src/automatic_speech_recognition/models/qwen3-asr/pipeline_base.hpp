@@ -35,7 +35,8 @@ protected:
                          const ov::AnyMap& properties);
 
     /**
-     * @brief Transcribe audio chunks. A streamer is passed only for a single chunk.
+     * @brief Transcribe audio chunks for a generate() call. A streamer is passed only for a single chunk.
+     * streaming_prefix is only used by infer_streaming() and is empty for generate().
      * @return Raw decoded text for each chunk, in the order of chunks.
      */
     virtual std::vector<std::string> infer(const std::vector<AudioChunk>& chunks,
@@ -45,15 +46,15 @@ protected:
                                            const std::string& streaming_prefix = "") = 0;
 
     /**
-     * @brief Transcribe audio chunks for a single, non-streaming generate() call. Calls infer() by default.
-     * Qwen3ASRContinuousBatchingAdapter overrides this: see its declaration for why a plain generate() call needs
-     * different handling from a streaming session's decode on that backend.
+     * @brief Transcribe the audio window of one streaming decode pass. Calls infer() by default.
+     * Qwen3ASRContinuousBatchingAdapter overrides this: see its declaration for why a streaming session's decode
+     * needs different handling from a plain generate() call on that backend.
      */
-    virtual std::vector<std::string> infer_exclusive(const std::vector<AudioChunk>& chunks,
-                                                      const ASRGenerationConfig& config,
-                                                      ASRPerfMetrics& perf_metrics,
-                                                      const std::shared_ptr<StreamerBase>& streamer,
-                                                      const std::string& streaming_prefix = "") {
+    virtual std::vector<std::string> infer_streaming(const std::vector<AudioChunk>& chunks,
+                                                     const ASRGenerationConfig& config,
+                                                     ASRPerfMetrics& perf_metrics,
+                                                     const std::shared_ptr<StreamerBase>& streamer,
+                                                     const std::string& streaming_prefix = "") {
         return infer(chunks, config, perf_metrics, streamer, streaming_prefix);
     }
 

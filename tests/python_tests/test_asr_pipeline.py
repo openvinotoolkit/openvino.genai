@@ -2191,10 +2191,10 @@ def test_asr_streaming_session_outlives_its_pipeline(request, pipelines_fixture,
 )
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
 def test_qwen3_asr_streaming_session_concurrent_on_pa(pipelines_fixture, sample_from_dataset):
-    # Qwen3ASRContinuousBatchingAdapter overrides max_streaming_sessions() to unbounded, since concurrent infer()
+    # Qwen3ASRContinuousBatchingAdapter overrides max_streaming_sessions() to unbounded, since concurrent infer_streaming()
     # calls cooperatively share one ContinuousBatchingPipeline via step() rather than contending for exclusive
     # access to it. This drives two sessions concurrently from separate threads to exercise the mutex/condvar-
-    # guarded add_request()/step() cooperation in Qwen3ASRContinuousBatchingAdapter::infer() itself, which is the
+    # guarded add_request()/step() cooperation in Qwen3ASRContinuousBatchingAdapter::infer_streaming() itself, which is the
     # part of this backend's streaming support that actually needed the careful review. push()/end()/read() all
     # release the GIL (see py_asr_pipeline.cpp), so these threads genuinely run concurrently in the C++ layer.
     _, genai_pipe, _, _ = pipelines_fixture
@@ -2286,9 +2286,9 @@ def assert_session_read_rejected_during_generate(genai_pipe, audio, error_patter
 )
 @pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
 def test_qwen3_asr_streaming_read_is_rejected_during_generate_on_pa(pipelines_fixture, sample_from_dataset):
-    # Qwen3ASRContinuousBatchingAdapter::infer_exclusive() (a plain generate() call) runs its chunks through
+    # Qwen3ASRContinuousBatchingAdapter::infer() (a plain generate() call) runs its chunks through
     # ContinuousBatchingPipeline::generate(), which requires sole use of the pipeline, so a streaming decode
-    # (infer()) must not start while it runs.
+    # (infer_streaming()) must not start while it runs.
     _, genai_pipe, _, _ = pipelines_fixture
     assert_session_read_rejected_during_generate(genai_pipe, sample_from_dataset, "a streaming decode cannot run")
 
