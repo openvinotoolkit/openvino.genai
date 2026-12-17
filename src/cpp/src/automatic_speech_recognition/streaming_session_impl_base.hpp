@@ -77,11 +77,11 @@ public:
     virtual ~ASRStreamingSessionImpl() = default;
 
     /// Decode one pushed chunk. An alternative to overriding process() directly -- see the class comment.
-    virtual std::optional<ASRPartialResult> push_chunk(const std::vector<float>& pcm16k);
+    virtual std::optional<ASRPartialResult> push_chunk(const std::vector<float>& audio);
     /// Decode the remaining audio and commit the unstable tail. Paired with push_chunk().
     virtual ASRPartialResult finish();
 
-    void push(const std::vector<float>& pcm16k);
+    void push(const std::vector<float>& audio);
     void end();
     std::optional<ASRStreamingResult> read();
 

@@ -606,7 +606,7 @@ class ASRStreamingSession:
         """
         Close input. read() then drains the remaining audio.
         """
-    def push(self, pcm16k: collections.abc.Sequence[typing.SupportsFloat]) -> None:
+    def push(self, audio: collections.abc.Sequence[typing.SupportsFloat]) -> None:
         """
         Append mono 16 kHz float32 audio samples. Never runs inference.
         """

@@ -467,11 +467,11 @@ void init_asr_pipeline(py::module_& m) {
              py::arg("streaming_config") = py::none(),
              py::arg("generation_config") = py::none())
         .def("push",
-             [](ASRStreamingSession& session, const std::vector<float>& pcm16k) {
+             [](ASRStreamingSession& session, const std::vector<float>& audio) {
                  py::gil_scoped_release release;
-                 session.push(pcm16k);
+                 session.push(audio);
              },
-             py::arg("pcm16k"),
+             py::arg("audio"),
              "Append mono 16 kHz float32 audio samples. Never runs inference.")
         .def("end",
              [](ASRStreamingSession& session) {

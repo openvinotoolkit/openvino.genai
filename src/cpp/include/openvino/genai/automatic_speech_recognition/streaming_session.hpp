@@ -76,8 +76,8 @@ public:
     ASRStreamingSession(ASRStreamingSession&&) noexcept;
     ASRStreamingSession& operator=(ASRStreamingSession&&) noexcept;
 
-    /// Append mono 16 kHz float32 PCM. Never runs inference. Throws after end().
-    void push(const std::vector<float>& pcm16k);
+    /// Append mono 16 kHz float32 audio samples. Never runs inference. Throws after end().
+    void push(const std::vector<float>& audio);
 
     /// Close input. May be called once.
     void end();

@@ -93,20 +93,20 @@ ASRStreamingResult ASRStreamingSessionImpl::process(const std::vector<float>& au
     return result;
 }
 
-void ASRStreamingSessionImpl::push(const std::vector<float>& pcm16k) {
+void ASRStreamingSessionImpl::push(const std::vector<float>& audio) {
     // Checked before buffering: a NaN or Inf in the buffer would fail every later decode pass, and the audio would
     // stay buffered. The caller can drop a rejected block and keep using the session.
-    const auto non_finite = std::find_if(pcm16k.begin(), pcm16k.end(), [](float sample) {
+    const auto non_finite = std::find_if(audio.begin(), audio.end(), [](float sample) {
         return !std::isfinite(sample);
     });
-    OPENVINO_ASSERT(non_finite == pcm16k.end(),
+    OPENVINO_ASSERT(non_finite == audio.end(),
                     "ASRStreamingSession::push() received a non-finite sample (NaN or Inf) at index ",
-                    non_finite - pcm16k.begin(),
+                    non_finite - audio.begin(),
                     ". The block was not buffered.");
 
     const std::lock_guard<std::mutex> lock{m_input_mutex};
     OPENVINO_ASSERT(!m_ended, "ASRStreamingSession::push() called after end().");
-    m_buffer.insert(m_buffer.end(), pcm16k.begin(), pcm16k.end());
+    m_buffer.insert(m_buffer.end(), audio.begin(), audio.end());
 }
 
 void ASRStreamingSessionImpl::end() {
@@ -194,9 +194,9 @@ ASRStreamingSession::ASRStreamingSession(ASRStreamingSession&&) noexcept = defau
 
 ASRStreamingSession& ASRStreamingSession::operator=(ASRStreamingSession&&) noexcept = default;
 
-void ASRStreamingSession::push(const std::vector<float>& pcm16k) {
+void ASRStreamingSession::push(const std::vector<float>& audio) {
     OPENVINO_ASSERT(m_impl, "ASRStreamingSession has been moved from.");
-    m_impl->push(pcm16k);
+    m_impl->push(audio);
 }
 
 void ASRStreamingSession::end() {
