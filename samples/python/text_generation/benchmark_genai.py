@@ -22,14 +22,14 @@ def main():
 
     if args.prompt is not None and args.prompt_file is not None:
         raise RuntimeError("Cannot specify both --prompt and --prompt_file options simultaneously!")
+    if args.prompt_file is not None:
+        with open(args.prompt_file, "r", encoding="utf-8") as f:
+            prompt_text = f.read()
     else:
-        if args.prompt_file is not None:
-            with open(args.prompt_file, "r", encoding="utf-8") as f:
-                prompt = [f.read()]
-        else:
-            prompt = ["The Sky is blue because"] if args.prompt is None else [args.prompt]
-    if len(prompt) == 0:
+        prompt_text = "The Sky is blue because" if args.prompt is None else args.prompt
+    if len(prompt_text) == 0:
         raise RuntimeError("Prompt is empty!")
+    prompt = [prompt_text]
 
     print(f"openvino runtime version: {get_version()}, genai version: {ov_genai.__version__}")
 
