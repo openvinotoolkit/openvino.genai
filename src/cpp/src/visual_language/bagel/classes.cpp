@@ -136,6 +136,16 @@ EncodedImage VisionEncoderBagel::encode(const ov::Tensor& image, const ov::AnyMa
                                                            static_cast<int>(config.size_shortest_edge),
                                                            patch,
                                                            max_pixels);
+    {
+        const auto limit = config_map.find("max_num_patches_per_side");
+        const size_t max_per_side = limit == config_map.end() ? 70 : limit->second.as<size_t>();
+        OPENVINO_ASSERT(resized_h > 0 && resized_w > 0 &&
+                            static_cast<size_t>(resized_h) / patch <= max_per_side &&
+                            static_cast<size_t>(resized_w) / patch <= max_per_side,
+                        "BAGEL: resized ViT dimensions ", resized_h, "x", resized_w,
+                        " exceed max_num_patches_per_side ", max_per_side,
+                        " with patch size ", patch, " or are not positive");
+    }
     clip_image_u8 resized;
     bicubic_resize(src, resized, resized_w, resized_h);
 
