@@ -152,6 +152,7 @@ MODEL_QWEN38_FLASH_NEXT = "optimum-intel-internal-testing/tiny-random-qwen38-fla
 MODEL_MINICPMV4_6 = "optimum-intel-internal-testing/tiny-random-minicpmv4_6"
 MODEL_DEEPSEEK_OCR2 = "optimum-intel-internal-testing/tiny-random-deepseek-ocr-2"
 MODEL_MOLMO2 = "optimum-intel-internal-testing/tiny-random-molmo2"
+MODEL_MINICPMV4 = "optimum-intel-internal-testing/tiny-random-minicpm-v-4"
 
 VIDEO_MODEL_IDS: list[str] = []
 if is_transformers_version("<", "5.0"):
@@ -177,8 +178,8 @@ else:
         MODEL_QWEN38_FLASH_NEXT,
     ]
 # Models genai-cli exports natively: genai-cli provides the transformers version each of them needs (molmo2
-# remote code requires 4.57.x), so they are tested with any installed transformers.
-GENAI_CLI_NATIVE_MODEL_IDS = [MODEL_MOLMO2]
+# remote code requires 4.57.x, MiniCPM-V-4 remote code 4.51.x), so they are tested with any installed transformers.
+GENAI_CLI_NATIVE_MODEL_IDS = [MODEL_MOLMO2, MODEL_MINICPMV4]
 VIDEO_MODEL_IDS.append(MODEL_MOLMO2)
 
 AUDIO_INPUT_SUPPORTED_MODELS = [
@@ -215,6 +216,9 @@ MODEL_IDS += [model_id for model_id in GENAI_CLI_NATIVE_MODEL_IDS if model_id no
 # optimum-intel cannot export these models yet, so there is no optimum-intel reference to compare with.
 OPTIMUM_INTEL_UNSUPPORTED_MODEL_IDS = {
     MODEL_MOLMO2,  # huggingface/optimum-intel#1950
+    # The MiniCPM-V-4 remote code needs transformers 4.51.x, which genai-cli pins for the export only; the
+    # transformers reference is compared in tests/python_tests/genai_cli/test_inference.py.
+    MODEL_MINICPMV4,
 }
 
 ADD_REQUEST_MODEL_IDS = [
@@ -248,6 +252,7 @@ IMAGE_TAG_GENERATOR_BY_MODEL: dict[str, Callable[[int], str]] = {
     "optimum-intel-internal-testing/tiny-random-gemma4-31B": lambda idx: "<|image|>",
     "optimum-intel-internal-testing/tiny-random-muse-glimmer": lambda idx: "<|image|>",
     MODEL_MOLMO2: lambda idx: "<|image|>",
+    MODEL_MINICPMV4: lambda idx: "<image>./</image>\n",
     "qnguyen3/nanoLLaVA": lambda idx: "<image>\n",
     MODEL_MINICPMV4_6: lambda idx: "<|image_pad|>",
     VIDEOCHAT_FLASH_QWEN_MODEL_ID: lambda idx: f"<|image_{idx + 1}|>\n",
