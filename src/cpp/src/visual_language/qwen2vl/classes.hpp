@@ -216,6 +216,15 @@ ov::Tensor get_cu_seqlens(const std::vector<std::array<size_t, 3>>& reordered_im
 
 ov::Tensor concatenate_video_image_embeds(const std::vector<ov::Tensor>& reordered_video_embeds, const std::vector<ov::Tensor>& reordered_image_embeds);
 
+// The rows of image_embeds and video_embeds ([rows, hidden_size] f32 tensors, read in order) replace the image and
+// video pad tokens of text_embeds. Every row of the result is written once and the embeddings are not concatenated.
+ov::Tensor merge_text_and_video_image_embeddings(const ov::Tensor& input_ids,
+                                                 const ov::Tensor& text_embeds,
+                                                 const std::vector<ov::Tensor>& image_embeds,
+                                                 const std::vector<ov::Tensor>& video_embeds,
+                                                 const int64_t image_pad_token_id,
+                                                 const int64_t video_pad_token_id);
+
 ov::Tensor merge_text_and_video_image_embeddings(
     const ov::Tensor& input_ids,
     const ov::Tensor& text_embeds, 

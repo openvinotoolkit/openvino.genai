@@ -5,6 +5,7 @@
 #include "visual_language/qwen2vl/classes.hpp"
 
 #include "visual_language/clip.hpp"
+#include "visual_language/recycling_allocator.hpp"
 
 #include "utils.hpp"
 #include "lora/helper.hpp"
@@ -575,57 +576,139 @@ ov::Tensor concatenate_video_image_embeds(const std::vector<ov::Tensor>& reorder
     return concatenated_embeds;
 }
 
-ov::Tensor merge_text_and_video_image_embeddings(
-    const ov::Tensor& input_ids,
-    const ov::Tensor& text_embeds, 
-    const ov::Tensor& processed_image_embeds,
-    const ov::Tensor& processed_video_embeds,
-    const int64_t image_pad_token_id,
-    const int64_t video_pad_token_id
-) {
-    ov::Tensor merged_embeds(text_embeds.get_element_type(), text_embeds.get_shape());
-    std::memcpy(merged_embeds.data(), text_embeds.data(), text_embeds.get_byte_size());
+namespace {
 
-    auto text_embeds_shape = text_embeds.get_shape();
-    size_t batch_size = text_embeds_shape.at(0);
-    size_t seq_length = text_embeds_shape.at(1);
-    size_t hidden_size = text_embeds_shape.at(2);
-
-    const int64_t* input_ids_data = input_ids.data<const int64_t>();
-    float* merged_embeds_data = merged_embeds.data<float>();
-    const float* image_embeds_data = processed_image_embeds.data<const float>();
-    const float* video_embeds_data = processed_video_embeds.data<const float>();
-
-    size_t image_embed_idx = 0;
-    size_t video_embed_idx = 0;
-    const int64_t img_token = image_pad_token_id;
-    const int64_t vid_token = video_pad_token_id;
-    for (size_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-        for (size_t seq_idx = 0; seq_idx < seq_length; ++seq_idx) {
-            size_t flat_idx = batch_idx * seq_length + seq_idx;
-            if (input_ids_data[flat_idx] == vid_token) {
-                std::copy_n(video_embeds_data + video_embed_idx * hidden_size,
-                            hidden_size,
-                            merged_embeds_data + flat_idx * hidden_size);
-                ++video_embed_idx;
-            } else if (input_ids_data[flat_idx] == img_token) {
-                std::copy_n(image_embeds_data + image_embed_idx * hidden_size,
-                            hidden_size,
-                            merged_embeds_data + flat_idx * hidden_size);
-                ++image_embed_idx;
+// Reads the rows of a list of [rows, hidden_size] f32 tensors one after another.
+class EmbeddingRows {
+public:
+    EmbeddingRows(const std::vector<ov::Tensor>& tensors, const size_t hidden_size) : m_hidden_size{hidden_size} {
+        for (const auto& tensor : tensors) {
+            const size_t rows = tensor.get_shape().at(0);
+            OPENVINO_ASSERT(tensor.get_size() == rows * hidden_size,
+                            "Embeddings shape ",
+                            tensor.get_shape(),
+                            " does not match hidden size ",
+                            hidden_size);
+            if (rows > 0) {
+                m_parts.emplace_back(tensor.data<const float>(), rows);
+                m_size += rows;
             }
         }
     }
 
-    OPENVINO_ASSERT(image_embed_idx == processed_image_embeds.get_shape().at(0),
-        "Image embeddings count (", processed_image_embeds.get_shape().at(0), 
-        ") does not match image pad tokens in prompt (", image_embed_idx, ")");
+    // The number of rows in all tensors.
+    size_t size() const {
+        return m_size;
+    }
 
-    OPENVINO_ASSERT(video_embed_idx == processed_video_embeds.get_shape().at(0),
-        "Video embeddings count (", processed_video_embeds.get_shape().at(0), 
-        ") does not match video pad tokens in prompt (", video_embed_idx, ")");
+    // Returns the next row. The caller reads at most size() rows.
+    const float* next() {
+        if (m_row == m_parts[m_part].second) {
+            ++m_part;
+            m_row = 0;
+        }
+        return m_parts[m_part].first + m_row++ * m_hidden_size;
+    }
+
+private:
+    // The data and the number of rows of every non-empty tensor.
+    std::vector<std::pair<const float*, size_t>> m_parts;
+    const size_t m_hidden_size;
+    size_t m_size = 0;
+    size_t m_part = 0;
+    size_t m_row = 0;
+};
+
+// The merged embeddings are a new tensor for every prompt. Fresh memory of that size is page-faulted when it is
+// written, which costs more than the copy, so the tensors take their memory from one pool.
+const ov::Allocator& merge_output_allocator() {
+    static const ov::Allocator allocator{RecyclingAllocator{}};
+    return allocator;
+}
+
+}  // namespace
+
+ov::Tensor merge_text_and_video_image_embeddings(const ov::Tensor& input_ids,
+                                                 const ov::Tensor& text_embeds,
+                                                 const std::vector<ov::Tensor>& image_embeds,
+                                                 const std::vector<ov::Tensor>& video_embeds,
+                                                 const int64_t image_pad_token_id,
+                                                 const int64_t video_pad_token_id) {
+    const auto& text_embeds_shape = text_embeds.get_shape();
+    const size_t num_tokens = text_embeds_shape.at(0) * text_embeds_shape.at(1);
+    const size_t hidden_size = text_embeds_shape.at(2);
+
+    EmbeddingRows image_rows(image_embeds, hidden_size);
+    EmbeddingRows video_rows(video_embeds, hidden_size);
+
+    // Compare the counts before copying, so that the copy never reads past the last embedding.
+    const int64_t* input_ids_data = input_ids.data<const int64_t>();
+    size_t image_pad_tokens = 0;
+    size_t video_pad_tokens = 0;
+    for (size_t token_idx = 0; token_idx < num_tokens; ++token_idx) {
+        if (input_ids_data[token_idx] == video_pad_token_id) {
+            ++video_pad_tokens;
+        } else if (input_ids_data[token_idx] == image_pad_token_id) {
+            ++image_pad_tokens;
+        }
+    }
+    OPENVINO_ASSERT(image_rows.size() == image_pad_tokens,
+                    "Image embeddings count (",
+                    image_rows.size(),
+                    ") does not match image pad tokens in prompt (",
+                    image_pad_tokens,
+                    ")");
+    OPENVINO_ASSERT(video_rows.size() == video_pad_tokens,
+                    "Video embeddings count (",
+                    video_rows.size(),
+                    ") does not match video pad tokens in prompt (",
+                    video_pad_tokens,
+                    ")");
+
+    ov::Tensor merged_embeds(text_embeds.get_element_type(), text_embeds_shape, merge_output_allocator());
+    float* merged_embeds_data = merged_embeds.data<float>();
+    const float* text_embeds_data = text_embeds.data<const float>();
+
+    // Write every row once: a run of text tokens with one copy from text_embeds, a pad token with the next video or
+    // image embedding.
+    size_t text_run_begin = 0;
+    const auto copy_text_run = [&](const size_t text_run_end) {
+        if (text_run_end > text_run_begin) {
+            std::memcpy(merged_embeds_data + text_run_begin * hidden_size,
+                        text_embeds_data + text_run_begin * hidden_size,
+                        (text_run_end - text_run_begin) * hidden_size * sizeof(float));
+        }
+    };
+    for (size_t token_idx = 0; token_idx < num_tokens; ++token_idx) {
+        const float* embedding = nullptr;
+        if (input_ids_data[token_idx] == video_pad_token_id) {
+            embedding = video_rows.next();
+        } else if (input_ids_data[token_idx] == image_pad_token_id) {
+            embedding = image_rows.next();
+        } else {
+            continue;
+        }
+        copy_text_run(token_idx);
+        std::copy_n(embedding, hidden_size, merged_embeds_data + token_idx * hidden_size);
+        text_run_begin = token_idx + 1;
+    }
+    copy_text_run(num_tokens);
 
     return merged_embeds;
+}
+
+ov::Tensor merge_text_and_video_image_embeddings(const ov::Tensor& input_ids,
+                                                 const ov::Tensor& text_embeds,
+                                                 const ov::Tensor& processed_image_embeds,
+                                                 const ov::Tensor& processed_video_embeds,
+                                                 const int64_t image_pad_token_id,
+                                                 const int64_t video_pad_token_id) {
+    return merge_text_and_video_image_embeddings(input_ids,
+                                                 text_embeds,
+                                                 std::vector<ov::Tensor>{processed_image_embeds},
+                                                 std::vector<ov::Tensor>{processed_video_embeds},
+                                                 image_pad_token_id,
+                                                 video_pad_token_id);
 }
     
 } // namespace qwen2vl_utils
