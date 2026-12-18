@@ -589,15 +589,26 @@ def test_reasoning_budget_no_intervention_within_budget(model_tiny_random_phi3: 
     assert budgeted == baseline
 
 
-def test_reasoning_budget_force_close_multinomial(model_tiny_random_phi3: OVConvertedModelSchema):
+@pytest.mark.parametrize(
+    "extra_config",
+    [
+        # Exercises the truncated candidate-set (m_vector) path after TopKFilter.
+        pytest.param({"top_k": 1}, id="top_k_1"),
+        # Exercises default multinomial sampling with no top_k/top_p/min_p filters, where
+        # TemperatureLogitTransform normalizes m_data in place before ThinkingBudgetTransform runs.
+        pytest.param({"rng_seed": 42}, id="unfiltered_default"),
+    ],
+)
+def test_reasoning_budget_force_close_multinomial(
+    model_tiny_random_phi3: OVConvertedModelSchema,
+    extra_config: dict,
+):
     prompt = "table is made of"
-    # top_k=1 makes the multinomial path deterministic while still exercising the
-    # truncated candidate-set (m_vector) code path of the budget transform.
     config = {
         "max_new_tokens": 5,
         "ignore_eos": True,
         "do_sample": True,
-        "top_k": 1,
+        **extra_config,
     }
     baseline = _generate_token_ids(model_tiny_random_phi3, prompt, GenerationConfig(**config))
     assert REASONING_END_TOKEN_ID not in baseline[:3]
@@ -612,7 +623,6 @@ def test_reasoning_budget_force_close_multinomial(model_tiny_random_phi3: OVConv
     )
     assert budgeted[0] == baseline[0]
     assert budgeted[1] == baseline[1]
-    # The end token replaces the truncated candidate set even though top_k kept another token.
     assert budgeted[2] == REASONING_END_TOKEN_ID
 
 

@@ -4,17 +4,19 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <memory>
 #include <openvino/core/except.hpp>
+#include <openvino/runtime/tensor.hpp>
+#include <random>
+#include <string>
 #include <vector>
 
 #include "sampling/logit_processor.hpp"
+#include "sampling/sampler.hpp"
+#include "sampling/sampling_distribution.hpp"
 
 using namespace ov::genai;
 using namespace ov::genai::LogitTransformers;
-
-namespace {
-const float minus_inf = -std::numeric_limits<float>::infinity();
-}  // namespace
 
 TEST(ThinkingBudgetTransformTest, ConstructorRejectsNegativeEndTokenId) {
     EXPECT_THROW(ThinkingBudgetTransform(4, -1), ov::Exception);
@@ -35,15 +37,18 @@ TEST(ThinkingBudgetTransformTest, WithinBudgetLeavesLogitsUntouched) {
 
 TEST(ThinkingBudgetTransformTest, BudgetExhaustedForcesEndTokenOnDataPath) {
     float input[]{1.0f, 3.0f, 2.0f};
+    const std::vector<float> original(input, input + 3);
     Logits logits(input, 3);
     ThinkingBudgetTransform transform(3, 2);
     transform.is_applicable(3);
     transform.apply(logits);
+    ASSERT_TRUE(logits.is_vector_initialized());
+    ASSERT_EQ(logits.m_size, 1u);
+    ASSERT_EQ(logits.m_vector.size(), 1u);
+    EXPECT_EQ(logits.m_vector[0].m_index, 2);
+    EXPECT_FLOAT_EQ(logits.m_vector[0].m_log_prob, 1.0f);
     for (size_t i = 0; i < 3; ++i) {
-        if (i == 2)
-            EXPECT_EQ(logits.m_data[i], 1.0f);
-        else
-            EXPECT_EQ(logits.m_data[i], minus_inf);
+        EXPECT_EQ(logits.m_data[i], original[i]) << "token " << i;
     }
 }
 
@@ -136,10 +141,11 @@ TEST(LogitProcessorThinkingBudgetTest, GreedyForceCloseAfterBudget) {
     {
         Logits logits(input, 3);
         processor.apply(logits);
+        ASSERT_TRUE(logits.is_vector_initialized());
+        ASSERT_EQ(logits.m_size, 1u);
+        EXPECT_EQ(logits.m_vector[0].m_index, 2);
+        EXPECT_FLOAT_EQ(logits.m_vector[0].m_log_prob, 1.0f);
     }
-    EXPECT_EQ(input[0], minus_inf);
-    EXPECT_EQ(input[1], minus_inf);
-    EXPECT_EQ(input[2], 1.0f);
 }
 
 TEST(LogitProcessorThinkingBudgetTest, NaturalClosureStopsIntervention) {
@@ -210,3 +216,143 @@ TEST(LogitProcessorThinkingBudgetTest, MultinomialForceCloseAfterBudget) {
         EXPECT_EQ(logits.m_vector[0].m_index, 2);
     }
 }
+
+// Default multinomial sampling leaves m_vector uninitialized because neither top_k, top_p,
+// nor min_p runs; TemperatureLogitTransform normalizes m_data to probabilities in place.
+// Once the budget expires, SamplingDistribution must still place all mass on end_token_id
+// rather than summing -inf entries and falling back to uniform draws over the vocabulary.
+TEST(LogitProcessorThinkingBudgetTest, MultinomialUnfilteredDistributionPutsFullMassOnEndToken) {
+    constexpr size_t vocab_size = 64;
+    constexpr int64_t end_token_id = 7;
+
+    GenerationConfig config;
+    config.do_sample = true;
+    config.temperature = 0.7f;
+    config.reasoning_config = ReasoningConfig{2, end_token_id};
+    LogitProcessor processor(config, {});
+    processor.update_generated_len(2);
+
+    std::vector<float> input(vocab_size, 0.0f);
+    input[3] = 20.0f;
+    Logits logits(input.data(), input.size());
+    processor.apply(logits);
+
+    const SamplingDistribution distribution(logits);
+    EXPECT_TRUE(distribution.is_sparse());
+    EXPECT_EQ(distribution.size(), 1u);
+    EXPECT_FLOAT_EQ(distribution.probability_of(end_token_id), 1.0f);
+    EXPECT_FLOAT_EQ(distribution.probability_of(3), 0.0f);
+
+    for (uint32_t seed = 0; seed < 16; ++seed) {
+        std::mt19937 rng(seed);
+        const Token sampled = distribution.sample(rng);
+        EXPECT_EQ(sampled.m_index, end_token_id) << "seed " << seed;
+        EXPECT_FLOAT_EQ(sampled.m_log_prob, 0.0f) << "seed " << seed;
+    }
+
+    // Even if model logits are NaN on the budget step, force-closing must emit end_token_id.
+    std::vector<float> nan_input(vocab_size, std::numeric_limits<float>::quiet_NaN());
+    Logits nan_logits(nan_input.data(), nan_input.size());
+    processor.apply(nan_logits);
+
+    const SamplingDistribution nan_distribution(nan_logits);
+    EXPECT_FLOAT_EQ(nan_distribution.probability_of(end_token_id), 1.0f);
+    std::mt19937 rng(42);
+    EXPECT_EQ(nan_distribution.sample(rng).m_index, end_token_id);
+}
+
+struct SamplerThinkingBudgetCase {
+    std::string name;
+    bool do_sample = false;
+    float temperature = 1.0f;
+    size_t top_k = std::numeric_limits<size_t>::max();
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    size_t logprobs = 0;
+};
+
+class SamplerThinkingBudgetTest : public testing::TestWithParam<SamplerThinkingBudgetCase> {};
+
+TEST_P(SamplerThinkingBudgetTest, ForceCloseAndResumeAcrossDecodingConfigs) {
+    constexpr size_t vocab_size = 64;
+    constexpr int64_t pre_budget_token = 3;
+    constexpr int64_t end_token_id = 7;
+    constexpr int64_t post_budget_token = 5;
+    constexpr size_t budget = 2;
+    constexpr size_t total_steps = 5;
+
+    const auto& param = GetParam();
+    GenerationConfig config;
+    config.max_new_tokens = total_steps;
+    config.ignore_eos = true;
+    config.do_sample = param.do_sample;
+    config.temperature = param.temperature;
+    config.top_k = param.top_k;
+    config.top_p = param.top_p;
+    config.min_p = param.min_p;
+    config.logprobs = param.logprobs;
+    config.rng_seed = 42;
+    config.reasoning_config = ReasoningConfig{budget, end_token_id};
+
+    std::vector<int64_t> prompt{0, 1};
+    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, prompt.size()}, prompt.data());
+    auto group = std::make_shared<SequenceGroup>(0, input_tensor, config);
+    Sampler sampler;
+
+    std::vector<float> forced_step_raw_logits;
+    for (size_t step = 0; step < total_steps; ++step) {
+        group->schedule_tokens(step == 0 ? prompt.size() : 1);
+        if (step == 0) {
+            group->set_output_seq_len(1);
+        }
+        std::vector<float> logits(vocab_size, 0.0f);
+        const int64_t dominant_token = (step <= budget) ? pre_budget_token : post_budget_token;
+        logits[static_cast<size_t>(dominant_token)] = 20.0f;
+        if (step == budget) {
+            forced_step_raw_logits = logits;
+        }
+        sampler.sample({group}, ov::Tensor(ov::element::f32, ov::Shape{1, 1, vocab_size}, logits.data()));
+    }
+
+    const auto sequence = group->get_sequences().front();
+    const TokenIds expected{pre_budget_token, pre_budget_token, end_token_id, post_budget_token, post_budget_token};
+    EXPECT_EQ(sequence->get_generated_ids(), expected);
+
+    const auto& generated_log_probs = sequence->get_generated_log_probs();
+    ASSERT_EQ(generated_log_probs.size(), total_steps);
+    if (param.logprobs > 0) {
+        const float expected_lse = log_sum_exp(forced_step_raw_logits.data(), forced_step_raw_logits.size());
+        const float expected_raw_log_prob = forced_step_raw_logits[static_cast<size_t>(end_token_id)] - expected_lse;
+        EXPECT_NEAR(generated_log_probs[budget], expected_raw_log_prob, 1e-4f);
+    } else {
+        EXPECT_FLOAT_EQ(generated_log_probs[budget], 0.0f);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DecodingConfigs,
+    SamplerThinkingBudgetTest,
+    testing::Values(
+        SamplerThinkingBudgetCase{"MultinomialDefault", true, 0.7f},
+        SamplerThinkingBudgetCase{"MultinomialTopKAtLeastVocab", true, 0.7f, 1000},
+        SamplerThinkingBudgetCase{"MultinomialTopKDeferredExpf", true, 0.7f, 4},
+        SamplerThinkingBudgetCase{"MultinomialTopP", true, 0.7f, std::numeric_limits<size_t>::max(), 0.5f},
+        SamplerThinkingBudgetCase{"MultinomialMinP", true, 0.7f, std::numeric_limits<size_t>::max(), 1.0f, 0.2f},
+        SamplerThinkingBudgetCase{"MultinomialDefaultWithLogprobs",
+                                  true,
+                                  0.7f,
+                                  std::numeric_limits<size_t>::max(),
+                                  1.0f,
+                                  0.0f,
+                                  1},
+        SamplerThinkingBudgetCase{"Greedy", false},
+        SamplerThinkingBudgetCase{"GreedyWithLogprobs",
+                                  false,
+                                  1.0f,
+                                  std::numeric_limits<size_t>::max(),
+                                  1.0f,
+                                  0.0f,
+                                  1}),
+    [](const testing::TestParamInfo<SamplerThinkingBudgetCase>& info) {
+        return info.param.name;
+    });
