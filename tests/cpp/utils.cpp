@@ -8,6 +8,7 @@
 #include <variant>
 
 #include <gtest/gtest.h>
+#include <openvino/runtime/auto/properties.hpp>
 #include <openvino/runtime/properties.hpp>
 #include "openvino/genai/omni/pipeline.hpp"
 #include "utils.hpp"
@@ -224,6 +225,171 @@ TEST(TestGetModelProperties, input_map_not_modified) {
     EXPECT_EQ(main_props.size(), original_size);
     EXPECT_EQ(main_props.count(PER_MODEL_PROPERTIES), 1u);
     EXPECT_EQ(main_props.count(ov::device::properties.name()), 1u);
+}
+
+// --- get_offloaded_embeddings_device_and_properties tests ---
+
+namespace {
+const std::string TEXT_EMBEDDINGS_ROLE = "text_embeddings";
+}  // namespace
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, gpu_defaults_to_auto_with_cpu_priority) {
+    ov::AnyMap main_props = {
+        {"CACHE_DIR", std::string("/tmp")},
+    };
+    auto [device, props] = get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "GPU");
+    EXPECT_EQ(device, "AUTO");
+    ASSERT_EQ(props.count("CACHE_DIR"), 1u);
+    EXPECT_EQ(props.at("CACHE_DIR").as<std::string>(), "/tmp");
+    ASSERT_EQ(props.count(ov::device::priorities.name()), 1u);
+    EXPECT_EQ(props.at(ov::device::priorities.name()).as<std::string>(), "CPU");
+    ASSERT_EQ(props.count(ov::intel_auto::enable_startup_fallback.name()), 1u);
+    EXPECT_FALSE(props.at(ov::intel_auto::enable_startup_fallback.name()).as<bool>());
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, gpu_indexed_defaults_to_auto_with_cpu_priority) {
+    ov::AnyMap main_props = {};
+    auto [device, props] = get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "GPU.0");
+    EXPECT_EQ(device, "AUTO");
+    ASSERT_EQ(props.count(ov::device::priorities.name()), 1u);
+    EXPECT_EQ(props.at(ov::device::priorities.name()).as<std::string>(), "CPU");
+    ASSERT_EQ(props.count(ov::intel_auto::enable_startup_fallback.name()), 1u);
+    EXPECT_FALSE(props.at(ov::intel_auto::enable_startup_fallback.name()).as<bool>());
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, explicit_role_device_overrides_gpu_default) {
+    ov::AnyMap main_props = {
+        {ov::device::properties.name(), ov::AnyMap{
+            {"GPU", ov::AnyMap{{"NUM_STREAMS", std::string("2")}}},
+        }},
+        {PER_MODEL_PROPERTIES, ov::AnyMap{
+            {TEXT_EMBEDDINGS_ROLE, ov::AnyMap{
+                {"device", std::string("GPU")},
+            }},
+        }},
+    };
+    auto [device, props] = get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "GPU");
+    EXPECT_EQ(device, "GPU");
+    EXPECT_EQ(props.count("device"), 0u);
+    EXPECT_EQ(props.count(ov::device::priorities.name()), 0u);
+    EXPECT_EQ(props.count(ov::intel_auto::enable_startup_fallback.name()), 0u);
+    ASSERT_EQ(props.count("NUM_STREAMS"), 1u);
+    EXPECT_EQ(props.at("NUM_STREAMS").as<std::string>(), "2");
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, explicit_uppercase_role_device_overrides_cpu_default) {
+    ov::AnyMap main_props = {
+        {PER_MODEL_PROPERTIES, ov::AnyMap{
+            {TEXT_EMBEDDINGS_ROLE, ov::AnyMap{
+                {"DEVICE", std::string("GPU")},
+            }},
+        }},
+    };
+    auto [device, props] = get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "CPU");
+    EXPECT_EQ(device, "GPU");
+    EXPECT_EQ(props.count("DEVICE"), 0u);
+    EXPECT_EQ(props.count(ov::device::priorities.name()), 0u);
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, explicit_auto_priorities_preserved) {
+    ov::AnyMap main_props = {
+        {PER_MODEL_PROPERTIES, ov::AnyMap{
+            {TEXT_EMBEDDINGS_ROLE, ov::AnyMap{
+                {ov::device::priorities.name(), std::string("GPU,CPU")},
+            }},
+        }},
+    };
+    auto [device, props] = get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "GPU");
+    EXPECT_EQ(device, "AUTO");
+    ASSERT_EQ(props.count(ov::device::priorities.name()), 1u);
+    EXPECT_EQ(props.at(ov::device::priorities.name()).as<std::string>(), "GPU,CPU");
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, cpu_npu_and_meta_devices_preserve_default_device) {
+    ov::AnyMap main_props = {};
+    for (const std::string default_device : {"CPU", "NPU", "AUTO", "AUTO:GPU", "MULTI:GPU,CPU"}) {
+        auto [device, props] =
+            get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, default_device);
+        EXPECT_EQ(device, default_device);
+        EXPECT_EQ(props.count(ov::device::priorities.name()), 0u) << default_device;
+        EXPECT_EQ(props.count(ov::intel_auto::enable_startup_fallback.name()), 0u) << default_device;
+    }
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, gpu_to_auto_preserves_child_device_properties) {
+    ov::AnyMap main_props = {
+        {ov::device::properties.name(), ov::AnyMap{
+            {"CPU", ov::AnyMap{{"INFERENCE_NUM_THREADS", 4}}},
+            {"AUTO", ov::AnyMap{{ov::intel_auto::enable_startup_fallback.name(), true}}},
+        }},
+    };
+    auto [device, props] = get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "GPU");
+    EXPECT_EQ(device, "AUTO");
+    // DEVICE_PROPERTIES[AUTO] is flattened into top-level props and takes precedence over default false
+    ASSERT_EQ(props.count(ov::intel_auto::enable_startup_fallback.name()), 1u);
+    EXPECT_TRUE(props.at(ov::intel_auto::enable_startup_fallback.name()).as<bool>());
+    // DEVICE_PROPERTIES[CPU] is preserved inside DEVICE_PROPERTIES so AUTO can forward it to CPU
+    ASSERT_EQ(props.count(ov::device::properties.name()), 1u);
+    const auto& forwarded_dp = props.at(ov::device::properties.name()).as<ov::AnyMap>();
+    EXPECT_EQ(forwarded_dp.count("AUTO"), 0u);
+    ASSERT_EQ(forwarded_dp.count("CPU"), 1u);
+    const auto& cpu_dp = forwarded_dp.at("CPU").as<ov::AnyMap>();
+    ASSERT_EQ(cpu_dp.count("INFERENCE_NUM_THREADS"), 1u);
+    EXPECT_EQ(cpu_dp.at("INFERENCE_NUM_THREADS").as<int>(), 4);
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, input_map_not_modified) {
+    ov::AnyMap main_props = {
+        {ov::device::properties.name(), ov::AnyMap{
+            {"CPU", ov::AnyMap{{"INFERENCE_NUM_THREADS", 4}}},
+            {"AUTO", ov::AnyMap{{ov::intel_auto::enable_startup_fallback.name(), true}}},
+        }},
+        {PER_MODEL_PROPERTIES, ov::AnyMap{
+            {TEXT_EMBEDDINGS_ROLE, ov::AnyMap{{"NUM_STREAMS", std::string("1")}}},
+        }},
+    };
+    get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "GPU");
+    ASSERT_EQ(main_props.count(ov::device::properties.name()), 1u);
+    EXPECT_EQ(main_props.at(ov::device::properties.name()).as<ov::AnyMap>().size(), 2u);
+    EXPECT_EQ(main_props.count(PER_MODEL_PROPERTIES), 1u);
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, rejects_non_offloaded_role) {
+    ov::AnyMap main_props = {};
+    EXPECT_THROW(get_offloaded_embeddings_device_and_properties(main_props, "vision_embeddings", "GPU"),
+                 ov::Exception);
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, offloaded_role_strips_device_key) {
+    ov::AnyMap main_props = {
+        {PER_MODEL_PROPERTIES, ov::AnyMap{
+            {TEXT_EMBEDDINGS_ROLE, ov::AnyMap{
+                {"device", std::string("CPU")},
+                {"NUM_STREAMS", std::string("1")},
+            }},
+        }},
+    };
+    auto result = get_model_properties(main_props, TEXT_EMBEDDINGS_ROLE, "CPU");
+    EXPECT_EQ(result.count("device"), 0u);
+    ASSERT_EQ(result.count("NUM_STREAMS"), 1u);
+    EXPECT_EQ(result.at("NUM_STREAMS").as<std::string>(), "1");
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, other_roles_do_not_strip_device_key) {
+    ov::AnyMap main_props = {
+        {PER_MODEL_PROPERTIES, ov::AnyMap{
+            {"vision_embeddings", ov::AnyMap{
+                {"device", std::string("CPU")},
+            }},
+            {"text_embeddings_per_layer", ov::AnyMap{
+                {"DEVICE", std::string("CPU")},
+            }},
+        }},
+    };
+    auto vision = get_model_properties(main_props, "vision_embeddings", "GPU");
+    EXPECT_EQ(vision.count("device"), 1u);
+    auto per_layer = get_model_properties(main_props, "text_embeddings_per_layer", "GPU");
+    EXPECT_EQ(per_layer.count("DEVICE"), 1u);
 }
 
 // --- validate_vlm_model_properties tests ---
