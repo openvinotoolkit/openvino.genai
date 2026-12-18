@@ -77,8 +77,8 @@ python bagel.py BAGEL-7B-MoT-ov-int4 CPU frames "Generate the next frame of this
 ```
 
 On NPU, use the 3-frame export and keep the guidance on. The pipeline caps the static language model variants NPUW keeps
-at `NPUW_BAGEL_MAX_LM_VARIANTS=2`, as the 3 guidance contexts of `frames` otherwise compile and evict variants again and
-again until the host runs out of memory; raise the cap, or set it to `0` for unlimited, with `--props`:
+at `NPUW_BAGEL_MAX_LM_VARIANTS=6`, so the 3 guidance contexts of `frames` keep their prefill and denoise variants
+resident without thrashing while bounding memory; raise the cap, or set it to `0` for unlimited, with `--props`:
 
 ```sh
 python bagel.py BAGEL-7B-MoT-ov-int4 NPU frames "Generate the next frame of this robot video. The task of the robot is: put the white mug on the left plate. In the next frame the robot arm lifts the white mug. Keep the camera viewpoint, the scene and all other objects unchanged." frame_0.png frame_1.png frame_2.png --steps 20 --cfg-text 4 --cfg-img 2

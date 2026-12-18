@@ -609,8 +609,8 @@ public:
         constexpr size_t kSmall = 256;
         constexpr size_t kAlign = 256;
         const size_t top = ((std::max(max_kv, kSmall) + kAlign - 1) / kAlign) * kAlign;
-        const std::string buckets = top <= kSmall ? std::to_string(kSmall)
-                                                  : std::to_string(kSmall) + "," + std::to_string(top);
+        const std::string buckets =
+            top <= kSmall ? std::to_string(kSmall) : std::to_string(kSmall) + "," + std::to_string(top);
         try {
             m_lm.get_compiled_model().set_property({{"NPUW_BAGEL_KV_BUCKETS", buckets}});
             m_npu_variants.set_kv_buckets(buckets);
@@ -776,7 +776,8 @@ public:
                         const int64_t rope_before_prompt = m_ctx.rope + 1;
                         prefill_vit_and_text(*window[i].vit, prompt);
                         if (config.cfg_text_scale > 1.0f) {
-                            cfg_text = Context{slice_kv(m_ctx.kv, len_before_prompt), rope_before_prompt, len_before_prompt};
+                            cfg_text =
+                                Context{slice_kv(m_ctx.kv, len_before_prompt), rope_before_prompt, len_before_prompt};
                         }
                         prompt_prefilled = true;
                     } else {
@@ -1194,7 +1195,7 @@ private:
             std::fill(md + (v + r) * cols + m_ctx.len + v + r + 1, md + (v + r + 1) * cols, neg_inf);
         }
 
-        lm(seq, pos, mask, false, "image_prefill");
+        lm(seq, pos, mask, "image_prefill");
         m_ctx.len += total;
         m_ctx.rope += 1 + static_cast<int64_t>(t);
     }
