@@ -222,7 +222,8 @@ def _build_export_modules():
             self.register_buffer("inv_freq", rotary.original_inv_freq.detach().clone().float(), persistent=False)
             # longrope switches to the long factors when a position exceeds the pretraining length (transformers'
             # dynamic_rope_update); the switch is traced as a select between both frequency tables.
-            self.long_inv_freq = None
+            # Registered as a (None) buffer, so register_buffer below can replace it with the long-frequency table.
+            self.register_buffer("long_inv_freq", None, persistent=False)
             if rotary.rope_type == "longrope":
                 original_max = getattr(config, "original_max_position_embeddings", config.max_position_embeddings)
                 long_inv_freq, _ = rotary.rope_init_fn(config, None, seq_len=original_max + 1)
