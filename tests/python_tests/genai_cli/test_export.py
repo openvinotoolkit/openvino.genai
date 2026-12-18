@@ -125,6 +125,18 @@ def test_vae_decoder_with_cache_matches_whole_video(exported_model):
     assert np.abs(decoded - expected).max() < 1e-4
 
 
+def test_vae_decoder_reshapes_to_single_latent_frame(exported_model):
+    """GenAI decodes the first latent frame alone through openvino_model.xml: the temporal upsampling must stay a valid
+    convolution for one frame, the GPU plugin checks it at shape inference (the CPU plugin does not)."""
+    _, task, _, output = exported_model
+    if task != "text-to-video":
+        pytest.skip("Only the Wan VAE decoder decodes a single latent frame")
+    decoder = ov.Core().read_model(output / "vae_decoder" / "openvino_model.xml")
+    latent = decoder.input("latent_sample")
+    decoder.reshape({latent: [1, latent.get_partial_shape()[1].get_length(), 1, 4, 6]})
+    assert decoder.output(0).get_partial_shape()[2].get_length() == 1
+
+
 def test_transformer_rotary_embedding_is_fused(exported_model):
     """The CPU plugin fuses the rotary embedding of every self-attention (query and key) into a RoPE node with dynamic
     shapes. The RoPEFusion log line of test_compile_transformations does not tell it: the pass group reports a change

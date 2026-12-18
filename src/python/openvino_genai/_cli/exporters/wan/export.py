@@ -108,7 +108,7 @@ def _resample_forward(self, x, feat_cache=None, feat_idx=[0]):  # noqa: B006 (th
     As optimum.exporters.openvino.model_patcher._wan_vae_resample_forward.
     """
     import torch
-    from diffusers.models.autoencoders.autoencoder_kl_wan import WanResample
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d, WanResample
 
     if feat_cache is not None:
         # A decoding step with tensor caches (``VaeDecoderWithCache``): the cache is the last two frames of the
@@ -127,11 +127,19 @@ def _resample_forward(self, x, feat_cache=None, feat_idx=[0]):  # noqa: B006 (th
         return WanResample.forward(self, x)
 
     if self.mode == "upsample3d":
-        batch_size, num_channels, _, height, width = x.shape
-        upsampled = self.time_conv(x[:, :, 1:])
-        upsampled = upsampled.reshape(batch_size, 2, num_channels, -1, height, width)
+        batch_size, num_channels, num_frames, height, width = x.shape
+        frames = x[:, :, 1:]
+        if self.time_conv._cache_sink is not None:
+            self.time_conv._cache_sink.append(torch.nn.functional.pad(frames, (0, 0, 0, 0, 2, 0))[:, :, -2:])
+        # The padded frame only enters an extra last output, which is dropped: it keeps the convolution input longer
+        # than its kernel when a single latent frame is decoded (no frame after the first), which the shape inference
+        # of OpenVINO rejects otherwise.
+        upsampled = WanCausalConv3d.forward(self.time_conv, torch.nn.functional.pad(frames, (0, 0, 0, 0, 0, 1)))
+        upsampled = upsampled[:, :, :-1]
+        # Explicit sizes: -1 is ambiguous when there is no frame after the first.
+        upsampled = upsampled.reshape(batch_size, 2, num_channels, num_frames - 1, height, width)
         upsampled = torch.stack((upsampled[:, 0], upsampled[:, 1]), 3)
-        upsampled = upsampled.reshape(batch_size, num_channels, -1, height, width)
+        upsampled = upsampled.reshape(batch_size, num_channels, 2 * (num_frames - 1), height, width)
         x = torch.cat([x[:, :, :1], upsampled], dim=2)
 
     # Spatial resampling of every frame.
