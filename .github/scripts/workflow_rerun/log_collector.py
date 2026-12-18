@@ -114,6 +114,12 @@ def collect_logs_for_run(run: WorkflowRun, logs_dir: Path, session: requests.Ses
     failed_jobs = [job for job in run.jobs() if job.conclusion == "failure" and not is_status_job(job.name)]
     LOGGER.info(f"FAILED JOBS: {[job.name for job in failed_jobs]}")
 
+    # A run can be concluded as "failure" without ever starting a job (e.g. a stale pull request run).
+    # GitHub has no logs archive for such a run, so the download would fail with 404.
+    if not failed_jobs:
+        LOGGER.info(f"NO FAILED JOBS IN RUN {run.id}, NOT DOWNLOADING LOGS")
+        return logs_dir
+
     with tempfile.NamedTemporaryFile(suffix=".zip") as temp_file:
         log_archive_path = Path(temp_file.name)
 

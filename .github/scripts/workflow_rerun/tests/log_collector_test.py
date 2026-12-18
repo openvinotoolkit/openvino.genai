@@ -133,3 +133,21 @@ class LogCollectorOfflineTest(unittest.TestCase):
                 "Tests _ Tests",
             },
         )
+
+    def test_logs_are_not_downloaded_without_failed_jobs(self) -> None:
+        """
+        Ensure a failed run without failed jobs (e.g. one that never started any job) does not download logs
+        """
+        status_job = MagicMock(conclusion="failure")
+        status_job.name = "ci/gha_overall_status_linux"
+        for jobs in ([], [status_job]):
+            run = MagicMock(id=1)
+            run.jobs.return_value = jobs
+            with (
+                tempfile.TemporaryDirectory() as temp_dir,
+                patch("workflow_rerun.log_collector._download_logs_archive") as download,
+            ):
+                logs_dir = Path(temp_dir)
+                collect_logs_for_run(run=run, logs_dir=logs_dir, session=MagicMock())
+                download.assert_not_called()
+                self.assertFalse(any(logs_dir.iterdir()))
