@@ -321,13 +321,19 @@ struct BagelConfig {
 // The image_processor entry of processor_config.json, else preprocessor_config.json: the precedence of the VLM path
 void read_image_processor(const std::filesystem::path& models_dir, BagelConfig& c) {
     nlohmann::json cfg;
+    bool found = false;
     if (std::filesystem::exists(models_dir / "processor_config.json")) {
-        cfg = read_json(models_dir / "processor_config.json").value("image_processor", nlohmann::json::object());
+        const auto processor = read_json(models_dir / "processor_config.json");
+        if (processor.contains("image_processor")) {
+            cfg = processor["image_processor"];
+            found = true;
+        }
     }
-    if (cfg.empty() && std::filesystem::exists(models_dir / "preprocessor_config.json")) {
+    if (!found && std::filesystem::exists(models_dir / "preprocessor_config.json")) {
         cfg = read_json(models_dir / "preprocessor_config.json");
+        found = true;
     }
-    if (cfg.empty()) {
+    if (!found) {
         return;
     }
     const double max_pixels = cfg.value("max_pixels", c.vit_transform.max_pixels);
@@ -539,7 +545,6 @@ public:
         const auto& config = m_config;
         m_text_emb = m_npu ? compile("text_embeddings_model.xml", "CPU", cpu_properties(properties_))
                            : compile("text_embeddings_model.xml", device, properties_);
-        m_vit = compile("vision_embeddings_model.xml", device, config);
         ov::AnyMap lm_config = config;
         if (device.find("GPU") != std::string::npos) {
             // BAGEL's outlier activations break GPU dynamic quantization of compressed weights (INT4 rel err 0.4)
@@ -554,7 +559,6 @@ public:
                        "language_model",
                        !m_npu);
         m_text_emb_rank = m_text_emb.get_compiled_model().input().get_partial_shape().size();
-        m_vae_enc = compile("vae_encoder_model.xml", device, config);
         m_vae_dec = compile("vae_decoder_model.xml", device, config);
         // exports before the dynamic decoder batch decode one image per call; on NPU (driver 1.38) a batched VAE
         // decoder returns NaN for all but the first image, so NPU also decodes one image per call
@@ -575,11 +579,11 @@ public:
           m_model_properties(other.m_model_properties),
           m_tokenizer(other.m_tokenizer),
           m_text_emb(new_request(other.m_text_emb)),
-          m_vit(new_request(other.m_vit)),
           m_lm(new_request(other.m_lm)),
-          m_vae_enc(new_request(other.m_vae_enc)),
           m_vae_dec(new_request(other.m_vae_dec)),
           m_compiled(other.m_compiled),
+          m_vit_model(other.m_vit_model),
+          m_vae_enc_model(other.m_vae_enc_model),
           m_npu_variants(other.m_npu_variants),
           m_vit_transform(other.m_vit_transform),
           m_vae_transform(other.m_vae_transform),
@@ -836,6 +840,27 @@ public:
 private:
     // [layer * 2 + {0: key, 1: value}], each [1, kv_heads, len, head_dim]; tensors are never written after creation
     using KVCache = std::vector<ov::Tensor>;
+
+    // A model compiled on first use and shared by the clones, which each get an infer request of their own
+    struct LazyModel {
+        std::mutex mutex;
+        std::optional<ov::CompiledModel> compiled;
+    };
+
+    // The image encoders are only needed by editing and frame generation, so text-to-image never compiles them
+    ov::InferRequest& lazy_request(ov::InferRequest& request, LazyModel& lazy, const std::string& file) {
+        if (request) {
+            return request;
+        }
+        std::lock_guard<std::mutex> lock(lazy.mutex);
+        if (lazy.compiled) {
+            request = lazy.compiled->create_infer_request();
+        } else {
+            request = compile(file, m_device, m_config);
+            lazy.compiled = request.get_compiled_model();
+        }
+        return request;
+    }
 
     // `key` selects the BAGEL_CONFIG_FILE entry; the file name without "_model.xml" by default
     ov::InferRequest compile(const std::string& name,
@@ -1244,6 +1269,7 @@ private:
     // [patches, hidden] ViT embeddings of the image
     ov::Tensor vit_embed(const clip_image_u8& image) {
         const auto [patches, pos] = vit_inputs(image);
+        lazy_request(m_vit, *m_vit_model, "vision_embeddings_model.xml");
         timed("vit", "vision " + std::to_string(pos.get_size()) + " patches", [&] {
             m_vit.set_tensor("pixel_values", patches);
             m_vit.set_tensor("position_ids", pos);
@@ -1308,6 +1334,7 @@ private:
     std::pair<ov::Tensor, std::pair<size_t, size_t>> vae_encode(const clip_image_u8& vae_image) {
         const auto img = vae_input(vae_image);
         const size_t img_h = img.get_shape()[2], img_w = img.get_shape()[3];
+        lazy_request(m_vae_enc, *m_vae_enc_model, "vae_encoder_model.xml");
         timed("vae_enc", "vae_encoder " + std::to_string(img_h) + "x" + std::to_string(img_w), [&] {
             m_vae_enc.set_input_tensor(img);
             m_vae_enc.infer();
@@ -1554,6 +1581,8 @@ private:
     Tokenizer m_tokenizer;
     ov::InferRequest m_text_emb, m_vit, m_lm, m_vae_enc, m_vae_dec;
     std::set<std::string> m_compiled;
+    std::shared_ptr<LazyModel> m_vit_model = std::make_shared<LazyModel>();
+    std::shared_ptr<LazyModel> m_vae_enc_model = std::make_shared<LazyModel>();
     bagel::npu::VariantNames m_npu_variants;
     ImageTransform m_vit_transform{}, m_vae_transform{};
     ImageNormalization m_normalization{};

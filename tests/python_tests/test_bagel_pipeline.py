@@ -895,6 +895,30 @@ def test_image_processor_config_precedence_matches_the_vlm(bagel_ov_path, tmp_pa
     assert list(edited.get_shape()) == [1, 32, 32, 3]
 
 
+def test_empty_image_processor_entry_selects_the_defaults(bagel_ov_path, tmp_path, image):
+    # an image_processor entry that is present but empty is the BAGEL defaults, not a reason to read the standalone file
+    model_dir = shutil.copytree(bagel_ov_path, tmp_path / "model")
+    (model_dir / "preprocessor_config.json").write_text(json.dumps({"vae_min_size": 16, "vae_max_size": 16}))
+    (model_dir / "processor_config.json").write_text(json.dumps({"image_processor": {}}))
+    # the 1024 pixel default does not fit the tiny model, while the standalone file's 16 would
+    with pytest.raises(RuntimeError, match="vae_max_size 1024 exceeds"):
+        ov_genai.Image2ImagePipeline(model_dir, "CPU", **F32).generate(
+            EDIT_PROMPT, ov.Tensor(image[None]), num_inference_steps=NUM_STEPS
+        )
+
+
+def test_text_to_image_does_not_need_the_image_encoders(bagel_ov_path, tmp_path):
+    model_dir = shutil.copytree(bagel_ov_path, tmp_path / "model")
+    for pattern in ("*vision_embeddings*", "*vae_encoder*"):
+        for file in model_dir.glob(pattern):
+            file.unlink()
+    pipeline = ov_genai.Text2ImagePipeline(model_dir, "CPU", **F32)
+    image = pipeline.generate(
+        IMAGE_PROMPT, height=IMAGE_SIZE, width=IMAGE_SIZE, num_inference_steps=NUM_STEPS, rng_seed=1
+    )
+    assert list(image.get_shape()) == [1, IMAGE_SIZE, IMAGE_SIZE, 3]
+
+
 @pytest.mark.parametrize("size", [{"height": 0}, {"width": -2}, {"height": 0, "width": 0}])
 def test_rejects_invalid_output_sizes(text2image, size):
     with pytest.raises(RuntimeError, match="height and width must be positive"):
