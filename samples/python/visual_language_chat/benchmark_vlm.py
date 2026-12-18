@@ -41,6 +41,20 @@ def read_images(path: str, image_size: Optional[tuple[int, int]] = None) -> list
     return [read_image(path, image_size)]
 
 
+def positive_int(value):
+    ivalue = int(value)
+    if ivalue <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
+    return ivalue
+
+
+def non_negative_int(value):
+    ivalue = int(value)
+    if ivalue < 0:
+        raise argparse.ArgumentTypeError(f"must be non-negative, got {value}")
+    return ivalue
+
+
 def ratio_type(value):
     ivalue = int(value)
     if ivalue < 0 or ivalue > 100:
@@ -59,7 +73,7 @@ def main():
     parser = argparse.ArgumentParser(description="Help command")
     parser.add_argument("-m", "--model", type=str, required=True, help="Path to model and tokenizers base directory")
     parser.add_argument("-D", "--draft_model", type=str, help="Path to draft model and tokenizers base directory")
-    parser.add_argument("-a", "--num_assistant_tokens", type=int, default=5, help="Number of assistant tokens")
+    parser.add_argument("-a", "--num_assistant_tokens", type=non_negative_int, default=5, help="Number of assistant tokens")
     parser.add_argument("-p", "--prompt", type=str, default=None, help="Prompt")
     parser.add_argument("-F", "--prompt_file", type=str, help="Read prompt from file")
     parser.add_argument(
@@ -70,15 +84,17 @@ def main():
         help="Path to image. Can be a single image or a directory of images. Default is 'image.jpg'.",
     )
     parser.add_argument(
-        "-H", "--image_height", type=int, default=None, help="Target image height (if resizing is needed)"
+        "-H", "--image_height", type=positive_int, default=None, help="Target image height (if resizing is needed)"
     )
     parser.add_argument(
-        "-W", "--image_width", type=int, default=None, help="Target image width (if resizing is needed)"
+        "-W", "--image_width", type=positive_int, default=None, help="Target image width (if resizing is needed)"
     )
-    parser.add_argument("-N", "--num_warmup", type=int, default=1, help="Number of warmup iterations. Default is 1.")
-    parser.add_argument("-n", "--num_iter", type=int, default=2, help="Number of iterations. Default is 2.")
     parser.add_argument(
-        "-M", "--max_new_tokens", type=int, default=20, help="Maximal number of new tokens. Default is 20."
+        "-N", "--num_warmup", type=non_negative_int, default=1, help="Number of warmup iterations. Default is 1."
+    )
+    parser.add_argument("-n", "--num_iter", type=positive_int, default=2, help="Number of iterations. Default is 2.")
+    parser.add_argument(
+        "-M", "--max_new_tokens", type=positive_int, default=20, help="Maximal number of new tokens. Default is 20."
     )
     parser.add_argument("-d", "--device", type=str, default="CPU", help="Device to run the model on. Default is 'CPU'.")
     parser.add_argument(
@@ -97,6 +113,9 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if (args.image_height is None) != (args.image_width is None):
+        parser.error("image_height and image_width must be provided together.")
 
     if args.device == "NPU" and args.draft_model:
         parser.error("--draft_model is not supported when --device is NPU for vlm")
@@ -120,10 +139,6 @@ def main():
     draft_model_path = args.draft_model
     image_width = args.image_width
     image_height = args.image_height
-    if (image_height is None) != (image_width is None):
-        parser.error("image_height and image_width must be provided together.")
-    if image_height is not None and (image_height <= 0 or image_width <= 0):
-        parser.error("image_height and image_width must be positive values.")
     image_size = (image_width, image_height) if image_width is not None and image_height is not None else None
     images = read_images(args.image, image_size)
     device = args.device
