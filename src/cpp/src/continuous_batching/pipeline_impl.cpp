@@ -510,12 +510,35 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reserve_linear_attenti
     size_t num_verifying_sequences = 0;
     // Non-verifying sequences also hold one committed row.
     size_t num_live_sequences = 0;
+    size_t num_additional_live_rows = 0;
+    size_t num_non_reusable_verifying_sequences = 0;
+    const bool prefix_caching = m_scheduler->get_config().enable_prefix_caching;
     for (const auto& sequence_group : m_requests) {
         const auto& params = sequence_group->get_sampling_parameters();
-        num_live_sequences += sequence_group->num_running_seqs();
-        if (params.is_prompt_lookup() || params.is_assisting_generation()) {
+        const auto running_seqs = sequence_group->get_running_sequences();
+        const bool is_verifying = params.is_prompt_lookup() || params.is_assisting_generation();
+        num_live_sequences += running_seqs.size();
+        if (is_verifying) {
             max_num_assistant_tokens = std::max(max_num_assistant_tokens, params.num_assistant_tokens.value_or(0));
-            num_verifying_sequences += sequence_group->num_running_seqs();
+            num_verifying_sequences += running_seqs.size();
+        }
+        if (prefix_caching) {
+            for (const auto& seq : running_seqs) {
+                const uint64_t seq_id = seq->get_id();
+                const bool has_table = m_scheduler->has_linear_attention_block_table(seq_id);
+                const bool has_reusable_live_row =
+                    has_table && m_scheduler->has_reusable_linear_attention_live_row(seq_id);
+                if (!has_table) {
+                    // Sequence has no committed LA row yet; account for its initial row.
+                    ++num_additional_live_rows;
+                } else if (!is_verifying && !has_reusable_live_row) {
+                    // Non-verifying sequence on a published/shared checkpoint may need one COW row.
+                    ++num_additional_live_rows;
+                }
+                if (is_verifying && !has_reusable_live_row) {
+                    ++num_non_reusable_verifying_sequences;
+                }
+            }
         }
     }
     if (max_num_assistant_tokens == 0) {
@@ -525,8 +548,14 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reserve_linear_attenti
     // Pre-size for committed rows plus every verifier's full scratch window.
     const size_t window_blocks = 1 + max_num_assistant_tokens;
     m_scheduler->check_linear_attention_borrow_pool_floor(num_live_sequences, window_blocks);
-    const size_t prefix_headroom_rows = m_scheduler->get_config().enable_prefix_caching ? 1 : 0;
-    const size_t required_pool_blocks = num_live_sequences + num_verifying_sequences * (window_blocks + prefix_headroom_rows);
+    // With prefix caching enabled, ensure_linear_attention_pool_blocks() adds occupied non-headroom
+    // blocks on top of this argument; avoid double-counting sequences already holding LA blocks and
+    // skip the extra continuation row when the sequence's live row is unpublished and reusable.
+    const size_t required_pool_blocks =
+        prefix_caching
+            ? num_additional_live_rows + num_verifying_sequences * window_blocks +
+                  num_non_reusable_verifying_sequences
+            : num_live_sequences + num_verifying_sequences * window_blocks;
     m_scheduler->ensure_linear_attention_pool_blocks(required_pool_blocks);
 }
 

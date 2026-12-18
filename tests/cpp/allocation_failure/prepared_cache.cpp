@@ -723,6 +723,47 @@ TEST_P(PreparedCacheAllocationFailure, PrefixPoolGrowthAccountsForOccupiedPrompt
     orchestrator->free_sequence(seq_id);
 }
 
+TEST_P(PreparedCacheAllocationFailure, ReusableLinearAttentionLiveRowReportedOnlyWhenUnpublishedAndExclusive) {
+    auto orchestrator = std::make_shared<CacheOrchestrator>();
+    auto manager = std::make_unique<BlockManager>(8, true, 4, GetParam(), 0, true);
+    auto group = std::make_shared<SequenceGroup>(0, std::vector<int64_t>(6, 1), ov::genai::GenerationConfig{});
+    auto seq = group->get_sequences().front();
+    const uint64_t seq_id = seq->get_id();
+    seq->set_prefix_cache_policy(6);
+
+    orchestrator->register_cache_type(CacheType::LINEAR_ATTENTION_CACHE,
+        std::make_unique<testing::NiceMock<RowOnlyCacheManager>>(), std::move(manager), GetParam() > 1);
+
+    // Before allocation: neither block table nor reusable live row exists.
+    EXPECT_FALSE(orchestrator->has_linear_attention_block_table(seq_id));
+    EXPECT_FALSE(orchestrator->has_reusable_linear_attention_live_row(seq_id));
+
+    auto& blocks = orchestrator->get_block_manager(CacheType::LINEAR_ATTENTION_CACHE);
+    // Exact block boundary (tokens 0..4): published live row is not reusable.
+    group->schedule_tokens(4);
+    blocks.append_slots(group);
+    group->finish_iteration();
+    blocks.publish_completed_blocks(seq, 0, 4);
+    blocks.advance_linear_attention_live_state(seq_id, 4);
+    EXPECT_TRUE(orchestrator->has_linear_attention_block_table(seq_id));
+    EXPECT_FALSE(orchestrator->has_reusable_linear_attention_live_row(seq_id));
+
+    // Mid-block (tokens 4..6): live block 1 is unpublished and exclusive -> reusable.
+    group->schedule_tokens(2);
+    blocks.append_slots(group);
+    group->finish_iteration();
+    blocks.publish_completed_blocks(seq, 4, 6);
+    blocks.advance_linear_attention_live_state(seq_id, 6);
+    EXPECT_TRUE(orchestrator->has_linear_attention_block_table(seq_id));
+    EXPECT_TRUE(orchestrator->has_reusable_linear_attention_live_row(seq_id));
+
+    // With 2 occupied blocks and window 2 (no extra continuation row needed), pool size 8 needs no growth.
+    EXPECT_FALSE(orchestrator->ensure_linear_attention_pool_blocks(2));
+    EXPECT_EQ(blocks.get_total_block_count(), 8u);
+    EXPECT_TRUE(blocks.can_prepare_temporary_blocks(seq_id, 2));
+    orchestrator->free_sequence(seq_id);
+}
+
 TEST_P(PreparedCacheAllocationFailure, PrefixPromotionPreservesPublishedBaseAndAppliesWithoutAllocation) {
     BlockManager manager(12, true, 4, GetParam(), 0, true, 12);
     auto group = make_group(0);
