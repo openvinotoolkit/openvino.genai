@@ -305,6 +305,43 @@ wwb --target-model ltx-video-model --gt-data video_gen_test/gt.csv --model-type 
 
 > **NOTE**: The `--decode-timestep` and `--decode-noise-scale` options are available for models whose VAE decoder supports timestep conditioning.
 
+#### LTX-2.5 models
+
+An LTX-2.5 pipeline, such as `Lightricks/LTX-2.5-Diffusers` or its OpenVINO export, is recognized by its transformer
+config (`use_keyframes_abs_pos_embedding`):
+
+- Its prompts come from `whowhatbench/prompts/text_to_video_ltx2_5_prompts.json`: the default prompts at 1024x512 and
+  129 frames. `--video-frames-num` still sets one frame count for every prompt.
+- Only the distilled transformer, the `transformer/` folder of `Lightricks/LTX-2.5-Diffusers`, is supported. WWB checks
+  the folder that the transformer config records, and stops with an error for the full transformer
+  (`transformer_full/`) or a transformer loaded on its own, which records no folder.
+- The distilled transformer is sampled with the sigma schedule it was distilled for (diffusers'
+  `DISTILLED_SIGMA_VALUES`) and with CFG, STG and modality guidance off. So it takes no `--num-inference-steps`, and
+  isn't supported with `--genai`, whose pipeline takes no sigma schedule.
+
+LTX-2.5 needs `diffusers>=0.40.0` and `transformers>=5.10.0`.
+
+```sh
+optimum-cli export openvino -m Lightricks/LTX-2.5-Diffusers ltx25-model
+wwb --base-model Lightricks/LTX-2.5-Diffusers --gt-data ltx25_test/gt.csv --model-type text-to-video --hf --torch-dtype bf16
+wwb --target-model ltx25-model --gt-data ltx25_test/gt.csv --model-type text-to-video --output ltx25_optimum
+```
+
+The target run must use the same `--video-frames-num` and `--seed` as the reference run. Videos of different sizes
+cannot be compared. When the frame counts differ, only the common frames are compared and a warning is printed.
+
+#### Video similarity metrics
+
+`similarity` is the cosine similarity of the ViViT embeddings of the target and the base video of each prompt. SSIM,
+LPIPS and tLPIPS (LPIPS of frame differences, i.e. motion) are reported per video next to it. All four use every frame,
+and SSIM, LPIPS and tLPIPS use the frames at full size.
+
+ViViT takes clips of 32 frames at 224x224. Each video is split into 32-frame clips and, once its shorter side is resized
+to 224, into 224x224 crops that together cover every frame and the whole frame. `similarity` is the average over those
+views. The last frame of a video with 32m + 1 frames, as LTX generates, is left out of the clips. Videos of fewer than
+32 frames are stretched to 32 by repeating frames. All frames of both videos are kept in memory, so a video whose
+frames take more than 1 GiB is rejected: more than 682 frames at 1024x512, or 172 at 1920x1080.
+
 ### Compare Text-to-video models with LoRA (LTX-Video)
 
 Community LoRA adapters for LTX-Video are available on [HuggingFace](https://huggingface.co/models?other=base_model:adapter:Lightricks/LTX-Video).
