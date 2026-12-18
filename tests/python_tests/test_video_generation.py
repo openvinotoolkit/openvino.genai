@@ -212,6 +212,26 @@ class TestVideoGenerationConfig:
         assert retrieved.guidance_scale == pytest.approx(0.5)
         assert retrieved.negative_prompt == "bad quality"
 
+    @pytest.mark.parametrize("decode_timestep", [-0.1, float("nan"), float("inf")])
+    def test_config_validate_invalid_decode_timestep(self, video_generation_model, decode_timestep):
+        """decode_timestep must be finite and non-negative."""
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
+        config = ov_genai.VideoGenerationConfig()
+        config.decode_timestep = decode_timestep
+
+        with pytest.raises(RuntimeError, match="decode_timestep"):
+            pipe.set_generation_config(config)
+
+    @pytest.mark.parametrize("decode_noise_scale", [-0.1, 1.1, float("nan"), float("inf")])
+    def test_config_validate_invalid_decode_noise_scale(self, video_generation_model, decode_noise_scale):
+        """decode_noise_scale must be finite and in [0.0, 1.0]."""
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
+        config = ov_genai.VideoGenerationConfig()
+        config.decode_noise_scale = decode_noise_scale
+
+        with pytest.raises(RuntimeError, match="decode_noise_scale"):
+            pipe.set_generation_config(config)
+
 
 class TestVideoGenerationPipelines:
     @pytest.mark.parametrize(
