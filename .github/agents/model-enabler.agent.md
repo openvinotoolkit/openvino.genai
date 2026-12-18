@@ -15,6 +15,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 | vlm-model-enabler       | skill | `.github/skills/vlm-model-enabler/SKILL.md`       |
 | update-genai-cli        | skill | `.github/skills/update-genai-cli/SKILL.md`        |
 | tiny-model-builder      | skill | `.github/skills/tiny-model-builder/SKILL.md`      |
+| omni-model-enabler      | skill | `.github/skills/omni-model-enabler/SKILL.md`      |
 | update-docs             | skill | `.github/skills/update-docs/SKILL.md`             |
 | wwb-fail-analyzer       | skill | `.github/skills/wwb-fail-analyzer/SKILL.md`       |
 | llm-bench-fail-analyzer | skill | `.github/skills/llm-bench-fail-analyzer/SKILL.md` |
@@ -24,7 +25,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 Expect the user to provide:
 
 - **model_id**: HuggingFace model identifier (e.g. `google/gemma-3-4b-it`), or path to local directory with exported OpenVINO IR model (tiny-random or real weights).
-- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`)
+- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`), or `any-to-any` (HF `pipeline_tag`, exported as `image-text-to-text`).
 
 If either is missing, ask for them before proceeding.
 
@@ -42,9 +43,19 @@ Ensure the Python virtual environment is activated before running any commands.
 
 ## Workflow
 
+### Task mapping for any-to-any
+
+Optimum and optimum-intel define no `any-to-any` export task. When the task is `any-to-any`, keep `any-to-any` for routing (Steps 1 and 3) and the report, but use `image-text-to-text` for every export and for the model-analysis call in Step 2.
+
+### Omni detection
+
+A model is omni when the task is `any-to-any`, or when [omni.md Step 0](../skills/model-checker/omni.md#step-0-classify) prints `omni=True` from the checkpoint's `config.json` (`talker_config`, an audio-output key, or an omni `model_type`). Run that classifier first for `image-text-to-text` too. Steps 1 and 3 both use this result.
+
 ### Step 1: Model Validation
 
-Read and follow the **model-checker** skill.
+For an omni model, follow [omni.md](../skills/model-checker/omni.md) instead of `check_model.py`. Its [Verdict](../skills/model-checker/omni.md#verdict) table gives the next step for every outcome: PASS, FAIL: Optimum, FAIL: GenAI, FAIL: transformers, NOT REGISTERED and TOOL FAILURE. Speech and llm_bench outcomes, known gaps included, are notes next to the verdict and do not change the next step.
+
+For every other model, read and follow the **model-checker** skill.
 
 Read **model-checker** step results. Depending on the results:
 
@@ -55,17 +66,18 @@ Read **model-checker** step results. Depending on the results:
 
 ### Step 2: Model Analysis
 
-Invoke the **model-analysis** agent with `<model_id> <task>`. It produces `.model_analysis/<model_type>_analysis.md` — a characterization (HF identity, IR sub-models, transformers internals, optimum-intel mapping). The enablement skills consume this report; do not duplicate the work.
+Invoke the **model-analysis** agent with `<model_id> <task>` (`<model_id> image-text-to-text` for `any-to-any`). It produces `.model_analysis/<model_type>_analysis.md`, a characterization (HF identity, IR sub-models, transformers internals, optimum-intel mapping). The enablement skills consume this report; do not duplicate the work.
 
 If the analysis agent reports the model is missing from the installed `transformers`, follow its remediation (upgrade `transformers` / `optimum-intel`, or use the GitHub MCP tool for one-off lookups), then re-invoke it.
 
 ### Step 3: Model Enablement
 
-Select the enablement skill based on the task:
+Select the enablement skill based on the task and `config.json`:
 
 - **Export by genai-cli** (optimum-intel cannot export the model, the model type already has a native genai-cli exporter, or the user asked for a native export) → Read and follow the **update-genai-cli** skill first. It produces the OpenVINO IRs the pipeline consumes. Then continue with the pipeline enablement below if the pipeline also needs changes.
 - **No tiny-random model exists** for the tests → Read and follow the **tiny-model-builder** skill. Do not upload the model.
-- **`image-text-to-text`** → Read and follow the **vlm-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2.
+- **Omni model** ([Omni detection](#omni-detection)), even when the task given is `image-text-to-text`: read and follow the **omni-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2. Export with `--task image-text-to-text`.
+- **`image-text-to-text`**, not omni: read and follow the **vlm-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2.
 - Other tasks → Proceed with implementation based on the failure analysis and the analysis report from Step 2.
 
 Before modifying shared model code, check backward compatibility:
@@ -79,6 +91,8 @@ After enablement, revalidate with **model-checker** and `--skip-export`, using t
 - For a local checkpoint, follow the "model-checker on a native export" section of **update-genai-cli**: the ground truth has to be created from the checkpoint with HF, because model-checker treats an existing directory as the IR.
 
 Run it in an environment with the transformers version of the exporter. Do not replace a failing local-artifact check with success from another model.
+
+For omni models, re-run the [omni.md](../skills/model-checker/omni.md) steps instead of model-checker.
 
 ### Step 4: Documentation Update
 
@@ -94,6 +108,12 @@ Report a structured summary:
 - **Performance** (if passed):
   - 1st token latency, 2nd token latency, throughput
   - Optimum similarity / GenAI similarity
+- **Omni** (omni models only), from the omni.md Final Deliverables:
+  - Class, `<model_type>`, pinned revision, export weight format, `--trust-remote-code` used or not
+  - Verdict row from omni.md and its notes
+  - Speech `overall similarity` and `text WER` per backend
+  - llm_bench RTF with `Output size` per backend
+  - Known gaps hit, each with its citation
 - **Tools Failure Analysis** (if wwb-fail-analyzer or llm-bench-fail-analyzer was run):
   - **Root Cause**: Brief description of what failed and why
   - **Recommendations**: Actionable next steps from the analyzer

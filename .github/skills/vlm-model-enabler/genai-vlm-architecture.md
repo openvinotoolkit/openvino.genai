@@ -61,6 +61,8 @@ User Input (ChatHistory + images/videos + optional video metadata)
       Update embedder chat history; rollback VLMChatContext on cancellation
 ```
 
+Audio encoding, speech output and `OmniPipeline` for omni models are covered in [omni-architecture.md](../omni-model-enabler/omni-architecture.md).
+
 For `ChatHistory` input, the chat template is applied after `VLMChatContext::process()` has produced a normalized history and before `InputsEmbedder::get_inputs_embeds()` tokenizes text and merges embeddings. This ordering is used in both SDPA and PA/CB paths. It matters because the template must see model-normalized message content, while embedding merge still needs the resolved vision sequences from the same processing step.
 
 `EmbeddingsRegistry` assigns embedding IDs (content hashes) to input images, videos and audios, keeps copied original tensors for lookup and lifetime management (`register_media()` copies with `tensor.copy_to()`), and caches the encoded `EncodedImage` / `EncodedVideo` / `EncodedAudio` embeddings after encoding. For the `ChatHistory` API, media encoding happens in `VLMChatContext::process()` through `InputsEmbedder::encode_images()` / `encode_videos()` / `encode_audios()`. `InputsEmbedder::get_inputs_embeds()` receives already encoded embeddings, not raw media tensors.
@@ -492,6 +494,8 @@ To discover the current set, inspect:
 - `VLMModelType` enum in `vlm_config.hpp`
 - Model subdirectories: `ls src/cpp/src/visual_language/*/classes.hpp`
 - Factory dispatch in `vision_encoder.cpp` and `inputs_embedder.cpp`
+
+Omni models (audio input, speech output) are enabled with the omni-model-enabler skill; see [omni-architecture.md](../omni-model-enabler/omni-architecture.md).
 
 ## Design Patterns
 

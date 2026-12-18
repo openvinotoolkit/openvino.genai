@@ -96,6 +96,26 @@ When analyzing failures and implementing fixes, refer to the following key locat
 **Some common failure points for similarity**:
 - If threshold is low, check whether chat_template is correctly applied and the model output correctly processed in the evaluator.
 
+**Omni models (any-to-any)**:
+
+WWB has no omni model type. Omni models run as `--model-type visual-text` and `--model-type speech-generation`; WWB treats a model as omni when its `model_type` is in `OMNI_MODEL_TYPES` (`whowhatbench/utils.py`, #4015). Commands: [model-checker/omni.md](../model-checker/omni.md). Environment rule (one venv per model, exporter pin, never install): [omni.md Environment notes](../model-checker/omni.md#environment-notes).
+
+| Symptom | Cause | Owner / fix |
+|---|---|---|
+| HF generation ignores `max_new_tokens`/EOS, or synthesizes audio | Omni `generate` takes `thinker_*` kwargs and needs `return_audio=False` (#4015, `thinker_max_new_tokens` in `default_gen_answer()`, `visualtext_evaluator.py`) | WWB: pass `thinker_*` kwargs and `return_audio=False` at the call site |
+| `AttributeError` or shape error on a tuple output, transformers < 4.58 | `generate` returns `(text_ids, audio)` | WWB: unwrap the tuple in `default_gen_answer()` (`visualtext_evaluator.py`, `chat_visualtext_evaluator.py`) |
+| Chat path crash `'Tensor' object has no attribute 'sequences'` | Latent bug: after unwrapping, `default_gen_answer()` in `chat_visualtext_evaluator.py` reads `output.sequences` (#4015 Copilot thread) | WWB fix in `chat_visualtext_evaluator.py` |
+| CPU matmul dtype error (bf16 vs f32) on the HF dense model or `audio_tower` | Mixed thinker/talker dtypes. `Qwen3OmniSpeechWrapper._align_hf_talker_dtype_if_needed()` (`speech_generation_evaluator.py`, #4077) | Run the reference with `--hf --torch-dtype fp32` (#4465) |
+| Different voice per backend, or unknown-speaker error | Speaker fallback diverged between backends; WWB default `QWEN3_OMNI_DEFAULT_SPEAKER` (`speech_generation_evaluator.py`, #4077) | Pass the same explicit `--speech-voice <voice>` to every run |
+| `hf_hub_download() got an unexpected keyword argument 'use_auth_token'` in speech scoring | speechbrain passes `use_auth_token`, which the installed huggingface_hub no longer accepts (CVS-199281) | Environment: report it with CVS-199281, and do not install packages |
+| Talker config load fails on `use_sliding_window` | transformers 5.0.x (#4575) | Environment: needs transformers >= 5.1, tests use the `transformers_higher_v5_1` marker; do not install packages, report it |
+| "model type `qwen3_omni` ... does not recognize this architecture" | Dense Qwen3-Omni is not in transformers 5.1.0 ([omni.md Known gaps](../model-checker/omni.md#known-gaps)) | Known gap: report it, no workaround, do not edit `config.json` |
+| `--seed` or `--max_new_tokens` has no effect on omni speech | 128 tokens and seed 42 are hardcoded (`_seed_deterministic_generation()` and `Qwen3OmniSpeechWrapper.generate()` in `speech_generation_evaluator.py`). `--seed` in `parse_args()` (`wwb.py`) is "Text-to-image specific" | Known gap, not a regression |
+| `--model-type speech-recognition` on an omni HF model crashes, ignores `max_new_tokens` or returns a tuple | The generic audio-VLM path, `MultimodalTranscriber.transcribe()` (`speech_recognition_model_wrappers/model_wrappers.py`), calls `generate(max_new_tokens=...)` without `thinker_*` kwargs or `return_audio=False` | WWB fix in `MultimodalTranscriber`, or report it as the known gap and use llm_bench for omni ASR |
+| HF vs GenAI speech scores differ slightly | Greedy is configured per backend (HF `*_do_sample=False`, Optimum temperature 0, GenAI top_k=1, #4077) | Expected; do not treat as exact match |
+
+Omni speech-recognition goes through the generic audio-VLM path (`MultimodalTranscriber`, `GenAIMultimodalTranscriber`), not an omni-specific one. A model whose `model_type` is not in `OMNI_MODEL_TYPES`, such as a class B in-stream speech model, is not registered yet: that is enablement work, not a WWB bug ([omni.md Verdict](../model-checker/omni.md#verdict)). Known gaps: [omni.md Known gaps](../model-checker/omni.md#known-gaps).
+
 ### Step 2: Report Results
 
 Add the results for each WWB run to the logs. If there are several runs for one model, then print `Model Information` once, and show `Backend Analysis Summary` for each run.
