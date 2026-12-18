@@ -5,7 +5,7 @@
 
 import openvino
 import pytest
-from openvino_genai import GenerationConfig, StreamerBase, StreamingStatus, VLMPipeline
+from openvino_genai import ChatHistory, GenerationConfig, StreamerBase, StreamingStatus, VLMPipeline
 
 from test_vlm_pipeline import _get_ov_model, cat_image, cat_tensor  # noqa: F401  cat_image backs cat_tensor
 
@@ -54,13 +54,18 @@ def config() -> GenerationConfig:
     return config
 
 
+def first_turn(pipe: VLMPipeline, config: GenerationConfig, cat_tensor: openvino.Tensor) -> ChatHistory:
+    history = ChatHistory([{"role": "user", "content": FIRST_PROMPT}])
+    answer = pipe.generate(history, images=[cat_tensor], generation_config=config).texts[0]
+    history.append({"role": "assistant", "content": answer})
+    return history
+
+
 @pytest.fixture(scope="module")
 def expected_second_answer(pipe: VLMPipeline, config: GenerationConfig, cat_tensor: openvino.Tensor) -> str:
-    pipe.start_chat()
-    pipe.generate(FIRST_PROMPT, images=[cat_tensor], generation_config=config)
-    answer = pipe.generate(SECOND_PROMPT, generation_config=config).texts[0]
-    pipe.finish_chat()
-    return answer
+    history = first_turn(pipe, config, cat_tensor)
+    history.append({"role": "user", "content": SECOND_PROMPT})
+    return pipe.generate(history, generation_config=config).texts[0]
 
 
 @pytest.mark.parametrize("fail_at_token", [1, 2], ids=["after_prefill", "during_decode"])
@@ -71,14 +76,11 @@ def test_retry_after_streamer_failure_matches_fresh_chat(
     expected_second_answer: str,
     fail_at_token: int,
 ) -> None:
-    pipe.start_chat()
-    try:
-        pipe.generate(FIRST_PROMPT, images=[cat_tensor], generation_config=config)
-        with pytest.raises(RuntimeError, match="streamer failed"):
-            pipe.generate(SECOND_PROMPT, generation_config=config, streamer=FailingStreamer(fail_at_token))
-        retried = pipe.generate(SECOND_PROMPT, generation_config=config).texts[0]
-    finally:
-        pipe.finish_chat()
+    history = first_turn(pipe, config, cat_tensor)
+    history.append({"role": "user", "content": SECOND_PROMPT})
+    with pytest.raises(RuntimeError, match="streamer failed"):
+        pipe.generate(history, generation_config=config, streamer=FailingStreamer(fail_at_token))
+    retried = pipe.generate(history, generation_config=config).texts[0]
 
     assert retried == expected_second_answer
 
@@ -87,16 +89,11 @@ def test_pa_retry_after_streamer_failure_with_repeated_image_tag(
     pa_pipe: VLMPipeline, config: GenerationConfig, cat_tensor: openvino.Tensor
 ) -> None:
     def chat(fail_first: bool) -> str:
-        pa_pipe.start_chat()
-        try:
-            pa_pipe.generate(FIRST_PROMPT, images=[cat_tensor], generation_config=config)
-            if fail_first:
-                with pytest.raises(RuntimeError, match="streamer failed"):
-                    pa_pipe.generate(
-                        REPEATED_TAG_PROMPT, images=[cat_tensor], generation_config=config, streamer=FailingStreamer(1)
-                    )
-            return pa_pipe.generate(REPEATED_TAG_PROMPT, images=[cat_tensor], generation_config=config).texts[0]
-        finally:
-            pa_pipe.finish_chat()
+        history = first_turn(pa_pipe, config, cat_tensor)
+        history.append({"role": "user", "content": REPEATED_TAG_PROMPT})
+        if fail_first:
+            with pytest.raises(RuntimeError, match="streamer failed"):
+                pa_pipe.generate(history, images=[cat_tensor], generation_config=config, streamer=FailingStreamer(1))
+        return pa_pipe.generate(history, images=[cat_tensor], generation_config=config).texts[0]
 
     assert chat(fail_first=True) == chat(fail_first=False)

@@ -648,12 +648,6 @@ def test_default_backend_sets_chat_template(lfm3_omni_model_path: Path) -> None:
     assert tokens(default_pipe) == tokens(sdpa_pipe)
     assert default_pipe.get_tokenizer().chat_template == plain_template
 
-    default_pipe.start_chat()
-    with pytest.raises(RuntimeError, match="Chat template cannot be changed"):
-        default_pipe.set_chat_template(plain_template)
-    default_pipe.finish_chat()
-    default_pipe.set_chat_template(plain_template)
-
 
 def test_speech_only_first_frame_follows_the_prompt(speech_pipe: ov_genai.OmniPipeline) -> None:
     # The first frame comes from the prefill hidden state, which must be the one of the last prompt position.
@@ -768,10 +762,7 @@ def test_speech_streamer_end_is_called_once(
     assert counter.ends == 1
 
 
-@pytest.mark.parametrize("chat_history", [False, True], ids=["start_chat", "chat_history"])
-def test_speech_streamer_end_failure_leaves_chat_unchanged(
-    vlm_pipe: ov_genai.VLMPipeline, media: Media, chat_history: bool
-) -> None:
+def test_speech_streamer_end_failure_leaves_chat_unchanged(vlm_pipe: ov_genai.VLMPipeline, media: Media) -> None:
     speech = _speech_config(2, output_mode=ov_genai.SpeechOutputMode.SPEECH_ONLY)
 
     def new_history() -> ov_genai.ChatHistory:
@@ -780,7 +771,7 @@ def test_speech_streamer_end_failure_leaves_chat_unchanged(
         return history
 
     def generate(
-        prompt: str | ov_genai.ChatHistory, speech_streamer: EndCounter, images: list[ov.Tensor]
+        prompt: ov_genai.ChatHistory, speech_streamer: EndCounter, images: list[ov.Tensor]
     ) -> ov_genai.VLMDecodedResults:
         return vlm_pipe.generate(
             prompt,
@@ -790,26 +781,16 @@ def test_speech_streamer_end_failure_leaves_chat_unchanged(
             speech_streamer=speech_streamer,
         )
 
-    if not chat_history:
-        vlm_pipe.start_chat()
-    try:
-        expected = generate(new_history() if chat_history else PROMPT, EndCounter(), [])
-    finally:
-        vlm_pipe.finish_chat()
+    expected = generate(new_history(), EndCounter(), [])
 
     failing_streamer = EndCounter(fail_end=True)
     retry_streamer = EndCounter()
-    prompt = new_history() if chat_history else PROMPT
-    if not chat_history:
-        vlm_pipe.start_chat()
-    try:
-        with pytest.raises(ValueError, match="speech streamer end failure"):
-            generate(prompt, failing_streamer, [ov.Tensor(media.image[None])])
-        assert failing_streamer.ends == 1
-        actual = generate(prompt, retry_streamer, [])
-        assert retry_streamer.ends == 1
-    finally:
-        vlm_pipe.finish_chat()
+    prompt = new_history()
+    with pytest.raises(ValueError, match="speech streamer end failure"):
+        generate(prompt, failing_streamer, [ov.Tensor(media.image[None])])
+    assert failing_streamer.ends == 1
+    actual = generate(prompt, retry_streamer, [])
+    assert retry_streamer.ends == 1
 
     assert actual.perf_metrics.get_num_input_tokens() == expected.perf_metrics.get_num_input_tokens()
     np.testing.assert_array_equal(_waveform(actual), _waveform(expected))
@@ -953,25 +934,25 @@ def test_text_streamer_ending_on_last_token_leaves_chat_unchanged(vlm_pipe: ov_g
     text_only = _speech_config(2, return_audio=False)
     speech = _speech_config(2)
 
-    def text_turn() -> str:
+    def new_history() -> ov_genai.ChatHistory:
+        return ov_genai.ChatHistory([{"role": "user", "content": PROMPT}])
+
+    def text_turn(history: ov_genai.ChatHistory) -> str:
         return vlm_pipe.generate(
-            PROMPT, generation_config=_text_config(TEXT_TOKENS), talker_speech_config=text_only
+            history, generation_config=_text_config(TEXT_TOKENS), talker_speech_config=text_only
         ).texts[0]
 
-    vlm_pipe.start_chat()
-    expected = text_turn()
-    vlm_pipe.finish_chat()
-    vlm_pipe.start_chat()
+    expected = text_turn(new_history())
+    history = new_history()
     if ending == "cancel":
         streamer = TokenCollector(ov_genai.StreamingStatus.CANCEL)
-        vlm_pipe.generate(PROMPT, generation_config=_text_config(1), talker_speech_config=speech, streamer=streamer)
+        vlm_pipe.generate(history, generation_config=_text_config(1), talker_speech_config=speech, streamer=streamer)
     else:
         with pytest.raises(Exception, match="streamer failure"):
             vlm_pipe.generate(
-                PROMPT, generation_config=_text_config(1), talker_speech_config=speech, streamer=FailingStreamer()
+                history, generation_config=_text_config(1), talker_speech_config=speech, streamer=FailingStreamer()
             )
-    actual = text_turn()
-    vlm_pipe.finish_chat()
+    actual = text_turn(history)
     assert expected
     assert actual == expected
 
@@ -1326,12 +1307,8 @@ def test_speech_model_failure_ends_only_its_call(
 
 
 @pytest.mark.parametrize("backend", ["SDPA", pytest.param("PA", marks=SKIP_PA_ON_MACOS_ARM64)])
-@pytest.mark.parametrize("chat_history", [False, True], ids=["prompt", "chat_history"])
-def test_failed_speech_turn_leaves_chat_unchanged(
-    lfm3_omni_model_path: Path, tmp_path: Path, backend: str, chat_history: bool
-) -> None:
+def test_failed_speech_turn_leaves_chat_unchanged(lfm3_omni_model_path: Path, tmp_path: Path, backend: str) -> None:
     # A speech-model error must leave the chat as a cancelled turn would: no dangling user turn for the next answer.
-    # OmniPipeline has no start_chat, so VLMPipeline.
     config = json.loads((lfm3_omni_model_path / "config.json").read_text())
     row_shape = [config["num_codebooks"], config["codebook_size"]]
     _write_failing_speech_model(lfm3_omni_model_path, tmp_path, "depth_decoder", "logits", row_shape)
@@ -1345,7 +1322,7 @@ def test_failed_speech_turn_leaves_chat_unchanged(
         history.append({"role": "user", "content": PROMPT})
         return history
 
-    def text_turn(prompt: str | ov_genai.ChatHistory) -> str:
+    def text_turn(prompt: ov_genai.ChatHistory) -> str:
         result = pipe.generate(
             prompt,
             generation_config=_text_config(TEXT_TOKENS),
@@ -1353,21 +1330,11 @@ def test_failed_speech_turn_leaves_chat_unchanged(
         )
         return result.texts[0]
 
-    if chat_history:
-        expected = text_turn(new_history())
-        history = new_history()
-        with pytest.raises(RuntimeError, match="Reshape"):
-            pipe.generate(history, generation_config=uncapped_text, talker_speech_config=speech_only)
-        actual = text_turn(history)
-    else:
-        pipe.start_chat()
-        expected = text_turn(PROMPT)
-        pipe.finish_chat()
-        pipe.start_chat()
-        with pytest.raises(RuntimeError, match="Reshape"):
-            pipe.generate(PROMPT, generation_config=uncapped_text, talker_speech_config=speech_only)
-        actual = text_turn(PROMPT)
-        pipe.finish_chat()
+    expected = text_turn(new_history())
+    history = new_history()
+    with pytest.raises(RuntimeError, match="Reshape"):
+        pipe.generate(history, generation_config=uncapped_text, talker_speech_config=speech_only)
+    actual = text_turn(history)
     assert expected
     assert actual == expected
 

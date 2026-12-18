@@ -549,7 +549,7 @@ TEST(GGUFMultimodal, Gemma3LiteralPadsRemainTextAfterCacheClipping) {
         embedder.set_prompt_formatting(PromptFormatting::Raw);
         embedder.set_add_special_tokens(false);
         if (skip) {
-            embedder.start_chat("");
+            embedder.start_chat();
             embedder.get_cache_state().get_state().assign(data, data + skip);
         }
         VLMPerfMetrics metrics;
