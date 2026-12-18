@@ -38,10 +38,11 @@ public:
     // Shares the compiled models of `pipe`, not its infer requests and context: the two pipelines can run concurrently
     BagelImagePipeline(PipelineType pipeline_type, const BagelImagePipeline& pipe)
         : BagelImagePipeline(pipeline_type, pipe.m_root_dir) {
-        OPENVINO_ASSERT(pipe.m_engine, "BAGEL pipeline is not compiled");
-        m_engine = pipe.m_engine->clone();
-        m_device = pipe.m_device;
-        m_properties = pipe.m_properties;
+        if (pipe.m_engine) {
+            m_engine = pipe.m_engine->clone();
+            m_device = pipe.m_device;
+            m_properties = pipe.m_properties;
+        }
     }
 
     void reshape(const int num_images_per_prompt,
@@ -67,12 +68,13 @@ public:
     }
 
     std::shared_ptr<DiffusionPipeline> clone() override {
-        OPENVINO_ASSERT(m_engine, "BAGEL pipeline is not compiled");
         auto pipe = std::make_shared<BagelImagePipeline>(m_pipeline_type, m_root_dir);
         // the compiled models are shared, the infer requests and the generation config are not
-        pipe->m_engine = m_engine->clone();
-        pipe->m_device = m_device;
-        pipe->m_properties = m_properties;
+        if (m_engine) {
+            pipe->m_engine = m_engine->clone();
+            pipe->m_device = m_device;
+            pipe->m_properties = m_properties;
+        }
         pipe->m_generation_config = m_generation_config;
         return pipe;
     }

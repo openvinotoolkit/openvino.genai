@@ -251,6 +251,17 @@ bool is_npu_device(const std::string& device) {
     return device == "NPU" || device.rfind("NPU.", 0) == 0;
 }
 
+// NPU-only properties (NPU_*, NPUW_*) are rejected by the CPU plugin; the text embedding lookup runs on CPU on NPU
+ov::AnyMap cpu_properties(const ov::AnyMap& properties) {
+    ov::AnyMap out;
+    for (const auto& [key, value] : properties) {
+        if (key.rfind("NPU_", 0) != 0 && key.rfind("NPUW_", 0) != 0) {
+            out.emplace(key, value);
+        }
+    }
+    return out;
+}
+
 ov::Any json_property(const std::string& key, const nlohmann::json& value) {
     if (value.is_string()) {
         return value.get<std::string>();
@@ -525,7 +536,7 @@ public:
         // the text embedding lookup stays on CPU on NPU, like in the GenAI VLMs
         m_config = m_npu ? bagel::npu::compile_properties(properties_) : properties_;
         const auto& config = m_config;
-        m_text_emb = m_npu ? compile("text_embeddings_model.xml", "CPU", {})
+        m_text_emb = m_npu ? compile("text_embeddings_model.xml", "CPU", cpu_properties(properties_))
                            : compile("text_embeddings_model.xml", device, properties_);
         m_vit = compile("vision_embeddings_model.xml", device, config);
         ov::AnyMap lm_config = config;

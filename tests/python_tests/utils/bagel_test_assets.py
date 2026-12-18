@@ -139,10 +139,12 @@ def prepare_tiny_bagel_ov_frames_path(converted_models_dir: Path, num_frames: in
     return ov_path
 
 
-def prepare_tiny_bagel_genai_cli_path(converted_models_dir: Path) -> Path:
+def prepare_tiny_bagel_genai_cli_path(converted_models_dir: Path, weight_format: str | None = None) -> Path:
     """Prepare the tiny random BAGEL checkpoint exported with the native genai-cli exporter and return its path."""
     model_path = Path(converted_models_dir) / "tiny-random-bagel"
     AtomicDownloadManager(model_path).execute(generate_tiny_bagel_model)
-    ov_path = Path(converted_models_dir) / "tiny-random-bagel-genai-cli"
-    AtomicDownloadManager(ov_path).execute(lambda temp_path: export_with_genai_cli(model_path, temp_path))
+    suffix = f"-{weight_format}" if weight_format else ""
+    ov_path = Path(converted_models_dir) / f"tiny-random-bagel-genai-cli{suffix}"
+    options = ["--weight-format", weight_format] if weight_format else []
+    AtomicDownloadManager(ov_path).execute(lambda temp_path: export_with_genai_cli(model_path, temp_path, options))
     return ov_path

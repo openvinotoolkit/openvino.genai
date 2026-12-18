@@ -30,6 +30,7 @@ from utils.bagel_test_assets import (
     prepare_tiny_bagel_ov_path,
 )
 from utils.constants import get_ov_cache_converted_models_dir
+from genai_cli.utils import num_compressed_weight_nodes
 
 PROMPT = "What is shown in this image?"
 IMAGE_PROMPT = "A red bicycle leaning against a blue wall"
@@ -872,6 +873,67 @@ def test_num_images_per_prompt(text2image):
     assert both.shape[0] == 2
     np.testing.assert_array_equal(both[0], text2image.generate(IMAGE_PROMPT, **kwargs).data[0])
     np.testing.assert_array_equal(both[1], text2image.generate(IMAGE_PROMPT, **{**kwargs, "rng_seed": 8}).data[0])
+
+
+def test_uncompiled_pipeline_can_be_converted(bagel_ov_path):
+    # the conversion constructor keeps the uncompiled state, so the pipeline can be compiled later
+    uncompiled = ov_genai.Image2ImagePipeline(bagel_ov_path)
+    converted = ov_genai.Text2ImagePipeline(uncompiled)
+    t2i = {"height": IMAGE_SIZE, "width": IMAGE_SIZE, "num_inference_steps": NUM_STEPS}
+    with pytest.raises(RuntimeError, match="not compiled"):
+        converted.generate(IMAGE_PROMPT, **t2i)
+    converted.compile("CPU", **F32)
+    assert converted.generate(IMAGE_PROMPT, **t2i).data.shape[0] == 1
+
+
+def test_vlm_rejects_invalid_image_normalization(bagel_ov_path, tmp_path, image):
+    model_dir = shutil.copytree(bagel_ov_path, tmp_path / "model")
+    set_image_normalization(model_dir, image_std=[0.5, 0.0, 0.5])
+    with pytest.raises(RuntimeError, match="image_std finite and positive"):
+        ov_genai.VLMPipeline(model_dir, "CPU", **F32).generate(
+            PROMPT, images=[ov.Tensor(image[None])], max_new_tokens=2
+        )
+
+
+def test_vlm_strided_image_matches_dense_copy(vlm, image):
+    height, width = image.shape[:2]
+    wide = np.zeros((1, height, width + 16, 3), np.uint8)
+    wide[0, :, 8 : 8 + width] = image
+    roi = ov.Tensor(ov.Tensor(wide), ov.Coordinate([0, 0, 8, 0]), ov.Coordinate([1, height, 8 + width, 3]))
+    assert not roi.is_continuous()
+    dense = ov.Tensor(np.ascontiguousarray(image[None]))
+    assert (
+        vlm.generate(PROMPT, images=[roi], max_new_tokens=8).texts[0]
+        == vlm.generate(PROMPT, images=[dense], max_new_tokens=8).texts[0]
+    )
+
+
+def test_genai_cli_int4_export_compresses_language_models(vlm, image2image, image):
+    """The default INT4 export compresses both language models and keeps the auxiliary models in FP16."""
+    cli_path = prepare_tiny_bagel_genai_cli_path(get_ov_cache_converted_models_dir(), "int4")
+    core = ov.Core()
+    for name in ("openvino_language_model.xml", "openvino_transformer_model.xml"):
+        counts = num_compressed_weight_nodes(core.read_model(cli_path / name))
+        assert counts.get("int4", 0) > 0, f"{name} has no int4 weights: {counts}"
+    for name in (
+        "openvino_text_embeddings_model.xml",
+        "openvino_vision_embeddings_model.xml",
+        "openvino_vae_encoder_model.xml",
+        "openvino_vae_decoder_model.xml",
+    ):
+        model = core.read_model(cli_path / name)
+        assert num_compressed_weight_nodes(model) == {}, f"{name} must stay uncompressed"
+        assert any(
+            op.get_type_name() == "Constant" and op.get_output_element_type(0) == ov.Type.f16 for op in model.get_ops()
+        ), f"{name} must keep FP16 weights"
+
+    # the compressed artifacts run inference (the INT4 weights differ from the FP32 ones, so only the shapes are checked)
+    tensor = ov.Tensor(image[None])
+    cli_vlm = ov_genai.VLMPipeline(cli_path, "CPU", **F32)
+    assert cli_vlm.generate(PROMPT, images=[tensor], max_new_tokens=8).texts[0]
+    cli_image2image = ov_genai.Image2ImagePipeline(cli_path, "CPU", **F32)
+    edited = cli_image2image.generate(EDIT_PROMPT, tensor, num_inference_steps=NUM_STEPS).data
+    assert edited.shape == image2image.generate(EDIT_PROMPT, tensor, num_inference_steps=NUM_STEPS).data.shape
 
 
 def test_genai_cli_export_matches_optimum_export(vlm, image2image, image):

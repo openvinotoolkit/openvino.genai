@@ -96,6 +96,11 @@ void apply_bagel_image_processor_defaults(ProcessorConfig& config, const std::fi
     if (!(is_object && parsed.contains("image_std"))) {
         config.image_std = {0.5f, 0.5f, 0.5f};
     }
+    for (size_t c = 0; c < 3; ++c) {
+        OPENVINO_ASSERT(
+            std::isfinite(config.image_mean[c]) && std::isfinite(config.image_std[c]) && config.image_std[c] > 0.0f,
+            "BAGEL: image processor image_mean must be finite and image_std finite and positive");
+    }
 }
 
 }  // namespace
@@ -242,7 +247,19 @@ std::vector<ov::genai::EncodedImage> InputsEmbedderBagel::encode_images(const st
     std::vector<EncodedImage> embeds;
     ov::AnyMap vision_config = {{"patch_size", m_vlm_config.bagel_vit_patch_size},
                                 {"max_num_patches_per_side", m_vlm_config.bagel_max_num_patches_per_side}};
-    std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
+    std::vector<ov::Tensor> dense_images;
+    dense_images.reserve(images.size());
+    for (const auto& image : images) {
+        if (image.is_continuous()) {
+            dense_images.push_back(image);
+        } else {
+            // to_single_image_tensors() reads the data pointer as dense, so a strided region has to be packed first
+            ov::Tensor dense(image.get_element_type(), image.get_shape());
+            image.copy_to(dense);
+            dense_images.push_back(std::move(dense));
+        }
+    }
+    std::vector<ov::Tensor> single_images = to_single_image_tensors(dense_images);
     embeds.reserve(single_images.size());
     for (const ov::Tensor& image : single_images) {
         embeds.emplace_back(m_vision_encoder->encode(image, vision_config));
