@@ -131,7 +131,7 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
             if entry["iteration"] == 0:
                 continue
             value = entry.get(key, "")
-            if value != "" and value is not None:
+            if value != "" and value is not None and value >= 0:
                 values.append(value)
         if len(values) > 0:
             results_averaged[key] = round(sum(values) / len(values), 5)
