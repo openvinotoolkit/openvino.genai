@@ -28,6 +28,12 @@ class TestVisualLanguageChat:
                 "What is unusual on this image?\nGo on.",
                 marks=pytest.mark.molmo2,
             ),
+            pytest.param(
+                "tiny-random-minicpm-v-4",
+                "images/image.png",
+                "What is unusual on this image?\nGo on.",
+                marks=pytest.mark.minicpmv,
+            ),
         ],
         indirect=["convert_model", "download_test_content"],
     )
