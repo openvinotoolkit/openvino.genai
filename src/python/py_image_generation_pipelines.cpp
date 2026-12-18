@@ -525,6 +525,8 @@ void init_image_generation_pipelines(py::module_& m) {
                 const py::kwargs& kwargs
             ) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);
+                // a BAGEL pipeline loads its tokenizer when compiled
+                ScopedVar env_manager(pyutils::ov_tokenizers_module_path());
                 {
                     py::gil_scoped_release rel;
                     pipe.compile(device, map);
@@ -545,6 +547,8 @@ void init_image_generation_pipelines(py::module_& m) {
                 const py::kwargs& kwargs
             ) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);
+                // a BAGEL pipeline loads its tokenizer when compiled
+                ScopedVar env_manager(pyutils::ov_tokenizers_module_path());
                 {
                     py::gil_scoped_release rel;
                     pipe.compile(text_encode_device, denoise_device, vae_device, map);
@@ -636,6 +640,8 @@ void init_image_generation_pipelines(py::module_& m) {
                 const py::kwargs& kwargs
             ) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);
+                // a BAGEL pipeline loads its tokenizer when compiled
+                ScopedVar env_manager(pyutils::ov_tokenizers_module_path());
                 {
                     py::gil_scoped_release rel;
                     pipe.compile(device, map);
@@ -656,6 +662,8 @@ void init_image_generation_pipelines(py::module_& m) {
                 const py::kwargs& kwargs
             ) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);
+                // a BAGEL pipeline loads its tokenizer when compiled
+                ScopedVar env_manager(pyutils::ov_tokenizers_module_path());
                 {
                     py::gil_scoped_release rel;
                     pipe.compile(text_encode_device, denoise_device, vae_device, map);
