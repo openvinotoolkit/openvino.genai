@@ -191,6 +191,21 @@ public:
     }
 
     /**
+     * @brief Keeps the hidden states this pipeline exports in device memory when `reader`, the pipeline that reads
+     *        them, runs on the same GPU.
+     */
+    void keep_exported_hidden_states_on_device_for(const ContinuousBatchingForSpeculativeDecodingImpl& reader) {
+        if (!m_model_runner || !reader.m_model_runner) {
+            return;
+        }
+        const ov::RemoteContext& context = m_model_runner->get_hidden_state_context();
+        const ov::RemoteContext& reader_context = reader.m_model_runner->get_hidden_state_context();
+        if (context && reader_context && context.get_device_name() == reader_context.get_device_name()) {
+            m_model_runner->enable_hidden_state_export_to_device();
+        }
+    }
+
+    /**
      * @brief Enables/disables import of the main model's hidden state into this (draft) model runner,
      *        used for the first draft forward in each speculative-decode step.
      */

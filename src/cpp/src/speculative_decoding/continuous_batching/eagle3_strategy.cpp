@@ -289,6 +289,8 @@ void ContinuousBatchingPipeline::Eagle3DecodingImpl::update_eagle_pipeline_param
     auto m_draft_eagle_pipeline = std::dynamic_pointer_cast<ContinuousBatchingForEagle3DecodingImpl>(m_draft_pipeline);
     m_main_eagle_pipeline->set_hidden_state_export_needed(true);
     m_draft_eagle_pipeline->set_hidden_state_export_needed(true);
+    m_main_eagle_pipeline->keep_exported_hidden_states_on_device_for(*m_draft_eagle_pipeline);
+    m_draft_eagle_pipeline->keep_exported_hidden_states_on_device_for(*m_draft_eagle_pipeline);
     m_draft_eagle_pipeline->set_hidden_state_import_needed(true);
     m_draft_eagle_pipeline->set_hidden_state_internal_needed(true);
     m_draft_eagle_pipeline->set_d2t_for_draft_decoding(d2t_tensor);
