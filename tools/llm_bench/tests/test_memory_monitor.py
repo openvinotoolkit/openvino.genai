@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from llm_bench_utils.memory_monitor import MemoryMarkerHandler
+from llm_bench_utils.memory_monitor import MemoryMarkerHandler  # noqa: E402
 
 
 class MemoryWorkerTests(unittest.TestCase):
