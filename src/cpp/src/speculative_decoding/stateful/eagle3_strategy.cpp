@@ -434,6 +434,8 @@ Eagle3InferWrapperBase::Eagle3InferWrapperBase(const ModelDesc& model_desc)
     if (m_device == "NPU") {
         auto [compiled, kv_desc] = utils::compile_decoder_for_npu(model_desc.model, m_properties, m_kv_axes_pos);
         m_max_prompt_len = kv_desc.max_prompt_len;
+        m_max_total_len = static_cast<size_t>(compiled.get_property("NPUW_LLM_MAX_PROMPT_LEN").as<uint32_t>()) +
+                          compiled.get_property("NPUW_LLM_MIN_RESPONSE_LEN").as<uint32_t>();
         m_request = compiled.create_infer_request();
     } else {
         m_request =
@@ -1358,7 +1360,7 @@ EncodedResults StatefulEagle3LLMPipeline::build_results(ManualTimer& generate_ti
 }
 
 EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& inputs,
-                                                          const GenerationConfig& config,
+                                                          const GenerationConfig& generation_config,
                                                           StreamerVariant streamer) {
     ManualTimer generate_timer("StatefulEagle3LLMPipeline::generate(EncodedInputs)");
     generate_timer.start();
@@ -1375,6 +1377,24 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
 
     OPENVINO_ASSERT(input_ids.get_shape().at(0) == 1, "Only batch size 1 supported");
     m_prompt_length = input_ids.get_shape().at(1);
+    auto config = generation_config;
+    config.max_new_tokens = generation_config.get_max_new_tokens(m_prompt_length);
+
+    const auto validate_capacity = [&](const Eagle3InferWrapperBase& model) {
+        const size_t capacity = model.max_total_len();
+        OPENVINO_ASSERT(m_prompt_length <= capacity && config.max_new_tokens <= capacity - m_prompt_length,
+                        "KV-Cache is full: prompt length ",
+                        m_prompt_length,
+                        ", max_new_tokens ",
+                        config.max_new_tokens,
+                        ", capacity ",
+                        capacity,
+                        ".");
+    };
+    validate_capacity(*m_target);
+    if (m_draft_enabled) {
+        validate_capacity(*m_draft);
+    }
 
     // Reset model states.
     m_target->reset_state();
@@ -1395,6 +1415,7 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
     // When m_draft_enabled is false, num_assistant_tokens is zero and generation uses only the target model.
     // m_compile_config.max_tree_depth provides the NPU compile-time upper bound.
     const size_t draft_iterations = config.tree_depth;
+    const auto stop_token_ids = config.ignore_eos ? std::set<int64_t>{} : config.stop_token_ids;
     size_t generated_tokens = 1;
     size_t total_draft_accepted = 0;
     size_t total_draft_generated = 0;
@@ -1411,14 +1432,14 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
             const int64_t token = result.sampled_tokens.front();
             streaming_status = stream_generated_tokens(streamer_ptr, {token});
             ++generated_tokens;
-            eos_reached = is_stop_token_id_hit(token, config.stop_token_ids);
+            eos_reached = is_stop_token_id_hit(token, stop_token_ids);
         }
     } else {
         size_t input_token_count = m_draft->get_sequence_length();
 
         while (!eos_reached && generated_tokens < config.max_new_tokens &&
                streaming_status == ov::genai::StreamingStatus::RUNNING) {
-            auto result = run_speculative_iteration(input_token_count, config.stop_token_ids, draft_iterations);
+            auto result = run_speculative_iteration(input_token_count, stop_token_ids, draft_iterations);
 
             // Truncate validated tokens if they would exceed max_new_tokens.
             const size_t remaining_budget = config.max_new_tokens - generated_tokens;
