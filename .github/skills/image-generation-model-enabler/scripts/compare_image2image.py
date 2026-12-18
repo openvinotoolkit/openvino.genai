@@ -45,7 +45,9 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--guidance-scale", type=float, help="Pass to both pipelines when their defaults differ")
-    parser.add_argument("--negative-prompt", help="Required by pipelines that enable true CFG only with a negative prompt")
+    parser.add_argument(
+        "--negative-prompt", help="Required by pipelines that enable true CFG only with a negative prompt"
+    )
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
