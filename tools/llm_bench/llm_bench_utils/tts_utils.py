@@ -122,7 +122,7 @@ def get_tts_sample_rate(args):
 def get_qwen3_tts_variant(model_id_or_path):
     model_path = Path(str(model_id_or_path))
     if model_path.name.endswith("xml"):
-        model_path = model_path.parents[2]
+        model_path = model_path.parent
 
     config_path = model_path / "config.json"
     config = None
