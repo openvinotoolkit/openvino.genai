@@ -97,6 +97,7 @@ and works in two modes:
 | Model type | Architecture | Converted by | transformers version |
 |------------|--------------|--------------|----------------------|
 | `molmo2` | `Molmo2ForConditionalGeneration` | `genai-cli` only (native) | 4.57.6 |
+| `minicpmv` | `MiniCPMV` (MiniCPM-V-4, `"version": 4.0` in `config.json`) | `genai-cli` (native) or `optimum-cli`; other MiniCPM-V versions: `optimum-intel` (fallback) | 4.51.3 |
 | Any other | | `optimum-intel` (fallback) | Supported by `optimum-intel` for the model |
 
 :::info How genai-cli provides dependencies
