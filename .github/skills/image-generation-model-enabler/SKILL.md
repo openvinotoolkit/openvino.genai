@@ -154,7 +154,7 @@ python .github/skills/image-generation-model-enabler/scripts/compare_text2image.
     2>&1 | tee .model_enabler/<model_type>/compare_text2image.log
 ```
 
-Pass `--guidance-scale` if the model defaults of the two pipelines differ. The `mean_abs_diff < 2.0` bound (pixel scale 0-255) tolerates kernel-level f32 differences; the authoritative accuracy check is WWB run by the model-checker skill.
+Pass `--guidance-scale` if the model defaults of the two pipelines differ; the script passes it to the reference as `true_cfg_scale` when the diffusers `__call__` has no `guidance_scale`. Add `--negative-prompt` for pipelines that run classifier-free guidance only with a negative prompt. The `mean_abs_diff < 2.0` bound (pixel scale 0-255) tolerates kernel-level f32 differences; the authoritative accuracy check is WWB run by the model-checker skill.
 
 If outputs differ, compare tensors in the order of the "Pipeline Data Flow" in [genai-image-gen-architecture.md](genai-image-gen-architecture.md) and fix the first diverging stage:
 
@@ -216,7 +216,7 @@ python .github/skills/image-generation-model-enabler/scripts/compare_image2image
     2>&1 | tee .model_enabler/<model_type>/compare_image2image.log
 ```
 
-Add `--multi-image` when Step 1 marked multiple input images as supported. Add `--no-strength` for pipelines whose `__call__` has no `strength` argument (edit-style pipelines such as `QwenImage21Pipeline`). Pass `--guidance-scale` if the model defaults of the two pipelines differ.
+Add `--multi-image` when Step 1 marked multiple input images as supported. Add `--no-strength` for pipelines whose `__call__` has no `strength` argument (edit-style pipelines such as `QwenImage21Pipeline`). Use `--guidance-scale` and `--negative-prompt` as in 2.3.
 
 When `strength` is used, keep `--strength` × `--steps` at least 1, otherwise no denoising step runs and the output is just the reconstructed input. Also check visually that the single-image outputs follow the input image.
 

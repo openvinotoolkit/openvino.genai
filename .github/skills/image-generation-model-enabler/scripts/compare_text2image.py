@@ -5,6 +5,7 @@
 """Compare GenAI Text2ImagePipeline with optimum-intel on several prompts with a fixed seed."""
 
 import argparse
+import inspect
 import sys
 from pathlib import Path
 
@@ -25,22 +26,30 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--guidance-scale", type=float, help="Pass to both pipelines when their defaults differ")
+    parser.add_argument("--negative-prompt", help="Required by pipelines that enable true CFG only with a negative prompt")
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     extra = {"width": args.width, "height": args.height, "num_inference_steps": args.steps}
-    if args.guidance_scale is not None:
-        extra["guidance_scale"] = args.guidance_scale
+    if args.negative_prompt is not None:
+        extra["negative_prompt"] = args.negative_prompt
 
     ov_pipe = OVPipelineForText2Image.from_pretrained(args.model_dir, device="CPU")
     pipe = openvino_genai.Text2ImagePipeline(args.model_dir, "CPU")
 
+    genai_extra, oi_extra = dict(extra), dict(extra)
+    if args.guidance_scale is not None:
+        genai_extra["guidance_scale"] = args.guidance_scale
+        # GenAI guidance_scale is true_cfg_scale for references without guidance_scale (Qwen-Image 2.1).
+        reference_args = inspect.signature(ov_pipe.auto_model_class.__call__).parameters
+        oi_extra["guidance_scale" if "guidance_scale" in reference_args else "true_cfg_scale"] = args.guidance_scale
+
     all_match = True
     for index, prompt in enumerate(PROMPTS):
-        oi_image = ov_pipe(prompt, generator=torch.Generator("cpu").manual_seed(args.seed), **extra).images[0]
+        oi_image = ov_pipe(prompt, generator=torch.Generator("cpu").manual_seed(args.seed), **oi_extra).images[0]
         oi = np.asarray(oi_image.convert("RGB"), dtype=np.float32)
 
-        result = pipe.generate(prompt, generator=openvino_genai.TorchGenerator(args.seed), **extra)
+        result = pipe.generate(prompt, generator=openvino_genai.TorchGenerator(args.seed), **genai_extra)
         genai = result.data[0].astype(np.float32)
 
         finite = np.isfinite(genai).all()

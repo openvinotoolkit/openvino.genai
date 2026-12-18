@@ -5,6 +5,7 @@
 """Compare GenAI Image2ImagePipeline with optimum-intel on several prompts with a fixed seed."""
 
 import argparse
+import inspect
 import sys
 from pathlib import Path
 
@@ -44,30 +45,42 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--guidance-scale", type=float, help="Pass to both pipelines when their defaults differ")
+    parser.add_argument("--negative-prompt", help="Required by pipelines that enable true CFG only with a negative prompt")
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    sources = [load(url) for url in IMAGE_URLS]
+    sources = [load(url) for url in (IMAGE_URLS if args.multi_image else IMAGE_URLS[:1])]
     cases = [("single", sources[:1])] + ([("multi", sources)] if args.multi_image else [])
     extra = {"width": args.width, "height": args.height, "num_inference_steps": args.steps}
     if not args.no_strength:
         extra["strength"] = args.strength
-    if args.guidance_scale is not None:
-        extra["guidance_scale"] = args.guidance_scale
+    if args.negative_prompt is not None:
+        extra["negative_prompt"] = args.negative_prompt
 
     ov_pipe = OVPipelineForImage2Image.from_pretrained(args.model_dir, device="CPU")
     pipe = openvino_genai.Image2ImagePipeline(args.model_dir, "CPU")
+    reference_args = inspect.signature(ov_pipe.auto_model_class.__call__).parameters
+    # Pipelines without width/height (SD 1.x/2.x, SDXL, LCM img2img) take the output size from the input image.
+    size_from_input = "width" not in reference_args
+
+    genai_extra, oi_extra = dict(extra), dict(extra)
+    if args.guidance_scale is not None:
+        genai_extra["guidance_scale"] = args.guidance_scale
+        # GenAI guidance_scale is true_cfg_scale for references without guidance_scale (Qwen-Image 2.1).
+        oi_extra["guidance_scale" if "guidance_scale" in reference_args else "true_cfg_scale"] = args.guidance_scale
 
     all_match = True
     single_results = {}
     for case, images in cases:
+        if size_from_input:
+            images = [image.resize((args.width, args.height)) for image in images]
         tensors = [Tensor(np.asarray(image, dtype=np.uint8)[None]) for image in images]
         for index, prompt in enumerate(PROMPTS):
             oi_image = ov_pipe(
                 prompt,
                 image=images if len(images) > 1 else images[0],
                 generator=torch.Generator("cpu").manual_seed(args.seed),
-                **extra,
+                **oi_extra,
             ).images[0]
             oi = np.asarray(oi_image.convert("RGB"), dtype=np.float32)
 
@@ -75,7 +88,7 @@ def main() -> None:
                 prompt,
                 tensors if len(tensors) > 1 else tensors[0],
                 generator=openvino_genai.TorchGenerator(args.seed),
-                **extra,
+                **genai_extra,
             )
             genai = result.data[0].astype(np.float32)
 
