@@ -159,8 +159,10 @@ std::shared_ptr<ov::frontend::FrontEnd> load_gguf_frontend(ov::frontend::FrontEn
 
 ov::frontend::gguf::ModelMap convert_gguf_with_frontend(ov::frontend::FrontEnd& frontend,
                                                         const std::string& model_path,
-                                                        const ov::frontend::gguf::GenAIAdaptOptions& options) {
-    auto converted_model = frontend.convert(frontend.load(model_path));
+                                                        const ov::frontend::gguf::GenAIAdaptOptions& options,
+                                                        const ov::AnyMap& load_options) {
+    auto input_model = load_options.empty() ? frontend.load(model_path) : frontend.load(model_path, load_options);
+    auto converted_model = frontend.convert(input_model);
     OPENVINO_ASSERT(!converted_model->has_rt_info("gguf_mmproj"),
                     "GGUF file '",
                     model_path,
@@ -178,10 +180,28 @@ std::shared_ptr<ov::Model> get_gguf_language_model(const ov::frontend::gguf::Mod
     return language->second;
 }
 
+std::map<std::string, std::shared_ptr<ov::Model>> create_models_from_gguf(const std::string& model_path,
+                                                                          const ov::AnyMap& load_options,
+                                                                          const ov::genai::ExtensionList& frontend_extensions) {
+    std::stringstream ss;
+    ss << "Loading and converting GGUF model (inputs_embeds input) via the OpenVINO GGUF frontend: " << model_path;
+    ov::genai::utils::print_gguf_debug_info(ss.str());
+    ov::frontend::gguf::GenAIAdaptOptions options;
+    options.input = ov::frontend::gguf::pass::AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS;
+    ov::frontend::FrontEndManager manager;
+    auto frontend = load_gguf_frontend(manager, frontend_extensions);
+    auto models = convert_gguf_with_frontend(*frontend, model_path, options, load_options);
+    OPENVINO_ASSERT(models.count("language") && models.count("text_embeddings"),
+                    "[GGUF] adaptation of '", model_path, "' with inputs_embeds input did not produce the language and "
+                    "text_embeddings models.");
+    return {models.begin(), models.end()};
+}
+
 std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
                                             bool enable_save_ov_model,
                                             bool use_legacy_reader,
-                                            const ov::genai::ExtensionList& frontend_extensions) {
+                                            const ov::genai::ExtensionList& frontend_extensions,
+                                            const ov::AnyMap& load_options) {
     auto start_time = std::chrono::high_resolution_clock::now();
     std::stringstream ss;
     std::shared_ptr<ov::Model> model;
@@ -209,7 +229,7 @@ std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
 
         ov::frontend::FrontEndManager manager;
         auto frontend = load_gguf_frontend(manager, frontend_extensions);
-        model = get_gguf_language_model(convert_gguf_with_frontend(*frontend, model_path), model_path);
+        model = get_gguf_language_model(convert_gguf_with_frontend(*frontend, model_path, {}, load_options), model_path);
     }
 
     if (enable_save_ov_model) {

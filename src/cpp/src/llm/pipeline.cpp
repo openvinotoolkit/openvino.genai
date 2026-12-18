@@ -161,6 +161,30 @@ std::pair<std::string, Any> draft_model(
     const ov::AnyMap& properties) {
     auto [plugin_config, scheduler_config] = utils::extract_scheduler_config(properties);
 
+    if (is_gguf_model(models_path)) {
+        // A .gguf draft. With gguf_model_part="mtp" it is the file's NextN (MTP) block, converted for inputs_embeds
+        // like the main model of an MTP pipeline; it shares the main model's tokenizer metadata.
+        const auto gguf_properties = gguf_utils::extract_gguf_properties(plugin_config);
+        std::shared_ptr<ov::Model> model;
+        if (gguf_properties.is_mtp_part()) {
+            model = gguf_utils::read_gguf_models_with_embeddings(models_path, gguf_properties, {}).at("language");
+        } else {
+            model = gguf_utils::read_gguf_model(models_path, gguf_properties, {});
+        }
+        ov::AnyMap draft_config = gguf_properties.rest;
+        if (gguf_properties.is_mtp_part()) {
+            draft_config["mtp_mode"] = true;
+        }
+        const bool tokenizer_from_model = !gguf_properties.use_legacy_reader();
+        ov::genai::Tokenizer tokenizer =
+            tokenizer_from_model ? GGUFTokenizer(GGUFTokenizerParameters(take_gguf_tokenizer_metadata(model)), ov::AnyMap{})
+                                 : ov::genai::Tokenizer(models_path);
+        erase_gguf_tokenizer_metadata(model);
+        utils::eagle3::apply_eagle3_rt_info(model, draft_config);
+        return {utils::DRAFT_MODEL_ARG_NAME,
+                Any::make<ModelDesc>(model, tokenizer, device, draft_config, scheduler_config, GenerationConfig{})};
+    }
+
     const bool is_mtp = std::filesystem::exists(models_path / "openvino_mtp_model.xml");
     const std::filesystem::path openvino_model_name = is_mtp ? "openvino_mtp_model.xml" : "openvino_model.xml";
     auto model = utils::singleton_core().read_model(models_path / openvino_model_name, {}, plugin_config);
@@ -357,6 +381,22 @@ ov::genai::LLMPipeline::LLMPipeline(
         utils::extract_extensions_to_core(properties, gguf_frontend_registers_extensions_separately);
     bool has_draft_model = properties.find(utils::DRAFT_MODEL_ARG_NAME) != properties.end();
     utils::dflash::reject_dflash_draft_on_npu(is_npu_requested, properties);
+
+    // A .gguf with its own MTP draft (draft_model(<same>.gguf, ..., {gguf_model_part: "mtp"})): MTP runs on continuous
+    // batching with an inputs_embeds main model, which ContinuousBatchingPipeline reads from the file.
+    if (has_draft_model && is_gguf_model(models_path) && !is_npu_requested) {
+        const auto& draft = properties.at(utils::DRAFT_MODEL_ARG_NAME).as<ModelDesc>();
+        const auto mtp = draft.properties.find("mtp_mode");
+        if (mtp != draft.properties.end() && mtp->second.as<bool>()) {
+            auto [device_properties, scheduler_config] =
+                utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
+            m_pimpl = std::make_unique<ContinuousBatchingAdapter>(
+                std::make_unique<ContinuousBatchingPipeline>(models_path, scheduler_config, device, device_properties));
+            utils::log_attention_backend(m_pimpl->get_attention_backend());
+            m_pimpl->save_load_time(start_time);
+            return;
+        }
+    }
 
     // The reader choice determines whether tokenizer metadata is available on the model.
     // Read model and create tokenizer once to avoid double I/O during pipeline construction.
