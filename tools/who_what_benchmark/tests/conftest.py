@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict
 
+from huggingface_hub import snapshot_download
 from ov_utils import AtomicDownloadManager, get_ov_cache_dir, retry_request  # noqa
 
 logging.basicConfig(level=logging.INFO)
@@ -101,6 +102,13 @@ MODELS: Dict[str, Dict[str, Any]] = {
     },
     "tiny-random-ltx-video": {"name": "optimum-intel-internal-testing/tiny-random-ltx-video", "convert_args": []},
     "tiny-random-ltx2": {"name": "optimum-intel-internal-testing/tiny-random-ltx2", "convert_args": []},
+    "tiny-random-ltx2.5": {
+        "name": "optimum-intel-internal-testing/tiny-random-ltx2.5",
+        # the export and the reference run use this snapshot (see get_model_snapshot)
+        "revision": "3f43040b4719f6dad170a6d07b30921ee1a8f405",
+        # optimum-cli cannot infer the task of a local directory
+        "convert_args": ["--task", "text-to-video"],
+    },
     "tiny-videochat-flash-qwen": {
         "name": "optimum-intel-internal-testing/tiny-videochat-flash-qwen",
         "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"],
@@ -158,6 +166,14 @@ def convert_text_model(
     return str(model_path)
 
 
+def get_model_snapshot(model_name: str) -> str:
+    """The Hub cache snapshot of a MODELS entry at its pinned "revision"; its Hub id when it has no revision."""
+    entry = MODELS[model_name.split("/")[-1]]
+    if "revision" not in entry:
+        return entry["name"]
+    return retry_request(lambda: snapshot_download(entry["name"], revision=entry["revision"]))
+
+
 def convert_model(model_name: str) -> str:
     models_dir = get_ov_cache_converted_models_dir()
 
@@ -185,7 +201,7 @@ def convert_model(model_name: str) -> str:
         command = [
             *_export_tool(MODELS[model_id]["name"]),
             "--model",
-            MODELS[model_id]["name"],
+            get_model_snapshot(model_name),
             *convert_args,
             str(temp_path),
         ]
