@@ -18,7 +18,7 @@ so use them for experiments only:
 pip install --upgrade-strategy eager -r ../../export-requirements.txt
 pip install "transformers @ git+https://github.com/huggingface/transformers.git@38b3e74123a005abfd071d2709bbbb017a7919e1"
 pip install --no-deps "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@51010c42c76e3a1ffef57cf10df9b135ff8645c5"
-huggingface-cli download ByteDance-Seed/BAGEL-7B-MoT --local-dir BAGEL-7B-MoT
+hf download ByteDance-Seed/BAGEL-7B-MoT --local-dir BAGEL-7B-MoT
 python -m transformers.models.bagel.convert_bagel_weights_to_hf --input_dir BAGEL-7B-MoT --output_dir BAGEL-7B-MoT-hf
 optimum-cli export openvino -m BAGEL-7B-MoT-hf --task image-text-to-text --weight-format int4 --sym --group-size 128 \
     --ratio 1.0 --backup-precision int8_sym --group-size-fallback adjust --model-kwargs '{"num_frames": 3}' BAGEL-7B-MoT-ov-int4

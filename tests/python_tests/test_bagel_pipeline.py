@@ -901,6 +901,40 @@ def test_rejects_invalid_output_sizes(text2image, size):
         text2image.generate(IMAGE_PROMPT, num_inference_steps=NUM_STEPS, **size)
 
 
+def test_cfg_renorm_min_above_one_does_not_amplify_the_guided_velocity(text2image):
+    # optimum-intel clamps the scale with clamp(min=renorm_min, max=1.0): for renorm_min > 1 that is 1, as renorm_min=1
+    kwargs = {"height": IMAGE_SIZE, "width": IMAGE_SIZE, "num_inference_steps": NUM_STEPS, "rng_seed": 5}
+    np.testing.assert_array_equal(
+        text2image.generate(IMAGE_PROMPT, cfg_renorm_min=2.0, **kwargs).data,
+        text2image.generate(IMAGE_PROMPT, cfg_renorm_min=1.0, **kwargs).data,
+    )
+
+
+def test_tiny_timestep_shift_keeps_the_latents_finite(text2image):
+    finite = []
+
+    def callback(step, num_steps, latent):
+        finite.append(bool(np.isfinite(latent.data).all()))
+        return False
+
+    text2image.generate(
+        IMAGE_PROMPT,
+        height=IMAGE_SIZE,
+        width=IMAGE_SIZE,
+        num_inference_steps=NUM_STEPS,
+        timestep_shift=1e-8,
+        callback=callback,
+    )
+    assert finite and all(finite)
+
+
+def test_rejects_taylorseer_config(text2image):
+    with pytest.raises(RuntimeError, match="TaylorSeer"):
+        text2image.generate(
+            IMAGE_PROMPT, num_inference_steps=NUM_STEPS, taylorseer_config=ov_genai.TaylorSeerCacheConfig()
+        )
+
+
 def test_num_images_per_prompt(text2image):
     kwargs = {"height": IMAGE_SIZE, "width": IMAGE_SIZE, "num_inference_steps": NUM_STEPS, "rng_seed": 7}
     both = text2image.generate(IMAGE_PROMPT, num_images_per_prompt=2, **kwargs).data

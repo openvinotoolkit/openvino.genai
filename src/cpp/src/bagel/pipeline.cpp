@@ -225,7 +225,7 @@ void renorm(std::vector<float>& guided, const std::vector<float>& v, size_t dim,
         }
         const float ratio =
             static_cast<float>(std::sqrt(norm_v)) / (static_cast<float>(std::sqrt(norm_guided)) + 1e-8f);
-        const float scale = std::max(std::min(ratio, 1.0f), min_scale);
+        const float scale = std::min(std::max(ratio, min_scale), 1.0f);
         for (size_t k = begin; k < begin + group; ++k) {
             guided[k] *= scale;
         }
@@ -1402,7 +1402,7 @@ private:
         for (size_t i = 0; i < steps; ++i) {
             ts[i] = i + 1 == steps ? 0.0f : static_cast<float>(i * (-1.0 / (steps - 1)) + 1.0);
             const float shift = config.timestep_shift;
-            ts[i] = shift * ts[i] / (1.0f + (shift - 1.0f) * ts[i]);
+            ts[i] = shift * ts[i] / ((1.0f - ts[i]) + shift * ts[i]);
         }
 
         for (size_t i = 0; i + 1 < steps; ++i) {

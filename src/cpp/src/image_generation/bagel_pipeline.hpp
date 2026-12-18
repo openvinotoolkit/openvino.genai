@@ -217,6 +217,7 @@ private:
                             !config.prompt_2 && !config.prompt_3,
                         "BAGEL takes a single prompt, without negative prompts");
         OPENVINO_ASSERT(!config.adapters || !*config.adapters, "LoRA adapters are not supported by BAGEL");
+        OPENVINO_ASSERT(!config.taylorseer_config.has_value(), "TaylorSeer caching is not supported by BAGEL");
         OPENVINO_ASSERT(config.strength == 1.0f, "BAGEL edits from pure noise, strength must be 1.0");
         OPENVINO_ASSERT((config.height == -1 || config.height > 0) && (config.width == -1 || config.width > 0),
                         "height and width must be positive, or -1 for the default size, got ",
