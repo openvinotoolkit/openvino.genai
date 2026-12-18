@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Re-execution of genai-cli inside an ephemeral ``uv`` overlay.
+"""Provide export dependencies with ``uv`` without changing packages installed in the active environment.
 
 Every model is exported with the transformers version it is known to work with. Instead of
 installing that version into the user's environment, genai-cli re-executes itself under::
@@ -10,8 +10,13 @@ installing that version into the user's environment, genai-cli re-executes itsel
 
 uv layers the requested packages in a cached ephemeral environment on top of the active environment,
 so the user's virtual environment is never modified.
+
+Packages an exporter imports at an exact version can instead be provided in-process by ``provide_packages``:
+they are installed without their dependencies into the genai-cli cache and put first on ``sys.path``.
 """
 
+import hashlib
+import importlib
 import json
 import logging
 import os
@@ -23,6 +28,7 @@ import tempfile
 from collections.abc import Iterable
 from importlib import metadata
 from pathlib import Path
+from types import ModuleType
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +94,7 @@ def find_uv() -> str:
     uv = shutil.which("uv")
     if uv is None:
         raise RuntimeError(
-            "genai-cli needs `uv` to provide the transformers version required by the model. "
+            "genai-cli needs `uv` to provide the package versions required by the model. "
             "Install the export dependencies with `pip install openvino-genai[export]`."
         )
     return uv
@@ -142,6 +148,41 @@ def install_to_target(requirements: list[str], target: Path) -> None:
     cmd = [find_uv(), "pip", "install", "--python", sys.executable, "--target", str(target), "--no-deps", *requirements]
     subprocess.run(cmd, check=True)
     marker.touch()
+
+
+def _is_loaded_from(module: ModuleType | None, directory: Path) -> bool:
+    locations = [getattr(module, "__file__", None), *(getattr(module, "__path__", None) or [])]
+    locations = [location for location in locations if location]
+    return bool(locations) and all(Path(location).is_relative_to(directory) for location in locations)
+
+
+def provide_packages(requirements: list[str]) -> None:
+    """Makes exact requirements (``name==version``) importable in the current process.
+
+    Requirements the environment does not satisfy are installed without their dependencies into a cached directory that
+    is put first on ``sys.path``, so it takes precedence over another installed version. Raises RuntimeError when such a
+    package is already imported from another location, since one process cannot use two versions of it.
+    """
+    missing = [requirement for requirement in requirements if not is_satisfied(requirement)]
+    if not missing:
+        return
+    target = cache_dir() / hashlib.sha256("\n".join(missing).encode()).hexdigest()[:16]
+    logger.info(f"Providing {', '.join(missing)} from {target}")
+    install_to_target(missing, target)
+    packages = {path.stem for path in target.iterdir() if path.suffix == ".py" or (path / "__init__.py").is_file()}
+    imported = sorted(
+        {
+            name.partition(".")[0]
+            for name, module in list(sys.modules.items())
+            if name.partition(".")[0] in packages and not _is_loaded_from(module, target)
+        }
+    )
+    if imported:
+        raise RuntimeError(
+            f"Cannot provide {', '.join(missing)}: {', '.join(imported)} is already imported from another installation."
+        )
+    sys.path.insert(0, str(target))
+    importlib.invalidate_caches()
 
 
 def reexec_with(

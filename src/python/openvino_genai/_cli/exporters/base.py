@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from argparse import Namespace
+from collections.abc import Callable
+from pathlib import Path
 
 from openvino_genai._cli.exporters.common import validate_weight_compression_args
 
@@ -12,13 +14,25 @@ class NativeExporter:
     MODEL_TYPE: str
     # Tasks the exporter produces; the first one is used for `--task auto`.
     TASKS: tuple[str, ...]
-    # The transformers version the model is exported with, provided by a uv overlay when not installed.
-    TRANSFORMERS_VERSION: str
+    # The transformers version the model is exported with, provided by a uv overlay when not installed; None when the
+    # export does not use transformers.
+    TRANSFORMERS_VERSION: str | None
     # Whether the modeling code is only available as remote code in the model repository.
     REQUIRES_REMOTE_CODE: bool = False
+    # Whether the exported graphs keep state (ReadValue/Assign). --disable-stateful is accepted only for exporters
+    # whose graphs are stateless, which already meets the request.
+    STATEFUL: bool = True
 
     def __init__(self, args: Namespace):
         self.args = args
+
+    @classmethod
+    def recognizes(cls, find_file: Callable[[str], Path | None]) -> bool:
+        """Whether a checkpoint without config.json holds a model of this exporter. ``find_file(name)`` returns the
+        local path of the checkpoint file ``name``, downloaded from the Hub if needed, or None when the file cannot be
+        obtained (missing from the checkpoint, or the lookup failed). Runs before validate_args and must only read
+        small configuration files."""
+        return False
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
@@ -34,10 +48,10 @@ class NativeExporter:
                 f"`{cls.MODEL_TYPE}` models are implemented by custom code in the model repository. Please read that "
                 "code and pass --trust-remote-code to allow running it."
             )
-        # OpenVINO GenAI pipelines need stateful language models (they always feed beam_idx), and the native exporters
-        # build the graphs themselves, so optimum-intel's model customization options do not apply.
+        # The native exporters build the graphs themselves, so optimum-intel's model customization options do not
+        # apply. Their language models are always stateful: OpenVINO GenAI pipelines feed beam_idx.
         unsupported = {
-            "--disable-stateful": args.disable_stateful,
+            "--disable-stateful": args.disable_stateful and cls.STATEFUL,
             "--model-kwargs": args.model_kwargs is not None,
             "--pad-token-id": args.pad_token_id is not None,
         }

@@ -18,6 +18,7 @@ from genai_cli.utils import (
     SUPPORTED_ARCHITECTURES,
     TASK_PIPELINES,
     TASK_SUBMODELS,
+    VAD_TASK,
     download,
     export,
     generates_text,
@@ -47,7 +48,7 @@ def test_every_native_exporter_is_tested():
     _import_exporter_modules()
     assert set(registered_exporters()) == set(SUPPORTED_ARCHITECTURES)
     for model_type in SUPPORTED_ARCHITECTURES:
-        assert set(get_native_exporter(model_type, None).TASKS) <= set(TASK_PIPELINES)
+        assert set(get_native_exporter(model_type, None).TASKS) <= set(TASK_PIPELINES) | {VAD_TASK}
 
 
 def test_export(exported_model):
