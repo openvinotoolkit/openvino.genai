@@ -788,6 +788,22 @@ TEST_F(CBStepHookRemoveRequestTest, pipeline_failure_removes_request_as_failed) 
     EXPECT_EQ(hook->remove_calls[0].status, GenerationStatus::FAILED);
 }
 
+TEST_F(CBStepHookRemoveRequestTest, pipeline_failure_clears_sampler_when_removal_throws) {
+    PipelineTestInstance pipeline(hook);
+    pipeline.add(0, {1}, make_config(4), payload(1));
+    pipeline.step();
+    ASSERT_NO_THROW(pipeline.sampler().get_logit_processor(0));
+    hook->failing_status = GenerationStatus::FAILED;
+    hook->remove_failures_by_tag[1] = std::make_exception_ptr(std::runtime_error("remove failure 1"));
+    pipeline.fail_next_pull();
+
+    EXPECT_THROW(pipeline.step(), std::runtime_error);
+
+    EXPECT_EQ(hook->remove_count(1), 1);
+    EXPECT_THROW(pipeline.sampler().get_logit_processor(0), ov::Exception);
+    hook->remove_failures_by_tag.clear();
+}
+
 TEST_F(CBStepHookRemoveRequestTest, discarded_request_ends_once) {
     PipelineTestInstance pipeline(hook);
     pipeline.add(0, {1}, make_config(4), payload(1));

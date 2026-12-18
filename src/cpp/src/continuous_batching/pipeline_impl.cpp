@@ -1796,8 +1796,13 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
                 m_seq_group_id_to_cache_eviction_algo_map.erase(sequence->get_id());
             }
         }
+        // Separate stages, so a failed hook teardown still drops the sampler callbacks bound to the ended state.
         try {
             _end_step_state(request, GenerationStatus::FAILED);
+        } catch (...) {
+            released = false;
+        }
+        try {
             m_sampler->clear_request_info(request->get_request_id());
         } catch (...) {
             released = false;
