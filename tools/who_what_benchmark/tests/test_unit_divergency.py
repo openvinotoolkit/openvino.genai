@@ -41,3 +41,44 @@ def test_divergency_does_not_treat_token_id_zero_as_empty():
     _, per_question = _divergency("zero", "zero")
     assert list(per_question["FDT"]) == [1]
     assert list(per_question["SDT"]) == [0]
+
+
+def test_fdt_norm_per_row_uses_that_rows_length_and_keeps_the_aggregate():
+    # Per row the shares are 4/4 and 0/2. The aggregate stays sum(FDT) / sum(reference length) = 4/6.
+    # 2/3 is that aggregate, not the second row.
+    metric, per_question = evaluate_divergency(
+        _WordTokenizer(),
+        pd.DataFrame({"answers": ["Yes Yes Yes Yes", "No No"]}),
+        pd.DataFrame({"answers": ["Yes Yes Yes Yes", "Yes Yes"]}),
+    )
+    assert list(per_question["FDT"]) == [4, 0]
+    assert list(per_question["FDT norm"]) == pytest.approx([1.0, 0.0])
+    assert metric["FDT norm"] == pytest.approx(2 / 3)
+
+
+def test_fdt_norm_empty_reference_does_not_warn():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        both_metric, both_empty = evaluate_divergency(
+            _WordTokenizer(),
+            pd.DataFrame({"answers": [""]}),
+            pd.DataFrame({"answers": [""]}),
+        )
+        gold_metric, gold_empty = evaluate_divergency(
+            _WordTokenizer(),
+            pd.DataFrame({"answers": [""]}),
+            pd.DataFrame({"answers": ["Yes"]}),
+        )
+        mixed_metric, _ = evaluate_divergency(
+            _WordTokenizer(),
+            pd.DataFrame({"answers": ["", "Yes"]}),
+            pd.DataFrame({"answers": ["", "Yes"]}),
+        )
+    assert list(both_empty["FDT norm"]) == pytest.approx([1.0])
+    assert both_metric["FDT norm"] == pytest.approx(1.0)
+    assert list(gold_empty["FDT norm"]) == pytest.approx([0.0])
+    assert gold_metric["FDT norm"] == pytest.approx(0.0)
+    # An empty pair does not change a real full match: sum(FDT) / sum(reference length) = 1/1.
+    assert mixed_metric["FDT norm"] == pytest.approx(1.0)

@@ -89,6 +89,8 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
     sdt_list = []  # each value = number of tokens to correct in the prediction.
     sdtn_list = []  # each value = share of tokens to correct in the prediction
     fdt_max = []  # each value = total number of tokens in the reference
+    fdt_norms = []
+    empty_ref_has_prediction = False
     for a_answer, b_answer in zip(answers_gold, answers_prediction):
         # in chat mode - gold, prediction are list of answers
         # let's check only last answer
@@ -116,16 +118,21 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
             fdt_list.append(0)
             sdtn_list.append(0)
             fdt_max.append(0)
+            # Nothing diverged. A zero reference length cannot be the denominator.
+            fdt_norms.append(1.0)
         elif a_indexes and not b_indexes:
             sdt_list.append(len(a_indexes))
             fdt_list.append(0)
             sdtn_list.append(1)
             fdt_max.append(len(a_indexes))
+            fdt_norms.append(0.0)
         elif not a_indexes and b_indexes:
             sdt_list.append(len(b_indexes))
             fdt_list.append(0)
             sdtn_list.append(1)
             fdt_max.append(0)
+            fdt_norms.append(0.0)
+            empty_ref_has_prediction = True
         else:
             fdt_max.append(len(a_indexes))
 
@@ -136,6 +143,7 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
             if a == 0 and b == 0:
                 fdt = blocks[0].size
             fdt_list.append(fdt)
+            fdt_norms.append(fdt / len(a_indexes))
 
             num_matched = sum(block.size for block in blocks)
             sdt = len(b_indexes) - num_matched
@@ -153,19 +161,32 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
                     matched = b_indexes[b : b + size + 1]
                     print(matched)
                     print(tokenizer.decode(matched))
-    fdt_max = np.average(fdt_max)
     metric_per_question = {
         "FDT": fdt_list,
         "SDT": sdt_list,
-        "FDT norm": np.array(fdt_list) / fdt_max,
+        "FDT norm": np.array(fdt_norms),
         "SDT norm": sdtn_list,
     }
 
     fdt_avg = np.average(fdt_list)
+    # Published aggregate is sum(FDT) / sum(reference length), which is what
+    # mean(FDT) / mean(length) has been since the metric was added. Rows with an
+    # empty reference stay out of both sums so a 0 length cannot divide.
+    measured = [(fdt, ref_len) for fdt, ref_len in zip(fdt_list, fdt_max) if ref_len]
+    if measured:
+        fdt_norm_total = sum(fdt for fdt, _ in measured) / sum(ref_len for _, ref_len in measured)
+    elif empty_ref_has_prediction:
+        # Every reference is empty, and at least one prediction is not.
+        fdt_norm_total = 0.0
+    elif fdt_list:
+        # Every pair is empty on both sides.
+        fdt_norm_total = 1.0
+    else:
+        fdt_norm_total = np.nan
     metric_dict = {
         "FDT": fdt_avg,
         "SDT": np.average(sdt_list),
-        "FDT norm": fdt_avg / fdt_max,
+        "FDT norm": fdt_norm_total,
         "SDT norm": np.average(sdtn_list),
     }
 
