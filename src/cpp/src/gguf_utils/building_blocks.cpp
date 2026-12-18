@@ -432,11 +432,13 @@ multi_head_attention(
         auto unsqueeze_axes2 = std::make_shared<v0::Constant>(element::i64, Shape{}, 2);
         auto v_unsq = std::make_shared<v0::Unsqueeze>(v_combined, unsqueeze_axes2);
 
+        // The sequence dim must be 1 so BIDIRECTIONAL broadcast keeps the input's length;
+        // 0 infers a zero-length output and breaks plugins that re-check the shapes (CPU at f16 on ARM).
         auto broadcast_shape1 = std::make_shared<ov::opset13::Concat>(OutputVector{
             batch_dim,
             std::make_shared<v0::Constant>(element::i64, Shape{1}, num_heads_kv),
             std::make_shared<v0::Constant>(element::i64, Shape{1}, kv_per_head),
-            std::make_shared<v0::Constant>(element::i64, Shape{1}, 0),
+            std::make_shared<v0::Constant>(element::i64, Shape{1}, 1),
             std::make_shared<v0::Constant>(element::i64, Shape{1}, head_dim)
         }, 0);
 
@@ -451,7 +453,7 @@ multi_head_attention(
             batch_dim,
             std::make_shared<v0::Constant>(element::i64, Shape{1}, num_heads_kv),
             std::make_shared<v0::Constant>(element::i64, Shape{1}, kv_per_head),
-            std::make_shared<v0::Constant>(element::i64, Shape{1}, 0),
+            std::make_shared<v0::Constant>(element::i64, Shape{1}, 1),
             std::make_shared<v0::Constant>(element::i64, Shape{1}, head_dim)
         }, 0);
         v_reshaped = std::make_shared<v1::Reshape>(

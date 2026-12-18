@@ -390,6 +390,29 @@ def test_gguf_kquant_invalid_last_dim_is_rejected(tmp_path, tensor_type, last_di
         ov_genai.LLMPipeline(str(gguf_path), "CPU", GGUF_READER=gguf_reader)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CVS-174065")
+def test_gguf_legacy_gqa_broadcast_keeps_sequence_length(tmp_path):
+    # The legacy reader expands KV heads for grouped-query attention with a BIDIRECTIONAL
+    # Broadcast. A 0 in the target's sequence dim made shape inference report a zero-length
+    # output; plugins that re-check shapes then failed (CPU at f16 on ARM: "Eltwise shape
+    # infer input shapes dim index: 3 mismatch"). Checking the saved IR catches it on any host.
+    source = Path(download_gguf_model("prithivMLmods/SmolLM2-135M-GGUF", "SmolLM2-135M.F16.gguf"))
+    gguf_path = tmp_path / source.name
+    gguf_path.symlink_to(source)
+    ov_genai.LLMPipeline(str(gguf_path), "CPU", GGUF_READER="LEGACY", enable_save_ov_model=True)
+
+    model = ov.Core().read_model(tmp_path / "openvino_model.xml")
+    gqa_broadcasts = [
+        op
+        for op in model.get_ordered_ops()
+        if op.get_type_name() == "Broadcast" and op.get_output_partial_shape(0).rank.get_length() == 5
+    ]
+    assert gqa_broadcasts, "SmolLM2-135M uses GQA, so the legacy reader should emit KV-head broadcasts"
+    for op in gqa_broadcasts:
+        shape = op.get_output_partial_shape(0)
+        assert not (shape[3].is_static and shape[3].get_length() == 0), f"{op.get_friendly_name()}: {shape}"
+
+
 @pytest.mark.parametrize("reader", [None, "LEGACY", "FRONTEND"])
 @pytest.mark.parametrize("with_tokenizer", [False, True])
 def test_gguf_default_reader_failure_hint(tmp_path, reader, with_tokenizer):
