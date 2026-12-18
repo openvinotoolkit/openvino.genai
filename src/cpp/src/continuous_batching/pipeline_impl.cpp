@@ -1,6 +1,9 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#ifdef __linux__
+#    include <malloc.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <optional>
@@ -955,6 +958,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         }
         sequence_group->deliver_notification(std::move(notification));
     }
+    // Drop this step's references so finished requests are destroyed before the idle trim.
+    deferred_notifications.clear();
+    sampled_sequence_groups.clear();
+    echo_sequence_groups.clear();
 
     {
         static ManualTimer clean_up_requests_timer("free non running requests");
@@ -1387,6 +1394,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_requests() {
+    bool freed_any = false;
     std::vector<SequenceGroup::Ptr>::iterator requests_iterator = m_requests.begin();
     while (requests_iterator != m_requests.end()) {
         const auto& request = *requests_iterator;
@@ -1411,10 +1419,23 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
             }
             m_sampler->clear_request_info(request->get_request_id());
             requests_iterator = m_requests.erase(requests_iterator);
+            freed_any = true;
         } else {
             requests_iterator++;
         }
     }
+    if (freed_any && m_requests.empty()) {
+        _release_idle_memory();
+    }
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_idle_memory() {
+#ifdef __GLIBC__
+    // A request leaves many per-token allocations (embeddings, position ids, hidden states) in the arenas of the
+    // threads that served it. glibc keeps those pages, so a long-running server grows by GBs. Give them back once
+    // the pipeline is idle, where the cost of trimming does not delay a step.
+    malloc_trim(0);
+#endif
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_commit_perf_metrics(const SequenceGroup::Ptr& request) {
