@@ -1354,6 +1354,15 @@ def keep_last_context_tokens(tokenizer, text: str, max_tokens: int) -> str:
             {},
             id="oversized_initial_prompt_and_hotwords",
         ),
+        # hotwords alone exceed the limit, so initial_prompt is dropped and hotwords are shortened
+        pytest.param(
+            {
+                "initial_prompt": FILLER_CONTEXT.strip(),
+                "hotwords": FILLER_CONTEXT * 20 + STEERING_CONTEXT,
+            },
+            {"max_new_tokens": 30},
+            id="oversized_hotwords",
+        ),
     ],
 )
 def test_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type, oversized_context, generate_kwargs):
@@ -1362,13 +1371,15 @@ def test_initial_prompt_hotwords(model_descr, sample_from_dataset, pipeline_type
     if oversized_context:
         tokenizer = hf_pipe.tokenizer
         budget = hf_pipe.model.config.max_target_positions // 2 - 1
-        shortened_context = dict(oversized_context)
-        if "hotwords" in oversized_context:
-            # hotwords fit in the budget and are kept, initial_prompt gets the rest
-            budget -= len(tokenizer.encode(" " + oversized_context["hotwords"], add_special_tokens=False))
-        shortened_context["initial_prompt"] = keep_last_context_tokens(
-            tokenizer, oversized_context["initial_prompt"], budget
-        )
+        shortened_context = {}
+        # hotwords come last in the context, so they are kept first and initial_prompt gets the rest
+        for name in ("hotwords", "initial_prompt"):
+            if name not in oversized_context or budget == 0:
+                continue
+            text = oversized_context[name]
+            size = len(tokenizer.encode(" " + text, add_special_tokens=False))
+            shortened_context[name] = text if size <= budget else keep_last_context_tokens(tokenizer, text, budget)
+            budget -= min(size, budget)
 
         result = genai_pipe.generate(sample_from_dataset, **oversized_context, **generate_kwargs)
         reference = genai_pipe.generate(sample_from_dataset, **shortened_context, **generate_kwargs)
