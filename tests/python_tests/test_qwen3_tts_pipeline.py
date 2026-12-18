@@ -171,7 +171,12 @@ def optimum_qwen3_tts_base_model(tiny_qwen3_tts_base_ov_path: Path):
 
 @pytest.fixture
 def genai_qwen3_tts_base_pipe(tiny_qwen3_tts_base_ov_path: Path):
-    return ov_genai.Text2SpeechPipeline(str(tiny_qwen3_tts_base_ov_path), "CPU")
+    # Match Optimum's stateful SDPA path for waveform-parity tests.
+    return ov_genai.Text2SpeechPipeline(
+        str(tiny_qwen3_tts_base_ov_path),
+        "CPU",
+        ATTENTION_BACKEND="SDPA",
+    )
 
 
 @pytest.fixture(scope="module")
@@ -192,7 +197,11 @@ def optimum_qwen3_tts_customvoice_model(tiny_qwen3_tts_customvoice_ov_path: Path
 
 @pytest.fixture
 def genai_qwen3_tts_customvoice_pipe(tiny_qwen3_tts_customvoice_ov_path: Path):
-    return ov_genai.Text2SpeechPipeline(str(tiny_qwen3_tts_customvoice_ov_path), "CPU")
+    return ov_genai.Text2SpeechPipeline(
+        str(tiny_qwen3_tts_customvoice_ov_path),
+        "CPU",
+        ATTENTION_BACKEND="SDPA",
+    )
 
 
 @pytest.fixture(scope="module")
@@ -213,7 +222,11 @@ def optimum_qwen3_tts_voicedesign_model(tiny_qwen3_tts_voicedesign_ov_path: Path
 
 @pytest.fixture
 def genai_qwen3_tts_voicedesign_pipe(tiny_qwen3_tts_voicedesign_ov_path: Path):
-    return ov_genai.Text2SpeechPipeline(str(tiny_qwen3_tts_voicedesign_ov_path), "CPU")
+    return ov_genai.Text2SpeechPipeline(
+        str(tiny_qwen3_tts_voicedesign_ov_path),
+        "CPU",
+        ATTENTION_BACKEND="SDPA",
+    )
 
 
 def _run_optimum_base_generate(
@@ -696,6 +709,131 @@ def test_qwen3_tts_voicedesign_optimum_vs_genai_without_language(
         f"VoiceDesign sample rate mismatch without language: optimum={optimum_sr}, genai={result.output_sample_rate}"
     )
     _assert_waveform_equal(optimum_speech, genai_speech, "voicedesign parity without language")
+
+
+@pytest.mark.speech_generation
+@pytest.mark.parametrize(
+    "model_fixture,variant,do_sample",
+    [
+        pytest.param("tiny_qwen3_tts_base_ov_path", "base-xvector", False, id="base-xvector"),
+        pytest.param("tiny_qwen3_tts_base_ov_path", "base-icl", False, id="base-icl"),
+        pytest.param("tiny_qwen3_tts_customvoice_ov_path", "customvoice", False, id="customvoice"),
+        pytest.param("tiny_qwen3_tts_customvoice_ov_path", "customvoice", True, id="customvoice-sampled"),
+        pytest.param("tiny_qwen3_tts_voicedesign_ov_path", "voice-design", False, id="voice-design"),
+    ],
+)
+def test_qwen3_tts_sync_pa_batch_variants_and_metrics(
+    request: pytest.FixtureRequest,
+    model_fixture: str,
+    variant: str,
+    do_sample: bool,
+):
+    language = "English"
+    model_path = request.getfixturevalue(model_fixture)
+    prompt = LANGUAGE_TEST_TEXTS[language]["prompt"]
+    prompts = [prompt, prompt + " Again."]
+    properties = {
+        "language": language,
+        "do_sample": do_sample,
+        "subtalker_dosample": do_sample,
+        "rng_seed": 42,
+        "min_new_tokens": 8,
+        "max_new_tokens": 8,
+        "non_streaming_mode": True,
+    }
+    if variant.startswith("base-"):
+        properties["ref_audio"] = ov.Tensor(_make_ref_audio())
+    if variant == "base-icl":
+        properties["ref_text"] = LANGUAGE_TEST_TEXTS[language]["reference_text"]
+    elif variant == "customvoice":
+        properties["speaker"] = LANGUAGE_TEST_TEXTS[language]["customvoice_speaker"]
+    elif variant == "voice-design":
+        properties["instruct"] = LANGUAGE_TEST_TEXTS[language]["instruct"]
+
+    pipe = ov_genai.Text2SpeechPipeline(
+        str(model_path),
+        "CPU",
+        ATTENTION_BACKEND="PA",
+        KV_CACHE_PRECISION="f32",
+    )
+    result = pipe.generate(prompts, **properties)
+
+    assert len(result.speeches) == len(prompts)
+    assert result.output_sample_rate == SAMPLE_RATE
+    assert result.perf_metrics.get_tokenization_duration().mean > 0
+    if variant.startswith("base-"):
+        assert result.speaker_embedding
+    if variant == "base-icl":
+        assert result.ref_codec_ids
+    for prompt, speech in zip(prompts, result.speeches):
+        waveform = np.asarray(speech.data, dtype=np.float32).reshape(-1)
+        assert waveform.size > 0
+        assert np.isfinite(waveform).all()
+        serial_result = pipe.generate(prompt, **properties)
+        serial_waveform = np.asarray(serial_result.speeches[0].data, dtype=np.float32).reshape(-1)
+        _assert_waveform_equal(waveform, serial_waveform, f"{variant} batched versus serial: {prompt}")
+
+
+@pytest.mark.speech_generation
+def test_qwen3_tts_sync_pa_matches_sdpa(tiny_qwen3_tts_customvoice_ov_path: Path):
+    language = "English"
+    prompt = LANGUAGE_TEST_TEXTS[language]["prompt"]
+    prompts = [prompt, prompt + " Again."]
+    properties = {
+        "language": language,
+        "speaker": LANGUAGE_TEST_TEXTS[language]["customvoice_speaker"],
+        "do_sample": False,
+        "subtalker_dosample": False,
+        "min_new_tokens": 8,
+        "max_new_tokens": 8,
+        "non_streaming_mode": True,
+    }
+    outputs = {}
+    for backend in ("SDPA", "PA"):
+        pipe = ov_genai.Text2SpeechPipeline(
+            str(tiny_qwen3_tts_customvoice_ov_path),
+            "CPU",
+            ATTENTION_BACKEND=backend,
+            KV_CACHE_PRECISION="f32",
+        )
+        result = pipe.generate(prompts, **properties)
+        assert result.output_sample_rate == SAMPLE_RATE, backend
+        assert len(result.speeches) == len(prompts), backend
+        outputs[backend] = [np.array(speech.data, dtype=np.float32).reshape(-1) for speech in result.speeches]
+
+    for index, (sdpa_waveform, pa_waveform) in enumerate(zip(outputs["SDPA"], outputs["PA"])):
+        assert sdpa_waveform.size > 0
+        _assert_waveform_equal(sdpa_waveform, pa_waveform, f"SDPA versus PA for prompt {index}")
+
+
+@pytest.mark.speech_generation
+def test_qwen3_tts_sync_cb_recovers_after_partial_request_submission(
+    tiny_qwen3_tts_base_ov_path: Path,
+):
+    language = "English"
+    prompt = LANGUAGE_TEST_TEXTS[language]["prompt"]
+    properties = {
+        "language": language,
+        "ref_audio": ov.Tensor(_make_ref_audio()),
+        "ref_text": LANGUAGE_TEST_TEXTS[language]["reference_text"],
+        "do_sample": False,
+        "subtalker_dosample": False,
+        "max_new_tokens": 8,
+        "non_streaming_mode": True,
+    }
+    pipe = ov_genai.Text2SpeechPipeline(
+        str(tiny_qwen3_tts_base_ov_path),
+        "CPU",
+        ATTENTION_BACKEND="PA",
+    )
+
+    with pytest.raises(RuntimeError, match="target text tokenized too short"):
+        pipe.generate([prompt, ""], **properties)
+
+    result = pipe.generate(prompt, **properties)
+    assert len(result.speeches) == 1
+    assert result.speeches[0].get_size() > 0
+    assert np.isfinite(np.asarray(result.speeches[0].data)).all()
 
 
 @pytest.mark.speech_generation
