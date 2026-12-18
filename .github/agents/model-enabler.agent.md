@@ -13,6 +13,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 | model-checker           | skill | `.github/skills/model-checker/SKILL.md`           |
 | model-analysis          | agent | `.github/agents/model-analysis.agent.md`          |
 | vlm-model-enabler       | skill | `.github/skills/vlm-model-enabler/SKILL.md`       |
+| image-generation-model-enabler | skill | `.github/skills/image-generation-model-enabler/SKILL.md` |
 | update-genai-cli        | skill | `.github/skills/update-genai-cli/SKILL.md`        |
 | tiny-model-builder      | skill | `.github/skills/tiny-model-builder/SKILL.md`      |
 | update-docs             | skill | `.github/skills/update-docs/SKILL.md`             |
@@ -24,7 +25,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 Expect the user to provide:
 
 - **model_id**: HuggingFace model identifier (e.g. `google/gemma-3-4b-it`), or path to local directory with exported OpenVINO IR model (tiny-random or real weights).
-- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`)
+- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`). For diffusion models: `image-generation` to enable every supported mode, or `text-to-image` / `image-to-image` to enable only that mode
 
 If either is missing, ask for them before proceeding.
 
@@ -46,6 +47,8 @@ Ensure the Python virtual environment is activated before running any commands.
 
 Read and follow the **model-checker** skill.
 
+For `image-generation`, first select the modes with Step 1.1 of the **image-generation-model-enabler** skill, then run model-checker once per mode with `--task text-to-image` and/or `--task image-to-image`; every selected mode must pass. Use `--work-dir .model_enabler/<model_type>/model_checker/<mode>` for each run, because model-checker overwrites the IR, WWB data and logs in its work directory. For `text-to-image` or `image-to-image`, run model-checker only for that task.
+
 Read **model-checker** step results. Depending on the results:
 
 - If all steps passed, proceed to Step 4.
@@ -66,6 +69,7 @@ Select the enablement skill based on the task:
 - **Export by genai-cli** (optimum-intel cannot export the model, the model type already has a native genai-cli exporter, or the user asked for a native export) → Read and follow the **update-genai-cli** skill first. It produces the OpenVINO IRs the pipeline consumes. Then continue with the pipeline enablement below if the pipeline also needs changes.
 - **No tiny-random model exists** for the tests → Read and follow the **tiny-model-builder** skill. Do not upload the model.
 - **`image-text-to-text`** → Read and follow the **vlm-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2.
+- **`image-generation`**, **`text-to-image`**, **`image-to-image`** → Read and follow the **image-generation-model-enabler** skill. Pass the `model_id` and `task` as input. For `image-generation` the skill enables every mode the model supports; for `text-to-image` or `image-to-image` it enables only that mode. The skill will read the analysis report from Step 2.
 - Other tasks → Proceed with implementation based on the failure analysis and the analysis report from Step 2.
 
 Before modifying shared model code, check backward compatibility:
@@ -73,7 +77,7 @@ Before modifying shared model code, check backward compatibility:
 - Infer affected existing models from the code: shared implementations, enum mappings, preprocessors, loaders, benchmark paths, tests, and docs tables.
 - Preserve existing behavior. Prefer branching on explicit code-visible capabilities or model contracts instead of broad model-family checks.
 
-After enablement, revalidate with **model-checker** and `--skip-export`, using the same Hugging Face model ID or local OpenVINO IR directory as in the initial validation and the work directory `.model_enabler/<model_type>/model_checker`. For a Hub model ID with `--skip-export`, model-checker reads the IR from `<work-dir>/model_ir`; a local directory is used as the IR itself. So:
+After enablement, revalidate with **model-checker** and `--skip-export`, using the same Hugging Face model ID or local OpenVINO IR directory as in the initial validation and the work directory `.model_enabler/<model_type>/model_checker` (for image generation modes, the task and `.model_enabler/<model_type>/model_checker/<mode>` of each mode). For a Hub model ID with `--skip-export`, model-checker reads the IR from `<work-dir>/model_ir`; a local directory is used as the IR itself. So:
 
 - For a native genai-cli export of a Hub model, export with `--weight-format fp32` to `<work-dir>/model_ir` first.
 - For a local checkpoint, follow the "model-checker on a native export" section of **update-genai-cli**: the ground truth has to be created from the checkpoint with HF, because model-checker treats an existing directory as the IR.
@@ -93,6 +97,7 @@ Report a structured summary:
 - **Analysis Report**: `.model_analysis/<model_type>_analysis.md` (path, key findings)
 - **Performance** (if passed):
   - 1st token latency, 2nd token latency, throughput
+  - For diffusion tasks: image generation time and per-step denoising time for every enabled mode instead of token latencies
   - Optimum similarity / GenAI similarity
 - **Tools Failure Analysis** (if wwb-fail-analyzer or llm-bench-fail-analyzer was run):
   - **Root Cause**: Brief description of what failed and why
