@@ -19,6 +19,7 @@ protected:
     std::shared_ptr<std::map<int64_t, size_t>> m_unique_generated_token_ids = std::shared_ptr<std::map<int64_t, size_t>>(new std::map<int64_t, size_t>);
     std::shared_ptr<std::set<int64_t>> m_unique_prompt_token_ids = std::shared_ptr<std::set<int64_t>>(new std::set<int64_t>);
     size_t m_generated_tokens = 0;
+    std::shared_ptr<LogitTransformers::NoRepeatNgramTransform> m_no_repeat_ngram_transform;
 
     // speculative decoding parameters
     float m_assistant_confidence_threshold = 0.f;
@@ -78,6 +79,14 @@ public:
                 auto transformer = std::make_shared<LogitTransformers::FrequencyPenaltyTransform>(sampling_params.frequency_penalty);
                 transformer->set_unique_generated_token_ids(m_unique_generated_token_ids);
                 m_logit_transformers.push_back(transformer);
+            }
+            // 0 disables the n-gram ban, as in Hugging Face
+            if (sampling_params.no_repeat_ngram_size > 0 &&
+                sampling_params.no_repeat_ngram_size != std::numeric_limits<size_t>::max()) {
+                m_no_repeat_ngram_transform =
+                    std::make_shared<LogitTransformers::NoRepeatNgramTransform>(sampling_params.no_repeat_ngram_size,
+                                                                                input_ids);
+                m_logit_transformers.push_back(m_no_repeat_ngram_transform);
             }
 
             if (sampling_params.is_multinomial()) {
@@ -142,6 +151,14 @@ public:
 
     void update_generated_len(size_t updated_len) {
         m_generated_tokens = updated_len;
+    }
+
+    // Sets the sequence sampled next: its first generated_len generated tokens precede the logits passed to apply().
+    void update_generated_ids(const LogitTransformers::TokenIds& generated_ids, size_t generated_len) {
+        update_generated_len(generated_len);
+        if (m_no_repeat_ngram_transform) {
+            m_no_repeat_ngram_transform->set_generated_ids(generated_ids, generated_len);
+        }
     }
 
     size_t get_generated_len() {
