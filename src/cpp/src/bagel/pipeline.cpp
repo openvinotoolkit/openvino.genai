@@ -428,22 +428,36 @@ void validate(const BagelConfig& c) {
     }
 }
 
+// A dimension is read as an integer before any conversion, so that a negative value cannot wrap around to a huge size_t
+size_t dimension(const nlohmann::json& object, const char* key) {
+    constexpr uint64_t MAX_DIMENSION = uint64_t{1} << 20;
+    const auto& value = object.at(key);
+    OPENVINO_ASSERT(value.is_number_unsigned() && value.get<uint64_t>() <= MAX_DIMENSION,
+                    "BAGEL config: ",
+                    key,
+                    " must be an integer between 0 and ",
+                    MAX_DIMENSION,
+                    ", got ",
+                    value.dump());
+    return static_cast<size_t>(value.get<uint64_t>());
+}
+
 // bagel_ov_config.json of the original IR set, or the Hugging Face config.json of an optimum-intel export
 BagelConfig read_bagel_config(const std::filesystem::path& models_dir) {
     BagelConfig c;
     if (std::filesystem::exists(models_dir / "bagel_ov_config.json")) {
         const auto cfg = read_json(models_dir / "bagel_ov_config.json");
         const auto& ids = cfg.at("new_token_ids");
-        c = {cfg.at("hidden_size").get<size_t>(),
-             cfg.at("num_layers").get<size_t>(),
-             cfg.at("num_kv_heads").get<size_t>(),
-             cfg.at("head_dim").get<size_t>(),
-             cfg.at("latent_channel").get<size_t>(),
-             cfg.at("latent_patch_size").get<size_t>(),
-             cfg.at("latent_downsample").get<size_t>(),
-             cfg.at("vit_patch_size").get<size_t>(),
-             cfg.at("vit_max_num_patch_per_side").get<size_t>(),
-             cfg.at("max_latent_size").get<size_t>(),
+        c = {dimension(cfg, "hidden_size"),
+             dimension(cfg, "num_layers"),
+             dimension(cfg, "num_kv_heads"),
+             dimension(cfg, "head_dim"),
+             dimension(cfg, "latent_channel"),
+             dimension(cfg, "latent_patch_size"),
+             dimension(cfg, "latent_downsample"),
+             dimension(cfg, "vit_patch_size"),
+             dimension(cfg, "vit_max_num_patch_per_side"),
+             dimension(cfg, "max_latent_size"),
              ids.at("bos_token_id").get<int64_t>(),
              ids.at("eos_token_id").get<int64_t>(),
              ids.at("start_of_image").get<int64_t>(),
@@ -460,12 +474,12 @@ BagelConfig read_bagel_config(const std::filesystem::path& models_dir) {
     const auto& text = cfg.at("text_config");
     const auto& vision = cfg.at("vision_config");
     const auto& vae = cfg.at("vae_config");
-    const auto hidden = text.at("hidden_size").get<size_t>();
+    const auto hidden = dimension(text, "hidden_size");
     const bool has_head_dim = text.contains("head_dim") && !text.at("head_dim").is_null();
-    const auto num_heads = has_head_dim ? size_t{1} : text.at("num_attention_heads").get<size_t>();
+    const auto num_heads = has_head_dim ? size_t{1} : dimension(text, "num_attention_heads");
     OPENVINO_ASSERT(num_heads > 0, "text_config.num_attention_heads must be positive");
-    const auto head_dim = has_head_dim ? text.at("head_dim").get<size_t>() : hidden / num_heads;
-    const auto latent_patch = cfg.at("latent_patch_size").get<size_t>();
+    const auto head_dim = has_head_dim ? dimension(text, "head_dim") : hidden / num_heads;
+    const auto latent_patch = dimension(cfg, "latent_patch_size");
     const auto num_resolutions = vae.at("channel_multiplier").size();
     OPENVINO_ASSERT(num_resolutions > 0 && num_resolutions < 16,
                     "vae_config.channel_multiplier must have 1..15 entries, got ",
@@ -474,15 +488,15 @@ BagelConfig read_bagel_config(const std::filesystem::path& models_dir) {
     // <|im_start|> / <|im_end|> wrap every prompt; the converted checkpoint stores them as bos / eos
     const auto generation = read_json(models_dir / "generation_config.json");
     c = {hidden,
-         text.at("num_hidden_layers").get<size_t>(),
-         text.at("num_key_value_heads").get<size_t>(),
+         dimension(text, "num_hidden_layers"),
+         dimension(text, "num_key_value_heads"),
          head_dim,
-         vae.at("latent_channels").get<size_t>(),
+         dimension(vae, "latent_channels"),
          latent_patch,
          vae_downsample * latent_patch,
-         vision.at("patch_size").get<size_t>(),
-         vision.at("max_num_patches_per_side").get<size_t>(),
-         cfg.at("max_latent_size").get<size_t>(),
+         dimension(vision, "patch_size"),
+         dimension(vision, "max_num_patches_per_side"),
+         dimension(cfg, "max_latent_size"),
          generation.at("bos_token_id").get<int64_t>(),
          generation.at("eos_token_id").get<int64_t>(),
          cfg.at("start_of_image_token_id").get<int64_t>(),

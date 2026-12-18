@@ -907,6 +907,18 @@ def test_empty_image_processor_entry_selects_the_defaults(bagel_ov_path, tmp_pat
         )
 
 
+@pytest.mark.parametrize("value", [-1, 1.5, "2", 2**62])
+def test_rejects_invalid_model_dimensions(bagel_ov_path, tmp_path, value):
+    # a negative size would wrap around to a huge size_t and pass the positivity checks
+    model_dir = shutil.copytree(bagel_ov_path, tmp_path / "model")
+    config_path = model_dir / "config.json"
+    config = json.loads(config_path.read_text())
+    config["text_config"]["num_hidden_layers"] = value
+    config_path.write_text(json.dumps(config))
+    with pytest.raises(RuntimeError, match="num_hidden_layers must be an integer"):
+        ov_genai.Text2ImagePipeline(model_dir, "CPU", **F32)
+
+
 def test_text_to_image_does_not_need_the_image_encoders(bagel_ov_path, tmp_path):
     model_dir = shutil.copytree(bagel_ov_path, tmp_path / "model")
     for pattern in ("*vision_embeddings*", "*vae_encoder*"):

@@ -81,6 +81,10 @@ Editing an 800x1024 image failed on NPU with `ZE_RESULT_ERROR_UNKNOWN` (`zeComma
 an NPU 5010 host, after the compilation of the larger variant. Edits of 512x512 and 512x640 images and 3-frame
 generation at 512x512 are validated, so resize larger inputs before editing them on NPU.
 
+BAGEL on NPU needs an OpenVINO build whose NPU plugin supports `NPUW_BAGEL`, which is in
+[openvinotoolkit/openvino#39661](https://github.com/openvinotoolkit/openvino/pull/39661) and not in an OpenVINO
+release yet, and OpenVINO GenAI libraries built against that same OpenVINO. A plugin without `NPUW_BAGEL` is rejected with an error.
+
 On NPU the language, vision and VAE models run through NPUW (`NPUW_BAGEL`), which compiles a static variant of a model
 the first time an input size is used, so the first run is slower than the next ones. `vqa` runs on NPU with a static
 prompt of 4096 tokens, as BAGEL encodes images at their native resolution (about 3600 tokens for a 640x480 image).
