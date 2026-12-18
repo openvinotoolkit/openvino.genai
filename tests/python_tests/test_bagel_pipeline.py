@@ -867,6 +867,23 @@ def test_rejects_invalid_vae_sizes(image2image, image):
         image2image.generate(EDIT_PROMPT, tensor, vae_max_size=100000)
 
 
+@pytest.mark.parametrize("option", ["vae_min_size", "vae_max_size"])
+def test_rejects_vae_sizes_that_overflow_32_bits(image2image, image, option):
+    # 4294967808 = 2**32 + 512 would wrap to 512 and pass the size checks
+    with pytest.raises(RuntimeError, match="must fit in a 32-bit integer"):
+        image2image.generate(EDIT_PROMPT, ov.Tensor(image[None]), **{option: 4294967808})
+
+
+def test_rejects_set_scheduler(text2image, image2image, tmp_path):
+    # BAGEL builds its own timestep schedule, so a scheduler would be accepted and silently ignored
+    config = tmp_path / "scheduler_config.json"
+    config.write_text(json.dumps({"_class_name": "PNDMScheduler", "num_train_timesteps": 1000, "skip_prk_steps": True}))
+    scheduler = ov_genai.Scheduler.from_config(str(config), ov_genai.Scheduler.Type.PNDM)
+    for pipeline in (text2image, image2image):
+        with pytest.raises(RuntimeError, match="set_scheduler"):
+            pipeline.set_scheduler(scheduler)
+
+
 def test_num_images_per_prompt(text2image):
     kwargs = {"height": IMAGE_SIZE, "width": IMAGE_SIZE, "num_inference_steps": NUM_STEPS, "rng_seed": 7}
     both = text2image.generate(IMAGE_PROMPT, num_images_per_prompt=2, **kwargs).data

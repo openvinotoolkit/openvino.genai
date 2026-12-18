@@ -600,7 +600,8 @@ public:
           m_soi(other.m_soi),
           m_eoi(other.m_eoi),
           m_split_compile_time(other.m_split_compile_time),
-          m_user_kv_buckets(other.m_user_kv_buckets) {
+          m_user_kv_buckets(other.m_user_kv_buckets),
+          m_kv_state(other.m_kv_state) {
         for (const auto& [file, request] : other.m_frames_models) {
             m_frames_models.emplace(file,
                                     request ? std::optional<ov::InferRequest>(new_request(*request)) : std::nullopt);
@@ -611,23 +612,28 @@ public:
         return m_tokenizer.encode(text).input_ids.get_size() + 2;
     }
 
-    // Sets a tight 2-bucket KV schedule ("256,<aligned max_kv>") for this generate() call unless the caller
-    // explicitly configured NPUW_BAGEL_KV_BUCKETS, avoiding both intermediate-bucket recompiles and over-padding
+    // Sets a tight 2-bucket KV schedule ("256,<aligned max_kv>") unless the caller explicitly configured
+    // NPUW_BAGEL_KV_BUCKETS, avoiding both intermediate-bucket recompiles and over-padding. Pipelines cloned from this
+    // one share the compiled model, so the schedule only grows: a smaller call never takes away the sizes another
+    // generation is running with.
     void set_auto_kv_buckets(size_t max_kv) {
         if (!m_npu || m_user_kv_buckets) {
             return;
         }
-        constexpr size_t kSmall = 256;
-        constexpr size_t kAlign = 256;
-        const size_t top = ((std::max(max_kv, kSmall) + kAlign - 1) / kAlign) * kAlign;
-        const std::string buckets =
-            top <= kSmall ? std::to_string(kSmall) : std::to_string(kSmall) + "," + std::to_string(top);
-        try {
-            m_lm.get_compiled_model().set_property({{"NPUW_BAGEL_KV_BUCKETS", buckets}});
-            m_npu_variants.set_kv_buckets(buckets);
-        } catch (const ov::Exception&) {
-            // Older NPU plugin builds that don't accept runtime NPUW_BAGEL_KV_BUCKETS updates keep their defaults
+        const size_t top = bagel::npu::aligned_kv_top(max_kv);
+        std::lock_guard<std::mutex> lock(m_kv_state->mutex);
+        if (top > m_kv_state->top) {
+            const std::string buckets = bagel::npu::kv_buckets_for(top);
+            try {
+                m_lm.get_compiled_model().set_property({{"NPUW_BAGEL_KV_BUCKETS", buckets}});
+            } catch (const ov::Exception&) {
+                // Older NPU plugin builds that don't accept runtime NPUW_BAGEL_KV_BUCKETS updates keep their defaults
+                return;
+            }
+            m_kv_state->top = top;
+            m_kv_state->buckets = buckets;
         }
+        m_npu_variants.set_kv_buckets(m_kv_state->buckets);
     }
 
     ov::Tensor generate_image(const std::string& prompt, const BagelImageGenerationConfig& config) {
@@ -749,17 +755,18 @@ public:
         auto window = encode_frames(vae_images);
         const auto [h, w] = window.back().hw;
 
-        size_t max_kv = text_tokens(prompt);
-        for (size_t i = 0; i < window.size(); ++i) {
-            if (!labels.empty()) {
-                max_kv += text_tokens(labels[i]);
-            }
-            max_kv += window[i].hw.first * window[i].hw.second + 2;
-            if (window[i].vit) {
-                max_kv += window[i].vit->get_shape()[0] + 2;
-            }
+        // a generated frame replaces the oldest one of the window and has no ViT block, at the size of the last input
+        // frame, so the context of a later frame can be larger than the one of the first
+        size_t fixed_tokens = text_tokens(prompt);
+        for (const auto& label : labels) {
+            fixed_tokens += text_tokens(label);
         }
-        set_auto_kv_buckets(max_kv);
+        std::vector<size_t> window_tokens;
+        for (const auto& frame : window) {
+            window_tokens.push_back(frame.hw.first * frame.hw.second + 2 +
+                                    (frame.vit ? frame.vit->get_shape()[0] + 2 : 0));
+        }
+        set_auto_kv_buckets(bagel::npu::max_frames_context(window_tokens, h * w + 2, fixed_tokens, num_frames));
 
         std::optional<Context> cfg_img;
         if (config.cfg_text_scale > 1.0f && config.cfg_img_scale > 1.0f) {
@@ -1545,6 +1552,13 @@ private:
     float m_first_call_total_ms = 0.0f;
     bool m_split_compile_time = false;
     bool m_user_kv_buckets = false;
+    // The KV schedule set on the compiled language model, shared with the pipelines cloned from this one
+    struct KvBucketState {
+        std::mutex mutex;
+        size_t top = 0;
+        std::string buckets;
+    };
+    std::shared_ptr<KvBucketState> m_kv_state = std::make_shared<KvBucketState>();
 };
 
 BagelEngine::BagelEngine(const std::filesystem::path& models_path,

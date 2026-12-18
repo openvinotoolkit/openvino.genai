@@ -33,3 +33,23 @@ TEST(TestBagelNpuProperties, caller_properties_win) {
     EXPECT_EQ(properties.at(RMSNORM_PRECISION).as<std::string>(), "compute-layers-with-higher-precision=Power");
     EXPECT_EQ(properties.at(MAX_VARIANTS).as<std::string>(), "0");
 }
+
+TEST(TestBagelNpuKvBuckets, aligned_top_and_schedule) {
+    using namespace ov::genai::bagel::npu;
+    EXPECT_EQ(aligned_kv_top(0), 256u);
+    EXPECT_EQ(aligned_kv_top(256), 256u);
+    EXPECT_EQ(aligned_kv_top(257), 512u);
+    EXPECT_EQ(aligned_kv_top(1000), 1024u);
+    EXPECT_EQ(kv_buckets_for(256), "256");
+    EXPECT_EQ(kv_buckets_for(1024), "256,1024");
+}
+
+// A generated frame replaces the oldest frame of the window and has no ViT block, so a later frame can need more
+// context than the first
+TEST(TestBagelNpuKvBuckets, frames_context_covers_the_replaced_window) {
+    using namespace ov::genai::bagel::npu;
+    EXPECT_EQ(max_frames_context({100, 200, 300}, 400, 10, 1), 610u);
+    EXPECT_EQ(max_frames_context({100, 200, 300}, 400, 10, 3), 1110u);
+    // a generated frame smaller than the replaced one never lowers the largest context
+    EXPECT_EQ(max_frames_context({500, 500}, 100, 0, 3), 1000u);
+}

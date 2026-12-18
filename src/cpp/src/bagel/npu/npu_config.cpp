@@ -4,6 +4,7 @@
 #include "bagel/npu/npu_config.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <sstream>
 
 #include "openvino/core/except.hpp"
@@ -75,6 +76,33 @@ ov::AnyMap compile_properties(const ov::AnyMap& properties) {
         config[key] = value;
     }
     return config;
+}
+
+size_t aligned_kv_top(size_t max_kv) {
+    constexpr size_t kSmall = 256;
+    constexpr size_t kAlign = 256;
+    return ((std::max(max_kv, kSmall) + kAlign - 1) / kAlign) * kAlign;
+}
+
+std::string kv_buckets_for(size_t top) {
+    constexpr size_t kSmall = 256;
+    return top <= kSmall ? std::to_string(kSmall) : std::to_string(kSmall) + "," + std::to_string(top);
+}
+
+size_t max_frames_context(std::vector<size_t> window_tokens,
+                          size_t generated_tokens,
+                          size_t fixed_tokens,
+                          size_t num_frames) {
+    size_t largest = 0;
+    for (size_t k = 0; k < num_frames; ++k) {
+        largest =
+            std::max(largest, fixed_tokens + std::accumulate(window_tokens.begin(), window_tokens.end(), size_t{0}));
+        if (!window_tokens.empty()) {
+            window_tokens.erase(window_tokens.begin());
+            window_tokens.push_back(generated_tokens);
+        }
+    }
+    return largest;
 }
 
 VariantNames::VariantNames(ov::Core& core, const std::string& device, const ov::AnyMap& properties) {

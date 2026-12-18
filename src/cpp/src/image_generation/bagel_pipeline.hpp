@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 #include "bagel/pipeline.hpp"
@@ -43,6 +44,11 @@ public:
             m_device = pipe.m_device;
             m_properties = pipe.m_properties;
         }
+    }
+
+    // BagelEngine::denoise() builds the flow-matching timestep schedule itself, a scheduler would be silently ignored
+    void set_scheduler(std::shared_ptr<Scheduler> scheduler) override {
+        OPENVINO_THROW("BAGEL builds its own timestep schedule, set_scheduler() is not supported");
     }
 
     void reshape(const int num_images_per_prompt,
@@ -154,7 +160,12 @@ private:
 
     static int as_int(const ov::Any& value, const std::string& name) {
         if (value.is<int64_t>()) {
-            return static_cast<int>(value.as<int64_t>());
+            const auto number = value.as<int64_t>();
+            OPENVINO_ASSERT(number >= std::numeric_limits<int>::min() && number <= std::numeric_limits<int>::max(),
+                            name,
+                            " must fit in a 32-bit integer, got ",
+                            number);
+            return static_cast<int>(number);
         }
         if (value.is<int>()) {
             return value.as<int>();
