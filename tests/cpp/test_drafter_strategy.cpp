@@ -7,11 +7,14 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "openvino/core/type/float16.hpp"
+#include "openvino/genai/llm_pipeline.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/pass/serialize.hpp"
 #include "speculative_decoding/stateful/drafter_strategy.hpp"
 
 using ov::genai::DraftTree;
@@ -167,6 +170,21 @@ TEST(DrafterUtils, AttentionMaskMustKeepEveryToken) {
 
 TEST(DrafterUtils, DrafterPropertyRejectsNull) {
     EXPECT_THROW(ov::genai::drafter(nullptr), ov::Exception);
+}
+
+TEST(DrafterPipeline, RejectsNullDrafterInProperties) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{input}, ov::ParameterVector{input});
+    std::stringstream xml, bin;
+    ov::pass::Serialize(xml, bin).run_on_model(model);
+    // Set directly, without ov::genai::drafter(); the check runs before the model is used.
+    const ov::AnyMap properties{{"drafter", std::shared_ptr<ov::genai::Drafter>{}}};
+    try {
+        ov::genai::LLMPipeline pipeline(xml.str(), ov::Tensor{}, ov::genai::Tokenizer{}, "CPU", properties);
+        FAIL() << "a null drafter was ignored";
+    } catch (const ov::Exception& error) {
+        EXPECT_NE(std::string(error.what()).find("drafter must not be null"), std::string::npos) << error.what();
+    }
 }
 
 TEST(DrafterPipeline, RejectsMainModelWithLinearAttentionStates) {

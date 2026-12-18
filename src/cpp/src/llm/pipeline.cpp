@@ -229,6 +229,8 @@ static std::unique_ptr<LLMPipelineImplBase> create(const std::shared_ptr<ov::Mod
     if (auto it = properties_without_draft_model.find(utils::DRAFTER_ARG_NAME);
         it != properties_without_draft_model.end()) {
         user_drafter = it->second.as<std::shared_ptr<Drafter>>();
+        // Like ov::genai::drafter(nullptr): a null drafter must not silently run a pipeline without one.
+        OPENVINO_ASSERT(user_drafter, "drafter must not be null");
         properties_without_draft_model.erase(it);
     }
 
