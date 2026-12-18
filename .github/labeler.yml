@@ -201,6 +201,7 @@
 - 'src/python/py_speech_generation.cpp'
 - 'tests/python_tests/test_kokoro_pipeline.py'
 - 'tests/python_tests/test_qwen3_tts_pipeline.py'
+- 'tests/python_tests/deps/kokoro/**/*'
 
 'category: Speech generation samples':
 - 'samples/c/speech_generation/**/*'
