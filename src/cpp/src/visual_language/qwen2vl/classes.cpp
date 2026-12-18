@@ -1287,8 +1287,8 @@ void InputsEmbedderQwen2VL::apply_vision_adapters(ov::InferRequest& request) {
     }
 }
 
-void InputsEmbedderQwen2VL::start_chat(const std::string& system_message) {
-    IInputsEmbedder::start_chat(system_message);
+void InputsEmbedderQwen2VL::start_chat() {
+    IInputsEmbedder::start_chat();
     m_position_ids = ov::Tensor();
     m_rope_delta = 0;
 }
