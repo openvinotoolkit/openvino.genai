@@ -16,9 +16,17 @@ class NativeExporter:
     TRANSFORMERS_VERSION: str
     # Whether the modeling code is only available as remote code in the model repository.
     REQUIRES_REMOTE_CODE: bool = False
+    # Whether the exporter converts the tokenizer given with --tokenizer instead of the checkpoint's one.
+    SUPPORTS_TOKENIZER_OPTION: bool = False
 
     def __init__(self, args: Namespace):
         self.args = args
+
+    @classmethod
+    def matches_config(cls, config: dict) -> bool:
+        """Whether the exporter converts a checkpoint whose config.json has no ``model_type`` (checkpoints of libraries
+        other than transformers, e.g. mamba_ssm)."""
+        return False
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:
@@ -41,12 +49,16 @@ class NativeExporter:
             "--model-kwargs": args.model_kwargs is not None,
             "--pad-token-id": args.pad_token_id is not None,
         }
+        if not cls.SUPPORTS_TOKENIZER_OPTION:
+            unsupported["--tokenizer"] = args.tokenizer is not None
         rejected = [option for option, used in unsupported.items() if used]
         if rejected:
             raise ValueError(
                 f"{', '.join(rejected)} {'is' if len(rejected) == 1 else 'are'} not supported by the native "
                 f"`{cls.MODEL_TYPE}` exporter."
             )
+        if args.tokenizer is not None and args.disable_convert_tokenizer:
+            raise ValueError("--tokenizer has no effect with --disable-convert-tokenizer.")
         validate_weight_compression_args(args)
 
     def export(self) -> None:

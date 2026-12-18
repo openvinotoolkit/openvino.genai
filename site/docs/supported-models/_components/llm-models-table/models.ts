@@ -1,9 +1,12 @@
+import type { ModelNameCellProps } from '../base-models-table';
+
+type LLMModel = ModelNameCellProps & {
+  links: string[];
+};
+
 type LLMModelType = {
   architecture: string;
-  models: Array<{
-    name: string;
-    links: string[];
-  }>;
+  models: LLMModel[];
 };
 
 export const LLM_MODELS: LLMModelType[] = [
@@ -664,6 +667,17 @@ export const LLM_MODELS: LLMModelType[] = [
           'https://huggingface.co/mosaicml/mpt-30b-instruct',
           'https://huggingface.co/mosaicml/mpt-30b-chat',
         ],
+      },
+    ],
+  },
+  {
+    architecture: 'MambaLMHeadModel',
+    models: [
+      {
+        name: 'Mamba-3 (SISO)',
+        links: ['https://huggingface.co/state-spaces/mamba3-siso-1.5b'],
+        notesLink: '#mamba3-notes',
+        genaiCliOnly: true,
       },
     ],
   },
