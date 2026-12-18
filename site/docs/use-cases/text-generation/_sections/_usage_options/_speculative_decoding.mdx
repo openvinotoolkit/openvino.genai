@@ -114,7 +114,7 @@ At every step it proposes a tree of candidate tokens, the main model verifies th
 
 | Method | Called | Meaning |
 |---|---|---|
-| `max_draft_tokens()` | when the pipeline is created | Largest tree a step verifies. The main model is compiled to verify `max_draft_tokens() + 1` tokens per step. |
+| `max_draft_tokens()` | when the pipeline is created | Largest tree a step verifies, at most 100. The main model is compiled to verify `max_draft_tokens() + 1` tokens per step. |
 | `start(prompt, config)` | once per `generate()` call, before the main model processes the prompt | Prompt token ids and the generation config. |
 | `propose(root, position, max_nodes)` | every step | Returns a `DraftTree(tokens, parents)` for the tokens after `root`, the last generated token. `parents[i]` is `-1` for children of `root`, otherwise the index of an earlier node. An empty tree runs a regular decoding step. |
 | `accept(tokens, positions, features)` | after the prompt, then every step | Tokens that entered the main model's KV cache: first the prompt, then the root and the accepted candidates of every step. `features` holds the main model's `last_hidden_state` rows for them when the model has that output, otherwise it is empty. |

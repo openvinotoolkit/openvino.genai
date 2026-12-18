@@ -1765,7 +1765,7 @@ class Drafter:
         """
     def max_draft_tokens(self) -> int:
         """
-        Largest tree a proposal may have; the main model verifies max_draft_tokens() + 1 tokens per step.
+        Largest tree a proposal may have, at most 100; the main model verifies max_draft_tokens() + 1 tokens per step.
         """
     def propose(self, root: typing.SupportsInt, position: typing.SupportsInt, max_nodes: typing.SupportsInt) -> DraftTree:
         """

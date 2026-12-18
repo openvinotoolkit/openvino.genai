@@ -361,7 +361,7 @@ This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Expert
 
   | Method | Called | Meaning |
   |---|---|---|
-  | `max_draft_tokens()` | once, when the pipeline is created | Largest tree a proposal may have; the main model is compiled to verify `max_draft_tokens() + 1` tokens per step. |
+  | `max_draft_tokens()` | once, when the pipeline is created | Largest tree a proposal may have, at most 100; the main model is compiled to verify `max_draft_tokens() + 1` tokens per step. |
   | `start(prompt, config)` | once per `generate()` call, before the main model processes the prompt | Prompt token ids and the generation config. |
   | `propose(root, position, max_nodes)` | every step | Returns `DraftTree(tokens, parents)` for the tokens after `root`; `parents[i]` is `-1` for children of `root`, otherwise the index of an earlier node. An empty tree runs a regular decoding step. |
   | `accept(tokens, positions, features)` | after the prompt, then every step | Tokens that entered the main model's KV cache with the main model's features for them: first the prompt, then the root and the accepted candidates of every step. |

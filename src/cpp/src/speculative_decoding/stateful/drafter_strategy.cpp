@@ -100,6 +100,8 @@ double elapsed_ms(SteadyClock::time_point start) {
 constexpr const char* SAMPLING_STATE_NAME = "npuw_eagle3_sampling_result";
 constexpr size_t SAMPLING_STATE_HEADER = 2;
 constexpr const char* FEATURES_OUTPUT = "last_hidden_state";
+// GenerationConfig::validate() rejects a larger num_assistant_tokens.
+constexpr size_t MAX_NUM_ASSISTANT_TOKENS = 100;
 
 size_t align_to(size_t value, size_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
@@ -284,6 +286,13 @@ StatefulDrafterLLMPipeline::StatefulDrafterLLMPipeline(const ModelDesc& main_mod
                     main_model_desc.device);
     impl.drafter = std::move(drafter);
     impl.max_nodes = impl.drafter->max_draft_tokens();
+    // max_draft_tokens() is the default num_assistant_tokens, so it gets the limit of an explicit value.
+    OPENVINO_ASSERT(impl.max_nodes <= MAX_NUM_ASSISTANT_TOKENS,
+                    "Drafter: max_draft_tokens() (",
+                    impl.max_nodes,
+                    ") exceeds the num_assistant_tokens limit (",
+                    MAX_NUM_ASSISTANT_TOKENS,
+                    ")");
 
     auto model = main_model_desc.model;
     OPENVINO_ASSERT(model, "Drafter: main model is null");

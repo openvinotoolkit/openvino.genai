@@ -28,14 +28,18 @@ auto never_stop = [](int64_t) {
 
 class IdleDrafter : public ov::genai::Drafter {
 public:
+    explicit IdleDrafter(size_t max_tokens = 1) : m_max_tokens(max_tokens) {}
     size_t max_draft_tokens() const override {
-        return 1;
+        return m_max_tokens;
     }
     void start(const std::vector<int64_t>&, const ov::genai::GenerationConfig&) override {}
     DraftTree propose(int64_t, int64_t, size_t) override {
         return {};
     }
     void accept(const std::vector<int64_t>&, const std::vector<int64_t>&, const ov::Tensor&) override {}
+
+private:
+    size_t m_max_tokens;
 };
 
 }  // namespace
@@ -198,5 +202,19 @@ TEST(DrafterPipeline, RejectsMainModelWithLinearAttentionStates) {
         FAIL() << "a main model with linear attention states was accepted";
     } catch (const ov::Exception& error) {
         EXPECT_NE(std::string(error.what()).find("linear attention states"), std::string::npos) << error.what();
+    }
+}
+
+TEST(DrafterPipeline, RejectsMaxDraftTokensAboveTheNumAssistantTokensLimit) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{input}, ov::ParameterVector{input});
+    const ov::genai::ModelDesc main_model(model, ov::genai::Tokenizer{}, "NPU");
+    // max_draft_tokens() is the default num_assistant_tokens, which GenerationConfig caps at 100. The check runs
+    // before the main model is compiled, so no NPU is needed.
+    try {
+        ov::genai::StatefulDrafterLLMPipeline pipeline(main_model, std::make_shared<IdleDrafter>(101));
+        FAIL() << "max_draft_tokens() above 100 was accepted";
+    } catch (const ov::Exception& error) {
+        EXPECT_NE(std::string(error.what()).find("num_assistant_tokens limit"), std::string::npos) << error.what();
     }
 }

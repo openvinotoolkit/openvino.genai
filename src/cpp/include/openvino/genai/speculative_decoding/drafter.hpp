@@ -53,7 +53,8 @@ class OPENVINO_GENAI_EXPORTS Drafter {
 public:
     virtual ~Drafter();
 
-    /// @brief Largest tree a proposal may have. The main model is compiled to verify max_draft_tokens() + 1 tokens.
+    /// @brief Largest tree a proposal may have, at most 100 (the limit of num_assistant_tokens). The main model is
+    /// compiled to verify max_draft_tokens() + 1 tokens.
     virtual size_t max_draft_tokens() const = 0;
 
     /**

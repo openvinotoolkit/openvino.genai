@@ -316,7 +316,8 @@ void init_llm_pipeline(py::module_& m) {
         .def(py::init<>())
         .def("max_draft_tokens",
              &ov::genai::Drafter::max_draft_tokens,
-             "Largest tree a proposal may have; the main model verifies max_draft_tokens() + 1 tokens per step.")
+             "Largest tree a proposal may have, at most 100; the main model verifies max_draft_tokens() + 1 tokens "
+             "per step.")
         .def("start",
              &ov::genai::Drafter::start,
              py::arg("prompt"),
