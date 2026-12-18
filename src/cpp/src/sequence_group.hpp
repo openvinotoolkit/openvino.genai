@@ -553,6 +553,7 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
 
     ov::Tensor m_ngram_embeddings;
     ov::Tensor m_ngram_history;
+    ov::Tensor m_ngram_prompt_initial_history;
 
     std::vector<float> m_prompt_log_probs;
     GenerationStream::Ptr m_generation_stream;
@@ -667,13 +668,24 @@ public:
                     } else if (input_name == "ngram_embeddings") {
                         OPENVINO_ASSERT(tensor.get_element_type() == ov::element::f32, "ngram_embeddings must have element type f32");
                         const auto& shape = tensor.get_shape();
-                        OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1 && shape[1] == prompt_len,
-                            "ngram_embeddings must have shape [1, tokens, num_ple_layers, ple_embed_dim], got ", shape);
-                        m_ngram_embeddings = ov::Tensor(tensor.get_element_type(), shape);
-                        tensor.copy_to(m_ngram_embeddings);
+                        OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1 && (shape[1] == prompt_len || shape[1] == 0),
+                            "ngram_embeddings must have shape [1, tokens|0, num_ple_layers, ple_embed_dim], got ", shape);
+                        if (shape[1] == prompt_len) {
+                            m_ngram_embeddings = ov::Tensor(tensor.get_element_type(), shape);
+                            tensor.copy_to(m_ngram_embeddings);
+                        } else {
+                            OPENVINO_ASSERT(m_prompt_ids.size() == prompt_len,
+                                "Lazy prompt ngram_embeddings requires one prompt token ID per embedding");
+                            // Keep a zero-token shape descriptor [1, 0, num_ple_layers, ple_embed_dim] (0 bytes)
+                            // so NgramEmbeddingsContext::init() can read num_layers/embed_dim.
+                            m_ngram_embeddings = ov::Tensor(tensor.get_element_type(), shape);
+                        }
                     } else if (input_name == "ngram_history") {
                         m_ngram_history = ov::Tensor(tensor.get_element_type(), tensor.get_shape());
                         tensor.copy_to(m_ngram_history);
+                    } else if (input_name == "ngram_prompt_initial_history") {
+                        m_ngram_prompt_initial_history = ov::Tensor(tensor.get_element_type(), tensor.get_shape());
+                        tensor.copy_to(m_ngram_prompt_initial_history);
                     } else {
                         OPENVINO_THROW("Unsupported extra input for LLM: " + input_name);
                     }
@@ -1032,6 +1044,11 @@ public:
     const ov::Tensor& get_ngram_history() const {
         OPENVINO_ASSERT(m_sequence_group_type == ov::genai::SequenceGroupType::EMBEDDINGS);
         return m_ngram_history;
+    }
+
+    const ov::Tensor& get_ngram_prompt_initial_history() const {
+        OPENVINO_ASSERT(m_sequence_group_type == ov::genai::SequenceGroupType::EMBEDDINGS);
+        return m_ngram_prompt_initial_history;
     }
 
     size_t get_hidden_size() const {
