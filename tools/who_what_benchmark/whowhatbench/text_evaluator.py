@@ -262,10 +262,7 @@ class TextEvaluator(BaseEvaluator):
                 for p_idx, p in enumerate(prompts):
                     progress_bar.update(1)
                     batch.append(p)
-                    if (
-                        len(batch) == self.seqs_per_request
-                        or p_idx == len(prompts) - 1
-                    ):
+                    if len(batch) == self.seqs_per_request or p_idx == len(prompts) - 1:
                         batch_start_idx = p_idx - len(batch) + 1
                         ans_batch = model.generate(
                             batch, [generation_config] * len(batch)
