@@ -14,12 +14,14 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 #include "openvino/genai/generation_handle.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "generation_stream.hpp"
 #include "logger.hpp"
 #include "sampling/draft_proposal.hpp"
+#include "sampling/sampling_overrides.hpp"
 
 namespace ov::genai {
 enum class SequenceStatus {
@@ -71,10 +73,9 @@ class Sequence {
     uint64_t m_id = _get_next_global_sequence_id();
     ov::Tensor m_hidden_state = ov::Tensor();
     size_t m_hidden_state_first_position = 0;
-    // When enabled, one intermediate hidden state is kept per token position
-    // (prefill batches are sliced into per-token tensors before accumulation)
+    // One intermediate hidden state per token position for requests that export Accumulate;
+    // a prefill batch is sliced per token.
     static constexpr size_t kMaxAccumulatedHiddenStates = 512;
-    bool m_accumulate_hidden_states = false;
     bool m_hidden_state_cap_warned = false;
     std::vector<ov::Tensor> m_all_intermediate_hidden_states;
     SequenceStatus m_status = SequenceStatus::RUNNING;
@@ -112,7 +113,6 @@ class Sequence {
         m_grouped_id(id),
         m_hidden_state(seq.m_hidden_state),
         m_hidden_state_first_position(seq.m_hidden_state_first_position),
-        m_accumulate_hidden_states(seq.m_accumulate_hidden_states),
         m_hidden_state_cap_warned(seq.m_hidden_state_cap_warned),
         m_all_intermediate_hidden_states(seq.m_all_intermediate_hidden_states),
         m_status(seq.m_status),
@@ -226,7 +226,7 @@ public:
     // A position computed again after preemption replaces its earlier state, so the vector stays
     // indexed by absolute token position.
     void set_intermediate_hidden_state(size_t position, const ov::Tensor& tensor) {
-        if (!m_accumulate_hidden_states || tensor.get_size() == 0) {
+        if (tensor.get_size() == 0) {
             return;
         }
         if (position >= kMaxAccumulatedHiddenStates && !m_hidden_state_cap_warned) {
@@ -258,14 +258,6 @@ public:
             hidden_states.resize(kMaxAccumulatedHiddenStates);
         }
         m_all_intermediate_hidden_states = std::move(hidden_states);
-    }
-
-    void set_accumulate_hidden_states(bool enable) {
-        m_accumulate_hidden_states = enable;
-        m_hidden_state_cap_warned = false;
-        if (enable) {
-            m_all_intermediate_hidden_states.reserve(256);
-        }
     }
 
     const std::vector<ov::Tensor>& get_all_intermediate_hidden_states() const {
@@ -534,6 +526,14 @@ public:
     }
 };
 
+/// @brief Model-specific state of one request: created by IStepHook::before_add_request(), owned by its
+/// SequenceGroup. The destructor must not call into the hook or user code: it is only the backstop after
+/// after_remove_request().
+class StepRequestState {
+public:
+    virtual ~StepRequestState() = default;
+};
+
 // contains a list of Sequences in generic case (beam search or parallel sampling)
 // - each sequence shares the same prompt and KV-caches for prompt
 // - in case of beam search each sequence also shares specific part of generic phase
@@ -542,6 +542,8 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     uint64_t m_request_id;
     std::vector<Sequence::Ptr> m_sequences;
     ov::genai::GenerationConfig m_sampling_params;
+    SamplingOverrides m_sampling_overrides;
+    std::unique_ptr<StepRequestState> m_step_state;
     TokenIds m_prompt_ids;
     std::vector<std::vector<float>> m_input_embeds;
     std::optional<std::vector<int64_t>> m_token_type_ids;
@@ -1064,6 +1066,29 @@ public:
 
     const ov::genai::GenerationConfig& get_sampling_parameters() const {
         return m_sampling_params;
+    }
+
+    const SamplingOverrides& get_sampling_overrides() const {
+        return m_sampling_overrides;
+    }
+
+    /// @brief Takes effect only before the first sampling of the request, when the sampler builds its state.
+    void set_sampling_overrides(SamplingOverrides sampling_overrides) {
+        m_sampling_overrides = std::move(sampling_overrides);
+    }
+
+    /// @brief State a step hook took the request with; null for requests no hook took.
+    StepRequestState* get_step_state() const {
+        return m_step_state.get();
+    }
+
+    void set_step_state(std::unique_ptr<StepRequestState> state) {
+        m_step_state = std::move(state);
+    }
+
+    /// @brief Detaches the state for IStepHook::after_remove_request(); null once taken, so each state ends once.
+    std::unique_ptr<StepRequestState> take_step_state() {
+        return std::exchange(m_step_state, nullptr);
     }
 
     LogitsType get_logits_type() const {
