@@ -625,29 +625,25 @@ protected:
 // Bans the tokens that would complete an n-gram that already occurs in the prompt or the generated tokens.
 class NoRepeatNgramTransform : public ILogitTransformer {
 public:
-    NoRepeatNgramTransform(size_t ngram_size, const TokenIds& prompt_ids)
-        : m_ngram_size(ngram_size),
-          m_prompt_size(prompt_ids.size()),
-          m_token_ids(prompt_ids) {}
+    NoRepeatNgramTransform(size_t ngram_size) : m_ngram_size(ngram_size) {}
 
-    // The sequences of a request share the transform, so the tokens of the sequence sampled next are set before
-    // every apply().
-    void set_generated_ids(const TokenIds& generated_ids, size_t generated_len) {
-        OPENVINO_ASSERT(generated_len <= generated_ids.size());
-        m_token_ids.resize(m_prompt_size);
-        m_token_ids.insert(m_token_ids.end(), generated_ids.begin(), generated_ids.begin() + generated_len);
+    // The prompt followed by the generated tokens of the sequence sampled next.
+    void set_token_ids(const std::shared_ptr<const TokenIds>& token_ids) {
+        m_token_ids = token_ids;
     }
 
     void apply(Logits& logits) override {
-        if (m_token_ids.size() + 1 < m_ngram_size) {
+        OPENVINO_ASSERT(m_token_ids != nullptr, "Token ids are not set for the n-gram ban");
+        const TokenIds& token_ids = *m_token_ids;
+        if (token_ids.size() + 1 < m_ngram_size) {
             return;
         }
         // The last ngram_size - 1 tokens followed by a banned token would repeat an earlier n-gram.
         const size_t prefix_size = m_ngram_size - 1;
-        const auto prefix = m_token_ids.end() - prefix_size;
-        for (size_t start = 0; start + prefix_size < m_token_ids.size(); ++start) {
-            const auto ngram = m_token_ids.begin() + start;
-            if (std::equal(prefix, m_token_ids.end(), ngram)) {
+        const auto prefix = token_ids.end() - prefix_size;
+        for (size_t start = 0; start + prefix_size < token_ids.size(); ++start) {
+            const auto ngram = token_ids.begin() + start;
+            if (std::equal(prefix, token_ids.end(), ngram)) {
                 const int64_t token_id = *(ngram + prefix_size);
                 OPENVINO_ASSERT(token_id >= 0 && token_id < static_cast<int64_t>(logits.m_size),
                                 "input_ids token out of bounds");
@@ -661,8 +657,7 @@ public:
 
 protected:
     size_t m_ngram_size;
-    size_t m_prompt_size;
-    TokenIds m_token_ids;
+    std::shared_ptr<const TokenIds> m_token_ids = nullptr;
 };
 
 class FrequencyPenaltyTransform : public IPenaltyTransformer {

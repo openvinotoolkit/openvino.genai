@@ -19,7 +19,9 @@ protected:
     std::shared_ptr<std::map<int64_t, size_t>> m_unique_generated_token_ids = std::shared_ptr<std::map<int64_t, size_t>>(new std::map<int64_t, size_t>);
     std::shared_ptr<std::set<int64_t>> m_unique_prompt_token_ids = std::shared_ptr<std::set<int64_t>>(new std::set<int64_t>);
     size_t m_generated_tokens = 0;
-    std::shared_ptr<LogitTransformers::NoRepeatNgramTransform> m_no_repeat_ngram_transform;
+    // The prompt followed by the generated tokens of the sequence sampled next. Set only for the n-gram ban.
+    std::shared_ptr<LogitTransformers::TokenIds> m_token_ids = nullptr;
+    size_t m_prompt_len = 0;
 
     // speculative decoding parameters
     float m_assistant_confidence_threshold = 0.f;
@@ -83,10 +85,12 @@ public:
             // 0 disables the n-gram ban, as in Hugging Face
             if (sampling_params.no_repeat_ngram_size > 0 &&
                 sampling_params.no_repeat_ngram_size != std::numeric_limits<size_t>::max()) {
-                m_no_repeat_ngram_transform =
-                    std::make_shared<LogitTransformers::NoRepeatNgramTransform>(sampling_params.no_repeat_ngram_size,
-                                                                                input_ids);
-                m_logit_transformers.push_back(m_no_repeat_ngram_transform);
+                m_token_ids = std::make_shared<LogitTransformers::TokenIds>(input_ids);
+                m_prompt_len = input_ids.size();
+                auto transformer =
+                    std::make_shared<LogitTransformers::NoRepeatNgramTransform>(sampling_params.no_repeat_ngram_size);
+                transformer->set_token_ids(m_token_ids);
+                m_logit_transformers.push_back(transformer);
             }
 
             if (sampling_params.is_multinomial()) {
@@ -156,8 +160,10 @@ public:
     // Sets the sequence sampled next: its first generated_len generated tokens precede the logits passed to apply().
     void update_generated_ids(const LogitTransformers::TokenIds& generated_ids, size_t generated_len) {
         update_generated_len(generated_len);
-        if (m_no_repeat_ngram_transform) {
-            m_no_repeat_ngram_transform->set_generated_ids(generated_ids, generated_len);
+        if (m_token_ids) {
+            OPENVINO_ASSERT(generated_len <= generated_ids.size());
+            m_token_ids->resize(m_prompt_len);
+            m_token_ids->insert(m_token_ids->end(), generated_ids.begin(), generated_ids.begin() + generated_len);
         }
     }
 
