@@ -1536,7 +1536,7 @@ TEST(TestBlockManager, PublishedLinearAttentionLiveRowStagesPrivateWritesAndKeep
     block_manager.free_sequence(owner_id);
 }
 
-TEST(TestBlockManager, PrefixCachingCompletedCopyOnWriteKeepsExistingVerifiedIdentity) {
+TEST(TestBlockManager, PrefixCachingCompletedCopyOnWriteKeepsLiveVerifiedIdentity) {
     constexpr size_t block_size = 4;
     ov::genai::BlockManager block_manager(10, true, block_size, /*num_layers=*/2);
 
@@ -1547,7 +1547,6 @@ TEST(TestBlockManager, PrefixCachingCompletedCopyOnWriteKeepsExistingVerifiedIde
     completed_group->finish_iteration();
     const uint64_t completed_id = completed_group->get_running_sequences().front()->get_id();
     const int verified_index = block_manager.get_block_table(completed_id, 0).back()->get_index();
-    block_manager.free_sequence(completed_id);
 
     const std::vector<int64_t> source_tokens = {0, 1, 2, 3, 4, 5};
     auto source_group = create_sequence_group(source_tokens, 46);
@@ -1572,6 +1571,7 @@ TEST(TestBlockManager, PrefixCachingCompletedCopyOnWriteKeepsExistingVerifiedIde
     first_group->finish_iteration();
     const int duplicate_index = block_manager.get_block_table(first_id, 0).back()->get_index();
     ASSERT_NE(duplicate_index, verified_index);
+    // While completed_group still holds a live reference, keep its canonical verified identity.
     block_manager.publish_completed_blocks(first_sequence,
                                            source_tokens.size(),
                                            first_group->get_num_processed_tokens());
@@ -1581,10 +1581,65 @@ TEST(TestBlockManager, PrefixCachingCompletedCopyOnWriteKeepsExistingVerifiedIde
 
     block_manager.free_sequence(first_id);
     block_manager.free_sequence(second_group->get_running_sequences().front()->get_id());
+    block_manager.free_sequence(completed_id);
     auto restore_group = create_sequence_group(completed_tokens, 49);
     ASSERT_TRUE(block_manager.restore_cached_blocks(restore_group));
     const uint64_t restored_id = restore_group->get_running_sequences().front()->get_id();
     EXPECT_EQ(block_manager.get_block_table(restored_id, 0).back()->get_index(), verified_index);
+    block_manager.free_sequence(restored_id);
+}
+
+TEST(TestBlockManager, PrefixCachingCompletedCopyOnWriteReplacesIdleOverwritableDuplicate) {
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(10, true, block_size, /*num_layers=*/2);
+
+    const std::vector<int64_t> completed_tokens = {0, 1, 2, 3, 4, 5, 6, 7};
+    auto completed_group = create_sequence_group(completed_tokens, 45);
+    completed_group->schedule_tokens(completed_tokens.size());
+    block_manager.append_slots(completed_group);
+    completed_group->finish_iteration();
+    const uint64_t completed_id = completed_group->get_running_sequences().front()->get_id();
+    const auto stale_block = block_manager.get_block_table(completed_id, 0).back();
+    block_manager.free_sequence(completed_id);
+
+    const std::vector<int64_t> source_tokens = {0, 1, 2, 3, 4, 5};
+    auto source_group = create_sequence_group(source_tokens, 46);
+    source_group->schedule_tokens(source_tokens.size());
+    block_manager.append_slots(source_group);
+    source_group->finish_iteration();
+    block_manager.free_sequence(source_group->get_running_sequences().front()->get_id());
+
+    auto first_group = create_sequence_group(completed_tokens, 47);
+    auto second_group = create_sequence_group(completed_tokens, 48);
+    ASSERT_TRUE(block_manager.restore_cached_blocks(
+        first_group,
+        block_manager.get_prefix_restore_plan(first_group, source_tokens.size())));
+    ASSERT_TRUE(block_manager.restore_cached_blocks(
+        second_group,
+        block_manager.get_prefix_restore_plan(second_group, source_tokens.size())));
+    const auto first_sequence = first_group->get_running_sequences().front();
+    const uint64_t first_id = first_sequence->get_id();
+    first_group->schedule_tokens(2);
+    block_manager.append_slots(first_group);
+    first_group->finish_iteration();
+    const int active_index = block_manager.get_block_table(first_id, 0).back()->get_index();
+    ASSERT_NE(active_index, stale_block->get_index());
+
+    // When the previously registered block is idle in overwriteable storage, recycle it and promote the active block.
+    block_manager.publish_completed_blocks(first_sequence,
+                                           source_tokens.size(),
+                                           first_group->get_num_processed_tokens());
+    for (size_t layer_idx = 0; layer_idx < 2; ++layer_idx) {
+        EXPECT_TRUE(block_manager.get_block_table(first_id, layer_idx).back()->has_published_hash());
+    }
+    EXPECT_FALSE(stale_block->has_published_hash());
+
+    block_manager.free_sequence(first_id);
+    block_manager.free_sequence(second_group->get_running_sequences().front()->get_id());
+    auto restore_group = create_sequence_group(completed_tokens, 49);
+    ASSERT_TRUE(block_manager.restore_cached_blocks(restore_group));
+    const uint64_t restored_id = restore_group->get_running_sequences().front()->get_id();
+    EXPECT_EQ(block_manager.get_block_table(restored_id, 0).back()->get_index(), active_index);
     block_manager.free_sequence(restored_id);
 }
 
@@ -1917,4 +1972,213 @@ TEST(TestBlockManager, PrefixRestoreStalePlanReturnsFalseWithoutRestoring) {
 
     EXPECT_FALSE(block_manager.restore_cached_blocks(consumer_group, stale_plan));
     EXPECT_FALSE(block_manager.has_block_table(consumer_group->get_running_sequences().at(0)->get_id()));
+}
+
+TEST(TestBlockManager, PublishCompletedBlocksPreventsSelfEvictionOfSharedRootAndRecomputedPrefix) {
+    constexpr size_t block_size = 4;
+    // Pool holds 8 blocks; each 5-block prompt exceeds 50% of the pool (2 * 5 > 8).
+    ov::genai::BlockManager block_manager(/*num_blocks=*/8, /*enable_prefix_caching=*/true, block_size);
+
+    // Prompt A: [0..19] (5 blocks), run with finite publication limit (MTP-style) and warmed by a hit.
+    std::vector<int64_t> prompt_a(20);
+    std::iota(prompt_a.begin(), prompt_a.end(), 0);
+    auto group_a1 = create_sequence_group(prompt_a, 200);
+    auto seq_a1 = group_a1->get_running_sequences().front();
+    seq_a1->set_prefix_cache_policy(prompt_a.size());
+    for (size_t pos = 0; pos < prompt_a.size(); pos += block_size) {
+        group_a1->schedule_tokens(block_size);
+        block_manager.append_slots(group_a1);
+        group_a1->finish_iteration();
+        block_manager.publish_completed_blocks(seq_a1, pos, pos + block_size);
+    }
+    block_manager.free_sequence(seq_a1->get_id());
+
+    // Hit prompt A once so its blocks receive hit timestamps.
+    auto group_a_hit = create_sequence_group(prompt_a, 201);
+    group_a_hit->get_running_sequences().front()->set_prefix_cache_policy(prompt_a.size());
+    ASSERT_TRUE(block_manager.restore_cached_blocks(group_a_hit));
+    EXPECT_EQ(group_a_hit->get_num_processed_tokens(), prompt_a.size() - 1);
+    block_manager.free_sequence(group_a_hit->get_running_sequences().front()->get_id());
+
+    // Prompt B shares block 0 ({0,1,2,3}) with A (like a shared chat template) and starts from 0 (as when LA misses).
+    std::vector<int64_t> prompt_b = {0, 1, 2, 3, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115};
+    auto group_b1 = create_sequence_group(prompt_b, 202);
+    auto seq_b1 = group_b1->get_running_sequences().front();
+    seq_b1->set_prefix_cache_policy(prompt_b.size());
+    for (size_t pos = 0; pos < prompt_b.size(); pos += block_size) {
+        group_b1->schedule_tokens(block_size);
+        block_manager.append_slots(group_b1);
+        group_b1->finish_iteration();
+        block_manager.publish_completed_blocks(seq_b1, pos, pos + block_size);
+    }
+    block_manager.free_sequence(seq_b1->get_id());
+
+    // Immediate repeat of B must restore all 5 blocks (block 0 was recycled & pinned, never self-evicted).
+    auto group_b2 = create_sequence_group(prompt_b, 203);
+    group_b2->get_running_sequences().front()->set_prefix_cache_policy(prompt_b.size());
+    ASSERT_TRUE(block_manager.restore_cached_blocks(group_b2));
+    EXPECT_EQ(group_b2->get_num_processed_tokens(), prompt_b.size() - 1);
+    block_manager.free_sequence(group_b2->get_running_sequences().front()->get_id());
+
+    // Recomputing B from 0 while B is already idle in overwriteable storage (>50% of pool) must also retain all 5 blocks.
+    auto group_b_recompute = create_sequence_group(prompt_b, 204);
+    auto seq_b_rec = group_b_recompute->get_running_sequences().front();
+    seq_b_rec->set_prefix_cache_policy(prompt_b.size());
+    for (size_t pos = 0; pos < prompt_b.size(); pos += block_size) {
+        group_b_recompute->schedule_tokens(block_size);
+        block_manager.append_slots(group_b_recompute);
+        group_b_recompute->finish_iteration();
+        block_manager.publish_completed_blocks(seq_b_rec, pos, pos + block_size);
+    }
+    block_manager.free_sequence(seq_b_rec->get_id());
+
+    auto group_b3 = create_sequence_group(prompt_b, 205);
+    group_b3->get_running_sequences().front()->set_prefix_cache_policy(prompt_b.size());
+    ASSERT_TRUE(block_manager.restore_cached_blocks(group_b3));
+    EXPECT_EQ(group_b3->get_num_processed_tokens(), prompt_b.size() - 1);
+    block_manager.free_sequence(group_b3->get_running_sequences().front()->get_id());
+    EXPECT_EQ(block_manager.num_free_blocks(), 8u);
+}
+
+TEST(TestBlockManager, KvPrefixEvictionPrefersTailBlocksAndPreservesPrefixRoot) {
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(/*num_blocks=*/6, /*enable_prefix_caching=*/true, block_size);
+
+    // Prompt A occupies 4 blocks (tokens 0..15). All blocks get equal unified timestamp on final publish.
+    std::vector<int64_t> prompt_a(16);
+    std::iota(prompt_a.begin(), prompt_a.end(), 0);
+    auto group_a = create_sequence_group(prompt_a, 210);
+    auto seq_a = group_a->get_running_sequences().front();
+    seq_a->set_prefix_cache_policy(prompt_a.size());
+    for (size_t pos = 0; pos < prompt_a.size(); pos += block_size) {
+        group_a->schedule_tokens(block_size);
+        block_manager.append_slots(group_a);
+        group_a->finish_iteration();
+        block_manager.publish_completed_blocks(seq_a, pos, pos + block_size);
+    }
+    block_manager.free_sequence(seq_a->get_id());
+
+    // Prompt B occupies 4 blocks (2 free + 2 evicted from A). Tail-first eviction must evict A's tail blocks [2, 3],
+    // leaving A's root blocks [0, 1] (8 tokens) intact instead of evicting block 0 and losing all of A.
+    std::vector<int64_t> prompt_b(16);
+    std::iota(prompt_b.begin(), prompt_b.end(), 100);
+    auto group_b = create_sequence_group(prompt_b, 211);
+    auto seq_b = group_b->get_running_sequences().front();
+    seq_b->set_prefix_cache_policy(prompt_b.size());
+    for (size_t pos = 0; pos < prompt_b.size(); pos += block_size) {
+        group_b->schedule_tokens(block_size);
+        block_manager.append_slots(group_b);
+        group_b->finish_iteration();
+        block_manager.publish_completed_blocks(seq_b, pos, pos + block_size);
+    }
+    block_manager.free_sequence(seq_b->get_id());
+
+    auto restore_a = create_sequence_group(prompt_a, 212);
+    restore_a->get_running_sequences().front()->set_prefix_cache_policy(prompt_a.size());
+    ASSERT_TRUE(block_manager.restore_cached_blocks(restore_a));
+    EXPECT_EQ(restore_a->get_num_processed_tokens(), 8u);
+    block_manager.free_sequence(restore_a->get_running_sequences().front()->get_id());
+    EXPECT_EQ(block_manager.num_free_blocks(), 6u);
+}
+
+TEST(TestBlockManager, LatestOnlyPrefixEvictionPrefersShallowerCheckpointOnEqualTimestamp) {
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(/*num_blocks=*/3,
+                                          /*enable_prefix_caching=*/true,
+                                          block_size,
+                                          /*num_layers=*/1,
+                                          /*fixed_blocks_per_sequence=*/0,
+                                          /*restore_latest_prefix_block_only=*/true);
+
+    // Publish both depth-4 and depth-8 checkpoints of prompt A in one batch so they share an identical timestamp.
+    const std::vector<int64_t> prompt_a = {0, 1, 2, 3, 4, 5, 6, 7};
+    auto group_a = create_sequence_group(prompt_a, 215);
+    auto seq_a = group_a->get_running_sequences().front();
+    seq_a->set_prefix_cache_policy(prompt_a.size());
+    group_a->schedule_tokens(prompt_a.size());
+    block_manager.append_slots(group_a);
+    group_a->finish_iteration();
+    block_manager.publish_completed_blocks(seq_a, 0, prompt_a.size());
+    block_manager.free_sequence(seq_a->get_id());
+
+    // Prompt B needs 2 blocks (1 fresh + 1 evicted from A). Latest-only tie-breaking must evict depth 4 first,
+    // preserving the deeper depth-8 checkpoint.
+    const std::vector<int64_t> prompt_b = {100, 101, 102, 103, 104, 105, 106, 107};
+    auto group_b = create_sequence_group(prompt_b, 216);
+    auto seq_b = group_b->get_running_sequences().front();
+    seq_b->set_prefix_cache_policy(prompt_b.size());
+    group_b->schedule_tokens(prompt_b.size());
+    block_manager.append_slots(group_b);
+    group_b->finish_iteration();
+    block_manager.publish_completed_blocks(seq_b, 0, prompt_b.size());
+    block_manager.free_sequence(seq_b->get_id());
+
+    auto restore_a = create_sequence_group(prompt_a, 217);
+    restore_a->get_running_sequences().front()->set_prefix_cache_policy(prompt_a.size());
+    ASSERT_TRUE(block_manager.restore_cached_blocks(restore_a));
+    EXPECT_EQ(restore_a->get_num_processed_tokens(), prompt_a.size() - 1);
+    block_manager.free_sequence(restore_a->get_running_sequences().front()->get_id());
+    EXPECT_EQ(block_manager.num_free_blocks(), 3u);
+}
+
+TEST(TestBlockManager, DeferredPublishRefreshesTimestampSoColdPromptsAreNotEvictedBeforeOlderHitPrompts) {
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(/*num_blocks=*/3, /*enable_prefix_caching=*/true, block_size);
+    const auto init_ts = std::chrono::steady_clock::now();
+
+    // Advance the monotonic clock past construction time so A's hit timestamp is strictly newer than initial block creation.
+    while (std::chrono::steady_clock::now() <= init_ts) {
+    }
+
+    // Prompt A (1 block) runs and gets a hit (sets T_hit > init_ts).
+    const std::vector<int64_t> prompt_a = {1, 2, 3, 4};
+    auto group_a = create_sequence_group(prompt_a, 220);
+    auto seq_a = group_a->get_running_sequences().front();
+    seq_a->set_prefix_cache_policy(prompt_a.size());
+    group_a->schedule_tokens(4);
+    block_manager.append_slots(group_a);
+    group_a->finish_iteration();
+    block_manager.publish_completed_blocks(seq_a, 0, 4);
+    block_manager.free_sequence(seq_a->get_id());
+
+    auto hit_a = create_sequence_group(prompt_a, 221);
+    hit_a->get_running_sequences().front()->set_prefix_cache_policy(prompt_a.size());
+    ASSERT_TRUE(block_manager.restore_cached_blocks(hit_a));
+    const auto hit_ts =
+        block_manager.get_block_table(hit_a->get_running_sequences().front()->get_id(), 0).front()->get_timestamp();
+    EXPECT_GT(hit_ts, init_ts);
+    block_manager.free_sequence(hit_a->get_running_sequences().front()->get_id());
+
+    // Advance past A's hit timestamp so B's subsequent allocation + publication is strictly newer than hit_ts.
+    while (std::chrono::steady_clock::now() <= hit_ts) {
+    }
+
+    // Prompt B (1 block) runs COLD via unpublished allocation + deferred publication (MTP / finite-limit path) after A.
+    const std::vector<int64_t> prompt_b = {10, 11, 12, 13};
+    auto group_b = create_sequence_group(prompt_b, 222);
+    auto seq_b = group_b->get_running_sequences().front();
+    seq_b->set_prefix_cache_policy(prompt_b.size());
+    group_b->schedule_tokens(4);
+    block_manager.append_slots(group_b);
+    group_b->finish_iteration();
+    block_manager.publish_completed_blocks(seq_b, 0, 4);
+    block_manager.free_sequence(seq_b->get_id());
+
+    // Prompt C (2 blocks) fills the remaining 1 fresh block and must evict A (older), NOT B (newer cold prompt).
+    const std::vector<int64_t> prompt_c = {20, 21, 22, 23, 24, 25, 26, 27};
+    auto group_c = create_sequence_group(prompt_c, 223);
+    auto seq_c = group_c->get_running_sequences().front();
+    seq_c->set_prefix_cache_policy(prompt_c.size());
+    group_c->schedule_tokens(8);
+    block_manager.append_slots(group_c);
+    group_c->finish_iteration();
+    block_manager.publish_completed_blocks(seq_c, 0, 8);
+    block_manager.free_sequence(seq_c->get_id());
+
+    auto probe_a = create_sequence_group(prompt_a, 224);
+    EXPECT_FALSE(block_manager.restore_cached_blocks(probe_a));
+    auto probe_b = create_sequence_group(prompt_b, 225);
+    ASSERT_TRUE(block_manager.restore_cached_blocks(probe_b));
+    block_manager.free_sequence(probe_b->get_running_sequences().front()->get_id());
+    EXPECT_EQ(block_manager.num_free_blocks(), 3u);
 }
