@@ -382,7 +382,7 @@ jobs:
       - name: Clean sccache stats
         run: ${SCCACHE_PATH} --zero-stats
 
-      - name: Build GenAI Wheel
+      - name: Install GenAI wheel build dependencies
         run: |
           # Free threaded interpreters are not exposed as python3.Xt in the manylinux image
           if [[ "${{ matrix.python-version }}" == "3.14t" ]]; then
@@ -390,8 +390,7 @@ jobs:
           else
             python_exec_path=$(python${{ matrix.python-version }} -c "import sys; print(sys.executable)")
           fi
-          # Put the interpreter's console-scripts dir on PATH so CMake's find_program locates pybind11-stubgen with --no-build-isolation.
-          export PATH="$(dirname "$python_exec_path"):$PATH"
+          echo "WHEEL_PYTHON=$python_exec_path" >> "$GITHUB_ENV"
 
           # This image's pip predates free-threaded wheel tag support (needs packaging>=24.1),
           # so it can silently accept a GIL-built wheel for the free-threaded interpreter.
@@ -402,6 +401,12 @@ jobs:
           # Install build requirements read from pyproject so the list isn't duplicated here; --no-build-isolation skips pip's auto build-deps and a stable OpenVINO path keeps sccache warm.
           mapfile -t build_reqs < <(python3.11 -c "import sys, tomllib; print('\n'.join(tomllib.load(open(sys.argv[1], 'rb'))['build-system']['requires']))" "${{ env.SRC_DIR }}/pyproject.toml")
           $python_exec_path -m pip install "${build_reqs[@]}" ${{ needs.openvino_download.outputs.ov_wheel_source }}
+        working-directory: ${{ env.OV_INSTALL_DIR }}
+
+      - name: Build GenAI Wheel
+        run: |
+          # Put the interpreter's console-scripts dir on PATH so CMake's find_program locates pybind11-stubgen with --no-build-isolation.
+          export PATH="$(dirname "$WHEEL_PYTHON"):$PATH"
 
           # Free-threaded interpreters ship without the GIL, so the bindings must be built accordingly.
           # py-build-cmake only reads the `local`, `cross` and `override` config settings, any other
@@ -412,14 +417,21 @@ jobs:
             gil_option="OFF"
           fi
 
-          $python_exec_path -m pip wheel -v --no-deps --no-build-isolation --wheel-dir ${{ env.WHEELS_DIR }} \
+          "$WHEEL_PYTHON" -m pip wheel -v --no-deps --no-build-isolation --wheel-dir ${{ env.WHEELS_DIR }} \
               --config-settings=override=cmake.options.ENABLE_GIL_PYTHON_API="$gil_option" \
               ${{ needs.openvino_download.outputs.ov_wheel_source }} \
               ${{ env.SRC_DIR }}
+        working-directory: ${{ env.OV_INSTALL_DIR }}
 
-          # Downstream tests run on Python 3.11 only, so make sure the wheel loads in its own interpreter
-          $python_exec_path -m pip install --no-deps ${{ env.WHEELS_DIR }}/openvino_genai-*.whl
-          $python_exec_path -c "import openvino_genai; print(openvino_genai.__version__)"
+      - name: Install GenAI wheel for smoke test
+        run: |
+          "$WHEEL_PYTHON" -m pip install --no-deps ${{ env.WHEELS_DIR }}/openvino_genai-*.whl
+        working-directory: ${{ env.OV_INSTALL_DIR }}
+
+      # Downstream tests run on Python 3.11 only, so check each wheel in its own interpreter.
+      - name: Smoke test GenAI wheel
+        run: |
+          "$WHEEL_PYTHON" -c "import openvino_genai; print(openvino_genai.__version__)"
         working-directory: ${{ env.OV_INSTALL_DIR }}
 
       - name: Show sccache stats
@@ -656,15 +668,31 @@ jobs:
           CMAKE_C_COMPILER_LAUNCHER: ""
         run: python -m pip install --prefer-binary -c "${{ env.SRC_DIR }}/tests/python_tests/constraints-wwb.txt" llama-cpp-python
 
+      - name: Install test dependencies
+        if: ${{ matrix.test.install_cmd != '' }}
+        run: ${{ matrix.test.install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
       - name: Tests
         run: ${{ matrix.test.cmd }}
         working-directory: ${{ env.SRC_DIR }}
-        env:
+        env: &wheel_test_env
           # Reruns tests that fail on Hugging Face Hub rate limits and network errors. Keep the pattern in sync with
           # WWB_TRANSIENT_ERROR in tools/who_what_benchmark/tests/conftest.py, which retries the failed wwb command.
           PYTEST_ADDOPTS: >-
             --reruns 2 --reruns-delay 30 --max-suite-reruns 2
             --only-rerun "Too Many Requests|\b5\d\d Server Error|Gateway Time-?out|Temporary failure in name resolution|Name or service not known|nodename nor servname provided|getaddrinfo failed|Connection reset by peer|forcibly closed by the remote host|Server disconnected without sending a response|Read timed out|The read operation timed out"
+
+      - name: Install dependencies for second test phase
+        if: ${{ matrix.test.second_install_cmd != '' }}
+        run: ${{ matrix.test.second_install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
+      - name: Tests (second phase)
+        if: ${{ matrix.test.second_cmd != '' }}
+        run: ${{ matrix.test.second_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+        env: *wheel_test_env
 
   genai_nodejs_tests:
     name: Node.js bindings tests (Node ${{ matrix.nodejs-version }})
