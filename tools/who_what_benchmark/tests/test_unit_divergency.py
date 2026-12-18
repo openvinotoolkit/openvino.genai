@@ -6,7 +6,7 @@ import pytest
 import torch
 from whowhatbench.whowhat_metrics import evaluate_divergency
 
-_VOCAB = {"zero": 0, "Yes": 9454, "No": 2753}
+_VOCAB = {"zero": 0, "Yes": 9454, "No": 2753, "The": 1, "cat": 2, "sat": 3, "on": 4, "a": 5, "mat": 6}
 
 
 class _WordTokenizer:
@@ -41,3 +41,16 @@ def test_divergency_does_not_treat_token_id_zero_as_empty():
     _, per_question = _divergency("zero", "zero")
     assert list(per_question["FDT"]) == [1]
     assert list(per_question["SDT"]) == [0]
+
+@pytest.mark.parametrize(
+    "gold, prediction, expected_sdt",
+    [
+        ("The cat sat on a mat", "The cat", 4),  # truncated answer, 4 tokens missing
+        ("The cat sat on a mat", "", 6),  # empty answer, all tokens missing
+        ("The cat sat on a mat", "The cat sat on a mat", 0),  # identical answer
+        ("The cat sat on a mat", "The cat sat on a mat Yes", 1),  # one extra token
+    ],
+)
+def test_divergency_sdt_counts_missing_tokens(gold, prediction, expected_sdt):
+    _, per_question = _divergency(gold, prediction)
+    assert list(per_question["SDT"]) == [expected_sdt]
