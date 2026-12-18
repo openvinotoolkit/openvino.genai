@@ -1,7 +1,7 @@
 certifi==2026.11.20
 cffi==2.1.1
 charset-normalizer==3.5.3
-cryptography==50.0.0
+cryptography==51.0.1
 idna==3.18
 packaging==26.4
 psycopg2-binary==2.9.12
