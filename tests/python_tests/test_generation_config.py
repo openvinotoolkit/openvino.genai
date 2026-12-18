@@ -412,6 +412,38 @@ def test_numpy_scalars_from_kwargs(config_source, fields):
         assert getattr(config, key) == value, key
 
 
+@pytest.mark.parametrize("config_source", ["kwargs", "update"])
+@pytest.mark.parametrize(
+    "stop_token_ids",
+    [
+        {np.int64(2), np.int64(3)},
+        [np.int64(2), np.int64(3)],
+        [np.int32(2), np.uint16(3)],
+        # token ids as they come from a Tokenizer.encode() result
+        set(np.array([2, 3], dtype=np.int64)),
+        list(np.array([2, 3], dtype=np.int64)),
+    ],
+)
+def test_numpy_integers_in_list_and_set_from_kwargs(config_source, stop_token_ids):
+    if config_source == "kwargs":
+        config = GenerationConfig(stop_token_ids=stop_token_ids)
+    else:
+        config = GenerationConfig()
+        config.update_generation_config(stop_token_ids=stop_token_ids)
+
+    assert config.stop_token_ids == {2, 3}
+
+
+@pytest.mark.parametrize("stop_token_ids", [{2, np.int64(3)}, [2, np.int64(3)]])
+def test_python_and_numpy_integers_mixed_from_kwargs(stop_token_ids):
+    assert GenerationConfig(stop_token_ids=stop_token_ids).stop_token_ids == {2, 3}
+
+
+def test_numpy_float_and_int_mixed_in_list_raise():
+    with pytest.raises(RuntimeError):
+        GenerationConfig(stop_token_ids=[np.float32(2.0), 3])
+
+
 def test_reasoning_config_defaults():
     config = ReasoningConfig()
     assert config.budget == 0
