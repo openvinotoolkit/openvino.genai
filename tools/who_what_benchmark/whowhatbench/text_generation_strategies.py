@@ -9,6 +9,7 @@ import numpy as np
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Protocol
+from torch.nn.utils.rnn import pad_sequence
 
 from whowhatbench.utils import patch_awq_for_inference, get_ignore_parameters_flag
 from whowhatbench.artifacts_manager import GenerationResults, Metrics
@@ -25,9 +26,11 @@ class TextGenerationContext:
     Attributes:
         reference_tokens: Prompt token ids stored by the reference model run. Used to score the target model
             on the identical input (e.g. for KL divergency). None if no reference data is available.
+        generation_config: Per-request configuration for a direct ContinuousBatchingPipeline call.
     """
 
     reference_tokens: np.ndarray | None = None
+    generation_config: Any = None
 
 
 class TextGenerationFn(Protocol):
@@ -50,6 +53,8 @@ class TextGenerationFn(Protocol):
 
 
 class BaseGenerationStrategy(ABC):
+    supports_batching = False
+
     def __init__(self, metrics_list: list = None):
         self.metrics_list = metrics_list
 
@@ -65,7 +70,7 @@ class BaseGenerationStrategy(ABC):
         self,
         model,
         tokenizer,
-        question,
+        question: str | list[str],
         max_new_tokens,
         skip_question,
         use_chat_template=False,
@@ -74,7 +79,7 @@ class BaseGenerationStrategy(ABC):
         assistant_confidence_threshold=0.0,
         generation_config_extra=None,
         context: TextGenerationContext | None = None,
-    ) -> GenerationResults:
+    ) -> GenerationResults | list[GenerationResults]:
         pass
 
     @property
@@ -115,7 +120,16 @@ class LlamaCPPGeneration(BaseGenerationStrategy):
         return GenerationResults(answer_text=output_text)
 
 
+def _first_sequence_per_prompt(sequences, prompt_count):
+    # HF/Optimum and GenAI LLMPipeline group return sequences for each prompt in consecutive rows.
+    if len(sequences) <= prompt_count:
+        return sequences
+    return sequences[:: len(sequences) // prompt_count]
+
+
 class GenAIGeneration(BaseGenerationStrategy):
+    supports_batching = True
+
     def __init__(self, metrics_list: list = None, **kwargs):
         super().__init__(metrics_list)
 
@@ -123,7 +137,7 @@ class GenAIGeneration(BaseGenerationStrategy):
         self,
         model,
         tokenizer,
-        question,
+        question: str | list[str],
         max_new_tokens,
         skip_question,
         use_chat_template=False,
@@ -132,116 +146,87 @@ class GenAIGeneration(BaseGenerationStrategy):
         assistant_confidence_threshold=0.0,
         generation_config_extra=None,
         context: TextGenerationContext | None = None,
-    ) -> GenerationResults:
-        if Metrics.TOKEN_SIMILARITY.value in self.metrics_list:
-            gen_fn = self.genai_generation_encoded
+    ) -> GenerationResults | list[GenerationResults]:
+        single_prompt = isinstance(question, str)
+        prompts = [question] if single_prompt else question
+        if context is not None and context.generation_config is not None:
+            output = model.generate(prompts, [context.generation_config] * len(prompts))
+            results = [
+                GenerationResults(
+                    answer_text=result.m_generation_ids[0],
+                    extended_perf_metrics=getattr(result, "extended_perf_metrics", None),
+                )
+                for result in output
+            ]
         else:
-            gen_fn = self.genai_generation
+            generate_kwargs = dict(
+                do_sample=False,
+                max_new_tokens=max_new_tokens,
+                apply_chat_template=use_chat_template,
+                num_assistant_tokens=num_assistant_tokens,
+                assistant_confidence_threshold=assistant_confidence_threshold,
+            )
+            if empty_adapters:
+                import openvino_genai
 
-        return gen_fn(
-            model,
-            tokenizer,
-            question,
-            max_new_tokens,
-            skip_question,
-            use_chat_template=use_chat_template,
-            empty_adapters=empty_adapters,
-            num_assistant_tokens=num_assistant_tokens,
-            assistant_confidence_threshold=assistant_confidence_threshold,
-            generation_config_extra=generation_config_extra,
-            context=context,
-        )
+                generate_kwargs["adapters"] = openvino_genai.AdapterConfig()
+            if generation_config_extra:
+                generate_kwargs.update(generation_config_extra)
 
-    def genai_generation(
-        self,
-        model,
-        tokenizer,
-        question,
-        max_new_tokens,
-        skip_question,
-        use_chat_template=False,
-        empty_adapters=False,
-        num_assistant_tokens=0,
-        assistant_confidence_threshold=0.0,
-        generation_config_extra=None,
-        context: TextGenerationContext | None = None,
-    ) -> GenerationResults:
-        kwargs = {}
-        if empty_adapters:
-            import openvino_genai
+            if self.metrics_list and Metrics.TOKEN_SIMILARITY.value in self.metrics_list:
+                results = self._generate_encoded(model, question, generate_kwargs)
+            else:
+                # A batch of one preserves DecodedResults and its per-model metrics.
+                output = model.generate(prompts, **generate_kwargs)
+                texts = [output] if isinstance(output, str) else output.texts
+                texts = _first_sequence_per_prompt(texts, len(prompts))
+                extended_perf_metrics = getattr(output, "extended_perf_metrics", None)
+                results = [
+                    GenerationResults(answer_text=text, extended_perf_metrics=extended_perf_metrics) for text in texts
+                ]
+        return results[0] if single_prompt else results
 
-            kwargs["adapters"] = openvino_genai.AdapterConfig()
-        if generation_config_extra:
-            kwargs.update(generation_config_extra)
-
-        # A batch of one preserves DecodedResults and its per-model metrics.
-        output = model.generate(
-            [question],
-            do_sample=False,
-            max_new_tokens=max_new_tokens,
-            apply_chat_template=use_chat_template,
-            num_assistant_tokens=num_assistant_tokens,
-            assistant_confidence_threshold=assistant_confidence_threshold,
-            **kwargs,
-        )
-
-        return GenerationResults(
-            answer_text=output.texts[0] if hasattr(output, "texts") else output,
-            extended_perf_metrics=getattr(output, "extended_perf_metrics", None),
-        )
-
-    def genai_generation_encoded(
-        self,
-        model,
-        tokenizer,
-        question,
-        max_new_tokens,
-        skip_question,
-        use_chat_template=False,
-        empty_adapters=False,
-        num_assistant_tokens=0,
-        assistant_confidence_threshold=0.0,
-        generation_config_extra=None,
-        context: TextGenerationContext | None = None,
-    ) -> GenerationResults:
-        kwargs = {}
-        if empty_adapters:
-            import openvino_genai
-
-            kwargs["adapters"] = openvino_genai.AdapterConfig()
-        if generation_config_extra:
-            kwargs.update(generation_config_extra)
-
+    @staticmethod
+    def _generate_encoded(model, question, generate_kwargs):
         tokenizer = model.get_tokenizer()
-
-        prompt = question
+        use_chat_template = generate_kwargs["apply_chat_template"]
         if use_chat_template:
             import openvino_genai
 
-            chat_history = openvino_genai.ChatHistory()
-            chat_history.append({"role": "user", "content": prompt})
-            prompt = tokenizer.apply_chat_template(chat_history, add_generation_prompt=True)
+            def apply_template(prompt):
+                return tokenizer.apply_chat_template(
+                    openvino_genai.ChatHistory([{"role": "user", "content": prompt}]), add_generation_prompt=True
+                )
 
-        tokenized_input = tokenizer.encode(prompt)
-        output = model.generate(
-            tokenized_input,
-            do_sample=False,
-            max_new_tokens=max_new_tokens,
-            apply_chat_template=use_chat_template,
-            num_assistant_tokens=num_assistant_tokens,
-            assistant_confidence_threshold=assistant_confidence_threshold,
-            **kwargs,
-        )
+            if isinstance(question, str):
+                question = apply_template(question)
+            else:
+                question = [apply_template(text) for text in question]
 
-        return GenerationResults(
-            answer_text=tokenizer.decode(output.tokens[0]),
-            prompt_input_ids=torch.from_numpy(tokenized_input.input_ids.data),
-            generated_token_ids=torch.Tensor(output.tokens[0]),
-            extended_perf_metrics=getattr(output, "extended_perf_metrics", None),
+        tokenized_input = tokenizer.encode(question, add_special_tokens=not use_chat_template, padding_side="left")
+        output = model.generate(tokenized_input, **generate_kwargs)
+        input_ids_data = tokenized_input.input_ids.data
+        generated_tokens = _first_sequence_per_prompt(output.tokens, input_ids_data.shape[0])
+        attention_masks = (
+            tokenized_input.attention_mask.data if len(input_ids_data) > 1 else [None] * len(input_ids_data)
         )
+        extended_perf_metrics = getattr(output, "extended_perf_metrics", None)
+        return [
+            GenerationResults(
+                answer_text=tokenizer.decode(tokens),
+                prompt_input_ids=torch.from_numpy(
+                    (input_ids[attention_mask == 1] if attention_mask is not None else input_ids)[None]
+                ),
+                generated_token_ids=torch.Tensor(tokens),
+                extended_perf_metrics=extended_perf_metrics,
+            )
+            for input_ids, attention_mask, tokens in zip(input_ids_data, attention_masks, generated_tokens, strict=True)
+        ]
 
 
 class OptimumHFGeneration(BaseGenerationStrategy):
+    supports_batching = True
+
     def __init__(self, metrics_list: list = None, **kwargs):
         super().__init__(metrics_list)
 
@@ -249,7 +234,7 @@ class OptimumHFGeneration(BaseGenerationStrategy):
         self,
         model,
         tokenizer,
-        prompt,
+        prompt: str | list[str],
         max_new_tokens,
         crop_question,
         use_chat_template=False,
@@ -258,42 +243,70 @@ class OptimumHFGeneration(BaseGenerationStrategy):
         assistant_confidence_threshold=0.0,
         generation_config_extra=None,
         context: TextGenerationContext | None = None,
-    ) -> GenerationResults:
-        is_awq = getattr(model, "is_awq", None) is not None
-        device = "cpu"
-        if hasattr(model, "device"):
-            device = model.device
+    ) -> GenerationResults | list[GenerationResults]:
+        single_prompt = isinstance(prompt, str)
+        prompts = [prompt] if single_prompt else prompt
+        device = getattr(model, "device", "cpu")
+        encoded = []
+        for text in prompts:
+            if use_chat_template:
+                inputs = tokenizer.apply_chat_template(
+                    [{"role": "user", "content": text}],
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    return_tensors="pt",
+                    return_dict=True,
+                ).to(device)
+            else:
+                inputs = tokenizer(text, return_tensors="pt").to(device)
+            encoded.append(inputs)
 
-        if use_chat_template:
-            message = [{"role": "user", "content": prompt}]
-            inputs = tokenizer.apply_chat_template(
-                message, tokenize=True, add_generation_prompt=True, return_tensors="pt", return_dict=True
-            ).to(device)
-        else:
-            inputs = tokenizer(prompt, return_tensors="pt").to(device)
+        if "token_type_ids" in encoded[0] and "token_type_ids" not in inspect.signature(model.forward).parameters:
+            for inputs in encoded:
+                inputs.pop("token_type_ids", None)
 
-        if "token_type_ids" in inputs and "token_type_ids" not in list(
-            inspect.signature(model.forward).parameters.keys()
-        ):
-            inputs.pop("token_type_ids")
+        batch_inputs = encoded[0]
+        if len(encoded) > 1:
+            pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+            if pad_token_id is None:
+                pad_token_id = model.generation_config.pad_token_id
+            batch_inputs = {}
+            for key in encoded[0]:
+                rows = [inputs[key][0] for inputs in encoded]
+                fill = pad_token_id if key == "input_ids" else 0
+                batch_inputs[key] = pad_sequence(rows, batch_first=True, padding_value=fill, padding_side="left")
+        padded_len = batch_inputs["input_ids"].shape[-1]
 
-        if is_awq:
-            with patch_awq_for_inference(is_awq):
-                tokens = model.generate(
-                    **inputs, do_sample=False, max_new_tokens=max_new_tokens, **get_ignore_parameters_flag()
-                )
-        else:
+        with patch_awq_for_inference(getattr(model, "is_awq", None) is not None):
             tokens = model.generate(
-                **inputs, do_sample=False, max_new_tokens=max_new_tokens, **get_ignore_parameters_flag()
+                **batch_inputs, do_sample=False, max_new_tokens=max_new_tokens, **get_ignore_parameters_flag()
             )
-        if crop_question:
-            tokens = tokens[:, inputs["input_ids"].shape[-1] :]
+        tokens = _first_sequence_per_prompt(tokens, len(prompts))
 
-        return GenerationResults(
-            answer_text=tokenizer.batch_decode(tokens, skip_special_tokens=True)[0],
-            prompt_input_ids=inputs["input_ids"],
-            generated_token_ids=tokens,
-        )
+        eos_token_ids = None
+        eos_token_id = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+        if isinstance(eos_token_id, int):
+            eos_token_id = [eos_token_id]
+        if eos_token_id:
+            eos_token_ids = torch.tensor(eos_token_id, device=tokens.device)
+
+        results = []
+        for row, inputs in enumerate(encoded):
+            end = tokens.shape[-1]
+            if eos_token_ids is not None:
+                eos_positions = torch.isin(tokens[row, padded_len:], eos_token_ids).nonzero()
+                if len(eos_positions):
+                    end = padded_len + eos_positions[0, 0].item() + 1
+            start = padded_len if crop_question else padded_len - inputs["input_ids"].shape[-1]
+            row_tokens = tokens[row : row + 1, start:end]
+            results.append(
+                GenerationResults(
+                    answer_text=tokenizer.batch_decode(row_tokens, skip_special_tokens=True)[0],
+                    prompt_input_ids=inputs["input_ids"],
+                    generated_token_ids=row_tokens,
+                )
+            )
+        return results[0] if single_prompt else results
 
 
 class KLDivergencyGeneration(BaseGenerationStrategy):
@@ -539,7 +552,12 @@ class GenerationStrategy:
 
         strategies = []
         if is_answer_requested:
-            strategies.append(GenerationStrategy._create_self_sufficient(metrics_list, is_genai, is_llamacpp))
+            if is_genai:
+                strategies.append(GenAIGeneration(metrics_list))
+            elif is_llamacpp:
+                strategies.append(LlamaCPPGeneration(metrics_list))
+            else:
+                strategies.append(OptimumHFGeneration(metrics_list))
         if is_kl_requested:
             strategies.append(
                 GenerationStrategy._create_reference(metrics_list, is_genai, is_llamacpp, kld_ctx, kld_chunk)
@@ -548,14 +566,6 @@ class GenerationStrategy:
         if len(strategies) == 1:
             return strategies[0]
         return CompositeGenerationStrategy(strategies, metrics_list)
-
-    @staticmethod
-    def _create_self_sufficient(metrics_list, is_genai, is_llamacpp) -> BaseGenerationStrategy:
-        if is_genai:
-            return GenAIGeneration(metrics_list)
-        if is_llamacpp:
-            return LlamaCPPGeneration(metrics_list)
-        return OptimumHFGeneration(metrics_list)
 
     @staticmethod
     def _create_reference(metrics_list, is_genai, is_llamacpp, kld_ctx, kld_chunk) -> BaseGenerationStrategy:

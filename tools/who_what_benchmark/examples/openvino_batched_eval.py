@@ -79,7 +79,7 @@ if os.path.exists(GT_DATA_FILE):
         test_data=data_dict,
         generation_config=generation_config,
         max_new_tokens=MAX_NEW_TOKENS,
-        seqs_per_request=3,
+        batch_size=3,
     )
 else:
     evaluator = whowhatbench.TextEvaluator(
@@ -88,7 +88,7 @@ else:
         test_data=data_dict,
         generation_config=generation_config,
         max_new_tokens=MAX_NEW_TOKENS,
-        seqs_per_request=3,
+        batch_size=3,
     )
     evaluator.dump_gt("gt_data.csv")
 

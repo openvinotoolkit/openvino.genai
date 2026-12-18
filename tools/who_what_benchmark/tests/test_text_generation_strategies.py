@@ -154,6 +154,21 @@ def test_cli_genai_self_sufficient_strategy(chdir_tmp):
     assert "kl_divergency" not in metrics.columns
 
 
+def test_genai_batch_keeps_first_completion_per_prompt():
+    from openvino_genai import LLMPipeline
+
+    model = LLMPipeline(base_model_path, "CPU")
+    prompts = ["The capital of France is", "Water freezes at"]
+    beam_config = {"num_beams": 2, "num_return_sequences": 2}
+    native = model.generate(prompts, max_new_tokens=4, do_sample=False, apply_chat_template=False, **beam_config)
+
+    strategy = GenerationStrategy.create([SIMILARITY], is_genai=True, is_llamacpp=False)
+    results = strategy.run_generation(model, None, prompts, 4, True, generation_config_extra=beam_config)
+
+    assert len(native.texts) == 4
+    assert [result.answer_text for result in results] == [native.texts[0], native.texts[2]]
+
+
 def test_cli_reference_strategy_kl_divergency(tmp_path):
     gt_data, metrics = _run_text_wwb(tmp_path, [KL_DIVERGENCY])
 

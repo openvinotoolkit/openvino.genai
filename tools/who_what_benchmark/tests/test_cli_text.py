@@ -1,6 +1,7 @@
 # Copyright (C) 2023-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pandas as pd
 import pytest
 import logging
@@ -176,11 +177,7 @@ def test_text_language(tmp_path):
     assert "马克" in data["prompts"].values[0]
 
 
-@pytest.mark.parametrize(
-    ("model_id"),
-    [(model_id)],
-)
-def test_text_hf_model(model_id, tmp_path):
+def test_text_hf_model(tmp_path):
     temp_file_name = tmp_path / "gt.csv"
     run_wwb(
         [
@@ -189,7 +186,11 @@ def test_text_hf_model(model_id, tmp_path):
             "--gt-data",
             temp_file_name,
             "--num-samples",
-            "1",
+            "2",
+            "--batch-size",
+            "2",
+            "--max_new_tokens",
+            "4",
             "--device",
             "CPU",
             "--short-prompt",
@@ -197,7 +198,7 @@ def test_text_hf_model(model_id, tmp_path):
         ]
     )
     data = pd.read_csv(temp_file_name)
-    assert len(data["prompts"].values) == 1
+    assert len(data["prompts"]) == 2
 
 
 @pytest.mark.parametrize("les_predictor", [False, True], ids=["default", "les_predictor"])
@@ -214,6 +215,10 @@ def test_text_genai_model(les_predictor, tmp_path):
             target_model_path,
             "--num-samples",
             "2",
+            "--batch-size",
+            "2",
+            "--max_new_tokens",
+            "4",
             "--device",
             "CPU",
             "--genai",
@@ -225,6 +230,62 @@ def test_text_genai_model(les_predictor, tmp_path):
     assert "## Reference text" not in output
     if les_predictor:
         assert f"LES predictor: {extra_args[1]}" in output
+
+
+@pytest.mark.parametrize("genai", [False, True], ids=["optimum", "genai"])
+def test_text_batch_size(genai, tmp_path, monkeypatch):
+    from openvino_genai import LLMPipeline
+    from whowhatbench.wwb import main
+
+    prompts = ["Hi", "What is OpenVINO?", "Tell me a story"]
+    dataset_path = tmp_path / "prompts.csv"
+    pd.DataFrame({"prompts": prompts}).to_csv(dataset_path, index=False)
+    model_class = LLMPipeline if genai else OVModelForCausalLM
+    generate = model_class.generate
+    batch_sizes = []
+
+    def record_batch(model, *args, **kwargs):
+        input_ids = args[0].input_ids if genai else kwargs["input_ids"]
+        batch_sizes.append(input_ids.shape[0])
+        return generate(model, *args, **kwargs)
+
+    monkeypatch.setattr(model_class, "generate", record_batch)
+    results = []
+    for batch_size, expected_sizes in ((1, [1, 1, 1]), (2, [2, 1])):
+        run_dir = tmp_path / f"bs_{batch_size}"
+        run_dir.mkdir()
+        monkeypatch.chdir(run_dir)
+        batch_sizes.clear()
+        argv = [
+            "wwb",
+            "--base-model",
+            base_model_path,
+            "--gt-data",
+            "gt.csv",
+            "--dataset",
+            str(dataset_path),
+            "--short-prompt",
+            "--max_new_tokens",
+            "4",
+            "--metrics",
+            "divergency",
+            "token_similarity",
+            "--batch-size",
+            str(batch_size),
+        ]
+        if genai:
+            argv.append("--genai")
+        monkeypatch.setattr(sys, "argv", argv)
+        main()
+        assert batch_sizes == expected_sizes
+        df = pd.read_csv("gt.csv", keep_default_na=False)
+        result = {"answers": df["answers"].tolist()}
+        assert len(result["answers"]) == len(prompts) and all(result["answers"])
+        for column in ("prompt_input_ids_path", "generated_token_ids_path"):
+            result[column] = [np.load(path) for path in df[column]]
+        results.append(result)
+
+    np.testing.assert_equal(results[0], results[1])
 
 
 def test_text_genai_cb_model(tmp_path):
