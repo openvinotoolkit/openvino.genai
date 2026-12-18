@@ -735,6 +735,31 @@ def test_sensevoice_use_itn_changes_transcription(sample_from_dataset, pipelines
     assert text_without_itn != text_with_itn
 
 
+def test_asr_generation_config_context():
+    config = ov_genai.ASRGenerationConfig()
+    assert config.context is None
+
+    config.context = "Terms: OpenVINO, Qwen"
+    assert config.context == "Terms: OpenVINO, Qwen"
+
+
+@pytest.mark.parametrize(
+    "pipelines_fixture",
+    get_model_pipeline_pair_params([(QWEN3_ASR_MODEL_ID, PipelineType.ASR)]) + QWEN3_ASR_SPLIT_EXPORT_ASR_PARAMS,
+    indirect=True,
+)
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_qwen3_asr_context_is_accepted(sample_from_dataset, pipelines_fixture):
+    _, genai_pipe, _, _ = pipelines_fixture
+
+    # Tiny random model: its output does not depend on the prompt, so only check that `context` is accepted.
+    result = genai_pipe.generate(
+        sample_from_dataset, language="English", max_new_tokens=50, context="Terms: OpenVINO, Qwen"
+    )
+
+    assert len(result.texts) == 1
+
+
 @pytest.mark.sensevoice
 @pytest.mark.parametrize("generate_kwargs", [{}, {"language": "en", "use_itn": True}], ids=["default", "en_itn"])
 def test_sensevoice_batch_matches_single(generate_kwargs):

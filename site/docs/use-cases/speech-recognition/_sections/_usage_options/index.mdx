@@ -411,6 +411,33 @@ On NPU, the `mask_padding` pipeline property selects how the padding of a chunk 
 When streaming audio that is split into chunks, tokens of consecutive chunks are written without a separator. For space-delimited languages the streamed text can miss the space between chunks that is present in `texts`. A streamer that requests to stop skips the remaining chunks.
 :::
 
+### Qwen3-ASR-specific Options
+
+:::info
+These features are specific to Qwen3-ASR used with `ASRPipeline`. They do not apply to other ASR model architectures.
+:::
+
+#### Context
+
+Qwen3-ASR accepts an optional `context` string. The text is placed in the system message of the prompt, before the audio. If `context` is not set, the system message is empty.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = ov_genai.ASRPipeline(model_path, "CPU")
+
+        result = pipe.generate(raw_speech, context="Terms: OpenVINO, Qwen")
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::genai::ASRPipeline pipe(model_path, "CPU");
+
+        auto result = pipe.generate(raw_speech, ov::genai::context("Terms: OpenVINO, Qwen"));
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
 ### Whisper-specific Features
 
 :::info
