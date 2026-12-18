@@ -7,7 +7,6 @@ import openvino as ov
 from huggingface_hub import snapshot_download
 from openvino_genai import VLMPipeline
 from openvino_genai._cli.exporters import get_native_exporter
-
 from utils.export import export_with_genai_cli, native_genai_cli_model_type
 from utils.network import retry_request
 
@@ -15,6 +14,7 @@ from utils.network import retry_request
 SUPPORTED_ARCHITECTURES = {
     "molmo2": "optimum-intel-internal-testing/tiny-random-molmo2",
 }
+EXPORTER_ONLY_MODELS = {"voxtral_realtime"}
 
 # The OpenVINO GenAI pipeline and the IRs of every task the native exporters produce.
 TASK_PIPELINES = {
