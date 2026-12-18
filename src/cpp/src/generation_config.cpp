@@ -393,7 +393,6 @@ void GenerationConfig::validate() const {
     } else {
         // parameters requiring beam search
         // OPENVINO_ASSERT(num_beam_groups == 1, "'num_beam_groups' is supported by beam search only and should be 1 otherwise, but got ", num_beam_groups);
-        // OPENVINO_ASSERT(no_repeat_ngram_size == std::numeric_limits<size_t>::max(), "'no_repeat_ngram_size' is supported only by beam search, otherwise should be set to max of size_t, but got ", no_repeat_ngram_size);
         // OPENVINO_ASSERT(diversity_penalty == 0.0f, "'diversity_penalty' is set to ", diversity_penalty, " (default is 0.0f), which is supported only by beam search sampling");
         // OPENVINO_ASSERT(length_penalty == 1.0f, "'length_penalty' is set to ", length_penalty, " (default is 1.0f), which is supported only by beam search sampling");
     }
@@ -410,6 +409,9 @@ void GenerationConfig::validate() const {
         OPENVINO_ASSERT(num_beams == 1,
                         "Tree search (EAGLE) is incompatible with beam search; "
                         "set tree_depth=0 or num_beams=1");
+        OPENVINO_ASSERT(no_repeat_ngram_size == 0 || no_repeat_ngram_size == std::numeric_limits<size_t>::max(),
+                        "Tree search (EAGLE) does not support 'no_repeat_ngram_size'; "
+                        "set tree_depth=0 or leave 'no_repeat_ngram_size' unset");
         OPENVINO_ASSERT(branching_factor > 0,
                         "'branching_factor' must be > 0 when tree search is enabled, but got ",
                         branching_factor);
