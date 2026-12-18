@@ -4,6 +4,7 @@
 #include "include/helper.hpp"
 
 #include <cmath>
+#include <limits>
 #include <typeindex>
 
 #include "include/addon.hpp"
@@ -597,6 +598,16 @@ ov::genai::StructuredOutputConfig::Tag js_to_cpp<ov::genai::StructuredOutputConf
         js_to_cpp<std::string>(env, obj.Get("end")));
 }
 
+static std::optional<int> read_max_whitespace_count(const Napi::Env& env, const Napi::Object& obj) {
+    if (!obj.Has("maxWhitespaceCount") || obj.Get("maxWhitespaceCount").IsUndefined()) {
+        return std::nullopt;
+    }
+    const double value = js_to_cpp<double>(env, obj.Get("maxWhitespaceCount"));
+    OPENVINO_ASSERT(std::isfinite(value) && std::trunc(value) == value && value > 0 && value <= std::numeric_limits<int>::max(),
+                    "maxWhitespaceCount must be a positive 32-bit integer, got ", value);
+    return static_cast<int>(value);
+}
+
 template <>
 ov::genai::StructuredOutputConfig::StructuralTag js_to_cpp<ov::genai::StructuredOutputConfig::StructuralTag>(
     const Napi::Env& env,
@@ -613,7 +624,8 @@ ov::genai::StructuredOutputConfig::StructuralTag js_to_cpp<ov::genai::Structured
     if (tag_type == "Regex") {
         return ov::genai::StructuredOutputConfig::Regex(js_to_cpp<std::string>(env, obj.Get("value")));
     } else if (tag_type == "JSONSchema") {
-        return ov::genai::StructuredOutputConfig::JSONSchema(js_to_cpp<std::string>(env, obj.Get("value")));
+        return ov::genai::StructuredOutputConfig::JSONSchema(js_to_cpp<std::string>(env, obj.Get("value")),
+                                                             read_max_whitespace_count(env, obj));
     } else if (tag_type == "EBNF") {
         return ov::genai::StructuredOutputConfig::EBNF(js_to_cpp<std::string>(env, obj.Get("value")));
     } else if (tag_type == "ConstString") {
@@ -622,7 +634,8 @@ ov::genai::StructuredOutputConfig::StructuralTag js_to_cpp<ov::genai::Structured
         return ov::genai::StructuredOutputConfig::AnyText();
     } else if (tag_type == "QwenXMLParametersFormat") {
         return ov::genai::StructuredOutputConfig::QwenXMLParametersFormat(
-            js_to_cpp<std::string>(env, obj.Get("jsonSchema")));
+            js_to_cpp<std::string>(env, obj.Get("jsonSchema")),
+            read_max_whitespace_count(env, obj));
     } else if (tag_type == "Concat") {
         std::vector<ov::genai::StructuredOutputConfig::StructuralTag> elements;
         auto js_elements = obj.Get("elements");
@@ -1436,6 +1449,9 @@ Napi::Value cpp_to_js<ov::genai::StructuredOutputConfig::StructuralTag, Napi::Va
                        Napi::Object obj = Napi::Object::New(env);
                        obj.Set("structuralTagType", Napi::String::New(env, "JSONSchema"));
                        obj.Set("value", Napi::String::New(env, g.value));
+                       if (g.max_whitespace_count.has_value()) {
+                           obj.Set("maxWhitespaceCount", Napi::Number::New(env, *g.max_whitespace_count));
+                       }
                        return obj;
                    },
                    [&env](const SOC::EBNF& g) -> Napi::Value {
@@ -1459,6 +1475,9 @@ Napi::Value cpp_to_js<ov::genai::StructuredOutputConfig::StructuralTag, Napi::Va
                        Napi::Object obj = Napi::Object::New(env);
                        obj.Set("structuralTagType", Napi::String::New(env, "QwenXMLParametersFormat"));
                        obj.Set("jsonSchema", Napi::String::New(env, g.json_schema));
+                       if (g.max_whitespace_count.has_value()) {
+                           obj.Set("maxWhitespaceCount", Napi::Number::New(env, *g.max_whitespace_count));
+                       }
                        return obj;
                    },
                    [&env](const std::shared_ptr<SOC::Concat>& g) -> Napi::Value {

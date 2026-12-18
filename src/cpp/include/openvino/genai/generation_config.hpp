@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <variant>
 #include <string>
 #include <sstream>
@@ -132,6 +133,20 @@ public:
         return stream.str();
     }
 
+private:
+    static std::string max_whitespace_count_to_json(const std::optional<int>& max_whitespace_count) {
+        if (!max_whitespace_count.has_value()) {
+            return "";
+        }
+        OPENVINO_ASSERT(*max_whitespace_count > 0, "max_whitespace_count must be positive, got ", *max_whitespace_count);
+        return "\"max_whitespace_cnt\": " + std::to_string(*max_whitespace_count) + ", ";
+    }
+
+    static std::string max_whitespace_count_to_string(const std::optional<int>& max_whitespace_count) {
+        return max_whitespace_count.has_value() ? ", max_whitespace_count=" + std::to_string(*max_whitespace_count) : "";
+    }
+
+public:
     // base grammar types for structural tags construction
     /**
      * @brief Regex structural tag constrains output using a regular expression.
@@ -155,20 +170,25 @@ public:
     /**
      * @brief JSONSchema structural tag constrains output to a JSON document that
      *        must conform to the provided JSON Schema string.
+     * @param max_whitespace_count Maximum number of consecutive whitespace characters allowed
+     *        between JSON tokens. Unset means unlimited.
      */
     struct JSONSchema {
         std::string value;
+        std::optional<int> max_whitespace_count;
 
         JSONSchema() = default;
-        JSONSchema(const std::string& schema) : value(schema) {}
+        JSONSchema(const std::string& schema, std::optional<int> max_whitespace_count = std::nullopt)
+            : value(schema), max_whitespace_count(max_whitespace_count) {}
         std::string to_string() const {
-            return "JSONSchema(\"" + value + "\")";
+            return "JSONSchema(\"" + value + "\"" + max_whitespace_count_to_string(max_whitespace_count) + ")";
         }
         std::string to_json() const {
-            return std::string("{\"type\": \"json_schema\", \"json_schema\": ") + value + "}";
+            return std::string("{\"type\": \"json_schema\", ") + max_whitespace_count_to_json(max_whitespace_count) +
+                   "\"json_schema\": " + value + "}";
         }
         bool operator==(const JSONSchema& other) const {
-            return value == other.value;
+            return value == other.value && max_whitespace_count == other.max_whitespace_count;
         }
     };
 
@@ -232,20 +252,25 @@ public:
      * @brief QwenXMLParametersFormat instructs the generator to output an XML
      *        parameters block derived from the provided JSON schema. This is a
      *        specialized helper for Qwen-style XML parameter formatting.
+    * @param max_whitespace_count Maximum whitespace at grammar-generated whitespace positions.
+    *        Does not constrain string values. Unset means unlimited.
      */
     struct QwenXMLParametersFormat {
         std::string json_schema;
+        std::optional<int> max_whitespace_count;
 
         QwenXMLParametersFormat() = default;
-        QwenXMLParametersFormat(const std::string& schema) : json_schema(schema) {};
+        QwenXMLParametersFormat(const std::string& schema, std::optional<int> max_whitespace_count = std::nullopt)
+            : json_schema(schema), max_whitespace_count(max_whitespace_count) {}
         std::string to_json() const {
-            return std::string("{\"type\": \"qwen_xml_parameter\", \"json_schema\": ") + json_schema + "}";
+            return std::string("{\"type\": \"qwen_xml_parameter\", ") + max_whitespace_count_to_json(max_whitespace_count) +
+                   "\"json_schema\": " + json_schema + "}";
         };
         std::string to_string() const {
-            return "QwenXMLParametersFormat(json_schema=" + json_schema + ")";
+            return "QwenXMLParametersFormat(json_schema=" + json_schema + max_whitespace_count_to_string(max_whitespace_count) + ")";
         };
         bool operator==(const QwenXMLParametersFormat& other) const {
-            return json_schema == other.json_schema;
+            return json_schema == other.json_schema && max_whitespace_count == other.max_whitespace_count;
         }
     };
 

@@ -8,21 +8,23 @@ import { describe, it, before } from "node:test";
 const { STRUCTURED_OUTPUT_LLM_PATH } = process.env;
 
 if (!STRUCTURED_OUTPUT_LLM_PATH) {
-  throw new Error("Please set STRUCTURED_OUTPUT_LLM_PATH environment variable to run the tests.");
+  throw new Error(
+    "Please set STRUCTURED_OUTPUT_LLM_PATH environment variable to run the tests.",
+  );
 }
+
+const person = {
+  properties: {
+    name: { pattern: "^[A-Z][a-z]{1,20}$", type: "string" },
+    age: { maximum: 128, minimum: 0, type: "integer" },
+    city: { enum: ["Dublin", "Dubai", "Munich"], type: "string" },
+  },
+  required: ["name", "age", "city"],
+  type: "object",
+};
 
 describe("LLMPipeline.generate() with generation config", () => {
   let pipeline = null;
-
-  const person = {
-    properties: {
-      name: { pattern: "^[A-Z][a-z]{1,20}$", type: "string" },
-      age: { maximum: 128, minimum: 0, type: "integer" },
-      city: { enum: ["Dublin", "Dubai", "Munich"], type: "string" },
-    },
-    required: ["name", "age", "city"],
-    type: "object",
-  };
 
   before(async function () {
     pipeline = await LLMPipeline(STRUCTURED_OUTPUT_LLM_PATH, "CPU");
@@ -391,5 +393,14 @@ digit ::= "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"`),
     const res = await pipeline.generate(prompt, generationConfig);
     const text = res.texts[0];
     assert.equal(text, "abc", `Unexpected output: ${text}`);
+  });
+});
+
+describe("StructuredOutputConfig maxWhitespaceCount", () => {
+  it("preserves optional limits on schema tags", () => {
+    for (const createTag of [StructuredOutputConfig.JSONSchema, StructuredOutputConfig.QwenXMLParametersFormat]) {
+      assert.equal(createTag("{}").maxWhitespaceCount, undefined);
+      assert.equal(createTag("{}", 1).maxWhitespaceCount, 1);
+    }
   });
 });
