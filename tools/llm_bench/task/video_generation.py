@@ -35,7 +35,7 @@ def collect_input_args(
     height: int | None,
     num_steps: int | None,
     num_frames: int | None,
-    frame_rate: int | None,
+    frame_rate: float | None,
     image_as_ov_tensor: bool | None = None,
 ):
     input_args = {}
@@ -218,6 +218,8 @@ class TextToVideoOptimum(CommonPipeline):
             input_token_size += self.get_input_tokens_num(input_param["negative_prompt"])
         org_num_steps = self.num_steps
         self.num_steps = input_args["num_inference_steps"]
+        org_frame_rate = self.frame_rate
+        self.frame_rate = input_args["frame_rate"]
         self.print_batch_size_info(iter_num, input_args)
 
         self.mem_consumption_meter.start(iter_num)
@@ -241,6 +243,7 @@ class TextToVideoOptimum(CommonPipeline):
             bench_hook,
         )
         self.num_steps = org_num_steps
+        self.frame_rate = org_frame_rate
         self.time_collection_hook.clear_statistics()
         return iter_data, []
 
@@ -383,6 +386,8 @@ class TextToVideoGenAI(CommonPipeline):
 
         org_num_steps = self.num_steps
         self.num_steps = input_args["num_inference_steps"]
+        org_frame_rate = self.frame_rate
+        self.frame_rate = input_args["frame_rate"]
         self.print_batch_size_info(iter_num, input_args)
 
         self.mem_consumption_meter.start(iter_num)
@@ -401,6 +406,7 @@ class TextToVideoGenAI(CommonPipeline):
         )
 
         self.num_steps = org_num_steps
+        self.frame_rate = org_frame_rate
         return iter_data, []
 
 
