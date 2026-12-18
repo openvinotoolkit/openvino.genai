@@ -127,9 +127,14 @@ ov::genai::StreamingStatus stream_tokens(const std::shared_ptr<ov::genai::Stream
 }
 
 /// Pipeline-level metrics: every batch of generated tokens with its time (TTFT, TPOT and throughput follow from them).
+/// IPOT is the mean of m_token_infer_durations per output token, so a step's time is split over the tokens it emitted.
 void record_generated(ov::genai::RawPerfMetrics& raw, double ms, size_t tokens) {
     const ov::genai::MicroSeconds duration(static_cast<float>(ms * 1000.0));
-    raw.m_token_infer_durations.emplace_back(duration);
+    if (tokens > 0) {
+        raw.m_token_infer_durations.insert(raw.m_token_infer_durations.end(),
+                                           tokens,
+                                           duration / static_cast<float>(tokens));
+    }
     raw.m_inference_durations[0] += duration;
     raw.m_new_token_times.emplace_back(SteadyClock::now());
     raw.m_batch_sizes.emplace_back(tokens);

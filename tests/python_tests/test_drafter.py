@@ -162,6 +162,8 @@ def test_drafter_output_matches_greedy(drafter_pipe, reference, mode):
     assert perf.get_num_generated_tokens() == MAX_NEW_TOKENS
     assert perf.get_ttft().mean > 0
     assert perf.get_throughput().mean > 0
+    # IPOT is per output token, also when a step emits several tokens.
+    assert perf.get_ipot().mean == pytest.approx(perf.get_inference_duration().mean / MAX_NEW_TOKENS, rel=1e-3)
     metrics = result.extended_perf_metrics
     assert metrics is not None
     if mode == "empty":
