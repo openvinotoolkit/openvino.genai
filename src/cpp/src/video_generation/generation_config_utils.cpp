@@ -16,10 +16,13 @@ void validate_generation_config(const VideoGenerationConfig& config) {
     if (!requests_classifier_free_guidance(config) && config.negative_prompt != std::nullopt) {
         GENAI_WARN("Guidance scale <= 1.0 ignores negative prompt");
     }
-    OPENVINO_ASSERT(!config.decode_timestep.has_value() || std::isfinite(*config.decode_timestep),
-                    "decode_timestep must be finite");
-    OPENVINO_ASSERT(!config.decode_noise_scale.has_value() || std::isfinite(*config.decode_noise_scale),
-                    "decode_noise_scale must be finite");
+    OPENVINO_ASSERT(!config.decode_timestep.has_value() ||
+                        (std::isfinite(*config.decode_timestep) && *config.decode_timestep >= 0.0f),
+                    "decode_timestep must be finite and non-negative");
+    OPENVINO_ASSERT(!config.decode_noise_scale.has_value() ||
+                        (std::isfinite(*config.decode_noise_scale) && *config.decode_noise_scale >= 0.0f &&
+                         *config.decode_noise_scale <= 1.0f),
+                    "decode_noise_scale must be finite and in [0.0, 1.0]");
 }
 
 void resolve_negative_prompt(VideoGenerationConfig& config) {
