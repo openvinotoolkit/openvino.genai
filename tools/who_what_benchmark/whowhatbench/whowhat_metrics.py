@@ -138,9 +138,10 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
             fdt_list.append(fdt)
 
             num_matched = sum(block.size for block in blocks)
-            sdt = len(b_indexes) - num_matched
+            length = max(len(a_indexes) , len(b_indexes))
+            sdt = length - num_matched
             sdt_list.append(sdt)
-            sdt_norm = sdt / len(b_indexes)
+            sdt_norm = sdt / length
             sdtn_list.append(sdt_norm)
 
             if DEBUG:
