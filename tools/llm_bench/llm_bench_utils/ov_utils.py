@@ -20,7 +20,6 @@ from llm_bench_utils.tts_utils import (
     DEFAULT_KOKORO_VOICE,
     resolve_kokoro_speaker_embedding,
 )
-from transformers import pipeline
 import queue
 from transformers.generation.streamers import BaseStreamer
 from openvino_genai import StreamingStatus
@@ -710,6 +709,8 @@ def create_speech_2_txt_model(model_path, device, memory_data_collector, **kwarg
     elif use_case.model_type == "sense-voice":
         pipe = SenseVoiceOptimumPipeline(model=ov_model)
     elif use_case.model_type == "whisper":
+        from transformers import pipeline
+
         pipe = pipeline(
             "automatic-speech-recognition",
             model=ov_model,
