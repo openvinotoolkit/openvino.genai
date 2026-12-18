@@ -473,12 +473,279 @@ def test_fallback_imports_export_configs_only_with_supported_transformers(monkey
 def test_native_exporters_are_found_through_their_registration():
     from openvino_genai._cli.exporters import get_native_exporter
     from openvino_genai._cli.exporters.molmo2 import Molmo2Exporter
+    from openvino_genai._cli.exporters.voxtral_realtime import VoxtralRealtimeExporter
 
     assert get_native_exporter("molmo2", None) is Molmo2Exporter
     assert get_native_exporter("molmo2", "transformers") is Molmo2Exporter
+    assert get_native_exporter("voxtral_realtime", None) is VoxtralRealtimeExporter
+    assert get_native_exporter("voxtral_realtime", "transformers") is VoxtralRealtimeExporter
     assert get_native_exporter("molmo2", "diffusers") is None
+    assert get_native_exporter("voxtral_realtime", "diffusers") is None
     assert get_native_exporter("llama", None) is None
     assert get_native_exporter(None, None) is None
+
+
+def test_voxtral_realtime_exporter_metadata_and_masks():
+    import torch
+    from openvino_genai._cli.exporters.voxtral_realtime import VoxtralRealtimeExporter
+    from openvino_genai._cli.exporters.voxtral_realtime.export import _paged_attention_masks
+
+    assert VoxtralRealtimeExporter.MODEL_TYPE == "voxtral_realtime"
+    assert VoxtralRealtimeExporter.TASKS == ("automatic-speech-recognition",)
+    assert VoxtralRealtimeExporter.TRANSFORMERS_VERSION == "5.15.1"
+    VoxtralRealtimeExporter.validate_args(_export_args("-m", "model", "--task", "automatic-speech-recognition", "out"))
+
+    attention_mask = torch.ones((1, 5), dtype=torch.int64)
+    full_mask, no_sliding_mask = _paged_attention_masks(attention_mask, 2, None, torch.float32)
+    assert no_sliding_mask is None
+    assert full_mask.shape == (1, 1, 2, 5)
+    assert full_mask[0, 0, 0, 4] == torch.finfo(torch.float32).min
+
+    _, sliding_mask = _paged_attention_masks(attention_mask, 2, 2, torch.float32)
+    assert sliding_mask[0, 0, 1, 2] == torch.finfo(torch.float32).min
+
+
+@pytest.mark.parametrize("weight_format", ["fp32", "int8", "int4"])
+@pytest.mark.parametrize("disable_tokenizer", [False, True])
+def test_voxtral_realtime_native_export(tmp_path, weight_format, disable_tokenizer, request):
+    from openvino_genai._cli.exporters.voxtral_realtime import VoxtralRealtimeExporter
+
+    if not uv_env.is_satisfied(f"transformers=={VoxtralRealtimeExporter.TRANSFORMERS_VERSION}"):
+        from genai_cli.test_inference import _python_with_transformers
+
+        python, env = _python_with_transformers(VoxtralRealtimeExporter.TRANSFORMERS_VERSION)
+        subprocess.run(
+            [
+                *python,
+                "-m",
+                "pytest",
+                "-q",
+                f"--confcutdir={Path(__file__).parent}",
+                f"{__file__}::{request.node.name}",
+            ],
+            env=env,
+            check=True,
+        )
+        return
+
+    import base64
+
+    import numpy as np
+    import openvino as ov
+    import torch
+    from openvino._offline_transformations import paged_attention_transformation
+    from openvino_genai._cli.exporters.voxtral_realtime.export import (
+        _audio_adapter,
+        _audio_conv,
+        _audio_transformer,
+        _streaming_text_decoder,
+    )
+    from transformers.models.voxtral_realtime.configuration_voxtral_realtime import VoxtralRealtimeConfig
+    from transformers.models.voxtral_realtime.feature_extraction_voxtral_realtime import VoxtralRealtimeFeatureExtractor
+    from transformers.models.voxtral_realtime.modeling_voxtral_realtime import VoxtralRealtimeForConditionalGeneration
+
+    config = VoxtralRealtimeConfig(
+        audio_config={
+            "model_type": "voxtral_realtime_encoder",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_mel_bins": 8,
+            "head_dim": 8,
+            "max_position_embeddings": 256,
+            "sliding_window": 32,
+        },
+        text_config={
+            "model_type": "voxtral_realtime_text",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 64,
+            "max_position_embeddings": 256,
+            "sliding_window": 32,
+        },
+    )
+    checkpoint = tmp_path / "checkpoint"
+    torch.manual_seed(10)
+    VoxtralRealtimeForConditionalGeneration(config).save_pretrained(checkpoint)
+    VoxtralRealtimeFeatureExtractor(feature_size=config.audio_config.num_mel_bins).save_pretrained(checkpoint)
+    tekken = {
+        "config": {"pattern": r"\S+|\s+", "default_vocab_size": 5, "default_num_special_tokens": 2},
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>", "is_control": True},
+            {"rank": 1, "token_str": "<s>", "is_control": True},
+        ],
+        "vocab": [
+            {"rank": rank, "token_bytes": base64.b64encode(token).decode("ascii")}
+            for rank, token in enumerate((b"a", b"b", b"c", b"ab"))
+        ],
+    }
+    (checkpoint / "tekken.json").write_text(json.dumps(tekken), encoding="utf-8")
+    output = tmp_path / "exported"
+    options = ["--group-size", "32"] if weight_format == "int4" else []
+    if disable_tokenizer:
+        options.append("--disable-convert-tokenizer")
+    assert (
+        cli_main.main(["export", "-m", str(checkpoint), "--weight-format", weight_format, *options, str(output)]) == 0
+    )
+
+    for submodel in (
+        "openvino_text_embeddings_model.xml",
+        "openvino_language_model.xml",
+        "audio_conv/openvino_model.xml",
+        "audio_transformer/openvino_model.xml",
+        "audio_adapter/openvino_model.xml",
+    ):
+        assert (output / submodel).is_file()
+    assert (output / "tekken.json").is_file()
+    assert (output / "preprocessor_config.json").is_file()
+    assert (output / "tokenizer.json").is_file()
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(output, mistral_format=False)
+    assert len(tokenizer) == 5
+    assert tokenizer.encode("ab", add_special_tokens=False) == [2, 3]
+    assert (output / "openvino_tokenizer.xml").exists() is not disable_tokenizer
+    assert (output / "openvino_detokenizer.xml").exists() is not disable_tokenizer
+    if not disable_tokenizer:
+        from openvino_genai import Tokenizer
+
+        assert Tokenizer(output).encode("ab").input_ids.data.tolist() == [[2, 3]]
+    for submodel, model_config in (
+        ("openvino_language_model.xml", config.text_config),
+        ("audio_transformer/openvino_model.xml", config.audio_config),
+    ):
+        model = ov.Core().read_model(output / submodel)
+        assert model.get_sinks()
+        assert "beam_idx" in {name for port in model.inputs for name in port.get_names()}
+        paged_attention_transformation(model)
+        paged_nodes = [node for node in model.get_ops() if node.get_type_name() == "PagedAttentionExtension"]
+        assert len(paged_nodes) == model_config.num_hidden_layers
+        for node in paged_nodes:
+            window = node.input_value(10).get_node()
+            while window.get_type_name() in ("Convert", "Squeeze", "Unsqueeze", "Reshape"):
+                window = window.input_value(0).get_node()
+            assert window.get_type_name() == "Constant"
+            assert int(window.get_data().flatten()[0]) == model_config.sliding_window
+
+    if weight_format in ("int8", "int4"):
+        element_types = (ov.Type.i8, ov.Type.u8) if weight_format == "int8" else (ov.Type.i4, ov.Type.u4)
+        for submodel in (
+            "openvino_language_model.xml",
+            "audio_transformer/openvino_model.xml",
+            "audio_adapter/openvino_model.xml",
+        ):
+            model = ov.Core().read_model(output / submodel)
+            assert any(
+                node.get_type_name() == "Constant" and node.get_element_type() in element_types
+                for node in model.get_ops()
+            ), submodel
+        return
+
+    reference = VoxtralRealtimeForConditionalGeneration.from_pretrained(checkpoint, attn_implementation="sdpa").eval()
+    conv_reference = _audio_conv(reference.model.audio_tower).eval()
+    audio_reference = _audio_transformer(reference.model.audio_tower).eval()
+    adapter_reference = _audio_adapter(
+        reference.model.audio_tower, reference.model.multi_modal_projector, config.downsample_factor
+    ).eval()
+    text_reference = _streaming_text_decoder(reference).eval()
+    core = ov.Core()
+    properties = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}
+    conv = core.compile_model(output / "audio_conv/openvino_model.xml", "CPU", properties)
+    audio = core.compile_model(output / "audio_transformer/openvino_model.xml", "CPU", properties)
+    adapter = core.compile_model(output / "audio_adapter/openvino_model.xml", "CPU", properties)
+    embeddings = core.compile_model(output / "openvino_text_embeddings_model.xml", "CPU", properties)
+    text = core.compile_model(output / "openvino_language_model.xml", "CPU", properties)
+    audio_request, text_request = audio.create_infer_request(), text.create_infer_request()
+    batch_size = 2
+    conv_caches = (
+        torch.zeros(batch_size, config.audio_config.num_mel_bins, 2),
+        torch.zeros(batch_size, config.audio_config.hidden_size, 1),
+    )
+
+    def empty_cache(cache_config):
+        heads = getattr(cache_config, "num_key_value_heads", cache_config.num_attention_heads)
+        return tuple(
+            (torch.zeros(batch_size, heads, 0, cache_config.head_dim),) * 2
+            for _ in range(cache_config.num_hidden_layers)
+        )
+
+    audio_cache, text_cache = empty_cache(config.audio_config), empty_cache(config.text_config)
+    audio_length = text_length = 0
+    for frames in (16, 48, 16, 8):
+        features = torch.randn(batch_size, config.audio_config.num_mel_bins, frames)
+        with torch.no_grad():
+            expected_conv = conv_reference(features, *conv_caches)
+        actual_conv = conv(
+            {
+                "input_features": features.numpy(),
+                "conv1_cache": conv_caches[0].numpy(),
+                "conv2_cache": conv_caches[1].numpy(),
+            }
+        )
+        for index, name in enumerate(("inputs_embeds", "conv1_cache", "conv2_cache")):
+            np.testing.assert_allclose(
+                actual_conv[conv.output(index)], expected_conv[name].numpy(), rtol=1e-4, atol=1e-5
+            )
+        conv_caches = (expected_conv["conv1_cache"], expected_conv["conv2_cache"])
+        audio_input = expected_conv["inputs_embeds"]
+        chunk_length = audio_input.shape[1]
+        audio_mask = torch.ones(batch_size, audio_length + chunk_length, dtype=torch.int64)
+        audio_positions = torch.arange(audio_length, audio_length + chunk_length).repeat(batch_size, 1)
+        with torch.no_grad():
+            expected_audio = audio_reference(audio_input, audio_mask, audio_positions, audio_cache)
+        actual_audio = audio_request.infer(
+            {
+                "inputs_embeds": audio_input.numpy(),
+                "attention_mask": audio_mask.numpy(),
+                "position_ids": audio_positions.numpy(),
+                "beam_idx": np.arange(batch_size, dtype=np.int32),
+            }
+        )
+        np.testing.assert_allclose(
+            actual_audio["last_hidden_state"], expected_audio["last_hidden_state"].numpy(), rtol=1e-4, atol=1e-5
+        )
+        audio_cache = tuple(
+            (expected_audio[f"present.{layer}.key"], expected_audio[f"present.{layer}.value"])
+            for layer in range(config.audio_config.num_hidden_layers)
+        )
+        audio_length += chunk_length
+        with torch.no_grad():
+            expected_adapter = adapter_reference(expected_audio["last_hidden_state"])["audio_embeddings"]
+        actual_adapter = adapter({"hidden_states": actual_audio["last_hidden_state"]})["audio_embeddings"]
+        np.testing.assert_allclose(actual_adapter, expected_adapter.numpy(), rtol=1e-4, atol=1e-5)
+        token_ids = torch.randint(config.text_config.vocab_size, (batch_size, expected_adapter.shape[1]))
+        with torch.no_grad():
+            expected_embeddings = reference.model.language_model.get_input_embeddings()(token_ids)
+        actual_embeddings = embeddings({"input": token_ids.numpy()})["inputs_embeds"]
+        np.testing.assert_allclose(actual_embeddings, expected_embeddings.numpy(), rtol=1e-5, atol=1e-6)
+        text_input = expected_embeddings + expected_adapter
+        text_chunk_length = text_input.shape[1]
+        text_mask = torch.ones(batch_size, text_length + text_chunk_length, dtype=torch.int64)
+        text_positions = torch.arange(text_length, text_length + text_chunk_length).repeat(batch_size, 1)
+        delay = torch.tensor([6.0])
+        with torch.no_grad():
+            expected_text = text_reference(text_input, text_mask, text_positions, delay, text_cache)
+        actual_text = text_request.infer(
+            {
+                "inputs_embeds": text_input.numpy(),
+                "attention_mask": text_mask.numpy(),
+                "position_ids": text_positions.numpy(),
+                "num_delay_tokens": delay.numpy(),
+                "beam_idx": np.arange(batch_size, dtype=np.int32),
+            }
+        )
+        np.testing.assert_allclose(actual_text["logits"], expected_text["logits"].numpy(), rtol=1e-4, atol=1e-5)
+        text_cache = tuple(
+            (expected_text[f"present.{layer}.key"], expected_text[f"present.{layer}.value"])
+            for layer in range(config.text_config.num_hidden_layers)
+        )
+        text_length += text_chunk_length
+    assert audio_length > config.audio_config.sliding_window
 
 
 def test_register_exporter_rejects_a_second_exporter_for_a_model_type(monkeypatch):

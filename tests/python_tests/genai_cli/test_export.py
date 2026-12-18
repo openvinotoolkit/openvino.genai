@@ -45,7 +45,8 @@ def exported_model(request, tmp_path_factory) -> tuple[str, str, Path, Path]:
 
 def test_every_native_exporter_is_tested():
     _import_exporter_modules()
-    assert set(registered_exporters()) == set(SUPPORTED_ARCHITECTURES)
+    exporter_only_models = {"voxtral_realtime"}
+    assert set(registered_exporters()) == set(SUPPORTED_ARCHITECTURES) | exporter_only_models
     for model_type in SUPPORTED_ARCHITECTURES:
         assert set(get_native_exporter(model_type, None).TASKS) <= set(TASK_PIPELINES)
 
