@@ -89,6 +89,10 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
             res_data["tts_sample_rate"] = int(tts_sample_rate)
         if tts_rtf is not None and tts_rtf != "":
             res_data["tts_rtf"] = round(tts_rtf, 5)
+        if "audio_duration_s" in iter_data:
+            res_data["audio_duration"] = round(iter_data["audio_duration_s"], 5)
+        if "rtf" in iter_data:
+            res_data["rtf"] = round(iter_data["rtf"], 5)
         if "throughput_token_count" in iter_data:
             res_data["throughput_token_count"] = iter_data["throughput_token_count"]
         if "end_to_end_token_throughput" in iter_data:
@@ -123,6 +127,8 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
         "detokenization_time",
         "tts_output_duration",
         "tts_rtf",
+        "audio_duration",
+        "rtf",
     ]
     results_averaged = {}
     for key in keys_to_average:

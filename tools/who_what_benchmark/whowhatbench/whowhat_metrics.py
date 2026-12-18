@@ -5,6 +5,7 @@
 Metrics for text similarity
 """
 
+import json
 from difflib import SequenceMatcher
 from transformers import AutoTokenizer
 from PIL import Image
@@ -228,6 +229,57 @@ class TranscriptSimilarity:
             )
         ]
         return {"similarity": self._similarity(references, hypotheses)}, {"similarity": per_prompt}
+
+
+def parse_alignment(answer) -> list:
+    """Read [(text, start_s, end_s), ...] from a JSON string or a list."""
+    if isinstance(answer, str):
+        answer = json.loads(answer) if answer else []
+    return [(str(text), float(start), float(end)) for text, start, end in answer]
+
+
+class AlignmentSimilarity:
+    """Word-timestamp agreement between reference and target forced alignments.
+
+    Each answer is a list of (text, start_s, end_s) words. Words are compared by position: a boundary
+    (start or end) matches when the words have the same text and the times, rounded to whole milliseconds,
+    differ by at most `tolerance_ms`. Missing, extra or different words count as unmatched boundaries.
+    """
+
+    def __init__(self, tolerance_ms: int = 1) -> None:
+        self.tolerance_ms = tolerance_ms
+
+    def _compare(self, reference, hypothesis):
+        errors_ms = []
+        matched = 0
+        for (ref_text, *ref_times), (hyp_text, *hyp_times) in zip(reference, hypothesis):
+            if ref_text != hyp_text:
+                continue
+            for ref_time, hyp_time in zip(ref_times, hyp_times):
+                # Compare integer milliseconds so that float subtraction cannot push an exact tolerance over it.
+                error_ms = abs(round(float(ref_time) * 1000) - round(float(hyp_time) * 1000))
+                errors_ms.append(float(error_ms))
+                matched += error_ms <= self.tolerance_ms
+        total = 2 * max(len(reference), len(hypothesis))
+        return matched, total, errors_ms
+
+    def evaluate(self, gt, prediction):
+        per_prompt = {"similarity": [], "mean_boundary_error_ms": [], "max_boundary_error_ms": []}
+        all_matched, all_total, all_errors = 0, 0, []
+        for reference, hypothesis in zip(gt["answers"].values, prediction["answers"].values):
+            matched, total, errors_ms = self._compare(parse_alignment(reference), parse_alignment(hypothesis))
+            all_matched, all_total = all_matched + matched, all_total + total
+            all_errors.extend(errors_ms)
+            per_prompt["similarity"].append(matched / total if total else 1.0)
+            per_prompt["mean_boundary_error_ms"].append(float(np.mean(errors_ms)) if errors_ms else float("nan"))
+            per_prompt["max_boundary_error_ms"].append(float(np.max(errors_ms)) if errors_ms else float("nan"))
+
+        metric = {
+            "similarity": all_matched / all_total if all_total else 1.0,
+            "mean_boundary_error_ms": float(np.mean(all_errors)) if all_errors else float("nan"),
+            "max_boundary_error_ms": float(np.max(all_errors)) if all_errors else float("nan"),
+        }
+        return metric, per_prompt
 
 
 class KLDivergency:

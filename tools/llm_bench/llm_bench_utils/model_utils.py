@@ -213,6 +213,7 @@ MODEL_TYPE_ON_TASK_MAPPING = {
     "embedding": "text_embed",
     "text-reranking": "text_rerank",
     "speech-recognition": "speech_to_text",
+    "forced-alignment": "forced_alignment",
 }
 
 

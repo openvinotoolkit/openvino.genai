@@ -12,6 +12,7 @@ from llm_bench_utils.config_class import (
     UseCaseImageGen,
     UseCaseVideoGen,
 )
+from wrappers.forced_aligner import is_qwen3_forced_aligner_config
 
 KNOWN_FRAMEWORKS = ['pytorch', 'ov', 'dldt']
 
@@ -173,6 +174,9 @@ def get_use_case(model_path: Path, task: Optional[str] = None):
         # Fallback to simple 'model_type' key
         if model_type_val := config.get("model_type"):
             model_id = str(model_type_val).lower().replace('_', '-')
+        # Qwen3-ForcedAligner shares model_type qwen3_asr with Qwen3-ASR.
+        if is_qwen3_forced_aligner_config(config):
+            model_id = "qwen3-forced-aligner"
 
     elif model_path.suffix == '.gguf' and model_path.is_file():
         # --- 4. Robustness: Handle missing dependency and parsing errors ---
