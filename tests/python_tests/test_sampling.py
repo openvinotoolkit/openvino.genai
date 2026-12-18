@@ -156,6 +156,23 @@ def test_stop_string_at_start_of_generation(model_facebook_opt_125m: OVConverted
     assert results[0].m_generation_ids == [""]
 
 
+@pytest.mark.parametrize("pipeline_type", MAIN_PIPELINE_TYPES)
+def test_stop_string_tokenized_differently_in_output(model_tinyllama_1_1b_chat: OVConvertedModelSchema, pipeline_type):
+    # "café" encodes alone as "c" + "afé", but the model writes "cafés" as "c" + "af" + "és", so the last two tokens
+    # never decode to "café".
+    prompts = ["café café café café café"]
+    stop_string = "café"
+    free_run = run_ov_pipeline(
+        model_tinyllama_1_1b_chat.models_path, prompts, GenerationConfig(max_new_tokens=30), pipeline_type
+    )[0].m_generation_ids[0]
+    assert stop_string in free_run
+
+    generation_config = GenerationConfig(max_new_tokens=30, stop_strings={stop_string}, include_stop_str_in_output=False)
+    results = run_ov_pipeline(model_tinyllama_1_1b_chat.models_path, prompts, generation_config, pipeline_type)
+
+    assert results[0].m_generation_ids == [free_run[: free_run.index(stop_string)].rstrip(" \n")]
+
+
 @pytest.mark.parametrize(
     "generation_config",
     [
