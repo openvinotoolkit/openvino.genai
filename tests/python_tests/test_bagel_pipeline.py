@@ -731,6 +731,7 @@ def export_with_extra_output_dimension(model_dir: Path, tmp_path: Path, model_fi
         ("openvino_transformer_model.xml", "v_t", "image2image", "v_t must be f32 with the shape of x_t"),
         ("openvino_vae_decoder_model.xml", "image", "image2image", r"VAE decoder must output f32 \[N, 3, H, W\]"),
         ("openvino_vision_embeddings_model.xml", "image_embeds", "vlm", "vision encoder must output"),
+        ("openvino_transformer_model.xml", "present.0.key", "image2image", "present.0.key must have the shape"),
     ],
 )
 def test_rejects_incompatible_model_outputs(bagel_ov_path, tmp_path, image, model_file, output_name, pipeline, match):
@@ -835,14 +836,11 @@ def test_vae_size_override(image2image, input_size, sizes, expected):
 
 def test_vae_size_override_equals_edited_preprocessor_config(bagel_ov_path, image2image, image, tmp_path):
     """The sizes of generate() give the images of a model directory with vae_min_size and vae_max_size edited."""
-    config = json.loads((bagel_ov_path / "preprocessor_config.json").read_text())
-    config.update(vae_min_size=16, vae_max_size=16)
-    for file in bagel_ov_path.iterdir():
-        if file.name != "preprocessor_config.json":
-            (tmp_path / file.name).symlink_to(file)
-    (tmp_path / "preprocessor_config.json").write_text(json.dumps(config))
+    edited = tmp_path / "edited"
+    shutil.copytree(bagel_ov_path, edited)
+    set_image_normalization(edited, vae_min_size=16, vae_max_size=16)
     kwargs = {"num_inference_steps": NUM_STEPS, "rng_seed": 4}
-    edited_config = ov_genai.Image2ImagePipeline(tmp_path, "CPU", **F32).generate(
+    edited_config = ov_genai.Image2ImagePipeline(edited, "CPU", **F32).generate(
         EDIT_PROMPT, ov.Tensor(image[None]), **kwargs
     )
     overridden = image2image.generate(EDIT_PROMPT, ov.Tensor(image[None]), vae_min_size=16, vae_max_size=16, **kwargs)
@@ -882,6 +880,25 @@ def test_rejects_set_scheduler(text2image, image2image, tmp_path):
     for pipeline in (text2image, image2image):
         with pytest.raises(RuntimeError, match="set_scheduler"):
             pipeline.set_scheduler(scheduler)
+
+
+def test_image_processor_config_precedence_matches_the_vlm(bagel_ov_path, tmp_path, image):
+    # processor_config.json (image_processor) wins over a standalone preprocessor_config.json, as in the VLM path
+    model_dir = shutil.copytree(bagel_ov_path, tmp_path / "model")
+    path = model_dir / "preprocessor_config.json"
+    config = json.loads(path.read_text())
+    config.update(vae_min_size=16, vae_max_size=16)
+    path.write_text(json.dumps(config))
+    edited = ov_genai.Image2ImagePipeline(model_dir, "CPU", **F32).generate(
+        EDIT_PROMPT, ov.Tensor(image[None]), num_inference_steps=NUM_STEPS
+    )
+    assert list(edited.get_shape()) == [1, 32, 32, 3]
+
+
+@pytest.mark.parametrize("size", [{"height": 0}, {"width": -2}, {"height": 0, "width": 0}])
+def test_rejects_invalid_output_sizes(text2image, size):
+    with pytest.raises(RuntimeError, match="height and width must be positive"):
+        text2image.generate(IMAGE_PROMPT, num_inference_steps=NUM_STEPS, **size)
 
 
 def test_num_images_per_prompt(text2image):

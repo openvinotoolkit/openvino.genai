@@ -318,13 +318,14 @@ struct BagelConfig {
     ImageNormalization normalization;
 };
 
-// preprocessor_config.json, or the image_processor entry of processor_config.json
+// The image_processor entry of processor_config.json, else preprocessor_config.json: the precedence of the VLM path
 void read_image_processor(const std::filesystem::path& models_dir, BagelConfig& c) {
     nlohmann::json cfg;
-    if (std::filesystem::exists(models_dir / "preprocessor_config.json")) {
-        cfg = read_json(models_dir / "preprocessor_config.json");
-    } else if (std::filesystem::exists(models_dir / "processor_config.json")) {
+    if (std::filesystem::exists(models_dir / "processor_config.json")) {
         cfg = read_json(models_dir / "processor_config.json").value("image_processor", nlohmann::json::object());
+    }
+    if (cfg.empty() && std::filesystem::exists(models_dir / "preprocessor_config.json")) {
+        cfg = read_json(models_dir / "preprocessor_config.json");
     }
     if (cfg.empty()) {
         return;
@@ -1059,10 +1060,23 @@ private:
 
         const auto t0 = Clock::now();
         LmOutputs out;
+        const size_t expected_len = past[0].get_shape()[2] + embeds.get_shape()[0];
         if (need_kv) {
             for (size_t i = 0; i < m_layers; ++i) {
-                out.present.push_back(copy_tensor(m_lm.get_tensor("present." + std::to_string(i) + ".key")));
-                out.present.push_back(copy_tensor(m_lm.get_tensor("present." + std::to_string(i) + ".value")));
+                for (const char* part : {"key", "value"}) {
+                    auto kv = copy_tensor(m_lm.get_tensor("present." + std::to_string(i) + "." + part));
+                    const auto& s = kv.get_shape();
+                    OPENVINO_ASSERT(s.size() == 4 && s[0] == 1 && s[2] >= expected_len,
+                                    "BAGEL: present.",
+                                    i,
+                                    ".",
+                                    part,
+                                    " must have the shape [1, heads, >= ",
+                                    expected_len,
+                                    ", head_dim], got ",
+                                    s);
+                    out.present.push_back(std::move(kv));
+                }
             }
         }
         out.v_t = copy_tensor(m_lm.get_tensor("v_t"));
@@ -1153,6 +1167,11 @@ private:
         out.reserve(kv.size());
         for (const auto& t : kv) {
             const auto& s = t.get_shape();
+            OPENVINO_ASSERT(s.size() == 4 && s[0] == 1 && s[2] >= prefix_len,
+                            "BAGEL: a KV tensor must have the shape [1, heads, >= ",
+                            prefix_len,
+                            ", head_dim], got ",
+                            s);
             ov::Tensor dst(t.get_element_type(), {s[0], s[1], prefix_len, s[3]});
             const size_t row_bytes = s[3] * t.get_element_type().size();
             const auto* src_bytes = static_cast<const uint8_t*>(t.data());

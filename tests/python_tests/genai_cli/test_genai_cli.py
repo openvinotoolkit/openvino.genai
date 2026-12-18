@@ -99,6 +99,12 @@ def test_bagel_export_needs_a_transformers_build_with_bagel(tmp_path, monkeypatc
     assert "transformers build with BAGEL support" in capsys.readouterr().err
 
 
+def test_bagel_export_downloads_bin_weights_of_checkpoints_without_safetensors():
+    from openvino_genai._cli.exporters.bagel import export
+
+    assert "pytorch_model*.bin" in export._ALLOW_PATTERNS
+
+
 def test_bagel_transformers_requirement_is_not_a_url():
     from openvino_genai._cli.exporters.bagel import BagelExporter
 

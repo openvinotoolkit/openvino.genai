@@ -42,7 +42,7 @@ from openvino_genai._cli.exporters.common import (
 
 logger = logging.getLogger(__name__)
 
-_ALLOW_PATTERNS = ["*.json", "*.safetensors", "*.jinja", "*.txt"]
+_ALLOW_PATTERNS = ["*.json", "*.safetensors", "pytorch_model*.bin", "*.jinja", "*.txt"]
 
 # GenAI renders each message as one string with the image tokens expanded, so the checkpoint template (structured
 # content) does not apply; the same template as optimum.exporters.openvino.utils.BAGEL_CHAT_TEMPLATE
