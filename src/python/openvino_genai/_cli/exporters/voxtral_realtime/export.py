@@ -225,6 +225,176 @@ def _export_component(module, args, dynamic_shapes, input_names, output_names, p
     save_submodel(ov_model, path, weight_format, compression)
 
 
+def _make_past_cache(batch_size, num_heads, past_length, head_dim, num_layers):
+    import torch
+    from torch.export import Dim
+
+    cache = tuple(
+        (
+            torch.rand(batch_size, num_heads, past_length, head_dim),
+            torch.rand(batch_size, num_heads, past_length, head_dim),
+        )
+        for _ in range(num_layers)
+    )
+    shapes = tuple(({0: Dim.DYNAMIC, 2: Dim.DYNAMIC}, {0: Dim.DYNAMIC, 2: Dim.DYNAMIC}) for _ in cache)
+    names = [f"{layer}.{part}" for layer in range(num_layers) for part in ("key", "value")]
+    return cache, shapes, names
+
+
+def _export_text_embeddings(model, args, dynamic, output, compression):
+    import torch
+
+    batch_size = _EXAMPLE_BATCH_SIZE
+    sequence_length = _EXAMPLE_SEQUENCE_LENGTH
+    text_embeddings = _text_embeddings(model.model.language_model.get_input_embeddings())
+    _export_component(
+        text_embeddings,
+        (torch.randint(0, model.config.text_config.vocab_size, (batch_size, sequence_length)),),
+        {"input_ids": {0: dynamic, 1: dynamic}},
+        ["input"],
+        ["inputs_embeds"],
+        output / "openvino_text_embeddings_model.xml",
+        args.weight_format,
+        compression,
+    )
+
+
+def _export_language_model(model, args, dynamic, output, compression):
+    import torch
+
+    batch_size = _EXAMPLE_BATCH_SIZE
+    sequence_length = _EXAMPLE_SEQUENCE_LENGTH
+    past_length = _EXAMPLE_PAST_LENGTH
+    text_config = model.config.text_config
+    text_kv_heads = getattr(text_config, "num_key_value_heads", text_config.num_attention_heads)
+    text_head_dim = text_config.head_dim or text_config.hidden_size // text_config.num_attention_heads
+    text_cache, text_cache_shapes, text_kv_names = _make_past_cache(
+        batch_size,
+        text_kv_heads,
+        past_length,
+        text_head_dim,
+        text_config.num_hidden_layers,
+    )
+    _export_component(
+        _streaming_text_decoder(model),
+        (
+            torch.rand(batch_size, sequence_length, text_config.hidden_size),
+            torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64),
+            torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1),
+            torch.full((1,), _EXAMPLE_DELAY_TOKENS),
+            text_cache,
+        ),
+        {
+            "inputs_embeds": {0: dynamic, 1: dynamic},
+            "attention_mask": {0: dynamic, 1: dynamic},
+            "position_ids": {0: dynamic, 1: dynamic},
+            "num_delay_tokens": None,
+            "past_key_values": text_cache_shapes,
+        },
+        [
+            "inputs_embeds",
+            "attention_mask",
+            "position_ids",
+            "num_delay_tokens",
+            *[f"past_key_values.{name}" for name in text_kv_names],
+        ],
+        ["logits", *[f"present.{name}" for name in text_kv_names]],
+        output / "openvino_language_model.xml",
+        args.weight_format,
+        compression,
+    )
+
+
+def _export_audio_conv(model, args, dynamic, output, compression):
+    import torch
+
+    batch_size = _EXAMPLE_BATCH_SIZE
+    audio_config = model.config.audio_config
+    _export_component(
+        _audio_conv(model.model.audio_tower),
+        (
+            torch.rand(batch_size, audio_config.num_mel_bins, _EXAMPLE_AUDIO_CHUNK_FRAMES),
+            torch.zeros(batch_size, audio_config.num_mel_bins, 2),
+            torch.zeros(batch_size, audio_config.hidden_size, 1),
+        ),
+        {
+            "input_features": {0: dynamic, 2: dynamic},
+            "conv1_cache": {0: dynamic},
+            "conv2_cache": {0: dynamic},
+        },
+        ["input_features", "conv1_cache", "conv2_cache"],
+        ["inputs_embeds", "conv1_cache", "conv2_cache"],
+        output / "audio_conv/openvino_model.xml",
+        args.weight_format,
+        compression,
+    )
+
+
+def _export_audio_transformer(model, args, dynamic, output, compression):
+    import torch
+
+    batch_size = _EXAMPLE_BATCH_SIZE
+    sequence_length = _EXAMPLE_SEQUENCE_LENGTH
+    past_length = _EXAMPLE_PAST_LENGTH
+    audio_config = model.config.audio_config
+    audio_head_dim = audio_config.head_dim or audio_config.hidden_size // audio_config.num_attention_heads
+    audio_cache, audio_cache_shapes, audio_kv_names = _make_past_cache(
+        batch_size,
+        audio_config.num_attention_heads,
+        past_length,
+        audio_head_dim,
+        audio_config.num_hidden_layers,
+    )
+    _export_component(
+        _audio_transformer(model.model.audio_tower),
+        (
+            torch.rand(batch_size, sequence_length, audio_config.hidden_size),
+            torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64),
+            torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1),
+            audio_cache,
+        ),
+        {
+            "inputs_embeds": {0: dynamic, 1: dynamic},
+            "attention_mask": {0: dynamic, 1: dynamic},
+            "position_ids": {0: dynamic, 1: dynamic},
+            "past_key_values": audio_cache_shapes,
+        },
+        [
+            "inputs_embeds",
+            "attention_mask",
+            "position_ids",
+            *[f"past_key_values.{name}" for name in audio_kv_names],
+        ],
+        ["last_hidden_state", *[f"present.{name}" for name in audio_kv_names]],
+        output / "audio_transformer/openvino_model.xml",
+        args.weight_format,
+        compression,
+    )
+
+
+def _export_audio_adapter(model, args, dynamic, output, compression):
+    import torch
+    from torch.export import Dim
+
+    batch_size = _EXAMPLE_BATCH_SIZE
+    audio_config = model.config.audio_config
+    audio_adapter = _audio_adapter(
+        model.model.audio_tower,
+        model.model.multi_modal_projector,
+        model.config.downsample_factor,
+    )
+    _export_component(
+        audio_adapter,
+        (torch.rand(batch_size, batch_size * model.config.downsample_factor, audio_config.hidden_size),),
+        {"hidden_states": {0: dynamic, 1: model.config.downsample_factor * Dim("audio_tokens", min=1)}},
+        ["hidden_states"],
+        ["audio_embeddings"],
+        output / "audio_adapter/openvino_model.xml",
+        args.weight_format,
+        compression,
+    )
+
+
 @register_exporter
 class VoxtralRealtimeExporter(NativeExporter):
     MODEL_TYPE = "voxtral_realtime"
@@ -253,146 +423,21 @@ class VoxtralRealtimeExporter(NativeExporter):
 
         dynamic = Dim.DYNAMIC
         compression = weight_compression_config_from_args(args)
-        batch_size = _EXAMPLE_BATCH_SIZE
-        sequence_length = _EXAMPLE_SEQUENCE_LENGTH
-        past_length = _EXAMPLE_PAST_LENGTH
 
         logger.info("Exporting the text embeddings model")
-        text_embeddings = _text_embeddings(model.model.language_model.get_input_embeddings())
-        _export_component(
-            text_embeddings,
-            (torch.randint(0, model.config.text_config.vocab_size, (batch_size, sequence_length)),),
-            {"input_ids": {0: dynamic, 1: dynamic}},
-            ["input"],
-            ["inputs_embeds"],
-            output / "openvino_text_embeddings_model.xml",
-            args.weight_format,
-            compression,
-        )
+        _export_text_embeddings(model, args, dynamic, output, compression)
 
         logger.info("Exporting the language model")
-        text_config = model.config.text_config
-        text_kv_heads = getattr(text_config, "num_key_value_heads", text_config.num_attention_heads)
-        text_head_dim = text_config.head_dim or text_config.hidden_size // text_config.num_attention_heads
-        text_cache = tuple(
-            (
-                torch.rand(batch_size, text_kv_heads, past_length, text_head_dim),
-                torch.rand(batch_size, text_kv_heads, past_length, text_head_dim),
-            )
-            for _ in range(text_config.num_hidden_layers)
-        )
-        text_cache_shapes = tuple(({0: dynamic, 2: dynamic}, {0: dynamic, 2: dynamic}) for _ in text_cache)
-        text_kv_names = [
-            f"{layer}.{part}" for layer in range(text_config.num_hidden_layers) for part in ("key", "value")
-        ]
-        _export_component(
-            _streaming_text_decoder(model),
-            (
-                torch.rand(batch_size, sequence_length, text_config.hidden_size),
-                torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64),
-                torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1),
-                torch.full((1,), _EXAMPLE_DELAY_TOKENS),
-                text_cache,
-            ),
-            {
-                "inputs_embeds": {0: dynamic, 1: dynamic},
-                "attention_mask": {0: dynamic, 1: dynamic},
-                "position_ids": {0: dynamic, 1: dynamic},
-                "num_delay_tokens": None,
-                "past_key_values": text_cache_shapes,
-            },
-            [
-                "inputs_embeds",
-                "attention_mask",
-                "position_ids",
-                "num_delay_tokens",
-                *[f"past_key_values.{name}" for name in text_kv_names],
-            ],
-            ["logits", *[f"present.{name}" for name in text_kv_names]],
-            output / "openvino_language_model.xml",
-            args.weight_format,
-            compression,
-        )
-
-        audio_config = model.config.audio_config
-        audio_head_dim = audio_config.head_dim or audio_config.hidden_size // audio_config.num_attention_heads
-        audio_cache = tuple(
-            (
-                torch.rand(batch_size, audio_config.num_attention_heads, past_length, audio_head_dim),
-                torch.rand(batch_size, audio_config.num_attention_heads, past_length, audio_head_dim),
-            )
-            for _ in range(audio_config.num_hidden_layers)
-        )
-        audio_cache_shapes = tuple(({0: dynamic, 2: dynamic}, {0: dynamic, 2: dynamic}) for _ in audio_cache)
-        audio_kv_names = [
-            f"{layer}.{part}" for layer in range(audio_config.num_hidden_layers) for part in ("key", "value")
-        ]
+        _export_language_model(model, args, dynamic, output, compression)
 
         logger.info("Exporting the audio convolution model")
-        audio_conv = _audio_conv(model.model.audio_tower)
-        _export_component(
-            audio_conv,
-            (
-                torch.rand(batch_size, audio_config.num_mel_bins, _EXAMPLE_AUDIO_CHUNK_FRAMES),
-                torch.zeros(batch_size, audio_config.num_mel_bins, 2),
-                torch.zeros(batch_size, audio_config.hidden_size, 1),
-            ),
-            {
-                "input_features": {0: dynamic, 2: dynamic},
-                "conv1_cache": {0: dynamic},
-                "conv2_cache": {0: dynamic},
-            },
-            ["input_features", "conv1_cache", "conv2_cache"],
-            ["inputs_embeds", "conv1_cache", "conv2_cache"],
-            output / "audio_conv/openvino_model.xml",
-            args.weight_format,
-            compression,
-        )
+        _export_audio_conv(model, args, dynamic, output, compression)
 
         logger.info("Exporting the audio transformer model")
-        audio_transformer = _audio_transformer(model.model.audio_tower)
-        _export_component(
-            audio_transformer,
-            (
-                torch.rand(batch_size, sequence_length, audio_config.hidden_size),
-                torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64),
-                torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1),
-                audio_cache,
-            ),
-            {
-                "inputs_embeds": {0: dynamic, 1: dynamic},
-                "attention_mask": {0: dynamic, 1: dynamic},
-                "position_ids": {0: dynamic, 1: dynamic},
-                "past_key_values": audio_cache_shapes,
-            },
-            [
-                "inputs_embeds",
-                "attention_mask",
-                "position_ids",
-                *[f"past_key_values.{name}" for name in audio_kv_names],
-            ],
-            ["last_hidden_state", *[f"present.{name}" for name in audio_kv_names]],
-            output / "audio_transformer/openvino_model.xml",
-            args.weight_format,
-            compression,
-        )
+        _export_audio_transformer(model, args, dynamic, output, compression)
 
         logger.info("Exporting the audio adapter model")
-        audio_adapter = _audio_adapter(
-            model.model.audio_tower,
-            model.model.multi_modal_projector,
-            model.config.downsample_factor,
-        )
-        _export_component(
-            audio_adapter,
-            (torch.rand(batch_size, batch_size * model.config.downsample_factor, audio_config.hidden_size),),
-            {"hidden_states": {0: dynamic, 1: model.config.downsample_factor * Dim("audio_tokens", min=1)}},
-            ["hidden_states"],
-            ["audio_embeddings"],
-            output / "audio_adapter/openvino_model.xml",
-            args.weight_format,
-            compression,
-        )
+        _export_audio_adapter(model, args, dynamic, output, compression)
 
         copy_model_files(model_dir, output)
         _save_streaming_assets(model, model_dir, output)

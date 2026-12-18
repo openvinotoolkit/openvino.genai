@@ -83,8 +83,8 @@ and works in two modes:
     ```bash
     genai-cli export -m allenai/MolmoWeb-4B --trust-remote-code --weight-format int4 MolmoWeb-4B-ov-int4
     ```
-    The output directory contains the OpenVINO IRs, converted tokenizer and detokenizer, and configuration files
-    needed by the matching GenAI pipeline, so it can be passed to `VLMPipeline` directly.
+    The output directory contains the OpenVINO IRs, the converted tokenizer and detokenizer, and the configuration
+    files the GenAI pipelines read, so it can be passed to `VLMPipeline` directly.
 
     A model without a native exporter is exported the same way, through `optimum-intel`:
     ```bash
@@ -99,8 +99,6 @@ and works in two modes:
 | `molmo2` | `Molmo2ForConditionalGeneration` | `genai-cli` only (native) | 4.57.6 |
 | `voxtral_realtime` | `VoxtralRealtimeForConditionalGeneration` | `genai-cli` (native split export) | 5.15.1 |
 | Any other | | `optimum-intel` (fallback) | Supported by `optimum-intel` for the model |
-
-The Voxtral Realtime export contains separate text-embedding, language, audio-convolution, audio-transformer and audio-adapter IRs, plus tokenizer and processor assets. GenAI does not yet load this export in `ASRPipeline`; runtime support is planned for a later phase.
 
 :::info How genai-cli provides dependencies
 
