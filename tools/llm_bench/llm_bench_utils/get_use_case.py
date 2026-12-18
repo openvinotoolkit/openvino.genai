@@ -21,6 +21,9 @@ IGNORE_MODEL_PATH_PARTS_SET = {
     x.lower() for x in (KNOWN_FRAMEWORKS + model_utils.KNOWN_PRECISIONS + OTHER_IGNORE_MODEL_PATH_PARTS)
 }
 
+# the task is given by key (`--task`) or by name (`--model-type`)
+IMAGE_GEN_TASKS = set(UseCaseImageGen.TASK) | {task["name"] for task in UseCaseImageGen.TASK.values()}
+
 # --- 1. Constants for maintainability ---
 # Use a set for efficient 'in' checks.
 DIFFUSERS_PIPELINE_TYPES = {

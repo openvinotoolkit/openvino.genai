@@ -13,6 +13,7 @@ tests_dependencies:
     - continuous_batching
     - visual_language
     - omni
+    - bagel
     - LLM
     - GGUF
     - tokenizers
@@ -39,6 +40,7 @@ samples_dependencies:
     - RAG_samples
     - classification_samples
     - Speech_generation_samples
+    - BAGEL_samples
     - WWB
     - llm_bench
 
@@ -86,6 +88,7 @@ LoRA:
 
 LLM:
   revalidate:
+    - bagel
     - sampling
     - continuous_batching
     - speculative_decoding
@@ -97,8 +100,10 @@ LLM:
 
 visual_language:
   revalidate:
+    - bagel
     - VLM_samples
     - omni
+    - BAGEL_samples
     - llm_bench
     - WWB
 
@@ -108,6 +113,10 @@ omni:
     - WWB
     - VLM_samples
 
+bagel:
+  revalidate:
+    - BAGEL_samples
+
 automatic_speech_recognition:
   revalidate:
     - automatic_speech_recognition_samples
@@ -116,6 +125,7 @@ automatic_speech_recognition:
 
 image_generation:
   revalidate:
+    - bagel
     - Image_generation_samples
     - llm_bench
     - WWB
@@ -178,10 +188,12 @@ automatic_speech_recognition_samples:
   revalidate: []
 
 Image_generation_samples:
-  revalidate: []
+  revalidate:
+    - BAGEL_samples
 
 VLM_samples:
-  revalidate: []
+  revalidate:
+    - BAGEL_samples
 
 RAG_samples:
   revalidate: []
@@ -193,6 +205,9 @@ Speech_generation_samples:
   revalidate: []
 
 Video_generation_samples:
+  revalidate: []
+
+BAGEL_samples:
   revalidate: []
 
 GGUF:

@@ -28,6 +28,19 @@ void update_position_ids(ov::Tensor&& position_ids, const ov::Tensor&& attention
     }
 }
 
+// For packed position ids, e.g. BAGEL image blocks sharing one position
+void update_position_ids_with_delta(ov::Tensor&& position_ids, const ov::Tensor&& attention_mask, int64_t rope_delta) {
+    const size_t batch_size = attention_mask.get_shape().at(0);
+    const size_t sequence_length = attention_mask.get_shape().at(1);
+    position_ids.set_shape({batch_size, 1});
+
+    for (size_t batch = 0; batch < batch_size; batch++) {
+        auto mask_start = attention_mask.data<int64_t>() + batch * sequence_length;
+        position_ids.data<int64_t>()[batch] =
+            std::accumulate(mask_start, mask_start + sequence_length - 1, int64_t{0}) + rope_delta;
+    }
+}
+
 void update_3d_position_ids(ov::Tensor&& position_ids, const ov::Tensor& attention_mask, const int64_t rope_delta) {
     constexpr size_t thw_dim_size = 3;
     constexpr size_t text_thw_dim_size = 4;
@@ -349,6 +362,8 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
         if (position_ids.has_value()) {
             if (position_ids->get_shape().size() == 3 && rope_delta.has_value()) {
                 update_3d_position_ids(m_llm.get_tensor("position_ids"), m_llm.get_tensor("attention_mask"), rope_delta.value());
+            } else if (rope_delta.has_value()) {
+                update_position_ids_with_delta(m_llm.get_tensor("position_ids"), m_llm.get_tensor("attention_mask"), rope_delta.value());
             } else {
                 update_position_ids(m_llm.get_tensor("position_ids"), m_llm.get_tensor("attention_mask"));
             }

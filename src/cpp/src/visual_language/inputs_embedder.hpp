@@ -24,6 +24,10 @@
 
 namespace ov::genai {
 
+// BAGEL runs on SDPA only: PagedAttention treats just block type 1 as a bidirectional image, so the second
+// and later images of a prompt would get causal attention. Throws for a BAGEL model directory.
+void reject_paged_attention_for_bagel(const std::filesystem::path& models_dir);
+
 struct VLMPerfMetrics;
 
 const static std::regex UNIVERSAL_IMAGE_PATTERN{R"(<ov_genai_image_(\d+)>)"};
@@ -504,6 +508,7 @@ private:
     friend class InputsEmbedderLFM3VL;
     friend class InputsEmbedderLFM3Omni;
     friend class InputsEmbedderMolmo2;
+    friend class InputsEmbedderBagel;
 };
 
 /// @brief Universal-tag pattern for a modality. A switch, not a ternary on IMAGE: a ternary would
