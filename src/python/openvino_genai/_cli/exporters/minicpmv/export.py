@@ -3,6 +3,9 @@
 
 """Native export of MiniCPM-V image-text-to-text models (openbmb/MiniCPM-V-4).
 
+Only MiniCPM-V-4 checkpoints (config.json ``"version": 4.0``, a Llama language model) are exported natively; the other
+``minicpmv`` checkpoints are exported through optimum-intel (see MiniCPMVExporter.supports_config).
+
 MiniCPM-V is a NaViT SigLIP vision encoder, a perceiver resampler and a Llama language model, implemented by remote
 code in the model repository. The model is split into the four OpenVINO models consumed by ov::genai::VLMPipeline
 (src/cpp/src/visual_language/minicpm/classes.cpp):
@@ -291,6 +294,18 @@ class MiniCPMVExporter(NativeExporter):
     # 4.51 patch release is used: 4.51.0 cannot load models without accelerate (NameError: init_empty_weights).
     TRANSFORMERS_VERSION = "4.51.3"
     REQUIRES_REMOTE_CODE = True
+    # MiniCPM-V versions (config.json "version") the export implements. The other checkpoints of the model type have
+    # different language models: MiniCPM (scaled embeddings) for MiniCPM-V-2, Qwen2 for 2.6, Qwen3 (q/k norms) for 4.5;
+    # genai-cli exports them through optimum-intel.
+    SUPPORTED_VERSIONS = (4.0,)
+
+    @classmethod
+    def supports_config(cls, config: dict) -> bool:
+        try:
+            version = float(config.get("version"))
+        except (TypeError, ValueError):
+            return False
+        return version in cls.SUPPORTED_VERSIONS
 
     def export(self) -> None:
         import torch

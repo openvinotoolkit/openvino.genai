@@ -22,10 +22,15 @@ from utils.export import genai_cli_command
 from utils.network import retry_request
 
 
-def _checkpoint(tmp_path: Path, model_type: str) -> Path:
+# config.json fields, besides model_type, that select the checkpoints a native exporter implements.
+_NATIVE_CHECKPOINT_CONFIG = {"minicpmv": {"version": 4.0}}
+
+
+def _checkpoint(tmp_path: Path, model_type: str, **config) -> Path:
     model_dir = tmp_path / "checkpoint"
     model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps({"model_type": model_type}))
+    config = {"model_type": model_type, **_NATIVE_CHECKPOINT_CONFIG.get(model_type, {}), **config}
+    (model_dir / "config.json").write_text(json.dumps(config))
     return model_dir
 
 
@@ -82,6 +87,36 @@ def test_native_export_reexecutes_with_pinned_transformers(tmp_path, monkeypatch
 
     assert cli_main.main(argv) == 0
     assert calls == [([f"transformers=={transformers_version}"], argv)]
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        None,  # MiniCPM-V-2 (MiniCPM language model)
+        "2.5",  # MiniCPM-Llama3-V-2_5
+        2.6,  # Qwen2 language model
+        4.5,  # Qwen3 language model
+    ],
+)
+def test_unsupported_minicpmv_versions_fall_back_to_optimum_intel(tmp_path, monkeypatch, version):
+    calls = []
+    monkeypatch.setattr(optimum_fallback, "export_with_optimum_intel", lambda *args: calls.append(args) or 0)
+    monkeypatch.setattr(uv_env, "reexec_with", lambda *args: pytest.fail("must not use the native exporter"))
+    model_dir = _checkpoint(tmp_path, "minicpmv", version=version)
+    argv = ["export", "-m", str(model_dir), "--trust-remote-code", str(tmp_path / "out")]
+
+    assert cli_main.main(argv) == 0
+    model_config, task, export_argv, full_argv = calls[0]
+    assert (model_config, task) == ({"model_type": "minicpmv", "version": version}, "auto")
+    assert (export_argv, full_argv) == (argv[1:], argv)
+
+
+@pytest.mark.parametrize("version", [4.0, 4, "4.0"])
+def test_minicpmv_4_is_exported_natively(version):
+    from openvino_genai._cli.exporters.minicpmv import MiniCPMVExporter
+
+    config = {"model_type": "minicpmv", "version": version}
+    assert cli_main._native_exporter_for_config(config, None) == ("minicpmv", MiniCPMVExporter)
 
 
 def test_minicpmv_exporter_requires_trust_remote_code(tmp_path, monkeypatch, capsys):
