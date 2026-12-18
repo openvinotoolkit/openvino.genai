@@ -33,6 +33,11 @@ TEST_MODELS = {
         "model_id": "optimum-intel-internal-testing/tiny-random-Phi3ForCausalLM",
         "model_class": OVModelForCausalLM,
     },
+    # Random weights can loop on grammar-allowed whitespace, so structured output needs a trained model.
+    "STRUCTURED_OUTPUT_LLM": {
+        "model_id": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+        "model_class": OVModelForCausalLM,
+    },
     "VLM": {
         "model_id": "optimum-intel-internal-testing/tiny-random-qwen2vl",
         "model_class": OVModelForVisualCausalLM,
