@@ -25,6 +25,7 @@
 namespace ov {
 namespace genai {
 void check_arguments(const ov::AnyMap& parameters, std::set<std::string> allowed_argnames);
+std::filesystem::path resolve_ov_tokenizers_path();
 ov::Core core_with_extension();
 ov::Core get_core_singleton();
 
