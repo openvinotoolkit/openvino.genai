@@ -35,7 +35,7 @@ MODEL_EXTRA_SUBMODELS = {
 }
 
 
-def submodels(model_type: str, task: str) -> tuple[str, ...]:
+def get_submodels(model_type: str, task: str) -> tuple[str, ...]:
     """The IRs the export of ``model_type`` for ``task`` produces (tokenizers excluded)."""
     return (*TASK_SUBMODELS[task], *MODEL_EXTRA_SUBMODELS.get(model_type, ()))
 

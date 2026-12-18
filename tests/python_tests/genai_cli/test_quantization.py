@@ -6,7 +6,7 @@
 import openvino as ov
 import pytest
 
-from genai_cli.utils import download, export, generates_text, num_compressed_weight_nodes, submodels
+from genai_cli.utils import download, export, generates_text, get_submodels, num_compressed_weight_nodes
 
 # Submodel that gets the compression requested with --weight-format.
 TASK_COMPRESSED_SUBMODEL = {
@@ -132,7 +132,7 @@ def test_weight_compression(tmp_path, model_type, task, options, expected_num_we
     export(download(model_type), tmp_path, model_type, ["--task", task, *options])
     num_weight_nodes = {
         submodel: num_compressed_weight_nodes(ov.Core().read_model(tmp_path / submodel))
-        for submodel in submodels(model_type, task)
+        for submodel in get_submodels(model_type, task)
     }
     compressed_submodel = TASK_COMPRESSED_SUBMODEL[task]
     assert num_weight_nodes == {
