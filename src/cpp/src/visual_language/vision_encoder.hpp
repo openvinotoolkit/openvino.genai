@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <functional>
 #include <memory>
+#include <mutex>
 
 #include "circular_buffer_queue.hpp"
 #include "openvino/genai/common_types.hpp"
@@ -168,9 +170,22 @@ public:
     /// @return Video processor config
     VideoProcessorConfig get_video_processor_config() const;
 
+    /// @brief Returns true if the vision encoder model has been compiled.
+    bool is_vision_encoder_compiled() const;
+
 protected:
-    /// @brief  Infer requests queue for image encoding model.
-    std::unique_ptr<CircularBufferQueue<ov::InferRequest>> m_ireq_queue_vision_encoder;
+    using VisionEncoderCompileFn =
+        std::function<std::unique_ptr<CircularBufferQueue<ov::InferRequest>>(const VLMModelSource&)>;
+
+    /// @brief Arms lazy compilation for persistent model sources when "vision_embeddings" exists,
+    /// or compiles immediately for non-persistent sources / missing model fail-fast errors.
+    void init_vision_encoder(const VLMModelSource& source, VisionEncoderCompileFn compile_fn);
+
+    /// @brief Replaces the vision encoder queue directly and clears any pending deferred compile.
+    void set_vision_encoder_queue(std::unique_ptr<CircularBufferQueue<ov::InferRequest>> queue);
+
+    /// @brief Returns the compiled vision encoder queue, compiling lazily on first call if deferred.
+    CircularBufferQueue<ov::InferRequest>* get_vision_encoder_queue();
 
     /// @brief A config to follow.
     ProcessorConfig m_processor_config;
@@ -188,6 +203,13 @@ protected:
 
 public:
     VisionEncoder(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
+
+private:
+    mutable std::mutex m_vision_encoder_mutex;
+    /// @brief Infer requests queue for image encoding model.
+    std::unique_ptr<CircularBufferQueue<ov::InferRequest>> m_ireq_queue_vision_encoder;
+    std::unique_ptr<VLMModelSource> m_deferred_source;
+    VisionEncoderCompileFn m_deferred_compile_fn;
 };
 
 } // namespace ov::genai
