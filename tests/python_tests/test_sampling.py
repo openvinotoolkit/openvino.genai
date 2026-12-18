@@ -17,7 +17,13 @@ from openvino_genai import (
 )
 from optimum.intel.utils.import_utils import is_transformers_version
 
-from utils.ov_genai_pipelines import generate_and_compare, run_ov_pipeline, MAIN_PIPELINE_TYPES
+from utils.ov_genai_pipelines import (
+    generate_and_compare,
+    run_ov_pipeline,
+    create_ov_pipeline,
+    PipelineType,
+    MAIN_PIPELINE_TYPES,
+)
 from utils.hugging_face import OVConvertedModelSchema, download_and_convert_model
 
 
@@ -303,6 +309,33 @@ def test_beam_search_with_stop_string(
 ):
     prompts = [ "What is OpenVINO?" ]
     generate_and_compare(model_facebook_opt_125m, prompts, generation_config)
+
+
+@pytest.mark.parametrize("pipeline_type", [PipelineType.STATEFUL, PipelineType.PAGED_ATTENTION])
+@pytest.mark.parametrize(
+    "prompt,stop_strings",
+    [
+        ("OpenVINO is a toolkit. OpenVINO is a toolkit. OpenVINO is a toolkit. OpenVINO", {"is"}),
+        ("What is OpenVINO?", {"open sour"}),
+        ("What is OpenVINO?", {".", "software", "Intel"}),
+    ],
+    ids=["stop_string_at_start_of_generation", "single_stop_string_match", "multiple_stop_strings_match"],
+)
+def test_beam_search_stop_string_exclude_from_output(
+    model_facebook_opt_125m: OVConvertedModelSchema, pipeline_type: PipelineType, prompt: str, stop_strings: set[str]
+):
+    ov_pipe = create_ov_pipeline(model_facebook_opt_125m.models_path, pipeline_type)
+    config = {"max_new_tokens": 30, "num_beams": 4, "num_return_sequences": 4, "stop_strings": stop_strings}
+
+    included = ov_pipe.generate([prompt], GenerationConfig(**config, include_stop_str_in_output=True))
+    excluded = ov_pipe.generate([prompt], GenerationConfig(**config, include_stop_str_in_output=False))
+    excluded_again = ov_pipe.generate([prompt], GenerationConfig(**config, include_stop_str_in_output=False))
+
+    assert excluded.texts == excluded_again.texts
+    assert excluded.scores == pytest.approx(included.scores)
+    for included_text, excluded_text in zip(included.texts, excluded.texts, strict=True):
+        assert included_text.startswith(excluded_text)
+        assert not any(excluded_text.endswith(stop_string) for stop_string in stop_strings)
 
 
 # TODO: remove platform specific reference texts once CVS-159912 is done and use comparison with HF
