@@ -1242,7 +1242,7 @@ def test_word_level_timestamps(model_descr, whisper_librispeech_10_openai_tiny_r
     total_words = 0
     match_threshold = 0.02
 
-    for i, sample in enumerate(samples):
+    def generate_words(sample):
         result = pipe.generate(
             sample,
             return_timestamps=True,
@@ -1253,6 +1253,10 @@ def test_word_level_timestamps(model_descr, whisper_librispeech_10_openai_tiny_r
             {"word": get_word_text(w, pipeline_type), "start_ts": round(w.start_ts, 2), "end_ts": round(w.end_ts, 2)}
             for w in words
         ]
+        return result.texts, result_words
+
+    for i, sample in enumerate(samples):
+        texts, result_words = generate_words(sample)
 
         reference = whisper_librispeech_10_openai_tiny_reference[i]
         reference_words = openai_reference_to_words(reference)
@@ -1270,6 +1274,16 @@ def test_word_level_timestamps(model_descr, whisper_librispeech_10_openai_tiny_r
     assert total_words > 0
     accuracy = matches / total_words if total_words > 0 else 0
     assert accuracy > 0.95
+
+    for invalid_alignment_heads in ([[0, 99]], [[99, 0]], [[2, 2], [99, 0]], [[2, 2], [3, 6]]):
+        invalid_config = pipe.get_generation_config()
+        invalid_config.return_timestamps = True
+        invalid_config.word_timestamps = True
+        invalid_config.alignment_heads = invalid_alignment_heads
+        with pytest.raises(RuntimeError):
+            pipe.generate(sample, invalid_config)
+
+        assert generate_words(sample) == (texts, result_words)
 
 
 @pytest.mark.parametrize("model_descr", get_whisper_models_list())
