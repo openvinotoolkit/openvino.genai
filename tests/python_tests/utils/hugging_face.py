@@ -340,6 +340,65 @@ def generate_and_save_gemma4_mtp_assistant_model(target_models_path: Path) -> Pa
     return assistant_models_path
 
 
+def generate_and_save_gemma4_mtp_bigram_assistant_model(
+    target_models_path: Path, assistant_models_path: Path, next_tokens: dict[int, int]
+) -> Path:
+    """Saves a Gemma4 MTP assistant that drafts next_tokens[token] after each key token.
+
+    The decoder layers pass the target token embedding through unchanged, and each lm_head row
+    next_tokens[token] holds the normalized target embedding of token.
+    """
+    import numpy as np
+    import openvino as ov
+    import torch
+    from transformers import Gemma4AssistantConfig, Gemma4AssistantForCausalLM
+    from optimum.intel import OVAssistantForCausalLM
+
+    target_config = AutoConfig.from_pretrained(target_models_path)
+    assistant_text_config = target_config.text_config.to_dict()
+    assistant_text_config["hidden_size_per_layer_input"] = 0
+    assistant_text_config["use_double_wide_mlp"] = False
+    assistant_text_config["vocab_size_per_layer_input"] = 0
+    assistant_text_config["num_kv_shared_layers"] = assistant_text_config["num_hidden_layers"]
+    hidden_size = target_config.text_config.hidden_size
+    assistant_model = Gemma4AssistantForCausalLM(
+        Gemma4AssistantConfig(
+            text_config=assistant_text_config,
+            backbone_hidden_size=hidden_size,
+            tie_word_embeddings=target_config.tie_word_embeddings,
+            use_ordered_embeddings=False,
+        )
+    )
+
+    embeddings_model = ov.Core().compile_model(target_models_path / "openvino_text_embeddings_model.xml", "CPU")
+    tokens = np.array([list(next_tokens)], dtype=np.int64)
+    token_embeddings = torch.from_numpy(embeddings_model(tokens)[0][0].astype(np.float32))
+
+    with torch.no_grad():
+        assistant_model.pre_projection.weight.zero_()
+        assistant_model.pre_projection.weight[:, :hidden_size] = torch.eye(hidden_size)
+        for layer in assistant_model.model.layers:
+            layer.self_attn.o_proj.weight.zero_()
+            layer.mlp.down_proj.weight.zero_()
+        assistant_model.model.norm.weight.fill_(1.0)
+        lm_head = torch.zeros_like(assistant_model.lm_head.weight)
+        for embedding, next_token in zip(token_embeddings, next_tokens.values()):
+            lm_head[next_token] += embedding / embedding.norm()
+        assistant_model.lm_head.weight.copy_(lm_head)
+
+    with tempfile.TemporaryDirectory() as assistant_hf_dir:
+        assistant_hf_path = Path(assistant_hf_dir)
+        assistant_model.save_pretrained(assistant_hf_path)
+        ov_assistant_model = OVAssistantForCausalLM.from_pretrained(
+            assistant_hf_path,
+            export=True,
+            compile=False,
+            ov_config=get_default_llm_properties(),
+        )
+    ov_assistant_model.save_pretrained(assistant_models_path)
+    return assistant_models_path
+
+
 def sanitize_model_id(model_id: str) -> str:
     return model_id.replace("/", "_")
 
