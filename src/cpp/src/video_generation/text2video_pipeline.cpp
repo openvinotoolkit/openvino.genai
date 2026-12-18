@@ -5,6 +5,7 @@
 #include "json_utils.hpp"
 #include "video_generation/ltx2_pipeline.hpp"
 #include "video_generation/ltx_pipeline.hpp"
+#include "video_generation/wan_pipeline.hpp"
 
 using namespace ov::genai;
 
@@ -16,6 +17,8 @@ Text2VideoPipeline::Text2VideoPipeline(const std::filesystem::path& model_path) 
         m_impl = std::make_shared<LTXPipeline>(VideoPipelineType::TEXT_2_VIDEO, model_path);
     } else if (class_name == "LTX2Pipeline") {
         m_impl = std::make_shared<LTX2Pipeline>(model_path);
+    } else if (class_name == "WanPipeline") {
+        m_impl = std::make_shared<WanPipeline>(model_path);
     } else {
         OPENVINO_THROW("Unsupported text to video generation pipeline '", class_name, "'");
     }
@@ -29,6 +32,8 @@ Text2VideoPipeline::Text2VideoPipeline(const std::filesystem::path& models_dir,
         m_impl = std::make_shared<LTXPipeline>(VideoPipelineType::TEXT_2_VIDEO, models_dir, device, properties);
     } else if (class_name == "LTX2Pipeline") {
         m_impl = std::make_shared<LTX2Pipeline>(models_dir, device, properties);
+    } else if (class_name == "WanPipeline") {
+        m_impl = std::make_shared<WanPipeline>(models_dir, device, properties);
     } else {
         OPENVINO_THROW("Unsupported text to video generation pipeline '", class_name, "'");
     }
