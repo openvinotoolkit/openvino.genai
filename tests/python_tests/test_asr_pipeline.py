@@ -505,6 +505,7 @@ def test_asr_config_constructor(model_descr, pipeline_type):
     if "task_to_id" in original_config:
         assert original_config["task_to_id"]["translate"] == config.translate_token_id
         assert original_config["task_to_id"]["transcribe"] == config.transcribe_token_id
+    assert original_config["prev_sot_token_id"] == config.prev_sot_token_id
     assert original_config["no_timestamps_token_id"] == config.no_timestamps_token_id
     assert original_config["is_multilingual"] == config.is_multilingual
 
@@ -517,12 +518,14 @@ def test_asr_config_constructor(model_descr, pipeline_type):
         begin_suppress_tokens=[3, 4],
         max_new_tokens=100,
         lang_to_id={"<|_ru|>": 42},
+        prev_sot_token_id=43,
     )
 
     assert set(config.suppress_tokens) == set([1, 2])
     assert set(config.begin_suppress_tokens) == set([3, 4])
     assert config.max_new_tokens == 100
     assert config.lang_to_id["<|_ru|>"] == 42
+    assert config.prev_sot_token_id == 43
 
 
 @pytest.mark.transformers_lower_v5(reason="CVS-185784")
