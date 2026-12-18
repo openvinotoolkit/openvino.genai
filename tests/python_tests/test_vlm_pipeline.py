@@ -3579,6 +3579,32 @@ def test_vlm_continuous_batching_generate_vs_add_request_for_videochat(
         )
 
 
+@pytest.mark.parametrize("repetition_penalty", [1.0, 1.1])
+def test_vlm_continuous_batching_echo_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+    repetition_penalty: float,
+):
+    config = GenerationConfig(
+        max_new_tokens=2, echo=True, logprobs=1, top_logprobs=1, repetition_penalty=repetition_penalty
+    )
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    output = handle.read_all()[0]
+    assert len(output.generated_ids) == len(output.generated_log_probs) == len(output.top_logprobs)
+    # VideoChat-Flash has no tokens for video embeddings: their positions are negative ids without a log probability.
+    assert any(token < 0 for token in output.generated_ids)
+    for token, log_prob, top in list(zip(output.generated_ids, output.generated_log_probs, output.top_logprobs))[1:]:
+        assert top.logprobs.size == 1
+        if token < 0:
+            assert log_prob == 1.0
+        else:
+            assert log_prob <= top.logprobs[0] <= 0.0
+
+
 def test_vlm_pipeline_add_extension(cat_tensor, tmp_path: Path) -> None:
     models_path = _get_ov_model(MODEL_IDS[0])
     myadd_model_path = get_extension_model(models_path, tmp_path, "MyAdd")

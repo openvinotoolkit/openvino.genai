@@ -1023,17 +1023,8 @@ void append_sampled_token(const Token& sampled_token, const Sequence::Ptr& seque
     sequence->append_token(sampled_token.m_index, sampled_token.m_log_prob);
 }
 
-// Must be called before a logit processor changes the logits.
-PositionLogprobs get_position_logprobs(Logits& logits, const GenerationConfig& sampling_params) {
+PositionLogprobs get_position_logprobs(const Logits& logits, float log_sum_exp, const GenerationConfig& sampling_params) {
     PositionLogprobs position_logprobs;
-    if (!utils::requests_token_logprobs(sampling_params)) {
-        return position_logprobs;
-    }
-    const float log_sum_exp = LogitTransformers::log_sum_exp(logits.m_data, logits.m_size);
-    if (sampling_params.logprobs > 0) {
-        // FullVocabLogSumExpTransform reuses it.
-        logits.m_full_vocab_log_sum_exp = log_sum_exp;
-    }
     position_logprobs.token_ids.reserve(sampling_params.logprob_token_ids.size());
     for (const int64_t token_id : sampling_params.logprob_token_ids) {
         position_logprobs.token_ids.push_back(logits.m_data[token_id] - log_sum_exp);
@@ -1056,6 +1047,19 @@ PositionLogprobs get_position_logprobs(Logits& logits, const GenerationConfig& s
         }
     }
     return position_logprobs;
+}
+
+// Must be called before a logit processor changes the logits.
+PositionLogprobs get_position_logprobs(Logits& logits, const GenerationConfig& sampling_params) {
+    if (!utils::requests_token_logprobs(sampling_params)) {
+        return {};
+    }
+    const float log_sum_exp = LogitTransformers::log_sum_exp(logits.m_data, logits.m_size);
+    if (sampling_params.logprobs > 0) {
+        // FullVocabLogSumExpTransform reuses it.
+        logits.m_full_vocab_log_sum_exp = log_sum_exp;
+    }
+    return get_position_logprobs(logits, log_sum_exp, sampling_params);
 }
 
 // Appends the results of the token appended last.
