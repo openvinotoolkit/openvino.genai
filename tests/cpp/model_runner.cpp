@@ -13,6 +13,7 @@
 #include "visual_language/inputs_embedder.hpp"
 #include "continuous_batching/model_runner.hpp"
 #include "continuous_batching/cache/block_manager.hpp"
+#include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 #include "utils.hpp"
 
 using namespace ov::genai;
@@ -403,6 +404,7 @@ TEST(TestModelRunnerHiddenStateExport, unscheduled_sequence_keeps_its_rows) {
                                   6));
     first->finish_iteration();
     second->finish_iteration();
+    const auto child = first->fork_sequence(first_sequence);
 
     // the next forward runs only the second request, into the output the first request's rows came from
     second_sequence->append_token(9, 0.0f);
@@ -414,7 +416,79 @@ TEST(TestModelRunnerHiddenStateExport, unscheduled_sequence_keeps_its_rows) {
     std::ignore = runner.forward({first, second}, second_only);
 
     EXPECT_EQ(tensor_values<float>(first_sequence->get_hidden_state()), (std::vector<float>{1, 2, 3}));
+    EXPECT_EQ(tensor_values<float>(child->get_hidden_state()), (std::vector<float>{1, 2, 3}));
     EXPECT_EQ(first_sequence->get_hidden_state_first_position(), 0);
     EXPECT_EQ(tensor_values<float>(second_sequence->get_hidden_state()), (std::vector<float>{9}));
     EXPECT_EQ(second_sequence->get_hidden_state_first_position(), 3);
+}
+
+class Eagle3ForwardTest : public testing::Test, public ContinuousBatchingPipeline {
+protected:
+    struct Target : ContinuousBatchingForEagle3DecodingImpl {
+        using ContinuousBatchingForEagle3DecodingImpl::m_model_runner;
+        using ContinuousBatchingForEagle3DecodingImpl::m_pipeline_metrics;
+        using ContinuousBatchingForEagle3DecodingImpl::m_requests;
+        using ContinuousBatchingForEagle3DecodingImpl::m_validated_windows;
+
+        Target() {
+            eagle_mode_enabled = true;
+            m_is_validation_mode_enabled = true;
+        }
+    };
+};
+
+TEST_F(Eagle3ForwardTest, replay_and_finished_requests_keep_empty_ranges_in_forward_order) {
+    ov::Core core;
+    auto infer = core.compile_model(create_dummy_hidden_state_export_model(), "CPU").create_infer_request();
+    Target target;
+    target.m_model_runner = std::make_shared<ModelRunner>(infer, 4, 1);
+    target.m_model_runner->enable_hidden_state_export(true);
+    auto config = utils::get_greedy_config();
+    config.num_assistant_tokens = 3;
+    config.tree_depth = 2;
+    config.branching_factor = 2;
+    ContinuousBatchingScheduler::Output out;
+    for (uint64_t id : {9, 4, 7, 2}) {
+        auto group = std::make_shared<SequenceGroup>(id, TokenIds{1, 2, 3}, config);
+        target.m_requests.push_back(group);
+        const auto& seq = group->get_sequences().front();
+        seq->set_tree_metadata({{}, {}, {0, 1, 1, 2}, {0, 2}});
+        if (id == 2) {
+            seq->update_hidden_state(ov::Tensor(ov::element::f32, {1, 1, 1}));
+            continue;  // Deferred with preserved rows from an earlier forward.
+        }
+        if (id == 7) {
+            group->update_processed_tokens_num(3);
+            group->preempt_tokens(3);
+            group->set_num_validated_tokens(3);
+        }
+        group->schedule_tokens(3);
+        out.set_kv_block_tables(seq->get_id(), {BlocksPerLayer{std::make_shared<CacheBlock>(0)}});
+    }
+    out.m_scheduled_sequence_groups_ids = {1, 0, 2};
+    out.m_total_num_scheduled_tokens = 9;
+    target.m_pipeline_metrics.scheduled_requests = out.m_scheduled_sequence_groups_ids.size();
+    std::ignore = target.m_model_runner->forward(target.m_requests, out);
+    const auto positions = tensor_values<int64_t>(infer.get_tensor("position_ids"));
+    ASSERT_EQ(positions.size(), 9u);
+    EXPECT_EQ(positions.back(), 2);  // Replayed prompt rows use linear positions, not tree depths.
+    target.m_requests[0]->finish_iteration();
+    target.m_requests[2]->finish_iteration_before_validation_window();
+    target.m_requests.erase(target.m_requests.begin() + 1);  // Request 4 finished.
+    target.m_validated_windows[9] = {3, 1};
+
+    const auto published = target.get_generated_requests();
+    EXPECT_EQ(published.at(9).at(0).hidden_states.get_size(), 3u);
+    EXPECT_EQ(published.at(7).at(0).hidden_states.get_size(), 0u);
+    EXPECT_EQ(published.at(2).at(0).hidden_states.get_size(), 0u);
+    std::vector<int32_t> indices, begins;
+    target.collect_block_update_info(indices, begins);
+    EXPECT_EQ(indices, (std::vector<int32_t>{3, 2}));
+    EXPECT_EQ(begins, (std::vector<int32_t>{0, 0, 1, 1}));
+
+    target.m_pipeline_metrics.scheduled_requests = 0;
+    target.m_validated_windows.clear();
+    target.collect_block_update_info(indices, begins);
+    EXPECT_TRUE(indices.empty());
+    EXPECT_EQ(target.get_generated_requests().at(9).at(0).hidden_states.get_size(), 0u);
 }

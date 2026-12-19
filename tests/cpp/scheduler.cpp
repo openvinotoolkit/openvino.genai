@@ -3929,20 +3929,29 @@ INSTANTIATE_TEST_SUITE_P(MainAndDraftRequests,
                          RecomputeOfPendingTokensSchedulerTest,
                          ::testing::Combine(::testing::Bool(), ::testing::Bool()));
 
-// The token budget ends inside the validation window of a recompute: the replay runs the rows before the window, and
-// the window runs whole in the next step.
-TEST_P(ValidationWindowSchedulerTest, recompute_runs_its_validation_window_after_the_rows_before_it) {
+INSTANTIATE_TEST_SUITE_P(WithAndWithoutDynamicSplitFuse, ValidationWindowSchedulerTest, ::testing::Bool());
+
+// A replay stops before the validation window if the budget splits it, or for a tree even if both fit.
+using ReplayBeforeValidationTest = ::testing::TestWithParam<std::tuple<bool, bool>>;
+
+TEST_P(ReplayBeforeValidationTest, recompute_runs_its_validation_window_after_the_rows_before_it) {
+    const auto [dynamic_split_fuse, tree] = GetParam();
     constexpr size_t num_candidates = 3;
     SchedulerConfig scheduler_config;
     // the blocks of the two prompts
     scheduler_config.num_kv_blocks = 2;
-    scheduler_config.dynamic_split_fuse = GetParam();
-    // the prompt and part of the window
-    scheduler_config.max_num_batched_tokens = TEST_BLOCK_SIZE + 2;
+    scheduler_config.dynamic_split_fuse = dynamic_split_fuse;
+    scheduler_config.max_num_batched_tokens = TEST_BLOCK_SIZE + (tree ? num_candidates + 1 : 2);
     scheduler_config.max_num_seqs = 4;
 
     ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config);
-    std::vector<SequenceGroup::Ptr> requests = {make_validating_request(0), make_validating_request(1)};
+    auto config = utils::get_greedy_config();
+    if (tree) {
+        config.num_assistant_tokens = num_candidates;
+        config.tree_depth = 2;
+        config.branching_factor = 2;
+    }
+    std::vector<SequenceGroup::Ptr> requests = {make_validating_request(0), make_validating_request(1, config)};
     start_validation_windows(scheduler, requests, num_candidates);
 
     std::ignore = scheduler.schedule(requests);
@@ -3967,4 +3976,44 @@ TEST_P(ValidationWindowSchedulerTest, recompute_runs_its_validation_window_after
     free_requests(scheduler, requests);
 }
 
-INSTANTIATE_TEST_SUITE_P(WithAndWithoutDynamicSplitFuse, ValidationWindowSchedulerTest, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(ChainAndTree, ReplayBeforeValidationTest, ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+
+TEST(TestScheduler, shifted_draft_samples_only_after_the_first_target_token) {
+    SchedulerConfig scheduler_config;
+    scheduler_config.num_kv_blocks = 32;
+    scheduler_config.dynamic_split_fuse = true;
+    scheduler_config.max_num_batched_tokens = TEST_BLOCK_SIZE;
+    ContinuousBatchingScheduler scheduler(init_cache_orchestrator(scheduler_config), scheduler_config, true, 1, false);
+    auto config = utils::get_greedy_config();
+    config.num_assistant_tokens = 3;
+    std::vector<SequenceGroup::Ptr> requests = {make_validating_request(0, config)};
+    auto& draft = requests.front();
+    draft->defer_prompt_sampling();
+    EXPECT_EQ(scheduler.schedule(requests).m_total_num_scheduled_tokens, TEST_BLOCK_SIZE);
+    EXPECT_FALSE(draft->requires_sampling());
+    draft->finish_iteration();
+
+    draft->get_sequences().front()->append_token(100, 0.f);
+    EXPECT_EQ(scheduler.schedule(requests).m_total_num_scheduled_tokens, 1u);
+    EXPECT_TRUE(draft->requires_sampling());
+    draft->finish_iteration();
+    free_requests(scheduler, requests);
+}
+
+TEST(TestScheduler, mixed_batch_packs_logits_in_request_order_after_reserving_decode_budget) {
+    SchedulerConfig config;
+    config.num_kv_blocks = 4;
+    config.dynamic_split_fuse = true;
+    config.max_num_batched_tokens = TEST_BLOCK_SIZE;
+    ContinuousBatchingScheduler scheduler(init_cache_orchestrator(config), config);
+    std::vector<SequenceGroup::Ptr> requests = {make_validating_request(3)};
+    std::ignore = scheduler.schedule(requests);
+    requests[0]->finish_iteration();
+    requests[0]->get_sequences().front()->append_token(100, 0.f);
+    requests.insert(requests.begin(), make_validating_request(9));
+    const auto out = scheduler.schedule(requests);
+    EXPECT_EQ(out.m_scheduled_sequence_groups_ids, (std::vector<uint64_t>{0, 1}));
+    EXPECT_EQ(requests[0]->get_num_scheduled_tokens(), TEST_BLOCK_SIZE - 1);
+    EXPECT_EQ(requests[1]->get_num_scheduled_tokens(), 1u);
+    free_requests(scheduler, requests);
+}

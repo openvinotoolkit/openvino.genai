@@ -573,6 +573,7 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     size_t m_num_validation_tokens = 0;
     // flag to enable/disable token generation, e.g. in speculative decoding scenario
     bool m_is_gen_paused = false;
+    bool m_sample_after_prompt = false;
     LogitsType m_logits_type = LogitsType::RAW;
     // output seq len at current iteration
     size_t m_output_seq_len = 0;
@@ -896,12 +897,22 @@ public:
         m_num_processed_tokens -= num_preempt_tokens;
     }
 
+    bool requires_recompute() const {
+        return m_num_processed_tokens < m_max_content_len;
+    }
+
     size_t get_context_len() const {
         return get_num_processed_tokens() + get_num_scheduled_tokens();
     }
 
+    // A shifted draft can finish its own prompt before the target supplies the first generated token.
+    void defer_prompt_sampling() {
+        m_sample_after_prompt = true;
+    }
+
     bool requires_sampling() const {
-        return get_context_len() >= get_prompt_len() && get_context_len() > m_max_content_len && get_max_new_tokens() > 0;
+        const size_t first_sample = get_prompt_len() + (m_sample_after_prompt ? 1 : 0);
+        return get_context_len() >= first_sample && get_context_len() > m_max_content_len && get_max_new_tokens() > 0;
     }
 
     void schedule_tokens(size_t num_tokens) {

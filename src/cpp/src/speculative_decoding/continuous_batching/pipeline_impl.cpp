@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <chrono>
 #include <numeric>
-#include <optional>
 
 #include "sampling/candidates_validation.hpp"
 #include "sequence_group.hpp"
@@ -84,27 +83,29 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::f
 GeneratedRequests
 ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::get_generated_requests() {
     GeneratedRequests result;
+    // EAGLE3 and MTP pair each row with a new draft token. DFlash places rows by their first position
+    // and FastDraft does not read them.
+    const bool paired_target = (eagle_mode_enabled || mtp_mode_enabled) && m_is_validation_mode_enabled;
     for (const auto& request : m_requests) {
         const auto& request_id = request->get_request_id();
-        if (!result.count(request_id)) {
-            result.insert({request_id, {{}} });
-        }
         auto& generated_request = result[request_id];
-        auto num_processed_tokens = request->get_num_processed_tokens();
+        const bool report_progress = (eagle_mode_enabled || dflash_mode_enabled) && m_is_validation_mode_enabled;
+        const size_t num_processed_tokens = report_progress ? request->get_num_processed_tokens() : 0;
+        // A replay may have run without validating the pending window. A step with no forward
+        // leaves the runner's previous mapping intact.
+        const bool deferred = paired_target &&
+                              (request->get_num_tokens_to_validate() != 0 || m_pipeline_metrics.scheduled_requests == 0 ||
+                               !m_model_runner || !m_model_runner->get_hidden_state_group_index(request_id));
         const bool is_tree_search = request->get_sampling_parameters().is_tree_search();
         for (const auto& sequence : request->get_running_sequences()) {
             const auto& sequence_id = sequence->get_grouped_id();
             OPENVINO_ASSERT(!generated_request.count(sequence_id));
             std::shared_ptr<const TreeMetaData> tree_metadata_snapshot;
-            if (is_tree_search) {
+            if (is_tree_search && !deferred) {
                 tree_metadata_snapshot = std::make_shared<const TreeMetaData>(sequence->get_tree_metadata());
             }
-            // Only Eagle3 and DFlash main models (validation stage) report processed token count for draft alignment.
-            if (!((eagle_mode_enabled || dflash_mode_enabled) && m_is_validation_mode_enabled)) {
-                num_processed_tokens = 0;
-            }
-            // Publish an initialized empty tensor for unscheduled sequences.
-            const ov::Tensor hidden_state = sequence->get_hidden_state();
+            // Publish an initialized empty tensor when there are no new rows.
+            const ov::Tensor hidden_state = deferred ? ov::Tensor{} : sequence->get_hidden_state();
             generated_request.insert({{sequence_id,
                                        {sequence->get_generated_ids(),
                                         sequence->get_generated_log_probs(),
@@ -526,23 +527,6 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
         // Pause hidden-state-paired drafting when the main request was deferred.
         const bool requires_main_hidden_state =
             (eagle_mode_enabled || mtp_mode_enabled) && !m_is_validation_mode_enabled;
-        // get_generated_requests() duplicates this request-level value into every candidate.
-        // Keep one copy here and verify that producer invariant before using it for group-wide alignment.
-        // Only the Eagle paths below read it, so the check stays off other strategies' hot path.
-        std::optional<size_t> main_num_processed_tokens;
-        if (eagle_mode_enabled) {
-            for (const auto& candidate : candidates) {
-                if (!main_num_processed_tokens.has_value()) {
-                    main_num_processed_tokens = candidate.second.num_processed_tokens;
-                } else {
-                    OPENVINO_ASSERT(*main_num_processed_tokens == candidate.second.num_processed_tokens,
-                                    "Candidates from one request must report the same num_processed_tokens. "
-                                    "get_generated_requests() copies one request-level value into every "
-                                    "candidate; a producer that publishes per-sequence progress instead must "
-                                    "also rework the group-wide Eagle alignment and pause decisions here.");
-                }
-            }
-        }
         const auto published_hidden_state_it =
             std::find_if(candidates.begin(), candidates.end(), [](const auto& candidate) {
                 return candidate.second.hidden_states && candidate.second.hidden_states.get_size() > 0;
@@ -550,7 +534,15 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
         const bool main_published_hidden_state = published_hidden_state_it != candidates.end();
         const bool should_pause_for_missing_main_hidden_state =
             requires_main_hidden_state && !main_published_hidden_state;
-        if (running_sequences.front()->get_generated_len() == 0 && !request->get_num_tokens_to_validate()) {
+        const bool is_prompt_phase_update =
+            running_sequences.front()->get_generated_len() == 0 && !request->get_num_tokens_to_validate();
+        if (should_pause_for_missing_main_hidden_state && !is_prompt_phase_update &&
+            request->get_sampling_parameters().is_tree_search()) {
+            // Comparing an unvalidated tree with itself would discard siblings with nonconsecutive positions.
+            request->pause_generation(true);
+            return result;
+        }
+        if (is_prompt_phase_update) {
             m_sampler->create_logit_processor(request_id, request->get_sampling_parameters(), request->get_prompt_ids());
             auto& logit_processor = m_sampler->get_logit_processor(request_id);
             result.inserted_tokens_cnt = init_request(request, candidates, logit_processor, is_update_logit_processor);
@@ -558,12 +550,24 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
             running_sequences = request->get_running_sequences();
             min_candidate_len = result.inserted_tokens_cnt;
             if (requires_main_hidden_state && main_published_hidden_state) {
-                m_model_runner->set_initial_hidden_state(request_id,
-                                                         published_hidden_state_it->second.hidden_states);
-                if (mtp_mode_enabled && m_scheduler) {
-                    m_scheduler->set_expected_num_scheduled_tokens(
-                        request_id,
-                        published_hidden_state_it->second.hidden_states.get_shape()[0]);
+                const auto& target = published_hidden_state_it->second;
+                ov::Tensor rows = target.hidden_states;
+                // The target may have been preempted while the draft retained its prompt KV.
+                // Import only the suffix beyond the draft's processed prefix.
+                const size_t processed = request->get_num_processed_tokens();
+                if (processed > target.hidden_states_first_position) {
+                    const size_t skip = processed - target.hidden_states_first_position;
+                    const auto shape = rows.get_shape();
+                    if (skip >= shape[0]) {
+                        request->pause_generation(true);
+                        return result;
+                    }
+                    const auto [begin, end] = utils::make_roi(shape, 0, skip, shape[0]);
+                    rows = ov::Tensor(rows, begin, end);
+                }
+                m_model_runner->set_initial_hidden_state(request_id, rows);
+                if (m_scheduler && (mtp_mode_enabled || m_scheduler->get_config().dynamic_split_fuse)) {
+                    m_scheduler->set_expected_num_scheduled_tokens(request_id, rows.get_shape()[0], /*exact=*/true);
                 }
             }
         } else {
@@ -623,6 +627,8 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
                         indices = candidate_sequence.tree_metadata->validated_indices;
                         auto total_candidates_count = candidate_sequence.tree_metadata->tree_position_ids.size();
                         result.removed_tokens_cnt = total_candidates_count - indices.size() + 1;
+                        // Only finalize_tree() marks the next draft tree ready for validation.
+                        running_sequence->set_tree_metadata({});
                     }
 
                     OPENVINO_ASSERT(!indices.empty(), "indices cannot be empty for hidden state selection");
@@ -657,9 +663,7 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
                     num_tokens_needs_kv_update = static_cast<int>(mtp_update_plan.num_tokens_to_validate);
                 }
                 if (candidate_sequence.tree_metadata && m_is_validation_mode_enabled && result.inserted_tokens_cnt > 0) {
-                    TreeMetaData merged = *candidate_sequence.tree_metadata;
-                    merged.validated_indices = running_sequence->get_tree_metadata().validated_indices;
-                    running_sequence->set_tree_metadata(std::move(merged));
+                    running_sequence->set_tree_metadata(*candidate_sequence.tree_metadata);
                 }
                 if (is_update_logit_processor) {
                     // Main-model synchronization commits every retained draft
@@ -675,11 +679,18 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
         }
 
         // update request context information to provide correct scheduling phase
-        const size_t num_processed_tokens = request->get_num_processed_tokens(),
-                     prompt_len = request->get_prompt_len(),
-                     updated_context_len = min_candidate_len + prompt_len,
-                     max_new_tokens = request->get_max_new_tokens();
-        size_t generated_len = request->get_context_len() >= request->get_prompt_len() ? request->get_context_len() - request->get_prompt_len() + 1 : 0;
+        const size_t num_processed_tokens = request->get_num_processed_tokens();
+        const size_t prompt_len = request->get_prompt_len();
+        const size_t max_new_tokens = request->get_max_new_tokens();
+        size_t generated_len =
+            request->get_context_len() >= prompt_len ? request->get_context_len() - prompt_len + 1 : 0;
+        if (eagle_mode_enabled && !m_is_validation_mode_enabled && is_prompt_phase_update &&
+            num_processed_tokens == prompt_len) {
+            // The shifted prompt finished in an earlier forward. The first target token is now the
+            // single input row, not an extra row following the last prompt token.
+            generated_len = 0;
+            num_tokens_needs_kv_update = 0;
+        }
 
         // Update processed tokens count based on KV cache update requirements
         if (generated_len > 0) {
@@ -738,50 +749,16 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
             request->preempt_tokens(accepted_endpoint - restored_endpoint);
         }
 
-        // During prefill, the draft model should process the same number of prompt tokens as the main model to keep
-        // them aligned. For the final prompt chunk, draft additionally processes the token generated by main.
-        // This does not make draft exceed main in expected scheduling: draft prompt is one token shorter than main,
-        // so this extra token only compensates that offset and keeps expected scheduled tokens bounded by main.
-        const size_t current_num_processed_tokens = request->get_num_processed_tokens();
-        const bool is_prompt_phase = current_num_processed_tokens < prompt_len;
-        if (eagle_mode_enabled && !m_is_validation_mode_enabled && m_scheduler &&
-            m_scheduler->get_config().dynamic_split_fuse && is_prompt_phase) {
-            const size_t main_processed_tokens = main_num_processed_tokens.value_or(0);
-            const size_t scheduled_delta = main_processed_tokens > current_num_processed_tokens
-                                               ? main_processed_tokens - current_num_processed_tokens
-                                               : 0;
-            const size_t expected_num_scheduled_tokens = scheduled_delta + request->get_num_tokens_to_validate();
-            if (expected_num_scheduled_tokens > 0) {
-                m_scheduler->set_expected_num_scheduled_tokens(request_id, expected_num_scheduled_tokens);
-            }
-        }
-
-        // Pause `draft_model` generation in three cases:
-        // 1. `generated_len >= max_new_tokens - 1` to ensure the last token is generated by `main_model`.
-        // 2. `result.inserted_tokens_cnt == 0` when generation has already started but `main_model` does not insert a
-        //    new token in the current step, so the candidates of `main_model` wait for validation. A recompute
-        //    preemption rewinds the processed tokens of the draft request, so `main_model` tells whether generation
-        //    has started.
-        // 3. (Eagle3 only) `main_model` has not started processing this request yet
-        //    (common with multiple requests); this prevents `draft_model` from running ahead of `main_model`.
-        // 4. Hidden-state-paired drafting is waiting for a deferred main-model request.
-        // Start `draft_model` generation after the first `main_model` generation is finished. There are two scenarios:
-        // 1. When `main_model` generates a new token, in which case `draft_model` naturally starts its generation.
-        // 2. When `main_model` does not generate a new token, which usually happens when processing a portion of prompt (we can
-        //    slice prompt into chunks when dynamic_split_fuse is enabled),
-        //    in this case, `draft_model` can also begin processing the same portion of prompt.
+        // A draft may prefill with the target, but once generation starts it waits for validation.
+        // Preemption can rewind the draft's processed count, so also check the target's generated length.
+        // Leave the last token to the target.
         if (!m_is_validation_mode_enabled) {
-            bool pause_gen_status = false;
             generated_len -= result.removed_tokens_cnt;
             generated_len += result.inserted_tokens_cnt;
             const bool has_generation_started = generated_len != 0 || min_candidate_len != 0;
-            const bool should_pause_for_main_alignment =
-                eagle_mode_enabled && main_num_processed_tokens.value_or(0) == 0;
-            if (generated_len >= max_new_tokens - 1 || (has_generation_started && result.inserted_tokens_cnt == 0) ||
-                should_pause_for_main_alignment || should_pause_for_missing_main_hidden_state) {
-                pause_gen_status = true;
-            }
-            request->pause_generation(pause_gen_status);
+            request->pause_generation(generated_len >= max_new_tokens - 1 ||
+                                      (has_generation_started && result.inserted_tokens_cnt == 0) ||
+                                      should_pause_for_missing_main_hidden_state);
         }
         break;
     }
@@ -862,6 +839,11 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::pull_a
     if (is_pause_request) {
         for (auto& awaiting_request : m_awaiting_requests) {
             awaiting_request->pause_generation(true);
+            if (eagle_mode_enabled) {
+                // The shifted prompt ends one token before the target's. Build its KV, but wait for
+                // the first target token before proposing a chain or expanding a tree.
+                awaiting_request->defer_prompt_sampling();
+            }
         }
     }
     m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.end());
@@ -968,10 +950,27 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
             raw_perf_metrics.m_batch_sizes.emplace_back(num_generated_tokens);
         }
 
-        if (eagle_mode_enabled || mtp_mode_enabled)
+        const bool paired_draft = eagle_mode_enabled || mtp_mode_enabled;
+        if (paired_draft)
             m_model_runner->enable_hidden_state_import(false);
         to_generate = false;
-        for (auto& request : m_requests) {
+        for (auto it = m_requests.begin(); it != m_requests.end();) {
+            const auto& request = *it;
+            // Only the first draft forward imports target rows. If its input did not fit, or a later
+            // step evicted draft KV, those rows cannot be reconstructed. Leave this request to the target.
+            if (paired_draft && (request->requires_recompute() ||
+                                 (generated_tokens_cnt == 1 && !request->is_waiting() &&
+                                  !m_model_runner->get_hidden_state_group_index(request->get_request_id())))) {
+                const auto id = request->get_request_id();
+                GENAI_WARN("Request %llu: draft KV cache could not retain the target rows; continuing without speculative decoding.",
+                           static_cast<unsigned long long>(id));
+                m_scheduler->clear_expected_num_scheduled_tokens(id);
+                m_model_runner->set_initial_hidden_state(id, ov::Tensor{});
+                finish_request(request);
+                it = m_requests.erase(it);
+                continue;
+            }
+            ++it;
             const auto& sampling_params = request->get_sampling_parameters();
             if (!sampling_params.is_assisting_generation()) {
                 // generate only one token in case of non speculative decoding
@@ -981,7 +980,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
                 request->pause_generation(true);
             } else if (request->get_num_processed_tokens() == 0 && sampling_params.num_return_sequences > 1) {
                 request->pause_generation(true);
-            } else if (sampling_params.assistant_confidence_threshold == 0.f &&
+            } else if (!sampling_params.is_tree_search() && sampling_params.assistant_confidence_threshold == 0.f &&
                        sampling_params.num_assistant_tokens.has_value() &&
                        sampling_params.num_assistant_tokens.value() > 0 &&
                        sampling_params.num_assistant_tokens.value() <= generated_tokens_cnt) {
@@ -999,8 +998,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
             } else if (!sampling_params.is_tree_search() && is_stop_token_id_hit_in_sequence_group(request, sampling_params.stop_token_ids)) {
                 // in branching tree mode, we ignore the stop token, as we may have several candidates at the same tree layer
                 request->pause_generation(true);
-            } else if (sampling_params.is_tree_search() && sampling_params.tree_depth <= generated_tokens_cnt) {
-                // ensure a stable tree structure
+            } else if (sampling_params.is_tree_search() &&
+                       !request->get_sequences().front()->get_tree_metadata().retrieve_indices.empty()) {
+                // A draft step may not fit every frontier. Only the requests that finalized a tree stop.
                 request->pause_generation(true);
             } else if (eagle_mode_enabled && m_scheduler->get_config().dynamic_split_fuse &&
                        m_scheduler->get_expected_num_scheduled_tokens(request->get_request_id()) > 0 &&
@@ -1018,79 +1018,42 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::m
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingForEagle3DecodingImpl::collect_block_update_info(
-    const GeneratedRequests& main_generated_requests,
     std::vector<int32_t>& block_update_indices,
     std::vector<int32_t>& block_update_begins) const {
     block_update_indices.clear();
     block_update_begins.clear();
-    block_update_begins.resize(main_generated_requests.size() + 1, 0);
-
-    std::map<size_t, std::map<size_t, size_t>> remap_indices;
-    size_t total_indices_to_remap = 0;
-    size_t i = 0;
-    for (auto& request_entry : main_generated_requests) {
-        const auto request_id = request_entry.first;
-        const auto& sequences = request_entry.second;
-
-        auto seq_group_it = std::find_if(m_requests.begin(), m_requests.end(),
-                                         [request_id](const SequenceGroup::Ptr& sg) { return sg->get_request_id() == request_id; });
-        if (seq_group_it == m_requests.end()) {
-            block_update_begins[i + 1] = static_cast<int32_t>(total_indices_to_remap);
-            i++;
-            continue;
-        }
-
-        OPENVINO_ASSERT(sequences.size() == 1);
-        for (const auto& seq_entry : sequences) {
-            if (!seq_entry.second.tree_metadata) {
-                continue;
-            }
-            const auto& validated_indices = seq_entry.second.tree_metadata->validated_indices;
-            if (validated_indices.empty()) {
-                continue;
-            }
-
-            const size_t num_processed_tokens = (*seq_group_it)->get_num_processed_tokens();
-            OPENVINO_ASSERT(num_processed_tokens >= validated_indices.size(),
-                            "collect_block_update_info: num_processed_tokens (",
-                            num_processed_tokens,
-                            ") is smaller than validated_indices.size() (",
-                            validated_indices.size(),
-                            ")");
-            const size_t prev_num_processed_tokens = num_processed_tokens - validated_indices.size();
-            size_t index = prev_num_processed_tokens;
-
-            for (const auto& idx : validated_indices) {
-                const size_t src_idx = prev_num_processed_tokens + idx;
-                if (src_idx == index) {
-                    ++index;
-                    continue;
-                }
-
-                remap_indices[i].emplace(src_idx, index);  // src idx, dst idx
-                ++index;
-            }
-
-            const auto remap_it = remap_indices.find(i);
-            if (remap_it != remap_indices.end() && !remap_it->second.empty()) {
-                total_indices_to_remap += remap_it->second.size();
-            }
-        }
-        block_update_begins[i + 1] = static_cast<int32_t>(total_indices_to_remap);
-        i++;
+    if (m_validated_windows.empty()) {
+        return;
     }
 
-    if (!remap_indices.empty()) {
-        block_update_indices.resize(2 * total_indices_to_remap);  // each remap index has src and dst idx
-        size_t filled_count = 0;
-        for (const auto& [_, indices_map] : remap_indices) {
-            for (const auto& [src_idx, dst_idx] : indices_map) {
-                const size_t tensor_offset = 2 * filled_count;
-                block_update_indices[tensor_offset] = static_cast<int32_t>(src_idx);
-                block_update_indices[tensor_offset + 1] = static_cast<int32_t>(dst_idx);
-                ++filled_count;
+    // EAGLE3 admits one sequence per target request. Keep the slots of requests removed after sampling.
+    std::vector<const SequenceGroup*> trees(m_pipeline_metrics.scheduled_requests, nullptr);
+    for (const auto& request : m_requests) {
+        if (!request->get_sampling_parameters().is_tree_search() ||
+            !m_validated_windows.count(request->get_request_id())) {
+            continue;
+        }
+        OPENVINO_ASSERT(request->num_total_seqs() == 1);
+        const auto index = m_model_runner->get_hidden_state_group_index(request->get_request_id());
+        OPENVINO_ASSERT(index && *index < trees.size(), "Validated tree missing from the target forward");
+        trees[*index] = request.get();
+    }
+
+    block_update_begins.reserve(trees.size() + 1);
+    block_update_begins.push_back(0);
+    for (const auto* tree : trees) {
+        if (tree) {
+            const auto& path = tree->get_sequences().front()->get_tree_metadata().validated_indices;
+            OPENVINO_ASSERT(!path.empty() && tree->get_num_processed_tokens() >= path.size());
+            const size_t base = tree->get_num_processed_tokens() - path.size();
+            for (size_t i = 0; i < path.size(); ++i) {
+                if (path[i] != i) {
+                    block_update_indices.push_back(static_cast<int32_t>(base + path[i]));
+                    block_update_indices.push_back(static_cast<int32_t>(base + i));
+                }
             }
         }
+        block_update_begins.push_back(static_cast<int32_t>(block_update_indices.size() / 2));
     }
 }
 

@@ -1079,7 +1079,9 @@ def test_eagle3_sd_string_inputs(main_model, main_device, draft_model, draft_dev
     compare_generation_results([prompt], ref_gen_results, ov_gen_results, ov_generation_config)
 
 
-def compare_results_for_dynamic_split_fuse_config(main_model_id, draft_model_id, prompts, max_num_batched_tokens=5):
+def compare_results_for_dynamic_split_fuse_config(
+    main_model_id, draft_model_id, prompts, max_num_batched_tokens=5, generation_config=None
+):
     main_model_path = download_and_convert_model(main_model_id).models_path
     draft_model_path = download_and_convert_model(draft_model_id).models_path
 
@@ -1103,7 +1105,8 @@ def compare_results_for_dynamic_split_fuse_config(main_model_id, draft_model_id,
         scheduler_config=scheduler_config_target,
     )
 
-    generation_config = GenerationConfig(max_new_tokens=20, num_assistant_tokens=4)
+    if generation_config is None:
+        generation_config = GenerationConfig(max_new_tokens=20, num_assistant_tokens=4)
     result_ref = ov_pipe_ref.generate(prompts, generation_config)
     result_gen = ov_pipe_target.generate(prompts, generation_config)
 
@@ -1159,10 +1162,19 @@ def test_gemma4_recompute_preemption_matches_unconstrained_cache(gemma4_vlm_mode
         assert res.m_generation_ids == ref.m_generation_ids
 
 
-dynamic_split_fuse_prompt_cases = [
-    (["Why is the Sun yellow?"], 5),
-    (["Why is the Sun yellow?", "What's OpenVINO?", "Tell me something about Canada.", "Why is the grass green?"], 20),
+dynamic_split_fuse_prompts = [
+    "Why is the Sun yellow?",
+    "What's OpenVINO?",
+    "Tell me something about Canada.",
+    "Why is the grass green?",
 ]
+dynamic_split_fuse_prompt_cases = [
+    (dynamic_split_fuse_prompts[:1], 5),
+    (dynamic_split_fuse_prompts, 20),
+]
+eagle3_tree_generation_config = GenerationConfig(
+    max_new_tokens=20, num_assistant_tokens=6, branching_factor=2, tree_depth=3
+)
 
 
 @pytest.fixture(scope="module")
@@ -1181,27 +1193,36 @@ def qwen35_mtp_model_path() -> Path:
     return model_path
 
 
-def test_qwen35_mtp_matches_main_only(qwen35_mtp_model_path: Path):
+@pytest.mark.parametrize(
+    "prompts,scheduler_params",
+    [
+        (["OpenVINO is"], {}),
+        # A budget of one validation window leaves the other requests out of a step of the target.
+        (dynamic_split_fuse_prompts, {"dynamic_split_fuse": True, "max_num_batched_tokens": 4}),
+    ],
+    ids=["single_prompt", "deferred_requests"],
+)
+def test_qwen35_mtp_matches_main_only(qwen35_mtp_model_path: Path, prompts: list[str], scheduler_params: dict):
     main_only_pipe = create_ov_cb_pipeline(
         qwen35_mtp_model_path,
         pipeline_type=PipelineType.CONTINUOUS_BATCHING,
     )
-    generation_config = GenerationConfig(do_sample=False, max_new_tokens=20, num_assistant_tokens=3)
-    prompt = "OpenVINO is"
+    generation_configs = [GenerationConfig(do_sample=False, max_new_tokens=20, num_assistant_tokens=3)] * len(prompts)
 
-    main_only_result = main_only_pipe.generate([prompt], [generation_config])
-    main_only_texts = main_only_result[0].m_generation_ids
-    del main_only_result
+    main_only_texts = [result.m_generation_ids for result in main_only_pipe.generate(prompts, generation_configs)]
     del main_only_pipe
     gc.collect()
 
     mtp_pipe = create_ov_cb_pipeline(
         qwen35_mtp_model_path,
         pipeline_type=PipelineType.SPECULATIVE_DECODING,
+        scheduler_config=dict_to_scheduler_config(scheduler_params),
     )
-    mtp_result = mtp_pipe.generate([prompt], [generation_config])
+    mtp_results = mtp_pipe.generate(prompts, generation_configs)
 
-    assert mtp_result[0].m_generation_ids == main_only_texts
+    assert all(result.m_status == GenerationStatus.FINISHED for result in mtp_results)
+    assert [result.m_generation_ids for result in mtp_results] == main_only_texts
+    assert mtp_results[0].extended_perf_metrics.get_num_draft_tokens() > 0
 
 
 # After preemption, pending tokens must be replayed before MTP can enter its atomic verification window.
@@ -1359,16 +1380,29 @@ def test_dynamic_split_fuse_for_speculative_decoding(prompts, max_num_batched_to
 
 
 @pytest.mark.parametrize(
-    "prompts,max_num_batched_tokens",
-    dynamic_split_fuse_prompt_cases,
-    ids=["single_prompt", "multi_prompts"],
+    "prompts,max_num_batched_tokens,generation_config",
+    [(*case, None) for case in dynamic_split_fuse_prompt_cases]
+    + [
+        (dynamic_split_fuse_prompts, 5, None),
+        # A tree validation window takes seven tokens. The spare budget can run a chunk of another prompt.
+        (dynamic_split_fuse_prompts, 8, eagle3_tree_generation_config),
+        (dynamic_split_fuse_prompts, 16, eagle3_tree_generation_config),
+    ],
+    ids=[
+        "single_prompt",
+        "multi_prompts",
+        "deferred_prompts",
+        "one_tree_window_per_step",
+        "two_tree_windows_per_step",
+    ],
 )
-def test_dynamic_split_fuse_for_eagle3(prompts, max_num_batched_tokens):
+def test_dynamic_split_fuse_for_eagle3(prompts, max_num_batched_tokens, generation_config):
     compare_results_for_dynamic_split_fuse_config(
         "Qwen/Qwen3-1.7B",
         "AngelSlim/Qwen3-1.7B_eagle3",
         prompts,
         max_num_batched_tokens,
+        generation_config,
     )
 
 
@@ -1544,25 +1578,23 @@ def test_eagle3_cb_add_request_mixed_batch_zero_assistant_tokens_matches_main_on
     sd_main_only_outputs = handle_main_only.read_all()
     sd_speculative_outputs = handle_speculative.read_all()
 
-    baseline_handle = main_only_cb_pipe.add_request(
-        2, main_only_prompt, generation_config=GenerationConfig(do_sample=False, max_new_tokens=20)
-    )
+    baseline_config = GenerationConfig(do_sample=False, max_new_tokens=20)
+    baseline_handles = [
+        main_only_cb_pipe.add_request(i, prompt, generation_config=baseline_config)
+        for i, prompt in enumerate([main_only_prompt, speculative_prompt])
+    ]
     while main_only_cb_pipe.has_non_finished_requests():
         main_only_cb_pipe.step()
-    baseline_outputs = baseline_handle.read_all()
 
-    assert len(sd_main_only_outputs) == 1
-    assert len(sd_speculative_outputs) == 1
-    assert len(baseline_outputs) == 1
-    assert len(sd_main_only_outputs[0].generated_ids) > 0
-    assert len(sd_speculative_outputs[0].generated_ids) > 0
-    assert sd_main_only_outputs[0].generated_ids == baseline_outputs[0].generated_ids
+    for outputs, baseline in zip([sd_main_only_outputs, sd_speculative_outputs], baseline_handles):
+        baseline_outputs = baseline.read_all()
+        assert len(outputs) == len(baseline_outputs) == 1
+        assert outputs[0].generated_ids
+        assert outputs[0].generated_ids == baseline_outputs[0].generated_ids
 
 
 def _build_input_ids_with_exact_token_count(ov_tokenizer, target_tokens: int) -> ov.Tensor:
-    if target_tokens not in (127, 128, 129):
-        raise ValueError(f"Unsupported target_tokens={target_tokens}. Supported values are 129, 128, 127.")
-
+    assert target_tokens > 0
     fixed_prompt = EAGLE3_FIXED_PROMPT_BASE
     encoded = ov_tokenizer.encode(fixed_prompt, add_special_tokens=False).input_ids.data[0].tolist()
 
@@ -1736,16 +1768,96 @@ def test_eagle3_tree_vs_sequential(main_model, main_device, draft_model, draft_d
     del ov_pipe
 
 
-def test_eagle3_counts_the_tree_window_that_ends_a_request():
-    # The second token of the target stops each request, so the tree the target validates after the first token ends
-    # the request.
+@pytest.fixture(scope="module")
+def tiny_eagle3_pipelines():
     target_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3-layer10").models_path
     draft_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3-eagle3").models_path
-    tokenizer = Tokenizer(target_path)
-    prompts = ["Why is the Sun yellow?", "What's OpenVINO?", "Tell me something about Canada."]
-    input_ids = [tokenizer.encode(prompt).input_ids for prompt in prompts]
     properties = {hints.inference_precision: ov.Type.f32, hints.kv_cache_precision: ov.Type.f32}
     main_only = ContinuousBatchingPipeline(target_path, SchedulerConfig(), "CPU", properties)
+
+    def make_pipeline(scheduler, draft_blocks=64):
+        draft_scheduler = dict_to_scheduler_config(
+            {"num_kv_blocks": draft_blocks, "enable_prefix_caching": scheduler.enable_prefix_caching}
+        )
+        draft = draft_model(draft_path, "CPU", scheduler_config=draft_scheduler, **properties)
+        return ContinuousBatchingPipeline(target_path, scheduler, "CPU", {**properties, "draft_model": draft})
+
+    return main_only, make_pipeline
+
+
+@pytest.mark.parametrize(
+    "budget,lengths,assistants,branching,depth,draft_blocks",
+    [
+        pytest.param(1, [2], 0, 1, 0, 64, id="main_only_one_token_budget"),
+        pytest.param(4, [2, 2], 3, 3, 2, 64, id="only_one_draft_frontier_fits"),
+        pytest.param(7, [8, 4, 6], 6, 2, 3, 64, id="shifted_prompt_then_one_tree_window"),
+        pytest.param(7, [4, 4], 6, 2, 3, 2, id="one_draft_preempted"),
+        pytest.param(7, [34], 6, 2, 3, 1, id="draft_cannot_fit_last_prompt_rows"),
+    ],
+)
+def test_eagle3_split_windows_match_main_only(
+    tiny_eagle3_pipelines, budget, lengths, assistants, branching, depth, draft_blocks
+):
+    main_only, make_pipeline = tiny_eagle3_pipelines
+    scheduler = dict_to_scheduler_config({"dynamic_split_fuse": True, "max_num_batched_tokens": budget})
+    pipe = make_pipeline(scheduler, draft_blocks)
+    tokens = _build_input_ids_with_exact_token_count(pipe.get_tokenizer(), max(lengths) + len(lengths) - 1)
+    input_ids = [ov.Tensor(tokens.data[:, i : i + length].copy()) for i, length in enumerate(lengths)]
+    config = GenerationConfig(
+        max_new_tokens=8, ignore_eos=True, num_assistant_tokens=assistants, branching_factor=branching, tree_depth=depth
+    )
+    reference = main_only.generate(input_ids, [GenerationConfig(max_new_tokens=8, ignore_eos=True)] * len(input_ids))
+    results = pipe.generate(input_ids, [config] * len(input_ids))
+    assert all(len(result.m_generation_ids[0]) == config.max_new_tokens for result in results)
+    assert [result.m_generation_ids for result in results] == [result.m_generation_ids for result in reference]
+    # A single CPU block cannot fit the 34-token prompt, so the target finishes it alone.
+    expect_drafting = assistants > 0 and draft_blocks > 1
+    assert (results[0].extended_perf_metrics.get_num_draft_tokens() > 0) == expect_drafting
+
+
+@pytest.mark.parametrize("length", [9, 3], ids=["partial_prompt", "pending_tree"])
+def test_eagle3_replays_preempted_target(tiny_eagle3_pipelines, length):
+    main_only, make_pipeline = tiny_eagle3_pipelines
+    scheduler = dict_to_scheduler_config(
+        {"dynamic_split_fuse": True, "max_num_batched_tokens": 7, "num_kv_blocks": 2}
+    )
+    pipe = make_pipeline(scheduler)
+    # The first request fills one CPU block. Its last decode takes the second request's block
+    # after three prompt rows, either partway through prefill or just before tree validation.
+    inputs = [_build_input_ids_with_exact_token_count(pipe.get_tokenizer(), n) for n in (32, length)]
+    first = GenerationConfig(max_new_tokens=2, ignore_eos=True, num_assistant_tokens=0)
+    tree = GenerationConfig(max_new_tokens=8, ignore_eos=True, num_assistant_tokens=6, branching_factor=2, tree_depth=3)
+    results = pipe.generate(inputs, [first, tree])
+    reference = main_only.generate(inputs, [first, GenerationConfig(max_new_tokens=8, ignore_eos=True)])
+    assert pipe.get_metrics().max_cache_usage == 100
+    assert results[1].extended_perf_metrics.get_num_draft_tokens() > 0
+    assert [result.m_generation_ids for result in results] == [result.m_generation_ids for result in reference]
+
+
+def test_eagle3_main_only_request_reuses_active_prompt(tiny_eagle3_pipelines):
+    main_only, make_pipeline = tiny_eagle3_pipelines
+    scheduler = dict_to_scheduler_config(
+        {"dynamic_split_fuse": True, "max_num_batched_tokens": 3, "enable_prefix_caching": True}
+    )
+    pipe = make_pipeline(scheduler)
+    prompt = _build_input_ids_with_exact_token_count(pipe.get_tokenizer(), 4)
+    first = pipe.add_request(9, prompt, GenerationConfig(max_new_tokens=2, num_assistant_tokens=1))
+    pipe.step()  # The target must compute all three rows the next request can restore.
+    config = GenerationConfig(max_new_tokens=8, num_assistant_tokens=0)
+    second = pipe.add_request(2, prompt, config)
+    while pipe.has_non_finished_requests():
+        pipe.step()
+    assert first.get_status() == second.get_status() == GenerationStatus.FINISHED
+    assert second.read_all()[0].generated_ids == main_only.generate([prompt], [config])[0].m_generation_ids[0]
+
+
+def test_eagle3_counts_the_tree_window_that_ends_a_request(tiny_eagle3_pipelines):
+    # The second token of the target stops each request, so the tree the target validates after the first token ends
+    # the request.
+    main_only, make_pipeline = tiny_eagle3_pipelines
+    tokenizer = main_only.get_tokenizer()
+    prompts = ["Why is the Sun yellow?", "What's OpenVINO?", "Tell me something about Canada."]
+    input_ids = [tokenizer.encode(prompt).input_ids for prompt in prompts]
     reference = [
         result.m_generation_ids[0]
         for result in main_only.generate(input_ids, [GenerationConfig(max_new_tokens=2)] * len(input_ids))
@@ -1755,12 +1867,7 @@ def test_eagle3_counts_the_tree_window_that_ends_a_request():
         config = GenerationConfig(max_new_tokens=20, num_assistant_tokens=6, branching_factor=2, tree_depth=3)
         config.stop_token_ids = {tokens[1]}
         configs.append(config)
-    pipe = ContinuousBatchingPipeline(
-        target_path,
-        SchedulerConfig(),
-        "CPU",
-        {**properties, "draft_model": draft_model(draft_path, "CPU", **properties)},
-    )
+    pipe = make_pipeline(SchedulerConfig())
 
     results = pipe.generate(input_ids, configs)
 
