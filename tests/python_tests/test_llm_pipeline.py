@@ -586,6 +586,45 @@ def test_chat_scenario_several_chats_in_series(
         assert_hf_equals_genai(chat_history_hf, chat_history_ov.get_messages(), chat_number=i)
 
 
+@pytest.mark.parametrize("llm_model", [CHAT_MODELS_LIST[0]], indirect=True)
+def test_chat_scenario_after_several_sampled_answers(
+    llm_model: OVConvertedModelSchema,
+    ov_pipe: ov_genai.LLMPipeline,
+) -> None:
+    sampling_config = ov_genai.GenerationConfig(max_new_tokens=10, do_sample=True, num_return_sequences=3)
+    ov_generation_config = ov_genai.GenerationConfig(max_new_tokens=20)
+    hf_generation_config = generation_config_to_hf(llm_model.opt_model.generation_config, ov_generation_config)
+
+    chat_history_hf = [{"role": "user", "content": QUESTIONS[0]}]
+    chat_history_ov = ov_genai.ChatHistory()
+    chat_history_ov.append({"role": "user", "content": QUESTIONS[0]})
+    answers = ov_pipe.generate(chat_history_ov, generation_config=sampling_config)
+    chat_history_hf.append({"role": "assistant", "content": answers.texts[0]})
+    chat_history_ov.append({"role": "assistant", "content": answers.texts[0]})
+
+    # The next turns must not see the sampled answers left in the KV cache.
+    for prompt in QUESTIONS[1:3]:
+        chat_history_hf.append({"role": "user", "content": prompt})
+        chat_history_ov.append({"role": "user", "content": prompt})
+
+        chat_prompt = llm_model.hf_tokenizer.apply_chat_template(
+            chat_history_hf, tokenize=False, add_generation_prompt=True
+        )
+        tokenized = llm_model.hf_tokenizer(chat_prompt, return_tensors="pt", add_special_tokens=False)
+        prompt_len = tokenized["input_ids"].numel()
+
+        answer = llm_model.opt_model.generate(
+            **tokenized, generation_config=hf_generation_config, **extra_generate_kwargs(hf_generation_config)
+        ).sequences[0]
+        answer_str = llm_model.hf_tokenizer.decode(answer[prompt_len:], skip_special_tokens=True)
+        chat_history_hf.append({"role": "assistant", "content": answer_str})
+
+        answer_ov = ov_pipe.generate(chat_history_ov, generation_config=ov_generation_config).texts[0]
+        chat_history_ov.append({"role": "assistant", "content": answer_ov})
+
+    assert_hf_equals_genai(chat_history_hf, chat_history_ov.get_messages())
+
+
 @pytest.mark.transformers_dependent(
     reason="qwen3_next is not supported by optimum-intel 423b423 with transformers>=5.0"
 )
