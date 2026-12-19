@@ -153,8 +153,6 @@ def test_logprobs_match_reference(
     assert_logprobs_match_reference(model, prompt_ids, sequences[0])
 
 
-# The stateful pipeline is left out: the logits of its forked sequences differ from the reference model's.
-@pytest.mark.parametrize("generate", ["paged_attention", "cb_generate", "cb_handle"], indirect=True)
 def test_num_return_sequences(model: OVConvertedModelSchema, prompt_ids: list[int], input_ids: ov.Tensor, generate):
     config = GenerationConfig(
         max_new_tokens=3,
