@@ -1299,6 +1299,22 @@ def test_longform_audio_with_word_level_timestamps(model_descr, sample_from_data
     assert len(words) > 0
 
 
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+def test_word_level_timestamps_one_frame_tail(model_descr, pipeline_type):
+    genai_pipe = read_asr_model(model_descr, word_timestamps=True, pipeline_type=pipeline_type)[3]
+
+    config_cls = get_config_cls(pipeline_type)
+    config = config_cls(return_timestamps=True, word_timestamps=True)
+
+    genai_result = run_genai(
+        genai_pipe,
+        np.zeros(30 * 16000 + 160, dtype=np.float32),
+        config=config,
+    )
+
+    assert genai_result is not None
+
+
 @pytest.mark.transformers_lower_v5(reason="CVS-185784")
 @pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
 @pytest.mark.parametrize(
