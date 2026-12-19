@@ -100,8 +100,7 @@ class TextToVideoOptimum(CommonPipeline):
         return self.model(prompt=input_data, **kwargs).frames
 
     def get_input_tokens_num(self, prompt: str):
-        input_text_list = prompt * self.batch_size
-        tokenized_input, _ = self.tokenize(input_text_list)
+        tokenized_input, _ = self.tokenize(prompt)
         input_tokens = tokenized_input["input_ids"] if "input_ids" in tokenized_input else tokenized_input
         return input_tokens[0].numel()
 
@@ -213,6 +212,7 @@ class TextToVideoOptimum(CommonPipeline):
             self.frame_rate,
             image_as_ov_tensor=self.genai,
         )
+        input_args["num_videos_per_prompt"] = self.batch_size
         input_token_size = self.get_input_tokens_num(input_param["prompt"])
         if input_param.get("negative_prompt"):
             input_token_size += self.get_input_tokens_num(input_param["negative_prompt"])
@@ -377,6 +377,7 @@ class TextToVideoGenAI(CommonPipeline):
             self.frame_rate,
             image_as_ov_tensor=self.genai,
         )
+        input_args["num_videos_per_prompt"] = self.batch_size
         input_token_size = self.get_input_tokens_num(input_param["prompt"])
         if input_param.get("negative_prompt"):
             input_token_size += self.get_input_tokens_num(input_param["negative_prompt"])

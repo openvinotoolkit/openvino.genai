@@ -1514,7 +1514,7 @@ def create_genai_video_gen_model(model_path, device, ov_config, memory_data_coll
             config.max_sequence_length = kwargs["max_sequence_length"]
             video_gen_pipe.set_generation_config(config)
         log.info(f"Video Pipeline reshape(height={height}, width={width}, num_frames={num_frames})")
-        video_gen_pipe.reshape(1, num_frames, height, width, guidance_scale)
+        video_gen_pipe.reshape(kwargs.get("batch_size", 1), num_frames, height, width, guidance_scale)
         video_gen_pipe.compile(device.upper(), **ov_config)
     else:
         video_gen_pipe = pipeline_cls(model_path, device.upper(), **ov_config)
@@ -1562,7 +1562,13 @@ def create_video_gen_model(model_path, device, memory_data_collector, **kwargs):
             width = kwargs.get("width", 512)
             num_frames = kwargs.get("num_frames", 25)
             log.info(f"Video Pipeline reshape(batch_size=1, height={height}, width={width}, num_frames={num_frames})")
-            ov_model.reshape(batch_size=1, height=height, width=width, num_frames=num_frames, num_images_per_prompt=1)
+            ov_model.reshape(
+                batch_size=1,
+                height=height,
+                width=width,
+                num_frames=num_frames,
+                num_images_per_prompt=kwargs.get("batch_size", 1),
+            )
             ov_model.compile()
         else:
             ov_model = model_class.from_pretrained(model_path, device=device, ov_config=ov_config)
