@@ -429,6 +429,11 @@ std::vector<ov::genai::WhisperWordTiming> match_words_to_alignment_path(
     const std::vector<std::vector<int64_t>>& word_tokens,
     const std::vector<std::pair<size_t, size_t>>& alignment_path,
     const float chunk_time_offset) {
+    // The alignment path is empty when the last window has fewer than two mel frames,
+    // so return no word timings instead of reading from an empty vector.
+    if (alignment_path.empty()) {
+        return {};
+    }
     // jumps = np.pad(np.diff(alignment.index1s), (1, 0), constant_values=1).astype(bool)
     std::vector<size_t> jumps_indices;
     jumps_indices.push_back(0);  // First element is always a jump
