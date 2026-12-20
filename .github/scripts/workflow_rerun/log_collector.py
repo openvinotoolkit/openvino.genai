@@ -21,6 +21,10 @@ LOG_DOWNLOAD_CHUNK_SIZE_BYTES = 1024 * 1024
 STATUS_JOB_NAME_PREFIX = "ci/gha_overall_status"
 
 
+class LogsNotAvailableError(RuntimeError):
+    """The logs archive of a run is permanently unavailable (expired or deleted, HTTP 404)."""
+
+
 def is_status_job(job_name: str) -> bool:
     return job_name.startswith(STATUS_JOB_NAME_PREFIX)
 
@@ -52,6 +56,14 @@ def _download_logs_archive(run: WorkflowRun, log_archive_path: Path, session: re
                 f"FAILED TO DOWNLOAD LOGS FOR RUN ID {run.id} ON ATTEMPT {attempt}/{LOG_DOWNLOAD_MAX_ATTEMPTS}: {error}"
             )
             if attempt == LOG_DOWNLOAD_MAX_ATTEMPTS:
+                # a 404 is permanent (the run was deleted or its logs expired) - retrying it is
+                # futile and crashing on it takes down the whole rerunner pass, so report it
+                # as a per-run condition the caller can skip on
+                status_code = error.response.status_code if error.response is not None else None
+                if status_code == 404:
+                    raise LogsNotAvailableError(
+                        f"LOGS FOR RUN ID {run.id} ARE NOT AVAILABLE (404) - the run may have been deleted or its logs expired"
+                    ) from error
                 raise
             time.sleep(LOG_DOWNLOAD_RETRY_BACKOFF_SECONDS)
 
