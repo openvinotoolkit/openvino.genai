@@ -462,6 +462,8 @@ python benchmark.py -m models/LTX-Video/FP16 -i input.png -p "The camera slowly 
 ## 8. Memory consumption mode
 Enables memory usage information collection mode. This mode affects execution time, so it is not recommended to run memory consumption and performance benchmarking at the same time. Effect on performance can be reduced by specifying a longer --memory_consumption_interval, but the impact is still expected.
 
+The separated-process monitor buffers samples until their timestamp-based markers are final. Finalized samples are removed in a batch to avoid quadratic buffer-draining overhead during long benchmark phases or shutdown.
+
 ```sh
 # run benchmark.py in memory consumption mode
 python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --model-type text -mc 2 -mc_dir ./mem_output_info
