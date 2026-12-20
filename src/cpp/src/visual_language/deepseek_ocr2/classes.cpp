@@ -304,14 +304,14 @@ ov::Tensor build_merged_visual_features(const ov::Tensor& global_features,
 
 }  // namespace
 
-VisionEncoderDeepseekOCR2::VisionEncoderDeepseekOCR2(const std::filesystem::path& model_dir,
+VisionEncoderDeepseekOCR2::VisionEncoderDeepseekOCR2(const VLMModelSource& source,
                                                      const std::string& device,
-                                                     const ov::AnyMap properties)
-    : VisionEncoder(model_dir, device, properties) {
-    auto compiled_tiles = utils::singleton_core().compile_model(
-        model_dir / "openvino_vision_embeddings_tiles_model.xml",
-        device,
-        utils::get_model_properties(properties, "vision_embeddings_tiles", device));
+                                                     const ov::AnyMap& properties)
+    : VisionEncoder(source, device, properties) {
+    auto compiled_tiles =
+        source.compile_model("vision_embeddings_tiles",
+                             device,
+                             utils::get_model_properties(properties, "vision_embeddings_tiles", device));
 
     m_ireq_queue_vision_encoder_tiles = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         compiled_tiles.get_property(ov::optimal_number_of_infer_requests),
@@ -319,28 +319,7 @@ VisionEncoderDeepseekOCR2::VisionEncoderDeepseekOCR2(const std::filesystem::path
             return compiled_tiles.create_infer_request();
         });
 
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(model_dir, "config.json");
-}
-
-VisionEncoderDeepseekOCR2::VisionEncoderDeepseekOCR2(const ModelsMap& models_map,
-                                                     const std::filesystem::path& config_dir_path,
-                                                     const std::string& device,
-                                                     const ov::AnyMap properties)
-    : VisionEncoder(models_map, config_dir_path, device, properties) {
-    const auto& [tiles_model, tiles_weights] = utils::get_model_weights_pair(models_map, "vision_embeddings_tiles");
-    auto compiled_tiles = utils::singleton_core().compile_model(
-        tiles_model,
-        tiles_weights,
-        device,
-        utils::get_model_properties(properties, "vision_embeddings_tiles", device));
-
-    m_ireq_queue_vision_encoder_tiles = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled_tiles.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled_tiles]() -> ov::InferRequest {
-            return compiled_tiles.create_infer_request();
-        });
-
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(config_dir_path, "config.json");
+    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
 }
 
 EncodedImage VisionEncoderDeepseekOCR2::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
@@ -384,11 +363,11 @@ EncodedImage VisionEncoderDeepseekOCR2::encode(const ov::Tensor& image, const ov
 }
 
 InputsEmbedderDeepseekOCR2::InputsEmbedderDeepseekOCR2(const VLMConfig& vlm_config,
-                                                       const std::filesystem::path& model_dir,
+                                                       const VLMModelSource& source,
                                                        const Tokenizer& tokenizer,
                                                        const std::string& device,
                                                        const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
     if (m_vlm_config.image_token_id >= 0) {
         m_image_token_id = m_vlm_config.image_token_id;
     } else {
@@ -396,21 +375,6 @@ InputsEmbedderDeepseekOCR2::InputsEmbedderDeepseekOCR2(const VLMConfig& vlm_conf
         OPENVINO_ASSERT(encoded_image_token.get_size() == 1,
                         "DeepSeek-OCR-2 <image> must encode to exactly one token");
         m_image_token_id = encoded_image_token.data<int64_t>()[0];
-    }
-}
-
-InputsEmbedderDeepseekOCR2::InputsEmbedderDeepseekOCR2(const VLMConfig& vlm_config,
-                                                       const ModelsMap& models_map,
-                                                       const Tokenizer& tokenizer,
-                                                       const std::filesystem::path& config_dir_path,
-                                                       const std::string& device,
-                                                       const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-    if (m_vlm_config.image_token_id >= 0) {
-        m_image_token_id = m_vlm_config.image_token_id;
-    } else {
-        ov::Tensor encoded_image_token = m_tokenizer.encode(NATIVE_TAG, ov::genai::add_special_tokens(false)).input_ids;
-        m_image_token_id = encoded_image_token.data<int64_t>()[encoded_image_token.get_size() - 1];
     }
 }
 

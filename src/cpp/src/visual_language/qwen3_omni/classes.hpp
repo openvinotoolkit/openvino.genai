@@ -53,14 +53,9 @@ public:
     // boundaries. Compilation errors are propagated without fallback, and an unknown value is rejected.
     enum class PatchPreprocMode { CPP, OV_REARRANGE, OV };
 
-    explicit VisionEncoderQwen3Omni(const std::filesystem::path& model_dir,
+    explicit VisionEncoderQwen3Omni(const VLMModelSource& source,
                                     const std::string& device,
                                     const ov::AnyMap properties);
-    explicit VisionEncoderQwen3Omni(const ModelsMap& models_map,
-                                    const std::filesystem::path& config_dir_path,
-                                    const std::string& device,
-                                    const ov::AnyMap properties);
-
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
     EncodedVideo encode_frames(const std::vector<ov::Tensor>& frames) override;
 
@@ -84,15 +79,8 @@ private:
 class InputsEmbedderQwen3Omni : public InputsEmbedderQwen3VL {
 public:
     InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
-                            const std::filesystem::path& model_dir,
+                            const VLMModelSource& source,
                             const Tokenizer& tokenizer,
-                            const std::string& device,
-                            const ov::AnyMap device_config);
-
-    InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
-                            const ModelsMap& models_map,
-                            const Tokenizer& tokenizer,
-                            const std::filesystem::path& config_dir_path,
                             const std::string& device,
                             const ov::AnyMap device_config);
 
