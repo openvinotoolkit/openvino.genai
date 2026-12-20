@@ -119,11 +119,25 @@ std::vector<std::size_t> KVCrushAlgorithm::get_representative_blocks_kvcrush(
     std::vector<size_t> filtered_block_indices;
     filtered_block_indices.reserve(block_distances.size());
 
+    std::vector<bool> eligible_blocks;
+    // Avoid bitmap allocation for tiny candidate sets.
+    if (block_distances.size() > 8) {
+        eligible_blocks.assign(block_distances.size(), false);
+        for (size_t block_idx : blocks_eligible_for_kvcrush) {
+            if (block_idx < eligible_blocks.size()) {
+                eligible_blocks[block_idx] = true;
+            }
+        }
+    }
+
     for (const auto& entry : block_distances) {
         size_t block_idx = entry.second;
-        // Check if block_idx is in blocks_eligible_for_kvcrush
-        if (std::find(blocks_eligible_for_kvcrush.begin(), blocks_eligible_for_kvcrush.end(), block_idx) !=
-            blocks_eligible_for_kvcrush.end()) {
+        const bool eligible = eligible_blocks.empty()
+                                  ? std::find(blocks_eligible_for_kvcrush.begin(),
+                                              blocks_eligible_for_kvcrush.end(),
+                                              block_idx) != blocks_eligible_for_kvcrush.end()
+                                  : block_idx < eligible_blocks.size() && eligible_blocks[block_idx];
+        if (eligible) {
             filtered_block_indices.push_back(block_idx);
         }
     }
