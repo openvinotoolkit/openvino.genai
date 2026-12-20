@@ -1,7 +1,7 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "visual_language/qwen4_exp/classes.hpp"
+#include "visual_language/qwen4/classes.hpp"
 #include "logger.hpp"
 
 #include <algorithm>
@@ -35,55 +35,23 @@ std::string patch_qwen4_chat_template(const std::string& chat_template) {
 
 }  // namespace
 
-InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3_5(vlm_config, model_dir, tokenizer, device, device_config) {
+InputsEmbedderQwen4::InputsEmbedderQwen4(const VLMConfig& vlm_config,
+                                                 const VLMModelSource& source,
+                                                 const Tokenizer& tokenizer,
+                                                 const std::string& device,
+                                                 const ov::AnyMap device_config)
+    : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config) {
     set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
-    const std::filesystem::path ngram_embeddings_model_path = model_dir / "openvino_ngram_embeddings_model.xml";
-
-    m_has_ngram_embeddings = std::filesystem::exists(ngram_embeddings_model_path);
+    m_has_ngram_embeddings = source.has_model("ngram_embeddings");
 
     if (!m_has_ngram_embeddings) {
         return;
     }
 
-    init_ngram_embeddings_model(
-        utils::singleton_core().read_model(ngram_embeddings_model_path),
-        device,
-        device_config
-    );
+    init_ngram_embeddings_model(source.read_model("ngram_embeddings"), device, device_config);
 }
 
-InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3_5(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-    set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
-    auto ngram_embeddings_it = models_map.find("ngram_embeddings");
-
-    m_has_ngram_embeddings =  ngram_embeddings_it != models_map.end();
-    
-    if (!m_has_ngram_embeddings) {
-        return;
-    }
-
-    const auto& [model_str, weights] = ngram_embeddings_it->second;
-    init_ngram_embeddings_model(
-        utils::singleton_core().read_model(model_str, weights),
-        device,
-        device_config
-    );
-}
-
-void InputsEmbedderQwen4_Exp::init_ngram_embeddings_model(
+void InputsEmbedderQwen4::init_ngram_embeddings_model(
     const std::shared_ptr<ov::Model>& model,
     const std::string& device,
     const ov::AnyMap& device_config
@@ -119,7 +87,7 @@ void InputsEmbedderQwen4_Exp::init_ngram_embeddings_model(
     );
 }
 
-std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen4_Exp::get_ngram_embeddings(
+std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen4::get_ngram_embeddings(
     const ov::Tensor& input_ids,
     const ov::Tensor& ngram_history
 ) {
@@ -144,7 +112,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen4_Exp::get_ngram_embeddings(
     return {std::move(ngram_embeddings), std::move(new_ngram_history)};
 }
 
-ov::Tensor InputsEmbedderQwen4_Exp::get_inputs_embeds(
+ov::Tensor InputsEmbedderQwen4::get_inputs_embeds(
     const std::string& prompt,
     const std::vector<EncodedImage>& images,
     const std::vector<EncodedVideo>& videos,
@@ -215,7 +183,7 @@ ov::Tensor InputsEmbedderQwen4_Exp::get_inputs_embeds(
 }
 
 std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
-InputsEmbedderQwen4_Exp::get_ngram_embeddings_callback() {
+InputsEmbedderQwen4::get_ngram_embeddings_callback() {
     if (!m_has_ngram_embeddings) {
         return nullptr;
     }
@@ -225,7 +193,7 @@ InputsEmbedderQwen4_Exp::get_ngram_embeddings_callback() {
     };
 }
 
-std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4_Exp::get_position_ids(
+std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4::get_position_ids(
     size_t inputs_embeds_size, size_t
 ) {
     OPENVINO_ASSERT(m_position_ids.get_shape()[2] == inputs_embeds_size,
@@ -233,17 +201,17 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4_Exp::get_posit
     return {m_position_ids, m_rope_delta};
 }
 
-void InputsEmbedderQwen4_Exp::start_chat(const std::string& system_message) {
-    InputsEmbedderQwen3_5::start_chat(system_message);
+void InputsEmbedderQwen4::start_chat() {
+    InputsEmbedderQwen3_5::start_chat();
     m_lm_extra_inputs.clear();
 }
 
-void InputsEmbedderQwen4_Exp::finish_chat() {
+void InputsEmbedderQwen4::finish_chat() {
     InputsEmbedderQwen3_5::finish_chat();
     m_lm_extra_inputs.clear();
 }
 
-std::pair<ov::Tensor, int64_t> InputsEmbedderQwen4_Exp::create_position_ids(
+std::pair<ov::Tensor, int64_t> InputsEmbedderQwen4::create_position_ids(
     const ov::Tensor& input_ids_tensor,
     const std::vector<std::array<size_t, 3>>& images_grid_thw,
     const std::vector<size_t>& images_sequence,
@@ -317,7 +285,7 @@ std::pair<ov::Tensor, int64_t> InputsEmbedderQwen4_Exp::create_position_ids(
     return {position_ids, maximum_position + 1 - static_cast<int64_t>(sequence_length)};
 }
 
-std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4_Exp::get_generation_phase_position_ids(
+std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4::get_generation_phase_position_ids(
     const size_t inputs_embeds_size,
     const size_t history_size,
     int64_t rope_delta
@@ -333,7 +301,7 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4_Exp::get_gener
     return {position_ids, rope_delta};
 }
 
-const std::unordered_map<std::string, ov::Tensor>& InputsEmbedderQwen4_Exp::get_lm_extra_inputs() const {
+const std::unordered_map<std::string, ov::Tensor>& InputsEmbedderQwen4::get_lm_extra_inputs() const {
     return m_lm_extra_inputs;
 }
 

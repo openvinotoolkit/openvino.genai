@@ -11,17 +11,23 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <numeric>
+#include <sstream>
 #include <vector>
 
 #include "openvino/genai/omni/talker_speech_config.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/pass/serialize.hpp"
 #include "omni/talker_speech_config_utils.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "visual_language/qwen3_omni/audio_encoder.hpp"
+#include "visual_language/vlm_model_source.hpp"
 
 namespace {
 
@@ -32,6 +38,16 @@ constexpr size_t kMaxAudioSamples = 480'000'000;  // ~500 min @ 16 kHz, matches 
 // (which requires a compiled model) — only the validation entry point.
 ov::Tensor make_audio(std::initializer_list<size_t> shape) {
     return ov::Tensor(ov::element::f32, ov::Shape(shape));
+}
+
+std::pair<std::string, ov::Tensor> serialize_model(const std::shared_ptr<ov::Model>& model) {
+    std::ostringstream xml;
+    std::ostringstream bin;
+    ov::pass::Serialize(xml, bin).run_on_model(model);
+    const std::string weights_data = bin.str();
+    ov::Tensor weights(ov::element::u8, ov::Shape{weights_data.size()});
+    std::memcpy(weights.data(), weights_data.data(), weights_data.size());
+    return {xml.str(), weights};
 }
 
 }  // namespace
@@ -71,6 +87,23 @@ TEST(AudioEncoderValidation, RejectsWrongElementType) {
     // clear error instead of a confusing "audio_data is null" deep inside.
     ov::Tensor t(ov::element::i16, {16000});
     EXPECT_THROW({ ov::genai::AudioEncoderQwen3Omni::validate_audio_input(t); }, ov::Exception);
+}
+
+TEST(AudioEncoderModelSource, LoadsEncoderFromModelsMapWithoutOnDiskModel) {
+    auto output = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1}, {0.0f});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{});
+    ov::genai::ModelsMap models{{"audio_encoder", serialize_model(model)}};
+    const auto config_dir =
+        std::filesystem::temp_directory_path() /
+        ("qwen3_omni_audio_encoder_map_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const ov::genai::VLMDirectoryModelSource directory_source{config_dir};
+    EXPECT_FALSE(std::filesystem::exists(directory_source.get_model_path("audio_encoder")));
+
+    ov::genai::AudioEncoderQwen3Omni encoder(ov::genai::VLMModelsMapSource{models, config_dir},
+                                             ov::genai::VLMConfig{},
+                                             "CPU",
+                                             {});
+    EXPECT_TRUE(encoder.is_available());
 }
 
 // ---- audio_chunk_frames validation in validate_omni_talker_speech_config() ----
@@ -209,7 +242,10 @@ namespace {
 // still initialises the config and the mel extractor, so preprocess_audio() runs without a
 // compiled model. Point it at a directory that holds no audio encoder.
 Encoder make_encoder_without_model() {
-    return Encoder(std::filesystem::temp_directory_path(), ov::genai::VLMConfig{}, "CPU", {});
+    return Encoder(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                   ov::genai::VLMConfig{},
+                   "CPU",
+                   {});
 }
 
 ov::Tensor make_pcm(size_t n_samples) {
