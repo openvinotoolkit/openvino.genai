@@ -20,6 +20,14 @@ WanTransformer3DModel::Config::Config(const std::filesystem::path& config_path) 
 
     read_json_param(data, "in_channels", in_channels);
     read_json_param(data, "out_channels", out_channels);
+    if (data.contains("patch_size") && data["patch_size"].is_array()) {
+        // Checked in the JSON: reading a negative number into size_t would silently wrap it to a huge value.
+        for (const auto& value : data["patch_size"]) {
+            OPENVINO_ASSERT(value.is_number_integer() && value.get<int64_t>() > 0,
+                            "Wan transformer 'patch_size' must hold positive integers, got ",
+                            value.dump());
+        }
+    }
     read_json_param(data, "patch_size", patch_size);
     read_json_param(data, "text_dim", text_dim);
     OPENVINO_ASSERT(patch_size.size() == 3, "Wan transformer 'patch_size' must have 3 elements, got ", patch_size.size());

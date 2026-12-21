@@ -3,6 +3,7 @@
 
 #include "openvino/genai/video_generation/autoencoder_kl_wan.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <fstream>
 
@@ -83,6 +84,13 @@ AutoencoderKLWan::Config::Config(const std::filesystem::path& config_path) {
     }
     OPENVINO_ASSERT(latents_mean.size() == z_dim && latents_std.size() == z_dim,
                     "Wan VAE 'latents_mean' and 'latents_std' must have 'z_dim' (", z_dim, ") elements");
+    for (size_t c = 0; c < latents_std.size(); ++c) {
+        OPENVINO_ASSERT(std::isfinite(latents_std[c]) && latents_std[c] > 0.0f,
+                        "Wan VAE 'latents_std' must be positive finite numbers, got ",
+                        latents_std[c],
+                        " for channel ",
+                        c);
+    }
 }
 
 AutoencoderKLWan::AutoencoderKLWan(const std::filesystem::path& vae_decoder_path)
