@@ -3,7 +3,11 @@
 
 #pragma once
 
+#include "continuous_batching/pipeline_base.hpp"
+#include "continuous_batching/pipeline_impl.hpp"
+#include "lora/helper.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
+#include "prompt_lookup/prompt_lookup_impl.hpp"
 #include "utils.hpp"
 #include "visual_language/chat_history_state.hpp"
 #include "visual_language/pipeline_base.hpp"
@@ -14,6 +18,49 @@ using namespace ov::genai;
 class ov::genai::VLMPipeline::VLMContinuousBatchingAdapter : public ov::genai::VLMPipeline::VLMBackend {
 public:
     ContinuousBatchingPipeline m_impl;
+
+    // TODO Consider moving to new ContinuousBatchingPipelineFactory
+    VLMContinuousBatchingAdapter(const std::shared_ptr<ov::Model>& language_model,
+                                 const std::shared_ptr<InputsEmbedder>& embedder,
+                                 const Tokenizer& tokenizer,
+                                 const VLMConfig& config,
+                                 const SchedulerConfig& scheduler_config,
+                                 const std::string& device,
+                                 const ov::AnyMap& properties,
+                                 const GenerationConfig& generation_config)
+        : m_vlm_config(config) {
+        auto backend_properties = properties;
+        bool prompt_lookup_enabled = false;
+        if (const auto it = backend_properties.find(ov::genai::prompt_lookup.name()); it != backend_properties.end()) {
+            prompt_lookup_enabled = it->second.as<bool>();
+            backend_properties.erase(it);
+        }
+        if (prompt_lookup_enabled) {
+            // TODO(CVS-201701): Apply this Prompt Lookup + LoRA config handling to the other constructors.
+            auto effective_config = generation_config;
+            update_adapters_from_properties(utils::get_model_properties(backend_properties, "language_model", device),
+                                            effective_config.adapters);
+            if (effective_config.adapters)
+                effective_config.adapters->set_tensor_name_prefix("base_model.model.");
+            m_impl.m_impl = std::make_shared<ContinuousBatchingPipeline::PromptLookupImpl>(language_model,
+                                                                                           embedder,
+                                                                                           tokenizer,
+                                                                                           scheduler_config,
+                                                                                           device,
+                                                                                           backend_properties,
+                                                                                           generation_config);
+            m_impl.m_impl->set_config(effective_config);
+        } else {
+            m_impl.m_impl = std::make_shared<ContinuousBatchingPipeline::ContinuousBatchingImpl>(language_model,
+                                                                                                 embedder,
+                                                                                                 tokenizer,
+                                                                                                 scheduler_config,
+                                                                                                 device,
+                                                                                                 backend_properties,
+                                                                                                 generation_config);
+        }
+        set_attention_backend(PA_BACKEND);
+    }
 
     VLMContinuousBatchingAdapter(const std::filesystem::path& models_dir,
                                  const SchedulerConfig& scheduler_config,
@@ -88,15 +135,27 @@ public:
                                const std::vector<VideoMetadata>& videos_metadata,
                                const GenerationConfig& generation_config,
                                const StreamerVariant& streamer) override {
+        return generate(prompt, images, videos, audios, videos_metadata, generation_config, streamer, nullptr);
+    }
+
+    VLMDecodedResults generate(const std::string& prompt,
+                               const std::vector<ov::Tensor>& images,
+                               const std::vector<ov::Tensor>& videos,
+                               const std::vector<ov::Tensor>& audios,
+                               const std::vector<VideoMetadata>& videos_metadata,
+                               const GenerationConfig& generation_config,
+                               const StreamerVariant& streamer,
+                               const std::shared_ptr<OmniStreamerBase>& omni_streamer) override {
         auto start_time = std::chrono::steady_clock::now();
-        std::vector<ov::genai::GenerationConfig> generation_configs = {generation_config};
-        const auto decoded_results = m_impl.generate({prompt},
-                                                     ov::genai::images_batches({images}),
-                                                     ov::genai::videos_batches({videos}),
-                                                     ov::genai::videos_metadata_batches({videos_metadata}),
-                                                     ov::genai::audios_batches({audios}),
-                                                     ov::genai::generation_config_batches(generation_configs),
-                                                     ov::genai::streamer(streamer))[0];
+        // ContinuousBatchingPipeline::generate() takes no bridge, so the backend is called directly.
+        const auto decoded_results = m_impl.m_impl->generate({prompt},
+                                                             {images},
+                                                             {videos},
+                                                             {videos_metadata},
+                                                             {audios},
+                                                             {generation_config},
+                                                             streamer,
+                                                             omni_streamer)[0];
         auto stop_time = std::chrono::steady_clock::now();
         return finalize_decoded_results(decoded_results, start_time, stop_time);
     }
@@ -123,26 +182,30 @@ public:
                                const std::vector<VideoMetadata>& videos_metadata,
                                const GenerationConfig& generation_config,
                                const StreamerVariant& streamer) override {
+        return generate(history, images, videos, audios, videos_metadata, generation_config, streamer, nullptr);
+    }
+
+    VLMDecodedResults generate(const ChatHistory& history,
+                               const std::vector<ov::Tensor>& images,
+                               const std::vector<ov::Tensor>& videos,
+                               const std::vector<ov::Tensor>& audios,
+                               const std::vector<VideoMetadata>& videos_metadata,
+                               const GenerationConfig& generation_config,
+                               const StreamerVariant& streamer,
+                               const std::shared_ptr<OmniStreamerBase>& omni_streamer) override {
         auto start_time = std::chrono::steady_clock::now();
         ChatHistoryInternalState::get_or_create(history);
-        std::vector<ov::genai::GenerationConfig> generation_configs = {generation_config};
-        const auto decoded_results = m_impl.generate({history},
-                                                     ov::genai::images_batches({images}),
-                                                     ov::genai::videos_batches({videos}),
-                                                     ov::genai::videos_metadata_batches({videos_metadata}),
-                                                     ov::genai::audios_batches({audios}),
-                                                     ov::genai::generation_config_batches(generation_configs),
-                                                     ov::genai::streamer(streamer))[0];
+        // ContinuousBatchingPipeline::generate() takes no bridge, so the backend is called directly.
+        const auto decoded_results = m_impl.m_impl->generate({history},
+                                                             {images},
+                                                             {videos},
+                                                             {videos_metadata},
+                                                             {audios},
+                                                             {generation_config},
+                                                             streamer,
+                                                             omni_streamer)[0];
         auto stop_time = std::chrono::steady_clock::now();
         return finalize_decoded_results(decoded_results, start_time, stop_time);
-    }
-
-    void start_chat(const std::string& system_message) override {
-        m_impl.start_chat(system_message);
-    }
-
-    void finish_chat() override {
-        m_impl.finish_chat();
     }
 
     Tokenizer get_tokenizer() const override {

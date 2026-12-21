@@ -29,7 +29,9 @@ VLMModelType to_vlm_model_type(const std::string& value) {
         {"qwen3_vl", VLMModelType::QWEN3_VL},
         {"qwen3_5", VLMModelType::QWEN3_5},
         {"qwen3_5_moe", VLMModelType::QWEN3_5_MOE},
+        {"qwen4", VLMModelType::QWEN4},
         {"qwen4_exp", VLMModelType::QWEN4_EXP},
+        {"qwen4_moe", VLMModelType::QWEN4_MOE},
         {"gemma3", VLMModelType::GEMMA3},
         {"gemma3n", VLMModelType::GEMMA3N},
         {"gemma4", VLMModelType::GEMMA4},
@@ -43,6 +45,7 @@ VLMModelType to_vlm_model_type(const std::string& value) {
         {"minicpmv4_7", VLMModelType::MINICPMV4_7},
         {"mistral3", VLMModelType::MISTRAL3},
         {"lfm3_vl", VLMModelType::LFM3_VL},
+        {"lfm3_omni", VLMModelType::LFM3_OMNI},
         {"molmo2", VLMModelType::MOLMO2},
     };
 
@@ -93,8 +96,12 @@ VLMConfig::VLMConfig(const std::filesystem::path& json_path) {
     read_json_param(parsed, "vision_config.num_position_embeddings", vision_config_num_position_embeddings);
     read_json_param(parsed, "vision_config.deepstack_visual_indexes", vision_config_deepstack_visual_indexes);
 
-    // qwen4_exp
-    if (model_type == VLMModelType::QWEN4_EXP) {
+    // qwen4
+    if (
+        model_type == VLMModelType::QWEN4 ||
+        model_type == VLMModelType::QWEN4_EXP ||
+        model_type == VLMModelType::QWEN4_MOE
+    ) {
         read_json_param(parsed, "text_config.eos_token_id", text_config_eos_token_id);
     }
 
@@ -127,6 +134,12 @@ VLMConfig::VLMConfig(const std::filesystem::path& json_path) {
     read_json_param(parsed, "view_separator", view_separator);
     read_json_param(parsed, "image_token_id", image_token_id);
     read_json_param(parsed, "video_token_id", video_token_id);
+
+    // InternVL (internvl_chat): tiles are resized to vision_config.image_size, as in the remote-code
+    // preprocessing. preprocessor_config.json may not carry it (e.g. GotOcr2 format with size.height/width).
+    if (model_type == VLMModelType::INTERNVL_CHAT) {
+        read_json_param(parsed, "vision_config.image_size", vision_config_image_size);
+    }
 
     // MiniCPM-V 4.6 / OCR / 4.7
     if (model_type == VLMModelType::MINICPMV4_6 || model_type == VLMModelType::MINICPM_OCR ||
