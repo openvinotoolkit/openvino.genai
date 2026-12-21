@@ -3,8 +3,12 @@
 
 """Native export of Voxtral Realtime's streaming audio and text components."""
 
+import gc
 import logging
+import tempfile
 from pathlib import Path
+
+import openvino as ov
 
 from openvino_genai._cli.exporters.base import NativeExporter, register_exporter
 from openvino_genai._cli.exporters.common import (
@@ -12,6 +16,7 @@ from openvino_genai._cli.exporters.common import (
     convert_tokenizer,
     copy_model_files,
     make_stateful,
+    resolve_compression,
     resolve_model_dir,
     save_submodel,
     torch_export,
@@ -215,14 +220,45 @@ def _save_streaming_assets(model, model_dir: Path, output: Path) -> None:
     VoxtralRealtimeFeatureExtractor.from_pretrained(model_dir).save_pretrained(output)
 
 
-def _export_component(module, args, dynamic_shapes, input_names, output_names, path, weight_format, compression):
+def _export_component(
+    module,
+    args,
+    dynamic_shapes,
+    input_names,
+    output_names,
+    path,
+    weight_format,
+    compression,
+    fp32_dir=None,
+    output_dir=None,
+):
     ep = torch_export(module, args=args, dynamic_shapes=dynamic_shapes)
     ov_model = convert_exported_program(ep, input_names, output_names)
     del ep
     if any(name.startswith("past_key_values.") for name in input_names):
         make_stateful(ov_model)
     path.parent.mkdir(parents=True, exist_ok=True)
-    save_submodel(ov_model, path, weight_format, compression)
+    effective_compression = resolve_compression(ov_model, weight_format, compression)
+    if fp32_dir is not None and effective_compression is not None:
+        relative_path = path.relative_to(output_dir)
+        fp32_path = fp32_dir / relative_path
+        fp32_path.parent.mkdir(parents=True, exist_ok=True)
+        ov.save_model(ov_model, fp32_path, compress_to_fp16=False)
+        del ov_model
+        gc.collect()
+    else:
+        save_submodel(ov_model, path, weight_format, effective_compression)
+
+
+def _compress_saved_components(fp32_dir: Path, output_dir: Path, args, compression) -> None:
+    core = ov.Core()
+    for fp32_path in sorted(fp32_dir.rglob("*.xml")):
+        relative_path = fp32_path.relative_to(fp32_dir)
+        model = core.read_model(fp32_path)
+        output_path = output_dir / relative_path
+        save_submodel(model, output_path, args.weight_format, compression)
+        del model
+        gc.collect()
 
 
 def _make_past_cache(batch_size, num_heads, past_length, head_dim, num_layers):
@@ -241,7 +277,7 @@ def _make_past_cache(batch_size, num_heads, past_length, head_dim, num_layers):
     return cache, shapes, names
 
 
-def _export_text_embeddings(model, args, dynamic, output, compression):
+def _export_text_embeddings(model, args, dynamic, output, compression, fp32_dir):
     import torch
 
     batch_size = _EXAMPLE_BATCH_SIZE
@@ -256,10 +292,12 @@ def _export_text_embeddings(model, args, dynamic, output, compression):
         output / "openvino_text_embeddings_model.xml",
         args.weight_format,
         compression,
+        fp32_dir,
+        output,
     )
 
 
-def _export_language_model(model, args, dynamic, output, compression):
+def _export_language_model(model, args, dynamic, output, compression, fp32_dir):
     import torch
 
     batch_size = _EXAMPLE_BATCH_SIZE
@@ -302,10 +340,12 @@ def _export_language_model(model, args, dynamic, output, compression):
         output / "openvino_language_model.xml",
         args.weight_format,
         compression,
+        fp32_dir,
+        output,
     )
 
 
-def _export_audio_conv(model, args, dynamic, output, compression):
+def _export_audio_conv(model, args, dynamic, output, compression, fp32_dir):
     import torch
 
     batch_size = _EXAMPLE_BATCH_SIZE
@@ -327,10 +367,12 @@ def _export_audio_conv(model, args, dynamic, output, compression):
         output / "audio_conv/openvino_model.xml",
         args.weight_format,
         compression,
+        fp32_dir,
+        output,
     )
 
 
-def _export_audio_transformer(model, args, dynamic, output, compression):
+def _export_audio_transformer(model, args, dynamic, output, compression, fp32_dir):
     import torch
 
     batch_size = _EXAMPLE_BATCH_SIZE
@@ -369,10 +411,12 @@ def _export_audio_transformer(model, args, dynamic, output, compression):
         output / "audio_transformer/openvino_model.xml",
         args.weight_format,
         compression,
+        fp32_dir,
+        output,
     )
 
 
-def _export_audio_adapter(model, args, dynamic, output, compression):
+def _export_audio_adapter(model, args, dynamic, output, compression, fp32_dir):
     import torch
     from torch.export import Dim
 
@@ -392,6 +436,8 @@ def _export_audio_adapter(model, args, dynamic, output, compression):
         output / "audio_adapter/openvino_model.xml",
         args.weight_format,
         compression,
+        fp32_dir,
+        output,
     )
 
 
@@ -424,23 +470,30 @@ class VoxtralRealtimeExporter(NativeExporter):
         dynamic = Dim.DYNAMIC
         compression = weight_compression_config_from_args(args)
 
-        logger.info("Exporting the text embeddings model")
-        _export_text_embeddings(model, args, dynamic, output, compression)
+        with tempfile.TemporaryDirectory(dir=output, prefix=".genai_cli_") as fp32_dir:
+            fp32_dir = Path(fp32_dir)
 
-        logger.info("Exporting the language model")
-        _export_language_model(model, args, dynamic, output, compression)
+            logger.info("Exporting the text embeddings model")
+            _export_text_embeddings(model, args, dynamic, output, compression, fp32_dir)
 
-        logger.info("Exporting the audio convolution model")
-        _export_audio_conv(model, args, dynamic, output, compression)
+            logger.info("Exporting the language model")
+            _export_language_model(model, args, dynamic, output, compression, fp32_dir)
 
-        logger.info("Exporting the audio transformer model")
-        _export_audio_transformer(model, args, dynamic, output, compression)
+            logger.info("Exporting the audio convolution model")
+            _export_audio_conv(model, args, dynamic, output, compression, fp32_dir)
 
-        logger.info("Exporting the audio adapter model")
-        _export_audio_adapter(model, args, dynamic, output, compression)
+            logger.info("Exporting the audio transformer model")
+            _export_audio_transformer(model, args, dynamic, output, compression, fp32_dir)
+
+            logger.info("Exporting the audio adapter model")
+            _export_audio_adapter(model, args, dynamic, output, compression, fp32_dir)
+
+            _save_streaming_assets(model, model_dir, output)
+            del model
+            gc.collect()
+            _compress_saved_components(fp32_dir, output, args, compression)
 
         copy_model_files(model_dir, output)
-        _save_streaming_assets(model, model_dir, output)
         tokenizer = AutoTokenizer.from_pretrained(model_dir, mistral_format=False)
         tokenizer.save_pretrained(output)
         if not args.disable_convert_tokenizer:

@@ -22,6 +22,7 @@ from openvino_genai._cli.exporters.voxtral_realtime.export import (
     _paged_attention_masks,
 )
 from transformers import AutoTokenizer
+from transformers.cache_utils import DynamicCache
 from transformers.models.voxtral_realtime.configuration_voxtral_realtime import VoxtralRealtimeConfig
 from transformers.models.voxtral_realtime.feature_extraction_voxtral_realtime import VoxtralRealtimeFeatureExtractor
 from transformers.models.voxtral_realtime.modeling_voxtral_realtime import VoxtralRealtimeForConditionalGeneration
@@ -104,6 +105,7 @@ def _assert_paged_attention(output: Path, config):
                 window = window.input_value(0).get_node()
             assert window.get_type_name() == "Constant"
             assert int(window.get_data().flatten()[0]) == model_config.sliding_window
+        ov.Core().compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
 
 
 def _assert_compression(output: Path, weight_format: str):
@@ -253,6 +255,140 @@ def _run_fp32_streaming_chunk(models, references, state, config, features):
     }
 
 
+def _paged_cache_inputs(batch_size, past_length, sequence_length, num_heads, head_dim, num_blocks=32, block_size=32):
+    blocks_per_sequence = (past_length + sequence_length + block_size - 1) // block_size
+    total_blocks = blocks_per_sequence * batch_size
+    block_indices_begins = np.arange(batch_size + 1, dtype=np.int32) * blocks_per_sequence
+    block_indices = np.concatenate(
+        [np.arange(i * blocks_per_sequence, (i + 1) * blocks_per_sequence, dtype=np.int32) for i in range(batch_size)]
+    )
+    return {
+        "max_context_len": np.array(past_length + sequence_length, dtype=np.int32),
+        "past_lens": np.full(batch_size, past_length, dtype=np.int32),
+        "subsequence_begins": np.arange(0, (batch_size + 1) * sequence_length, sequence_length, dtype=np.int32),
+        "block_indices_begins": block_indices_begins,
+        "block_indices": block_indices,
+        "key_cache": np.zeros((num_blocks, num_heads, block_size, head_dim), dtype=np.float32),
+        "value_cache": np.zeros((num_blocks, num_heads, block_size, head_dim), dtype=np.float32),
+        "blocks_per_sequence": blocks_per_sequence,
+        "total_blocks": total_blocks,
+    }
+
+
+def _infer_paged_text(output: Path, config, reference):
+    core = ov.Core()
+    model = core.read_model(output / "openvino_language_model.xml")
+    paged_attention_transformation(model)
+    compiled = core.compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
+
+    batch_size = 2
+    text_cache = DynamicCache(config=config.text_config)
+    key_cache = value_cache = None
+    past_length = 0
+    for sequence_length in (16, 48, 16, 8, 48, 16):
+        inputs_embeds = torch.randn(batch_size, sequence_length, config.text_config.hidden_size)
+        attention_mask = torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64)
+        position_ids = torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1)
+        time_condition = reference.model.time_embedding(torch.tensor([6.0]))[None, ...]
+        with torch.no_grad():
+            expected = reference.model.language_model(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=text_cache,
+                use_cache=True,
+                t_cond=time_condition,
+            )
+        expected_logits = reference.lm_head(expected.last_hidden_state)
+
+        paged = _paged_cache_inputs(
+            batch_size,
+            past_length,
+            sequence_length,
+            config.text_config.num_key_value_heads,
+            config.text_config.head_dim,
+        )
+        if key_cache is None:
+            key_cache = paged["key_cache"]
+            value_cache = paged["value_cache"]
+        feed = {
+            "inputs_embeds": inputs_embeds.reshape(batch_size * sequence_length, -1).numpy(),
+            "position_ids": torch.cat(
+                [torch.arange(past_length, past_length + sequence_length) for _ in range(batch_size)]
+            ).numpy(),
+            "num_delay_tokens": np.array([6.0], dtype=np.float32),
+            "max_context_len": paged["max_context_len"],
+            "past_lens": paged["past_lens"],
+            "subsequence_begins": paged["subsequence_begins"],
+            "block_indices_begins": paged["block_indices_begins"],
+            "block_indices": paged["block_indices"],
+        }
+        for layer in range(config.text_config.num_hidden_layers):
+            feed[f"key_cache.{layer}"] = key_cache
+            feed[f"value_cache.{layer}"] = value_cache
+        actual = compiled.create_infer_request().infer(feed)
+        actual_logits = actual["logits"][..., : config.text_config.vocab_size].reshape(
+            batch_size, sequence_length, config.text_config.vocab_size
+        )
+        np.testing.assert_allclose(actual_logits, expected_logits.detach().numpy(), rtol=1e-3, atol=2e-3)
+        past_length += sequence_length
+
+
+def _infer_paged_audio(output: Path, config, reference):
+    core = ov.Core()
+    model = core.read_model(output / "audio_transformer/openvino_model.xml")
+    paged_attention_transformation(model)
+    compiled = core.compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
+
+    batch_size = 2
+    audio_cache = DynamicCache(config=config.audio_config)
+    key_cache = value_cache = None
+    past_length = 0
+    for sequence_length in (16, 48, 16, 8, 48, 16):
+        inputs_embeds = torch.randn(batch_size, sequence_length, config.audio_config.hidden_size)
+        attention_mask = torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64)
+        position_ids = torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1)
+        with torch.no_grad():
+            expected = reference.model.audio_tower(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=audio_cache,
+                use_cache=True,
+            )
+
+        paged = _paged_cache_inputs(
+            batch_size,
+            past_length,
+            sequence_length,
+            config.audio_config.num_attention_heads,
+            config.audio_config.head_dim,
+        )
+        if key_cache is None:
+            key_cache = paged["key_cache"]
+            value_cache = paged["value_cache"]
+        feed = {
+            "inputs_embeds": inputs_embeds.reshape(batch_size * sequence_length, -1).numpy(),
+            "position_ids": torch.cat(
+                [torch.arange(past_length, past_length + sequence_length) for _ in range(batch_size)]
+            ).numpy(),
+            "max_context_len": paged["max_context_len"],
+            "past_lens": paged["past_lens"],
+            "subsequence_begins": paged["subsequence_begins"],
+            "block_indices_begins": paged["block_indices_begins"],
+            "block_indices": paged["block_indices"],
+        }
+        for layer in range(config.audio_config.num_hidden_layers):
+            feed[f"key_cache.{layer}"] = key_cache
+            feed[f"value_cache.{layer}"] = value_cache
+        actual = compiled.create_infer_request().infer(feed)
+        actual_hidden = actual["last_hidden_state"][...].reshape(
+            batch_size, sequence_length, config.audio_config.hidden_size
+        )
+        np.testing.assert_allclose(actual_hidden, expected.last_hidden_state.detach().numpy(), rtol=1e-3, atol=2e-2)
+        past_length += sequence_length
+
+
 def _compare_fp32_streaming(output: Path, checkpoint: Path, config):
     reference = VoxtralRealtimeForConditionalGeneration.from_pretrained(checkpoint, attn_implementation="sdpa").eval()
     references = {
@@ -280,6 +416,8 @@ def _compare_fp32_streaming(output: Path, checkpoint: Path, config):
         features = torch.randn(batch_size, config.audio_config.num_mel_bins, frames)
         state = _run_fp32_streaming_chunk(models, references, state, config, features)
     assert state["audio_length"] > config.audio_config.sliding_window
+    _infer_paged_text(output, config, reference)
+    _infer_paged_audio(output, config, reference)
     assert state["text_length"] > config.text_config.sliding_window
 
 
