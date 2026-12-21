@@ -125,6 +125,17 @@ TEST(RejectionSampling, SamplesExactResidualOutsideRejectedProposalMass) {
     ASSERT_NEAR(std::exp(sampled.m_log_prob), 0.25f, 1e-6f);
 }
 
+TEST(RejectionSampling, SparseResidualUsesTargetIdsAcrossDifferentDraftSpans) {
+    // The last mapped id is absent from the target, whether the mapping is compact or very sparse.
+    const auto row = candidate_logits({{0.25f, 7}, {0.25f, 2}, {0.5f, 40}}, false);
+    const SamplingDistribution target(row);
+    std::mt19937 rng(42);
+    for (const int64_t last : {11, 1000000000}) {
+        const DraftProposal proposal{{7, last, 2}, {0.25f, 0.5f, 0.25f}};
+        EXPECT_EQ(detail::sample_residual(target, proposal, rng).m_index, 40);
+    }
+}
+
 // With q == p the residual has no mass, so the replacement is drawn from p itself.
 TEST(RejectionSampling, FallsBackToTargetWhenResidualIsDegenerate) {
     std::vector<float> p{0.1f, 0.2f, 0.3f, 0.4f};
@@ -205,6 +216,96 @@ TEST(RejectionSampling, DrawsTheDenseTailItsProposalRecords) {
 TEST(RejectionSampling, RejectsMalformedProposals) {
     EXPECT_THROW(detail::validate_draft_proposal(DraftProposal{}), ov::Exception);
     EXPECT_THROW(detail::validate_draft_proposal(DraftProposal{{0, 1}, {1.0f}}), ov::Exception);
+}
+
+TEST(RejectionSampling, DenseDrawSkipsEmptyBlocksAndKeepsTheLastPositiveWeight) {
+    std::vector<float> weights(2049);
+    weights[511] = weights[1536] = 1.0f;
+    const Logits row(weights.data(), weights.size());
+    const SamplingDistribution distribution(row);
+    EXPECT_EQ(distribution.draw(0.0), 511u);
+    EXPECT_EQ(distribution.draw(0.5), 1536u);
+    EXPECT_EQ(distribution.draw(1.0), 1536u);
+
+    weights.back() = std::numeric_limits<float>::quiet_NaN();
+    const SamplingDistribution invalid(row);
+    EXPECT_EQ(invalid.draw(0.5), weights.size() / 2);
+    invalid.write_probabilities(weights.data());
+    EXPECT_FLOAT_EQ(weights.front(), 1.0f / weights.size());
+    EXPECT_EQ(weights.front(), weights.back());
+}
+
+TEST(RejectionSampling, FusedDraftMatchesSerialWeightsAndDrawsAcrossWorkerCounts) {
+    constexpr size_t width = 131073;  // partial last block
+    ThreadPool pool(4);
+    std::vector<float> logits(width, -12.f);
+    logits[511] = logits[width - 1] = 0.f;
+    logits[512] = -std::numeric_limits<float>::infinity();
+    auto serial = logits;
+    Logits serial_row(serial.data(), width);
+    Logits parallel_row(logits.data(), width);
+    const SamplingDistribution reference(serial_row, 0.7f, nullptr);
+    const SamplingDistribution parallel(parallel_row, 0.7f, &pool);
+    for (double u : {0., 0.01, 0.5, 0.99, 1.})
+        EXPECT_EQ(reference.draw(u), parallel.draw(u));
+    EXPECT_EQ(parallel.draw(1.), width - 1);
+    const auto proposal = detail::make_draft_proposal(parallel);
+    expect_distribution(proposal);
+    EXPECT_EQ(proposal.probabilities, detail::make_draft_proposal(reference).probabilities);
+    const double tail = std::exp(-12.f / 0.7f);
+    EXPECT_NEAR(proposal.probabilities[511], 1. / (2. + (width - 3) * tail), 1e-6);
+    EXPECT_EQ(proposal.probabilities[512], 0.f);
+}
+
+TEST(RejectionSampling, BusyPoolSkipsLookaheadButRunsMandatoryWork) {
+    ThreadPool pool(2);
+    pool.parallel_for(2, [&](size_t) {
+        EXPECT_FALSE(pool.try_parallel_for(2, [](size_t) {
+            ADD_FAILURE() << "A busy pool must not run speculative work serially";
+        }));
+        size_t calls = 0;
+        pool.parallel_for(2, [&](size_t) {
+            ++calls;
+        });
+        EXPECT_EQ(calls, 2u);
+    });
+}
+
+TEST(RejectionSampling, ParallelValidationPreservesOrderedAcceptanceAndSeededDraws) {
+    constexpr size_t width = 32769;
+    constexpr size_t candidates = 6;
+    const auto validate = [&](size_t threads, const std::vector<size_t>& accepted) {
+        GenerationConfig config;
+        config.do_sample = true;
+        config.max_new_tokens = 12;
+        config.top_k = 8;
+        config.top_p = 0.95f;
+        std::vector<SequenceGroup::Ptr> groups;
+        std::vector<float> values(accepted.size() * (candidates + 1) * width, 0.f);
+        for (size_t i = 0; i < accepted.size(); ++i) {
+            config.rng_seed = 42 + i;
+            groups.push_back(make_group(config, i));
+            add_candidates(groups.back(),
+                           TokenIds(candidates, 1),
+                           std::vector<DraftProposal>(candidates, DraftProposal{{1}, {1.f}}));
+            auto* rows = values.data() + i * (candidates + 1) * width;
+            for (size_t row = 0; row < accepted[i]; ++row)
+                rows[row * width + 1] = 100.f;
+            // A forced rejection or the bonus row: draw among eight tokens outside the proposal.
+            std::fill_n(rows + accepted[i] * width + 2, 8, 10.f);
+        }
+        Sampler sampler(threads);
+        sampler.sample(groups, logits_tensor(values, groups.size() * (candidates + 1)), true);
+        std::vector<TokenIds> outputs;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            outputs.push_back(groups[i]->get_sequences().front()->get_generated_ids());
+            EXPECT_EQ(outputs.back().size(), accepted[i] + 2);
+            EXPECT_NE(outputs.back().back(), 1);
+        }
+        return outputs;
+    };
+    for (const auto& accepted : {std::vector<size_t>{candidates}, std::vector<size_t>{1, 4, 0, candidates, 1, 2}})
+        EXPECT_EQ(validate(1, accepted), validate(4, accepted));
 }
 
 TEST(RejectionSampling, UsesUniformFallbackForInvalidSamplingLogits) {
@@ -632,8 +733,8 @@ TEST(RejectionSampling, EmittedWindowsFollowTheTargetJointDistribution) {
     EXPECT_LT(num_bonus_tokens, trials * 9 / 10);
 }
 
-// Candidate 1 accepted at the first position is history for the second: presence_penalty turns logit 5 of token 1
-// into -5 there, so p(1) = 0 and the repeated candidate is replaced by 2, as in target-only decoding.
+// The second and third rows would otherwise be prepared together. Accepting token 1 at the second
+// position must lower its logit from 5 to -5 at the third, forcing a replacement by token 2.
 TEST(RejectionSampling, PenalizesCandidatesAcceptedEarlierInTheWindow) {
     GenerationConfig config;
     config.max_new_tokens = 30;
@@ -641,37 +742,39 @@ TEST(RejectionSampling, PenalizesCandidatesAcceptedEarlierInTheWindow) {
     config.top_k = 1;
     config.presence_penalty = 10.0f;
     auto group = make_group(config);
-    auto sequence = add_candidates(group, {1, 1}, {{{1}, {1.f}}, {{1}, {1.f}}});
-    std::vector<float> logits = {
-        0, 5.f, 0, 0, 0,
-        0, 5.f, 4.f, 0, 0,
-        5.f, 0, 0, 0, 0,
-    };
-    Sampler sampler;
-    sampler.sample({group}, logits_tensor(logits, 3), true);
+    auto sequence = add_candidates(group, {3, 1, 1}, {{{3}, {1.f}}, {{1}, {1.f}}, {{1}, {1.f}}});
+    constexpr size_t width = 32769;
+    std::vector<float> logits(4 * width);
+    logits[3] = logits[width + 1] = logits[2 * width + 1] = 5.f;
+    logits[2 * width + 2] = 4.f;
+    Sampler sampler(4);
+    sampler.sample({group}, logits_tensor(logits, 4), true);
 
-    EXPECT_EQ(sequence->get_generated_ids(), (TokenIds{0, 1, 2}));
-    EXPECT_EQ(group->get_num_processed_tokens(), 5u + 2u);
+    EXPECT_EQ(sequence->get_generated_ids(), (TokenIds{0, 3, 1, 2}));
+    EXPECT_EQ(group->get_num_processed_tokens(), group->get_prompt_len() + 3);
 }
 
-// An accepted stop token ends generation and discards the candidates drafted after it.
-TEST(RejectionSampling, AcceptedStopTokenDiscardsTrailingCandidates) {
+// The draft may propose EOS before the target allows it. Both acceptance and replacement
+// discard the trailing candidates, but only acceptance finishes the sequence.
+TEST(RejectionSampling, TargetEnforcesMinNewTokensOnDraftedStopToken) {
     GenerationConfig config;
     config.max_new_tokens = 30;
     config.do_sample = true;
     config.top_k = 1;
     config.stop_token_ids = {4};
-    auto group = make_group(config);
-    auto sequence = add_candidates(group, {1, 4, 2}, {{{1}, {1.f}}, {{4}, {1.f}}, {{2}, {1.f}}});
-    std::vector<float> logits = {
-        0, 5.f, 0, 0, 0,
-        0, 0, 0, 0, 5.f,
-        0, 0, 5.f, 0, 0,
-        5.f, 0, 0, 0, 0,
-    };
-    Sampler sampler;
-    sampler.sample({group}, logits_tensor(logits, 4), true);
-
-    EXPECT_EQ(sequence->get_generated_ids(), (TokenIds{0, 1, 4}));
-    EXPECT_TRUE(sequence->has_finished());
+    for (size_t minimum : {2u, 3u}) {
+        config.min_new_tokens = minimum;
+        auto group = make_group(config);
+        auto sequence = add_candidates(group, {1, 4, 2}, {{{1}, {1.f}}, {{4}, {1.f}}, {{2}, {1.f}}});
+        std::vector<float> logits = {
+            0, 5.f, 0, 0, 0,
+            0, 0, 0, 4.f, 5.f,
+            0, 0, 5.f, 0, 0,
+            5.f, 0, 0, 0, 0,
+        };
+        Sampler sampler;
+        sampler.sample({group}, logits_tensor(logits, 4), true);
+        EXPECT_EQ(sequence->get_generated_ids(), (TokenIds{0, 1, minimum == 2 ? 4 : 3}));
+        EXPECT_EQ(sequence->has_finished(), minimum == 2);
+    }
 }

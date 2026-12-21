@@ -906,7 +906,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::d
         const size_t first_candidate_row = window.context_rows + m_dflash_candidate_position_offset;
         if (forwarded_rows > first_candidate_row) {
             // The forward reached candidate rows, so the sampler removed every placeholder and appended the
-            // candidates it sampled after the seed. A row source can end a block before its last candidate row.
+            // candidates it sampled after the seed.
             const size_t seed_generated_len =
                 window.committed_rows + window.context_rows + 1 - request->get_prompt_len();
             num_candidates += running_sequences.front()->get_generated_len() - seed_generated_len;

@@ -190,28 +190,73 @@ TEST_F(CBForSDTest, MtpDraftConfigPreservesExplicitTokenLimit) {
     EXPECT_NO_THROW(draft_length_config.validate());
 }
 
-// The draft copy of a request samples from a stream independent of the main request's, whose draws accept or reject
-// the drafted tokens. FastDraft and EAGLE3 use make_draft_sampling_params, MTP make_draft_generation_config.
-TEST_F(CBForSDTest, DraftConfigsSampleFromAnIndependentStream) {
-    ov::genai::GenerationConfig config;
-    config.rng_seed = 42;
-    const size_t draft_seed = ov::genai::detail::proposal_rng_seed(config.rng_seed);
+class DraftSamplingPolicyTest : public CBForSDTest, public testing::WithParamInterface<bool> {
+protected:
+    // Exercise both decoding modes with the same non-default filters and penalties.
+    ov::genai::GenerationConfig config = ov::genai::utils::get_multinomial_config();
 
-    EXPECT_NE(draft_seed, config.rng_seed);
-    EXPECT_EQ(MtpPipelineTestInstance::make_draft_sampling_params(config).rng_seed, draft_seed);
-    EXPECT_EQ(MtpPipelineTestInstance::make_draft_generation_config(config).rng_seed, draft_seed);
+    void SetUp() override {
+        config.do_sample = GetParam();
+        config.num_return_sequences = 1;
+        config.min_p = 0.05f;
+        config.min_new_tokens = 2;
+        config.repetition_penalty = 1.2f;
+        config.set_eos_token_id(7);
+        config.stop_strings = {"stop"};
+        config.rng_seed = 42;
+        config.logprobs = 3;
+    }
+
+    static void expect_filters(const ov::genai::GenerationConfig& actual, const ov::genai::GenerationConfig& expected) {
+        EXPECT_EQ(actual.top_k, expected.top_k);
+        EXPECT_EQ(actual.top_p, expected.top_p);
+        EXPECT_EQ(actual.min_p, expected.min_p);
+        EXPECT_EQ(actual.repetition_penalty, expected.repetition_penalty);
+        EXPECT_EQ(actual.presence_penalty, expected.presence_penalty);
+        EXPECT_EQ(actual.frequency_penalty, expected.frequency_penalty);
+        EXPECT_EQ(actual.min_new_tokens, expected.min_new_tokens);
+    }
+};
+
+TEST_P(DraftSamplingPolicyTest, FixedWindowLeavesFiltersToTheTarget) {
+    config.num_assistant_tokens = 3;
+    config.structured_output_config.emplace().regex = "[0-9]+";
+    const auto original = config;
+    // FastDraft and EAGLE3 use the shared helper directly.
+    for (const auto& draft : {MtpPipelineTestInstance::make_draft_sampling_params(config),
+                              MtpPipelineTestInstance::make_draft_generation_config(config)}) {
+        EXPECT_NO_THROW(draft.validate());
+        expect_filters(draft, {});
+        EXPECT_EQ(draft.do_sample, original.do_sample);
+        EXPECT_EQ(draft.temperature, original.temperature);
+        EXPECT_EQ(draft.logprobs, 0u);
+        EXPECT_FALSE(draft.structured_output_config.has_value());
+        EXPECT_NE(draft.rng_seed, original.rng_seed);
+        EXPECT_EQ(draft.rng_seed, ov::genai::detail::proposal_rng_seed(original.rng_seed));
+        EXPECT_TRUE(draft.ignore_eos);
+        EXPECT_TRUE(draft.stop_strings.empty());
+        EXPECT_EQ(draft.stop_token_ids, original.stop_token_ids);
+    }
+    expect_filters(config, original);
+    ASSERT_TRUE(config.structured_output_config.has_value());
+    EXPECT_EQ(config.structured_output_config->regex, original.structured_output_config->regex);
+    EXPECT_EQ(config.rng_seed, original.rng_seed);
+    EXPECT_EQ(config.logprobs, original.logprobs);
+    EXPECT_EQ(config.stop_strings, original.stop_strings);
+    EXPECT_FALSE(config.ignore_eos);
 }
 
-// A sampled draft records its proposals without log-probs; a greedy draft keeps them for
-// assistant_confidence_threshold.
-TEST_F(CBForSDTest, OnlyGreedyDraftConfigsKeepLogProbs) {
-    ov::genai::GenerationConfig config;
-    config.logprobs = 3;
-    EXPECT_EQ(MtpPipelineTestInstance::make_draft_sampling_params(config).logprobs, 3u);
-    config.do_sample = true;
-    EXPECT_EQ(MtpPipelineTestInstance::make_draft_sampling_params(config).logprobs, 0u);
-    EXPECT_EQ(MtpPipelineTestInstance::make_draft_generation_config(config).logprobs, 0u);
+TEST_P(DraftSamplingPolicyTest, ConfidenceThresholdKeepsTheDraftDistribution) {
+    // FastDraft uses the shared helper also for dynamic windows.
+    config.assistant_confidence_threshold = 0.5f;
+    const auto draft = MtpPipelineTestInstance::make_draft_sampling_params(config);
+    EXPECT_NO_THROW(draft.validate());
+    expect_filters(draft, config);
+    EXPECT_EQ(draft.assistant_confidence_threshold, config.assistant_confidence_threshold);
+    EXPECT_EQ(draft.logprobs, config.is_multinomial() ? 0u : config.logprobs);
 }
+
+INSTANTIATE_TEST_SUITE_P(GreedyAndMultinomial, DraftSamplingPolicyTest, testing::Bool());
 
 TEST(MtpDraftUpdatePlan, PreservesAcceptedPrefixAfterPartialRejection) {
     struct TestCase {

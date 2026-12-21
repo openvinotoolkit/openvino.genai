@@ -36,7 +36,7 @@ CandidateVerdict verify_draft_token(const Logits& target_logits,
     OPENVINO_ASSERT(!proposal.empty(), "Sampled speculative candidates require a proposal distribution.");
     const float draft_probability = proposal_probability(proposal, draft_token);
     OPENVINO_ASSERT(draft_probability > 0.0f, "Selected draft token is absent from its proposal distribution.");
-    const SamplingDistribution target(target_logits);
+    const SamplingDistribution target(target_logits, /*prepare_draw=*/false);
     const std::optional<size_t> index = target.find(draft_token);
     const float target_probability = index ? target.probability(*index) : 0.0f;
     if (accept_draft_token(target_probability, draft_probability, rng_engine)) {
@@ -47,9 +47,7 @@ CandidateVerdict verify_draft_token(const Logits& target_logits,
 
 Token sample_residual(const SamplingDistribution& target, const DraftProposal& proposal, std::mt19937& rng_engine) {
     std::vector<float> residual(target.size());
-    for (size_t i = 0; i < residual.size(); ++i) {
-        residual[i] = target.probability(i);
-    }
+    target.write_probabilities(residual.data());
     if (!target.is_sparse()) {
         // Only q's support changes p, and draft ids beyond the target logits carry no target mass.
         if (proposal.is_dense()) {
@@ -65,21 +63,35 @@ Token sample_residual(const SamplingDistribution& target, const DraftProposal& p
                 }
             }
         }
-    } else if (proposal.is_dense()) {
-        for (size_t i = 0; i < residual.size(); ++i) {
-            residual[i] = std::max(0.0f, residual[i] - proposal_probability(proposal, target.token_id(i)));
-        }
     } else {
-        std::unordered_map<int64_t, float> draft_probabilities;
-        draft_probabilities.reserve(proposal.token_ids.size());
-        for (size_t index = 0; index < proposal.token_ids.size(); ++index) {
-            draft_probabilities.emplace(proposal.token_ids[index], proposal.probabilities[index]);
-        }
-        for (size_t i = 0; i < residual.size(); ++i) {
-            const auto it = draft_probabilities.find(target.token_id(i));
-            if (it != draft_probabilities.end()) {
-                residual[i] = std::max(0.0f, residual[i] - it->second);
-            }
+        const auto subtract = [&](auto probability_of) {
+            for (size_t i = 0; i < residual.size(); ++i)
+                residual[i] = std::max(0.f, residual[i] - probability_of(target.token_id(i)));
+        };
+        // A mapped EAGLE proposal can have tens of thousands of ids. Index it only on rejection
+        // and bound the scratch space by the support size, not an arbitrary mapped token id.
+        const auto& ids = proposal.token_ids;
+        const auto [lo, hi] = std::minmax_element(ids.begin(), ids.end());
+        if (ids.empty()) {
+            subtract([&](int64_t id) {
+                return proposal_probability(proposal, id);
+            });
+        } else if (*lo >= 0 && static_cast<uint64_t>(*hi) < 8 * ids.size()) {
+            std::vector<float> by_id(static_cast<size_t>(*hi) + 1);
+            for (size_t i = 0; i < ids.size(); ++i)
+                by_id[static_cast<size_t>(ids[i])] = proposal.probabilities[i];
+            subtract([&](int64_t id) {
+                return id >= 0 && static_cast<size_t>(id) < by_id.size() ? by_id[static_cast<size_t>(id)] : 0.f;
+            });
+        } else {
+            std::unordered_map<int64_t, float> by_id;
+            by_id.reserve(ids.size());
+            for (size_t i = 0; i < ids.size(); ++i)
+                by_id.emplace(ids[i], proposal.probabilities[i]);
+            subtract([&](int64_t id) {
+                const auto it = by_id.find(id);
+                return it == by_id.end() ? 0.f : it->second;
+            });
         }
     }
 
@@ -87,9 +99,7 @@ Token sample_residual(const SamplingDistribution& target, const DraftProposal& p
     // so far.
     double residual_sum = std::accumulate(residual.begin(), residual.end(), 0.0);
     if (!(residual_sum > 0.0 && std::isfinite(residual_sum))) {
-        for (size_t i = 0; i < residual.size(); ++i) {
-            residual[i] = target.probability(i);
-        }
+        target.write_probabilities(residual.data());
         residual_sum = std::accumulate(residual.begin(), residual.end(), 0.0);
     }
     std::uniform_real_distribution<double> uniform(0.0, residual_sum);
@@ -114,10 +124,12 @@ DraftProposal make_draft_proposal(const SamplingDistribution& distribution, cons
     DraftProposal proposal;
     if (!distribution.is_sparse() && d2t == nullptr) {
         proposal.probabilities.resize(distribution.size());
-        for (size_t i = 0; i < distribution.size(); ++i) {
-            proposal.probabilities[i] = distribution.probability(i);
-        }
+        distribution.write_probabilities(proposal.probabilities.data());
         return proposal;
+    }
+    if (d2t && !distribution.is_sparse()) {
+        proposal.token_ids.reserve(distribution.size());
+        proposal.probabilities.reserve(distribution.size());
     }
     for (size_t i = 0; i < distribution.size(); ++i) {
         const float probability = distribution.probability(i);

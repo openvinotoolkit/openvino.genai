@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 
+#include "openvino/core/parallel.hpp"
 #include "openvino/genai/generation_config.hpp"
 
 namespace ov::genai {
@@ -75,6 +78,17 @@ inline float exp_flush_tail(float x) {
     return x < EXP_TAIL_CUTOFF ? 0.0f : expf(x);
 }
 
+// Ordinary softmax keeps its original float reduction. Draft draws accumulate block mass in double.
+template <typename Sum>
+inline Sum temperature_weights(float* data, size_t size, float maximum, float scale) {
+    Sum total = 0;
+    for (size_t i = 0; i < size; ++i) {
+        data[i] = exp_flush_tail((data[i] - maximum) * scale);
+        total += data[i];
+    }
+    return total;
+}
+
 namespace LogitTransformers {
 
 using TokenIds = std::vector<int64_t>;
@@ -104,11 +118,10 @@ inline bool is_more_likely(const Token& lhs, const Token& rhs) {
     return lhs.m_log_prob > rhs.m_log_prob || (lhs.m_log_prob == rhs.m_log_prob && lhs.m_index < rhs.m_index);
 }
 
-
 // The nucleus is the shortest prefix of the tokens sorted by descending probability whose mass exceeds top_p, or every
 // token if no prefix does. The tokens with p >= threshold form a prefix of the same order, so once their mass exceeds
 // top_p they contain the nucleus and only they need sorting. The threshold starts 10 nats below the most likely token
-// and is lowered until that holds, so no pass builds or sorts the whole vocabulary.
+// and is lowered until that holds. A diffuse row can still retain most of the vocabulary.
 class TopPFilter : public ILogitTransformer {
 public:
     TopPFilter(double top_p) : m_top_p(top_p) {}
@@ -116,7 +129,7 @@ public:
     void apply(Logits& logits) override {
         // Probabilities are normalised (Temperature has run): in m_data on the fast path, otherwise in m_vector (after
         // top_k or min_p, or the full-vocabulary copy when logprobs are requested).
-        // Note: TopPFilter truncates but does NOT renormalize — the retained probabilities sum to at most top_p < 1.
+        // TopPFilter truncates but does NOT renormalize the retained probabilities.
         // SamplingDistribution accounts for this by scaling the random draw by the total mass (not assuming sum == 1).
         const size_t size = logits.m_size;
         const bool from_data = !logits.is_vector_initialized();
@@ -148,8 +161,13 @@ public:
                     if (logits.m_vector[i].m_log_prob >= threshold)
                         selected.push_back(logits.m_vector[i]);
             }
-            // Ties are ordered by index, so the nucleus and the sampled token do not depend on the sort implementation.
-            std::sort(selected.begin(), selected.end(), is_more_likely);
+            // Prefer OpenVINO's parallel sort over a custom radix sort: large dense selections
+            // are rare in typical top-p sampling, so the extra speed rarely offsets the maintenance cost.
+            if (from_data && selected.size() >= 4096) {
+                ov::parallel_sort(selected.begin(), selected.end(), &is_more_likely);
+            } else {
+                std::sort(selected.begin(), selected.end(), is_more_likely);
+            }
             float sum = 0.0f;
             for (size_t i = 0; i < selected.size(); ++i) {
                 sum += selected[i].m_log_prob;
@@ -200,17 +218,22 @@ public:
     MinPFilter(double min_p) : m_min_p(min_p) {}
 
     void apply(Logits& logits) override {
-        if (!logits.is_vector_initialized()) {
-            // Fast path (logprobs == 0): Temperature ran directly on m_data; collect only the passing tokens.
-            float max_prob = 0.0f;
-            size_t argmax_idx = 0;
+        const bool from_data = !logits.is_vector_initialized();
+        // Temperature already knows the maximum. Standalone filters and invalid rows need the scan.
+        float max_prob = logits.m_max_probability;
+        size_t argmax_idx = 0;
+        if (std::isnan(max_prob)) {
+            max_prob = 0.f;
             for (size_t i = 0; i < logits.m_size; ++i) {
-                if (logits.m_data[i] > max_prob) {
-                    max_prob = logits.m_data[i];
+                const float probability = from_data ? logits.m_data[i] : logits.m_vector[i].m_log_prob;
+                if (probability > max_prob) {
+                    max_prob = probability;
                     argmax_idx = i;
                 }
             }
-            const float threshold = static_cast<float>(m_min_p) * max_prob;
+        }
+        const float threshold = static_cast<float>(m_min_p) * max_prob;
+        if (from_data) {
             for (size_t i = 0; i < logits.m_size; ++i) {
                 if (logits.m_data[i] >= threshold)
                     logits.m_vector.emplace_back(logits.m_data[i], static_cast<int64_t>(i));
@@ -221,19 +244,6 @@ public:
             logits.m_size = logits.m_vector.size();
             return;
         }
-        // m_vector holds normalised probabilities (Temperature has run).
-        // Find p_max in a single O(N) pass, tracking the argmax index as a fallback.
-        float max_prob = 0.0f;
-        size_t argmax_idx = 0;
-        for (size_t i = 0; i < logits.m_size; ++i) {
-            if (logits.m_vector[i].m_log_prob > max_prob) {
-                max_prob = logits.m_vector[i].m_log_prob;
-                argmax_idx = i;
-            }
-        }
-
-        const float threshold = static_cast<float>(m_min_p) * max_prob;
-
         // Partition in-place: compact passing tokens to the front without sorting.
         // Normally, the top token satisfies p_max >= min_p * p_max (since min_p < 1), so at least
         // one token always survives.  Guard against the degenerate case where all probabilities are
@@ -409,11 +419,8 @@ public:
                 // No effective top_k filtering: expf on all m_data elements directly.
                 float max_logit = *std::max_element(logits.m_data, logits.m_data + logits.m_size);
                 const float scaling_factor = 1.0f / m_temperature;
-                float norm_sum = 0.0f;
-                for (size_t i = 0; i < logits.m_size; i++) {
-                    logits.m_data[i] = exp_flush_tail((logits.m_data[i] - max_logit) * scaling_factor);
-                    norm_sum += logits.m_data[i];
-                }
+                const float norm_sum =
+                    temperature_weights<float>(logits.m_data, logits.m_size, max_logit, scaling_factor);
                 // Normalization required for TopPFilter correctness (cumulative prob comparison).
                 for (size_t i = 0; i < logits.m_size; i++)
                     logits.m_data[i] /= norm_sum;
