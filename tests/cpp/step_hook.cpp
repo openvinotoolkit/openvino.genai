@@ -760,6 +760,35 @@ TEST_F(CBStepHookRemoveRequestTest, dropped_awaiting_request_fails_its_handle) {
     EXPECT_THROW(handle->read_all(), std::runtime_error);
 }
 
+class CBStepHookDroppedActiveTest : public CBStepHookTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(CBStepHookDroppedActiveTest, dropped_active_request_fails_its_handle) {
+    // A failed cleanup fails the pipeline only after the active list is cleared, so the drop itself must end the handle.
+    const bool removal_throws = GetParam();
+    PipelineTestInstance pipeline(hook);
+    const auto handle = pipeline.add(0, {1}, make_config(4), payload(1));
+    pipeline.step();
+    ASSERT_EQ(pipeline.requests().size(), 1);
+    if (removal_throws) {
+        hook->failing_status = GenerationStatus::FAILED;
+        hook->remove_failures_by_tag[1] = std::make_exception_ptr(std::runtime_error("remove failure 1"));
+    }
+
+    EXPECT_NO_THROW(pipeline.drop_requests());
+    hook->remove_failures_by_tag.clear();
+
+    // A RUNNING handle would block read_all() forever, so the test stops here instead of hanging.
+    ASSERT_EQ(handle->get_status(), GenerationStatus::FAILED);
+    EXPECT_THROW(handle->read_all(), std::runtime_error);
+}
+
+INSTANTIATE_TEST_SUITE_P(StepHook,
+                         CBStepHookDroppedActiveTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "removal_throws" : "clean_removal";
+                         });
+
 TEST_F(CBStepHookRemoveRequestTest, drop_frees_blocks_restored_for_awaiting_request) {
     PipelineTestInstance pipeline(hook, 16, /*enable_prefix_caching=*/true);
     const std::vector<int64_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9};

@@ -1556,6 +1556,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
     // to the destroyed step state. The error fails the pipeline after cleanup instead.
     const auto end_request = [this, &first_error](const SequenceGroup::Ptr& request) {
         _end_failed_request(request, "dropped", first_error);
+        // Another caller may own the request, so its handle must end instead of waiting for a step.
+        request->fail_generation(std::make_exception_ptr(std::runtime_error(
+            "Request " + std::to_string(request->get_request_id()) + " was dropped because generation failed")));
     };
     for (const std::shared_ptr<ov::genai::SequenceGroup> request : m_requests) {
         end_request(request);
@@ -1568,9 +1571,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
         for (const auto& request : m_awaiting_requests) {
             // end_request also frees blocks that prefix caching restored when the request was added.
             end_request(request);
-            // Another caller may have queued it, so its handle must end instead of waiting for a step.
-            request->fail_generation(std::make_exception_ptr(std::runtime_error(
-                "Request " + std::to_string(request->get_request_id()) + " was dropped because generation failed")));
         }
         m_awaiting_requests.clear();
     }
