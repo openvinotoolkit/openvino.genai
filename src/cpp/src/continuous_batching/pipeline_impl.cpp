@@ -1638,14 +1638,14 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_failed_request(con
                        message.c_str());
         }
     };
-    // Separate stages, so a failed free_sequence still ends the request's step state.
-    guarded([this, &request] {
-        for (const auto& sequence : request->get_sequences()) {
+    // Separate stages, so a failed free_sequence still frees later sequences and ends the request's step state.
+    for (const auto& sequence : request->get_sequences()) {
+        guarded([this, &sequence] {
             if (m_scheduler->has_block_table(sequence->get_id())) {
                 m_scheduler->free_sequence(sequence->get_id());
             }
-        }
-    });
+        });
+    }
     guarded([this, &request] {
         _end_step_state(request, GenerationStatus::FAILED);
     });

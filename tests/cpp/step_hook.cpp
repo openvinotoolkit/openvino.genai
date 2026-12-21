@@ -914,6 +914,32 @@ TEST_P(CBStepHookFailedFreeTest, failed_free_still_ends_every_step_state_once) {
     pipeline.release_leased_sequence(leased_sequence);
 }
 
+TEST_P(CBStepHookFailedFreeTest, failed_free_still_frees_later_sequences) {
+    const bool drop = GetParam();
+    PipelineTestInstance pipeline(hook);
+    auto beam_config = make_config(4);
+    beam_config.num_beams = 2;
+    pipeline.add(0, {1}, beam_config);
+    pipeline.step();
+    const std::vector<SequenceGroup::Ptr> requests = pipeline.requests();
+    ASSERT_EQ(requests.size(), 1);
+    const auto sequences = requests.front()->get_sequences();
+    ASSERT_EQ(sequences.size(), 2);
+    const uint64_t leased_sequence = sequences[0]->get_id();
+    const uint64_t later_sequence = sequences[1]->get_id();
+    ASSERT_TRUE(pipeline.has_block_table(later_sequence));
+    pipeline.lease_scratch_block(leased_sequence);
+
+    if (drop) {
+        EXPECT_NO_THROW(pipeline.drop_requests());
+    } else {
+        EXPECT_THROW(pipeline._release_failed_requests(requests), ov::Exception);
+    }
+
+    EXPECT_FALSE(pipeline.has_block_table(later_sequence));
+    pipeline.release_leased_sequence(leased_sequence);
+}
+
 INSTANTIATE_TEST_SUITE_P(DropOrRelease,
                          CBStepHookFailedFreeTest,
                          testing::Bool(),
