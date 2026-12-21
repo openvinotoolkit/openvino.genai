@@ -1119,7 +1119,7 @@ private:
         bool plugin_managed = false;
         // Asked first: a plugin that manages the cache, e.g. because it splits it across devices, may report
         // cache inputs the application cannot allocate.
-        if (auto managed_cache = PluginManagedKVCacheManager::find(compiled_model)) {
+        if (auto managed_cache = ov::AttentionCache::from_compiled_model(compiled_model)) {
             kv_manager = std::make_unique<PluginManagedKVCacheManager>(
                 std::move(managed_cache),
                 compiled_model.get_property(ov::execution_devices).at(0));

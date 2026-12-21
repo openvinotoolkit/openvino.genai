@@ -3,21 +3,22 @@
 
 #pragma once
 
-#include <algorithm>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "continuous_batching/cache/i_cache_manager.hpp"
+#include "openvino/runtime/attention_cache.hpp"
 #include "openvino/runtime/compiled_model.hpp"
-#include "openvino/runtime/plugin_managed_cache.hpp"
 #include "openvino/runtime/properties.hpp"
 
 namespace ov::genai {
 
 /**
- * @brief KV cache whose storage the plugin manages (ov::plugin_managed_cache).
+ * @brief KV cache whose storage the plugin manages (ov::AttentionCache).
  *
  * A tensor-parallel model splits its cache by KV head across several devices, so it is neither one allocation
  * nor on one device and cannot be built through a single remote context. The plugin keeps the split to itself
@@ -26,22 +27,10 @@ namespace ov::genai {
  */
 class PluginManagedKVCacheManager : public IKVCacheManager {
 public:
-    /**
-     * @brief The plugin-managed cache a compiled model offers, or an empty facade when the pipeline has to
-     *        allocate the cache itself.
-     */
-    static ov::PluginManagedCache find(const ov::CompiledModel& compiled_model) {
-        const auto supported = compiled_model.get_property(ov::supported_properties);
-        if (std::find(supported.begin(), supported.end(), ov::plugin_managed_cache.name()) == supported.end()) {
-            return {};
-        }
-        return compiled_model.get_property(ov::plugin_managed_cache);
-    }
-
-    PluginManagedKVCacheManager(ov::PluginManagedCache cache, std::string device) : m_cache(std::move(cache)), m_device(std::move(device)) {
+    PluginManagedKVCacheManager(ov::AttentionCache cache, std::string device) : m_cache(std::move(cache)), m_device(std::move(device)) {
         OPENVINO_ASSERT(m_cache, "Plugin-managed KV cache manager built without a cache");
         const auto groups = m_cache.get_groups();
-        OPENVINO_ASSERT(groups.size() == 1 && groups[0].kind == ov::CacheKind::KEY_VALUE,
+        OPENVINO_ASSERT(groups.size() == 1 && groups[0].kind == ov::AttentionCache::GroupInfo::Kind::KEY_VALUE,
                         "Only a single plugin-managed KEY_VALUE cache group is supported");
         m_group = groups[0];
 
@@ -65,11 +54,17 @@ public:
     }
 
     void copy_blocks(const std::map<size_t, std::list<size_t>>& block_copy_map) override {
-        m_cache.copy_blocks(kv_group, block_copy_map);
+        std::vector<std::pair<size_t, size_t>> block_copies;
+        for (const auto& [source, destinations] : block_copy_map) {
+            for (const size_t destination : destinations) {
+                block_copies.emplace_back(source, destination);
+            }
+        }
+        m_cache.copy_blocks(kv_group, block_copies);
     }
 
     void zero_blocks(const std::set<size_t>& block_indices) override {
-        m_cache.zero_blocks(kv_group, block_indices);
+        m_cache.zero_blocks(kv_group, std::vector<size_t>(block_indices.begin(), block_indices.end()));
     }
 
     void clear() override {
@@ -124,8 +119,8 @@ public:
 private:
     static constexpr size_t kv_group = 0;
 
-    ov::PluginManagedCache m_cache;
-    ov::CacheGroupInfo m_group;
+    ov::AttentionCache m_cache;
+    ov::AttentionCache::GroupInfo m_group;
     std::string m_device;
     size_t m_num_layers = 0;
 };
