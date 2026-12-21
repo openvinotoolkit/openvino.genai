@@ -3,7 +3,10 @@
 
 #include "include/vlm_pipeline/vlm_pipeline_wrapper.hpp"
 
+#include <optional>
+
 #include "include/base/inference_thread.hpp"
+#include "include/chat_history.hpp"
 #include "include/tokenizer.hpp"
 
 VLMPipelineWrapper::VLMPipelineWrapper(const Napi::CallbackInfo& info) : Napi::ObjectWrap<VLMPipelineWrapper>(info) {}
@@ -33,6 +36,7 @@ Napi::Value VLMPipelineWrapper::generate(const Napi::CallbackInfo& info) {
             state, PipelineOperation::GENERATE, "Another generation is already in progress");
         VALIDATE_ARGS_COUNT(info, 6, "generate()");
         auto inputs = js_to_cpp<VLMGenerateInputs>(env, info[0]);
+        auto js_history = unwrap_shared_chat_history(env, info[0]);
         auto images = js_to_cpp<std::vector<ov::Tensor>>(env, info[1]);
         auto videos = js_to_cpp<std::vector<ov::Tensor>>(env, info[2]);
         OPENVINO_ASSERT(info[3].IsFunction() || info[3].IsUndefined(), "streamer must be a function or undefined");
@@ -45,6 +49,7 @@ Napi::Value VLMPipelineWrapper::generate(const Napi::CallbackInfo& info) {
         context->run_generate = [context = context.get(),
                                  pipe = pipe,
                                  inputs = std::move(inputs),
+                                 js_history = std::move(js_history),
                                  images = std::move(images),
                                  videos = std::move(videos),
                                  properties = std::move(properties)]() mutable -> JsResultProducer {
@@ -55,14 +60,22 @@ Napi::Value VLMPipelineWrapper::generate(const Napi::CallbackInfo& info) {
                 streamer = make_text_streamer(context);
             }
             ov::genai::VLMDecodedResults result;
+            std::optional<ov::genai::ChatHistory> generated_history;
             std::visit(overloaded{[&](const std::string& prompt) {
                                       result = pipe->generate(prompt, images, videos, config, streamer);
                                   },
                                   [&](const ov::genai::ChatHistory& history) {
                                       result = pipe->generate(history, images, videos, config, streamer);
+                                      generated_history = history;
                                   }},
                        inputs);
-            return [result = std::move(result)](Napi::Env env) -> Napi::Value {
+            return [result = std::move(result),
+                    js_history = std::move(js_history),
+                    generated_history = std::move(generated_history)](Napi::Env env) -> Napi::Value {
+                if (js_history && generated_history) {
+                    // Runs in the JS thread, which owns the JS ChatHistory.
+                    adopt_chat_history_state(*js_history, *generated_history);
+                }
                 return to_vlm_decoded_result(env, result);
             };
         };
