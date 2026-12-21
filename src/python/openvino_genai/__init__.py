@@ -20,6 +20,7 @@ from .py_openvino_genai import (
     get_version,
     StreamingStatus,
     TextStreamer,
+    TokenLogprobs,
     TextParserStreamer,
 )
 
@@ -78,6 +79,7 @@ from .py_openvino_genai import LESPredictor
 # Generation config
 from .py_openvino_genai import (
     GenerationConfig,
+    ReasoningConfig,
     StructuralTagItem,
     StructuralTagsConfig,
     StructuredOutputConfig,
@@ -99,6 +101,9 @@ from .py_openvino_genai import (
     ASRPerfMetrics,
     ASRPipeline,
     ASRRawPerfMetrics,
+    ASRStreamingConfig,
+    ASRStreamingResult,
+    ASRStreamingSession,
     WhisperGenerationConfig,
     WhisperPipeline,
     WhisperRawPerfMetrics,
@@ -170,6 +175,13 @@ from .py_openvino_genai import (
 
 # RAG
 from .py_openvino_genai import EmbedResult, EmbeddingPipeline, TextEmbeddingPipeline, TextRerankPipeline
+
+# Classification pipeline
+from .py_openvino_genai import (
+    ClassificationActivation,
+    ClassificationPipeline,
+    ClassificationResult,
+)
 
 # Speech generation
 from .py_openvino_genai import (

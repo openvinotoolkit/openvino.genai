@@ -367,20 +367,10 @@ std::pair<ov::Tensor, int64_t> create_position_ids(
 
 }  // namespace
 
-VisionEncoderMiniCPMv4_7::VisionEncoderMiniCPMv4_7(
-    const std::filesystem::path& model_dir,
-    const std::string& device,
-    const ov::AnyMap properties
-)
-    : VisionEncoder(model_dir, device, properties) {}
-
-VisionEncoderMiniCPMv4_7::VisionEncoderMiniCPMv4_7(
-    const ModelsMap& models_map,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config
-)
-    : VisionEncoder(models_map, config_dir_path, device, device_config) {}
+VisionEncoderMiniCPMv4_7::VisionEncoderMiniCPMv4_7(const VLMModelSource& source,
+                                                   const std::string& device,
+                                                   const ov::AnyMap properties)
+    : VisionEncoder(source, device, properties) {}
 
 void VisionEncoderMiniCPMv4_7::update_vision_config(const VLMConfig& vlm_config) {
     for (ProcessorConfig* config :
@@ -489,26 +479,12 @@ EncodedVideo VisionEncoderMiniCPMv4_7::encode_frames(const std::vector<ov::Tenso
     return encoded_video;
 }
 
-InputsEmbedderMiniCPMv4_7::InputsEmbedderMiniCPMv4_7(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config
-)
-    : IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
-    static_cast<VisionEncoderMiniCPMv4_7&>(*m_vision_encoder).update_vision_config(m_vlm_config);
-}
-
-InputsEmbedderMiniCPMv4_7::InputsEmbedderMiniCPMv4_7(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config
-)
-    : IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
+InputsEmbedderMiniCPMv4_7::InputsEmbedderMiniCPMv4_7(const VLMConfig& vlm_config,
+                                                     const VLMModelSource& source,
+                                                     const Tokenizer& tokenizer,
+                                                     const std::string& device,
+                                                     const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
     static_cast<VisionEncoderMiniCPMv4_7&>(*m_vision_encoder).update_vision_config(m_vlm_config);
 }
 
@@ -770,8 +746,8 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderMiniCPMv4_7::get_gen
     return {position_ids, rope_delta};
 }
 
-void InputsEmbedderMiniCPMv4_7::start_chat(const std::string& system_message) {
-    IInputsEmbedder::start_chat(system_message);
+void InputsEmbedderMiniCPMv4_7::start_chat() {
+    IInputsEmbedder::start_chat();
     m_position_ids = ov::Tensor();
     m_rope_delta = 0;
 }

@@ -152,59 +152,69 @@ ov::Tensor run_full_preprocess_on_cpu(const ov::Tensor& frame0,
 TEST(Qwen3OmniPatchRearrange, UnsetModeUsesOvAndPropagatesCompilationFailure) {
     ScopedVisionPreprocessEnv env(nullptr);
 
-    EXPECT_THROW(ov::genai::VisionEncoderQwen3Omni(std::filesystem::temp_directory_path(),
-                                                    "QWEN3_OMNI_TEST_INVALID_DEVICE",
-                                                    {}),
-                 ov::Exception);
+    EXPECT_THROW(
+        ov::genai::VisionEncoderQwen3Omni(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                                          "QWEN3_OMNI_TEST_INVALID_DEVICE",
+                                          {}),
+        ov::Exception);
 }
 
 TEST(Qwen3OmniPatchRearrange, EmptyModeUsesOvAndPropagatesCompilationFailure) {
     ScopedVisionPreprocessEnv env("");
 
-    EXPECT_THROW(ov::genai::VisionEncoderQwen3Omni(std::filesystem::temp_directory_path(),
-                                                    "QWEN3_OMNI_TEST_INVALID_DEVICE",
-                                                    {}),
-                 ov::Exception);
+    EXPECT_THROW(
+        ov::genai::VisionEncoderQwen3Omni(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                                          "QWEN3_OMNI_TEST_INVALID_DEVICE",
+                                          {}),
+        ov::Exception);
 }
 
 TEST(Qwen3OmniPatchRearrange, ExplicitFullOvModePropagatesCompilationFailure) {
     ScopedVisionPreprocessEnv env("OV");
 
-    EXPECT_THROW(ov::genai::VisionEncoderQwen3Omni(std::filesystem::temp_directory_path(),
-                                                    "QWEN3_OMNI_TEST_INVALID_DEVICE",
-                                                    {}),
-                 ov::Exception);
+    EXPECT_THROW(
+        ov::genai::VisionEncoderQwen3Omni(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                                          "QWEN3_OMNI_TEST_INVALID_DEVICE",
+                                          {}),
+        ov::Exception);
 }
 
 TEST(Qwen3OmniPatchRearrange, ExplicitOvRearrangeModePropagatesCompilationFailure) {
     ScopedVisionPreprocessEnv env("OV_REARRANGE");
 
-    EXPECT_THROW(ov::genai::VisionEncoderQwen3Omni(std::filesystem::temp_directory_path(),
-                                                    "QWEN3_OMNI_TEST_INVALID_DEVICE",
-                                                    {}),
-                 ov::Exception);
+    EXPECT_THROW(
+        ov::genai::VisionEncoderQwen3Omni(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                                          "QWEN3_OMNI_TEST_INVALID_DEVICE",
+                                          {}),
+        ov::Exception);
 }
 
 TEST(Qwen3OmniPatchRearrange, ExplicitCppModeDoesNotCompileOnDevice) {
     ScopedVisionPreprocessEnv env("CPP");
 
-    EXPECT_NO_THROW(ov::genai::VisionEncoderQwen3Omni(std::filesystem::temp_directory_path(),
-                                                       "QWEN3_OMNI_TEST_INVALID_DEVICE",
-                                                       {}));
+    EXPECT_NO_THROW(
+        ov::genai::VisionEncoderQwen3Omni(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                                          "QWEN3_OMNI_TEST_INVALID_DEVICE",
+                                          {}));
 }
 
 TEST(Qwen3OmniPatchRearrange, UnknownModeIsRejected) {
     ScopedVisionPreprocessEnv env("UNKNOWN");
 
-    EXPECT_THROW(ov::genai::VisionEncoderQwen3Omni(std::filesystem::temp_directory_path(), "CPU", {}),
-                 ov::Exception);
+    EXPECT_THROW(
+        ov::genai::VisionEncoderQwen3Omni(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                                          "CPU",
+                                          {}),
+        ov::Exception);
 }
 
 TEST(Qwen3OmniPatchRearrange, FullOvModelCompilesOnCpu) {
     ScopedVisionPreprocessEnv env("OV");
 
     EXPECT_NO_THROW(
-        ov::genai::VisionEncoderQwen3Omni(std::filesystem::temp_directory_path(), "CPU", {}));
+        ov::genai::VisionEncoderQwen3Omni(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                                          "CPU",
+                                          {}));
 }
 
 TEST(Qwen3OmniPatchRearrange, PreprocessingFiltersUnrelatedPerModelProperties) {
@@ -214,7 +224,9 @@ TEST(Qwen3OmniPatchRearrange, PreprocessingFiltersUnrelatedPerModelProperties) {
                                        ov::AnyMap{{"UNSUPPORTED_LANGUAGE_ONLY_PROPERTY", true}}}}}};
 
     EXPECT_NO_THROW(
-        ov::genai::VisionEncoderQwen3Omni(std::filesystem::temp_directory_path(), "CPU", properties));
+        ov::genai::VisionEncoderQwen3Omni(ov::genai::VLMDirectoryModelSource{std::filesystem::temp_directory_path()},
+                                          "CPU",
+                                          properties));
 }
 
 TEST(Qwen3OmniPatchRearrange, FullOvInferenceMatchesHostReference) {
