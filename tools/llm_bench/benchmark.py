@@ -18,6 +18,7 @@ import task.image_generation as bench_image
 import task.video_generation as bench_video
 import task.super_resolution_generation as bench_ldm_sr
 import task.speech_to_text_generation as bench_speech
+import task.forced_alignment as bench_forced_alignment
 import task.embedding as bench_text_embed
 import task.text_to_speech_generation as bench_text_to_speech
 import task.text_reranker as bench_text_rerank
@@ -461,6 +462,7 @@ def get_argparser():
             "visual-text",
             "visual-text-chat",
             "speech-recognition",
+            "forced-alignment",
             "image_cls",
             "code_gen",
             "ldm_super_resolution",
@@ -489,7 +491,8 @@ def get_argparser():
             "embedding (prev text_embed/embed) - for creation of embedding for a list of texts, \n"
             "speech-generation (prev text-to-speech) - for text to speech generation, \n"
             "speech-recognition (prev speech_to_text) - for speech to text generation, with native ASR models (FunASR) "
-            "or audio-capable multimodal models"
+            "or audio-capable multimodal models, \n"
+            "forced-alignment - for word-level timestamps of a transcript with forced aligner models (Qwen3-ForcedAligner)"
         ),
     )
     parser.add_argument(
@@ -577,7 +580,8 @@ def get_argparser():
         "--speech_language",
         type=str,
         default="",
-        help="Speech language for text-to-speech models. For Kokoro this can be one of en-us, en-gb, es, fr-fr, hi, it, pt-br, ja, zh",
+        help="Speech language for text-to-speech models. For Kokoro this can be one of en-us, en-gb, es, fr-fr, hi, it, pt-br, ja, zh. "
+        "For forced-alignment models: the transcript language name, such as English or Chinese (default: English)",
     )
     parser.add_argument(
         "--speech_voice",
@@ -690,6 +694,7 @@ CASE_TO_BENCH = {
     "code_gen": bench_text.run_text_generation_benchmark,
     "ldm_super_resolution": bench_ldm_sr.run_ldm_super_resolution_benchmark,
     "speech_to_text": bench_speech.run_speech_2_txt_benchmark,
+    "forced_alignment": bench_forced_alignment.run_forced_alignment_benchmark,
     "visual_text_gen": bench_vlm.run_visual_language_generation_benchmark,
     "visual_text_gen_chat": bench_vlm_chat.run_visual_language_generation_benchmark,
     "text_embed": bench_text_embed.run_text_embddings_benchmark,

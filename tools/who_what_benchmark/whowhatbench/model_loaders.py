@@ -1380,6 +1380,13 @@ def load_speech_recognition_model(model_id, device="CPU", ov_config=None, use_hf
     return ASROptimumTranscriber.create(model_id, device, ov_config, language, **kwargs)
 
 
+def load_forced_alignment_model(model_id, device="CPU", ov_config=None, use_hf=False, use_genai=False, **kwargs):
+    from .speech_recognition_model_wrappers import load_forced_aligner
+
+    torch_dtype = _resolve_torch_dtype(kwargs.get("torch_dtype")) if use_hf else None
+    return load_forced_aligner(model_id, device, ov_config, use_hf, use_genai, torch_dtype=torch_dtype)
+
+
 def load_model(
     model_type, model_id, device="CPU", ov_config=None, use_hf=False, use_genai=False, use_llamacpp=False, **kwargs
 ):
@@ -1423,5 +1430,7 @@ def load_model(
         return load_speech_generation_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
     elif model_type == "speech-recognition":
         return load_speech_recognition_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
+    elif model_type == "forced-alignment":
+        return load_forced_alignment_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
     else:
         raise ValueError(f"Unsupported model type: {model_type}")

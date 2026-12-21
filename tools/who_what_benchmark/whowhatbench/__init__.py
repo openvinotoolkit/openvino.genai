@@ -17,6 +17,7 @@ from .image2video_evaluator import Image2VideoEvaluator
 from .chat_text_evaluator import ChatTextEvaluator
 from .speech_generation_evaluator import SpeechGenerationEvaluator
 from .speech_recognition_evaluator import SpeechRecognitionEvaluator
+from .forced_alignment_evaluator import ForcedAlignmentEvaluator
 from .chat_visualtext_evaluator import ChatVisualTextEvaluator
 from .text_agent_evaluator import TextAgentEvaluator
 
@@ -40,6 +41,7 @@ __all__ = [
     "ChatTextEvaluator",
     "SpeechGenerationEvaluator",
     "SpeechRecognitionEvaluator",
+    "ForcedAlignmentEvaluator",
     "ChatVisualTextEvaluator",
     "TextAgentEvaluator",
     "EVALUATOR_REGISTRY",
