@@ -654,7 +654,7 @@ def test_input_types_switching(llm_model: OVConvertedModelSchema, pipeline_type:
     assert ov_pipe.generate(new_history, generation_config=chat_config).texts == history_before
 
 
-@pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
+@pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
 @pytest.mark.parametrize("previous_prompt", [QUESTIONS[0], QUESTIONS[1]])
 def test_chat_history_after_plain_generate_matches_fresh_pipeline(
     llm_model: OVConvertedModelSchema, previous_prompt: str
@@ -674,7 +674,7 @@ def test_chat_history_after_plain_generate_matches_fresh_pipeline(
     assert result.perf_metrics.get_num_input_tokens() == expected.perf_metrics.get_num_input_tokens()
 
 
-@pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
+@pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
 def test_chat_history_after_plain_generate_keeps_cache_on_continuation(llm_model: OVConvertedModelSchema) -> None:
     config = ov_genai.GenerationConfig(max_new_tokens=5, do_sample=False)
     ov_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type=PipelineType.STATEFUL)
