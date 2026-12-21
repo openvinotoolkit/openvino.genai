@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <condition_variable>
+#include <cstddef>
 #include <exception>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -50,7 +53,7 @@ public:
             return;
         }
 
-        m_squeue.push(tokens);
+        _push(tokens);
     }
 
     void write(const int64_t token) {
@@ -58,7 +61,7 @@ public:
             return;
         }
 
-        m_squeue.push(token);
+        _push(token);
     }
 
     void end() {
@@ -102,6 +105,40 @@ private:
     std::exception_ptr m_worker_exception = nullptr;
     bool m_ended = false;
 
+    // Writes the worker has not finished yet. write() waits while there are kMaxPendingWrites of them, so generation
+    // runs at most that many steps ahead of the streamer and a status the streamer returns (CANCEL, STOP) takes effect
+    // within a bounded number of steps, however fast the steps are.
+    static constexpr size_t kMaxPendingWrites = 1;
+    std::mutex m_pending_mutex;
+    std::condition_variable m_pending_cv;
+    size_t m_pending_writes = 0;
+    bool m_worker_done = false;
+
+    template <typename T>
+    void _push(const T& value) {
+        {
+            std::unique_lock<std::mutex> lock(m_pending_mutex);
+            // no wait without a worker (start() not called) or once it stopped consuming
+            m_pending_cv.wait(lock, [this] {
+                return !m_worker_thread || m_worker_done || m_status != StreamingStatus::RUNNING ||
+                       m_pending_writes < kMaxPendingWrites;
+            });
+            if (m_status != StreamingStatus::RUNNING) {
+                return;
+            }
+            ++m_pending_writes;
+        }
+        m_squeue.push(value);
+    }
+
+    void _write_done() {
+        {
+            std::lock_guard<std::mutex> lock(m_pending_mutex);
+            --m_pending_writes;
+        }
+        m_pending_cv.notify_all();
+    }
+
     void _worker() {
         try {
             _process_queue();
@@ -110,6 +147,11 @@ private:
             m_worker_exception = std::current_exception();
             m_status = StreamingStatus::STOP;
         }
+        {
+            std::lock_guard<std::mutex> lock(m_pending_mutex);
+            m_worker_done = true;
+        }
+        m_pending_cv.notify_all();
     }
 
     void _process_queue() {
@@ -133,6 +175,7 @@ private:
             if (status != StreamingStatus::RUNNING) {
                 m_status = status;
             }
+            _write_done();
         }
     }
 
