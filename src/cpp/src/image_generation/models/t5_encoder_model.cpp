@@ -123,20 +123,21 @@ ov::Tensor T5EncoderModel::infer(const std::string& pos_prompt, const std::strin
 
     ov::Tensor input_ids = m_request.get_input_tensor(0);
 
-    // reshape in case of dynamic model
+    // The dynamic dimensions are set on every call: successive calls may switch classifier-free guidance on or off
+    // and change max_sequence_length. The static ones come from a reshape and are kept.
+    const ov::PartialShape model_shape = m_request.get_compiled_model().input(0).get_partial_shape();
     ov::Shape input_ids_shape = input_ids.get_shape();
-    m_prompt_attention_mask = ov::Tensor(input_ids.get_element_type(), input_ids_shape);
-
-
-    OPENVINO_ASSERT(input_ids_shape[1] == 0 || max_sequence_length == input_ids_shape[1],
+    if (model_shape[0].is_dynamic()) {
+        input_ids_shape[0] = do_classifier_free_guidance ? 2 : 1;
+    }
+    if (model_shape[1].is_dynamic()) {
+        input_ids_shape[1] = static_cast<size_t>(max_sequence_length);
+    }
+    OPENVINO_ASSERT(max_sequence_length == input_ids_shape[1],
         "In case of T5EncoderModel was reshaped before, reshape's max_sequence_length ", input_ids_shape[1], " must be equal to ",
         "infer's max_sequence_length ", max_sequence_length);
-
-    if (input_ids_shape[0] == 0 || input_ids_shape[1] == 0) {
-        size_t batch_size = do_classifier_free_guidance ? 2 : 1;
-        input_ids.set_shape({batch_size, static_cast<size_t>(max_sequence_length)});
-        m_prompt_attention_mask.set_shape({batch_size, static_cast<size_t>(max_sequence_length)});
-    }
+    input_ids.set_shape(input_ids_shape);
+    m_prompt_attention_mask = ov::Tensor(input_ids.get_element_type(), input_ids_shape);
 
     size_t current_batch_idx = 0;
     if (do_classifier_free_guidance) {

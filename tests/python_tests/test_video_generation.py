@@ -1841,6 +1841,17 @@ class TestWanPipeline:
         result = pipe.generate("a cat", generator=ov_genai.TorchGenerator(42), **kwargs)
         assert result.video.shape == [2, 9, 32, 64, 3]
 
+    def test_switch_cfg_between_calls(self, video_generation_model):
+        """The dynamic text encoder takes one prompt without classifier-free guidance and two with it: a call with
+        guidance after one without must resize its inputs and give the result of a fresh pipeline."""
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
+        pipe.generate("a cat", generator=ov_genai.TorchGenerator(42), **dict(self.WAN_KWARGS, guidance_scale=1.0))
+        switched = pipe.generate("a cat", generator=ov_genai.TorchGenerator(42), **self.WAN_KWARGS)
+        fresh = ov_genai.Text2VideoPipeline(video_generation_model, "CPU").generate(
+            "a cat", generator=ov_genai.TorchGenerator(42), **self.WAN_KWARGS
+        )
+        assert np.array_equal(switched.video.data, fresh.video.data)
+
     def test_sizes_are_rounded(self, video_generation_model):
         """Like diffusers, sizes round down to the VAE x patch multiple (32) and frames to 4k + 1."""
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
