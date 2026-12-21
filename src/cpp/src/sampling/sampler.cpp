@@ -1523,8 +1523,10 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
             SamplerOutput::ValidatedWindow{num_candidates, num_accepted});
     }
 
-    if (sampling_params.is_greedy_decoding() && num_candidates > 0) {
-        OPENVINO_ASSERT(num_sampled_rows > 0, "Greedy speculative validation produced no acceptance decision");
+    // Commit the rows actually used by the verifier, not the scheduled window or the number of
+    // accepted candidates. A stop on the last candidate skips the bonus row without any rollback.
+    if (num_candidates > 0 && sequence_group->num_total_seqs() == 1 && sampling_params.num_return_sequences == 1) {
+        OPENVINO_ASSERT(num_sampled_rows > 0, "Speculative validation produced no acceptance decision");
         sg_sampling_info.sampler_output.acceptance_by_sequence.emplace(
             running_sequences.front()->get_id(),
             SamplerOutput::AcceptanceResult{num_sampled_rows,
