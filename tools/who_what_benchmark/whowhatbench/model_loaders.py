@@ -894,6 +894,12 @@ def load_embedding_genai_pipeline(model_dir, device="CPU", ov_config=None, **kwa
     config.normalize = kwargs.get("embeds_normalize", False)
     config.pad_to_max_length = True
     config.batch_size = kwargs.get("embeds_batch_size", config.batch_size)
+    if kwargs.get("embeds_padding_side"):
+        if Qwen3VLEmbeddingWrapper.is_qwen3_vl_model(model_dir):
+            # The multimodal pipeline always pads on the right, so "left" would make it pool a padding token
+            logger.warning("embeds_padding_side is ignored for Qwen3-VL with OpenVINO GenAI")
+        else:
+            config.padding_side = kwargs["embeds_padding_side"]
 
     logger.info("Using OpenVINO GenAI EmbeddingPipeline API")
     if hasattr(openvino_genai, "EmbeddingPipeline"):
