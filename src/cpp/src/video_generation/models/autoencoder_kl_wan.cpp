@@ -70,6 +70,11 @@ AutoencoderKLWan::Config::Config(const std::filesystem::path& config_path) {
     read_json_param(data, "latents_mean", latents_mean);
     read_json_param(data, "latents_std", latents_std);
 
+    OPENVINO_ASSERT(scale_factor_spatial > 0 && scale_factor_temporal > 0,
+                    "Wan VAE 'scale_factor_spatial' and 'scale_factor_temporal' must be positive, got ",
+                    scale_factor_spatial,
+                    " and ",
+                    scale_factor_temporal);
     if (latents_mean.empty()) {
         latents_mean.assign(z_dim, 0.0f);
     }
