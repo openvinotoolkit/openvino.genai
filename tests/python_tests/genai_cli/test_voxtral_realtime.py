@@ -19,9 +19,7 @@ from openvino_genai._cli.exporters.voxtral_realtime import VoxtralRealtimeExport
 from openvino_genai._cli.exporters.voxtral_realtime.export import (
     _audio_adapter,
     _audio_conv,
-    _audio_transformer,
     _paged_attention_masks,
-    _streaming_text_decoder,
 )
 from transformers import AutoTokenizer
 from transformers.models.voxtral_realtime.configuration_voxtral_realtime import VoxtralRealtimeConfig
@@ -121,13 +119,6 @@ def _assert_compression(output: Path, weight_format: str):
         ), submodel
 
 
-def _empty_cache(cache_config, batch_size: int):
-    heads = getattr(cache_config, "num_key_value_heads", cache_config.num_attention_heads)
-    return tuple(
-        (torch.zeros(batch_size, heads, 0, cache_config.head_dim),) * 2 for _ in range(cache_config.num_hidden_layers)
-    )
-
-
 def _compile_fp32_streaming_models(output: Path):
     core = ov.Core()
     properties = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}
@@ -166,13 +157,19 @@ def _run_conv_chunk(models, references, conv_caches, features):
     return expected_conv, (expected_conv["conv1_cache"], expected_conv["conv2_cache"])
 
 
-def _run_audio_chunk(models, references, config, audio_cache, audio_length, expected_conv):
+def _run_audio_chunk(models, references, audio_cache, audio_length, expected_conv):
     audio_input = expected_conv["inputs_embeds"]
     chunk_length = audio_input.shape[1]
     audio_mask = torch.ones(expected_conv["inputs_embeds"].shape[0], audio_length + chunk_length, dtype=torch.int64)
     audio_positions = torch.arange(audio_length, audio_length + chunk_length).repeat(audio_input.shape[0], 1)
     with torch.no_grad():
-        expected_audio = references["audio"](audio_input, audio_mask, audio_positions, audio_cache)
+        expected_audio = references["audio"](
+            inputs_embeds=audio_input,
+            attention_mask=audio_mask,
+            position_ids=audio_positions,
+            past_key_values=audio_cache,
+            use_cache=True,
+        )
     actual_audio = models["audio_request"].infer(
         {
             "inputs_embeds": audio_input.numpy(),
@@ -184,10 +181,7 @@ def _run_audio_chunk(models, references, config, audio_cache, audio_length, expe
     np.testing.assert_allclose(
         actual_audio["last_hidden_state"], expected_audio["last_hidden_state"].numpy(), rtol=1e-4, atol=1e-5
     )
-    new_audio_cache = tuple(
-        (expected_audio[f"present.{layer}.key"], expected_audio[f"present.{layer}.value"])
-        for layer in range(config.audio_config.num_hidden_layers)
-    )
+    new_audio_cache = expected_audio.past_key_values
     return actual_audio, expected_audio, new_audio_cache, chunk_length
 
 
@@ -208,7 +202,16 @@ def _run_text_chunk(models, references, config, text_cache, text_length, actual_
     text_mask = torch.ones(actual_adapter.shape[0], text_length + text_chunk_length, dtype=torch.int64)
     text_positions = torch.arange(text_length, text_length + text_chunk_length).repeat(actual_adapter.shape[0], 1)
     with torch.no_grad():
-        expected_text = references["text"](text_input, text_mask, text_positions, torch.tensor([6.0]), text_cache)
+        time_condition = references["reference"].model.time_embedding(torch.tensor([6.0]))[None, ...]
+        expected_text = references["text"](
+            inputs_embeds=text_input,
+            attention_mask=text_mask,
+            position_ids=text_positions,
+            past_key_values=text_cache,
+            use_cache=True,
+            t_cond=time_condition,
+        )
+        expected_logits = references["reference"].lm_head(expected_text.last_hidden_state)
     actual_text = models["text_request"].infer(
         {
             "inputs_embeds": text_input.numpy(),
@@ -218,11 +221,8 @@ def _run_text_chunk(models, references, config, text_cache, text_length, actual_
             "beam_idx": np.arange(actual_adapter.shape[0], dtype=np.int32),
         }
     )
-    np.testing.assert_allclose(actual_text["logits"], expected_text["logits"].numpy(), rtol=1e-4, atol=1e-5)
-    new_text_cache = tuple(
-        (expected_text[f"present.{layer}.key"], expected_text[f"present.{layer}.value"])
-        for layer in range(config.text_config.num_hidden_layers)
-    )
+    np.testing.assert_allclose(actual_text["logits"], expected_logits.numpy(), rtol=1e-4, atol=1e-5)
+    new_text_cache = expected_text.past_key_values
     return new_text_cache, text_chunk_length
 
 
@@ -231,7 +231,6 @@ def _run_fp32_streaming_chunk(models, references, state, config, features):
     actual_audio, expected_audio, audio_cache, chunk_length = _run_audio_chunk(
         models,
         references,
-        config,
         state["audio_cache"],
         state["audio_length"],
         expected_conv,
@@ -259,11 +258,11 @@ def _compare_fp32_streaming(output: Path, checkpoint: Path, config):
     references = {
         "reference": reference,
         "conv": _audio_conv(reference.model.audio_tower).eval(),
-        "audio": _audio_transformer(reference.model.audio_tower).eval(),
+        "audio": reference.model.audio_tower,
         "adapter": _audio_adapter(
             reference.model.audio_tower, reference.model.multi_modal_projector, config.downsample_factor
         ).eval(),
-        "text": _streaming_text_decoder(reference).eval(),
+        "text": reference.model.language_model,
     }
     models = _compile_fp32_streaming_models(output)
     batch_size = 2
@@ -272,15 +271,16 @@ def _compare_fp32_streaming(output: Path, checkpoint: Path, config):
             torch.zeros(batch_size, config.audio_config.num_mel_bins, 2),
             torch.zeros(batch_size, config.audio_config.hidden_size, 1),
         ),
-        "audio_cache": _empty_cache(config.audio_config, batch_size),
-        "text_cache": _empty_cache(config.text_config, batch_size),
+        "audio_cache": None,
+        "text_cache": None,
         "audio_length": 0,
         "text_length": 0,
     }
-    for frames in (16, 48, 16, 8):
+    for frames in (16, 48, 16, 8, 256, 16):
         features = torch.randn(batch_size, config.audio_config.num_mel_bins, frames)
         state = _run_fp32_streaming_chunk(models, references, state, config, features)
     assert state["audio_length"] > config.audio_config.sliding_window
+    assert state["text_length"] > config.text_config.sliding_window
 
 
 def test_voxtral_realtime_exporter_metadata_and_masks():
@@ -303,8 +303,8 @@ def test_voxtral_realtime_exporter_metadata_and_masks():
     assert sliding_mask[0, 0, 1, 2] == torch.finfo(torch.float32).min
 
 
-@pytest.mark.parametrize("weight_format", ["fp32", "int8", "int4"])
-@pytest.mark.parametrize("disable_tokenizer", [False, True])
+@pytest.mark.parametrize("weight_format", ["fp32", "int8", "int4"], ids=["fp32", "int8", "int4"])
+@pytest.mark.parametrize("disable_tokenizer", [False, True], ids=["with-tokenizer", "without-tokenizer"])
 def test_voxtral_realtime_native_export(tmp_path, weight_format, disable_tokenizer, request):
     if not uv_env.is_satisfied(f"transformers=={VoxtralRealtimeExporter.TRANSFORMERS_VERSION}"):
         from genai_cli.test_inference import _python_with_transformers
