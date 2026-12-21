@@ -1859,6 +1859,12 @@ class TestWanPipeline:
         result = pipe.generate("a cat", generator=ov_genai.TorchGenerator(42), **kwargs)
         assert result.video.shape == [1, 9, 32, 64, 3]
 
+    def test_sizes_not_divisible_by_16_rejected(self, video_generation_model):
+        """Like diffusers, sizes that are not multiples of 16 are rejected before the rounding."""
+        pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
+        with pytest.raises(RuntimeError, match="have to be divisible by 16"):
+            pipe.generate("a cat", **dict(self.WAN_KWARGS, height=40))
+
     def test_static_reshape_matches_dynamic(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model)
         # reshape() fixes the text encoder's sequence length from the generation config

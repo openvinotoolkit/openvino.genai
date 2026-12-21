@@ -174,6 +174,12 @@ class WanPipeline : public VideoPipeline {
 
     // Mirrors the size adjustments of 'WanPipeline.__call__'
     void adjust_sizes(VideoGenerationConfig& config) const {
+        // 'WanPipeline.check_inputs' rejects sizes that are not multiples of 16 before the rounding below
+        OPENVINO_ASSERT(config.height % 16 == 0 && config.width % 16 == 0,
+                        "'height' and 'width' have to be divisible by 16 but are ",
+                        config.height,
+                        " and ",
+                        config.width);
         const int64_t temporal = m_vae->get_config().scale_factor_temporal;
         if ((static_cast<int64_t>(config.num_frames) - 1) % temporal != 0) {
             const size_t adjusted = std::max<size_t>(config.num_frames / temporal * temporal + 1, 1);
