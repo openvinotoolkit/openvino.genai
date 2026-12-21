@@ -96,6 +96,12 @@ UniPCMultistepScheduler::UniPCMultistepScheduler(const Config& scheduler_config)
     OPENVINO_ASSERT(m_config.predict_x0 || m_config.prediction_type != "flow_prediction",
                     "UniPCMultistepScheduler: 'flow_prediction' requires 'predict_x0'");
     OPENVINO_ASSERT(m_config.solver_order > 0, "UniPCMultistepScheduler: 'solver_order' must be positive");
+    OPENVINO_ASSERT(m_config.num_train_timesteps > 0,
+                    "UniPCMultistepScheduler: 'num_train_timesteps' must be positive, got ",
+                    m_config.num_train_timesteps);
+    OPENVINO_ASSERT(std::isfinite(m_config.flow_shift) && m_config.flow_shift > 0.0f,
+                    "UniPCMultistepScheduler: 'flow_shift' must be a positive finite number, got ",
+                    m_config.flow_shift);
     OPENVINO_ASSERT(
         m_config.final_sigmas_type != FinalSigmaType::ZERO || m_config.lower_order_final || m_config.solver_order == 1,
         "UniPCMultistepScheduler: 'lower_order_final' is false with 'solver_order' = ",
