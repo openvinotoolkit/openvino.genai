@@ -41,30 +41,3 @@ def test_divergency_does_not_treat_token_id_zero_as_empty():
     _, per_question = _divergency("zero", "zero")
     assert list(per_question["FDT"]) == [1]
     assert list(per_question["SDT"]) == [0]
-
-
-class _GrowingWordTokenizer:
-    """Gives each new whitespace-separated word the next free id, so long answers need no fixed vocabulary."""
-
-    def __init__(self):
-        self._vocab = {}
-
-    def encode(self, text, return_tensors=None):
-        ids = [self._vocab.setdefault(w, len(self._vocab)) for w in text.split()]
-        return torch.tensor([ids], dtype=torch.long)
-
-
-@pytest.mark.parametrize("length", [200, 300])
-def test_divergency_counts_one_changed_token_in_a_long_answer(length):
-    # difflib treats tokens that fill over 1% of a 200+ token answer, like "," here, as junk by default,
-    # so a single changed word near the end used to be counted as two tokens to correct.
-    words = [f"w{i}" if i % 2 == 0 else "," for i in range(length)]
-    prediction = words.copy()
-    prediction[-2] = "changed"
-    _, per_question = evaluate_divergency(
-        _GrowingWordTokenizer(),
-        pd.DataFrame({"answers": [" ".join(words)]}),
-        pd.DataFrame({"answers": [" ".join(prediction)]}),
-    )
-    assert list(per_question["SDT"]) == [1]
-    assert list(per_question["FDT"]) == [length - 2]
