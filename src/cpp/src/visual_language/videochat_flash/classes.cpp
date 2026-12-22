@@ -1161,8 +1161,8 @@ void InputsEmbedderVideoChatFlashQwen::update_chat_history(const std::string& de
         m_prev_tokens_per_images = m_tokens_per_images;
 }
 
-void InputsEmbedderVideoChatFlashQwen::start_chat(const std::string& system_message) {
-    IInputsEmbedder::start_chat(system_message);
+void InputsEmbedderVideoChatFlashQwen::start_chat() {
+    IInputsEmbedder::start_chat();
     m_tokens_per_images.clear();
     m_prev_tokens_per_images.clear();
 }

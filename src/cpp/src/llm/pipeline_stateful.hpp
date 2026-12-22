@@ -17,13 +17,8 @@ class StatefulLLMPipeline final : public LLMPipelineImplBase {
     ov::InferRequest m_model_runner;
     Sampler m_sampler;
 
-    // Chat scenario specific parameters
-    bool is_chat_conversation = false;
+    // History of the last generate(ChatHistory) call whose tokens are kept in the KV cache
     ChatHistory m_history;
-    std::vector<int64_t> m_tokenized_chat_history;
-    ov::genai::utils::GenerationChatInputsType m_chat_input_type = ov::genai::utils::GenerationChatInputsType::UNDEF;
-    // Finish reason of last generation for chat scenario
-    ov::genai::GenerationStatus m_chat_generation_finish_status = ov::genai::GenerationStatus::RUNNING;
     // if True, full history will be used as prompt on each chat generation
     bool m_use_full_chat_history = false;
     size_t m_max_prompt_len = std::numeric_limits<size_t>::max();
@@ -32,6 +27,14 @@ class StatefulLLMPipeline final : public LLMPipelineImplBase {
     utils::CacheState m_cache_state;
 
     void reset_state();
+    void drop_cached_history();
+
+    EncodedResults generate_tokens(
+        const EncodedInputs& inputs,
+        OptionalGenerationConfig generation_config,
+        StreamerVariant streamer,
+        const bool continue_history
+    );
 public:
 
     StatefulLLMPipeline(
@@ -87,12 +90,9 @@ public:
         StreamerVariant streamer,
         std::chrono::steady_clock::time_point start_time,
         std::chrono::steady_clock::time_point tokenization_start_time,
-        std::optional<float> chat_template_duration_us = std::nullopt
+        std::optional<float> chat_template_duration_us,
+        const bool continue_history
     );
-
-    void start_chat(const std::string& system_message) override;
-
-    void finish_chat() override;
 
     ~StatefulLLMPipeline();
 };

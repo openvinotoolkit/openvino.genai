@@ -69,31 +69,6 @@ Tokenizer ContinuousBatchingPipeline::IContinuousBatchingPipeline::get_tokenizer
     return m_tokenizer;
 }
 
-void ContinuousBatchingPipeline::IContinuousBatchingPipeline::start_chat(const std::string& system_message) {
-    if (!system_message.empty()) {
-        m_history.push_back({{"role", "system"}, {"content", system_message}});
-    }
-    m_is_chat_conversation = true;
-};
-
-void ContinuousBatchingPipeline::IContinuousBatchingPipeline::finish_chat() {
-    m_is_chat_conversation = false;
-    m_history.clear();
-    m_history_images.clear();
-    m_history_videos.clear();
-    m_history_image_ids.clear();
-    m_history_video_ids.clear();
-    m_history_audios.clear();
-    m_history_audio_ids.clear();
-    m_history_vision_count.clear();
-    if (m_inputs_embedder) {
-        m_inputs_embedder->finish_chat();
-    }
-    m_image_id = 0;
-    m_video_id = 0;
-    m_audio_id = 0;
-};
-
 std::vector<GenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     const std::vector<std::string>& prompts,
     std::vector<ov::genai::GenerationConfig> sampling_params,
@@ -125,46 +100,31 @@ std::vector<GenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPip
     tokenization_durations.reserve(prompts.size());
     template_durations.reserve(prompts.size());
     static ManualTimer timer("tokenize");
-    if (m_is_chat_conversation) {
-        OPENVINO_ASSERT(1 == prompts.size(), "Can't chat with multiple prompts");
-        m_history.push_back({{"role", "user"}, {"content", prompts.at(0)}});
-        constexpr bool add_generation_prompt = true;
-        const auto template_start = std::chrono::steady_clock::now();
-        std::string history = m_tokenizer.apply_chat_template(m_history, add_generation_prompt);
-        const auto encode_start = std::chrono::steady_clock::now();
-        timer.start();
-        // ov::genai::add_special_tokens(false) is aligned with stateful pipeline
-        input_ids.push_back(m_tokenizer.encode(history, ov::genai::add_special_tokens(false)).input_ids);
-        tokenization_durations.emplace_back(PerfMetrics::get_microsec(std::chrono::steady_clock::now() - encode_start));
-        template_durations.emplace_back(PerfMetrics::get_microsec(encode_start - template_start));
-        timer.end();
-    } else {
-        input_ids.reserve(prompts.size());
-        timer.start();
-        for (size_t i = 0; i < prompts.size(); i++) {
-            const std::string& prompt = prompts.at(i);
-            ov::Tensor encoded_inputs;
-            if (sampling_params.at(i).apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
-                ChatHistory history({{{"role", "user"}, {"content", prompt}}});
-                constexpr bool add_generation_prompt = true;
-                const auto template_start = std::chrono::steady_clock::now();
-                auto templated_prompt = m_tokenizer.apply_chat_template(history, add_generation_prompt);
-                const auto encode_start = std::chrono::steady_clock::now();
-                encoded_inputs = m_tokenizer.encode(templated_prompt, ov::genai::add_special_tokens(false)).input_ids;
-                tokenization_durations.emplace_back(PerfMetrics::get_microsec(std::chrono::steady_clock::now() - encode_start));
-                template_durations.emplace_back(PerfMetrics::get_microsec(encode_start - template_start));
-            } else {
-                // in case when chat_template was not found in tokenizer_config.json or set
-                std::string input_str(prompt);
-                const auto encode_start = std::chrono::steady_clock::now();
-                encoded_inputs = m_tokenizer.encode(input_str, ov::genai::add_special_tokens(true)).input_ids;
-                tokenization_durations.emplace_back(PerfMetrics::get_microsec(std::chrono::steady_clock::now() - encode_start));
-                template_durations.emplace_back(std::nullopt);
-            }
-            input_ids.push_back(encoded_inputs);
+    input_ids.reserve(prompts.size());
+    timer.start();
+    for (size_t i = 0; i < prompts.size(); i++) {
+        const std::string& prompt = prompts.at(i);
+        ov::Tensor encoded_inputs;
+        if (sampling_params.at(i).apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
+            ChatHistory history({{{"role", "user"}, {"content", prompt}}});
+            constexpr bool add_generation_prompt = true;
+            const auto template_start = std::chrono::steady_clock::now();
+            auto templated_prompt = m_tokenizer.apply_chat_template(history, add_generation_prompt);
+            const auto encode_start = std::chrono::steady_clock::now();
+            encoded_inputs = m_tokenizer.encode(templated_prompt, ov::genai::add_special_tokens(false)).input_ids;
+            tokenization_durations.emplace_back(PerfMetrics::get_microsec(std::chrono::steady_clock::now() - encode_start));
+            template_durations.emplace_back(PerfMetrics::get_microsec(encode_start - template_start));
+        } else {
+            // in case when chat_template was not found in tokenizer_config.json or set
+            std::string input_str(prompt);
+            const auto encode_start = std::chrono::steady_clock::now();
+            encoded_inputs = m_tokenizer.encode(input_str, ov::genai::add_special_tokens(true)).input_ids;
+            tokenization_durations.emplace_back(PerfMetrics::get_microsec(std::chrono::steady_clock::now() - encode_start));
+            template_durations.emplace_back(std::nullopt);
         }
-        timer.end();
+        input_ids.push_back(encoded_inputs);
     }
+    timer.end();
 
     // TODO Consider moving to method and reuse
     std::vector<EncodedGenerationResult> encoded = generate(input_ids, sampling_params, streamer);
@@ -186,9 +146,6 @@ std::vector<GenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPip
             const auto decode_start = std::chrono::steady_clock::now();
             generated.push_back(m_tokenizer.decode(res.m_generation_ids.at(idx)));
             PerfMetrics::emplace_duration(raw_counters.detokenization_durations, decode_start);
-            if (m_is_chat_conversation && 0 == idx && res.m_status != ov::genai::GenerationStatus::CANCEL) {
-                m_history.push_back({{"role", "assistant"}, {"content", generated.back()}});
-            }
         }
 
         // The same perf metrics for each sequence, only tokenization/detokenization will differ.
@@ -208,11 +165,6 @@ std::vector<GenerationResult> ContinuousBatchingPipeline::IContinuousBatchingPip
             res.extended_perf_metrics
         });
     }
-
-    // if streaming was cancelled, prompt/answer of current step shouldn't be presented in history, so let's remove
-    // prompt from history
-    if (m_is_chat_conversation && encoded[0].m_status == ov::genai::GenerationStatus::CANCEL)
-        m_history.pop_back();
 
     return decoded;
 }
@@ -371,13 +323,6 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     std::vector<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs_list;
 
     std::vector<VLMPerfMetrics> vlm_perf_metrics(prompts.size());
-    std::vector<EncodedImage> encoded_images = {};
-    std::vector<EncodedVideo> encoded_videos = {};
-    std::vector<EncodedAudio> encoded_audios = {};
-    // Sizes before this turn appended to the audio history, so a cancelled turn can be rolled back
-    // exactly. The id count can differ from the media count when a prompt duplicates or omits tags.
-    size_t history_audios_before = 0;
-    size_t history_audio_ids_before = 0;
     bool recalculate_merged_embeddings = images_vector.size() > 0 || videos_vector.size() > 0;
 
     const auto& generation_config = sampling_params[0];
@@ -385,8 +330,9 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     m_inputs_embedder->set_vision_token_pruning_config(generation_config.pruning_ratio,
                                                        generation_config.relevance_weight);
     m_inputs_embedder->set_adapters(generation_config.adapters);
+    // Every request carries its full prompt, so the embedder keeps no tokens from earlier calls.
+    m_inputs_embedder->get_cache_state().reset_state();
 
-    // Shared helpers for prompt-ID extraction used in both chat-conversation and multi-prompt branches.
     // Cache-state size is captured pre-embedding so the new prompt-ids slice can be sent
     // downstream for speech when needed.
     auto prepare_prompt_ids = [&](const std::string& prompt, const GenerationConfig& params) -> size_t {
@@ -404,128 +350,60 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
         original_prompt_ids_list.push_back(prompt_ids_tensor);
     };
 
-    if (m_is_chat_conversation) {
-        OPENVINO_ASSERT(1 == prompts.size(), "Can't chat with multiple prompts");
-        const auto& prompt = prompts[0];
-        auto start_get_inputs_embeds = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < prompts.size(); i++) {
+        const auto& prompt = prompts[i];
+        const auto start_get_inputs_embeds = std::chrono::steady_clock::now();
 
         const auto vision_encoding_start = std::chrono::steady_clock::now();
-        encoded_images = m_inputs_embedder->encode_images(images_vector[0]);
-        m_history_images.insert(m_history_images.end(), encoded_images.begin(), encoded_images.end());
-        
-        encoded_videos = m_inputs_embedder->encode_videos(videos_vector[0], videos_metadata_vector[0]);
-        m_history_videos.insert(m_history_videos.end(), encoded_videos.begin(), encoded_videos.end());
+        auto images_to_encode = images_vector.size() > 0 ? images_vector[i] : std::vector<ov::Tensor>{};
+        const auto encoded_images = m_inputs_embedder->encode_images(images_to_encode);
 
-        PerfMetrics::emplace_duration(vlm_perf_metrics[0].vlm_raw_metrics.vision_encoding_durations, vision_encoding_start);
+        auto videos_to_encode = videos_vector.size() > 0 ? videos_vector[i] : std::vector<ov::Tensor>{};
+        auto videos_metadata = videos_metadata_vector.size() > 0 ? videos_metadata_vector[i] : std::vector<ov::genai::VideoMetadata>{};
+        const auto encoded_videos = m_inputs_embedder->encode_videos(videos_to_encode, videos_metadata);
+        PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.vision_encoding_durations, vision_encoding_start);
 
-        vlm_utils::update_image_slice_counts(vlm_perf_metrics[0], encoded_images);
+        vlm_utils::update_image_slice_counts(vlm_perf_metrics[i], encoded_images);
 
-        // encoded_audios is a local, so an empty batch yields an empty list rather than leaving a
-        // previous turn's audio live — that aliasing was the stale-audio bug.
-        if (!audios_vector[0].empty()) {
+        // Per-prompt local: each prompt in the batch gets its own encodings, so one prompt's
+        // audio cannot leak into the next.
+        std::vector<ov::genai::EncodedAudio> encoded_audios;
+        if (!audios_vector[i].empty()) {
             const auto audio_encoding_start = std::chrono::steady_clock::now();
-            encoded_audios = m_inputs_embedder->encode_audios(audios_vector[0]);
-            PerfMetrics::emplace_duration(vlm_perf_metrics[0].vlm_raw_metrics.audio_encoding_durations, audio_encoding_start);
+            encoded_audios = m_inputs_embedder->encode_audios(audios_vector[i]);
+            PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.audio_encoding_durations, audio_encoding_start);
         }
 
         auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-            m_inputs_embedder->normalize_prompt(prompt, m_image_id, m_video_id, m_audio_id, encoded_images, encoded_videos, encoded_audios);
+            m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
 
-        m_history.push_back({{"role", "user"}, {"content", unified_prompt}});
-        m_history_image_ids.insert(m_history_image_ids.end(), image_sequence.begin(), image_sequence.end());
-        m_history_video_ids.insert(m_history_video_ids.end(), video_sequence.begin(), video_sequence.end());
-        history_audios_before = m_history_audios.size();
-        history_audio_ids_before = m_history_audio_ids.size();
-        m_history_audios.insert(m_history_audios.end(), encoded_audios.begin(), encoded_audios.end());
-        m_history_audio_ids.insert(m_history_audio_ids.end(), audio_sequence.begin(), audio_sequence.end());
-        m_history_vision_count.emplace_back(std::make_pair(video_sequence.size(), image_sequence.size()));
+        m_inputs_embedder->set_prompt_formatting(
+            sampling_params[i].apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
 
-        const auto template_start = std::chrono::steady_clock::now();
-        std::string templated_history = m_tokenizer.apply_chat_template(m_history, true);
-        PerfMetrics::emplace_duration(vlm_perf_metrics[0].raw_metrics.chat_template_durations, template_start);
+        size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[i]);
 
-        m_inputs_embedder->set_prompt_formatting(PromptFormatting::AlreadyTemplated);
-
-        size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[0]);
-
-        prepare_inputs_embedder(sampling_params[0]);
+        prepare_inputs_embedder(sampling_params[i]);
         input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
-            templated_history,
-            m_history_images,
-            m_history_videos,
-            m_history_audios,
-            vlm_perf_metrics[0],
+            unified_prompt,
+            encoded_images,
+            encoded_videos,
+            encoded_audios,
+            vlm_perf_metrics[i],
             recalculate_merged_embeddings,
-            m_history_image_ids,
-            m_history_video_ids,
-            m_history_audio_ids,
-            m_history_vision_count
+            image_sequence,
+            video_sequence,
+            audio_sequence,
+            {}
         ));
 
-        extract_audio_prompt_ids(sampling_params[0], cache_size_before);
+        extract_audio_prompt_ids(sampling_params[i], cache_size_before);
 
-        position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[0].get_shape()[1], 0));
+        position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[i].get_shape()[1], 0));
 
         lm_extra_inputs_list.push_back(
-            prepare_lm_extra_inputs(m_inputs_embedder->get_lm_extra_inputs()));
+            prepare_lm_extra_inputs(deep_copy_tensors_map(m_inputs_embedder->get_lm_extra_inputs())));
 
-        PerfMetrics::emplace_duration(vlm_perf_metrics[0].vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
-    } else {
-        for (size_t i = 0; i < prompts.size(); i++) {
-            const auto& prompt = prompts[i];
-            const auto start_get_inputs_embeds = std::chrono::steady_clock::now();
-
-            const auto vision_encoding_start = std::chrono::steady_clock::now();
-            auto images_to_encode = images_vector.size() > 0 ? images_vector[i] : std::vector<ov::Tensor>{};
-            const auto encoded_images = m_inputs_embedder->encode_images(images_to_encode);
-            
-            auto videos_to_encode = videos_vector.size() > 0 ? videos_vector[i] : std::vector<ov::Tensor>{};
-            auto videos_metadata = videos_metadata_vector.size() > 0 ? videos_metadata_vector[i] : std::vector<ov::genai::VideoMetadata>{};
-            const auto encoded_videos = m_inputs_embedder->encode_videos(videos_to_encode, videos_metadata);
-            PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.vision_encoding_durations, vision_encoding_start);
-
-            vlm_utils::update_image_slice_counts(vlm_perf_metrics[i], encoded_images);
-
-            // Per-prompt local: each prompt in the batch gets its own encodings, so one prompt's
-            // audio cannot leak into the next.
-            std::vector<ov::genai::EncodedAudio> encoded_audios;
-            if (!audios_vector[i].empty()) {
-                const auto audio_encoding_start = std::chrono::steady_clock::now();
-                encoded_audios = m_inputs_embedder->encode_audios(audios_vector[i]);
-                PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.audio_encoding_durations, audio_encoding_start);
-            }
-
-            auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-                m_inputs_embedder->normalize_prompt(prompt, m_image_id, m_video_id, m_audio_id, encoded_images, encoded_videos, encoded_audios);
-
-            m_inputs_embedder->set_prompt_formatting(
-                sampling_params[i].apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
-
-            size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[i]);
-
-            prepare_inputs_embedder(sampling_params[i]);
-            input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
-                unified_prompt,
-                encoded_images,
-                encoded_videos,
-                encoded_audios,
-                vlm_perf_metrics[i],
-                recalculate_merged_embeddings,
-                image_sequence,
-                video_sequence,
-                audio_sequence,
-                {}
-            ));
-
-            extract_audio_prompt_ids(sampling_params[i], cache_size_before);
-
-            position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[i].get_shape()[1], 0));
-
-            lm_extra_inputs_list.push_back(
-                prepare_lm_extra_inputs(deep_copy_tensors_map(m_inputs_embedder->get_lm_extra_inputs())));
-
-            PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
-        }
+        PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
     }
     std::vector<VLMDecodedResults> results;
     std::vector<EncodedGenerationResult> encoded_results;
@@ -578,28 +456,6 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
         }
 
         results.emplace_back(gen_result);
-    }
-    if (m_is_chat_conversation) {
-        m_inputs_embedder->update_chat_history(results[0].texts[0], encoded_results[0].m_status);
-        if (encoded_results[0].m_status != ov::genai::GenerationStatus::CANCEL) {
-            m_image_id += encoded_images.size();
-            m_video_id += encoded_videos.size();
-            m_audio_id += encoded_audios.size();
-            m_history.push_back({{"role", "assistant"}, {"content", results[0].texts[0]}});
-        } else {
-            m_history.pop_back();
-            for (size_t idx = 0; idx < encoded_images.size(); idx++) {
-                m_history_image_ids.pop_back();
-                m_history_images.pop_back();
-            }
-            for (size_t idx = 0; idx < encoded_videos.size(); idx++) {
-                m_history_video_ids.pop_back();
-                m_history_videos.pop_back();
-            }
-            m_history_audios.resize(history_audios_before);
-            m_history_audio_ids.resize(history_audio_ids_before);
-            m_history_vision_count.pop_back();
-        }
     }
     return results;
 }
@@ -731,6 +587,8 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
 
     std::vector<VLMChatContext> chat_contexts;
     chat_contexts.reserve(histories.size());
+    // Every request carries its full history, so the embedder keeps no tokens from earlier calls.
+    m_inputs_embedder->get_cache_state().reset_state();
 
     for (size_t i = 0; i < histories.size(); i++) {
         OPENVINO_ASSERT(sampling_params[i].apply_chat_template,
