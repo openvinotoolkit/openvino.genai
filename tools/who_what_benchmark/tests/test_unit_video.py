@@ -19,7 +19,7 @@ from whowhatbench import wwb
 from whowhatbench.image2video_evaluator import Image2VideoEvaluator
 from whowhatbench.model_loaders import GenAIModelWrapper
 from whowhatbench.text2video_evaluator import (
-    LTX2_5_PROMPTS_FILE,
+    LARGER_VIDEO_PROMPTS_FILE,
     Text2VideoEvaluator,
     check_ltx2_5_distilled,
     is_ltx2_5_pipeline,
@@ -326,6 +326,29 @@ def test_video_evaluator_preserves_positional_args_and_legacy_callback(
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("evaluator_class", "test_data"),
+    [
+        (Text2VideoEvaluator, {"prompt": ["prompt"]}),
+        (Image2VideoEvaluator, {"prompt": ["prompt"], "images": [Image.new("RGB", (32, 32))]}),
+    ],
+    ids=["text-to-video", "image-to-video"],
+)
+def test_video_generation_gets_the_default_frame_count_without_num_frames(
+    monkeypatch, tmp_path, evaluator_class, test_data
+):
+    generate_video = Mock(return_value=[])
+    monkeypatch.setattr("whowhatbench.text2video_evaluator.VideoSimilarity", lambda: None)
+    monkeypatch.setattr("whowhatbench.text2video_evaluator.export_to_video", lambda *_args: None)
+    monkeypatch.setattr("whowhatbench.image2video_evaluator.export_to_video", lambda *_args: None)
+
+    evaluator_class(
+        base_model=object(), gt_data=str(tmp_path / "gt.csv"), test_data=test_data, gen_video_fn=generate_video
+    )
+
+    assert generate_video.call_args.kwargs["num_frames"] == evaluator_class.DEF_NUM_FRAMES
+
+
 def _write_video(path, num_frames):
     """Writes a black MP4 video of `num_frames` frames of VIDEO_WIDTH x VIDEO_HEIGHT and returns its path."""
     return export_to_video([np.zeros((VIDEO_HEIGHT, VIDEO_WIDTH, 3))] * num_frames, str(path))
@@ -462,21 +485,21 @@ def test_vivit_views_cover_all_frames_and_the_whole_frame(frames, height, width,
     assert torch.equal(views[-1], full[end_frame - 32 : end_frame, :, -224:, -224:])
 
 
-def test_temporal_lpips_normalizes_by_the_largest_difference_of_each_video():
+def test_temporal_lpips_scales_the_frame_differences_by_the_pixel_range():
     similarity = VideoSimilarity.__new__(VideoSimilarity)
     similarity.lpips_model = Mock(return_value=torch.tensor(0.5))
     # videos of a single pixel, by its value in each frame
-    gold = np.array([0, 10, 30, 30], dtype=np.uint8).reshape(-1, 1, 1, 1)  # changes by 10, 20, 0: at most by 20
-    prediction = np.array([100, 104, 100, 100], dtype=np.uint8).reshape(-1, 1, 1, 1)  # by 4, -4, 0: at most by 4
+    gold = np.array([0, 10, 30, 30], dtype=np.uint8).reshape(-1, 1, 1, 1)  # changes by 10, 20, 0
+    prediction = np.array([100, 104, 100, 100], dtype=np.uint8).reshape(-1, 1, 1, 1)  # by 4, -4, 0
     still = np.full((4, 1, 1, 1), 7, dtype=np.uint8)
 
     assert similarity.get_temporal_lpips(gold, prediction) == pytest.approx(0.5)
     assert similarity.get_temporal_lpips(still, still) == pytest.approx(0.5)
     assert np.isnan(similarity.get_temporal_lpips(gold[:1], prediction[:1]))  # a single frame has no motion
 
-    # LPIPS gets each video's frame differences divided by its largest one: in [-1, 1]; 0, not NaN, without motion
-    lpips_inputs = [[diff.item() for diff in call.args] for call in similarity.lpips_model.call_args_list]
-    assert lpips_inputs == [[0.5, 1.0], [1.0, -1.0], [0.0, 0.0]] + [[0.0, 0.0]] * 3
+    # LPIPS gets the frame differences of both videos divided by 255, not by the largest one of each video
+    lpips_inputs = [diff.item() for call in similarity.lpips_model.call_args_list for diff in call.args]
+    assert lpips_inputs == pytest.approx([diff / 255 for diff in [10, 4, 20, -4, 0, 0] + [0, 0] * 3])
 
 
 def _pipeline(transformer_config, scheduler_config=DISTILLED_SCHEDULER):
@@ -590,7 +613,7 @@ def test_ltx2_5_pipeline_is_sampled_with_the_distilled_recipe_and_its_prompts(tm
         base_model=model, gt_data=str(tmp_path / "gt.csv"), num_samples=2, decode_timestep=0.05
     )
 
-    prompts = evaluator.collect_default_data(LTX2_5_PROMPTS_FILE)[:2]
+    prompts = evaluator.collect_default_data(LARGER_VIDEO_PROMPTS_FILE)[:2]
     calls = [call.kwargs for call in model.call_args_list]
     assert [call["prompt"] for call in calls] == [row["prompt"] for row in prompts]
     for call in calls:

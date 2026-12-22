@@ -438,8 +438,8 @@ class VideoSimilarity:
                 neighbours overlap when the frame count or the resized longer side is not a multiple of 32 or
                 224. On 32m + 1 frames, the last frame is left out (see window_starts). Videos of fewer than
                 32 frames are stretched to 32 by repeating frames.
-    SSIM        Of every frame pair, in grayscale, averaged over the frames.
-    LPIPS       Of every frame pair (AlexNet), averaged over the frames.
+    SSIM        SSIM between the frames at the same index of the two videos, in grayscale, averaged over the frames.
+    LPIPS       LPIPS (AlexNet) between the frames at the same index of the two videos, averaged over the frames.
     tLPIPS      LPIPS between the frame-to-frame differences of the two videos, i.e. of their motion, averaged
                 over all pairs of consecutive frames.
     """
@@ -555,21 +555,11 @@ class VideoSimilarity:
         return float(np.mean(lpips_scores))
 
     @staticmethod
-    def max_frame_difference(video: np.ndarray) -> int:
-        """Largest absolute change of a pixel value between two consecutive frames."""
-        return max(
-            int(np.abs(video[i + 1].astype(np.int16) - video[i].astype(np.int16)).max()) for i in range(len(video) - 1)
-        )
-
-    @staticmethod
-    def get_frame_difference_for_tlpips(video: np.ndarray, index: int, max_diff: int) -> torch.Tensor:
-        """Difference between frames `index` + 1 and `index`, shape (1, 3, H, W), divided by the largest difference
-        in the video so that it is in [-1, 1] as LPIPS expects. Built one pair at a time: the differences of a whole
-        video are float32 and would take four times the memory of its frames."""
-        diff = torch.from_numpy(video[index + 1].astype(np.float32) - video[index].astype(np.float32))
-        # if no changes occurred, max_diff will be 0; no normalization is required
-        if max_diff != 0:
-            diff = diff / max_diff
+    def get_frame_difference_for_tlpips(video: np.ndarray, index: int) -> torch.Tensor:
+        """Difference between frames `index` + 1 and `index`, shape (1, 3, H, W), divided by the uint8 range: in
+        [-1, 1] as LPIPS expects, on the same scale for both videos. Built one pair at a time: the differences of a
+        whole video are float32 and would take four times the memory of its frames."""
+        diff = torch.from_numpy(video[index + 1].astype(np.float32) - video[index].astype(np.float32)) / 255.0
         return diff.permute(2, 0, 1).unsqueeze(0)
 
     @torch.no_grad()
@@ -579,13 +569,11 @@ class VideoSimilarity:
         """
         if len(gold_video) < 2:
             return float("nan")
-        gold_max_diff = self.max_frame_difference(gold_video)
-        pred_max_diff = self.max_frame_difference(pred_video)
 
         temporal_lpips_scores = []
         for i in range(len(gold_video) - 1):
-            gold_tensor = self.get_frame_difference_for_tlpips(gold_video, i, gold_max_diff)
-            pred_tensor = self.get_frame_difference_for_tlpips(pred_video, i, pred_max_diff)
+            gold_tensor = self.get_frame_difference_for_tlpips(gold_video, i)
+            pred_tensor = self.get_frame_difference_for_tlpips(pred_video, i)
             temporal_lpips_scores.append(self.lpips_model(gold_tensor, pred_tensor).item())
         return float(np.mean(temporal_lpips_scores))
 

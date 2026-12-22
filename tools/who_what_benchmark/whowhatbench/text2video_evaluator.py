@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 # The prompts of LTX-2.5 pipelines: the default prompts, at one size and frame count that the ViViT views of
 # VideoSimilarity tile without overlap (1024x512 is 448x224 after resizing: 2 crops; 129 frames: 4 clips).
-LTX2_5_PROMPTS_FILE = "text_to_video_ltx2_5_prompts.json"
+LARGER_VIDEO_PROMPTS_FILE = "text_to_larger_video_prompts.json"
 
 
 def _component_config(model, component: str, config_file: str) -> dict:
@@ -160,15 +160,6 @@ class Text2VideoEvaluator(BaseEvaluator):
         decode_timestep=DEF_DECODE_TIMESTEP,
         decode_noise_scale=DEF_DECODE_NOISE_SCALE,
     ) -> None:
-        """
-        An LTX-2.5 pipeline (see is_ltx2_5_pipeline) must have the distilled transformer (see check_ltx2_5_distilled).
-        It is sampled with the recipe of that transformer (ltx2_distilled_gen_video_fn), with is_genai in place of
-        gen_video_fn, and, without test_data, with the prompts of LTX2_5_PROMPTS_FILE.
-
-        :param num_inference_steps: DEF_NUM_INF_STEPS by default. Cannot be given for LTX-2.5.
-        :param num_frames: The frame count of every video. By default a "num_frames" column of the prompts is used,
-            as in LTX2_5_PROMPTS_FILE, falling back to DEF_NUM_FRAMES.
-        """
         assert base_model is not None or gt_data is not None, (
             "Video generation pipeline for evaluation or ground truth data must be defined"
         )
@@ -315,9 +306,7 @@ class Text2VideoEvaluator(BaseEvaluator):
                     data = {"prompt": list(self.test_data)}
                 data = pd.DataFrame.from_dict(data)
         else:
-            prompts_file = LTX2_5_PROMPTS_FILE if ltx2_5 else self.PROMPTS_FILE
-            if ltx2_5:
-                logger.info(f"LTX-2.5 pipeline: using the prompts, sizes and frame counts of {prompts_file}")
+            prompts_file = LARGER_VIDEO_PROMPTS_FILE if ltx2_5 else self.PROMPTS_FILE
             data = pd.DataFrame.from_dict(self.collect_default_data(prompts_file))
 
         if distilled:

@@ -310,7 +310,7 @@ wwb --target-model ltx-video-model --gt-data video_gen_test/gt.csv --model-type 
 An LTX-2.5 pipeline, such as `Lightricks/LTX-2.5-Diffusers` or its OpenVINO export, is recognized by its transformer
 config (`use_keyframes_abs_pos_embedding`):
 
-- Its prompts come from `whowhatbench/prompts/text_to_video_ltx2_5_prompts.json`: the default prompts at 1024x512 and
+- Its prompts come from `whowhatbench/prompts/text_to_larger_video_prompts.json`: the default prompts at 1024x512 and
   129 frames. `--video-frames-num` still sets one frame count for every prompt.
 - Only the distilled transformer, the `transformer/` folder of `Lightricks/LTX-2.5-Diffusers`, is supported. WWB
   checks that the pipeline is set up for it as on the model card: its scheduler takes the sigmas as given
