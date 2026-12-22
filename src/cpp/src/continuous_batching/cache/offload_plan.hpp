@@ -106,6 +106,7 @@ inline OffloadSettings resolve_offload_settings(const CacheOffloadConfig& config
 
     OffloadSettings settings;
     settings.kv_cache_dir = config.kv_cache_dir;
+    settings.reuse_ssd_cache = config.reuse_ssd_cache;
     settings.store_completed_blocks = config.write_policy == CacheOffloadWritePolicy::WRITE_THROUGH;
 
     const auto ssd_bytes = static_cast<std::uint64_t>(std::llround(config.ssd_cache_capacity_gb * (1ull << 30)));

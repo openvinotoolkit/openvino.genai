@@ -23,6 +23,12 @@ struct OffloadSettings {
     std::uint64_t capacity_bytes = 0;
     std::uint64_t linear_attention_capacity_bytes = 0;
 
+    /// The blocks are those of an identified model, so the in-tree store keeps them in kv_cache_dir for later runs.
+    /// Otherwise its directory is private to the run and deleted at its end.
+    bool persistent = false;
+
+    bool reuse_ssd_cache = true;
+
     /// Blocks queued for the writer thread per tier before further blocks are skipped. A block that is skipped breaks the
     /// prefix chain behind it, so the queue has to hold the blocks of a long prefill that the writer has not reached yet.
     static constexpr std::size_t DEFAULT_BUFFER_SLOTS = 512;
@@ -33,9 +39,10 @@ struct OffloadSettings {
     /// What was resolved, for the log; the user's own values are printed by CacheOffloadConfig::to_string().
     std::string to_string() const {
         std::ostringstream oss;
-        oss << "kv_cache_dir=" << kv_cache_dir
+        oss << "persistent=" << (persistent ? "true" : "false") << " kv_cache_dir=" << kv_cache_dir
             << " kv_capacity_bytes=" << capacity_bytes << " la_capacity_bytes=" << linear_attention_capacity_bytes
-            << " write_policy=" << (store_completed_blocks ? "WRITE_THROUGH" : "ON_EVICT");
+            << " write_policy=" << (store_completed_blocks ? "WRITE_THROUGH" : "ON_EVICT")
+            << " reuse_ssd_cache=" << (reuse_ssd_cache ? "true" : "false");
         return oss.str();
     }
 };

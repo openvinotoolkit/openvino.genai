@@ -6,13 +6,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
+
+#include "content_hash.hpp"
 
 namespace ov::genai {
 
-/// Identity of one block for a store: the hash of the prefix it completes, as the prefix cache computes it.
+/**
+ * @brief Identity of one block for a store: the prefix-cache hash plus, when known, the 128-bit digest behind it.
+ *
+ * A store that keeps blocks beyond this process keys them by the digest, which is wide and reproducible, and takes no
+ * block without one. The size_t hash is only the identity inside this process, for example of a block whose digest is
+ * unknown because it was hashed by a hash provider.
+ */
 struct PrefixKey {
     size_t hash = 0;
+    std::optional<ContentHash> digest;
 };
 
 /**
@@ -49,9 +59,10 @@ public:
                                           std::vector<std::vector<uint8_t>>& data) const noexcept = 0;
 
     /**
-     * @brief Stores several blocks in one call, replacing any existing entry for the same key.
+     * @brief Persists several blocks in one call, replacing any existing entry for the same key.
      * @param data One buffer per entry of @p keys.
-     * @return Per block whether it was stored. False means an I/O error; never a full store.
+     * @return Per block whether it was stored. False means an I/O error or a rejected block (a persistent store takes
+     * no block without a digest); never a full store.
      */
     virtual std::vector<bool> write_blocks(const std::vector<PrefixKey>& keys,
                                            const std::vector<const std::vector<uint8_t>*>& data) noexcept = 0;
@@ -60,12 +71,19 @@ public:
     /// when missing.
     virtual void invalidate(const PrefixKey& key) noexcept = 0;
 
-    /// @return Byte size of one block, as stored by this store.
+    /// @return Byte size of one block, as persisted by this store.
     virtual size_t block_bytes() const = 0;
 
     /// @return How many blocks this store aims to hold. A hint for diagnostics and for sizing tables; the store may hold
     /// more or fewer.
     virtual size_t capacity_blocks_hint() const = 0;
+
+    /// Whether blocks stay in the store after this pipeline, so that they are keyed by the 128-bit digest.
+    virtual bool is_persistent() const = 0;
+
+    /// Makes everything written so far durable. A synchronous write does not imply persistence for a buffering
+    /// backend, so callers that report data as saved must flush first. A failure is logged by the store.
+    virtual void flush() noexcept {}
 };
 
 /**

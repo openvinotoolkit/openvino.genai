@@ -41,6 +41,10 @@ struct CacheOffloadConfig {
     /// Existing, writable directory of the SSD tier. There is no fallback to the system temporary directory.
     std::string kv_cache_dir;
 
+    /// Whether the cache an earlier run left in `kv_cache_dir` for the same model is loaded (true) or purged when
+    /// the store is opened (false).
+    bool reuse_ssd_cache = true;
+
     /// Largest accepted capacity in GiB, so that the byte count still fits a signed 64-bit integer.
     static constexpr double MAX_CAPACITY_GB = 4294967296.0;
 
@@ -54,7 +58,7 @@ struct CacheOffloadConfig {
 
     bool operator==(const CacheOffloadConfig& other) const {
         return write_policy == other.write_policy && ssd_cache_capacity_gb == other.ssd_cache_capacity_gb &&
-               kv_cache_dir == other.kv_cache_dir;
+               kv_cache_dir == other.kv_cache_dir && reuse_ssd_cache == other.reuse_ssd_cache;
     }
 
     std::string to_string() const {
@@ -64,6 +68,7 @@ struct CacheOffloadConfig {
             << (write_policy == CacheOffloadWritePolicy::ON_EVICT ? "ON_EVICT" : "WRITE_THROUGH") << "\n";
         oss << "    ssd_cache_capacity_gb: " << ssd_cache_capacity_gb << "\n";
         oss << "    kv_cache_dir: " << kv_cache_dir << "\n";
+        oss << "    reuse_ssd_cache: " << std::boolalpha << reuse_ssd_cache << "\n";
         oss << "  }";
         return oss.str();
     }

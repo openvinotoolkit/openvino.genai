@@ -46,7 +46,11 @@ Setting `cache_offload` enables offload. The size of the store is set with `ssd_
 
 ## What Is Reused, and When
 
-The default store is a set of files in a private directory under `kv_cache_dir`. The directory belongs to one pipeline and is deleted when the pipeline is destroyed, so blocks are reused within one run: when a block has been evicted from device memory and the same prefix comes back. A block that was never evicted is not in the store, unless `write_policy=CacheOffloadWritePolicy.WRITE_THROUGH` stores every block right after the forward pass that completed it instead of only when it is about to be overwritten.
+The default store is a set of files under `kv_cache_dir`, one directory per model, device and cache layout. Blocks of one run are reused when a block has been evicted from device memory and the same prefix comes back. They are also found by the next process that opens the same model on the same device with the same `kv_cache_dir`, unless `reuse_ssd_cache=False` purges them at start. A block that was never evicted is not in the store when the process ends, unless `write_policy=CacheOffloadWritePolicy.WRITE_THROUGH` stores every block right after the forward pass that completed it instead of only when it is about to be overwritten.
+
+Blocks are stored under a name derived from the model, the device and the cache layout, so a store written for another model or device is not reused. The model is told apart by a digest of its graph and weights; for a model read from a directory the weights digest is remembered under `<kv_cache_dir>/ov_kvcache_v1/.identity`, so a later start checks a few pages of the weight file instead of hashing all of it. Besides the digest, the identity covers the runtime versions, the inference precision and the device generation. A model the digest cannot cover is not reused by a later run.
+
+For a vision-language model the blocks of image and audio embeddings are keyed by every value of their embeddings, so two different images never share a block.
 
 ```python
 scheduler_config.cache_offload = ov_genai.CacheOffloadConfig(
@@ -59,7 +63,7 @@ scheduler_config.cache_offload = ov_genai.CacheOffloadConfig(
 ## Behavior Changes
 
 * A model with linear attention layers is offloaded as a hybrid model without any further setting: the linear-attention state is stored beside the KV blocks under one shared budget (see below).
-* Offload is configured with the flat fields of `CacheOffloadConfig` (`ssd_cache_capacity_gb`, `kv_cache_dir`, `write_policy`); there is no per-tier setting.
+* Offload is configured with the flat fields of `CacheOffloadConfig` (`ssd_cache_capacity_gb`, `kv_cache_dir`, `write_policy`, `reuse_ssd_cache`); there is no per-tier setting.
 
 ## Hybrid Models
 

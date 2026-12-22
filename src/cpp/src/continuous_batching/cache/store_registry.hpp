@@ -25,16 +25,18 @@ std::unique_ptr<IKVCacheStore> open_kv_cache_store(const KVCacheDiskLayout& layo
 
 /// One cache group of a pipeline whose store is opened together with the others.
 struct StoreGroupSpec {
-    std::string name;  ///< "kv" / "la"
+    std::string name;      ///< "kv" / "la"
+    std::string identity;  ///< model, device and cache layout of the group; the namespace of a store of all groups is made of it
     KVCacheDiskLayout layout;
     uint64_t capacity_bytes = 0;
 };
 
 /**
- * @brief Opens the stores of all cache groups of a pipeline together.
+ * @brief Opens the stores of all cache groups of a pipeline together, in the directory of @p shared_namespace.
  */
 std::unique_ptr<IGroupedKVCacheStore> open_grouped_kv_cache_store(const std::vector<StoreGroupSpec>& groups,
                                                                   const OffloadSettings& config,
-                                                                  const std::string& device);
+                                                                  const std::string& device,
+                                                                  const std::string& shared_namespace);
 
 }  // namespace ov::genai

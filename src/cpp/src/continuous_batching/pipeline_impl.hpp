@@ -12,6 +12,10 @@
 
 namespace ov::genai {
 
+/// Set by ContinuousBatchingPipeline on the properties of a model it read from a model directory itself. A model a
+/// caller handed in may differ from the files next to it, so only a model read here is identified by those files.
+inline constexpr const char* MODEL_READ_FROM_DIRECTORY_PROPERTY = "GENAI_MODEL_READ_FROM_DIRECTORY";
+
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config);
 
