@@ -12,13 +12,25 @@ _VOCAB = {"zero": 0, "Yes": 9454, "No": 2753}
 class _WordTokenizer:
     """Maps each whitespace-separated word to a fixed id; encode() returns a (1, N) tensor like HF tokenizers."""
 
-    def encode(self, text, return_tensors=None):
+    def encode(self, text, add_special_tokens=True, return_tensors=None):
         return torch.tensor([[_VOCAB[w] for w in text.split()]], dtype=torch.long)
 
 
-def _divergency(gold, prediction):
+class _BosWordTokenizer(_WordTokenizer):
+    """Like _WordTokenizer, but prepends a BOS token when add_special_tokens=True, as Llama-style tokenizers do."""
+
+    BOS = 1
+
+    def encode(self, text, add_special_tokens=True, return_tensors=None):
+        ids = super().encode(text, return_tensors=return_tensors)
+        if add_special_tokens:
+            ids = torch.cat([torch.tensor([[self.BOS]], dtype=torch.long), ids], dim=1)
+        return ids
+
+
+def _divergency(gold, prediction, tokenizer=None):
     return evaluate_divergency(
-        _WordTokenizer(), pd.DataFrame({"answers": [gold]}), pd.DataFrame({"answers": [prediction]})
+        tokenizer or _WordTokenizer(), pd.DataFrame({"answers": [gold]}), pd.DataFrame({"answers": [prediction]})
     )
 
 
@@ -82,3 +94,19 @@ def test_fdt_norm_empty_reference_does_not_warn():
     assert gold_metric["FDT norm"] == pytest.approx(0.0)
     # An empty pair does not change a real full match: sum(FDT) / sum(reference length) = 1/1.
     assert mixed_metric["FDT norm"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "gold, prediction, expected_fdt, expected_sdt, expected_sdt_norm",
+    [
+        ("Yes No", "", 0, 2, 1),  # empty prediction is fully wrong, not a perfect match on BOS
+        ("Yes No", "No Yes", 0, 1, 0.5),  # first token differs, so FDT is 0
+        ("Yes No", "Yes No", 2, 0, 0),
+    ],
+)
+def test_divergency_ignores_special_tokens(gold, prediction, expected_fdt, expected_sdt, expected_sdt_norm):
+    _, per_question = _divergency(gold, prediction, tokenizer=_BosWordTokenizer())
+    assert list(per_question["FDT"]) == [expected_fdt]
+    assert list(per_question["SDT"]) == [expected_sdt]
+    assert list(per_question["SDT norm"]) == [expected_sdt_norm]
+

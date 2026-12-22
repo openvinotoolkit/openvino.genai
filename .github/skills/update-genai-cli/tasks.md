@@ -55,6 +55,24 @@ The pipeline accepts only the class names listed in its constructor: check `*_pi
 InpaintingPipeline only. No GenAI pipeline accepts `SanaPipeline`, `SanaSprintPipeline`, LTX2 `image-to-video` or
 `video-to-video`.
 
+Every submodel directory has `openvino_model.xml` and its diffusers `config.json`. Image generation loaders are in
+`src/cpp/src/image_generation/models/`:
+
+| Submodel | IR contract |
+| -------- | ----------- |
+| `text_encoder*` (CLIP, T5, Qwen, Gemma) | `input_ids`, `attention_mask` if present -> outputs by index; `Qwen3TextEncoder` reads `last_hidden_state` |
+| `unet` | `sample`, `timestep`, `encoder_hidden_states`, SDXL `text_embeds` and `time_ids`, LCM `timestep_cond` -> output 0 |
+| `transformer` (SD3) | `hidden_states`, `timestep`, `encoder_hidden_states`, `pooled_projections` -> output 0 |
+| `transformer` (Flux, Flux.2) | `hidden_states`, `timestep`, `encoder_hidden_states`, `img_ids`, `txt_ids`, `guidance` if `guidance_embeds`, Flux `pooled_projections` -> output 0 |
+| `transformer` (Qwen-Image) | `hidden_states`, `timestep`, `encoder_hidden_states`, `encoder_hidden_states_mask`, `guidance` if `guidance_embeds` -> output 0 |
+| `transformer` (Qwen-Image 2.1) | `hidden_states`, `timestep` and the inputs of `set_hidden_states()`, optional stateful prefix cache -> output 0 |
+| `transformer` (Z-Image) | `hidden_states`, `timestep`, `encoder_hidden_states`, `encoder_attention_mask`, `txt_ids`, `img_ids` -> output 0 |
+| `vae_decoder`, `vae_encoder` | one input -> one output, by position; Qwen-Image VAEs are 5D with one frame |
+
+Keep batch, height and width dynamic: the pipeline `reshape()` sets them by input name. `vae_decoder/config.json`
+gives `scaling_factor`, `shift_factor`, `latent_channels` and `block_out_channels`. `vae_encoder` is optional for
+Text2ImagePipeline only. Model-checker covers `text-to-image` and `image-to-image`; compare inpainting with diffusers.
+
 ## Checks the model-checker script does not run
 
 `TASK_MAPPING` in `check_model.py` has only `text-generation-with-past`, `image-text-to-text`, `text-to-image`,
