@@ -18,7 +18,7 @@ Prefix caching requires the PagedAttention backend, see [Continuous Batching](./
 ## How Prefixes Are Reused
 With PagedAttention, the KV cache is stored in fixed-size blocks. Each full block gets a hash computed from its own content and the hash of the block before it, so two blocks have the same hash only if the whole prefix up to and including that block is the same. When a new request arrives, the pipeline looks up the hashes of its prompt blocks, restores the longest matching prefix from the cache, and starts prefill after it.
 
-Because a block hash depends on everything before it, reuse always starts from the first token of the prompt. A prompt that shares text with an earlier prompt only in the middle or at the end does not benefit.
+Because a block hash depends on everything before it, reuse always starts from the first token of the prompt. A prompt that shares text with an earlier prompt only in the middle or at the end does not benefit. When two prompts diverge, reuse stops at the last full block they share, so a common prefix shorter than one block (for example, 32 tokens on CPU) is not reused.
 
 :::info
 For `VLMPipeline`, block hashes are computed from the input embeddings rather than only from token IDs, so images and videos are part of the prefix. Matching text alone is not enough: a cached prefix is reused only if both the text and the visual inputs in it are identical. Changing an image invalidates the cache from the position where that image appears onwards.
@@ -26,6 +26,8 @@ For `VLMPipeline`, block hashes are computed from the input embeddings rather th
 
 ## Enable or Disable Prefix Caching
 When no `SchedulerConfig` is passed, `LLMPipeline` and `VLMPipeline` on CPU and GPU use the PagedAttention backend where supported, with a latency-oriented scheduler configuration that has prefix caching enabled. `ContinuousBatchingPipeline` always takes a `SchedulerConfig`, and a newly created `SchedulerConfig` has prefix caching disabled.
+
+Prefix caching is not supported for VLMs with bidirectional image attention, such as Gemma 3. For these models it is disabled by default, and `VLMPipeline` fails to initialize if `enable_prefix_caching` is set to `True`.
 
 Passing your own `SchedulerConfig` replaces the default configuration entirely, so set `enable_prefix_caching` explicitly whenever you pass one:
 
@@ -41,7 +43,12 @@ Passing your own `SchedulerConfig` replaces the default configuration entirely, 
 
         pipe = ov_genai.LLMPipeline(models_path, "CPU", scheduler_config=scheduler_config)
 
-        system_prompt = "You are a helpful assistant. Answer briefly.\n"
+        system_prompt = (
+            "You are a support assistant for OpenVINO users. "
+            "Answer in plain English and use at most three sentences. "
+            "If you are not sure about the answer, say so instead of guessing, "
+            "and point the user to the documentation.\n"
+        )
         for question in ["What is OpenVINO?", "What is a KV cache?"]:
             # The second call reuses the KV cache of the shared system prompt
             result = pipe.generate([system_prompt + question], max_new_tokens=50)
@@ -60,7 +67,11 @@ Passing your own `SchedulerConfig` replaces the default configuration entirely, 
 
         ov::genai::LLMPipeline pipe(models_path, "CPU", ov::genai::scheduler_config(scheduler_config));
 
-        std::string system_prompt = "You are a helpful assistant. Answer briefly.\n";
+        std::string system_prompt =
+            "You are a support assistant for OpenVINO users. "
+            "Answer in plain English and use at most three sentences. "
+            "If you are not sure about the answer, say so instead of guessing, "
+            "and point the user to the documentation.\n";
         for (const std::string question : {"What is OpenVINO?", "What is a KV cache?"}) {
             // The second call reuses the KV cache of the shared system prompt
             auto result = pipe.generate(std::vector<std::string>{system_prompt + question}, ov::genai::max_new_tokens(50));
