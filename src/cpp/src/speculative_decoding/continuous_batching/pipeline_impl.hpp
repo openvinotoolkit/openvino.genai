@@ -123,22 +123,19 @@ public:
     }
 
     size_t restore_awaiting_prefix(uint64_t request_id, size_t ceiling) {
-        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-        for (const auto& group : m_awaiting_requests) {
-            if (group->get_request_id() != request_id) {
-                continue;
-            }
-            for (const auto& sequence : group->get_sequences()) {
-                m_scheduler->free_sequence(sequence->get_id());
-            }
-            group->update_processed_tokens_num(0);
-            if (m_scheduler->get_config().enable_prefix_caching) {
-                m_scheduler->restore_cached_blocks(group, ceiling);
-            }
-            group->set_num_prefix_cache_hit_tokens(group->get_num_processed_tokens());
-            return group->get_num_processed_tokens();
+        // The restore may ask a slow store and takes the execution lock, which step() holds while it waits for the
+        // awaiting-requests lock, so it runs without that lock.
+        const SequenceGroup::Ptr group = find_awaiting_request(request_id);
+        OPENVINO_ASSERT(group != nullptr, "Prefix restore requires an awaiting request: ", request_id);
+        for (const auto& sequence : group->get_sequences()) {
+            m_scheduler->free_sequence(sequence->get_id());
         }
-        OPENVINO_THROW("Prefix restore requires an awaiting request: ", request_id);
+        group->update_processed_tokens_num(0);
+        if (m_scheduler->get_config().enable_prefix_caching) {
+            m_scheduler->restore_cached_blocks(group, ceiling);
+        }
+        group->set_num_prefix_cache_hit_tokens(group->get_num_processed_tokens());
+        return group->get_num_processed_tokens();
     }
 
     UpdateRequestResult init_request_by_candidate(uint64_t request_id, const GeneratedSequences& candidates);
@@ -320,21 +317,17 @@ public:
     size_t restore_draft_prefix_with_identity(uint64_t request_id,
                                               size_t ceiling,
                                               const std::function<size_t(size_t, size_t)>& hash_provider) {
-        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-        for (const auto& group : m_awaiting_requests) {
-            if (group->get_request_id() != request_id) {
-                continue;
-            }
-            for (const auto& sequence : group->get_sequences()) {
-                sequence->set_prefix_cache_policy(group->get_prompt_len(), hash_provider);
-            }
-            if (m_scheduler->get_config().enable_prefix_caching) {
-                m_scheduler->restore_cached_blocks(group, ceiling);
-            }
-            group->set_num_prefix_cache_hit_tokens(group->get_num_processed_tokens());
-            return group->get_num_processed_tokens();
+        // Without the awaiting-requests lock, as in restore_awaiting_prefix().
+        const SequenceGroup::Ptr group = find_awaiting_request(request_id);
+        OPENVINO_ASSERT(group != nullptr, "Eagle3 draft prefix restore requires an awaiting request: ", request_id);
+        for (const auto& sequence : group->get_sequences()) {
+            sequence->set_prefix_cache_policy(group->get_prompt_len(), hash_provider);
         }
-        OPENVINO_THROW("Eagle3 draft prefix restore requires an awaiting request: ", request_id);
+        if (m_scheduler->get_config().enable_prefix_caching) {
+            m_scheduler->restore_cached_blocks(group, ceiling);
+        }
+        group->set_num_prefix_cache_hit_tokens(group->get_num_processed_tokens());
+        return group->get_num_processed_tokens();
     }
 
 protected:

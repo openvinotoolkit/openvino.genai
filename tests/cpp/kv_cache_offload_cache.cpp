@@ -1300,6 +1300,108 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheHoldsTheDevicePhaseGuardOnlyWhileIt
     execution_mutex.unlock();
 }
 
+TEST(TestKVCacheOffloadCache, PrefixWarmUpWaitsForTheExecutionMutexBeforeItAllocatesCache) {
+    ov::Core core;
+    ov::InferRequest request = core.compile_model(get_dummy_model(core, NUM_DECODER_LAYERS)).create_infer_request();
+    SchedulerConfig config;
+    config.num_kv_blocks = 4;
+    config.enable_prefix_caching = true;
+    config.cache_offload = CacheOffloadConfig{};
+    config.cache_offload->ssd_cache_capacity_gb = 1.0 / 1024;
+    config.cache_offload->kv_cache_dir = std::filesystem::temp_directory_path().string();
+    auto orchestrator = CacheOrchestrator::create(request, config, [](const std::string&, size_t) {
+        return std::numeric_limits<size_t>::max();
+    });
+    std::recursive_mutex execution_mutex;
+    orchestrator->set_execution_mutex(&execution_mutex);
+    const auto num_allocated = [&] {
+        return orchestrator->get_cache_manager(CacheType::KV_CACHE).get_num_allocated_blocks();
+    };
+    ASSERT_EQ(num_allocated(), 0u);
+
+    std::vector<int64_t> tokens(40);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<int64_t>(i);
+    }
+    auto group = make_group(tokens, /*request_id=*/34);
+
+    // A step of the pipeline holds this mutex for as long as it runs.
+    execution_mutex.lock();
+    auto restoring = std::async(std::launch::async, [&] { orchestrator->restore_cached_blocks(group); });
+    EXPECT_EQ(restoring.wait_for(std::chrono::milliseconds(300)), std::future_status::timeout);
+    EXPECT_EQ(num_allocated(), 0u);
+
+    execution_mutex.unlock();
+    ASSERT_EQ(restoring.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    restoring.get();
+    EXPECT_GT(num_allocated(), 0u);
+}
+
+TEST(TestKVCacheOffloadCache, ARestoreThatNoStoreTakesIsReportedOnceByTheHost) {
+    ov::Core core;
+    ov::InferRequest request = core.compile_model(get_dummy_model(core, NUM_DECODER_LAYERS)).create_infer_request();
+    SchedulerConfig config;
+    config.num_kv_blocks = 4;
+    config.enable_prefix_caching = true;
+    config.cache_offload = CacheOffloadConfig{};
+    config.cache_offload->ssd_cache_capacity_gb = 1.0 / 1024;
+    config.cache_offload->kv_cache_dir = std::filesystem::temp_directory_path().string();
+    auto orchestrator = CacheOrchestrator::create(request, config, [](const std::string&, size_t) {
+        return std::numeric_limits<size_t>::max();
+    });
+
+    std::vector<int64_t> tokens(40);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<int64_t>(i);
+    }
+    auto group = make_group(tokens, /*request_id=*/36);
+
+    Logger::get_instance().set_log_level(ov::log::Level::INFO);
+    testing::internal::CaptureStdout();
+    orchestrator->restore_cached_blocks(group);
+    const std::string output = testing::internal::GetCapturedStdout();
+    Logger::get_instance().set_log_level(get_cur_log_level());
+
+    // The file store takes no report, and nothing is stored yet, so the host reports a restore that found nothing.
+    const std::string expected = "KV cache prefix restore: request=36 prompt=40 device_hit=0 store_hit=0 reused=0";
+    const size_t first = output.find(expected);
+    ASSERT_NE(first, std::string::npos) << output;
+    EXPECT_EQ(output.find(expected, first + 1), std::string::npos) << "one report per restore";
+}
+
+TEST(TestKVCacheOffloadCache, DynamicCacheSizingOfARestoreWaitsForTheExecutionMutex) {
+    ov::Core core;
+    ov::InferRequest request = core.compile_model(get_dummy_model(core, NUM_DECODER_LAYERS)).create_infer_request();
+    SchedulerConfig config;
+    config.enable_prefix_caching = true;
+    config.cache_offload = CacheOffloadConfig{};
+    config.cache_offload->ssd_cache_capacity_gb = 1.0 / 1024;
+    config.cache_offload->kv_cache_dir = std::filesystem::temp_directory_path().string();
+    auto orchestrator = CacheOrchestrator::create(request, config, [](const std::string&, size_t) {
+        return std::numeric_limits<size_t>::max();
+    });
+    ContinuousBatchingScheduler scheduler(orchestrator, config);
+    std::recursive_mutex execution_mutex;
+    orchestrator->set_execution_mutex(&execution_mutex);
+    ASSERT_FALSE(orchestrator->has_token_capacity());
+
+    std::vector<int64_t> tokens(40);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<int64_t>(i);
+    }
+    auto group = make_group(tokens, /*request_id=*/35);
+
+    execution_mutex.lock();
+    auto restoring = std::async(std::launch::async, [&] { scheduler.restore_cached_blocks(group); });
+    EXPECT_EQ(restoring.wait_for(std::chrono::milliseconds(300)), std::future_status::timeout);
+    EXPECT_FALSE(orchestrator->has_token_capacity()) << "the cache is not sized while a step holds the execution mutex";
+
+    execution_mutex.unlock();
+    ASSERT_EQ(restoring.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    restoring.get();
+    EXPECT_TRUE(orchestrator->has_token_capacity());
+}
+
 TEST(TestKVCacheOffloadCache, WarmPrefixCacheProbesTheWholeChainOnceBeforeReading) {
     constexpr size_t block_size = 4;
     constexpr size_t num_blocks = 3;
