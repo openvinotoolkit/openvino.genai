@@ -43,7 +43,8 @@ pipeline and IR contract of a task. Build tiny models with the
    [tasks.md](tasks.md)) and no approved pending change adds one, as #5182 does for `voice-activity-detection`.
 4. Take the IR contract from the pipeline's C++ loader, or from an optimum-intel export of a similar model: file names,
    input and output names, shapes, states, and the config files next to the IRs.
-5. Pin `TRANSFORMERS_VERSION` to a version the export was run and verified with, never to a placeholder. Set it to `None` when the export does not use transformers.
+5. Pin `TRANSFORMERS_VERSION` to a version the export was run and verified with, never to a placeholder. Set it to
+   `None` when the export does not use transformers.
 
 `get_native_exporter` returns `None` for any `--library` other than `transformers`, so such exports always go to
 optimum-intel. Additional dependencies and checkpoint formats may need the following handling:
@@ -140,7 +141,8 @@ genai-cli tests are in `tests/python_tests/genai_cli/`. A registered exporter mu
 | `test_fsmn_vad.py` | VAD export and compression; FSMN validation and reference tests |
 | `utils.py` | Checkpoint registry and task-based test selections |
 
-The shared helpers assume text output (`generates_text`, tokenizer, chat template): generalize them for other tasks.
+For tasks that do not generate text, reuse the shared checkpoint and export helpers where applicable.
+Keep task-specific inference and reference checks in dedicated tests, as in `test_fsmn_vad.py`.
 
 Other tests:
 

@@ -75,7 +75,7 @@ def profiled_export(request, tmp_path_factory) -> tuple[str, str, Path, str]:
     return model_type, task, output, log
 
 
-def test_every_native_exporter_has_expected_transformations():
+def test_every_pipeline_architecture_has_expected_transformations():
     assert set(EXPECTED_TRANSFORMATIONS) == set(PIPELINE_ARCHITECTURES)
 
 

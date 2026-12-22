@@ -30,7 +30,7 @@ _PAGED_ATTENTION_INPUTS = (
 )
 
 
-def test_every_native_exporter_has_cb_compatible_submodels():
+def test_every_pipeline_architecture_has_cb_compatible_submodels():
     assert set(CB_COMPATIBLE_SUBMODELS) == set(PIPELINE_ARCHITECTURES)
 
 

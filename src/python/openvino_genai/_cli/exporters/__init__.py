@@ -40,6 +40,6 @@ def get_native_exporter(model_type: str | None, library: str | None) -> type[Nat
 def recognize_native_exporter(
     find_file: Callable[[str], Path | None], library: str | None
 ) -> type[NativeExporter] | None:
-    """The native exporter that recognizes a checkpoint without config.json, see NativeExporter.recognizes."""
+    """Return the first native exporter that recognizes a checkpoint without ``config.json``, or None."""
     exporters = _exporters_for_library(library).values()
     return next((exporter for exporter in exporters if exporter.recognizes(find_file)), None)

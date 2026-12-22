@@ -10,6 +10,7 @@ consume optimum-intel exports.
 
 import gc
 import logging
+import math
 import re
 import shutil
 from collections.abc import Mapping, Sequence
@@ -352,6 +353,21 @@ def convert_tokenizer(model_dir: Path, output: Path, chat_template: str | None =
         ov_tokenizer.set_rt_info(chat_template, "chat_template")
     ov.save_model(ov_tokenizer, output / OV_TOKENIZER_NAME)
     ov.save_model(ov_detokenizer, output / OV_DETOKENIZER_NAME)
+
+
+def is_integer_value(value: object) -> bool:
+    """Return whether ``value`` is an integer other than a boolean."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_finite_number(value: object) -> bool:
+    """Return whether ``value`` is a non-boolean int or float convertible to a finite float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def config_mismatches(name: str, actual: object, expected: Mapping[str, object]) -> list[str]:

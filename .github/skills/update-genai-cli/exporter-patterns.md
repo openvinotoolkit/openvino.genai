@@ -34,10 +34,11 @@ names, not a similar one.
   GatherMatmul on CPU. `unsqueeze(0).expand(E, -1, -1)` and `[experts, in, out]` weights gave the same numbers without
   fusing. Check that `ConvertTiledMoeBlockToGatherMatmuls` and `RoPEFusion` fired by looking at the compiled model.
 
-## Explicit caches
+## Streaming encoder caches
 
-- Follow the consumer's state contract. Exporters such as FSMN-VAD keep caches as explicit inputs and outputs and set
-  `STATEFUL = False`; do not apply `make_stateful` to them.
+- When the runtime expects per-recording state, call `apply_make_stateful_transformation`
+  with the cache input-output pairs before `save_submodel`, as in FSMN-VAD.
+  The decoder-specific `make_stateful` helper adds `beam_idx`.
 
 ## Stateful models
 

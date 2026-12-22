@@ -571,8 +571,9 @@ def test_uv_provides_packages_in_process(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setattr(uv_env, "install_to_target", partial(_install_provided_package, installs))
     monkeypatch.setattr(sys, "path", list(sys.path))
+    # Record the original entry so teardown also removes a module imported for the first time here.
     monkeypatch.setitem(sys.modules, "genai_cli_provided", None)
-    monkeypatch.delitem(sys.modules, "genai_cli_provided", raising=False)
+    monkeypatch.delitem(sys.modules, "genai_cli_provided")
     _install_provided_package([], [], tmp_path / "site-packages", version="0.9")
     sys.path.insert(0, str(tmp_path / "site-packages"))
 

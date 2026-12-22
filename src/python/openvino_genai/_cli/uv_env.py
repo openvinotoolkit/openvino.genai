@@ -3,16 +3,16 @@
 
 """Provide export dependencies with ``uv`` without changing packages installed in the active environment.
 
-Every model is exported with the transformers version it is known to work with. Instead of
-installing that version into the user's environment, genai-cli re-executes itself under::
+An exporter that requires a particular transformers version is run with that version. Instead of installing it into
+the user's environment, genai-cli re-executes itself under::
 
     uv run --active --no-project --with transformers==<X> python -m openvino_genai._cli ...
 
 uv layers the requested packages in a cached ephemeral environment on top of the active environment,
 so the user's virtual environment is never modified.
 
-Packages an exporter imports at an exact version can instead be provided in-process by ``provide_packages``:
-they are installed without their dependencies into the genai-cli cache and put first on ``sys.path``.
+Exporters can also explicitly call ``provide_packages`` for packages they need at an exact version: it installs them
+without their dependencies into the genai-cli cache and makes them importable in the current process.
 """
 
 import hashlib
@@ -159,9 +159,11 @@ def _is_loaded_from(module: ModuleType | None, directory: Path) -> bool:
 def provide_packages(requirements: list[str]) -> None:
     """Makes exact requirements (``name==version``) importable in the current process.
 
-    Requirements the environment does not satisfy are installed without their dependencies into a cached directory that
-    is put first on ``sys.path``, so it takes precedence over another installed version. Raises RuntimeError when such a
-    package is already imported from another location, since one process cannot use two versions of it.
+    Unsatisfied requirements are installed without their dependencies into a cache directory put first on ``sys.path``,
+    so it takes precedence over other installed versions. Raises RuntimeError if one of their packages is already
+    imported from elsewhere, since its modules could then mix with the provisioned ones. The check covers top-level
+    regular packages and ``.py`` modules with all their submodules, but not top-level namespace packages or compiled
+    extension modules.
     """
     missing = [requirement for requirement in requirements if not is_satisfied(requirement)]
     if not missing:

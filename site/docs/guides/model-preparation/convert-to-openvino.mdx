@@ -90,16 +90,19 @@ and works in two modes:
     ```bash
     genai-cli export -m funasr/fsmn-vad fsmn-vad-ov
     ```
-    The output directory contains the FSMN-VAD encoder `openvino_model.xml`, the checkpoint's `am.mvn`, `config.yaml`
-    and `configuration.json` (when present), and a `config.json` with the model type. The application prepares the
-    input features, passes the encoder caches from one call to the next and converts the frame probabilities into
-    speech segments.
+    The output directory contains the FSMN-VAD encoder (`openvino_model.xml` and `openvino_model.bin`),
+    the checkpoint's `am.mvn` and a `config.json`. The encoder maintains its layer caches as model state.
+    Reuse the same infer request for consecutive chunks of a recording. Before processing another recording,
+    call `reset_state()` or create a new infer request. The application prepares the input features and
+    converts the frame probabilities into speech segments.
 
-    genai-cli rejects a checkpoint whose `model_conf` changes one of the
-    [validated settings](https://github.com/openvinotoolkit/openvino.genai/blob/master/src/python/openvino_genai/_cli/exporters/fsmn_vad/export.py)
-    of `funasr/fsmn-vad`; other `model_conf` fields are kept in `config.yaml` without validation. The encoder does not
-    use `max_end_silence_time`, `max_single_segment_time` and `speech_noise_thres`: set them in the application's
-    segmenter.
+    The encoder architecture is read from the checkpoint's `encoder_conf`; encoders with a right context
+    (`rorder` above 0) are rejected because their output depends on how the input is split. `config.json` holds the
+    `frontend_conf` the encoder expects and the segmentation settings of the checkpoint's `config.yaml`, resolved like
+    FunASR 1.4.16: top-level values override `model_conf`, which overrides the FunASR defaults. genai-cli rejects
+    [unsupported settings](https://github.com/openvinotoolkit/openvino.genai/blob/master/src/python/openvino_genai/_cli/exporters/fsmn_vad/export.py),
+    such as another `detect_mode`; `model_conf` fields that do not affect FunASR's multiple-utterance detection are
+    ignored.
 
     A model without a native exporter is exported the same way, through `optimum-intel`:
     ```bash
@@ -130,11 +133,12 @@ and works in two modes:
   `optimum-intel @ git+https://github.com/huggingface/optimum-intel.git`.
 - **FSMN-VAD.** The export uses FunASR 1.4.16. If it is not installed, `funasr==1.4.16` is downloaded (without
   dependencies) to `~/.cache/openvino_genai/genai-cli` on first use and reused afterwards; `torch` and `numpy` are
-  taken from the active environment, and another installed FunASR version is not used.
-- **Native exporters** support FP32, FP16 and data-free weight compression (`int8`, `int4`, `mxfp4`, `nf4`, `cb4`,
-  with `--ratio`, `--group-size`, `--sym`, `--awq` and the other data-free options). Data-aware compression
-  (`--dataset`), full quantization (`--quant-mode`) and `--model-kwargs` are rejected for them, and stateful native
-  exporters such as Molmo2 also reject `--disable-stateful`.
+  taken from the active environment, and another installed FunASR version is not used. With NNCF 3.5.0, `mxfp4`
+  compression fails for the FSMN-VAD encoder and `nf4` needs `--group-size -1`.
+- **Native exporters** accept FP32, FP16 and data-free weight compression (`int8`, `int4`, `mxfp4`, `nf4`, `cb4`,
+  with `--ratio`, `--group-size`, `--sym`, `--awq` and the other data-free options); whether NNCF can apply a format
+  depends on the model's weights. Data-aware compression
+  (`--dataset`), full quantization (`--quant-mode`), `--disable-stateful` and `--model-kwargs` are rejected for them.
 
 :::
 
