@@ -205,7 +205,7 @@ class WanPipeline : public VideoPipeline {
     static void check_inputs(const VideoGenerationConfig& config) {
         OPENVINO_ASSERT(config.max_sequence_length > 0, "'max_sequence_length' must be positive");
         OPENVINO_ASSERT(config.num_inference_steps > 0, "'num_inference_steps' must be positive");
-        OPENVINO_ASSERT(config.guidance_rescale.value_or(0.0f) <= 0.0f,
+        OPENVINO_ASSERT(config.guidance_rescale.value_or(0.0f) == 0.0f,
                         "'guidance_rescale' is not supported by Wan pipelines");
         OPENVINO_ASSERT(!config.taylorseer_config.has_value(), "TaylorSeer is not supported by Wan pipelines");
         OPENVINO_ASSERT(!config.adapters.has_value() || config.adapters->get_adapters().empty(),

@@ -1884,6 +1884,7 @@ class TestWanPipeline:
         ("field", "value"),
         [
             ("guidance_rescale", 0.7),
+            ("guidance_rescale", -0.5),
             ("audio_guidance_scale", 5.0),
             ("stg_scale", 1.0),
             ("modality_scale", 3.0),
