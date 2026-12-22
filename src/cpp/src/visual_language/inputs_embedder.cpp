@@ -110,8 +110,8 @@ InputsEmbedder::IInputsEmbedder::IInputsEmbedder(
         const std::string& device,
         const ov::AnyMap device_config) :
     m_vlm_config{vlm_config},
-    m_vision_encoder(VisionEncoder::create(model_dir, m_vlm_config.model_type, device, *extract_adapters_from_properties(device_config))),
-    m_embedding(EmbeddingsModel::create(model_dir, m_vlm_config.scale_emb, device, *extract_adapters_from_properties(device_config))),
+    m_vision_encoder(VisionEncoder::create(model_dir, m_vlm_config.model_type, device, device_config)),
+    m_embedding(EmbeddingsModel::create(model_dir, m_vlm_config.scale_emb, device, device_config)),
     m_tokenizer{tokenizer},
     m_pruning_processor(std::make_shared<VisionTokenPruningProcessor>(device)) { }
 
@@ -128,22 +128,38 @@ InputsEmbedder::IInputsEmbedder::IInputsEmbedder(
         config_dir_path,
         m_vlm_config.model_type,
         device,
-        *extract_adapters_from_properties(device_config)
+        device_config
     )),
     m_embedding(EmbeddingsModel::create(
         utils::get_model_weights_pair(models_map, "text_embeddings").first,
         utils::get_model_weights_pair(models_map, "text_embeddings").second,
         m_vlm_config.scale_emb,
         device,
-        *extract_adapters_from_properties(device_config)
+        device_config
     )),
     m_tokenizer(tokenizer),
     m_pruning_processor(std::make_shared<VisionTokenPruningProcessor>(device)) { }
 
 void InputsEmbedder::IInputsEmbedder::set_adapters(const std::optional<AdapterConfig>& adapters) {
-    OPENVINO_ASSERT(!adapters || !InputsEmbedderQwen2VL::has_visual_lora(*adapters),
-                    "Visual LoRA adapters are not supported by this model's inputs embedder. "
-                    "Only language-model LoRA adapters are supported.");
+    if (!adapters) {
+        return;
+    }
+    std::vector<std::string> modules;
+    for (const std::string& module : get_unsupported_lora_modules()) {
+        // transformers>=4.52 nests the submodules of VLMs under "model."
+        modules.push_back("base_model.model." + module);
+        modules.push_back("base_model.model.model." + module);
+    }
+    const auto tensor = find_lora_tensor_in_modules(*adapters, modules);
+    OPENVINO_ASSERT(!tensor,
+                    "LoRA tensor '", tensor.value_or(""), "' targets a model part that this model doesn't apply LoRA to. ",
+                    "Remove the tensors of this part from the adapter.");
+}
+
+std::vector<std::string> InputsEmbedder::IInputsEmbedder::get_unsupported_lora_modules() const {
+    return {"visual", "vision_tower", "vision_model", "vision_backbone", "vision_embed_tokens",
+            "multi_modal_projector", "mm_projector", "projector", "mlp1", "vpm", "resampler", "sam_model",
+            "embed_tokens_extend", "embed_vision", "embed_audio", "audio_tower"};
 }
 
 ov::Tensor InputsEmbedder::IInputsEmbedder::apply_chat_template_tokenize(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics) {
@@ -364,8 +380,11 @@ InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
 InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
                                const Tokenizer& tokenizer,
                                const std::string& device,
-                               const ov::AnyMap device_config) {
-    validate_no_nested_adapters(device_config);
+                               const ov::AnyMap properties) {
+    validate_no_nested_adapters(properties);
+    std::optional<AdapterConfig> adapters;
+    const auto filtered_properties = extract_adapters_from_properties(properties, &adapters);
+    const ov::AnyMap& device_config = *filtered_properties;
     auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(model_dir, "config.json");
 
     if (vlm_config.model_type == VLMModelType::MINICPM) {
@@ -392,17 +411,17 @@ InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
     } else if (vlm_config.model_type == VLMModelType::PHI4MM) {
         m_impl = std::make_shared<InputsEmbedderPhi4MM>(vlm_config, model_dir, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::QWEN2_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen2VL>(vlm_config, model_dir, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen2VL>(vlm_config, model_dir, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN2_5_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, model_dir, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, model_dir, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, model_dir, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, model_dir, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN4_EXP) {
-        m_impl = std::make_shared<InputsEmbedderQwen4_Exp>(vlm_config, model_dir, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen4_Exp>(vlm_config, model_dir, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_5 || vlm_config.model_type == VLMModelType::QWEN3_5_MOE) {
-        m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, model_dir, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, model_dir, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_OMNI) {
-        m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, model_dir, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, model_dir, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_ASR) {
         m_impl = std::make_shared<InputsEmbedderQwen3ASR>(vlm_config, model_dir, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::GEMMA3) {
@@ -429,8 +448,6 @@ InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
         OPENVINO_THROW("Unsupported model type in VLM InputsEmbedder class. Please, create feature request on new model support");
     }
 
-    std::optional<AdapterConfig> adapters;
-    update_adapters_from_properties(device_config, adapters);
     m_impl->set_adapters(adapters);
 }
 
@@ -438,8 +455,11 @@ InputsEmbedder::InputsEmbedder(const ModelsMap& models_map,
                                const Tokenizer& tokenizer,
                                const std::filesystem::path& config_dir_path,
                                const std::string& device,
-                               const ov::AnyMap device_config) {
-    validate_no_nested_adapters(device_config);
+                               const ov::AnyMap properties) {
+    validate_no_nested_adapters(properties);
+    std::optional<AdapterConfig> adapters;
+    const auto filtered_properties = extract_adapters_from_properties(properties, &adapters);
+    const ov::AnyMap& device_config = *filtered_properties;
     auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(config_dir_path, "config.json");
 
     if (vlm_config.model_type == VLMModelType::MINICPM) {
@@ -466,17 +486,17 @@ InputsEmbedder::InputsEmbedder(const ModelsMap& models_map,
     } else if (vlm_config.model_type == VLMModelType::PHI4MM) {
         m_impl = std::make_shared<InputsEmbedderPhi4MM>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::QWEN2_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen2VL>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen2VL>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN2_5_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN4_EXP) {
-        m_impl = std::make_shared<InputsEmbedderQwen4_Exp>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen4_Exp>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_5 || vlm_config.model_type == VLMModelType::QWEN3_5_MOE) {
-        m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_OMNI) {
-        m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_ASR) {
         m_impl = std::make_shared<InputsEmbedderQwen3ASR>(vlm_config, models_map, tokenizer, config_dir_path, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::GEMMA3) {
@@ -503,8 +523,6 @@ InputsEmbedder::InputsEmbedder(const ModelsMap& models_map,
         OPENVINO_THROW("Unsupported model type in VLM InputsEmbedder class. Please, create feature request on new model support");
     }
 
-    std::optional<AdapterConfig> adapters;
-    update_adapters_from_properties(device_config, adapters);
     m_impl->set_adapters(adapters);
 }
 

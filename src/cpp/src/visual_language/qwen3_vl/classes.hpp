@@ -25,14 +25,16 @@ public:
                           const std::filesystem::path& model_dir,
                           const Tokenizer& tokenizer,
                           const std::string& device,
-                          const ov::AnyMap device_config);
+                          const ov::AnyMap device_config,
+                          const std::optional<AdapterConfig>& adapters);
 
     InputsEmbedderQwen3VL(const VLMConfig& vlm_config,
                           const ModelsMap& models_map,
                           const Tokenizer& tokenizer,
                           const std::filesystem::path& config_dir_path,
                           const std::string& device,
-                          const ov::AnyMap device_config);
+                          const ov::AnyMap device_config,
+                          const std::optional<AdapterConfig>& adapters);
 
     ov::Tensor get_inputs_embeds(
         const std::string& prompt,

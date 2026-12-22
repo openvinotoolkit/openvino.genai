@@ -1241,21 +1241,29 @@ std::string detect_lora_prefix(const AdapterConfig& adapters) {
     return "transformer";
 }
 
-bool has_lora_tensors_with_prefix(const AdapterConfig& adapters, const std::string& prefix) {
+std::optional<std::string> find_lora_tensor_in_modules(const AdapterConfig& adapters,
+                                                       const std::vector<std::string>& modules) {
     const std::string configured_prefix = adapters.get_tensor_name_prefix().value_or("");
-    const auto matches = [&](const auto& tensor) {
-        return tensor.first.find(configured_prefix) == 0 && tensor.first.find(prefix) == 0;
+    const auto matches = [&](const std::string& name) {
+        return name.find(configured_prefix) == 0 &&
+               std::any_of(modules.begin(), modules.end(), [&](const std::string& module) {
+                   return name.find(module) == 0 && (name.size() == module.size() || name[module.size()] == '.');
+               });
     };
     for (const auto& adapter : adapters.get_adapters()) {
         OPENVINO_ASSERT(adapter, "Expected a non-empty LoRA adapter");
-        const auto& tensors = adapter.m_pimpl->get_tensors();
-        const auto& constants = adapter.m_pimpl->get_constant_tensors();
-        if (std::any_of(tensors.begin(), tensors.end(), matches) ||
-            std::any_of(constants.begin(), constants.end(), matches)) {
-            return true;
+        for (const auto& tensor : adapter.m_pimpl->get_tensors()) {
+            if (matches(tensor.first)) {
+                return tensor.first;
+            }
+        }
+        for (const auto& constant : adapter.m_pimpl->get_constant_tensors()) {
+            if (matches(constant.first)) {
+                return constant.first;
+            }
         }
     }
-    return false;
+    return std::nullopt;
 }
 
 Adapter flux_adapter_normalization(const Adapter& adapter) {

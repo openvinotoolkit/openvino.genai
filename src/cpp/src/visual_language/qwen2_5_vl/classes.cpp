@@ -96,8 +96,9 @@ InputsEmbedderQwen2_5_VL::InputsEmbedderQwen2_5_VL(
     const std::filesystem::path& model_dir,
     const Tokenizer& tokenizer,
     const std::string& device,
-    const ov::AnyMap device_config) :
-    InputsEmbedderQwen2VL(vlm_config, model_dir, tokenizer, device, device_config) {}
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters) :
+    InputsEmbedderQwen2VL(vlm_config, model_dir, tokenizer, device, device_config, adapters) {}
 
 InputsEmbedderQwen2_5_VL::InputsEmbedderQwen2_5_VL(
     const VLMConfig& vlm_config,
@@ -105,8 +106,9 @@ InputsEmbedderQwen2_5_VL::InputsEmbedderQwen2_5_VL(
     const Tokenizer& tokenizer, 
     const std::filesystem::path& config_dir_path,
     const std::string& device,
-    const ov::AnyMap device_config) :
-    InputsEmbedderQwen2VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {}
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters) :
+    InputsEmbedderQwen2VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters) {}
 
 std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen2_5_VL::run_video_image_embeddings_merger(
     const std::vector<EncodedImage>& images, 

@@ -3,7 +3,6 @@
 
 #include "visual_language/qwen4_exp/classes.hpp"
 #include "logger.hpp"
-#include "lora/helper.hpp"
 
 #include <algorithm>
 #include <numeric>
@@ -41,8 +40,9 @@ InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(
     const std::filesystem::path& model_dir,
     const Tokenizer& tokenizer,
     const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3_5(vlm_config, model_dir, tokenizer, device, device_config) {
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters
+) : InputsEmbedderQwen3_5(vlm_config, model_dir, tokenizer, device, device_config, adapters) {
     set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
     const std::filesystem::path ngram_embeddings_model_path = model_dir / "openvino_ngram_embeddings_model.xml";
 
@@ -65,8 +65,9 @@ InputsEmbedderQwen4_Exp::InputsEmbedderQwen4_Exp(
     const Tokenizer& tokenizer,
     const std::filesystem::path& config_dir_path,
     const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3_5(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters
+) : InputsEmbedderQwen3_5(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters) {
     set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
     auto ngram_embeddings_it = models_map.find("ngram_embeddings");
 
@@ -107,7 +108,7 @@ void InputsEmbedderQwen4_Exp::init_ngram_embeddings_model(
     auto compiled_model = utils::singleton_core().compile_model(
         model,
         model_supported_device,
-        utils::get_model_properties(*extract_adapters_from_properties(device_config), "ngram_embeddings", model_supported_device)
+        utils::get_model_properties(device_config, "ngram_embeddings", model_supported_device)
     );
 
     ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM ngram embeddings model");

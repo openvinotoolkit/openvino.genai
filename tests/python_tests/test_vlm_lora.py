@@ -31,6 +31,7 @@ from test_vlm_pipeline import (
 VISION_LORA_MODEL_ID = "optimum-intel-internal-testing/tiny-random-qwen3.5"
 # An architecture whose inputs embedder does not support visual LoRA.
 UNSUPPORTED_VISION_LORA_MODEL_ID = "optimum-intel-internal-testing/tiny-random-mistral3"
+UNSUPPORTED_LORA_MODULE = "targets a model part that this model doesn't apply LoRA to"
 
 pytestmark = pytest.mark.vlm
 
@@ -194,7 +195,7 @@ def _create_unsupported_visual_lora_pipeline(
         properties["adapters"] = AdapterConfig()
 
     if unsupported_visual_lora:
-        with pytest.raises(RuntimeError, match="Visual LoRA adapters are not supported"):
+        with pytest.raises(RuntimeError, match=UNSUPPORTED_LORA_MODULE):
             VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, **properties)
     else:
         VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, **properties)
@@ -205,7 +206,9 @@ def _create_unsupported_visual_lora_pipeline(
     "target_modules, unsupported_visual_lora",
     [
         pytest.param(["model.visual.blocks.0.attn.q_proj"], True, id="qwen-vision"),
-        pytest.param(["vision_tower.vision_model.encoder.layers.0.self_attn.q_proj"], False, id="other-vision"),
+        pytest.param(["vision_tower.vision_model.encoder.layers.0.self_attn.q_proj"], True, id="other-vision"),
+        pytest.param(["model.vision_tower.transformer.layers.0.attention.q_proj"], True, id="own-vision"),
+        pytest.param(["model.multi_modal_projector.linear_1"], True, id="projector"),
         pytest.param(["model.layers.0.self_attn.q_proj", "model.visual.blocks.0.attn.q_proj"], True, id="mixed"),
         pytest.param(["model.layers.0.self_attn.q_proj"], False, id="lm-only"),
         pytest.param(["model.layers.0.mlp1"], False, id="lm-mlp1"),
@@ -243,16 +246,57 @@ def test_vlm_unsupported_visual_lora_constructor_backends(
 def test_vlm_unsupported_visual_lora_generate(backend, unsupported_vision_lora_model, vision_lora) -> None:
     _, adapter = vision_lora
     pipe = VLMPipeline(unsupported_vision_lora_model, "CPU", ATTENTION_BACKEND=backend)
-    with pytest.raises(RuntimeError, match="Visual LoRA adapters are not supported"):
+    with pytest.raises(RuntimeError, match=UNSUPPORTED_LORA_MODULE):
         pipe.generate(PROMPTS[0], max_new_tokens=1, adapters=AdapterConfig(adapter))
 
 
 @pytest.mark.parametrize("backend", ATTENTION_BACKEND)
-def test_vlm_visual_lora_requires_constructor_config(backend, vision_lora) -> None:
+@pytest.mark.parametrize("module", ["model.visual.patch_embed.proj", "model.visual.pos_embed"])
+def test_vlm_visual_lora_outside_merger_rejected(backend, module, vision_lora, tmp_path) -> None:
+    from safetensors.numpy import save_file
+
     models_path, adapter = vision_lora
-    pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend)
+    adapter_path = tmp_path / "outside_merger.safetensors"
+    save_file(
+        {
+            f"base_model.model.{module}.lora_A.weight": np.ones((2, 32), dtype=np.float32),
+            f"base_model.model.{module}.lora_B.weight": np.ones((32, 2), dtype=np.float32),
+        },
+        str(adapter_path),
+    )
+    adapters = AdapterConfig(Adapter(str(adapter_path)))
+    with pytest.raises(RuntimeError, match=UNSUPPORTED_LORA_MODULE):
+        VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=adapters)
+
+    pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=AdapterConfig(adapter))
+    with pytest.raises(RuntimeError, match=UNSUPPORTED_LORA_MODULE):
+        pipe.generate(PROMPTS[0], max_new_tokens=1, adapters=adapters)
+
+
+@pytest.mark.parametrize("backend", ATTENTION_BACKEND)
+@pytest.mark.parametrize("constructor_adapter", ["none", "language-only"])
+def test_vlm_visual_lora_requires_constructor_config(backend, constructor_adapter, vision_lora, tmp_path) -> None:
+    from safetensors.numpy import save_file
+
+    models_path, adapter = vision_lora
+    properties = {}
+    if constructor_adapter == "language-only":
+        # Rank 2 LoRA for the 32 -> 64 up projection of tiny-random-qwen3.5.
+        key = "base_model.model.model.language_model.layers.0.mlp.up_proj"
+        adapter_path = tmp_path / "language.safetensors"
+        save_file(
+            {
+                f"{key}.lora_A.weight": np.ones((2, 32), dtype=np.float32),
+                f"{key}.lora_B.weight": np.ones((64, 2), dtype=np.float32),
+            },
+            str(adapter_path),
+        )
+        properties["adapters"] = AdapterConfig(Adapter(str(adapter_path)), 1.0, AdapterConfig.Mode.MODE_DYNAMIC)
+    pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, **properties)
     with pytest.raises(RuntimeError, match="Visual LoRA was not enabled when this pipeline was created"):
-        pipe.generate(PROMPTS[0], max_new_tokens=1, adapters=AdapterConfig(adapter))
+        pipe.generate(
+            PROMPTS[0], max_new_tokens=1, adapters=AdapterConfig(adapter, 1.0, AdapterConfig.Mode.MODE_DYNAMIC)
+        )
 
 
 @pytest.mark.parametrize("backend", ATTENTION_BACKEND)

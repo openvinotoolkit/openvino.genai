@@ -45,8 +45,10 @@ std::optional<AdapterConfig> derived_adapters(const AdapterConfig& adapters, con
 // but are applied by another AdapterController of the same pipeline.
 void set_foreign_tensor_name_prefix(AdapterConfig& config, const std::optional<std::string>& prefix);
 
-// Returns true if any LoRA or replacement-constant tensor name matches both the configured and requested prefixes.
-bool has_lora_tensors_with_prefix(const AdapterConfig& adapters, const std::string& prefix);
+// Returns the first LoRA or replacement-constant tensor name that matches the configured prefix and belongs to one of
+// `modules`: equals the module path or is nested under it.
+std::optional<std::string> find_lora_tensor_in_modules(const AdapterConfig& adapters,
+                                                       const std::vector<std::string>& modules);
 
 }
 }

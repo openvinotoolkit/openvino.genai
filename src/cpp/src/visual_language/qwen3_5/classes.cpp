@@ -11,8 +11,9 @@ InputsEmbedderQwen3_5::InputsEmbedderQwen3_5(
     const std::filesystem::path& model_dir,
     const Tokenizer& tokenizer,
     const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3VL(vlm_config, model_dir, tokenizer, device, device_config) {
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters
+) : InputsEmbedderQwen3VL(vlm_config, model_dir, tokenizer, device, device_config, adapters) {
     patch_chat_template();
 }
 
@@ -22,8 +23,9 @@ InputsEmbedderQwen3_5::InputsEmbedderQwen3_5(
     const Tokenizer& tokenizer,
     const std::filesystem::path& config_dir_path,
     const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters
+) : InputsEmbedderQwen3VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters) {
     patch_chat_template();
 }
 

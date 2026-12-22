@@ -9,7 +9,6 @@
 
 #include "utils.hpp"
 #include "logger.hpp"
-#include "lora/helper.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -357,17 +356,17 @@ InputsEmbedderQwen3VL::InputsEmbedderQwen3VL(
     const std::filesystem::path& model_dir,
     const Tokenizer& tokenizer,
     const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen2VL(vlm_config, model_dir, tokenizer, device, device_config),
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters
+) : InputsEmbedderQwen2VL(vlm_config, model_dir, tokenizer, device, device_config, adapters),
     m_use_patched_pos_model(!is_cpp_pos_embeds_fallback_requested()) {
     auto pos_model = utils::singleton_core().read_model(
         model_dir / "openvino_vision_embeddings_pos_model.xml");
     if (m_use_patched_pos_model) {
         pos_model = patch_weighted_sum_into_pos_model(pos_model);
     }
-    auto filtered_properties = extract_adapters_from_properties(device_config);
     auto pos_compiled = utils::singleton_core().compile_model(
-        pos_model, device, utils::get_model_properties(*filtered_properties, "vision_embeddings_pos", device));
+        pos_model, device, utils::get_model_properties(device_config, "vision_embeddings_pos", device));
     m_ireq_queue_vision_embeddings_pos = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         pos_compiled.get_property(ov::optimal_number_of_infer_requests),
         [&pos_compiled]() -> ov::InferRequest {
@@ -381,8 +380,9 @@ InputsEmbedderQwen3VL::InputsEmbedderQwen3VL(
     const Tokenizer& tokenizer,
     const std::filesystem::path& config_dir_path,
     const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen2VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config),
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters
+) : InputsEmbedderQwen2VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config, adapters),
     m_use_patched_pos_model(!is_cpp_pos_embeds_fallback_requested()) {
     const auto& [pos_model_str, pos_weights] =
         utils::get_model_weights_pair(models_map, "vision_embeddings_pos");
@@ -390,9 +390,8 @@ InputsEmbedderQwen3VL::InputsEmbedderQwen3VL(
     if (m_use_patched_pos_model) {
         pos_model = patch_weighted_sum_into_pos_model(pos_model);
     }
-    auto filtered_properties = extract_adapters_from_properties(device_config);
     auto pos_compiled = utils::singleton_core().compile_model(
-        pos_model, device, utils::get_model_properties(*filtered_properties, "vision_embeddings_pos", device));
+        pos_model, device, utils::get_model_properties(device_config, "vision_embeddings_pos", device));
     m_ireq_queue_vision_embeddings_pos = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         pos_compiled.get_property(ov::optimal_number_of_infer_requests),
         [&pos_compiled]() -> ov::InferRequest {

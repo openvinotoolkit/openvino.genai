@@ -24,7 +24,8 @@ public:
         const std::filesystem::path& model_dir,
         const Tokenizer& tokenizer,
         const std::string& device,
-        const ov::AnyMap device_config);
+        const ov::AnyMap device_config,
+        const std::optional<AdapterConfig>& adapters);
 
     InputsEmbedderQwen3_5(
         const VLMConfig& vlm_config,
@@ -32,7 +33,8 @@ public:
         const Tokenizer& tokenizer,
         const std::filesystem::path& config_dir_path,
         const std::string& device,
-        const ov::AnyMap device_config);
+        const ov::AnyMap device_config,
+        const std::optional<AdapterConfig>& adapters);
 
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override;
 

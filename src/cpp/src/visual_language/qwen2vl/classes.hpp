@@ -66,7 +66,8 @@ public:
         const std::filesystem::path& model_dir,
         const Tokenizer& tokenizer,
         const std::string& device,
-        const ov::AnyMap device_config);
+        const ov::AnyMap device_config,
+        const std::optional<AdapterConfig>& adapters);
 
     InputsEmbedderQwen2VL(
         const VLMConfig& vlm_config,
@@ -74,7 +75,8 @@ public:
         const Tokenizer& tokenizer, 
         const std::filesystem::path& config_dir_path,
         const std::string& device,
-        const ov::AnyMap device_config);
+        const ov::AnyMap device_config,
+        const std::optional<AdapterConfig>& adapters);
 
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) override;
     ov::Tensor get_inputs_embeds(const std::string& prompt,
@@ -118,8 +120,8 @@ public:
         const std::vector<EncodedImage>& images,
         const std::vector<EncodedVideo>& videos) const override;
 
-    static bool has_visual_lora(const AdapterConfig& adapters);
     void set_adapters(const std::optional<AdapterConfig>& adapters) override;
+    std::vector<std::string> get_unsupported_lora_modules() const override;
     std::optional<std::string> get_lora_tensor_prefix() const override;
 
 protected:
@@ -150,7 +152,7 @@ protected:
 
     void init_vision_lora(const std::shared_ptr<ov::Model>& merger,
                           const std::string& device,
-                          const ov::AnyMap& properties);
+                          std::optional<AdapterConfig> adapters);
 
     // Uploads the LoRA state into a merger infer request taken from the pool. Does nothing in the static modes,
     // where the adapter weights are already baked into the compiled model.

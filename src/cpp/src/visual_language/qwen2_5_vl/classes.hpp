@@ -25,7 +25,8 @@ public:
         const std::filesystem::path& model_dir,
         const Tokenizer& tokenizer,
         const std::string& device,
-        const ov::AnyMap device_config);
+        const ov::AnyMap device_config,
+        const std::optional<AdapterConfig>& adapters);
 
     InputsEmbedderQwen2_5_VL(
         const VLMConfig& vlm_config,
@@ -33,7 +34,8 @@ public:
         const Tokenizer& tokenizer, 
         const std::filesystem::path& config_dir_path,
         const std::string& device,
-        const ov::AnyMap device_config);
+        const ov::AnyMap device_config,
+        const std::optional<AdapterConfig>& adapters);
 
 protected:
     std::pair<ov::Tensor, ov::Tensor> run_video_image_embeddings_merger(

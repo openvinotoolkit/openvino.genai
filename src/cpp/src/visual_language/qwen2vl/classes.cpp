@@ -38,6 +38,10 @@ AdapterConfig to_vision_config(AdapterConfig config) {
     return config;
 }
 
+bool has_visual_lora(const AdapterConfig& adapters) {
+    return find_lora_tensor_in_modules(adapters, {"base_model.model.model.visual"}).has_value();
+}
+
 std::shared_ptr<ov::Node> create_f32_nchw_input(std::shared_ptr<ov::Node> input) {
     auto raw_images_f32 = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
     auto img_trans = std::make_shared<ov::op::v1::Transpose>(
@@ -946,17 +950,17 @@ InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(
     const std::filesystem::path& model_dir,
     const Tokenizer& tokenizer,
     const std::string& device,
-    const ov::AnyMap device_config) :
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters) :
     IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
     auto merger_path = model_dir / "openvino_vision_embeddings_merger_model.xml";
     if (std::filesystem::exists(merger_path)) {
         auto model = utils::singleton_core().read_model(merger_path);
         utils::request_vl_sdpa_transformations(model);
-        init_vision_lora(model, device, device_config);
+        init_vision_lora(model, device, adapters);
 
-        auto filtered_properties = extract_adapters_from_properties(device_config);
         auto compiled_model = utils::singleton_core().compile_model(
-            model, device, utils::get_model_properties(*filtered_properties, "vision_embeddings_merger", device));
+            model, device, utils::get_model_properties(device_config, "vision_embeddings_merger", device));
 
         m_with_cu_seqlens_input = utils::check_vl_sdpa_transformations(compiled_model);
         ov::genai::utils::print_compiled_model_properties(compiled_model,
@@ -981,18 +985,18 @@ InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(
     const Tokenizer& tokenizer, 
     const std::filesystem::path& config_dir_path,
     const std::string& device,
-    const ov::AnyMap device_config) :
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters) :
     IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
     if (models_map.count("vision_embeddings_merger")) {
         auto model = utils::singleton_core().read_model(
             utils::get_model_weights_pair(models_map, "vision_embeddings_merger").first,
             utils::get_model_weights_pair(models_map, "vision_embeddings_merger").second);
         utils::request_vl_sdpa_transformations(model);
-        init_vision_lora(model, device, device_config);
+        init_vision_lora(model, device, adapters);
 
-        auto filtered_properties = extract_adapters_from_properties(device_config);
         auto compiled_model = utils::singleton_core().compile_model(
-            model, device, utils::get_model_properties(*filtered_properties, "vision_embeddings_merger", device));
+            model, device, utils::get_model_properties(device_config, "vision_embeddings_merger", device));
 
         m_with_cu_seqlens_input = utils::check_vl_sdpa_transformations(compiled_model);
         ov::genai::utils::print_compiled_model_properties(compiled_model,
@@ -1309,16 +1313,21 @@ std::string InputsEmbedderQwen2VL::get_last_pruned_prompt(const std::string& ori
     return pruned_prompt;
 }
 
-bool InputsEmbedderQwen2VL::has_visual_lora(const AdapterConfig& adapters) {
-    return has_lora_tensors_with_prefix(adapters, LORA_VISION_TENSOR_PREFIX);
+std::vector<std::string> InputsEmbedderQwen2VL::get_unsupported_lora_modules() const {
+    auto modules = IInputsEmbedder::get_unsupported_lora_modules();
+    if (!m_ireq_queue_vision_embeddings_merger) {
+        return modules;
+    }
+    // Only the merger takes LoRA; patch and position embeddings are separate sub-models.
+    std::erase(modules, "visual");
+    modules.insert(modules.end(), {"visual.patch_embed", "visual.pos_embed"});
+    return modules;
 }
 
 void InputsEmbedderQwen2VL::init_vision_lora(const std::shared_ptr<ov::Model>& merger,
                                           const std::string& device,
-                                          const ov::AnyMap& properties) {
-    std::optional<AdapterConfig> adapters;
-    update_adapters_from_properties(properties, adapters);
-    if (!adapters || !*adapters) {
+                                          std::optional<AdapterConfig> adapters) {
+    if (!adapters || !has_visual_lora(*adapters)) {
         return;
     }
     adapters->set_tensor_name_prefix("base_model.model.");
@@ -1332,6 +1341,7 @@ std::optional<std::string> InputsEmbedderQwen2VL::get_lora_tensor_prefix() const
 }
 
 void InputsEmbedderQwen2VL::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    IInputsEmbedder::set_adapters(adapters);
     OPENVINO_ASSERT(m_vision_adapter_controller || !adapters || !has_visual_lora(*adapters),
                     "Visual LoRA was not enabled when this pipeline was created. "
                     "Pass visual LoRA adapters to the pipeline constructor before using them in generate().");

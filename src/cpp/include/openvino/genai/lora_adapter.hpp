@@ -35,7 +35,8 @@ class OPENVINO_GENAI_EXPORTS Adapter {
     friend Adapter flux_adapter_normalization(const Adapter& adapter);
     friend Adapter diffusers_adapter_normalization(const Adapter& adapter);
     friend std::string detect_lora_prefix(const AdapterConfig& adapters);
-    friend bool has_lora_tensors_with_prefix(const AdapterConfig& adapters, const std::string& prefix);
+    friend std::optional<std::string> find_lora_tensor_in_modules(const AdapterConfig& adapters,
+                                                                  const std::vector<std::string>& modules);
 
     Adapter(const std::shared_ptr<AdapterImpl>& pimpl);
 public:
