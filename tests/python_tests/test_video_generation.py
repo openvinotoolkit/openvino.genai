@@ -944,7 +944,9 @@ class TestVideoGenerationPipelines:
         with pytest.raises(RuntimeError, match="not supported for LTX2"):
             pipe.decode(ov.Tensor(np.zeros([1, 1, 1], dtype=np.float32)), generation_config=config)
 
-    @pytest.mark.parametrize("video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID], indirect=True)
+    @pytest.mark.parametrize(
+        "video_generation_model", [LTX_VIDEO_MODEL_ID, LTX2_MODEL_ID, WAN2_2_TI2V_MODEL_ID], indirect=True
+    )
     def test_decode_metrics_initialized(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
         latents = []
