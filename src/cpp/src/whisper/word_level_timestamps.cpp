@@ -429,8 +429,7 @@ std::vector<ov::genai::WhisperWordTiming> match_words_to_alignment_path(
     const std::vector<std::vector<int64_t>>& word_tokens,
     const std::vector<std::pair<size_t, size_t>>& alignment_path,
     const float chunk_time_offset) {
-    // The alignment path is empty when the last window has fewer than two mel frames,
-    // so return no word timings instead of reading from an empty vector.
+    // A window with fewer than two active mel frames has no alignment path.
     if (alignment_path.empty()) {
         return {};
     }
