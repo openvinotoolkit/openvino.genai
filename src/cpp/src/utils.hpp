@@ -222,13 +222,10 @@ bool is_offloaded_embeddings_role(const std::string& model_role);
 
 /// @brief Resolve target device and compile properties for an embedding lookup sub-model
 ///        (a role accepted by is_offloaded_embeddings_role(), e.g. "text_embeddings").
-///        When @p default_device is a GPU device (`GPU` or `GPU.<N>`), returns `"AUTO"` with
-///        `ov::device::priorities("CPU")` and `ov::intel_auto::enable_startup_fallback(false)`
-///        (matching the NPU sub-model pattern), so the embedding table stays memory-mapped (`mmap`)
-///        in OS file cache instead of being copied into GPU memory.
-///        Can be overridden via `MODEL_PROPERTIES[role]["device"]`
-///        or `MODEL_PROPERTIES[role]["MULTI_DEVICE_PRIORITIES"]`.
-///        Other devices (`CPU`, `AUTO`, `AUTO:GPU`, `MULTI:...`, `NPU`) are kept as is.
+///        When @p default_device is a GPU device, returns `"CPU"`, so the embedding table
+///        stays memory-mapped (`mmap`) in OS file cache instead of being copied into GPU memory.
+///        Other default devices are returned unchanged.
+///        Can be overridden via `MODEL_PROPERTIES[role]["device"]`, which accepts a CPU or GPU device only.
 /// @param properties The main properties map. Not modified.
 /// @param model_role Sub-model role. Must be accepted by is_offloaded_embeddings_role().
 /// @param default_device Pipeline device used for the sub-model when no override applies.
@@ -236,6 +233,11 @@ bool is_offloaded_embeddings_role(const std::string& model_role);
 std::pair<std::string, ov::AnyMap> get_offloaded_embeddings_device_and_properties(const ov::AnyMap& properties,
                                                                                   const std::string& model_role,
                                                                                   const std::string& default_device);
+
+/// @brief Drop global properties that @p device does not support. Properties consumed by ov::Core
+///        (e.g. CACHE_DIR), `MODEL_PROPERTIES` and `DEVICE_PROPERTIES` are kept unchanged.
+///        Used when a sub-model runs on a device other than the pipeline device.
+ov::AnyMap filter_device_supported_properties(ov::Core& core, const std::string& device, const ov::AnyMap& properties);
 
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);
 

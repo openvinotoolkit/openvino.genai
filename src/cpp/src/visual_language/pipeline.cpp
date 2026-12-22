@@ -152,7 +152,7 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     size_t m_max_prompt_len = std::numeric_limits<size_t>::max();
     bool m_is_npu = false;
     // True if the text embeddings remote tensor can be passed to the language model without a host copy.
-    // False when the text embeddings model runs on another device (e.g. AUTO(CPU) on a GPU pipeline).
+    // False when the text embeddings model runs on another device (e.g. CPU on a GPU pipeline).
     bool m_embedding_remote_context_compatible = false;
     bool m_has_position_ids = true;
 

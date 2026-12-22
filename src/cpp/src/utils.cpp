@@ -11,8 +11,8 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <set>
 
-#include "openvino/runtime/auto/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
@@ -506,8 +506,7 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
     }
     const bool consume_device_key = is_offloaded_embeddings_role(model_role);
     for (const auto& property : role_it->second.as<ov::AnyMap>()) {
-        // The device of an offloaded embeddings role is resolved by get_offloaded_embeddings_device_and_properties()
-        // and is not a plugin property.
+        // Consumed by get_offloaded_embeddings_device_and_properties(); not a plugin property.
         if (consume_device_key && (property.first == "device" || property.first == "DEVICE")) {
             continue;
         }
@@ -542,35 +541,49 @@ std::pair<std::string, ov::AnyMap> get_offloaded_embeddings_device_and_propertie
         }
     }
 
+    // Accepts GPU, GPU.<N> and the multi-tile form GPU.<N>.<M>.
+    const auto is_gpu_device = [](const std::string& device) {
+        static const std::regex gpu_device_pattern(R"(GPU(\.\d+){0,2})");
+        return std::regex_match(device, gpu_device_pattern);
+    };
     std::string resolved_device = default_device;
-    bool substituted_gpu_to_auto = false;
-    const bool is_direct_gpu_target = default_device == "GPU" || default_device.rfind("GPU.", 0) == 0;
     if (explicit_role_device.has_value()) {
+        OPENVINO_ASSERT(*explicit_role_device == "CPU" || is_gpu_device(*explicit_role_device),
+                        "MODEL_PROPERTIES['",
+                        model_role,
+                        "']['device'] must be CPU, GPU, GPU.<N> or GPU.<N>.<M>, got '",
+                        *explicit_role_device,
+                        "'");
         resolved_device = *explicit_role_device;
-    } else if (is_direct_gpu_target) {
-        // 2. Run the embedding lookup on AUTO with CPU priority, so the table stays memory-mapped (mmap)
-        // in OS file cache rather than being copied into GPU memory.
-        resolved_device = "AUTO";
-        substituted_gpu_to_auto = true;
+    } else if (is_gpu_device(default_device)) {
+        // 2. A GPU pipeline runs the lookup on CPU so the table stays memory-mapped instead of being copied to GPU.
+        resolved_device = "CPU";
     }
 
     ov::AnyMap resolved_props = get_model_properties(properties, model_role, resolved_device);
-    if (substituted_gpu_to_auto) {
-        // insert() keeps user-provided values, e.g. MODEL_PROPERTIES[role]["MULTI_DEVICE_PRIORITIES"].
-        resolved_props.insert(ov::device::priorities("CPU"));
-        resolved_props.insert(ov::intel_auto::enable_startup_fallback(false));
-        // 3. DEVICE_PROPERTIES[AUTO] is already flattened above; forward the rest to AUTO child devices.
-        auto dp_it = properties.find(ov::device::properties.name());
-        if (dp_it != properties.end() && dp_it->second.is<ov::AnyMap>()) {
-            ov::AnyMap child_device_props = dp_it->second.as<ov::AnyMap>();
-            child_device_props.erase("AUTO");
-            if (!child_device_props.empty()) {
-                resolved_props.try_emplace(ov::device::properties.name(), std::move(child_device_props));
-            }
+    return {std::move(resolved_device), std::move(resolved_props)};
+}
+
+ov::AnyMap filter_device_supported_properties(ov::Core& core, const std::string& device, const ov::AnyMap& properties) {
+    // Core-level properties are consumed by ov::Core and are not listed in the plugin's supported properties.
+    static const std::set<std::string> core_properties = {ov::cache_dir.name(),
+                                                          ov::cache_mode.name(),
+                                                          ov::cache_encryption_callbacks.name(),
+                                                          ov::enable_mmap.name(),
+                                                          ov::force_tbb_terminate.name()};
+    std::set<std::string> supported(core_properties);
+    for (const auto& name : core.get_property(device, ov::supported_properties)) {
+        supported.insert(name);
+    }
+    // Meta keys are resolved later by get_model_properties() and sub-model constructors.
+    supported.insert({PER_MODEL_PROPERTIES, FORWARDED_ADAPTERS_PROPERTY, ov::device::properties.name()});
+    ov::AnyMap result;
+    for (const auto& property : properties) {
+        if (supported.count(property.first)) {
+            result.insert(property);
         }
     }
-
-    return {std::move(resolved_device), std::move(resolved_props)};
+    return result;
 }
 
 std::pair<ov::AnyMap, bool> extract_gguf_properties(const ov::AnyMap& external_properties) {

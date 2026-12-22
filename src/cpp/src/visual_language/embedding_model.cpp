@@ -45,10 +45,16 @@ EmbeddingsModel::EmbeddingsModel(const VLMModelSource& source,
                                  const std::string& device,
                                  const ov::AnyMap& properties) {
     ov::Core core = utils::singleton_core();
-    // On a GPU pipeline the embedding table runs on AUTO(CPU) by default, so it stays memory-mapped instead of
-    // being copied into GPU memory. MODEL_PROPERTIES["text_embeddings"]["device"] overrides the device.
-    const auto [text_embeddings_device, text_embeddings_props] =
+    // GPU pipelines run the embedding table on CPU.
+    auto [text_embeddings_device, text_embeddings_props] =
         utils::get_offloaded_embeddings_device_and_properties(properties, "text_embeddings", device);
+    if (text_embeddings_device != device) {
+        // Global properties target the pipeline device; drop the ones the embeddings device rejects.
+        text_embeddings_props = utils::get_model_properties(
+            utils::filter_device_supported_properties(core, text_embeddings_device, properties),
+            "text_embeddings",
+            text_embeddings_device);
+    }
     std::shared_ptr<ov::Model> m_model = source.read_model("text_embeddings", text_embeddings_props);
     // apply embedding postprocessing step by merging them into the model
     merge_postprocess(m_model, scale_emb);
@@ -58,7 +64,7 @@ EmbeddingsModel::EmbeddingsModel(const VLMModelSource& source,
     try {
         m_remote_context = compiled_model.get_context();
     } catch (const ov::Exception&) {
-        // No remote context (e.g. CPU, AUTO): only host tensors are produced.
+        // No remote context (e.g. CPU): only host tensors are produced.
     }
     m_embeddings_requests_queue = init(compiled_model);
 }
