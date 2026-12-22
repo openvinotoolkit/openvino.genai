@@ -3,6 +3,8 @@
 
 """Voxtral Realtime native-export tests."""
 
+import platform
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +32,9 @@ def _assert_split_artifacts(output: Path):
 
 
 def _assert_paged_attention(output: Path, config):
+    if sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
+        pytest.skip("CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon")
+
     for submodel, model_config in (
         ("openvino_language_model.xml", config.text_config),
         ("audio_transformer.xml", config.audio_config),
@@ -196,12 +201,23 @@ def _run_fp32_streaming_chunk(models, references, state, config, features):
     }
 
 
-def _paged_cache_inputs(batch_size, past_length, sequence_length, num_heads, head_dim, num_blocks=32, block_size=32):
-    blocks_per_sequence = (past_length + sequence_length + block_size - 1) // block_size
+def _paged_cache_inputs(
+    batch_size,
+    past_length,
+    sequence_length,
+    num_heads,
+    head_dim,
+    max_context_length=160,
+    block_size=32,
+):
+    blocks_per_sequence = (max_context_length + block_size - 1) // block_size
     total_blocks = blocks_per_sequence * batch_size
     block_indices_begins = np.arange(batch_size + 1, dtype=np.int32) * blocks_per_sequence
     block_indices = np.concatenate(
-        [np.arange(i * blocks_per_sequence, (i + 1) * blocks_per_sequence, dtype=np.int32) for i in range(batch_size)]
+        [
+            np.arange(i * blocks_per_sequence, (i + 1) * blocks_per_sequence, dtype=np.int32)
+            for i in range(batch_size)
+        ]
     )
     return {
         "max_context_len": np.array(past_length + sequence_length, dtype=np.int32),
@@ -209,8 +225,8 @@ def _paged_cache_inputs(batch_size, past_length, sequence_length, num_heads, hea
         "subsequence_begins": np.arange(0, (batch_size + 1) * sequence_length, sequence_length, dtype=np.int32),
         "block_indices_begins": block_indices_begins,
         "block_indices": block_indices,
-        "key_cache": np.zeros((num_blocks, num_heads, block_size, head_dim), dtype=np.float32),
-        "value_cache": np.zeros((num_blocks, num_heads, block_size, head_dim), dtype=np.float32),
+        "key_cache": np.zeros((total_blocks, num_heads, block_size, head_dim), dtype=np.float32),
+        "value_cache": np.zeros((total_blocks, num_heads, block_size, head_dim), dtype=np.float32),
         "blocks_per_sequence": blocks_per_sequence,
         "total_blocks": total_blocks,
     }
@@ -225,6 +241,7 @@ def _infer_paged_text(output: Path, config, reference):
     batch_size = 2
     text_cache = DynamicCache(config=config.text_config)
     key_cache = value_cache = None
+    infer_request = compiled.create_infer_request()
     past_length = 0
     for sequence_length in (16, 48, 16, 8, 48, 16):
         inputs_embeds = torch.randn(batch_size, sequence_length, config.text_config.hidden_size)
@@ -267,11 +284,12 @@ def _infer_paged_text(output: Path, config, reference):
         for layer in range(config.text_config.num_hidden_layers):
             feed[f"key_cache.{layer}"] = key_cache
             feed[f"value_cache.{layer}"] = value_cache
-        actual = compiled.create_infer_request().infer(feed)
+        actual = infer_request.infer(feed)
         actual_logits = actual["logits"][..., : config.text_config.vocab_size].reshape(
             batch_size, sequence_length, config.text_config.vocab_size
         )
         np.testing.assert_allclose(actual_logits, expected_logits.detach().numpy(), rtol=1e-3, atol=2e-3)
+        text_cache = expected.past_key_values
         past_length += sequence_length
 
 
@@ -284,6 +302,7 @@ def _infer_paged_audio(output: Path, config, reference):
     batch_size = 2
     audio_cache = DynamicCache(config=config.audio_config)
     key_cache = value_cache = None
+    infer_request = compiled.create_infer_request()
     past_length = 0
     for sequence_length in (16, 48, 16, 8, 48, 16):
         inputs_embeds = torch.randn(batch_size, sequence_length, config.audio_config.hidden_size)
@@ -322,11 +341,12 @@ def _infer_paged_audio(output: Path, config, reference):
         for layer in range(config.audio_config.num_hidden_layers):
             feed[f"key_cache.{layer}"] = key_cache
             feed[f"value_cache.{layer}"] = value_cache
-        actual = compiled.create_infer_request().infer(feed)
+        actual = infer_request.infer(feed)
         actual_hidden = actual["last_hidden_state"][...].reshape(
             batch_size, sequence_length, config.audio_config.hidden_size
         )
         np.testing.assert_allclose(actual_hidden, expected.last_hidden_state.detach().numpy(), rtol=1e-3, atol=2e-2)
+        audio_cache = expected.past_key_values
         past_length += sequence_length
 
 
