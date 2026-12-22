@@ -3605,6 +3605,23 @@ def test_vlm_continuous_batching_echo_for_videochat(
             assert log_prob <= top.logprobs[0] <= 0.0
 
 
+def test_vlm_continuous_batching_echo_keeps_generated_tokens(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline, cat_tensor: openvino.Tensor
+):
+    max_new_tokens = 8
+    generated = []
+    for echo in [False, True]:
+        # A repetition penalty below 1 favours the prompt tokens, so the output depends on them.
+        config = GenerationConfig(max_new_tokens=max_new_tokens, echo=echo, repetition_penalty=0.5)
+        handle = ov_continuous_batching_pipe_qwen2vl.add_request(
+            0, PROMPTS[0], images=[cat_tensor], generation_config=config
+        )
+        while handle.get_status() != GenerationStatus.FINISHED:
+            ov_continuous_batching_pipe_qwen2vl.step()
+        generated.append(handle.read_all()[0].generated_ids[-max_new_tokens:])
+    assert generated[0] == generated[1]
+
+
 def test_vlm_pipeline_add_extension(cat_tensor, tmp_path: Path) -> None:
     models_path = _get_ov_model(MODEL_IDS[0])
     myadd_model_path = get_extension_model(models_path, tmp_path, "MyAdd")
