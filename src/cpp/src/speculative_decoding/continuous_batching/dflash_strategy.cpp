@@ -211,10 +211,8 @@ GenerationConfig ContinuousBatchingPipeline::DFlashDecodingImpl::make_draft_gene
     // eos_token_id among them.
     GenerationConfig draft_config = make_draft_sampling_params(config);
     draft_config.include_stop_str_in_output = false;
-    draft_config.structured_output_config.reset();
     draft_config.parsers.clear();
     draft_config.echo = false;
-    draft_config.logprobs = 0;
     if (draft_config.max_new_tokens == SIZE_MAX && draft_config.max_length == SIZE_MAX) {
         // ignore_eos requires a finite generation limit.
         draft_config.max_new_tokens = SIZE_MAX - 1;

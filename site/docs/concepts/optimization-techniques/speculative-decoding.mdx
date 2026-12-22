@@ -11,8 +11,12 @@ import OptimumCLI from '@site/src/components/OptimumCLI';
 Speculative decoding (also referred to as [assisted-generation](https://huggingface.co/blog/assisted-generation#understanding-text-generation-latency)) is a latency-oriented optimization for autoregressive text generation.
 A small, cheap *drafter* proposes one or more candidate continuations, and the larger *target* (main) model validates them in a single forward pass.
 With greedy decoding, candidates that match the target's own choice are accepted; the first mismatch is replaced by the target's token, and drafting resumes from there.
-With multinomial sampling (`do_sample=true`), validation follows [speculative sampling](https://arxiv.org/abs/2211.17192): a candidate is accepted with probability `min(1, p/q)`, where `p` and `q` are the probabilities the target and the drafter assign to it after penalties, temperature, top-k, top-p and min-p.
+With multinomial sampling (`do_sample=true`), validation follows [speculative sampling](https://arxiv.org/abs/2211.17192): a candidate is accepted with probability `min(1, p/q)`, where `p` is its probability under the target's sampling settings and `q` is the probability the drafter actually used to draw it.
 The first rejected candidate is replaced by a sample from the normalized residual `max(0, p - q)`, and drafting resumes from there.
+
+In continuous batching, fixed-window drafters (Fast Draft, EAGLE3 chains, MTP and the DFlash family) use only the request's decoding mode and temperature. The target alone applies filters, penalties, `min_new_tokens` and structured output constraints.
+With `assistant_confidence_threshold`, the drafter also applies these settings to decide when to stop.
+Drafting choices can affect acceptance rates and seeded outputs without changing the target distribution.
 
 Because validation is parallel over the candidate length, each accepted draft token replaces a sequential decode step of the target model with (a fraction of) one batched step.
 When acceptance is high, this yields end-to-end speedups on memory-bandwidth-bound decoding without changing the model output distribution: sampled tokens follow the same distribution as sampling from the target alone.
@@ -539,5 +543,5 @@ The target verifies every drafted token either way, so the mode changes neither 
 
 ### Candidate Selection
 
-- With the Top-K candidate scorer, the draft picks every token among the `K` candidates of its position, scored after the token drafted before it: a greedy request takes the best-scoring candidate, and a sampled request draws one at its temperature. The request's penalties and `min_new_tokens` apply to these scores; if they rule out every candidate, the block ends at a token outside them.
-- With the dense Markov walk, the draft takes every token from the backbone logits corrected by the Markov head, after the request's logit processors.
+- With the Top-K candidate scorer, the draft chooses among the `K` candidates at each position, conditioned on the previous token. A greedy request takes the best-scoring candidate, and a sampled request draws one at its temperature. The scorer's `markov_head_top_k` is independent of the target's `top_k`.
+- With the dense Markov walk, the draft uses the full vocabulary and adds the Markov correction to the backbone logits. Positions are processed in order because each correction depends on the previous token.

@@ -36,8 +36,8 @@ struct BlockToken {
 // Gives block sampling the logits row each token of a block is drawn from, so that a draft can rescale its logits or
 // make every token depend on the token drawn before it (a Markov head). The sampler calls prepare() once per step
 // with the blocks of all requests, so the source can run a model once for all of them, and then draws the tokens of
-// each block in order:
-// - by request: draw(), or fill_row() for one position after another, in parallel across blocks;
+// each block in one of two ways:
+// - by request: draw(), or fill_row() for independent positions, in parallel across blocks and positions;
 // - by position when is_position_major(): step() for the blocks that draw a token at the position, then draw_token(),
 //   or fill_row(), for each of them in parallel.
 // The sampler applies the request's logit processors to a filled row and samples it as a logits row.
@@ -72,9 +72,10 @@ public:
         return std::nullopt;
     }
 
-    // Writes the vocabulary row of the block's `position` that follows previous_token, the anchor at position 0, or
-    // returns false to end the block before the position. Called concurrently for different blocks.
-    virtual bool fill_row(size_t block, size_t position, int64_t previous_token, float* row) const = 0;
+    // Writes the vocabulary row of the block's `position`; a position-major source writes the row after the token
+    // step() received for the block. May be called concurrently for different blocks or, for request-major
+    // sources, different positions of the same block.
+    virtual void fill_row(size_t block, size_t position, float* row) const = 0;
 };
 
 }  // namespace ov::genai

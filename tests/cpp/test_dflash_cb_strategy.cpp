@@ -649,38 +649,6 @@ protected:
         return group;
     }
 
-    // Logits whose row r has value v at token t for every (t, v) in rows[r], and 0 elsewhere.
-    static ov::Tensor make_scored_logits(const std::vector<std::vector<std::pair<int64_t, float>>>& rows,
-                                         size_t vocab_size = 128) {
-        ov::Tensor logits(ov::element::f32, {rows.size(), 1, vocab_size});
-        std::fill_n(logits.data<float>(), logits.get_size(), 0.0f);
-        for (size_t row = 0; row < rows.size(); ++row) {
-            for (const auto& [token, value] : rows[row]) {
-                logits.data<float>()[row * vocab_size + token] = value;
-            }
-        }
-        return logits;
-    }
-
-    static ov::genai::GenerationConfig sampled_config(size_t num_assistant_tokens) {
-        ov::genai::GenerationConfig config;
-        config.do_sample = true;
-        config.temperature = 0.8f;
-        config.top_k = 4;
-        config.rng_seed = 3;
-        config.num_assistant_tokens = num_assistant_tokens;
-        config.max_new_tokens = 100;
-        return config;
-    }
-
-    static ov::genai::GenerationConfig penalized_config(size_t num_assistant_tokens) {
-        auto config = ov::genai::utils::get_greedy_config();
-        config.num_assistant_tokens = num_assistant_tokens;
-        config.max_new_tokens = 100;
-        config.repetition_penalty = 2.0f;
-        return config;
-    }
-
     static std::vector<int64_t> generated(const ov::genai::SequenceGroup::Ptr& group) {
         return group->get_sequences().front()->get_generated_ids();
     }
@@ -948,8 +916,17 @@ TEST_F(DFlashCBPipelineTest, ReusedRequestIdStartsFromAFreshWindow) {
 
 TEST_F(DFlashCBPipelineTest, SampledCandidatesCarryTheirProposals) {
     DraftInstance draft;
-    auto group = start_with_block(draft, sampled_config(3));
-    draft.draft_window(group, make_scored_logits({{{20, 1.0f}}, {{21, 1.0f}}, {{22, 1.0f}}}));
+    ov::genai::GenerationConfig config;
+    config.do_sample = true;
+    config.temperature = 0.8f;
+    config.rng_seed = 3;
+    config.num_assistant_tokens = 3;
+    config.max_new_tokens = 100;
+    auto group = start_with_block(draft, config);
+    constexpr size_t vocab_size = 128;
+    ov::Tensor logits(ov::element::f32, {3, 1, vocab_size});
+    std::fill_n(logits.data<float>(), logits.get_size(), 0.0f);
+    draft.draft_window(group, logits);
 
     const auto sequence = group->get_running_sequences().front();
     const auto tokens = sequence->get_generated_ids();
@@ -962,40 +939,15 @@ TEST_F(DFlashCBPipelineTest, SampledCandidatesCarryTheirProposals) {
     for (size_t i = 2; i < tokens.size(); ++i) {
         ASSERT_TRUE(proposals[i]);
         ASSERT_NO_THROW(ov::genai::detail::validate_draft_proposal(*proposals[i]));
-        // top_k = 4 keeps four tokens
-        ASSERT_EQ(proposals[i]->token_ids.size(), 4);
-        ASSERT_GT(ov::genai::detail::proposal_probability(*proposals[i], tokens[i]), 0.0f);
+        ASSERT_TRUE(proposals[i]->is_dense());
+        ASSERT_EQ(proposals[i]->probabilities.size(), vocab_size);
+        EXPECT_FLOAT_EQ(ov::genai::detail::proposal_probability(*proposals[i], tokens[i]), 1.0f / vocab_size);
     }
 
     // the target accepted the first candidate and corrected the second: the proposals are not sent again
     draft.update_request(0, target_step({7, 17, tokens[2], 200}, 11, make_hidden_rows(4, 100.0f)), true);
     ASSERT_EQ(generated(group)[3], 200);
     ASSERT_TRUE(sequence->get_draft_proposals().empty());
-}
-
-TEST_F(DFlashCBPipelineTest, RepetitionPenaltyCountsTheTargetTokens) {
-    DraftInstance draft;
-    auto group = start_with_block(draft, penalized_config(3));
-
-    // the target's seed 17 is penalized below 51 in the first row
-    draft.draft_window(group, make_scored_logits({{{17, 1.0f}, {51, 0.9f}}, {{21, 1.0f}}, {{22, 1.0f}}}));
-
-    ASSERT_EQ(generated(group), (std::vector<int64_t>{7, 17, 51, 21, 22}));
-}
-
-TEST_F(DFlashCBPipelineTest, RejectedCandidatesLeaveThePenaltyHistory) {
-    DraftInstance draft;
-    auto group = start_with_block(draft, penalized_config(3));
-    draft.draft_window(group, make_scored_logits({{{20, 1.0f}}, {{21, 1.0f}}, {{22, 1.0f}}}));
-    ASSERT_EQ(generated(group), (std::vector<int64_t>{7, 17, 20, 21, 22}));
-
-    // the target rejected all three candidates and sampled 30
-    draft.update_request(0, target_step({7, 17, 30}, 10, make_hidden_rows(4, 100.0f)), true);
-    draft.draft_window(group,
-                       make_scored_logits({{{20, 1.0f}, {23, 0.9f}}, {{21, 1.0f}, {24, 0.9f}}, {{30, 1.0f}, {25, 0.9f}}}));
-
-    // 20 and 21 are no longer generated tokens; 30 is
-    ASSERT_EQ(generated(group), (std::vector<int64_t>{7, 17, 30, 20, 21, 25}));
 }
 
 class DFlashStrategyTest : public testing::Test, public ov::genai::ContinuousBatchingPipeline {
@@ -1067,7 +1019,13 @@ TEST_F(DFlashStrategyTest, DraftConfigOnlyProposesCandidates) {
     config.min_new_tokens = 2;
     config.echo = true;
     config.do_sample = true;
+    config.temperature = 0.8f;
+    config.top_k = 4;
+    config.top_p = 0.9f;
+    config.min_p = 0.1f;
     config.repetition_penalty = 1.2f;
+    config.presence_penalty = 0.2f;
+    config.frequency_penalty = 0.3f;
     config.rng_seed = 7;
 
     const auto draft_config = StrategyInstance::make_draft_generation_config(config);
@@ -1075,13 +1033,18 @@ TEST_F(DFlashStrategyTest, DraftConfigOnlyProposesCandidates) {
     EXPECT_TRUE(draft_config.ignore_eos);
     EXPECT_TRUE(draft_config.stop_strings.empty());
     EXPECT_EQ(draft_config.stop_token_ids, (std::set<int64_t>{5, 7}));
-    // the draft suppresses the stop tokens as the target does
-    EXPECT_EQ(draft_config.min_new_tokens, 2);
+    EXPECT_EQ(draft_config.min_new_tokens, 0);
     EXPECT_FALSE(draft_config.echo);
     EXPECT_EQ(draft_config.max_new_tokens, SIZE_MAX - 1);
-    // the draft samples like the target, from draws independent of the target's
+    // Only temperature shapes the draft distribution; the target applies its own filters and penalties.
     EXPECT_TRUE(draft_config.is_multinomial());
-    EXPECT_EQ(draft_config.repetition_penalty, 1.2f);
+    EXPECT_EQ(draft_config.temperature, config.temperature);
+    EXPECT_TRUE(draft_config.top_k == 0 || draft_config.top_k == SIZE_MAX);
+    EXPECT_EQ(draft_config.top_p, 1.0f);
+    EXPECT_EQ(draft_config.min_p, 0.0f);
+    EXPECT_EQ(draft_config.repetition_penalty, 1.0f);
+    EXPECT_EQ(draft_config.presence_penalty, 0.0f);
+    EXPECT_EQ(draft_config.frequency_penalty, 0.0f);
     EXPECT_EQ(draft_config.rng_seed, ov::genai::detail::proposal_rng_seed(7));
     EXPECT_NO_THROW(draft_config.validate());
 }
@@ -1887,22 +1850,10 @@ std::pair<ov::Tensor, ov::Tensor> make_two_block_lattice() {
         0.0f, 1.0f, /*unused*/ 5.0f, 5.0f,  // row 0 from the anchor: candidate 1
         3.0f, 2.0f, 0.0f, 4.0f,             // row 1 after candidate 1: candidate 1
         2.0f, 1.0f, /*unused*/ 0.0f, 9.0f,  // row 2 from the anchor: candidate 0
-        1.0f, 1.0f, 0.0f, 0.0f,             // row 3 after candidate 0: a tie takes candidate 0
+        1.0f, 1.0f, 0.0f, 0.0f,             // row 3: a tie takes the smaller token id (22), listed second
     };
     std::copy(scores.begin(), scores.end(), edge_scores.data<float>());
-    const std::vector<int64_t> ids = {10, 11, 12, 13, 20, 21, 22, 23};
-    std::copy(ids.begin(), ids.end(), candidate_ids.data<int64_t>());
-    return {edge_scores, candidate_ids};
-}
-
-// A one-block lattice over two positions with K = 2: position 0 keeps tokens {1, 3}, position 1 tokens {0, 4}. The
-// best path drafts 3 then 4; after token 1, token 0 is the better candidate at position 1.
-std::pair<ov::Tensor, ov::Tensor> make_one_block_lattice(
-    const std::vector<float>& scores = {2.0f, 3.0f, 2.0f, 3.0f, 8.0f, 1.0f, 0.0f, 9.0f},
-    const std::vector<int64_t>& ids = {1, 3, 0, 4}) {
-    ov::Tensor edge_scores(ov::element::f32, {2, 2, 2});
-    ov::Tensor candidate_ids(ov::element::i64, {2, 2});
-    std::copy(scores.begin(), scores.end(), edge_scores.data<float>());
+    const std::vector<int64_t> ids = {10, 11, 12, 13, 20, 21, 23, 22};
     std::copy(ids.begin(), ids.end(), candidate_ids.data<int64_t>());
     return {edge_scores, candidate_ids};
 }
@@ -2030,33 +1981,6 @@ void draft_blocks(const std::shared_ptr<ov::genai::BlockRowSource>& source,
     sampler.sample(requests, logits, false, false);
 }
 
-// The rows of a selector without its faster draws, so the sampler samples every row.
-class SelectorRows final : public ov::genai::BlockRowSource {
-public:
-    explicit SelectorRows(std::shared_ptr<CandidateSelector> selector) : m_selector(std::move(selector)) {}
-
-    void prepare(const std::vector<ov::genai::SampledBlock>& blocks, const ov::Tensor& logits) override {
-        m_selector->prepare(blocks, logits);
-    }
-
-    bool is_position_major() const override {
-        return m_selector->is_position_major();
-    }
-
-    void step(size_t position,
-              const std::vector<size_t>& blocks,
-              const std::vector<int64_t>& previous_tokens) override {
-        m_selector->step(position, blocks, previous_tokens);
-    }
-
-    bool fill_row(size_t block, size_t position, int64_t previous_token, float* row) const override {
-        return m_selector->fill_row(block, position, previous_token, row);
-    }
-
-private:
-    std::shared_ptr<CandidateSelector> m_selector;
-};
-
 // The candidates a request drafted after its anchor.
 std::vector<int64_t> drafted(const ov::genai::SequenceGroup::Ptr& request) {
     const auto& ids = request->get_running_sequences().front()->get_generated_ids();
@@ -2074,26 +1998,68 @@ TEST(DFlashCBCandidateSelection, BackboneRowsDraftAsTheSamplerDoesWithoutARowSou
     auto sampled = block_config();
     sampled.do_sample = true;
     sampled.temperature = 0.8f;
-    sampled.top_k = 8;
     sampled.rng_seed = 5;
-    auto penalized = block_config();
-    penalized.repetition_penalty = 2.0f;
-    for (const auto& config : {block_config(), sampled, penalized}) {
+    for (const auto& config : {block_config(), sampled}) {
         auto with_selector = make_block_request(0, 7, 3, config);
         auto without_row_source = make_block_request(0, 7, 3, config);
         draft_blocks(make_selector(nullptr), {with_selector}, logits);
         draft_blocks(nullptr, {without_row_source}, logits);
 
         EXPECT_EQ(drafted(with_selector), drafted(without_row_source));
-        const auto& proposals = with_selector->get_running_sequences().front()->get_draft_proposals();
-        const auto& expected = without_row_source->get_running_sequences().front()->get_draft_proposals();
-        ASSERT_EQ(proposals.size(), expected.size());
-        for (size_t i = 0; i < proposals.size(); ++i) {
-            ASSERT_EQ(static_cast<bool>(proposals[i]), static_cast<bool>(expected[i]));
-            if (proposals[i]) {
-                EXPECT_EQ(proposals[i]->token_ids, expected[i]->token_ids);
-                EXPECT_EQ(proposals[i]->probabilities, expected[i]->probabilities);
+        const auto sequence = with_selector->get_running_sequences().front();
+        const auto reference = without_row_source->get_running_sequences().front();
+        for (size_t i = 1; i <= 3; ++i) {
+            const auto& proposal = sequence->get_draft_proposal(i);
+            if (config.is_greedy_decoding()) {
+                EXPECT_TRUE(proposal.empty());
+                continue;
             }
+            const auto& expected = reference->get_draft_proposal(i);
+            ASSERT_TRUE(proposal.is_dense());
+            ASSERT_EQ(proposal.probabilities.size(), SELECTOR_VOCAB_SIZE);
+            ASSERT_EQ(expected.probabilities.size(), SELECTOR_VOCAB_SIZE);
+            for (size_t token = 0; token < SELECTOR_VOCAB_SIZE; ++token) {
+                EXPECT_NEAR(proposal.probabilities[token], expected.probabilities[token], 1e-6f);
+            }
+        }
+    }
+}
+
+TEST(DFlashCBCandidateSelection, ConcurrentBlocksKeepSeededDrawsAndLiveProposals) {
+    constexpr size_t rows = 5;
+    constexpr size_t width = 32769;
+    constexpr size_t batch = 4;
+    ov::Tensor logits(ov::element::f32, {batch * rows, 1, width});
+    auto config = block_config();
+    config.do_sample = true;
+    config.temperature = 0.8f;
+    const auto sample = [&](ov::genai::Sampler& sampler, size_t first_id, size_t count) {
+        std::vector<ov::genai::SequenceGroup::Ptr> requests;
+        for (size_t i = 0; i < count; ++i) {
+            config.rng_seed = i + 1;
+            requests.push_back(make_block_request(first_id + i, 7, rows, config));
+        }
+        sampler.set_collect_draft_proposals(true);
+        sampler.set_block_sampling(1, make_selector(nullptr));
+        sampler.sample(requests, ov::Tensor(ov::element::f32, {count * rows, 1, width}, logits.data()), false, false);
+        return requests;
+    };
+    ov::genai::Sampler serial(1), parallel(3);
+    float* data = logits.data<float>();
+    for (size_t i = 0; i < logits.get_size(); ++i)
+        data[i] = static_cast<float>(i % 17);
+    const auto expected = sample(serial, 0, batch);
+    const auto actual = sample(parallel, 0, batch);
+    EXPECT_EQ(drafted(sample(parallel, batch, 1).front()), drafted(expected.front()));
+    // A second batch must not reuse storage while the first proposals are still held by the target.
+    std::fill_n(data, logits.get_size(), 0.f);
+    sample(parallel, batch + 1, batch);
+    for (size_t i = 0; i < batch; ++i) {
+        EXPECT_EQ(drafted(actual[i]), drafted(expected[i]));
+        for (size_t j = 1; j <= rows; ++j) {
+            const auto& proposal = (*actual[i])[0]->get_draft_proposal(j);
+            ASSERT_EQ(proposal.probabilities.size(), width);
+            EXPECT_EQ(proposal.probabilities, (*expected[i])[0]->get_draft_proposal(j).probabilities);
         }
     }
 }
@@ -2165,7 +2131,11 @@ TEST(DFlashCBCandidateSelection, SamplerDrawsFromTheScaledAndSoftCappedBackboneL
 TEST(DFlashCBCandidateSelection, CandidateScorerDraftsTheGreedyLatticePathOfEveryBlock) {
     const auto [edge_scores, candidate_ids] = make_two_block_lattice();
     auto first = make_block_request(0, 7, 2, block_config());
-    auto second = make_block_request(1, 8, 2, block_config());
+    // The target applies the request's penalties when it validates the candidates; the draft does not penalize the
+    // anchor 20, the best candidate of the second block's first row.
+    auto penalized = block_config();
+    penalized.repetition_penalty = 4.0f;
+    auto second = make_block_request(1, 20, 2, penalized);
 
     draft_blocks(make_selector(make_fixed_candidate_scorer(edge_scores, candidate_ids)),
                  {first, second},
@@ -2237,6 +2207,8 @@ TEST(DFlashCBCandidateSelection, SampledRequestsDrawFromTheCandidatesOfEveryLatt
     auto config = block_config();
     config.do_sample = true;
     config.temperature = 0.5f;
+    // the target applies the request's filters when it validates the candidates; the draft keeps both candidates
+    config.top_k = 1;
     config.rng_seed = 3;
     auto first = make_block_request(0, 7, 2, config);
     auto second = make_block_request(1, 8, 2, config);
@@ -2259,84 +2231,6 @@ TEST(DFlashCBCandidateSelection, SampledRequestsDrawFromTheCandidatesOfEveryLatt
             EXPECT_FLOAT_EQ(sequence->get_generated_log_probs()[position + 1], expected[position].log_prob);
         }
     }
-}
-
-TEST(DFlashCBCandidateSelection, SampledRequestsApplyTheirTopKToTheLatticeRows) {
-    // top_k = 1 keeps the best candidate of every row: the draft takes the greedy lattice path, and proposes every
-    // candidate with probability 1.
-    const auto [edge_scores, candidate_ids] = make_one_block_lattice();
-    auto config = block_config();
-    config.do_sample = true;
-    config.temperature = 0.5f;
-    config.top_k = 1;
-    auto request = make_block_request(0, 2, 2, config);
-
-    draft_blocks(make_selector(make_fixed_candidate_scorer(edge_scores, candidate_ids)), {request}, make_zero_logits(2));
-
-    const auto tokens = drafted(request);
-    ASSERT_EQ(tokens, ov::genai::dflash_cb::greedy_candidate_path(edge_scores, candidate_ids, 0, 2));
-    const auto sequence = request->get_running_sequences().front();
-    for (size_t position = 0; position < 2; ++position) {
-        EXPECT_FLOAT_EQ(
-            ov::genai::detail::proposal_probability(sequence->get_draft_proposal(position + 1), tokens[position]),
-            1.0f);
-    }
-}
-
-TEST(DFlashCBCandidateSelection, DraftSamplerAppliesTheRequestLogitProcessorsToTheLatticeRows) {
-    const auto [edge_scores, candidate_ids] = make_one_block_lattice();
-    const auto selector = make_selector(make_fixed_candidate_scorer(edge_scores, candidate_ids));
-    std::vector<float> backbone = {1.0f, 5.0f, 0.0f, 4.0f, 2.0f, 3.0f};
-    backbone.resize(SELECTOR_VOCAB_SIZE, 0.0f);
-    std::vector<float> second_row = {6.0f, 0.0f, 2.0f, 1.0f, 5.0f, 3.0f};
-    second_row.resize(SELECTOR_VOCAB_SIZE, 0.0f);
-    backbone.insert(backbone.end(), second_row.begin(), second_row.end());
-    ov::Tensor logits(ov::element::f32, {2, 1, SELECTOR_VOCAB_SIZE});
-    std::copy(backbone.begin(), backbone.end(), logits.data<float>());
-
-    auto greedy = make_block_request(0, 2, 2, block_config());
-    draft_blocks(selector, {greedy}, logits);
-    EXPECT_EQ(drafted(greedy), (std::vector<int64_t>{3, 4}));
-
-    // The penalty halves the score of the prompt token 3 (3 -> 1.5), so token 1 (2) wins and token 0 follows it.
-    auto penalized_config = block_config();
-    penalized_config.repetition_penalty = 2.0f;
-    auto penalized = make_block_request(0, 2, 2, penalized_config);
-    draft_blocks(selector, {penalized}, logits);
-    EXPECT_EQ(drafted(penalized), (std::vector<int64_t>{1, 0}));
-}
-
-TEST(DFlashCBCandidateSelection, DraftSamplerBreaksTiesByTheSmallerTokenIdLikeTheGreedyPath) {
-    // Position 0 ties tokens 3 and 1, listed in that order; token 1 then leads to token 4, token 3 to token 0.
-    const auto [edge_scores, candidate_ids] =
-        make_one_block_lattice({5.0f, 5.0f, 5.0f, 5.0f, 9.0f, 0.0f, 0.0f, 9.0f}, {3, 1, 0, 4});
-    ASSERT_EQ(ov::genai::dflash_cb::greedy_candidate_path(edge_scores, candidate_ids, 0, 2),
-              (std::vector<int64_t>{1, 4}));
-
-    // min_new_tokens without stop tokens changes no logit but sends the request through the draft sampler
-    auto config = block_config();
-    config.min_new_tokens = 1;
-    ASSERT_FALSE(ov::genai::dflash_cb::logit_processors_keep_argmax(config));
-    auto request = make_block_request(0, 2, 2, config);
-    draft_blocks(make_selector(make_fixed_candidate_scorer(edge_scores, candidate_ids)),
-                 {request},
-                 make_zero_logits(2));
-    EXPECT_EQ(drafted(request), (std::vector<int64_t>{1, 4}));
-}
-
-TEST(DFlashCBCandidateSelection, TokenOutsideTheCandidatesEndsTheBlock) {
-    // Far below 1, the repetition penalty lifts the prompt token 3 from below the candidates above them, and the
-    // lattice has no row after it.
-    const auto [edge_scores, candidate_ids] =
-        make_one_block_lattice({-50.0f, -40.0f, -50.0f, -40.0f, 0.0f, 1.0f, 0.0f, 1.0f}, {1, 4, 0, 5});
-    auto logits = make_argmax_logits({3, 3});
-    auto config = block_config();
-    config.repetition_penalty = 0.001f;
-    auto request = make_block_request(0, 2, 2, config);
-
-    draft_blocks(make_selector(make_fixed_candidate_scorer(edge_scores, candidate_ids)), {request}, logits);
-
-    EXPECT_EQ(drafted(request), (std::vector<int64_t>{3}));
 }
 
 TEST(DFlashCBCandidateSelection, GatedCandidateScorerScoresTheHiddenStatesOfTheBlockRows) {
@@ -2371,27 +2265,27 @@ TEST(DFlashCBCandidateSelection, DenseMarkovStepBiasesEveryPositionByTheTokenDra
     EXPECT_EQ(drafted(second), (std::vector<int64_t>{21, 22}));
 }
 
-TEST(DFlashCBCandidateSelection, DenseMarkovStepDraftsAGreedyBlockAsTheSamplerDrawsItsRows) {
+TEST(DFlashCBCandidateSelection, DenseMarkovStepAddsBiasAfterScalingAndSoftCapping) {
     // Scaled by 2 and soft-capped at 30, the backbone's best token beats the Markov bias of 10 at rows 0 and 2 (11.4).
     // At rows 1 and 3 the scaled 10.2 would beat it as well, but the soft cap brings it to 9.8.
-    const auto logits = make_argmax_logits({20, 3, 29, 12}, {6.0f, 5.1f, 6.0f, 5.1f});
+    const auto logits = make_argmax_logits({20, 3, 29, 12, 20}, {6.0f, 5.1f, 6.0f, 5.1f, 6.0f});
     const auto selector = make_selector(make_successor_markov_step(), 2.0f, 30.0f);
-    auto drawn = make_block_request(0, 7, 4, block_config());
-    auto sampled = make_block_request(0, 7, 4, block_config());
+    auto greedy = make_block_request(0, 7, 4, block_config());
+    auto config = block_config();
+    config.do_sample = true;
+    auto sampled = make_block_request(1, 8, 1, config);
 
-    draft_blocks(selector, {drawn}, logits);
-    draft_blocks(std::make_shared<SelectorRows>(make_selector(make_successor_markov_step(), 2.0f, 30.0f)),
-                 {sampled},
-                 logits);
+    draft_blocks(selector, {greedy, sampled}, logits);
 
-    EXPECT_EQ(drafted(drawn), (std::vector<int64_t>{20, 21, 29, 30}));
-    EXPECT_EQ(drafted(drawn), drafted(sampled));
-    auto penalized = block_config();
-    penalized.repetition_penalty = 2.0f;
-    selector->prepare({ov::genai::SampledBlock{7, 0, 4, 4}}, logits);
-    selector->step(0, {0}, {7});
-    EXPECT_TRUE(selector->draw_token(0, 0, block_config()));
-    EXPECT_FALSE(selector->draw_token(0, 0, penalized));
+    EXPECT_EQ(drafted(greedy), (std::vector<int64_t>{20, 21, 29, 30}));
+    // In the sampled block, the anchor 8 gives token 9 a bias of 10 and only token 20 has a nonzero backbone logit.
+    const auto& proposal = sampled->get_running_sequences().front()->get_draft_proposal(1);
+    ASSERT_TRUE(proposal.is_dense());
+    const float backbone = std::exp(30.0f * std::tanh(12.0f / 30.0f));
+    const float bias = std::exp(10.0f);
+    const float total = backbone + bias + (SELECTOR_VOCAB_SIZE - 2);
+    EXPECT_NEAR(ov::genai::detail::proposal_probability(proposal, 20), backbone / total, 1e-5f);
+    EXPECT_NEAR(ov::genai::detail::proposal_probability(proposal, 9), bias / total, 1e-5f);
 }
 
 TEST(DFlashCBCandidateSelection, GreedyPathWalksEachBlockFromItsAnchor) {
@@ -2416,17 +2310,16 @@ TEST(DFlashCBCandidateSelection, SampledLatticePathProposesTheSoftmaxOfEveryRow)
     for (size_t position = 0; position < 2; ++position) {
         const auto& candidate = candidates[position];
         ASSERT_TRUE(candidate.proposal);
+        ASSERT_NO_THROW(ov::genai::detail::validate_draft_proposal(*candidate.proposal));
         ASSERT_EQ(candidate.proposal->token_ids, std::vector<int64_t>(ids + position * 2, ids + position * 2 + 2));
         // the row after the candidate drafted before it
         const float* row = scores + (position * 2 + previous_index) * 2;
         const float first = 1.0f / (1.0f + std::exp((row[1] - row[0]) / temperature));
         ASSERT_NEAR(candidate.proposal->probabilities[0], first, 1e-6f);
         ASSERT_NEAR(candidate.proposal->probabilities[1], 1.0f - first, 1e-6f);
-        ASSERT_NO_THROW(ov::genai::detail::validate_draft_proposal(*candidate.proposal));
-        const auto index = ov::genai::dflash_cb::find_candidate(candidate_ids, position, candidate.token);
-        ASSERT_TRUE(index);
-        ASSERT_NEAR(candidate.log_prob, std::log(candidate.proposal->probabilities[*index]), 1e-6f);
-        previous_index = *index;
+        previous_index = candidate.token == candidate.proposal->token_ids[0] ? 0 : 1;
+        ASSERT_EQ(candidate.token, candidate.proposal->token_ids[previous_index]);
+        ASSERT_NEAR(candidate.log_prob, std::log(candidate.proposal->probabilities[previous_index]), 1e-6f);
     }
 
     std::mt19937 same_seed(3);
@@ -2454,60 +2347,6 @@ TEST(DFlashCBCandidateSelection, SampledLatticeProposalSumsToOneOverALongTail) {
     const auto& probabilities = candidates[0].proposal->probabilities;
     ASSERT_NEAR(std::accumulate(probabilities.begin(), probabilities.end(), 0.0), 1.0, 1e-6);
     ASSERT_NO_THROW(ov::genai::detail::validate_draft_proposal(*candidates[0].proposal));
-}
-
-TEST(DFlashCBCandidateSelection, LogitProcessorsKeepTheArgmaxOnlyWithoutHistoryOrSampling) {
-    using ov::genai::dflash_cb::logit_processors_keep_argmax;
-    auto config = ov::genai::utils::get_greedy_config();
-    ASSERT_TRUE(logit_processors_keep_argmax(config));
-    config.logprobs = 2;
-    ASSERT_TRUE(logit_processors_keep_argmax(config));
-
-    for (const auto& change : std::vector<std::function<void(ov::genai::GenerationConfig&)>>{
-             [](auto& c) { c.repetition_penalty = 1.1f; },
-             [](auto& c) { c.presence_penalty = 0.1f; },
-             [](auto& c) { c.frequency_penalty = 0.1f; },
-             [](auto& c) { c.min_new_tokens = 1; },
-             [](auto& c) { c.structured_output_config = ov::genai::StructuredOutputConfig(); },
-             [](auto& c) { c.do_sample = true; },
-         }) {
-        auto changed = ov::genai::utils::get_greedy_config();
-        change(changed);
-        ASSERT_FALSE(logit_processors_keep_argmax(changed));
-    }
-}
-
-TEST(DFlashCBCandidateSelection, LogitProcessorsOnlyApplyTheTemperatureWithoutHistoryOrFilters) {
-    using ov::genai::dflash_cb::logit_processors_only_apply_temperature;
-    static constexpr size_t num_row_candidates = 4;
-    const auto sampled = [](const std::function<void(ov::genai::GenerationConfig&)>& change) {
-        auto config = ov::genai::utils::get_greedy_config();
-        config.do_sample = true;
-        config.temperature = 0.7f;
-        change(config);
-        return logit_processors_only_apply_temperature(config, num_row_candidates);
-    };
-    for (const auto& change : std::vector<std::function<void(ov::genai::GenerationConfig&)>>{
-             [](auto&) {},
-             [](auto& c) { c.top_k = 0; },
-             [](auto& c) { c.top_k = num_row_candidates; },
-             [](auto& c) { c.logprobs = 2; },
-         }) {
-        ASSERT_TRUE(sampled(change));
-    }
-    for (const auto& change : std::vector<std::function<void(ov::genai::GenerationConfig&)>>{
-             [](auto& c) { c.top_k = num_row_candidates - 1; },
-             [](auto& c) { c.top_p = 0.9f; },
-             [](auto& c) { c.min_p = 0.1f; },
-             [](auto& c) { c.repetition_penalty = 1.1f; },
-             [](auto& c) { c.presence_penalty = 0.1f; },
-             [](auto& c) { c.frequency_penalty = 0.1f; },
-             [](auto& c) { c.min_new_tokens = 1; },
-             [](auto& c) { c.structured_output_config = ov::genai::StructuredOutputConfig(); },
-             [](auto& c) { c.do_sample = false; },
-         }) {
-        ASSERT_FALSE(sampled(change));
-    }
 }
 
 TEST(DFlashCBCandidateSelection, ValidatesSubsequenceBegins) {

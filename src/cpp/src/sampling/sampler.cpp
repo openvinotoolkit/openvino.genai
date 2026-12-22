@@ -1,10 +1,13 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include "sampling/sampler.hpp"
+
 #include <future>
+#include <mutex>
+#include <numeric>
 #include <optional>
 
-#include "sampling/sampler.hpp"
 #include "sampling/candidates_validation.hpp"
 #include "sampling/sampling_distribution.hpp"
 #include "tokenizer/tokenizer_impl.hpp"
@@ -1393,13 +1396,19 @@ void Sampler::_sample_next_tokens(SequenceGroup::Ptr sequence_group,
             auto logit_vector = _get_logit_vector(sequence_group_logits, running_sequence_id, 0);
             PositionLogprobs position_logprobs = get_position_logprobs(logit_vector, sampling_params);
             logit_processor.update_generated_len(generated_len);
-            logit_processor.apply(logit_vector);
             std::optional<SamplingDistribution> distribution;
+            if (is_draft_proposal_needed && logit_processor.temperature_only() &&
+                logit_processor.get_assistant_confidence_threshold() == 0.f) {
+                distribution.emplace(logit_vector, sampling_params.temperature, &m_thread_pool);
+            } else {
+                logit_processor.apply(logit_vector);
+            }
             Token sampled_token;
             if (sampling_params.is_greedy_decoding()) {
                 sampled_token = _greedy_sample(logit_vector, sampling_params.logprobs);
             } else {
-                distribution.emplace(logit_vector);
+                if (!distribution)
+                    distribution.emplace(logit_vector);
                 sampled_token = _multinomial_sample(sequence_group,
                                                     *distribution,
                                                     ctx,
@@ -1446,6 +1455,14 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
     for (size_t running_sequence_id = 0; running_sequence_id < running_sequences.size(); ++running_sequence_id) {
         const Sequence::Ptr& running_sequence = running_sequences[running_sequence_id];
         size_t num_accepted_by_sequence = 0;
+        // The first candidate often fails on low-acceptance requests. Only after it is accepted,
+        // prepare a bounded group of independent rows. Workers never advance RNG or request state.
+        std::vector<Logits> prepared;
+        size_t next_prepared = 0;
+        constexpr size_t min_parallel_vocab = 16384;
+        const bool can_prepare = is_speculative_sampling && logit_processor.independent_rows() &&
+                                 m_thread_pool.size() > 1 && num_tokens_to_process > 1 &&
+                                 sequence_group_logits.get_shape().back() >= min_parallel_vocab;
         // Row i predicts the position of candidate i, and the last row the token after the window.
         for (size_t i = 0; i <= num_tokens_to_process; ++i) {
             if (running_sequence->has_finished())
@@ -1461,11 +1478,31 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
                 break;
             }
 
-            auto logit_vector = _get_logit_vector(sequence_group_logits, running_sequence_id, logit_token_offset);
             // The processor is shared by the sequences of the group and by the positions of a validation window,
             // so min_new_tokens is evaluated against the tokens generated before this position of this sequence.
             logit_processor.update_generated_len(generated_and_verified_len);
-            logit_processor.apply(logit_vector);
+            if (can_prepare && i > 0 && next_prepared == prepared.size() && logit_token_offset > 0) {
+                prepared.clear();
+                next_prepared = 0;
+                const size_t count = std::min({m_thread_pool.size(),
+                                               size_t{4},
+                                               logit_token_offset + 1,
+                                               sequence_group->get_max_new_tokens() - generated_and_verified_len});
+                for (size_t j = 0; j < count; ++j)
+                    prepared.push_back(
+                        _get_logit_vector(sequence_group_logits, running_sequence_id, logit_token_offset - j));
+                const bool ready = m_thread_pool.try_parallel_for(count, [&](size_t j) {
+                    logit_processor.apply(prepared[j]);
+                });
+                if (!ready)
+                    prepared.clear();
+            }
+            const bool prepared_row = next_prepared < prepared.size();
+            auto logit_vector = prepared_row
+                                    ? std::move(prepared[next_prepared++])
+                                    : _get_logit_vector(sequence_group_logits, running_sequence_id, logit_token_offset);
+            if (!prepared_row)
+                logit_processor.apply(logit_vector);
             num_sampled_rows = i + 1;
 
             if (logit_token_offset == 0) {
@@ -1623,6 +1660,48 @@ SequenceGroupSamplingInfo Sampler::_sample_block_from_sequence_group(const Seque
     return sg_sampling_info;
 }
 
+// Retain up to the largest block of dense rows seen by this sampler. A proposal can be shared by both pipelines
+// and outlive the sampler; only its last owner can recycle the storage.
+struct Sampler::DenseProposalPool {
+    std::mutex mutex;
+    std::vector<std::unique_ptr<DraftProposal>> free;
+    size_t limit = 0;
+};
+
+BlockToken Sampler::_draw_dense_row(size_t block,
+                                    size_t position,
+                                    size_t width,
+                                    float temperature,
+                                    double uniform,
+                                    bool parallelize_columns) {
+    std::unique_ptr<DraftProposal> buffer;
+    {
+        std::lock_guard<std::mutex> lock(m_dense_proposals->mutex);
+        auto& free = m_dense_proposals->free;
+        if (!free.empty()) {
+            buffer = std::move(free.back());
+            free.pop_back();
+        }
+    }
+    if (!buffer)
+        buffer = std::make_unique<DraftProposal>();
+    auto& values = buffer->probabilities;
+    values.resize(width);
+    m_block_row_source->fill_row(block, position, values.data());
+    Logits row(values.data(), width);
+    const SamplingDistribution distribution(row, temperature, parallelize_columns ? &m_thread_pool : nullptr);
+    const size_t index = distribution.draw(uniform);
+    const float log_prob = distribution.log_probability(index);
+    distribution.write_probabilities(values.data());
+    DraftProposalPtr proposal(buffer.release(), [pool = m_dense_proposals](DraftProposal* released) {
+        std::unique_ptr<DraftProposal> owned(released);
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        if (pool->free.size() < pool->limit)
+            pool->free.push_back(std::move(owned));
+    });
+    return {static_cast<int64_t>(index), log_prob, std::move(proposal)};
+}
+
 std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector<SequenceGroup::Ptr>& sequence_groups,
                                                                const std::vector<size_t>& first_rows,
                                                                const ov::Tensor& logits) {
@@ -1652,40 +1731,56 @@ std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector
         return sequence_groups[block_requests[block]]->get_sampling_parameters();
     };
     const size_t vocab_size = logits.get_shape().back();
-    // The tasks reference the state above, so all of them finish before an exception leaves.
-    const auto wait_all = [](auto& futures) {
-        for (auto& future : futures) {
-            future.wait();
-        }
+    for (size_t block = 0; block < blocks.size(); ++block)
+        sampling_infos[block_requests[block]].sampler_output.num_generated_tokens = blocks[block].num_candidates;
+    // A compact scorer satisfies draw() directly. Only allocate storage if a draw actually needs dense rows.
+    std::once_flag reserve_rows;
+    const auto dense_draw = [&](size_t block) {
+        if (!m_collect_draft_proposals || !contexts[block]->logit_processor.temperature_only())
+            return false;
+        std::call_once(reserve_rows, [&] {
+            if (!m_dense_proposals)
+                m_dense_proposals = std::make_shared<DenseProposalPool>();
+            std::lock_guard<std::mutex> lock(m_dense_proposals->mutex);
+            size_t limit = m_dense_proposals->limit;
+            for (const auto& candidate_block : blocks)
+                limit = std::max(limit, candidate_block.num_candidates);
+            m_dense_proposals->free.reserve(limit);
+            m_dense_proposals->limit = limit;
+        });
+        return true;
     };
-    std::vector<size_t> num_drawn(blocks.size(), 0);
     if (!m_block_row_source->is_position_major()) {
-        std::vector<std::future<size_t>> futures;
-        for (size_t block = 0; block < blocks.size(); ++block) {
-            futures.push_back(m_thread_pool.submit([&, block]() -> size_t {
-                if (auto tokens = m_block_row_source->draw(block, params(block), contexts[block]->rng_engine)) {
-                    for (const auto& token : *tokens) {
-                        _append_block_token(sequences[block], token, *contexts[block]);
-                    }
-                    return tokens->size();
-                }
-                std::vector<float> row(vocab_size);
-                int64_t previous_token = blocks[block].anchor_token;
-                size_t position = 0;
-                for (; position < blocks[block].num_candidates; ++position) {
-                    if (!m_block_row_source->fill_row(block, position, previous_token, row.data())) {
-                        break;
-                    }
-                    Logits logits{row.data(), vocab_size};
-                    previous_token = _sample_block_token(sequences[block], params(block), logits, *contexts[block]);
-                }
-                return position;
-            }));
-        }
-        wait_all(futures);
-        for (size_t block = 0; block < blocks.size(); ++block) {
-            num_drawn[block] = futures[block].get();
-        }
+        m_thread_pool.parallel_for(blocks.size(), [&](size_t block) {
+            auto& context = *contexts[block];
+            const auto& config = params(block);
+            const size_t count = blocks[block].num_candidates;
+            auto tokens = m_block_row_source->draw(block, config, context.rng_engine);
+            if (!tokens && dense_draw(block)) {
+                // Consume the request's random stream in position order, independent of scheduling.
+                std::vector<double> uniforms(count);
+                std::uniform_real_distribution<double> uniform(0.0, 1.0);
+                for (double& u : uniforms)
+                    u = uniform(context.rng_engine);
+                auto& draws = tokens.emplace(count);
+                m_thread_pool.parallel_for(count, [&](size_t position) {
+                    draws[position] =
+                        _draw_dense_row(block, position, vocab_size, config.temperature, uniforms[position], false);
+                });
+            }
+            if (tokens) {
+                for (const auto& token : *tokens)
+                    _append_block_token(sequences[block], token, context);
+                sampling_infos[block_requests[block]].sampler_output.num_generated_tokens = tokens->size();
+                return;
+            }
+            std::vector<float> row(vocab_size);
+            for (size_t position = 0; position < count; ++position) {
+                m_block_row_source->fill_row(block, position, row.data());
+                Logits logits{row.data(), vocab_size};
+                _sample_block_token(sequences[block], config, logits, context);
+            }
+        });
     } else {
         std::vector<int64_t> previous_tokens(blocks.size());
         // allocated on the first fill_row() of a block; draw_token() needs no row
@@ -1701,40 +1796,32 @@ std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector
                 walking_tokens.push_back(previous_tokens[block]);
             }
             m_block_row_source->step(position, walking, walking_tokens);
-            std::vector<std::future<bool>> futures;
-            for (const size_t block : walking) {
-                futures.push_back(m_thread_pool.submit([&, block, position]() -> bool {
-                    if (auto token = m_block_row_source->draw_token(block, position, params(block))) {
-                        _append_block_token(sequences[block], *token, *contexts[block]);
-                        previous_tokens[block] = token->token;
-                        return true;
-                    }
-                    rows[block].resize(vocab_size);
-                    if (!m_block_row_source->fill_row(block, position, previous_tokens[block], rows[block].data())) {
-                        return false;
-                    }
-                    Logits logits{rows[block].data(), vocab_size};
-                    previous_tokens[block] =
-                        _sample_block_token(sequences[block], params(block), logits, *contexts[block]);
-                    return true;
-                }));
-            }
-            wait_all(futures);
-            std::vector<size_t> still_walking;
-            for (size_t step = 0; step < walking.size(); ++step) {
+            m_thread_pool.parallel_for(walking.size(), [&](size_t step) {
                 const size_t block = walking[step];
-                if (futures[step].get()) {
-                    ++num_drawn[block];
-                    if (position + 1 < blocks[block].num_candidates) {
-                        still_walking.push_back(block);
-                    }
+                auto& context = *contexts[block];
+                const auto& config = params(block);
+                auto token = m_block_row_source->draw_token(block, position, config);
+                if (!token && dense_draw(block)) {
+                    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(context.rng_engine);
+                    token = _draw_dense_row(block, position, vocab_size, config.temperature, u, true);
                 }
-            }
-            walking = std::move(still_walking);
+                if (token) {
+                    _append_block_token(sequences[block], *token, context);
+                    previous_tokens[block] = token->token;
+                } else {
+                    rows[block].resize(vocab_size);
+                    m_block_row_source->fill_row(block, position, rows[block].data());
+                    Logits logits{rows[block].data(), vocab_size};
+                    previous_tokens[block] = _sample_block_token(sequences[block], config, logits, context);
+                }
+            });
+            walking.erase(std::remove_if(walking.begin(),
+                                         walking.end(),
+                                         [&](size_t block) {
+                                             return position + 1 == blocks[block].num_candidates;
+                                         }),
+                          walking.end());
         }
-    }
-    for (size_t block = 0; block < blocks.size(); ++block) {
-        sampling_infos[block_requests[block]].sampler_output.num_generated_tokens = num_drawn[block];
     }
     return sampling_infos;
 }
@@ -1941,20 +2028,7 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
         const ov::genai::GenerationConfig& sampling_params = sequence_group->get_sampling_parameters();
 
         const auto request_id = sequence_group->get_request_id();
-        if (!m_request_contexts.count(request_id)) {
-            std::shared_ptr<StructuredOutputController> structured_output_controller = nullptr;
-            if (m_tokenizer.m_pimpl != nullptr) {
-                structured_output_controller = m_tokenizer.m_pimpl->get_structured_output_controller(vocab_size);
-            }
-            LogitProcessor lp(sampling_params,
-                              sequence_group->get_prompt_ids(),
-                              structured_output_controller,
-                              m_suppressed_token_ids);
-            m_request_contexts.emplace(
-                std::piecewise_construct,
-                std::forward_as_tuple(request_id),
-                std::forward_as_tuple(sampling_params.rng_seed, std::move(lp)));
-        }
+        create_logit_processor(request_id, sampling_params, sequence_group->get_prompt_ids(), vocab_size);
         auto& ctx = m_request_contexts.at(request_id);
         // Process stop strings if not yet done. The context may have been pre-created via
         // create_logit_processor() (speculative decoding CB path), which does not have
@@ -2069,14 +2143,19 @@ LogitProcessor& Sampler::get_logit_processor(uint64_t request_id) {
 }
 
 
-void Sampler::create_logit_processor(uint64_t request_id, const GenerationConfig& sampling_params, const TokenIds& prompt) {
+void Sampler::create_logit_processor(uint64_t request_id,
+                                     const GenerationConfig& sampling_params,
+                                     const TokenIds& prompt,
+                                     size_t vocab_size) {
     // Building a LogitProcessor scans the whole prompt, so a request that already has one keeps it.
     if (m_request_contexts.count(request_id)) {
         return;
     }
     std::shared_ptr<StructuredOutputController> structured_output_controller = nullptr;
-    if (m_tokenizer.m_pimpl != nullptr) {
-        structured_output_controller = m_tokenizer.m_pimpl->get_structured_output_controller();
+    if (sampling_params.is_structured_output_generation() && m_tokenizer.m_pimpl != nullptr) {
+        // Grammar masks must cover the full logits row, including padding beyond the tokenizer vocabulary.
+        structured_output_controller = m_tokenizer.m_pimpl->get_structured_output_controller(
+            vocab_size ? std::optional<int>(vocab_size) : std::nullopt);
     }
     LogitProcessor lp(sampling_params, prompt, structured_output_controller, m_suppressed_token_ids);
     m_request_contexts.emplace(

@@ -202,8 +202,7 @@ def test_target_and_draft_preemption_complete(dflash_models, target_outputs, dra
 
 @pytest.mark.parametrize("draft", DRAFTS)
 def test_greedy_requests_with_penalties_accept_every_candidate(dflash_models, draft):
-    # Penalties can change the argmax, so the draft draws its candidates with its sampler, over the token history it
-    # shares with the target.
+    # Only the target applies the penalties. Here token 0 still wins, so every draft candidate should be accepted.
     def penalized(config):
         config.repetition_penalty = 1.3
         config.presence_penalty = 0.2

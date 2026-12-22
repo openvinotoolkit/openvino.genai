@@ -199,6 +199,16 @@ TEST(TopPFilteringTest, OrdersTiesByIndex) {
     Logits logits(input, 6);
     TopPFilter(0.6f).apply(logits);
     expect_same_tokens(logits, {{0.25f, 1}, {0.25f, 3}, {0.125f, 0}});
+
+    // The large-row path must preserve id order even when the nucleus cuts through a tie.
+    std::vector<float> tied(8192, 1.f / 8192);
+    tied[0] = -0.f;
+    tied[1] = 0.f;
+    for (const float p : {0.75f, 0.99999f}) {
+        Logits row(tied.data(), tied.size());
+        TopPFilter(p).apply(row);
+        expect_same_tokens(row, reference_nucleus(tied, p));
+    }
 }
 
 TEST(TopPFilteringTest, KeepsEveryTokenOfANaNRow) {
@@ -624,6 +634,7 @@ TEST(MinPFilteringTest, FastPathMatchesVectorPath) {
 
         auto data = probabilities;
         Logits from_data(data.data(), data.size());
+        from_data.m_max_probability = *std::max_element(data.begin(), data.end());
         MinPFilter(min_p).apply(from_data);
         expect_same_tokens(from_data, from_vector.m_vector);
     }

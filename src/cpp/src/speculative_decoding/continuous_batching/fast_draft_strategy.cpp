@@ -54,11 +54,24 @@ GenerationConfig ContinuousBatchingPipeline::SpeculativeDecodingImpl::make_draft
     draft_sampling_params.ignore_eos = true;
     draft_sampling_params.stop_strings = {};
     draft_sampling_params.rng_seed = detail::proposal_rng_seed(sampling_params.rng_seed);
-    // Log-probs move the row to a candidate list, so without top-k or top-p truncation a recorded proposal would pair
-    // every token id with its probability instead of holding a dense row, and the draft would compute a full-vocabulary
-    // log-sum-exp per token. The main model reports the log-probs of accepted tokens. A greedy draft keeps them:
-    // without log-probs its tokens report log-prob 0, which assistant_confidence_threshold treats as unconfident.
-    if (draft_sampling_params.is_multinomial()) {
+    // The target applies its own filters and penalties when matching greedy tokens or verifying the recorded
+    // proposal distribution. A confidence-driven draft still needs the original distribution to decide when to pause.
+    const bool fixed_window = sampling_params.assistant_confidence_threshold == 0.f &&
+                              (sampling_params.is_greedy_decoding() || sampling_params.is_multinomial());
+    if (fixed_window) {
+        draft_sampling_params.top_k = SIZE_MAX;
+        draft_sampling_params.top_p = 1.0f;
+        draft_sampling_params.min_p = 0.0f;
+        draft_sampling_params.repetition_penalty = 1.0f;
+        draft_sampling_params.presence_penalty = 0.0f;
+        draft_sampling_params.frequency_penalty = 0.0f;
+        draft_sampling_params.min_new_tokens = 0;
+        // Grammar masks use target token IDs, which may not match a reduced draft vocabulary (EAGLE3).
+        draft_sampling_params.structured_output_config.reset();
+    }
+    // Only the target reports log-probs. Avoid copying the vocabulary and computing a log-sum-exp on
+    // the draft, except for greedy confidence checks which need the chosen token's log-probability.
+    if (fixed_window || sampling_params.is_multinomial()) {
         draft_sampling_params.logprobs = 0;
     }
     return draft_sampling_params;

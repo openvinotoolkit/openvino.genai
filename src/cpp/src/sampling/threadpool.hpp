@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <future>
@@ -11,7 +13,7 @@
 #include <queue>
 #include <thread>
 #include <utility>
-#include <atomic>
+#include <vector>
 
 class ThreadPool {
 
@@ -19,6 +21,7 @@ private:
     std::vector<std::thread> threads;
     std::queue<std::function<void()>> tasks;
     std::mutex queue_mutex;
+    std::atomic_flag parallel_region = ATOMIC_FLAG_INIT;
     std::condition_variable cv;
     bool stop{false};
 
@@ -58,6 +61,53 @@ public:
         for (auto& thread : threads) {
             thread.join();
         }
+    }
+
+    size_t size() const {
+        return threads.size();
+    }
+
+    template <typename F>
+    void parallel_for(size_t count, F&& fn) {
+        if (!try_parallel_for(count, fn)) {
+            for (size_t i = 0; i < count; ++i)
+                fn(i);
+        }
+    }
+
+    // Request tasks also run on this pool. Only one may wait for nested tasks. On contention
+    // run nothing: optional work (validation lookahead) need not be performed serially.
+    template <typename F>
+    bool try_parallel_for(size_t count, F&& fn) {
+        const size_t lanes = std::min(count, size());
+        if (lanes <= 1 || parallel_region.test_and_set())
+            return false;
+        struct Reset {
+            std::atomic_flag& flag;
+            ~Reset() {
+                flag.clear();
+            }
+        } reset{parallel_region};
+        // The caller participates. Join even on submission failure: fn may reference local buffers.
+        const auto run = [&](size_t lane) {
+            for (size_t i = lane; i < count; i += lanes)
+                fn(i);
+        };
+        std::vector<std::future<void>> workers;
+        workers.reserve(lanes - 1);
+        try {
+            for (size_t lane = 1; lane < lanes; ++lane)
+                workers.emplace_back(submit(run, lane));
+            run(0);
+            for (auto& worker : workers)
+                worker.get();
+        } catch (...) {
+            for (auto& worker : workers)
+                if (worker.valid())
+                    worker.wait();
+            throw;
+        }
+        return true;
     }
 
     template <typename F, typename... Args>

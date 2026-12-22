@@ -19,6 +19,7 @@ protected:
     std::shared_ptr<std::map<int64_t, size_t>> m_unique_generated_token_ids = std::shared_ptr<std::map<int64_t, size_t>>(new std::map<int64_t, size_t>);
     std::shared_ptr<std::set<int64_t>> m_unique_prompt_token_ids = std::shared_ptr<std::set<int64_t>>(new std::set<int64_t>);
     size_t m_generated_tokens = 0;
+    size_t m_independent_transforms = 0;
 
     // speculative decoding parameters
     float m_assistant_confidence_threshold = 0.f;
@@ -81,6 +82,7 @@ public:
             }
 
             if (sampling_params.is_multinomial()) {
+                const size_t first_filter = m_logit_transformers.size();
                 // Order: top_k → temperature → min_p → top_p
                 //
                 // top_k first: temperature scaling only changes magnitude, we would pick same K tokens
@@ -110,6 +112,7 @@ public:
                 if (sampling_params.top_p != 1.0f) {
                     m_logit_transformers.push_back(std::make_shared<LogitTransformers::TopPFilter>(sampling_params.top_p));
                 }
+                m_independent_transforms = m_logit_transformers.size() - first_filter;
             }
             if (sampling_params.assistant_confidence_threshold > 0) {
                 m_assistant_confidence_threshold = sampling_params.assistant_confidence_threshold;
@@ -132,7 +135,17 @@ public:
         return m_assistant_confidence_threshold;
     }
 
-    void apply(Logits& logits) {
+    // Only temperature and top-k/min-p/top-p may run ahead of acceptance. In particular, neither
+    // history-dependent penalties nor stateful transforms can be shared across validation rows.
+    bool independent_rows() const {
+        return m_independent_transforms != 0 && m_independent_transforms == m_logit_transformers.size();
+    }
+
+    bool temperature_only() const {
+        return independent_rows() && m_independent_transforms == 1;
+    }
+
+    void apply(Logits& logits) const {
         for (const auto& transformer : m_logit_transformers) {
             if (transformer->is_applicable(m_generated_tokens)) {
                 transformer->apply(logits);

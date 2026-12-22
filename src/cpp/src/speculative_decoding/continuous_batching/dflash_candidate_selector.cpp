@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <functional>
 #include <limits>
 #include <utility>
 
@@ -152,7 +151,7 @@ std::optional<std::vector<BlockToken>> CandidateSelector::draw(size_t block,
                                                                std::mt19937& rng) const {
     const size_t num_candidates = m_blocks[block].num_candidates;
     if (m_candidate_scorer) {
-        if (logit_processors_only_apply_temperature(config, m_candidate_ids.get_shape()[1])) {
+        if (config.is_multinomial()) {
             return sample_candidate_path(m_edge_scores,
                                          m_candidate_ids,
                                          m_lattice_begins[block],
@@ -160,21 +159,20 @@ std::optional<std::vector<BlockToken>> CandidateSelector::draw(size_t block,
                                          config.temperature,
                                          rng);
         }
-        if (!logit_processors_keep_argmax(config)) {
-            return std::nullopt;
-        }
         std::vector<BlockToken> tokens;
+        tokens.reserve(num_candidates);
         for (const int64_t token :
              greedy_candidate_path(m_edge_scores, m_candidate_ids, m_lattice_begins[block], num_candidates)) {
             tokens.push_back({token, 0.0f, nullptr});
         }
         return tokens;
     }
-    if (m_markov_step || !logit_processors_keep_argmax(config)) {
+    if (m_markov_step || !config.is_greedy_decoding()) {
         return std::nullopt;
     }
     // output_multiplier > 0 and the soft cap keep the argmax of the backbone logits
     std::vector<BlockToken> tokens;
+    tokens.reserve(num_candidates);
     for (size_t position = 0; position < num_candidates; ++position) {
         const float* logits = backbone_logits(block, position);
         tokens.push_back(
@@ -186,7 +184,7 @@ std::optional<std::vector<BlockToken>> CandidateSelector::draw(size_t block,
 std::optional<BlockToken> CandidateSelector::draw_token(size_t block,
                                                         size_t position,
                                                         const GenerationConfig& config) const {
-    if (!logit_processors_keep_argmax(config)) {
+    if (!config.is_greedy_decoding()) {
         return std::nullopt;
     }
     // the argmax of the row fill_row() writes, the first of equal values as in greedy sampling
@@ -204,33 +202,18 @@ std::optional<BlockToken> CandidateSelector::draw_token(size_t block,
     return BlockToken{token, 0.0f, nullptr};
 }
 
-bool CandidateSelector::fill_row(size_t block, size_t position, int64_t previous_token, float* row) const {
-    size_t previous_index = 0;
-    if (m_candidate_scorer && position > 0) {
-        // the lattice has no row after a token outside the candidates
-        const auto index = find_candidate(m_candidate_ids, m_lattice_begins[block] + position - 1, previous_token);
-        if (!index) {
-            return false;
-        }
-        previous_index = *index;
-    }
+void CandidateSelector::fill_row(size_t block, size_t position, float* row) const {
+    OPENVINO_ASSERT(!m_candidate_scorer, "The candidate scorer draws directly from its lattice.");
     const float* logits = backbone_logits(block, position);
+    if (m_markov_step) {
+        std::transform(logits, logits + m_vocab_size, markov_bias(block), row, [this](float logit, float bias) {
+            return scaled_logit(logit) + bias;
+        });
+        return;
+    }
     std::transform(logits, logits + m_vocab_size, row, [this](float logit) {
         return scaled_logit(logit);
     });
-    if (m_candidate_scorer) {
-        fill_candidate_row(row,
-                           m_vocab_size,
-                           m_edge_scores,
-                           m_candidate_ids,
-                           m_lattice_begins[block] + position,
-                           previous_index,
-                           row);
-    } else if (m_markov_step) {
-        const float* bias = markov_bias(block);
-        std::transform(row, row + m_vocab_size, bias, row, std::plus<float>());
-    }
-    return true;
 }
 
 const float* CandidateSelector::backbone_logits(size_t block, size_t position) const {

@@ -871,13 +871,11 @@ TEST(SamplerBlockSampling, samples_the_forwarded_candidates_of_a_partly_run_wind
 
 namespace {
 
-// A row source whose row after token t has its best logit at t + 1, and which has no row past position max_rows.
-// Its draw() returns drawn_tokens when there are any.
+// A row source whose row at a position has its best logit one token further from the block's anchor, so a block
+// drafts the tokens that follow its anchor. Its draw() returns drawn_tokens when there are any.
 class ChainRowSource : public BlockRowSource {
 public:
-    explicit ChainRowSource(bool position_major, size_t max_rows = DRAFT_VOCAB_SIZE)
-        : m_position_major(position_major),
-          m_max_rows(max_rows) {}
+    explicit ChainRowSource(bool position_major) : m_position_major(position_major) {}
 
     void prepare(const std::vector<SampledBlock>& blocks, const ov::Tensor&) override {
         prepared = blocks;
@@ -900,13 +898,9 @@ public:
         return drawn_tokens;
     }
 
-    bool fill_row(size_t, size_t position, int64_t previous_token, float* row) const override {
-        if (position >= m_max_rows) {
-            return false;
-        }
+    void fill_row(size_t block, size_t position, float* row) const override {
         std::fill_n(row, DRAFT_VOCAB_SIZE, 0.0f);
-        row[previous_token + 1] = 1.0f;
-        return true;
+        row[prepared[block].anchor_token + position + 1] = 1.0f;
     }
 
     struct Step {
@@ -921,12 +915,11 @@ public:
 
 private:
     bool m_position_major;
-    size_t m_max_rows;
 };
 
 }  // namespace
 
-TEST(SamplerBlockSampling, row_source_draws_every_token_from_the_row_after_the_token_before) {
+TEST(SamplerBlockSampling, row_source_draws_every_token_from_the_row_of_its_position) {
     Sampler sampler(2);
     auto source = std::make_shared<ChainRowSource>(false);
     sampler.set_block_sampling(1, source);
@@ -981,20 +974,20 @@ TEST(SamplerBlockSampling, position_major_row_source_steps_the_blocks_that_still
     EXPECT_EQ(source->steps[2].previous_tokens, (std::vector<int64_t>{9}));
 }
 
-TEST(SamplerBlockSampling, row_source_ends_a_block_at_a_position_without_a_row) {
+TEST(SamplerBlockSampling, row_source_does_not_see_a_window_cut_at_the_seed) {
     for (const bool position_major : {false, true}) {
         Sampler sampler;
-        auto source = std::make_shared<ChainRowSource>(position_major, 2);
+        auto source = std::make_shared<ChainRowSource>(position_major);
         sampler.set_block_sampling(1, source);
         auto group = make_dflash_draft_group(0, 4, {7, DRAFT_MASK_TOKEN, DRAFT_MASK_TOKEN, DRAFT_MASK_TOKEN}, 8, 3);
-        // a window cut at the seed gathers no row, so the source does not see it
+        // a window cut at the seed gathers no row
         auto cut_at_seed =
             make_dflash_draft_group(1, 4, {7, DRAFT_MASK_TOKEN, DRAFT_MASK_TOKEN, DRAFT_MASK_TOKEN}, 5, 0);
 
         const auto output = sampler.sample({group, cut_at_seed}, make_candidate_logits({0, 0, 0}), false, false);
 
-        EXPECT_EQ(generated_ids(group), (TokenIds{7, 8, 9}));
-        EXPECT_EQ(output.num_generated_tokens_per_request.at(0), 2);
+        EXPECT_EQ(generated_ids(group), (TokenIds{7, 8, 9, 10}));
+        EXPECT_EQ(output.num_generated_tokens_per_request.at(0), 3);
         EXPECT_EQ(generated_ids(cut_at_seed), (TokenIds{7, DRAFT_MASK_TOKEN, DRAFT_MASK_TOKEN, DRAFT_MASK_TOKEN}));
         EXPECT_EQ(source->prepared.size(), 1);
     }

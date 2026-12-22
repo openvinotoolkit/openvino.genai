@@ -6,6 +6,7 @@ import gc
 import pytest
 import math
 import random
+import re
 import sys
 import threading
 import numpy as np
@@ -25,6 +26,7 @@ from openvino_genai import (
     GenerationFinishReason,
     GenerationStatus,
     StreamingStatus,
+    StructuredOutputConfig,
     ChatHistory,
     Tokenizer,
 )
@@ -1337,6 +1339,31 @@ def eagle3_model_paths() -> tuple[Path, Path]:
     main_model_path = download_and_convert_model("Qwen/Qwen3-1.7B").models_path
     draft_model_path = download_and_convert_model("AngelSlim/Qwen3-1.7B_eagle3").models_path
     return main_model_path, draft_model_path
+
+
+@pytest.mark.parametrize("do_sample", [False, True])
+def test_eagle3_structured_output(eagle3_model_paths: tuple[Path, Path], do_sample: bool):
+    main_model_path, draft_model_path = eagle3_model_paths
+    # The draft can copy the JSON prefix, but the target grammar must rule out Paris and continue after rejection.
+    prompt = 'Repeat exactly: {"city":"Paris","code":1234}'
+    pattern = r'\{"city":"(Dublin|Dubai|Munich)","code":[0-9]{4}\}'
+    config = GenerationConfig(do_sample=do_sample, rng_seed=5, max_new_tokens=32, num_assistant_tokens=3)
+    config.structured_output_config = StructuredOutputConfig(regex=pattern)
+    pipe = create_ov_cb_pipeline(
+        main_model_path,
+        pipeline_type=PipelineType.SPECULATIVE_DECODING,
+        draft_model_path=draft_model_path,
+    )
+    result = pipe.generate([prompt], [config])[0]
+    output = result.m_generation_ids[0]
+    assert re.fullmatch(pattern, output), output
+    metrics = result.extended_perf_metrics
+    assert 0 < metrics.get_num_accepted_tokens() < metrics.get_num_draft_tokens()
+
+    if not do_sample:
+        config.num_assistant_tokens = 0
+        target = create_ov_cb_pipeline(main_model_path, pipeline_type=PipelineType.CONTINUOUS_BATCHING)
+        assert output == target.generate([prompt], [config])[0].m_generation_ids[0]
 
 
 def test_eagle3_cb_generate_zero_assistant_tokens_matches_main_only(eagle3_model_paths: tuple[Path, Path]):
