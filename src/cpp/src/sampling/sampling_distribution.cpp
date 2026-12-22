@@ -34,7 +34,7 @@ decltype(auto) SamplingDistribution::with_weights(Function&& function) const {
     });
 }
 
-SamplingDistribution::SamplingDistribution(const Logits& logits)
+SamplingDistribution::SamplingDistribution(const Logits& logits, bool warn_on_uniform)
     : m_data(logits.m_data),
       m_candidates(logits.is_vector_initialized() ? logits.m_vector.data() : nullptr),
       m_size(logits.m_size),
@@ -62,17 +62,20 @@ SamplingDistribution::SamplingDistribution(const Logits& logits)
         }
         return total;
     });
-    // Should not occur, since the logit processor always leaves a token with mass, but NaN logits, e.g. after an
-    // overflow, can still remove it. Generation then goes on with uniform draws rather than aborting.
+    // Should not occur over the full vocabulary, since the logit processor always leaves a token with mass there, but
+    // NaN logits, e.g. after an overflow, can still remove it. Generation then goes on with uniform draws rather than
+    // aborting.
     m_is_uniform = !(m_total > 0.0 && std::isfinite(m_total));
     if (m_is_uniform) {
         m_total = static_cast<double>(m_size);
-        static std::once_flag warned;
-        std::call_once(warned, [] {
-            GENAI_WARN("Sampling logits without positive finite probability mass, e.g. NaN logits, are sampled "
-                       "uniformly. A speculative decoding draft with such logits gets almost no candidates accepted. "
-                       "This warning is shown once.");
-        });
+        if (warn_on_uniform) {
+            static std::once_flag warned;
+            std::call_once(warned, [] {
+                GENAI_WARN("Sampling logits without positive finite probability mass, e.g. NaN logits, are sampled "
+                           "uniformly. A speculative decoding draft with such logits gets almost no candidates "
+                           "accepted. This warning is shown once.");
+            });
+        }
     }
     // log(sum of exp(logit)) is log(total) + max logit when expf is deferred.
     m_log_normalizer = static_cast<float>(std::log(m_total)) + (m_is_uniform ? 0.0f : max_logit);

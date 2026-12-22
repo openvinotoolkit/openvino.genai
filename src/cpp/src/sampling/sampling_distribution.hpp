@@ -23,9 +23,11 @@ namespace ov::genai {
 // recording and verifying all read the distribution from this class.
 class SamplingDistribution {
 public:
-    explicit SamplingDistribution(const Logits& logits);
+    // warn_on_uniform=false is for a caller that checks has_mass() and draws nothing from a row without mass, e.g. a
+    // draft row whose pruned vocabulary the logit processor masks entirely.
+    explicit SamplingDistribution(const Logits& logits, bool warn_on_uniform = true);
     // The distribution reads the candidates of the logits, which must outlive it.
-    explicit SamplingDistribution(Logits&&) = delete;
+    explicit SamplingDistribution(Logits&&, bool warn_on_uniform = true) = delete;
 
     size_t size() const {
         return m_size;
@@ -34,6 +36,11 @@ public:
     // Whether the candidates are the tokens the logit processor selected, rather than the whole row.
     bool is_sparse() const {
         return m_candidates != nullptr;
+    }
+
+    // Whether some candidate has positive finite mass; a row without is drawn uniformly.
+    bool has_mass() const {
+        return !m_is_uniform;
     }
 
     int64_t token_id(size_t index) const {

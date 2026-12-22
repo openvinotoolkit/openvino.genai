@@ -1076,6 +1076,17 @@ void pause_if_unconfident(const Token& sampled_token, const Sequence::Ptr& seque
     }
 }
 
+// Whether the logit processors left a greedy row a token to take: a token they mask has a logit of -inf.
+static bool has_unmasked_logit(const Logits& logits) {
+    for (size_t i = 0; i < logits.m_size; ++i) {
+        const float value = logits.is_vector_initialized() ? logits.m_vector[i].m_log_prob : logits.m_data[i];
+        if (value > -std::numeric_limits<float>::infinity()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Removes tokens whose rows this step has already processed: rejected candidates and the candidates after them, or
 // tokens beyond max_new_tokens. The KV cache of the request is rolled back by its largest removal.
 void roll_back_tokens(const Sequence::Ptr& sequence, size_t num_tokens, AssistingPipelineInfo& assisting_pipeline_info) {
@@ -1575,18 +1586,24 @@ SampledBlock Sampler::_start_block(const SequenceGroup::Ptr& sequence_group, siz
     return block;
 }
 
-int64_t Sampler::_sample_block_token(const Sequence::Ptr& sequence,
-                                     const ov::genai::GenerationConfig& sampling_params,
-                                     Logits& logits,
-                                     RequestSamplerContext& context) {
+std::optional<int64_t> Sampler::_sample_block_token(const Sequence::Ptr& sequence,
+                                                    const ov::genai::GenerationConfig& sampling_params,
+                                                    Logits& logits,
+                                                    RequestSamplerContext& context) {
     context.logit_processor.update_generated_len(sequence->get_generated_len());
     context.logit_processor.apply(logits);
     BlockToken block_token;
     if (sampling_params.is_greedy_decoding()) {
+        if (!has_unmasked_logit(logits)) {
+            return std::nullopt;
+        }
         const Token token = _greedy_sample(logits, sampling_params.logprobs);
         block_token = {token.m_index, token.m_log_prob, nullptr};
     } else {
-        const SamplingDistribution distribution(logits);
+        const SamplingDistribution distribution(logits, /*warn_on_uniform=*/false);
+        if (!distribution.has_mass()) {
+            return std::nullopt;
+        }
         const Token token = distribution.sample(context.rng_engine);
         block_token = {token.m_index,
                        token.m_log_prob,
@@ -1615,11 +1632,14 @@ SequenceGroupSamplingInfo Sampler::_sample_block_from_sequence_group(const Seque
     SequenceGroupSamplingInfo sg_sampling_info;
     const SampledBlock block = _start_block(sequence_group, 0);
     const Sequence::Ptr sequence = sequence_group->get_running_sequences().front();
-    for (size_t candidate = 0; candidate < block.num_candidates; ++candidate) {
+    size_t candidate = 0;
+    for (; candidate < block.num_candidates; ++candidate) {
         Logits logits = _get_logit_vector(sequence_group_logits, 0, block.num_rows - 1 - candidate);
-        _sample_block_token(sequence, sequence_group->get_sampling_parameters(), logits, context);
+        if (!_sample_block_token(sequence, sequence_group->get_sampling_parameters(), logits, context).has_value()) {
+            break;
+        }
     }
-    sg_sampling_info.sampler_output.num_generated_tokens = block.num_candidates;
+    sg_sampling_info.sampler_output.num_generated_tokens = candidate;
     return sg_sampling_info;
 }
 
@@ -1652,6 +1672,19 @@ std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector
         return sequence_groups[block_requests[block]]->get_sampling_parameters();
     };
     const size_t vocab_size = logits.get_shape().back();
+    // Draws the token of a block's position from its row; false ends the block.
+    const auto sample_row = [&](size_t block, size_t position, float* row_data, int64_t& previous_token) -> bool {
+        if (!m_block_row_source->fill_row(block, position, previous_token, row_data)) {
+            return false;
+        }
+        Logits row_logits{row_data, vocab_size};
+        const auto token = _sample_block_token(sequences[block], params(block), row_logits, *contexts[block]);
+        if (!token.has_value()) {
+            return false;
+        }
+        previous_token = *token;
+        return true;
+    };
     // The tasks reference the state above, so all of them finish before an exception leaves.
     const auto wait_all = [](auto& futures) {
         for (auto& future : futures) {
@@ -1673,11 +1706,9 @@ std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector
                 int64_t previous_token = blocks[block].anchor_token;
                 size_t position = 0;
                 for (; position < blocks[block].num_candidates; ++position) {
-                    if (!m_block_row_source->fill_row(block, position, previous_token, row.data())) {
+                    if (!sample_row(block, position, row.data(), previous_token)) {
                         break;
                     }
-                    Logits logits{row.data(), vocab_size};
-                    previous_token = _sample_block_token(sequences[block], params(block), logits, *contexts[block]);
                 }
                 return position;
             }));
@@ -1710,13 +1741,7 @@ std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector
                         return true;
                     }
                     rows[block].resize(vocab_size);
-                    if (!m_block_row_source->fill_row(block, position, previous_tokens[block], rows[block].data())) {
-                        return false;
-                    }
-                    Logits logits{rows[block].data(), vocab_size};
-                    previous_tokens[block] =
-                        _sample_block_token(sequences[block], params(block), logits, *contexts[block]);
-                    return true;
+                    return sample_row(block, position, rows[block].data(), previous_tokens[block]);
                 }));
             }
             wait_all(futures);
