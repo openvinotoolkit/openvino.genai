@@ -5,7 +5,7 @@ cryptography==51.0.1
 idna==3.22
 packaging==26.4
 psycopg2-binary==2.9.13
-pycparser==3.0
+pycparser==3.12
 PyGithub==2.11.0
 PyJWT==2.15.0
 PyNaCl==1.6.2
