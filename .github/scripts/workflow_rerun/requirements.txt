@@ -4,7 +4,7 @@ charset-normalizer==3.5.3
 cryptography==51.0.1
 idna==3.22
 packaging==26.4
-psycopg2-binary==2.9.12
+psycopg2-binary==2.9.13
 pycparser==3.0
 PyGithub==2.8.1
 PyJWT==2.15.0
