@@ -9,7 +9,6 @@ from pathlib import Path
 
 import numpy as np
 import openvino as ov
-import pytest
 import torch
 from openvino._offline_transformations import paged_attention_transformation
 from openvino_genai._cli.exporters.voxtral_realtime.export import (
@@ -18,6 +17,15 @@ from openvino_genai._cli.exporters.voxtral_realtime.export import (
 )
 from transformers.cache_utils import DynamicCache
 from transformers.models.voxtral_realtime.modeling_voxtral_realtime import VoxtralRealtimeForConditionalGeneration
+
+# CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon.
+CPU_SUPPORTS_PAGED_ATTENTION = not (sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"})
+
+# Number of tokens the CPU plugin stores in a block of the PagedAttention key/value cache.
+PAGED_BLOCK_SIZE = 32
+# Lengths of the chunks streamed through the PagedAttention models.
+PAGED_CHUNK_LENGTHS = (16, 48, 16, 8, 48, 16)
+PAGED_BLOCKS_PER_SEQUENCE = -(-sum(PAGED_CHUNK_LENGTHS) // PAGED_BLOCK_SIZE)
 
 
 def _assert_split_artifacts(output: Path):
@@ -32,9 +40,6 @@ def _assert_split_artifacts(output: Path):
 
 
 def _assert_paged_attention(output: Path, config):
-    if sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
-        pytest.skip("CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon")
-
     for submodel, model_config in (
         ("openvino_language_model.xml", config.text_config),
         ("audio_transformer.xml", config.audio_config),
@@ -51,7 +56,8 @@ def _assert_paged_attention(output: Path, config):
                 window = window.input_value(0).get_node()
             assert window.get_type_name() == "Constant"
             assert int(window.get_data().flatten()[0]) == model_config.sliding_window
-        ov.Core().compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
+        if CPU_SUPPORTS_PAGED_ATTENTION:
+            ov.Core().compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
 
 
 def _assert_compression(output: Path, weight_format: str):
@@ -201,31 +207,26 @@ def _run_fp32_streaming_chunk(models, references, state, config, features):
     }
 
 
-def _paged_cache_inputs(
-    batch_size,
-    past_length,
-    sequence_length,
-    num_heads,
-    head_dim,
-    max_context_length=160,
-    block_size=32,
-):
-    blocks_per_sequence = (max_context_length + block_size - 1) // block_size
-    total_blocks = blocks_per_sequence * batch_size
-    block_indices_begins = np.arange(batch_size + 1, dtype=np.int32) * blocks_per_sequence
-    block_indices = np.concatenate(
-        [np.arange(i * blocks_per_sequence, (i + 1) * blocks_per_sequence, dtype=np.int32) for i in range(batch_size)]
-    )
+def _paged_caches(batch_size, model_config, num_heads):
+    """A key and a value cache per layer. PagedAttention updates the tensors in place, so a stream has to pass the
+    same ones with every chunk."""
+    shape = (batch_size * PAGED_BLOCKS_PER_SEQUENCE, num_heads, PAGED_BLOCK_SIZE, model_config.head_dim)
+    return {
+        f"{cache}.{layer}": ov.Tensor(np.zeros(shape, dtype=np.float32))
+        for layer in range(model_config.num_hidden_layers)
+        for cache in ("key_cache", "value_cache")
+    }
+
+
+def _paged_layout(batch_size, past_length, sequence_length):
+    # Every sequence owns the same blocks for the whole stream.
+    block_indices_begins = np.arange(batch_size + 1, dtype=np.int32) * PAGED_BLOCKS_PER_SEQUENCE
     return {
         "max_context_len": np.array(past_length + sequence_length, dtype=np.int32),
         "past_lens": np.full(batch_size, past_length, dtype=np.int32),
-        "subsequence_begins": np.arange(0, (batch_size + 1) * sequence_length, sequence_length, dtype=np.int32),
+        "subsequence_begins": np.arange(batch_size + 1, dtype=np.int32) * sequence_length,
         "block_indices_begins": block_indices_begins,
-        "block_indices": block_indices,
-        "key_cache": np.zeros((total_blocks, num_heads, block_size, head_dim), dtype=np.float32),
-        "value_cache": np.zeros((total_blocks, num_heads, block_size, head_dim), dtype=np.float32),
-        "blocks_per_sequence": blocks_per_sequence,
-        "total_blocks": total_blocks,
+        "block_indices": np.arange(block_indices_begins[-1], dtype=np.int32),
     }
 
 
@@ -237,10 +238,10 @@ def _infer_paged_text(output: Path, config, reference):
 
     batch_size = 2
     text_cache = DynamicCache(config=config.text_config)
-    key_cache = value_cache = None
+    paged_caches = _paged_caches(batch_size, config.text_config, config.text_config.num_key_value_heads)
     infer_request = compiled.create_infer_request()
     past_length = 0
-    for sequence_length in (16, 48, 16, 8, 48, 16):
+    for sequence_length in PAGED_CHUNK_LENGTHS:
         inputs_embeds = torch.randn(batch_size, sequence_length, config.text_config.hidden_size)
         attention_mask = torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64)
         position_ids = torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1)
@@ -256,38 +257,23 @@ def _infer_paged_text(output: Path, config, reference):
             )
         expected_logits = reference.lm_head(expected.last_hidden_state)
 
-        paged = _paged_cache_inputs(
-            batch_size,
-            past_length,
-            sequence_length,
-            config.text_config.num_key_value_heads,
-            config.text_config.head_dim,
-        )
-        if key_cache is None:
-            key_cache = paged["key_cache"]
-            value_cache = paged["value_cache"]
         feed = {
             "inputs_embeds": inputs_embeds.reshape(batch_size * sequence_length, -1).numpy(),
             "position_ids": torch.cat(
                 [torch.arange(past_length, past_length + sequence_length) for _ in range(batch_size)]
             ).numpy(),
             "num_delay_tokens": np.array([6.0], dtype=np.float32),
-            "max_context_len": paged["max_context_len"],
-            "past_lens": paged["past_lens"],
-            "subsequence_begins": paged["subsequence_begins"],
-            "block_indices_begins": paged["block_indices_begins"],
-            "block_indices": paged["block_indices"],
+            **_paged_layout(batch_size, past_length, sequence_length),
+            **paged_caches,
         }
-        for layer in range(config.text_config.num_hidden_layers):
-            feed[f"key_cache.{layer}"] = key_cache
-            feed[f"value_cache.{layer}"] = value_cache
         actual = infer_request.infer(feed)
         actual_logits = actual["logits"][..., : config.text_config.vocab_size].reshape(
             batch_size, sequence_length, config.text_config.vocab_size
         )
-        np.testing.assert_allclose(actual_logits, expected_logits.detach().numpy(), rtol=1e-3, atol=2e-3)
+        np.testing.assert_allclose(actual_logits, expected_logits.detach().numpy(), rtol=1e-4, atol=1e-5)
         text_cache = expected.past_key_values
         past_length += sequence_length
+    assert past_length > config.text_config.sliding_window
 
 
 def _infer_paged_audio(output: Path, config, reference):
@@ -298,10 +284,10 @@ def _infer_paged_audio(output: Path, config, reference):
 
     batch_size = 2
     audio_cache = DynamicCache(config=config.audio_config)
-    key_cache = value_cache = None
+    paged_caches = _paged_caches(batch_size, config.audio_config, config.audio_config.num_attention_heads)
     infer_request = compiled.create_infer_request()
     past_length = 0
-    for sequence_length in (16, 48, 16, 8, 48, 16):
+    for sequence_length in PAGED_CHUNK_LENGTHS:
         inputs_embeds = torch.randn(batch_size, sequence_length, config.audio_config.hidden_size)
         attention_mask = torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64)
         position_ids = torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1)
@@ -314,37 +300,22 @@ def _infer_paged_audio(output: Path, config, reference):
                 use_cache=True,
             )
 
-        paged = _paged_cache_inputs(
-            batch_size,
-            past_length,
-            sequence_length,
-            config.audio_config.num_attention_heads,
-            config.audio_config.head_dim,
-        )
-        if key_cache is None:
-            key_cache = paged["key_cache"]
-            value_cache = paged["value_cache"]
         feed = {
             "inputs_embeds": inputs_embeds.reshape(batch_size * sequence_length, -1).numpy(),
             "position_ids": torch.cat(
                 [torch.arange(past_length, past_length + sequence_length) for _ in range(batch_size)]
             ).numpy(),
-            "max_context_len": paged["max_context_len"],
-            "past_lens": paged["past_lens"],
-            "subsequence_begins": paged["subsequence_begins"],
-            "block_indices_begins": paged["block_indices_begins"],
-            "block_indices": paged["block_indices"],
+            **_paged_layout(batch_size, past_length, sequence_length),
+            **paged_caches,
         }
-        for layer in range(config.audio_config.num_hidden_layers):
-            feed[f"key_cache.{layer}"] = key_cache
-            feed[f"value_cache.{layer}"] = value_cache
         actual = infer_request.infer(feed)
         actual_hidden = actual["last_hidden_state"][...].reshape(
             batch_size, sequence_length, config.audio_config.hidden_size
         )
-        np.testing.assert_allclose(actual_hidden, expected.last_hidden_state.detach().numpy(), rtol=1e-3, atol=2e-2)
+        np.testing.assert_allclose(actual_hidden, expected.last_hidden_state.detach().numpy(), rtol=1e-4, atol=1e-5)
         audio_cache = expected.past_key_values
         past_length += sequence_length
+    assert past_length > config.audio_config.sliding_window
 
 
 def _compare_fp32_streaming(output: Path, checkpoint: Path, config):
@@ -374,6 +345,7 @@ def _compare_fp32_streaming(output: Path, checkpoint: Path, config):
         features = torch.randn(batch_size, config.audio_config.num_mel_bins, frames)
         state = _run_fp32_streaming_chunk(models, references, state, config, features)
     assert state["audio_length"] > config.audio_config.sliding_window
-    _infer_paged_text(output, config, reference)
-    _infer_paged_audio(output, config, reference)
     assert state["text_length"] > config.text_config.sliding_window
+    if CPU_SUPPORTS_PAGED_ATTENTION:
+        _infer_paged_text(output, config, reference)
+        _infer_paged_audio(output, config, reference)

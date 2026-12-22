@@ -36,6 +36,8 @@ EXPORTS = [
     for task in get_native_exporter(model_type, None).TASKS
     if task in TASK_PIPELINES
 ]
+# Model types the tests parametrized with EXPORTS cover. The other ones have dedicated export tests.
+PIPELINE_TESTED_ARCHITECTURES = {model_type for model_type, _ in EXPORTS}
 
 
 def download(model_type: str) -> Path:
