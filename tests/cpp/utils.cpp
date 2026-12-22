@@ -320,12 +320,14 @@ TEST(TestFilterDeviceSupportedProperties, keeps_cpu_and_core_properties_only) {
         {ov::cache_dir.name(), std::string("/tmp")},
         {ov::hint::performance_mode.name(), ov::hint::PerformanceMode::LATENCY},
         {"GPU_ENABLE_SDPA_OPTIMIZATION", true},
+        {ov::device::id.name(), std::string("1")},
     };
     ov::Core core;
     auto filtered = filter_device_supported_properties(core, "CPU", props);
     EXPECT_EQ(filtered.count(ov::cache_dir.name()), 1u);
     EXPECT_EQ(filtered.count(ov::hint::performance_mode.name()), 1u);
     EXPECT_EQ(filtered.count("GPU_ENABLE_SDPA_OPTIMIZATION"), 0u);
+    EXPECT_EQ(filtered.count(ov::device::id.name()), 0u);
 }
 
 TEST(TestFilterDeviceSupportedProperties, keeps_explicit_role_and_device_properties) {

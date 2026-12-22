@@ -579,7 +579,8 @@ ov::AnyMap filter_device_supported_properties(ov::Core& core, const std::string&
     supported.insert({PER_MODEL_PROPERTIES, FORWARDED_ADAPTERS_PROPERTY, ov::device::properties.name()});
     ov::AnyMap result;
     for (const auto& property : properties) {
-        if (supported.count(property.first)) {
+        // A global DEVICE_ID selects the pipeline device, not the sub-model device.
+        if (property.first != ov::device::id.name() && supported.count(property.first)) {
             result.insert(property);
         }
     }
