@@ -5,20 +5,18 @@
 #include <gtest/gtest.h>
 #include "openvino/runtime/core.hpp"
 #include "continuous_batching/scheduler.hpp"
-#include <chrono>
-#include <thread>
 
 TEST(TestBlockHashStore, general_test) {
     ov::genai::OverwritableBlocksHashStore block_hash_store(1);
     auto block0 = std::make_shared<ov::genai::CacheBlock>(0);
+    block0->set_release_order(1);
     block0->set_hash(77);
-    std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::seconds(1));
     auto block1 = std::make_shared<ov::genai::CacheBlock>(1);
+    block1->set_release_order(2);
     block1->set_hash(56);
-    std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::seconds(1));
     auto block2 = std::make_shared<ov::genai::CacheBlock>(2);
+    block2->set_release_order(3);
     block2->set_hash(23);
-    std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::seconds(1));
     block_hash_store.add(ov::genai::BlocksPerLayer{block0});
     block_hash_store.add(ov::genai::BlocksPerLayer{block1});
     block_hash_store.add(ov::genai::BlocksPerLayer{block2});
@@ -37,14 +35,14 @@ TEST(TestBlockHashStore, general_test) {
     EXPECT_EQ(block_hash_store.num_blocks(), 1);
 
     auto block3 = std::make_shared<ov::genai::CacheBlock>(7);
+    block3->set_release_order(4);
     block3->set_hash(12);
-    std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::seconds(1));
     auto block4 = std::make_shared<ov::genai::CacheBlock>(10);
+    block4->set_release_order(5);
     block4->set_hash(99);
-    std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::seconds(1));
     block_hash_store.add(ov::genai::BlocksPerLayer{block3});
     block_hash_store.add(ov::genai::BlocksPerLayer{block4});
-    block2->set_timestamp(std::chrono::steady_clock::now());
+    block2->set_release_order(6);
 
     EXPECT_EQ(block_hash_store.get_lru_block_to_overwrite()[0]->get_index(), 7);
     EXPECT_EQ(block_hash_store.get_lru_block_to_overwrite()[0]->get_index(), 10);
