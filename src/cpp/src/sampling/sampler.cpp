@@ -2028,20 +2028,7 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
         const ov::genai::GenerationConfig& sampling_params = sequence_group->get_sampling_parameters();
 
         const auto request_id = sequence_group->get_request_id();
-        if (!m_request_contexts.count(request_id)) {
-            std::shared_ptr<StructuredOutputController> structured_output_controller = nullptr;
-            if (m_tokenizer.m_pimpl != nullptr) {
-                structured_output_controller = m_tokenizer.m_pimpl->get_structured_output_controller(vocab_size);
-            }
-            LogitProcessor lp(sampling_params,
-                              sequence_group->get_prompt_ids(),
-                              structured_output_controller,
-                              m_suppressed_token_ids);
-            m_request_contexts.emplace(
-                std::piecewise_construct,
-                std::forward_as_tuple(request_id),
-                std::forward_as_tuple(sampling_params.rng_seed, std::move(lp)));
-        }
+        create_logit_processor(request_id, sampling_params, sequence_group->get_prompt_ids(), vocab_size);
         auto& ctx = m_request_contexts.at(request_id);
         // Process stop strings if not yet done. The context may have been pre-created via
         // create_logit_processor() (speculative decoding CB path), which does not have
@@ -2156,14 +2143,19 @@ LogitProcessor& Sampler::get_logit_processor(uint64_t request_id) {
 }
 
 
-void Sampler::create_logit_processor(uint64_t request_id, const GenerationConfig& sampling_params, const TokenIds& prompt) {
+void Sampler::create_logit_processor(uint64_t request_id,
+                                     const GenerationConfig& sampling_params,
+                                     const TokenIds& prompt,
+                                     size_t vocab_size) {
     // Building a LogitProcessor scans the whole prompt, so a request that already has one keeps it.
     if (m_request_contexts.count(request_id)) {
         return;
     }
     std::shared_ptr<StructuredOutputController> structured_output_controller = nullptr;
-    if (m_tokenizer.m_pimpl != nullptr) {
-        structured_output_controller = m_tokenizer.m_pimpl->get_structured_output_controller();
+    if (sampling_params.is_structured_output_generation() && m_tokenizer.m_pimpl != nullptr) {
+        // Grammar masks must cover the full logits row, including padding beyond the tokenizer vocabulary.
+        structured_output_controller = m_tokenizer.m_pimpl->get_structured_output_controller(
+            vocab_size ? std::optional<int>(vocab_size) : std::nullopt);
     }
     LogitProcessor lp(sampling_params, prompt, structured_output_controller, m_suppressed_token_ids);
     m_request_contexts.emplace(

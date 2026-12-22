@@ -289,7 +289,10 @@ public:
     void clear_request_info(uint64_t request_id);
 
     LogitProcessor& get_logit_processor(uint64_t request_id);
-    void create_logit_processor(uint64_t request_id, const GenerationConfig& sampling_parameters, const TokenIds& prompt);
+    void create_logit_processor(uint64_t request_id,
+                                const GenerationConfig& sampling_parameters,
+                                const TokenIds& prompt,
+                                size_t vocab_size = 0);
 
     std::map<size_t, int32_t> get_beam_idxs(SequenceGroup::CPtr sequence_group);
     // pair with map with backend name and corresponding compiler init time, and vector of compile times for each concrete grammar
