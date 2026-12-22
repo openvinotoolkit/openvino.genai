@@ -211,17 +211,34 @@ def parse_args():
         "Image-to-image model types also accept a local .json/.jsonl manifest. "
         "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
         "messages/tools records. For text-reranking, this can be a local .csv file with 'query' and 'passages' "
-        "columns, where 'passages' is a JSON list of strings, or a Hugging Face dataset with a 'passages' column "
-        "(see README). If not provided, built-in defaults are used.",
+        "columns, where 'passages' is a JSON list of strings, or a Hugging Face dataset (without ',name', "
+        "use --dataset-subset instead). If not provided, built-in defaults are used.",
+    )
+    parser.add_argument(
+        "--dataset-subset",
+        type=str,
+        default=None,
+        help="Subset (configuration) name of the Hugging Face dataset, for example v2.1 for microsoft/ms_marco. "
+        "Supported only for text-reranking.",
+    )
+    parser.add_argument(
+        "--dataset-seed",
+        type=int,
+        default=42,
+        help="Seed for shuffling the Hugging Face dataset before --num-samples rows are taken. Defaults to 42. "
+        "Used only for text-reranking.",
     )
     parser.add_argument(
         "--dataset-field",
         type=str,
+        nargs="+",
         default=None,
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
-        "(for example question or context in squad). Defaults to 'text' for prompt-based tasks, "
-        "to 'query' for text-reranking "
-        "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
+        "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
+        "and to the audio column for speech-recognition. For text-reranking, two values: the query field and "
+        "the passages field, where a nested field is written as column,field (for example "
+        "query passages,passage_text for microsoft/ms_marco). Defaults to query passages. "
+        "Will be used only if dataset is defined. "
         "Ignored for text-agent/visual-text-agent JSON datasets.",
     )
     parser.add_argument(
@@ -242,7 +259,8 @@ def parse_args():
         "--num-samples",
         type=positive_integer,
         default=None,
-        help="Maximum number of prompts to use from dataset",
+        help="Maximum number of prompts to use from dataset. "
+        "Defaults to 24 for text-reranking with a Hugging Face dataset.",
     )
     parser.add_argument(
         "-v",
@@ -658,10 +676,22 @@ def check_args(args):
     if args.llamacpp_chat and not args.llamacpp:
         raise ValueError("--llamacpp-chat requires --llamacpp")
 
-    if args.dataset_field is None and args.model_type == "text-reranking":
-        args.dataset_field = "query"
-    elif args.dataset_field is None and args.model_type != "speech-recognition":
-        args.dataset_field = "text"
+    if args.model_type == "text-reranking":
+        args.dataset_field = args.dataset_field or ["query", "passages"]
+        if len(args.dataset_field) != 2:
+            raise ValueError(
+                "For --model-type text-reranking, --dataset-field requires two values, the query and the passages "
+                f"field (for example query passages,passage_text), got: {args.dataset_field}."
+            )
+    else:
+        if args.dataset_subset is not None:
+            raise ValueError("--dataset-subset is supported only with --model-type text-reranking")
+        if args.dataset_field is not None:
+            if len(args.dataset_field) != 1:
+                raise ValueError(f"For --model-type {args.model_type}, --dataset-field requires one value.")
+            args.dataset_field = args.dataset_field[0]
+        elif args.model_type != "speech-recognition":
+            args.dataset_field = "text"
 
     if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text":
         raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
@@ -675,12 +705,7 @@ def load_prompts_reranking(args):
     if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
         return load_reranking_csv(dataset_path)
 
-    path, _, name = args.dataset.partition(",")
-    split = args.split if args.split is not None else "validation"
-    data = load_dataset(path=path, name=name or None, split=split)
-    prompts = load_reranking_hf_dataset(data, args.dataset_field)
-    logger.info("Reranking dataset source path %s name %s split %s: count=%d", path, name or None, split, len(data))
-    return prompts
+    return load_reranking_hf_dataset(args)
 
 
 def load_prompts(args):

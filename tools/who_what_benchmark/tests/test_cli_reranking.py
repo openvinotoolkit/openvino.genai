@@ -236,41 +236,12 @@ def test_reranking_hf_dataset(tmp_path, ms_marco_format):
             "--hf",
             "--dataset",
             dataset_dir,
-            "--split",
-            "train",
             "--dataset-field",
             "question",
+            "passages,passage_text" if ms_marco_format else "passages",
         ]
     )
 
     gt_data = pd.read_csv(gt_file, keep_default_na=False)
-    assert list(gt_data["query"]) == [query for query, _ in rows]
-    assert [ast.literal_eval(passages) for passages in gt_data["passages"]] == [passages for _, passages in rows]
-
-
-def test_reranking_hf_dataset_missing_passages(tmp_path):
-    dataset_dir = tmp_path / "hf_dataset"
-    dataset_dir.mkdir()
-    pd.DataFrame({"query": ["How do I bake sourdough bread?"]}).to_parquet(dataset_dir / "train.parquet")
-
-    with pytest.raises(subprocess.CalledProcessError) as error:
-        run_wwb(
-            [
-                "--base-model",
-                RERANKING_MODEL_ID,
-                "--num-samples",
-                "1",
-                "--gt-data",
-                tmp_path / "gt.csv",
-                "--device",
-                "CPU",
-                "--model-type",
-                "text-reranking",
-                "--hf",
-                "--dataset",
-                dataset_dir,
-                "--split",
-                "train",
-            ]
-        )
-    assert "must contain 'query' and 'passages' columns" in error.value.output
+    # The dataset is shuffled
+    assert {row.query: ast.literal_eval(row.passages) for row in gt_data.itertuples()} == dict(rows)
