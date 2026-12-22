@@ -91,7 +91,7 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
             res_data["tts_rtf"] = round(tts_rtf, 5)
         if "throughput_token_count" in iter_data:
             res_data["throughput_token_count"] = iter_data["throughput_token_count"]
-        if "end_to_end_token_throughput" in iter_data:
+        if iter_data.get("end_to_end_token_throughput") is not None:
             res_data["end_to_end_token_throughput"] = round(iter_data["end_to_end_token_throughput"], 5)
 
         if max_rss_mem:
@@ -136,9 +136,9 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
             value = entry.get(key, "")
             if value != "" and value is not None:
                 values.append(value)
+        if key in latency_keys:
+            values = get_latency_samples(values)
         if len(values) > 0:
-            if key in latency_keys:
-                values = get_latency_samples(values) or values
             results_averaged[key] = round(sum(values) / len(values), 5)
 
     if "second_avg_latency" in results_averaged:

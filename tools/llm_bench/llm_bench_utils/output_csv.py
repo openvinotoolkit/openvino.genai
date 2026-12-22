@@ -125,7 +125,7 @@ def output_avg_min_median(iter_data_list, include_tts_metrics=False):
             for key in key_word:
                 values = []
                 for prompt in same_prompt_datas:
-                    if key in prompt and prompt[key] != "":
+                    if key in prompt and prompt[key] != "" and prompt[key] is not None:
                         values.append(prompt[key])
                 if key in latency_keys:
                     values = get_latency_samples(values)
@@ -136,12 +136,14 @@ def output_avg_min_median(iter_data_list, include_tts_metrics=False):
             rates = [
                 data["end_to_end_token_throughput"]
                 for data in same_prompt_datas
-                if "end_to_end_token_throughput" in data
+                if data.get("end_to_end_token_throughput") is not None
             ]
             for data in result[input_key]:
                 data.pop("end_to_end_token_throughput", None)
             if len(rates) > 0:
-                result[input_key][0]["end_to_end_token_throughput"] = get_end_to_end_token_throughput(same_prompt_datas)
+                avg_rate = get_end_to_end_token_throughput(same_prompt_datas)
+                if avg_rate is not None:
+                    result[input_key][0]["end_to_end_token_throughput"] = avg_rate
                 result[input_key][1]["end_to_end_token_throughput"] = np.min(rates)
                 result[input_key][2]["end_to_end_token_throughput"] = np.median(rates)
     return result
