@@ -1133,7 +1133,6 @@ def gemma4_vlm_model_path() -> Path:
     return model_path
 
 
-@pytest.mark.skipif(is_transformers_version("<", "5.0"), reason="Gemma4 requires transformers>=5.0")
 def test_gemma4_recompute_preemption_matches_unconstrained_cache(gemma4_vlm_model_path: Path):
     prompts = ["OpenVINO is", "The sky is", "Hello world"]
     generation_configs = [
