@@ -214,10 +214,7 @@ def _paged_cache_inputs(
     total_blocks = blocks_per_sequence * batch_size
     block_indices_begins = np.arange(batch_size + 1, dtype=np.int32) * blocks_per_sequence
     block_indices = np.concatenate(
-        [
-            np.arange(i * blocks_per_sequence, (i + 1) * blocks_per_sequence, dtype=np.int32)
-            for i in range(batch_size)
-        ]
+        [np.arange(i * blocks_per_sequence, (i + 1) * blocks_per_sequence, dtype=np.int32) for i in range(batch_size)]
     )
     return {
         "max_context_len": np.array(past_length + sequence_length, dtype=np.int32),

@@ -199,7 +199,9 @@ def test_asr_realtime_native_export(tmp_path, weight_format, disable_tokenizer, 
     options = ["--group-size", "32"] if weight_format == "int4" else []
     if disable_tokenizer:
         options.append("--disable-convert-tokenizer")
-    assert cli_main.main(["export", "-m", str(checkpoint), "--weight-format", weight_format, *options, str(output)]) == 0
+    assert (
+        cli_main.main(["export", "-m", str(checkpoint), "--weight-format", weight_format, *options, str(output)]) == 0
+    )
 
     _assert_split_artifacts(output)
     if not disable_tokenizer:
