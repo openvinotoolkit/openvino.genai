@@ -622,6 +622,44 @@ protected:
     std::set<int64_t> m_token_ids;
 };
 
+// Bans the tokens that would complete an n-gram that already occurs in the prompt or the generated tokens.
+class NoRepeatNgramTransform : public ILogitTransformer {
+public:
+    NoRepeatNgramTransform(size_t ngram_size) : m_ngram_size(ngram_size) {}
+
+    // The prompt followed by the generated tokens of the sequence sampled next.
+    void set_token_ids(const std::shared_ptr<const TokenIds>& token_ids) {
+        m_token_ids = token_ids;
+    }
+
+    void apply(Logits& logits) override {
+        OPENVINO_ASSERT(m_token_ids != nullptr, "Token ids are not set for the n-gram ban");
+        const TokenIds& token_ids = *m_token_ids;
+        if (token_ids.size() + 1 < m_ngram_size) {
+            return;
+        }
+        // The last ngram_size - 1 tokens followed by a banned token would repeat an earlier n-gram.
+        const size_t prefix_size = m_ngram_size - 1;
+        const auto prefix = token_ids.end() - prefix_size;
+        for (size_t start = 0; start + prefix_size < token_ids.size(); ++start) {
+            const auto ngram = token_ids.begin() + start;
+            if (std::equal(prefix, token_ids.end(), ngram)) {
+                const int64_t token_id = *(ngram + prefix_size);
+                OPENVINO_ASSERT(token_id >= 0 && token_id < static_cast<int64_t>(logits.m_size),
+                                "input_ids token out of bounds");
+                if (logits.is_vector_initialized())
+                    logits.m_vector[token_id].m_log_prob = -std::numeric_limits<float>::infinity();
+                else
+                    logits.m_data[token_id] = -std::numeric_limits<float>::infinity();
+            }
+        }
+    }
+
+protected:
+    size_t m_ngram_size;
+    std::shared_ptr<const TokenIds> m_token_ids = nullptr;
+};
+
 class FrequencyPenaltyTransform : public IPenaltyTransformer {
 public:
     FrequencyPenaltyTransform(double value) {
