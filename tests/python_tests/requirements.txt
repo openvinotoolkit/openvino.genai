@@ -45,7 +45,7 @@ imageio==2.38.2
 decord==0.6.0; platform_system != "Darwin"
 opencv-python==5.0.0.93
 # For llm_bench tests
-matplotlib==3.11.1
+matplotlib==3.11.2
 psutil==7.2.2
 # - kokoro TTS
 -r deps/kokoro/requirements.txt
