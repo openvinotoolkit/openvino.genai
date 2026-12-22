@@ -608,3 +608,554 @@ TEST(TestAbiFileStoreProvider, AsyncIoIsNotUsedWhenThePluginHasNoCancelEntry) {
     ASSERT_TRUE(read_one(store, 1, actual));
     EXPECT_EQ(actual, make_block(1));
 }
+
+TEST(TestAbiFileStoreProvider, KeysDifferingOnlyInTheHighHalfStayDistinct) {
+    const OvKVCacheStoreModuleInfo* module_info = get_file_store_provider_module_info();
+    const OvKVCacheStoreProviderDescriptor* provider = module_info->get_provider(0);
+
+    const std::string block_size_str = std::to_string(BLOCK_SIZE);
+    const OvKVCacheProperty properties[] = {{"block_size_bytes", block_size_str.c_str()}};
+    OvKVCacheStoreOpenOptions options{};
+    options.capacity_bytes = BLOCK_SIZE * 4;
+    options.properties = properties;
+    options.property_count = 1;
+    OvKVCacheStoreOpenResult opened{};
+    ASSERT_EQ(provider->vtable->open(provider->self, nullptr, &options, &opened), OV_KVCACHE_OK);
+
+    auto make_key = [](uint64_t hi) {
+        OvKVCacheBlockKey key{};
+        key.hash = OvKVCacheContentHash{/*lo=*/7, hi};
+        return key;
+    };
+    const auto first_payload = make_block(1);
+    const auto second_payload = make_block(2);
+    OvKVCacheStoreWriteRequest writes[2]{};
+    writes[0].key = make_key(100);
+    writes[0].source = first_payload.data();
+    writes[0].bytes = first_payload.size();
+    writes[1].key = make_key(200);
+    writes[1].source = second_payload.data();
+    writes[1].bytes = second_payload.size();
+    OvKVCacheStoreWriteResult write_results[2]{};
+    ASSERT_EQ(opened.vtable->write_blocks(opened.store, writes, write_results, 2), OV_KVCACHE_OK);
+
+    OvKVCacheStoreStats stats{};
+    ASSERT_EQ(opened.vtable->stats(opened.store, &stats), OV_KVCACHE_OK);
+    EXPECT_EQ(stats.blocks, 2u) << "two keys with the same low half must occupy two blocks";
+
+    for (const auto& [hi, expected] : {std::pair<uint64_t, std::vector<uint8_t>>{100, first_payload},
+                                       std::pair<uint64_t, std::vector<uint8_t>>{200, second_payload}}) {
+        std::vector<uint8_t> actual(BLOCK_SIZE);
+        OvKVCacheStoreReadRequest read{};
+        read.key = make_key(hi);
+        read.target.kind = OV_KVCACHE_TARGET_HOST;
+        read.target.base = actual.data();
+        read.target.bytes = actual.size();
+        OvKVCacheStoreReadResult read_result{};
+        ASSERT_EQ(opened.vtable->read_blocks(opened.store, &read, &read_result, 1), OV_KVCACHE_OK);
+        EXPECT_EQ(actual, expected) << "hi=" << hi;
+    }
+    opened.vtable->destroy(opened.store);
+}
+
+TEST(TestAbiFileStoreProvider, BlocksOfEqualHashButDifferentDigestsAreDistinctKeys) {
+    auto store = open_store(/*num_blocks=*/4);
+    const PrefixKey first{7, ContentHash{1, 100}};
+    const PrefixKey second{7, ContentHash{1, 200}};
+    const auto first_payload = make_block(1);
+    const auto second_payload = make_block(2);
+
+    EXPECT_EQ(store->write_blocks({first, second}, {&first_payload, &second_payload}),
+              (std::vector<bool>{true, true}));
+
+    EXPECT_EQ(store->has_blocks({first, second}), (std::vector<bool>{true, true}));
+    EXPECT_FALSE(has_one(*store, 7)) << "the hash alone names no block; the digest does";
+
+    std::vector<std::vector<uint8_t>> data;
+    EXPECT_EQ(store->read_blocks({second, first}, data), (std::vector<bool>{true, true}));
+    EXPECT_EQ(data[0], second_payload);
+    EXPECT_EQ(data[1], first_payload);
+
+    store->invalidate(first);
+    EXPECT_EQ(store->has_blocks({first, second}), (std::vector<bool>{false, true}));
+}
+
+TEST(TestAbiFileStoreProvider, ABlockWithoutADigestIsNeitherStoredNorFound) {
+    auto store = open_store(/*num_blocks=*/4);
+    const auto payload = make_block(3);
+
+    EXPECT_EQ(store->write_blocks({PrefixKey{42, std::nullopt}}, {&payload}), (std::vector<bool>{false}));
+    ASSERT_TRUE(write_one(*store, 42, payload));
+
+    // A block with a digest of the same hash does not make the block without one findable, nor the other way round.
+    EXPECT_EQ(store->has_blocks({PrefixKey{42, std::nullopt}}), (std::vector<bool>{false}));
+    EXPECT_EQ(store->has_blocks({PrefixKey{42, ContentHash{42, 42}}}), (std::vector<bool>{true}));
+    EXPECT_EQ(store->has_blocks({PrefixKey{42, ContentHash{42, 43}}}), (std::vector<bool>{false}));
+
+    // The chain a plugin is asked about ends where a digest is missing.
+    EXPECT_EQ(store->has_blocks({PrefixKey{42, ContentHash{42, 42}}, PrefixKey{43, std::nullopt}, PrefixKey{44, ContentHash{44, 44}}}),
+              (std::vector<bool>{true, false, false}));
+}
+
+namespace {
+
+/// Serves a read of one key from the block of another one, the way a store that mixes up keys would.
+struct RedirectHighHalfPlugin {
+    static inline const OvKVCacheStoreVTable* inner = nullptr;
+    static inline uint64_t from_hi = 0;
+    static inline uint64_t to_hi = 0;
+
+    static OvKVCacheStatus read_blocks(void* self, const OvKVCacheStoreReadRequest* r, OvKVCacheStoreReadResult* o, size_t n) {
+        std::vector<OvKVCacheStoreReadRequest> redirected(r, r + n);
+        for (auto& request : redirected) {
+            if (request.key.hash.hi == from_hi) {
+                request.key.hash.hi = to_hi;
+            }
+        }
+        return inner->read_blocks(self, redirected.data(), o, n);
+    }
+};
+
+}  // namespace
+
+TEST(TestAbiFileStoreProvider, TheWitnessBindsABlockToBothHalvesOfItsKey) {
+    const OvKVCacheStoreProviderDescriptor* provider = get_file_store_provider_module_info()->get_provider(0);
+    const std::string block_size_str = std::to_string(BLOCK_SIZE);
+    const OvKVCacheProperty properties[] = {{"block_size_bytes", block_size_str.c_str()}};
+    OvKVCacheStoreOpenOptions options{};
+    options.capacity_bytes = BLOCK_SIZE * 4;
+    options.properties = properties;
+    options.property_count = 1;
+    OvKVCacheStoreOpenResult opened{};
+    ASSERT_EQ(provider->vtable->open(provider->self, nullptr, &options, &opened), OV_KVCACHE_OK);
+
+    RedirectHighHalfPlugin::inner = opened.vtable;
+    RedirectHighHalfPlugin::from_hi = 200;
+    RedirectHighHalfPlugin::to_hi = 100;
+    OvKVCacheStoreVTable redirecting = *opened.vtable;
+    redirecting.read_blocks = &RedirectHighHalfPlugin::read_blocks;
+
+    AbiKVCacheStore store(&redirecting, opened.store, "kv", BLOCK_SIZE, 4, AbiKVCacheStore::StoreInfo{});
+    const PrefixKey stored{7, ContentHash{1, 100}};
+    const PrefixKey requested{7, ContentHash{1, 200}};
+    const auto payload = make_block(5);
+    ASSERT_EQ(store.write_blocks({stored}, {&payload}), (std::vector<bool>{true}));
+
+    std::vector<std::vector<uint8_t>> data;
+    EXPECT_EQ(store.read_blocks({stored}, data), (std::vector<bool>{true}));
+    EXPECT_EQ(data[0], payload);
+    EXPECT_EQ(store.read_blocks({requested}, data), (std::vector<bool>{false}))
+        << "a block served for the other key must fail its witness even though the low halves agree";
+}
+
+namespace {
+std::vector<std::pair<OvKVCacheLogLevel, std::string>> g_captured_logs;
+void capture_log(OvKVCacheLogLevel level, const char* message) {
+    g_captured_logs.emplace_back(level, message);
+}
+}  // namespace
+
+TEST(TestAbiFileStoreProvider, OpenAcceptsMatchingGroupInfoAndForwardsLogsToTheHostCallback) {
+    const OvKVCacheStoreProviderDescriptor* provider = get_file_store_provider_module_info()->get_provider(0);
+    const std::string block_size_str = std::to_string(BLOCK_SIZE);
+    const OvKVCacheProperty properties[] = {{"block_size_bytes", block_size_str.c_str()}};
+    const std::string group = "kv";
+    const OvKVCacheGroupInfo groups[] = {{group.c_str(), static_cast<uint32_t>(group.size()), 32, BLOCK_SIZE}};
+    const OvKVCacheNamespace ns{reinterpret_cast<const uint8_t*>(group.data()), group.size()};
+
+    OvKVCacheStoreOpenOptions options{};
+    options.capacity_bytes = BLOCK_SIZE * 4;
+    options.properties = properties;
+    options.property_count = 1;
+    options.groups = groups;
+    options.group_count = 1;
+    options.witness_bytes_max = 16;
+    options.log = &capture_log;
+
+    g_captured_logs.clear();
+    OvKVCacheStoreOpenResult result{};
+    ASSERT_EQ(provider->vtable->open(provider->self, &ns, &options, &result), OV_KVCACHE_OK);
+    result.vtable->destroy(result.store);
+    ASSERT_FALSE(g_captured_logs.empty());
+    EXPECT_EQ(g_captured_logs.front().first, static_cast<OvKVCacheLogLevel>(OV_KVCACHE_LOG_DEBUG));
+}
+
+TEST(TestAbiFileStoreProvider, OpenRejectsGroupInfoWhoseBlockBytesDisagreeWithTheStoreBlockSize) {
+    const OvKVCacheStoreProviderDescriptor* provider = get_file_store_provider_module_info()->get_provider(0);
+    const std::string block_size_str = std::to_string(BLOCK_SIZE);
+    const OvKVCacheProperty properties[] = {{"block_size_bytes", block_size_str.c_str()}};
+    const std::string group = "kv";
+    const OvKVCacheGroupInfo groups[] = {{group.c_str(), static_cast<uint32_t>(group.size()), 32, BLOCK_SIZE + 1}};
+    const OvKVCacheNamespace ns{reinterpret_cast<const uint8_t*>(group.data()), group.size()};
+
+    OvKVCacheStoreOpenOptions options{};
+    options.capacity_bytes = BLOCK_SIZE * 4;
+    options.properties = properties;
+    options.property_count = 1;
+    options.groups = groups;
+    options.group_count = 1;
+
+    OvKVCacheStoreOpenResult result{};
+    EXPECT_EQ(provider->vtable->open(provider->self, &ns, &options, &result), OV_KVCACHE_ERR_INVALID_ARG);
+    EXPECT_EQ(result.store, nullptr);
+}
+
+TEST(TestAbiFileStoreProvider, MissLeavesTheCallersBufferUntouched) {
+    auto store = open_store(/*num_blocks=*/4);
+    std::vector<uint8_t> data = {1, 2, 3};
+    EXPECT_FALSE(read_one(*store, 1234, data));
+    EXPECT_EQ(data, (std::vector<uint8_t>{1, 2, 3}));
+}
+
+TEST(TestAbiFileStoreProvider, MalformedBlockSizeIsReportedAsInvalidArgInsteadOfThrowing) {
+    const OvKVCacheStoreModuleInfo* module_info = get_file_store_provider_module_info();
+    const OvKVCacheStoreProviderDescriptor* provider = module_info->get_provider(0);
+
+    for (const char* bad_value : {"not-a-number", "99999999999999999999999999"}) {
+        const OvKVCacheProperty properties[] = {{"block_size_bytes", bad_value}};
+        OvKVCacheStoreOpenOptions options{};
+        options.capacity_bytes = BLOCK_SIZE * 4;
+        options.properties = properties;
+        options.property_count = 1;
+
+        OvKVCacheStoreOpenResult result{};
+        OvKVCacheStatus status = OV_KVCACHE_OK;
+        EXPECT_NO_THROW(status = provider->vtable->open(provider->self, nullptr, &options, &result)) << bad_value;
+        EXPECT_EQ(status, OV_KVCACHE_ERR_INVALID_ARG) << bad_value;
+        EXPECT_EQ(result.store, nullptr) << bad_value;
+    }
+}
+
+TEST(TestAbiFileStoreProvider, DropBlockRemovesTheEntry) {
+    auto store = open_store(/*num_blocks=*/4);
+    ASSERT_TRUE(write_one(*store, 1, make_block(1)));
+    ASSERT_TRUE(has_one(*store, 1));
+
+    drop_one(*store, 1);
+
+    EXPECT_FALSE(has_one(*store, 1));
+    std::vector<uint8_t> data;
+    EXPECT_FALSE(read_one(*store, 1, data));
+}
+
+TEST(TestAbiFileStoreProvider, WriteMakesRoomByEvictingTheLeastRecentlyUsedBlockWhenTheStoreIsFull) {
+    auto store = open_store(/*num_blocks=*/2);
+    ASSERT_TRUE(write_one(*store, 1, make_block(1)));
+    ASSERT_TRUE(write_one(*store, 2, make_block(2)));
+    EXPECT_EQ(store->get_num_free_blocks(), 0u);
+
+    ASSERT_TRUE(write_one(*store, 3, make_block(3)));
+
+    EXPECT_EQ(has_many(*store, {1, 2, 3}), (std::vector<bool>{false, true, true}));
+}
+
+TEST(TestAbiFileStoreProvider, OverwritingAnExistingKeyReplacesItsContents) {
+    auto store = open_store(/*num_blocks=*/4);
+    ASSERT_TRUE(write_one(*store, 1, make_block(1)));
+    ASSERT_TRUE(write_one(*store, 1, make_block(9)));
+
+    std::vector<uint8_t> actual;
+    ASSERT_TRUE(read_one(*store, 1, actual));
+    EXPECT_EQ(actual, make_block(9));
+}
+
+TEST(TestAbiFileStoreProvider, WriteBlocksStoresTheWholeBatchInOneAsyncSubmission) {
+    const OvKVCacheStoreProviderDescriptor* provider = get_file_store_provider_module_info()->get_provider(0);
+    const std::string block_size_str = std::to_string(BLOCK_SIZE);
+    const OvKVCacheProperty properties[] = {{"block_size_bytes", block_size_str.c_str()}};
+    OvKVCacheStoreOpenOptions options{};
+    options.capacity_bytes = BLOCK_SIZE * 4;
+    options.properties = properties;
+    options.property_count = 1;
+    OvKVCacheStoreOpenResult opened{};
+    ASSERT_EQ(provider->vtable->open(provider->self, nullptr, &options, &opened), OV_KVCACHE_OK);
+
+    AsyncSpy::inner = opened.vtable;
+    AsyncSpy::submitted = AsyncSpy::terminal_waits = AsyncSpy::sync_reads = AsyncSpy::sync_writes = 0;
+    AsyncSpy::pending_once = 0;
+    OvKVCacheStoreVTable spied = *opened.vtable;
+    spied.write_blocks_async = &AsyncSpy::write_async;
+    spied.wait = &AsyncSpy::wait;
+
+    AbiKVCacheStore store(&spied, opened.store, "kv", BLOCK_SIZE, 4, {provider->capabilities, std::nullopt});
+    const std::vector<uint8_t> first = make_block(1);
+    const std::vector<uint8_t> second = make_block(2);
+    const std::vector<uint8_t> third = make_block(3);
+    EXPECT_EQ(write_many(store, {1, 2, 3}, {&first, &second, &third}), (std::vector<bool>{true, true, true}));
+    EXPECT_EQ(AsyncSpy::submitted, 1u);
+
+    std::vector<std::vector<uint8_t>> data;
+    EXPECT_EQ(read_many(store, {1, 2, 3}, data), (std::vector<bool>{true, true, true}));
+    EXPECT_EQ(data[0], first);
+    EXPECT_EQ(data[2], third);
+}
+
+TEST(TestAbiFileStoreProvider, WriteBlocksTakesAWholeBatchLargerThanTheStoreAndKeepsTheNewestBlocks) {
+    auto store = open_store(/*num_blocks=*/2);
+    const std::vector<uint8_t> first = make_block(1);
+    const std::vector<uint8_t> second = make_block(2);
+    const std::vector<uint8_t> third = make_block(3);
+
+    EXPECT_EQ(write_many(*store, {1, 2, 3}, {&first, &second, &third}), (std::vector<bool>{true, true, true}));
+    EXPECT_EQ(has_many(*store, {1, 2, 3}), (std::vector<bool>{false, true, true}));
+    EXPECT_TRUE(write_many(*store, {}, {}).empty());
+}
+
+namespace {
+
+/// Records the restore reports a plugin gets, in place of the file provider's missing entry.
+struct RestoreSpy {
+    static inline size_t calls = 0;
+    static inline OvKVCacheRestoreStats last{};
+
+    static void on_restore_finish(void* /*self*/, const OvKVCacheRestoreStats* stats) {
+        ++calls;
+        last = *stats;
+    }
+};
+
+}  // namespace
+
+TEST(TestAbiFileStoreProvider, FileStoreTakesNoRestoreReports) {
+    const OvKVCacheStoreProviderDescriptor* provider = get_file_store_provider_module_info()->get_provider(0);
+    EXPECT_EQ(provider->capabilities & OV_KVCACHE_CAP_RESTORE_STATS, 0u);
+    auto store = open_store(/*num_blocks=*/2);
+    EXPECT_FALSE(store->takes_restore_stats());
+    EXPECT_FALSE(store->report_restore_stats(RestoreStats{100, 10, 20, 30}));
+}
+
+TEST(TestAbiFileStoreProvider, RestoreStatsReachThePluginWhenItAdvertisesTheCapability) {
+    auto file_store = open_file_store(/*num_blocks=*/4);
+    RestoreSpy::calls = 0;
+    OvKVCacheStoreVTable reporting = *file_store.opened.vtable;
+    reporting.on_restore_finish = &RestoreSpy::on_restore_finish;
+
+    AbiKVCacheStore store(&reporting, file_store.opened.store, "kv", BLOCK_SIZE, 4,
+                          {file_store.provider->capabilities | OV_KVCACHE_CAP_RESTORE_STATS, std::nullopt});
+    ASSERT_TRUE(store.takes_restore_stats());
+
+    EXPECT_TRUE(store.report_restore_stats(RestoreStats{16384, 1024, 4096, 5000}));
+    EXPECT_EQ(RestoreSpy::calls, 1u);
+    EXPECT_EQ(RestoreSpy::last.struct_bytes, sizeof(OvKVCacheRestoreStats));
+    EXPECT_EQ(RestoreSpy::last.prompt_tokens, 16384u);
+    EXPECT_EQ(RestoreSpy::last.device_hit_tokens, 1024u);
+    EXPECT_EQ(RestoreSpy::last.store_hit_tokens, 4096u);
+    EXPECT_EQ(RestoreSpy::last.reused_tokens, 5000u);
+}
+
+TEST(TestAbiFileStoreProvider, RestoreStatsAreNotSentWithoutTheCapabilityOrTheEntry) {
+    auto file_store = open_file_store(/*num_blocks=*/4);
+    RestoreSpy::calls = 0;
+    OvKVCacheStoreVTable reporting = *file_store.opened.vtable;
+    reporting.on_restore_finish = &RestoreSpy::on_restore_finish;
+
+    // The entry is there but the capability was not passed: the host does not use an entry it was not told about.
+    AbiKVCacheStore without_capability(&reporting, file_store.opened.store, "kv", BLOCK_SIZE, 4,
+                                       {file_store.provider->capabilities, std::nullopt});
+    EXPECT_FALSE(without_capability.report_restore_stats(RestoreStats{1, 2, 3, 4}));
+    EXPECT_EQ(RestoreSpy::calls, 0u);
+
+    // The capability is advertised but the entry is not set. A store instance is destroyed once, so this is a new one.
+    auto other_file_store = open_file_store(/*num_blocks=*/4);
+    OvKVCacheStoreVTable without_entry = *other_file_store.opened.vtable;
+    without_entry.on_restore_finish = nullptr;
+    AbiKVCacheStore without_function(&without_entry, other_file_store.opened.store, "kv", BLOCK_SIZE, 4,
+                                     {other_file_store.provider->capabilities | OV_KVCACHE_CAP_RESTORE_STATS,
+                                      std::nullopt});
+    EXPECT_FALSE(without_function.takes_restore_stats());
+    EXPECT_FALSE(without_function.report_restore_stats(RestoreStats{1, 2, 3, 4}));
+    EXPECT_EQ(RestoreSpy::calls, 0u);
+}
+
+TEST(TestAbiFileStoreProvider, RestoreStatsAreNotSentThroughAVtableTooShortToHoldTheEntry) {
+    auto file_store = open_file_store(/*num_blocks=*/4);
+    RestoreSpy::calls = 0;
+    OvKVCacheStoreVTable short_vtable = *file_store.opened.vtable;
+    short_vtable.on_restore_finish = &RestoreSpy::on_restore_finish;
+    // An ABI 1.1 plugin builds a vtable that ends at `cancel`.
+    short_vtable.struct_bytes = static_cast<uint32_t>(offsetof(OvKVCacheStoreVTable, on_restore_finish));
+
+    AbiKVCacheStore store(&short_vtable, file_store.opened.store, "kv", BLOCK_SIZE, 4,
+                          {file_store.provider->capabilities | OV_KVCACHE_CAP_RESTORE_STATS, std::nullopt});
+    EXPECT_FALSE(store.takes_restore_stats());
+    EXPECT_FALSE(store.report_restore_stats(RestoreStats{1, 2, 3, 4}));
+    EXPECT_EQ(RestoreSpy::calls, 0u);
+}
+
+TEST(TestAbiFileStoreProvider, RestoreStatsNameTheGroupOfTheView) {
+    auto file_store = open_file_store(/*num_blocks=*/4);
+    RestoreSpy::calls = 0;
+    OvKVCacheStoreVTable reporting = *file_store.opened.vtable;
+    reporting.on_restore_finish = &RestoreSpy::on_restore_finish;
+
+    AbiKVCacheStore store(&reporting, file_store.opened.store, "la", BLOCK_SIZE, 4,
+                          {file_store.provider->capabilities | OV_KVCACHE_CAP_RESTORE_STATS, std::nullopt});
+    ASSERT_TRUE(store.report_restore_stats(RestoreStats{1, 2, 3, 4}));
+    EXPECT_EQ(std::string(RestoreSpy::last.group, RestoreSpy::last.group_len), "la");
+}
+
+namespace {
+
+/// Records what a plugin is told about the tokens of linear-attention checkpoints.
+struct PrefixTokensSpy {
+    static inline size_t calls = 0;
+    static inline std::vector<OvKVCachePrefixTokens> items;
+    static inline std::vector<std::vector<int64_t>> token_copies;
+
+    static void reset() {
+        calls = 0;
+        items.clear();
+        token_copies.clear();
+    }
+
+    static OvKVCacheStatus announce(void* /*self*/, const OvKVCachePrefixTokens* announced, size_t count) {
+        ++calls;
+        for (size_t i = 0; i < count; ++i) {
+            items.push_back(announced[i]);
+            token_copies.emplace_back(announced[i].token_ids, announced[i].token_ids + announced[i].token_count);
+        }
+        return OV_KVCACHE_OK;
+    }
+};
+
+std::vector<PrefixTokens> make_prefix_tokens(const ContentHash& digest, std::vector<int64_t> token_ids) {
+    return {PrefixTokens{PrefixKey{1, digest}, std::make_shared<const std::vector<int64_t>>(std::move(token_ids))}};
+}
+
+}  // namespace
+
+TEST(TestAbiFileStoreProvider, PrefixTokensReachThePluginWhenItAdvertisesTheCapability) {
+    auto file_store = open_file_store(/*num_blocks=*/4);
+    PrefixTokensSpy::reset();
+    OvKVCacheStoreVTable announcing = *file_store.opened.vtable;
+    announcing.announce_prefix_tokens = &PrefixTokensSpy::announce;
+
+    AbiKVCacheStore store(&announcing, file_store.opened.store, "la", BLOCK_SIZE, 4,
+                          {file_store.provider->capabilities | OV_KVCACHE_CAP_PREFIX_TOKENS, std::nullopt});
+    ASSERT_TRUE(store.wants_prefix_tokens());
+
+    const ContentHash digest{0x1122334455667788ull, 0x99aabbccddeeff00ull};
+    store.announce_prefix_tokens(make_prefix_tokens(digest, {5, 6, 7, 8}));
+
+    ASSERT_EQ(PrefixTokensSpy::calls, 1u);
+    ASSERT_EQ(PrefixTokensSpy::items.size(), 1u);
+    EXPECT_EQ(PrefixTokensSpy::items[0].hash.lo, digest.lo);
+    EXPECT_EQ(PrefixTokensSpy::items[0].hash.hi, digest.hi);
+    EXPECT_EQ(PrefixTokensSpy::items[0].token_count, 4u);
+    EXPECT_EQ(PrefixTokensSpy::token_copies[0], (std::vector<int64_t>{5, 6, 7, 8}));
+}
+
+TEST(TestAbiFileStoreProvider, PrefixTokensAreNotSentWithoutTheCapabilityOrTheEntry) {
+    auto file_store = open_file_store(/*num_blocks=*/4);
+    PrefixTokensSpy::reset();
+    OvKVCacheStoreVTable announcing = *file_store.opened.vtable;
+    announcing.announce_prefix_tokens = &PrefixTokensSpy::announce;
+    const ContentHash digest{1, 2};
+
+    // The entry is there but the capability was not passed: token ids are user content, so they stay home.
+    AbiKVCacheStore without_capability(&announcing, file_store.opened.store, "la", BLOCK_SIZE, 4,
+                                       {file_store.provider->capabilities, std::nullopt});
+    EXPECT_FALSE(without_capability.wants_prefix_tokens());
+    without_capability.announce_prefix_tokens(make_prefix_tokens(digest, {1}));
+    EXPECT_EQ(PrefixTokensSpy::calls, 0u);
+
+    // The capability is advertised but the entry is not set.
+    auto other_file_store = open_file_store(/*num_blocks=*/4);
+    OvKVCacheStoreVTable without_entry = *other_file_store.opened.vtable;
+    without_entry.announce_prefix_tokens = nullptr;
+    AbiKVCacheStore without_function(&without_entry, other_file_store.opened.store, "la", BLOCK_SIZE, 4,
+                                     {other_file_store.provider->capabilities | OV_KVCACHE_CAP_PREFIX_TOKENS,
+                                      std::nullopt});
+    EXPECT_FALSE(without_function.wants_prefix_tokens());
+
+    // An ABI 1.2 plugin builds a vtable that ends before the entry.
+    auto third_file_store = open_file_store(/*num_blocks=*/4);
+    OvKVCacheStoreVTable short_vtable = *third_file_store.opened.vtable;
+    short_vtable.announce_prefix_tokens = &PrefixTokensSpy::announce;
+    short_vtable.struct_bytes = static_cast<uint32_t>(offsetof(OvKVCacheStoreVTable, announce_prefix_tokens));
+    AbiKVCacheStore too_short(&short_vtable, third_file_store.opened.store, "la", BLOCK_SIZE, 4,
+                              {third_file_store.provider->capabilities | OV_KVCACHE_CAP_PREFIX_TOKENS, std::nullopt});
+    EXPECT_FALSE(too_short.wants_prefix_tokens());
+    too_short.announce_prefix_tokens(make_prefix_tokens(digest, {1}));
+    EXPECT_EQ(PrefixTokensSpy::calls, 0u);
+}
+
+namespace {
+
+struct DestroySpy {
+    static inline size_t calls = 0;
+    static inline void (*real_destroy)(void*) = nullptr;
+
+    static void destroy(void* self) {
+        ++calls;
+        real_destroy(self);
+    }
+};
+
+}  // namespace
+
+TEST(TestAbiFileStoreProvider, ViewsOfOneInstanceShareItsLifetimeAndAreEachUsable) {
+    auto file_store = open_file_store(/*num_blocks=*/4);
+    DestroySpy::calls = 0;
+    DestroySpy::real_destroy = file_store.opened.vtable->destroy;
+    OvKVCacheStoreVTable counting = *file_store.opened.vtable;
+    counting.destroy = &DestroySpy::destroy;
+
+    auto instance = std::make_shared<AbiStoreInstance>(&counting, file_store.opened.store);
+    const AbiKVCacheStore::StoreInfo info{file_store.provider->capabilities, std::nullopt};
+    auto kv_view = std::make_unique<AbiKVCacheStore>(instance, "kv", BLOCK_SIZE, 4, info);
+    auto la_view = std::make_unique<AbiKVCacheStore>(instance, "la", BLOCK_SIZE, 4, info);
+    instance.reset();
+
+    ASSERT_TRUE(write_one(*kv_view, 7, make_block(1)));
+    EXPECT_TRUE(has_one(*kv_view, 7));
+    ASSERT_TRUE(write_one(*la_view, 8, make_block(2)));
+
+    // The instance outlives the view that was first closed.
+    kv_view.reset();
+    EXPECT_EQ(DestroySpy::calls, 0u);
+    std::vector<uint8_t> data;
+    ASSERT_TRUE(read_one(*la_view, 8, data));
+    EXPECT_EQ(data, make_block(2));
+
+    la_view.reset();
+    EXPECT_EQ(DestroySpy::calls, 1u);
+}
+
+TEST(TestAbiFileStoreProvider, ConcurrentWritesReadsAndDropsNeverExposeAHalfPublishedBlock) {
+    constexpr size_t num_keys = 8;
+    constexpr size_t rounds = 300;
+    auto store = open_store(/*num_blocks=*/num_keys);
+    std::atomic<size_t> failures{0};
+
+    std::thread writer([&] {
+        for (size_t round = 0; round < rounds; ++round) {
+            for (size_t key = 0; key < num_keys; ++key) {
+                try {
+                    write_one(*store, key, make_block(static_cast<uint8_t>(key)));
+                    drop_one(*store, (key + 3) % num_keys);
+                } catch (const std::exception&) {
+                    ++failures;
+                }
+            }
+        }
+    });
+    std::thread reader([&] {
+        for (size_t round = 0; round < rounds; ++round) {
+            for (size_t key = 0; key < num_keys; ++key) {
+                try {
+                    std::vector<uint8_t> data;
+                    if (read_one(*store, key, data) && data != make_block(static_cast<uint8_t>(key))) {
+                        ++failures;
+                    }
+                } catch (const std::exception&) {
+                    ++failures;
+                }
+            }
+        }
+    });
+    writer.join();
+    reader.join();
+
+    EXPECT_EQ(failures.load(), 0u);
+}
