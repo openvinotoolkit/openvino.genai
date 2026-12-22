@@ -168,6 +168,7 @@ from .py_openvino_genai import (
     CacheEvictionConfig,
     CacheOffloadConfig,
     CacheOffloadWritePolicy,
+    CacheStorePluginConfig,
     AggregationMode,
     SparseAttentionMode,
     SparseAttentionConfig,

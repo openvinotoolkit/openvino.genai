@@ -191,18 +191,21 @@ public:
      *                              They share the cache_size budget with KV. 0 when there is no such cache.
      * @param model_identity        Digest of the model's weights. When non-empty, the offload stores are
      *                              opened under namespaces derived from it, so entries a persistent store
-     *                              keeps for one model are never served to another.
+     *                              plugin keeps for one model are never served to another.
+     * @param model_identity_is_run_private  The identity is not one of the model but a name no later run will
+     *                              use, so a plugin purges the blocks of this run when the pipeline is gone.
      */
     static std::shared_ptr<CacheOrchestrator> create(
             ov::InferRequest& infer_request,
             SchedulerConfig& config,
             std::function<size_t(const std::string&, size_t)> get_available_memory,
             size_t hidden_state_bytes_per_token = 0,
-            const std::string& model_identity = {}) {
+            const std::string& model_identity = {},
+            bool model_identity_is_run_private = false) {
         config.validate();
 
         auto orchestrator = std::make_shared<CacheOrchestrator>();
-        orchestrator->m_offload = std::make_unique<CacheOffloadCoordinator>(model_identity);
+        orchestrator->m_offload = std::make_unique<CacheOffloadCoordinator>(model_identity, model_identity_is_run_private);
 
         auto [kv_mgr, la_mgr] = detect_cache_managers(infer_request, config);
 
@@ -277,11 +280,18 @@ public:
             groups.push_back({la_manager->get_block_layout().get_slot_size(), la_block_manager->get_block_size()});
         }
 
+        // What the plugin can do decides how the budgets are resolved, so it is inspected first.
+        StorePluginCaps plugin_caps;
+        if (offload_config.plugin.has_value()) {
+            plugin_caps = query_store_plugin_capabilities(offload_config.plugin->library_path,
+                                                          offload_config.plugin->provider_name,
+                                                          offload_config.plugin->debug_log_path);
+        }
         m_offload->enable(kv_manager,
                           kv_block_manager,
                           la_manager,
                           la_block_manager,
-                          resolve_offload_settings(offload_config, groups),
+                          resolve_offload_settings(offload_config, groups, plugin_caps),
                           device);
     }
 

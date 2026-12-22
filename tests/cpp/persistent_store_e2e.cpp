@@ -14,8 +14,10 @@
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "openvino/genai/visual_language/pipeline.hpp"
+#include "store_plugin_locator.hpp"
 
 using namespace ov::genai;
+using ov::genai::test::find_sample_plugin_library;
 
 namespace {
 
@@ -112,22 +114,28 @@ SchedulerConfig make_restart_scheduler_config() {
     return config;
 }
 
-/// Offload with every completed block stored right after the forward pass that completed it, in the in-tree store,
-/// which keeps its slots in `store_dir`.
-SchedulerConfig make_persistent_store_config(const std::string& store_dir, bool hybrid) {
+/// Offload with every completed block stored right after the forward pass that completed it, through the sample
+/// plugin's persistent provider, which keeps one file per block in `store_dir`; an empty @p plugin_path selects the
+/// in-tree store, which keeps its slots in `store_dir` as well.
+SchedulerConfig make_persistent_store_config(const std::string& plugin_path, const std::string& store_dir, bool hybrid) {
     auto config = make_restart_scheduler_config();
     CacheOffloadConfig offload;
     offload.kv_cache_dir = store_dir;
     // A linear-attention checkpoint is large, so a hybrid model's store holds only a few of them.
     offload.ssd_cache_capacity_gb = hybrid ? 6.0 : 2.0;
     offload.write_policy = CacheOffloadWritePolicy::WRITE_THROUGH;
+    if (!plugin_path.empty()) {
+        offload.plugin = CacheStorePluginConfig{};
+        offload.plugin->library_path = plugin_path;
+        offload.plugin->provider_name = "sample-persistent-file";
+    }
     config.cache_offload = offload;
     return config;
 }
 
 /// A pipeline that is gone leaves its completed blocks in the persistent store, and a new pipeline that gets the same
 /// prompt reads them back instead of recomputing them, with the same output as without any store.
-void run_restart_reuses_stored_blocks(const std::string& model_path, bool hybrid) {
+void run_restart_reuses_stored_blocks(const std::string& model_path, const std::string& plugin_path, bool hybrid) {
     // A hybrid model only reuses a prompt that crosses at least one linear-attention checkpoint interval.
     size_t repeats = hybrid ? 310 : 100;
     // A much longer prompt, to see a restore that goes past what one prefetch of the store can hold.
@@ -149,7 +157,7 @@ void run_restart_reuses_stored_blocks(const std::string& model_path, bool hybrid
     const auto store_dir = std::filesystem::temp_directory_path() / "openvino_genai_persistent_store_e2e";
     std::filesystem::remove_all(store_dir);
     std::filesystem::create_directories(store_dir);
-    const auto config = make_persistent_store_config(store_dir.string(), hybrid);
+    const auto config = make_persistent_store_config(plugin_path, store_dir.string(), hybrid);
 
     {
         ContinuousBatchingPipeline pipeline(model_path, config, device);
@@ -198,12 +206,36 @@ TEST(TestPersistentStoreEndToEnd, DiagnosticHybridRepeatedPromptPrefixCacheHitMa
     run_repeated_prompt_prefix_cache_hit_diagnostic(model_path);
 }
 
+TEST(TestPersistentStoreEndToEnd, NewPipelineReusesBlocksStoredByAnEarlierOne) {
+    const char* model_path = std::getenv(MODEL_PATH_ENV);
+    if (model_path == nullptr || *model_path == '\0') {
+        GTEST_SKIP() << MODEL_PATH_ENV << " is not set, skipping persistent store end-to-end test.";
+    }
+    const auto plugin_path = find_sample_plugin_library();
+    if (!plugin_path.has_value()) {
+        GTEST_SKIP() << "samples/c/kv_cache_store_plugin was not built (requires -DENABLE_SAMPLES=ON)";
+    }
+    run_restart_reuses_stored_blocks(model_path, *plugin_path, /*hybrid=*/false);
+}
+
+TEST(TestPersistentStoreEndToEnd, HybridModelNewPipelineReusesBlocksStoredByAnEarlierOne) {
+    const char* model_path = std::getenv(VLM_MODEL_PATH_ENV);
+    if (model_path == nullptr || *model_path == '\0') {
+        GTEST_SKIP() << VLM_MODEL_PATH_ENV << " is not set, skipping hybrid persistent store end-to-end test.";
+    }
+    const auto plugin_path = find_sample_plugin_library();
+    if (!plugin_path.has_value()) {
+        GTEST_SKIP() << "samples/c/kv_cache_store_plugin was not built (requires -DENABLE_SAMPLES=ON)";
+    }
+    run_restart_reuses_stored_blocks(model_path, *plugin_path, /*hybrid=*/true);
+}
+
 TEST(TestPersistentStoreEndToEnd, NewPipelineReusesBlocksOfTheInTreeStore) {
     const char* model_path = std::getenv(MODEL_PATH_ENV);
     if (model_path == nullptr || *model_path == '\0') {
         GTEST_SKIP() << MODEL_PATH_ENV << " is not set, skipping persistent store end-to-end test.";
     }
-    run_restart_reuses_stored_blocks(model_path, /*hybrid=*/false);
+    run_restart_reuses_stored_blocks(model_path, /*plugin_path=*/"", /*hybrid=*/false);
 }
 
 TEST(TestPersistentStoreEndToEnd, HybridModelNewPipelineReusesBlocksOfTheInTreeStore) {
@@ -211,7 +243,7 @@ TEST(TestPersistentStoreEndToEnd, HybridModelNewPipelineReusesBlocksOfTheInTreeS
     if (model_path == nullptr || *model_path == '\0') {
         GTEST_SKIP() << VLM_MODEL_PATH_ENV << " is not set, skipping hybrid persistent store end-to-end test.";
     }
-    run_restart_reuses_stored_blocks(model_path, /*hybrid=*/true);
+    run_restart_reuses_stored_blocks(model_path, /*plugin_path=*/"", /*hybrid=*/true);
 }
 
 namespace {
@@ -282,7 +314,7 @@ TEST(TestPersistentStoreEndToEnd, VlmNewPipelineReusesBlocksOfTheSamePictureOnly
     const auto store_dir = std::filesystem::temp_directory_path() / "openvino_genai_vlm_picture_store_e2e";
     std::filesystem::remove_all(store_dir);
     std::filesystem::create_directories(store_dir);
-    auto config = make_persistent_store_config(store_dir.string(), /*hybrid=*/true);
+    auto config = make_persistent_store_config(/*plugin_path=*/"", store_dir.string(), /*hybrid=*/true);
     config.cache_interval_multiplier = 1;
 
     {
