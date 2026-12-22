@@ -108,12 +108,13 @@ auto sparse_attention_config_docstring = R"(
     :type xattention_stride: int
 )";
 auto cache_offload_config_docstring = R"(
-    Configuration of the tiered KV cache offload. Setting SchedulerConfig.cache_offload enables it.
+    Configuration of the tiered KV / linear attention cache offload. Setting SchedulerConfig.cache_offload enables it.
 
     Offloaded blocks are rediscovered through the prefix-cache block hash, so offload requires
     SchedulerConfig.enable_prefix_caching and is currently not supported together with
     SchedulerConfig.use_cache_eviction, SchedulerConfig.use_sparse_attention, or models whose
-    sparse attention keeps index caches per block (QSA), or models with linear attention layers.
+    sparse attention keeps index caches per block (QSA). A model with linear attention layers offloads those too,
+    out of the same budget.
 
     The property SchedulerConfig.cache_offload returns a copy: assign the edited copy back to change it.
 

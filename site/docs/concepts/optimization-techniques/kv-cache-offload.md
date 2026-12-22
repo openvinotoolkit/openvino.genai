@@ -40,7 +40,7 @@ scheduler_config.cache_offload = offload;
 ov::genai::ContinuousBatchingPipeline pipe(models_path, scheduler_config, "GPU");
 ```
 
-Offload needs `enable_prefix_caching`. It cannot be combined with `use_cache_eviction`, `use_sparse_attention`, models whose sparse attention keeps an index cache per block, or models with linear attention layers; the pipeline rejects these configurations at creation.
+Offload needs `enable_prefix_caching`. It cannot be combined with `use_cache_eviction`, `use_sparse_attention`, or models whose sparse attention keeps an index cache per block; the pipeline rejects these configurations at creation.
 
 Setting `cache_offload` enables offload. The size of the store is set with `ssd_cache_capacity_gb` (GiB, fractions allowed), and `kv_cache_dir` has to name an existing, writable directory. All fields are described in [src/cpp/include/openvino/genai/cache_offload.hpp](../../../../src/cpp/include/openvino/genai/cache_offload.hpp).
 
@@ -58,7 +58,12 @@ scheduler_config.cache_offload = ov_genai.CacheOffloadConfig(
 
 ## Behavior Changes
 
+* A model with linear attention layers is offloaded as a hybrid model without any further setting: the linear-attention state is stored beside the KV blocks under one shared budget (see below).
 * Offload is configured with the flat fields of `CacheOffloadConfig` (`ssd_cache_capacity_gb`, `kv_cache_dir`, `write_policy`); there is no per-tier setting.
+
+## Hybrid Models
+
+For models with linear attention layers (see [Hybrid Attention Models Cache](./hybrid-attention-models-cache.md)), offload covers the linear-attention state as well. The budget is shared: the host splits `ssd_cache_capacity_gb` over the KV blocks and the checkpoints so that both cover the same number of tokens, and the pipeline fails to start when the budget cannot hold one block of each.
 
 ## Related Material
 

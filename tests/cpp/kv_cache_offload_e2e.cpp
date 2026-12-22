@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "openvino/genai/generation_config.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/genai/visual_language/pipeline.hpp"
 
 using namespace ov::genai;
 
@@ -258,12 +260,75 @@ TEST(TestKVCacheOffloadEndToEnd, RejectsConfigurationsTheBackendCannotServe) {
     EXPECT_THROW(ContinuousBatchingPipeline(model_path, with_eviction, offload_e2e_device()), ov::Exception);
 }
 
-TEST(TestKVCacheOffloadEndToEnd, RejectsModelsWithLinearAttentionCache) {
+namespace {
+
+/// Same request sequence as above for a hybrid model, with text-only prompts.
+std::vector<std::string> run_vlm_sequence(const std::string& model_path, bool use_offload, size_t num_kv_blocks) {
+    auto scheduler_config = make_scheduler_config(use_offload);
+    scheduler_config.num_kv_blocks = num_kv_blocks;
+    const bool is_gpu = offload_e2e_device().find("GPU") != std::string::npos;
+    if (is_gpu) {
+        scheduler_config.cache_interval_multiplier = 4;
+        scheduler_config.num_linear_attention_blocks = 6;
+    }
+    // The filler prompt below tokenizes much longer under this model's tokenizer than the
+    // default 512 budget assumes.
+    scheduler_config.max_num_batched_tokens = 2048;
+
+    const auto generation_config = make_greedy_config();
+    // A plain language model has no vision parts, so only the continuous batching pipeline can load it.
+    std::optional<ContinuousBatchingPipeline> language_pipeline;
+    std::optional<VLMPipeline> vlm_pipeline;
+    if (std::filesystem::exists(std::filesystem::path(model_path) / "openvino_model.xml")) {
+        language_pipeline.emplace(model_path, scheduler_config, offload_e2e_device());
+    } else {
+        ov::AnyMap properties;
+        properties.insert(ov::genai::scheduler_config(scheduler_config));
+        vlm_pipeline.emplace(model_path, offload_e2e_device(), properties);
+    }
+    auto generate = [&](const std::string& prompt) {
+        if (language_pipeline) {
+            auto results = language_pipeline->generate({prompt}, {generation_config});
+            EXPECT_FALSE(results.at(0).m_generation_ids.empty());
+            return results.at(0).m_generation_ids.at(0);
+        }
+        auto result = vlm_pipeline->generate(prompt, ov::genai::generation_config(generation_config));
+        EXPECT_FALSE(result.texts.empty());
+        return result.texts.at(0);
+    };
+
+    const std::string shared_prefix = repeat("The quick brown fox jumps over the lazy dog. ", is_gpu ? 12 : 40);
+    const std::string filler = repeat("Completely unrelated tokens to evict the cached prefix. ", is_gpu ? 30 : 80);
+
+    std::vector<std::string> outputs;
+    for (const std::string& prompt : {shared_prefix + " First continuation:",
+                                      filler,
+                                      shared_prefix + " Second continuation:"}) {
+        const auto started = std::chrono::steady_clock::now();
+        outputs.push_back(generate(prompt));
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        std::cout << "[offload=" << std::boolalpha << use_offload << "] request " << outputs.size() - 1 << " took "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms" << std::endl;
+    }
+    return outputs;
+}
+
+}  // namespace
+
+TEST(TestKVCacheOffloadEndToEnd, HybridModelProducesTheSameTextAsWithoutOffload) {
     const char* model_path = std::getenv(VLM_MODEL_PATH_ENV);
     if (model_path == nullptr || *model_path == '\0') {
         GTEST_SKIP() << VLM_MODEL_PATH_ENV << " is not set, skipping hybrid KV cache offload end-to-end test.";
     }
 
-    EXPECT_THROW(ContinuousBatchingPipeline(model_path, make_scheduler_config(/*use_offload=*/true), offload_e2e_device()),
-                 ov::Exception);
+    // The GPU prompts are shortened to fit the device cache while still forcing prefix eviction.
+    const size_t hybrid_num_kv_blocks = offload_e2e_device().find("GPU") != std::string::npos ? 24 : 32;
+
+    const auto baseline = run_vlm_sequence(model_path, /*use_offload=*/false, hybrid_num_kv_blocks);
+    const auto with_offload = run_vlm_sequence(model_path, /*use_offload=*/true, hybrid_num_kv_blocks);
+
+    ASSERT_EQ(baseline.size(), with_offload.size());
+    for (size_t i = 0; i < baseline.size(); ++i) {
+        EXPECT_EQ(with_offload[i], baseline[i]) << "request " << i << " diverged once offload was enabled";
+    }
 }

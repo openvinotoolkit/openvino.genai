@@ -71,7 +71,7 @@ void drop_hash(IKVCacheStore& store, size_t hash) {
 
 /// How many more blocks the store has room for without evicting; informational.
 size_t free_blocks(const IKVCacheStore& store) {
-    return dynamic_cast<const DefaultFileStore&>(store).get_num_free_blocks();
+    return dynamic_cast<const DefaultFileGroupStore&>(store).get_num_free_blocks();
 }
 
 void expect_store_is_usable(IKVCacheStore& store) {
@@ -94,6 +94,30 @@ TEST(TestStoreRegistry, DefaultConfigUsesTheInTreeFileStoreDirectly) {
     auto store = open_kv_cache_store(make_layout(), make_config(), "CPU", "kv");
     ASSERT_NE(store, nullptr);
     expect_store_is_usable(*store);
+}
+
+namespace {
+
+// A KV group of one-block slots and a linear-attention group of slots twice that size, as a hybrid model has.
+std::vector<StoreGroupSpec> make_group_specs(uint64_t kv_capacity_bytes, uint64_t la_capacity_bytes) {
+    return {StoreGroupSpec{"kv", make_layout(), kv_capacity_bytes},
+            StoreGroupSpec{"la", KVCacheDiskLayout({2 * BLOCK_SIZE}, {0}), la_capacity_bytes}};
+}
+
+}  // namespace
+
+TEST(TestStoreRegistry, GroupedStoreOfTheDefaultBackendHasAnIndependentStorePerGroup) {
+    const auto specs = make_group_specs(NUM_BLOCKS * BLOCK_SIZE, NUM_BLOCKS * 2 * BLOCK_SIZE);
+    auto stores = open_grouped_kv_cache_store(specs, make_config(), "CPU");
+    ASSERT_NE(stores, nullptr);
+    ASSERT_EQ(stores->group_count(), 2u);
+    auto kv = stores->group(0);
+    auto la = stores->group(1);
+
+    EXPECT_EQ(kv->block_bytes(), BLOCK_SIZE);
+    EXPECT_EQ(la->block_bytes(), 2 * BLOCK_SIZE);
+    ASSERT_TRUE(write_hash(*kv, 1, make_block(/*seed=*/3)));
+    EXPECT_FALSE(has_hash(*la, 1));
 }
 
 namespace {
@@ -175,7 +199,7 @@ TEST(TestStoreRegistry, DefaultStoreRejectsACapacityWhoseFileSizeOverflows) {
     const auto directory = std::filesystem::temp_directory_path() / "openvino_genai_overflow_test";
     std::filesystem::remove_all(directory);
     std::filesystem::create_directories(directory);
-    EXPECT_THROW(DefaultFileStore(directory, "kv", BLOCK_SIZE, std::numeric_limits<size_t>::max() / 2), ov::Exception);
+    EXPECT_THROW(DefaultFileStore(directory, {{"kv", BLOCK_SIZE, std::numeric_limits<size_t>::max() / 2}}), ov::Exception);
     std::filesystem::remove_all(directory);
 }
 

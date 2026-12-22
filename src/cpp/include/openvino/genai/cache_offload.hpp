@@ -14,7 +14,7 @@
 namespace ov::genai {
 
 /**
- * @brief Controls when device KV cache blocks are copied into the offload store.
+ * @brief Controls when device KV / linear attention cache blocks are copied into the offload store.
  * Eviction inside the store is always owned by the store itself.
  */
 enum class CacheOffloadWritePolicy {
@@ -23,13 +23,13 @@ enum class CacheOffloadWritePolicy {
 };
 
 /**
- * @brief Configuration of the tiered KV cache offload.
+ * @brief Configuration of the tiered KV / linear attention cache offload.
  *
  * Offloaded blocks are rediscovered through the prefix-cache block hash, so offload is only meaningful together with
  * `SchedulerConfig::enable_prefix_caching`. It is not supported together with `SchedulerConfig::use_cache_eviction`,
- * `SchedulerConfig::use_sparse_attention`, models whose sparse attention keeps index caches per block (QSA), or
- * models with linear attention layers.
- * Setting `SchedulerConfig::cache_offload` enables offload.
+ * `SchedulerConfig::use_sparse_attention`, or models whose sparse attention keeps index caches per block (QSA).
+ * Setting `SchedulerConfig::cache_offload` enables offload; a model with linear attention layers offloads those too,
+ * out of the same budget.
  */
 struct CacheOffloadConfig {
     /// When blocks are written to the store.

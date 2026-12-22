@@ -19,8 +19,9 @@ struct OffloadSettings {
     /// Existing directory of the SSD tier.
     std::string kv_cache_dir;
 
-    /// Byte budget of the store.
+    /// Byte budget of the KV group of the store, and of the linear attention group (0: no linear attention group).
     std::uint64_t capacity_bytes = 0;
+    std::uint64_t linear_attention_capacity_bytes = 0;
 
     /// Blocks queued for the writer thread per tier before further blocks are skipped. A block that is skipped breaks the
     /// prefix chain behind it, so the queue has to hold the blocks of a long prefill that the writer has not reached yet.
@@ -33,7 +34,7 @@ struct OffloadSettings {
     std::string to_string() const {
         std::ostringstream oss;
         oss << "kv_cache_dir=" << kv_cache_dir
-            << " capacity_bytes=" << capacity_bytes
+            << " kv_capacity_bytes=" << capacity_bytes << " la_capacity_bytes=" << linear_attention_capacity_bytes
             << " write_policy=" << (store_completed_blocks ? "WRITE_THROUGH" : "ON_EVICT");
         return oss.str();
     }
