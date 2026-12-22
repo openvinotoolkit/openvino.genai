@@ -3622,6 +3622,22 @@ def test_vlm_continuous_batching_echo_keeps_generated_tokens(
     assert generated[0] == generated[1]
 
 
+def test_vlm_continuous_batching_echo_with_chat_history(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline, cat_tensor: openvino.Tensor
+):
+    history = ChatHistory([{"role": "user", "content": PROMPTS[0]}])
+    texts = []
+    for echo in [False, True]:
+        # A repetition penalty below 1 favours the prompt tokens, so the output depends on them.
+        config = GenerationConfig(max_new_tokens=8, echo=echo, repetition_penalty=0.5)
+        results = ov_continuous_batching_pipe_qwen2vl.generate(
+            [history], images=[[cat_tensor]], generation_config=[config]
+        )
+        texts.append(results[0].texts[0])
+    assert len(texts[1]) > len(texts[0])
+    assert texts[1].endswith(texts[0])
+
+
 def test_vlm_pipeline_add_extension(cat_tensor, tmp_path: Path) -> None:
     models_path = _get_ov_model(MODEL_IDS[0])
     myadd_model_path = get_extension_model(models_path, tmp_path, "MyAdd")
