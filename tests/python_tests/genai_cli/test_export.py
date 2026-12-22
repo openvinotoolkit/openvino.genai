@@ -21,6 +21,7 @@ from genai_cli.utils import (
     EXPORTER_ONLY_MODELS,
     EXPORTS,
     SUPPORTED_ARCHITECTURES,
+    DEDICATED_NATIVE_EXPORT_TASKS,
     TASK_PIPELINES,
     TASK_SUBMODELS,
     download,
@@ -52,7 +53,8 @@ def test_every_native_exporter_is_tested():
     _import_exporter_modules()
     assert set(registered_exporters()) == set(SUPPORTED_ARCHITECTURES) | EXPORTER_ONLY_MODELS
     for model_type in SUPPORTED_ARCHITECTURES:
-        assert set(get_native_exporter(model_type, None).TASKS) <= set(TASK_PIPELINES)
+        tasks = set(get_native_exporter(model_type, None).TASKS)
+        assert tasks <= set(TASK_PIPELINES) | DEDICATED_NATIVE_EXPORT_TASKS
 
 
 def test_export(exported_model):
@@ -187,10 +189,12 @@ def test_asr_realtime_native_export(tmp_path, weight_format, disable_tokenizer, 
         _assert_paged_attention,
         _assert_split_artifacts,
         _compare_fp32_streaming,
-        _make_tiny_checkpoint,
     )
 
-    config, checkpoint = _make_tiny_checkpoint(tmp_path)
+    checkpoint = download("voxtral_realtime")
+    from transformers.models.voxtral_realtime.configuration_voxtral_realtime import VoxtralRealtimeConfig
+
+    config = VoxtralRealtimeConfig.from_pretrained(checkpoint)
     output = tmp_path / "exported"
     options = ["--group-size", "32"] if weight_format == "int4" else []
     if disable_tokenizer:

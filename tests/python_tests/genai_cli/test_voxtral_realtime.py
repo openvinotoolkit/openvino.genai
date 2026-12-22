@@ -3,8 +3,6 @@
 
 """Voxtral Realtime native-export tests."""
 
-import base64
-import json
 from pathlib import Path
 
 import numpy as np
@@ -16,56 +14,8 @@ from openvino_genai._cli.exporters.voxtral_realtime.export import (
     _audio_adapter,
     _audio_conv,
 )
-from transformers import AutoTokenizer
 from transformers.cache_utils import DynamicCache
-from transformers.models.voxtral_realtime.configuration_voxtral_realtime import VoxtralRealtimeConfig
-from transformers.models.voxtral_realtime.feature_extraction_voxtral_realtime import VoxtralRealtimeFeatureExtractor
 from transformers.models.voxtral_realtime.modeling_voxtral_realtime import VoxtralRealtimeForConditionalGeneration
-
-
-def _make_tiny_checkpoint(tmp_path: Path):
-    config = VoxtralRealtimeConfig(
-        audio_config={
-            "model_type": "voxtral_realtime_encoder",
-            "hidden_size": 32,
-            "intermediate_size": 64,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 4,
-            "num_mel_bins": 8,
-            "head_dim": 8,
-            "max_position_embeddings": 256,
-            "sliding_window": 32,
-        },
-        text_config={
-            "model_type": "voxtral_realtime_text",
-            "hidden_size": 32,
-            "intermediate_size": 64,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 8,
-            "vocab_size": 64,
-            "max_position_embeddings": 256,
-            "sliding_window": 32,
-        },
-    )
-    checkpoint = tmp_path / "checkpoint"
-    torch.manual_seed(10)
-    VoxtralRealtimeForConditionalGeneration(config).save_pretrained(checkpoint)
-    VoxtralRealtimeFeatureExtractor(feature_size=config.audio_config.num_mel_bins).save_pretrained(checkpoint)
-    tekken = {
-        "config": {"pattern": r"\S+|\s+", "default_vocab_size": 5, "default_num_special_tokens": 2},
-        "special_tokens": [
-            {"rank": 0, "token_str": "<unk>", "is_control": True},
-            {"rank": 1, "token_str": "<s>", "is_control": True},
-        ],
-        "vocab": [
-            {"rank": rank, "token_bytes": base64.b64encode(token).decode("ascii")}
-            for rank, token in enumerate((b"a", b"b", b"c", b"ab"))
-        ],
-    }
-    (checkpoint / "tekken.json").write_text(json.dumps(tekken), encoding="utf-8")
-    return config, checkpoint
 
 
 def _assert_split_artifacts(output: Path):

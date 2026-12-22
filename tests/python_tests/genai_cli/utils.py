@@ -13,8 +13,10 @@ from utils.network import retry_request
 # Tiny checkpoints of the model types genai-cli exports natively.
 SUPPORTED_ARCHITECTURES = {
     "molmo2": "optimum-intel-internal-testing/tiny-random-molmo2",
+    "voxtral_realtime": "optimum-intel-internal-testing/tiny-random-voxtral",
 }
-EXPORTER_ONLY_MODELS = {"voxtral_realtime"}
+EXPORTER_ONLY_MODELS = set()
+DEDICATED_NATIVE_EXPORT_TASKS = {"automatic-speech-recognition"}
 
 # The OpenVINO GenAI pipeline and the IRs of every task the native exporters produce.
 TASK_PIPELINES = {
@@ -29,7 +31,10 @@ TASK_SUBMODELS = {
 }
 
 EXPORTS = [
-    (model_type, task) for model_type in SUPPORTED_ARCHITECTURES for task in get_native_exporter(model_type, None).TASKS
+    (model_type, task)
+    for model_type in SUPPORTED_ARCHITECTURES
+    for task in get_native_exporter(model_type, None).TASKS
+    if task in TASK_PIPELINES
 ]
 
 
