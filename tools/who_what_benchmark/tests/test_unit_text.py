@@ -3,6 +3,46 @@
 
 from types import SimpleNamespace
 from whowhatbench.text_evaluator import TextEvaluator
+from whowhatbench.wwb import _should_use_chat_template
+
+
+def test_kld_disables_chat_template_by_default():
+    args = SimpleNamespace(
+        metrics=["kl_divergency"],
+        omit_chat_template=False,
+        force_chat_template=False,
+        llamacpp=False,
+        llamacpp_chat=False,
+    )
+    tokenizer = SimpleNamespace(chat_template="template")
+
+    assert _should_use_chat_template(args, tokenizer) is False
+
+
+def test_kld_chat_template_can_be_enabled_explicitly():
+    args = SimpleNamespace(
+        metrics=["kl_divergency"],
+        omit_chat_template=False,
+        force_chat_template=True,
+        llamacpp=False,
+        llamacpp_chat=False,
+    )
+    tokenizer = SimpleNamespace(chat_template="template")
+
+    assert _should_use_chat_template(args, tokenizer) is True
+
+
+def test_non_kld_keeps_automatic_chat_template_behavior():
+    args = SimpleNamespace(
+        metrics=["similarity"],
+        omit_chat_template=False,
+        force_chat_template=False,
+        llamacpp=False,
+        llamacpp_chat=False,
+    )
+    tokenizer = SimpleNamespace(chat_template="template")
+
+    assert _should_use_chat_template(args, tokenizer) is True
 
 
 def test_text_evaluator_batch_generation_path(monkeypatch):

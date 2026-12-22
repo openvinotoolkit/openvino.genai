@@ -75,6 +75,16 @@ def positive_integer(value: str) -> int:
     return value
 
 
+def _should_use_chat_template(args, tokenizer):
+    if args.omit_chat_template:
+        return False
+    if args.llamacpp:
+        return args.llamacpp_chat or args.force_chat_template
+    if Metrics.KL_DIVERGENCY.value in args.metrics and not args.force_chat_template:
+        return False
+    return tokenizer is not None and tokenizer.chat_template is not None
+
+
 class NewlineHelpFormatter(argparse.HelpFormatter):
     def _split_lines(self, text, width):
         lines = []
@@ -112,6 +122,11 @@ def parse_args():
         action="store_true",
         help="Do not apply the default chat template if it's present for LLMs."
         " The flag is ignored for VLMs because they depend on the chat template to merge images and text.",
+    )
+    parser.add_argument(
+        "--force-chat-template",
+        action="store_true",
+        help="Force chat templating for KLD on text models; raw-text prompts are the default.",
     )
     parser.add_argument(
         "--chat-template-source",
@@ -1359,13 +1374,7 @@ def create_evaluator(base_model, args):
 
         if task == "text":
             tokenizer = load_tokenizer(args) if not args.llamacpp else None
-
-            if args.llamacpp:
-                use_chat_template = args.llamacpp_chat and not args.omit_chat_template
-            else:
-                use_chat_template = (
-                    tokenizer is not None and tokenizer.chat_template is not None and not args.omit_chat_template
-                )
+            use_chat_template = _should_use_chat_template(args, tokenizer)
 
             return EvaluatorCLS(
                 base_model=base_model,
