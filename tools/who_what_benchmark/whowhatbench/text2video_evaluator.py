@@ -1,10 +1,12 @@
 import os
 import logging
+from functools import partial
 from pathlib import Path
 from typing import Any, Union
 
 import json
 import pandas as pd
+from PIL import Image
 from tqdm import tqdm
 from transformers import set_seed
 from diffusers.utils import export_to_video
@@ -22,16 +24,14 @@ logger = logging.getLogger(__name__)
 LTX2_5_PROMPTS_FILE = "text_to_video_ltx2_5_prompts.json"
 
 
-def _transformer_config_value(model, key: str):
-    """`key` of the transformer config of a Diffusers or Optimum Intel pipeline, or of the model directory of a
-    GenAI pipeline (GenAIModelWrapper); None when it is not set."""
-    config = getattr(getattr(model, "transformer", None), "config", None)
+def _component_config(model, component: str, config_file: str) -> dict:
+    """The config of `component` of a Diffusers or Optimum Intel pipeline, or its `config_file` in the model directory
+    of a GenAI pipeline (GenAIModelWrapper); empty when there is none."""
+    config = getattr(getattr(model, component, None), "config", None)
     if config is None and getattr(model, "model_dir", None) is not None:
-        config_path = Path(model.model_dir) / "transformer" / "config.json"
+        config_path = Path(model.model_dir) / component / config_file
         config = json.loads(config_path.read_text()) if config_path.is_file() else None
-    if isinstance(config, dict):
-        return config.get(key)
-    return getattr(config, key, None)
+    return dict(config or {})
 
 
 def is_ltx2_5_pipeline(model) -> bool:
@@ -40,30 +40,32 @@ def is_ltx2_5_pipeline(model) -> bool:
     Diffusers tells LTX-2.5 checkpoints apart by their transformer config: `use_keyframes_abs_pos_embedding`
     ("LTX-2.5 and later"), which LTX-Video and LTX-2.0/2.3 do not set.
     """
-    return bool(_transformer_config_value(model, "use_keyframes_abs_pos_embedding"))
-
-
-def is_ltx2_5_distilled(model) -> bool | None:
-    """Whether the transformer of an LTX-2.5 pipeline is the distilled one; None when that is not known.
-
-    Lightricks/LTX-2.5-Diffusers ships the distilled transformer in `transformer/` and the full one in
-    `transformer_full/`, with configs that do not tell them apart. A pipeline loaded by Diffusers records the folder
-    its transformer comes from in the transformer config (`_name_or_path`), and an Optimum Intel export keeps it.
-    A transformer loaded on its own records only the repository, so it is not known.
-    """
-    source = str(_transformer_config_value(model, "_name_or_path") or "").replace("\\", "/").rstrip("/")
-    return {"transformer": True, "transformer_full": False}.get(source.rsplit("/", 1)[-1])
+    return bool(_component_config(model, "transformer", "config.json").get("use_keyframes_abs_pos_embedding"))
 
 
 def check_ltx2_5_distilled(model) -> None:
-    """Raises unless the transformer of an LTX-2.5 pipeline is known to be the distilled one (see
-    is_ltx2_5_distilled): LTX-2.5 is sampled only with the recipe of that transformer (ltx2_distilled_gen_video_fn)."""
-    if not is_ltx2_5_distilled(model):
+    """Raises unless an LTX-2.5 pipeline is set up for its distilled transformer, the only one supported.
+
+    The transformer configs of Lightricks/LTX-2.5-Diffusers do not tell its distilled (`transformer/`) and full
+    (`transformer_full/`) transformers apart. Its scheduler takes the sigmas as given, as the distilled sigma schedule
+    needs, and its model card turns on `use_dynamic_shifting` and `shift_terminal` for the full transformer. The
+    scheduler config is saved with the pipeline and copied to its exports. The folder that the transformer config
+    records (`_name_or_path`) is the one of the last load, so it tells only a transformer loaded from
+    `transformer_full/` apart.
+    """
+    scheduler = _component_config(model, "scheduler", "scheduler_config.json")
+    source = str(_component_config(model, "transformer", "config.json").get("_name_or_path") or "")
+    if (
+        scheduler.get("use_dynamic_shifting")
+        or scheduler.get("shift_terminal")
+        or source.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] == "transformer_full"
+    ):
         raise ValueError(
-            "LTX-2.5 is supported only with its distilled transformer, from the `transformer/` folder of "
-            "Lightricks/LTX-2.5-Diffusers, but the transformer config of this pipeline records "
-            f"{_transformer_config_value(model, '_name_or_path')!r}, not that folder. The full transformer "
-            "(`transformer_full/`) is not supported, and a transformer loaded on its own records only the repository."
+            "LTX-2.5 is supported only with its distilled transformer currently, but this pipeline is set up for the "
+            f"full one (`transformer_full/` of Lightricks/LTX-2.5-Diffusers): its transformer config records {source!r},"
+            f"and its scheduler has use_dynamic_shifting={scheduler.get('use_dynamic_shifting')} and "
+            f"shift_terminal={scheduler.get('shift_terminal')}, while the distilled sigma schedule needs a scheduler "
+            "that takes the sigmas as given."
         )
 
 
@@ -96,27 +98,31 @@ def ltx2_distilled_gen_video_fn(
     generator=None,
     decode_timestep=None,
     decode_noise_scale=None,
+    is_genai=False,
     **_ignored,
 ):
-    """Generation function of LTX-2.5 pipelines (Diffusers or Optimum Intel), whose transformer is distilled.
+    """Generation function of LTX-2.5 pipelines, with distilled version of the transformer: Diffusers,
+    Optimum Intel pipelines, and GenAI Text2VideoPipeline with `is_genai`.
 
     The recipe fixes the schedule and the guidance, so the evaluator's negative_prompt, num_inference_steps,
     guidance_scale and guidance_rescale are ignored. max_sequence_length is left at the pipeline default too.
-    decode_timestep and decode_noise_scale are passed when given.
+    decode_timestep and decode_noise_scale are passed when given. GenAI gets the whole recipe as well rather than the
+    defaults for an export, and no num_inference_steps, which override the sigmas otherwise.
     """
     decode_kwargs = {"decode_timestep": decode_timestep, "decode_noise_scale": decode_noise_scale}
+    kwargs = {
+        "width": int(width),
+        "height": int(height),
+        "num_frames": int(num_frames),
+        "frame_rate": float(frame_rate),
+        "generator": generator,
+        **ltx2_distilled_kwargs(),
+        **{key: value for key, value in decode_kwargs.items() if value is not None},
+    }
+    if is_genai:
+        return [Image.fromarray(frame) for frame in model.generate(prompt, **kwargs).video.data[0]]
     with torch.no_grad():
-        output = model(
-            prompt=prompt,
-            width=int(width),
-            height=int(height),
-            num_frames=int(num_frames),
-            frame_rate=float(frame_rate),
-            generator=generator,
-            **ltx2_distilled_kwargs(),
-            **{key: value for key, value in decode_kwargs.items() if value is not None},
-        )
-    return output.frames[0]
+        return model(prompt=prompt, **kwargs).frames[0]
 
 
 @register_evaluator("text-to-video")
@@ -156,8 +162,8 @@ class Text2VideoEvaluator(BaseEvaluator):
     ) -> None:
         """
         An LTX-2.5 pipeline (see is_ltx2_5_pipeline) must have the distilled transformer (see check_ltx2_5_distilled).
-        It is sampled with the recipe of that transformer (ltx2_distilled_gen_video_fn) and, without test_data, with
-        the prompts of LTX2_5_PROMPTS_FILE.
+        It is sampled with the recipe of that transformer (ltx2_distilled_gen_video_fn), with is_genai in place of
+        gen_video_fn, and, without test_data, with the prompts of LTX2_5_PROMPTS_FILE.
 
         :param num_inference_steps: DEF_NUM_INF_STEPS by default. Cannot be given for LTX-2.5.
         :param num_frames: The frame count of every video. By default a "num_frames" column of the prompts is used,
@@ -282,22 +288,18 @@ class Text2VideoEvaluator(BaseEvaluator):
         ltx2_5 = is_ltx2_5_pipeline(model)
         if ltx2_5:
             check_ltx2_5_distilled(model)
-            if self.is_genai:
-                raise ValueError(
-                    "LTX-2.5 is sampled with the fixed sigma schedule its distilled transformer was trained for, "
-                    "which the GenAI Text2VideoPipeline does not take. Use Optimum Intel (the default) or Diffusers "
-                    "(--hf)."
-                )
             if self.num_inference_steps_given:
                 raise ValueError(
                     "--num-inference-steps cannot be used with LTX-2.5: the sigma schedule of its distilled "
                     "transformer (diffusers' DISTILLED_SIGMA_VALUES) fixes the steps."
                 )
-        if gen_video_fn is not None:
-            generation_fn = gen_video_fn
-        elif ltx2_5:
+        # wwb's GenAI callback (genai_gen_text2video) passes no sigma schedule, so the distilled recipe replaces it
+        distilled = ltx2_5 and (gen_video_fn is None or self.is_genai)
+        if distilled:
             logger.info("LTX-2.5 pipeline: sampling with the distilled sigma schedule and no guidance")
-            generation_fn = ltx2_distilled_gen_video_fn
+            generation_fn = partial(ltx2_distilled_gen_video_fn, is_genai=self.is_genai)
+        elif gen_video_fn is not None:
+            generation_fn = gen_video_fn
         else:
             generation_fn = default_gen_video_fn
 
@@ -318,7 +320,7 @@ class Text2VideoEvaluator(BaseEvaluator):
                 logger.info(f"LTX-2.5 pipeline: using the prompts, sizes and frame counts of {prompts_file}")
             data = pd.DataFrame.from_dict(self.collect_default_data(prompts_file))
 
-        if generation_fn is ltx2_distilled_gen_video_fn:
+        if distilled:
             if "guidance_scale" in data and (data["guidance_scale"] != 1.0).any():
                 raise ValueError("LTX-2.5 distilled generation requires guidance_scale=1.0.")
             data["guidance_scale"] = 1.0

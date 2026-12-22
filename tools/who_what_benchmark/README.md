@@ -312,12 +312,13 @@ config (`use_keyframes_abs_pos_embedding`):
 
 - Its prompts come from `whowhatbench/prompts/text_to_video_ltx2_5_prompts.json`: the default prompts at 1024x512 and
   129 frames. `--video-frames-num` still sets one frame count for every prompt.
-- Only the distilled transformer, the `transformer/` folder of `Lightricks/LTX-2.5-Diffusers`, is supported. WWB checks
-  the folder that the transformer config records, and stops with an error for the full transformer
-  (`transformer_full/`) or a transformer loaded on its own, which records no folder.
+- Only the distilled transformer, the `transformer/` folder of `Lightricks/LTX-2.5-Diffusers`, is supported. WWB
+  checks that the pipeline is set up for it as on the model card: its scheduler takes the sigmas as given
+  (`use_dynamic_shifting` and `shift_terminal` off, as in the `scheduler/` folder), and its transformer isn't loaded
+  from `transformer_full/`. A pipeline set up for the full transformer stops with an error.
 - The distilled transformer is sampled with the sigma schedule it was distilled for (diffusers'
-  `DISTILLED_SIGMA_VALUES`) and with CFG, STG and modality guidance off. So it takes no `--num-inference-steps`, and
-  isn't supported with `--genai`, whose pipeline takes no sigma schedule.
+  `DISTILLED_SIGMA_VALUES`) and with CFG, STG and modality guidance off, with `--genai` too. So it takes no
+  `--num-inference-steps`.
 
 LTX-2.5 needs `diffusers>=0.40.0` and `transformers>=5.10.0`.
 
@@ -325,6 +326,7 @@ LTX-2.5 needs `diffusers>=0.40.0` and `transformers>=5.10.0`.
 optimum-cli export openvino -m Lightricks/LTX-2.5-Diffusers ltx25-model
 wwb --base-model Lightricks/LTX-2.5-Diffusers --gt-data ltx25_test/gt.csv --model-type text-to-video --hf --torch-dtype bf16
 wwb --target-model ltx25-model --gt-data ltx25_test/gt.csv --model-type text-to-video --output ltx25_optimum
+wwb --target-model ltx25-model --gt-data ltx25_test/gt.csv --model-type text-to-video --genai --output ltx25_genai
 ```
 
 The target run must use the same `--video-frames-num` and `--seed` as the reference run. Videos of different sizes

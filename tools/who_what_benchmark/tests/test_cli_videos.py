@@ -3,7 +3,7 @@ import sys
 import pandas as pd
 import pytest
 from test_cli_image import get_similarity
-from conftest import convert_model, get_model_snapshot, run_wwb
+from conftest import convert_model, run_wwb
 from whowhatbench.whowhat_metrics import VideoSimilarity
 
 
@@ -359,16 +359,17 @@ def test_video_model_genai_with_lora(model_id, model_type, tmp_path):
 @pytest.mark.ltx2_5
 @pytest.mark.xfail(sys.platform == "darwin", reason="Not enough memory on macOS CI runners. Ticket CVS-179749")
 @pytest.mark.xfail(sys.platform == "win32", reason="Access violation in OVLTXPipeline on Windows. Ticket CVS-179750")
-def test_video_model_ltx2_5(tmp_path):
-    """LTX-2.5 is recognized without options: the distilled recipe and the sizes of its prompts (1024x512)."""
+@pytest.mark.parametrize("backend_args", [[], ["--genai"]], ids=["optimum", "genai"])
+def test_video_model_ltx2_5(tmp_path, backend_args):
+    """LTX-2.5 is recognized without options, for Optimum Intel and GenAI targets: the distilled recipe and the sizes
+    of its prompts (1024x512)."""
     model_id = "optimum-intel-internal-testing/tiny-random-ltx2.5"
     gt_file = tmp_path / "gt.csv"
     model_path = convert_model(model_id)
-    base_model = get_model_snapshot(model_id)  # the snapshot that convert_model exported
     # --video-frames-num replaces the 129 frames of the LTX-2.5 prompts, to keep the test light
     video_args = ["--model-type", "text-to-video", "--num-samples", "1", "--video-frames-num", "33"]
 
-    output = run_wwb(["--base-model", base_model, "--gt-data", gt_file, "--hf", *video_args])
+    output = run_wwb(["--base-model", model_id, "--gt-data", gt_file, "--hf", *video_args])
     assert "LTX-2.5 pipeline: sampling with the distilled sigma schedule" in output
     gt = pd.read_csv(gt_file)
     assert gt[["width", "height", "num_frames"]].values.tolist() == [[1024, 512, 33]]
@@ -376,6 +377,7 @@ def test_video_model_ltx2_5(tmp_path):
 
     output = run_wwb(
         ["--target-model", model_path, "--gt-data", gt_file, "--device", "CPU", "--output", tmp_path, *video_args]
+        + backend_args
     )
 
     assert "LTX-2.5 pipeline: sampling with the distilled sigma schedule" in output
