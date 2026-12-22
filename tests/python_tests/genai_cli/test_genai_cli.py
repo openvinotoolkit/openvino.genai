@@ -523,6 +523,72 @@ def test_molmo2_hub_download_includes_pytorch_weights():
     assert downloaded == set(files) - {"model_and_optim/__0_0.distcp", "model_and_optim/.metadata", "config.yaml"}
 
 
+def test_qwen2_vl_exporter_registration():
+    from openvino_genai._cli.exporters import get_native_exporter
+    from openvino_genai._cli.exporters.qwen2_vl import Qwen2VLExporter
+
+    assert get_native_exporter("qwen2_vl", None) is Qwen2VLExporter
+    assert get_native_exporter("qwen2_vl", "transformers") is Qwen2VLExporter
+    assert get_native_exporter("qwen2_vl", "diffusers") is None
+    # Qwen2.5-VL and Qwen3-VL are different model types, still exported by optimum-intel.
+    assert get_native_exporter("qwen2_5_vl", None) is None
+    assert Qwen2VLExporter.TASKS == ("image-text-to-text",)
+    assert Qwen2VLExporter.TRANSFORMERS_VERSION == "4.57.6"
+    # transformers implements Qwen2-VL natively.
+    assert Qwen2VLExporter.REQUIRES_REMOTE_CODE is False
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--task", "text-generation-with-past"], "text-generation-with-past"),
+        (["--disable-stateful"], "--disable-stateful"),
+        (["--weight-format", "int8", "--group-size", "64"], "--group-size"),
+        (["--dataset", "contextual"], "Data-aware compression"),
+    ],
+)
+def test_qwen2_vl_exporter_rejects_unsupported_options(tmp_path, monkeypatch, capsys, options, message):
+    monkeypatch.setattr(uv_env, "reexec_with", lambda *args: pytest.fail("must fail before re-executing"))
+    model_dir = _checkpoint(tmp_path, "qwen2_vl")
+    with pytest.raises(SystemExit) as error:
+        cli_main.main(["export", "-m", str(model_dir), *options, str(tmp_path / "out")])
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_qwen2_vl_export_needs_no_remote_code(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(uv_env, "is_satisfied", lambda requirement: False)
+    monkeypatch.setattr(uv_env, "reexec_with", lambda requirements, argv: calls.append(requirements) or 0)
+    model_dir = _checkpoint(tmp_path, "qwen2_vl")
+    assert cli_main.main(["export", "-m", str(model_dir), "--task", "image-text-to-text", "out"]) == 0
+    assert calls == [["transformers==4.57.6"]]
+
+
+def test_qwen2_vl_hub_download_skips_remote_code():
+    from huggingface_hub.utils import filter_repo_objects
+
+    from openvino_genai._cli.exporters.qwen2_vl import export as qwen2_vl
+
+    files = [
+        "config.json",
+        "generation_config.json",
+        "preprocessor_config.json",
+        "model.safetensors",
+        "model-00001-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "pytorch_model.bin",
+        "chat_template.jinja",
+        "merges.txt",
+        "vocab.json",
+        "tokenizer.json",
+        "README.md",
+        "modeling_custom.py",
+    ]
+    downloaded = set(filter_repo_objects(files, allow_patterns=qwen2_vl._ALLOW_PATTERNS))
+    assert downloaded == set(files) - {"README.md", "modeling_custom.py"}
+
+
 def test_uv_resolves_requirements_without_excluded_distributions():
     pins = uv_env.compile_requirements(["transformers==4.57.6"], exclude=["numpy", "torch"])
     assert pins["transformers"] == "transformers==4.57.6"

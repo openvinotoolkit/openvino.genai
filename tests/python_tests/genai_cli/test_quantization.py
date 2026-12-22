@@ -6,7 +6,7 @@
 import openvino as ov
 import pytest
 
-from genai_cli.utils import TASK_SUBMODELS, download, export, generates_text, num_compressed_weight_nodes
+from genai_cli.utils import download, export, generates_text, num_compressed_weight_nodes, submodels
 
 # Submodel that gets the compression requested with --weight-format.
 TASK_COMPRESSED_SUBMODEL = {
@@ -17,6 +17,11 @@ INT8_SYM_SUBMODELS_WEIGHT_NODES = {
     "molmo2": {
         "openvino_text_embeddings_model.xml": {"int8": 1},
         "openvino_vision_embeddings_model.xml": {"int8": 26},
+    },
+    "qwen2_vl": {
+        "openvino_text_embeddings_model.xml": {"int8": 1},
+        "openvino_vision_embeddings_model.xml": {"int8": 1},
+        "openvino_vision_embeddings_merger_model.xml": {"int8": 10},
     },
 }
 
@@ -94,6 +99,70 @@ WEIGHT_COMPRESSION_CONFIGURATIONS = [
         {"int8": 23, "int4": 21, "f8e4m3": 21},
         {"mode": "cb4"},
     ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int8"],
+        {"int8": 30},
+        {"mode": "int8_asym"},
+    ),
+    # The hidden size of the tiny model (64) is smaller than the default group size, these layers stay int8.
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int4"],
+        {"int8": 2, "int4": 4},
+        {"mode": "int4_asym", "ratio": "1.0", "group_size": "128"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int4", "--ratio", "0.8", "--group-size", "-1"],
+        {"int8": 14, "int4": 16},
+        {"mode": "int4_asym", "ratio": "0.8", "group_size": "-1"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int4", "--group-size", "16", "--all-layers"],
+        {"int4": 30},
+        {"mode": "int4_asym", "group_size": "16", "all_layers": "True"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int4", "--group-size", "16", "--ratio", "0.5", "--backup-precision", "none"],
+        {"int4": 12},
+        {"mode": "int4_asym", "ratio": "0.5", "backup_mode": "none"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int4", "--sym", "--group-size", "48", "--group-size-fallback", "adjust"],
+        {"int8": 2, "int4": 14},
+        {"mode": "int4_sym", "group_size": "48"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int4", "--group-size", "16", "--awq"],
+        {"int8": 2, "int4": 28},
+        {"mode": "int4_asym", "group_size": "16", "awq": "True"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "mxfp4"],
+        {"f4e2m1": 14, "f8e8m0": 15, "f8e4m3": 1},
+        {"mode": "mxfp4"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "cb4"],
+        {"int8": 16, "int4": 14, "f8e4m3": 14},
+        {"mode": "cb4"},
+    ),
 ]
 
 
@@ -106,7 +175,7 @@ def test_weight_compression(tmp_path, model_type, task, options, expected_num_we
     export(download(model_type), tmp_path, model_type, ["--task", task, *options])
     num_weight_nodes = {
         submodel: num_compressed_weight_nodes(ov.Core().read_model(tmp_path / submodel))
-        for submodel in TASK_SUBMODELS[task]
+        for submodel in submodels(model_type, task)
     }
     compressed_submodel = TASK_COMPRESSED_SUBMODEL[task]
     assert num_weight_nodes == {

@@ -9,6 +9,7 @@ consume optimum-intel exports.
 """
 
 import gc
+import json
 import logging
 import shutil
 from collections.abc import Sequence
@@ -52,11 +53,44 @@ def torch_export(model, args: tuple = (), kwargs: dict[str, Any] | None = None, 
     return ep
 
 
-def convert_exported_program(ep, input_names: Sequence[str], output_names: Sequence[str]) -> ov.Model:
-    """Converts a torch.export ExportedProgram to ov.Model and names its inputs and outputs."""
+def _read_sizes_from(ep, input_name: str) -> None:
+    """Makes the graph read the dynamic sizes the user input ``input_name`` has from that input.
+
+    torch.export gives inputs that share a dynamic dimension (e.g. the batch of the inputs embeddings, the attention mask
+    and the KV cache) one symbol and reads its value from any of them. Graph transformations that replace some of these
+    inputs, like the SDPA -> PagedAttention transformation (that removes the attention mask and the KV cache), then
+    leave the shapes computed from inputs that no longer exist.
+    """
+    import torch
+
+    source = next(node for node in ep.graph.nodes if node.op == "placeholder" and node.name == input_name)
+    dims = {}
+    for dim, size in enumerate(source.meta["val"].shape):
+        if isinstance(size, torch.SymInt):
+            dims.setdefault(size.node.expr, dim)
+    for node in ep.graph.nodes:
+        if node.op != "call_function" or node.target is not torch.ops.aten.sym_size.int:
+            continue
+        tensor, dim = node.args
+        size = tensor.meta["val"].shape[dim]
+        if tensor is not source and isinstance(size, torch.SymInt) and size.node.expr in dims:
+            node.args = (source, dims[size.node.expr])
+    ep.graph.eliminate_dead_code()
+    ep.graph_module.recompile()
+
+
+def convert_exported_program(
+    ep, input_names: Sequence[str], output_names: Sequence[str], size_source: str | None = None
+) -> ov.Model:
+    """Converts a torch.export ExportedProgram to ov.Model and names its inputs and outputs.
+
+    ``size_source`` names the user input the dynamic sizes it shares with other inputs are read from.
+    """
     # The training IR keeps autocast / grad-mode regions as higher-order ops. Lowering with an empty decomposition
     # table inlines them while keeping operations such as scaled_dot_product_attention intact for OpenVINO fusions.
     ep = ep.run_decompositions(decomp_table={})
+    if size_source is not None:
+        _read_sizes_from(ep, size_source)
     ov_model = ov.convert_model(ep)
     if len(ov_model.inputs) != len(input_names) or len(ov_model.outputs) != len(output_names):
         raise RuntimeError(
@@ -334,6 +368,15 @@ def copy_model_files(src_dir: Path, output: Path) -> None:
         # Hub cache files are read-only: copy the content only and replace files of a previous export.
         dst.unlink(missing_ok=True)
         shutil.copyfile(src, dst)
+
+
+def processor_chat_template(model_dir: Path) -> str | None:
+    """The chat template of the processor (chat_template.jinja or chat_template.json), which also lays out images."""
+    if (model_dir / "chat_template.jinja").is_file():
+        return (model_dir / "chat_template.jinja").read_text(encoding="utf-8")
+    if (model_dir / "chat_template.json").is_file():
+        return json.loads((model_dir / "chat_template.json").read_text(encoding="utf-8")).get("chat_template")
+    return None
 
 
 def convert_tokenizer(model_dir: Path, output: Path, chat_template: str | None = None) -> None:

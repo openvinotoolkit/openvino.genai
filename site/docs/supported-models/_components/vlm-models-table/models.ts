@@ -240,6 +240,7 @@ export const VLM_MODELS: VLMModelType[] = [
           'https://huggingface.co/Qwen/Qwen2-VL-7B-Instruct',
           'https://huggingface.co/Qwen/Qwen2-VL-2B',
           'https://huggingface.co/Qwen/Qwen2-VL-7B',
+          'https://huggingface.co/opendatalab/MinerU2.5-Pro-2604-1.2B',
         ],
       },
     ],
