@@ -300,7 +300,6 @@ void LLMInferWrapper::trim_kv_cache(const size_t tokens_to_remove) {
 }
 
 void LLMInferWrapper::reset_state() {
-    raw_perf_metrics.m_inference_durations =  {{ ov::genai::MicroSeconds(0.0f) }};
     return m_request.reset_state();
 }
 
@@ -457,6 +456,11 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
     auto& raw_perf_counters = m_sd_perf_metrics.raw_metrics;
     m_sd_perf_metrics.num_accepted_tokens = 0;
     m_sd_perf_metrics.num_draft_tokens = 0;
+    // Not in reset_state(): chat mode keeps the KV cache between calls, but metrics are per call.
+    m_main_request->raw_perf_metrics = RawPerfMetrics{};
+    m_main_request->raw_perf_metrics.m_inference_durations = {{MicroSeconds(0.0f)}};
+    m_draft_request->raw_perf_metrics = RawPerfMetrics{};
+    m_draft_request->raw_perf_metrics.m_inference_durations = {{MicroSeconds(0.0f)}};
     // NB: Only batch=1 is supported now.
     // NB: In the case of greedy decoding scores are filled with zeros.
     results.scores.resize(1u);
@@ -660,7 +664,6 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
         main_timer.clear();
     }
 
-    m_streaming_was_cancelled = (streaming_status == ov::genai::StreamingStatus::CANCEL);
     if (streamer_ptr) { // push streamer's cache
         streamer_ptr->end();
     }
@@ -676,12 +679,9 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
         results.finish_reasons[0] = GenerationFinishReason::STOP;
     }
 
-    // If not chat conversation, then reset all states.
-    if (!m_is_chat_active) {
-        m_candidates_num = config.num_assistant_tokens.value();
-        m_draft_request->reset_state();
-        m_main_request->reset_state();
-    }
+    m_candidates_num = config.num_assistant_tokens.value();
+    m_draft_request->reset_state();
+    m_main_request->reset_state();
 
     generate_timer.end();
 
@@ -711,14 +711,6 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
 ov::genai::SpeculativeDecodingMetrics
 StatefulSpeculativeLLMPipeline::get_speculative_decoding_metrics() const {
     return m_sd_metrics;
-};
-
-void StatefulSpeculativeLLMPipeline::finish_chat() {
-    // Call base class implementation
-    StatefulSpeculativePipelineBase::finish_chat();
-    // Reset model states
-    m_draft_request->reset_state();
-    m_main_request->reset_state();
 };
 
 StatefulSpeculativeLLMPipeline::~StatefulSpeculativeLLMPipeline() {

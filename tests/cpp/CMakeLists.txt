@@ -21,9 +21,9 @@ if(NOT TARGET gtest)
 endif()
 
 file(GLOB tests_src "*.cpp")
-if(NOT ENABLE_GGUF)
-    file(GLOB gguf_tests_src "test_gguf_*.cpp")
-    list(REMOVE_ITEM tests_src ${gguf_tests_src})
+if(ENABLE_GGUF)
+    file(GLOB gguf_tests_src "gguf/*.cpp")
+    list(APPEND tests_src ${gguf_tests_src})
 endif()
 if(NOT TARGET openvino::genai::c)
     list(REMOVE_ITEM tests_src "${CMAKE_CURRENT_SOURCE_DIR}/test_c_api_generation_config.cpp")
@@ -36,6 +36,11 @@ add_executable(tests_cache_allocation_failure allocation_failure/prepared_cache.
                $<TARGET_OBJECTS:openvino_genai_obj>)
 
 add_subdirectory(custom_op)
+
+if(ENABLE_GGUF)
+    target_compile_definitions(${TEST_TARGET_NAME} PRIVATE ENABLE_GGUF)
+    add_dependencies(${TEST_TARGET_NAME} openvino_custom_add_extension openvino_gguf_projector_test_extension)
+endif()
 
 target_link_libraries(${TEST_TARGET_NAME} PRIVATE $<TARGET_PROPERTY:openvino::genai,LINK_LIBRARIES> gtest_main gmock_main)
 if(TARGET openvino::genai::c)

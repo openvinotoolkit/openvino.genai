@@ -3,24 +3,27 @@
 
 #pragma once
 
+#include <filesystem>
+#include <functional>
+#include <regex>
+#include <set>
 #include <string>
 #include <vector>
-#include <filesystem>
-#include <regex>
-#include <functional>
 
-#include "utils.hpp"
 #include "lm_encoding.hpp"
 #include "openvino/genai/tokenizer.hpp"
 #include "openvino/genai/visual_language/pipeline.hpp"
-#include "openvino/runtime/tensor.hpp"
 #include "openvino/runtime/infer_request.hpp"
-#include "visual_language/vlm_config.hpp"
+#include "openvino/runtime/tensor.hpp"
+#include "utils.hpp"
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/vision_encoder.hpp"
 #include "visual_language/vision_token_pruning_processor.hpp"
+#include "visual_language/vlm_config.hpp"
+#include "visual_language/vlm_model_source.hpp"
 
 namespace ov::genai {
+
 struct VLMPerfMetrics;
 
 const static std::regex UNIVERSAL_IMAGE_PATTERN{R"(<ov_genai_image_(\d+)>)"};
@@ -43,6 +46,11 @@ struct NormalizedPrompt {
 
 class InputsEmbedder {
 public:
+    InputsEmbedder(const VLMModelSource& source,
+                   const Tokenizer& tokenizer,
+                   const std::string& device,
+                   const ov::AnyMap device_config);
+
     InputsEmbedder(const std::filesystem::path& model_dir,
                    const Tokenizer& tokenizer,
                    const std::string& device,
@@ -78,11 +86,14 @@ public:
 
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const;
 
+    // Token ids the text decode must never sample, for example media placeholders.
+    const std::set<int64_t>& get_suppressed_token_ids() const;
+
     // returns per-layer embeddings callback, or nullptr if not available
     std::function<ov::Tensor(const ov::Tensor& new_input_ids)> get_per_layer_embeddings_callback();
     
     // returns ngram embeddings callback, or nullptr if not available
-    std::function<ov::Tensor(const ov::Tensor& new_input_ids, const std::vector<int32_t>& beam_indices)>
+    std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
     get_ngram_embeddings_callback();
 
     std::vector<ov::genai::EncodedImage> encode_images(const std::vector<ov::Tensor>& images);
@@ -114,6 +125,11 @@ public:
     // returns embedding model which converts token_id(s) to embedding vectors
     EmbeddingsModel::Ptr get_embedding_model() const;
 
+    // sets LoRA adapters to apply to the vision sub-models during the next generation
+    void set_adapters(const std::optional<AdapterConfig>& adapters);
+
+    std::optional<std::string> get_lora_tensor_prefix() const;
+
     // returns tokenizer
     Tokenizer get_tokenizer() const;
 
@@ -121,7 +137,7 @@ public:
     utils::CacheState& get_cache_state();
 
     // starts chat and adds optional system_message to chat history
-    void start_chat(const std::string& system_message);
+    void start_chat();
 
     // adds currently generated text to chat history
     void update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status);
@@ -160,7 +176,7 @@ public:
         const std::vector<EncodedAudio>& audios) const;
 
     /// @brief Audio-aware embeds. audios_sequence indexes audios directly, like the vision
-    /// sequences: callers rebase it with vlm_utils::rebase_media_sequence() first.
+    /// sequences.
     ov::Tensor get_inputs_embeds(const std::string& prompt,
                                  const std::vector<ov::genai::EncodedImage>& images,
                                  const std::vector<ov::genai::EncodedVideo>& videos,
@@ -210,6 +226,9 @@ private:
         virtual ~IInputsEmbedder() = default;
 
     public:
+        // Architectures that support LoRA for the vision part override this to pick up the per-generation config.
+        virtual void set_adapters(const std::optional<AdapterConfig>& adapters) {}
+        virtual std::optional<std::string> get_lora_tensor_prefix() const { return std::nullopt; }
         virtual ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) = 0;
 
         virtual ov::Tensor get_inputs_embeds(const std::string& prompt,
@@ -223,11 +242,13 @@ private:
 
         virtual const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const;
 
+        virtual const std::set<int64_t>& get_suppressed_token_ids() const;
+
         virtual std::function<ov::Tensor(const ov::Tensor& new_input_ids)> get_per_layer_embeddings_callback() {
             return nullptr;
         }
 
-        virtual std::function<ov::Tensor(const ov::Tensor& new_input_ids, const std::vector<int32_t>& beam_indices)>
+        virtual std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
         get_ngram_embeddings_callback() {
             return nullptr;
         }
@@ -321,7 +342,7 @@ private:
             m_add_special_tokens_is_set = true;
         }
 
-        virtual void start_chat(const std::string& system_message);
+        virtual void start_chat();
 
         virtual void update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status);
 
@@ -377,20 +398,11 @@ private:
             const Tokenizer& tokenizer,
             EmbeddingsModel::Ptr embedding);
 
-        IInputsEmbedder(
-            const VLMConfig& vlm_config,
-            const std::filesystem::path& model_dir,
-            const Tokenizer& tokenizer,
-            const std::string& device,
-            const ov::AnyMap device_config);
-
-        IInputsEmbedder(
-            const VLMConfig& vlm_config,
-            const ModelsMap& models_map,
-            const Tokenizer& tokenizer,
-            const std::filesystem::path& config_dir_path,
-            const std::string& device,
-            const ov::AnyMap device_config);
+        IInputsEmbedder(const VLMConfig& vlm_config,
+                        const VLMModelSource& source,
+                        const Tokenizer& tokenizer,
+                        const std::string& device,
+                        const ov::AnyMap device_config);
 
         virtual ov::Tensor apply_chat_template_tokenize(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics);
 
@@ -490,6 +502,8 @@ private:
     friend class InputsEmbedderMiniCPMv4_7;
     friend class InputsEmbedderMistral3;
     friend class InputsEmbedderLFM3VL;
+    friend class InputsEmbedderLFM3Omni;
+    friend class InputsEmbedderMolmo2;
 };
 
 /// @brief Universal-tag pattern for a modality. A switch, not a ternary on IMAGE: a ternary would

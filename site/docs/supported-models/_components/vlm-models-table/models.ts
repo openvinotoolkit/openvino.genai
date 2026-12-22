@@ -1,10 +1,14 @@
+export type VLMModel = {
+  name: string;
+  links: string[];
+  notesLink?: string;
+  // The model is converted by genai-cli only, optimum-cli does not support it yet.
+  genaiCliOnly?: boolean;
+};
+
 type VLMModelType = {
   architecture: string;
-  models: Array<{
-    name: string;
-    links: string[];
-    notesLink?: string;
-  }>;
+  models: VLMModel[];
 };
 
 export const VLM_MODELS: VLMModelType[] = [
@@ -26,7 +30,8 @@ export const VLM_MODELS: VLMModelType[] = [
           'https://huggingface.co/OpenGVLab/InternVL3-2B',
           'https://huggingface.co/OpenGVLab/InternVL3-8B',
           'https://huggingface.co/OpenGVLab/InternVL3-9B',
-          'https://huggingface.co/OpenGVLab/InternVL3-14B'
+          'https://huggingface.co/OpenGVLab/InternVL3-14B',
+          'https://huggingface.co/OpenGVLab/InternVL3_5-1B',
         ],
         notesLink: '#internvl2-notes',
       },
@@ -39,6 +44,16 @@ export const VLM_MODELS: VLMModelType[] = [
         name: 'LFM3-VL',
         links: ['https://huggingface.co/LiquidAI/LFM3-VL-2B'],
         notesLink: '#lfm3-vl-notes',
+      },
+    ],
+  },
+  {
+    architecture: 'LFM3Omni',
+    models: [
+      {
+        name: 'LFM3-Omni',
+        links: ['https://huggingface.co/LiquidAI/LFM3-Omni-2B'],
+        notesLink: '#lfm3-omni-notes',
       },
     ],
   },
@@ -158,6 +173,17 @@ export const VLM_MODELS: VLMModelType[] = [
     ],
   },
   {
+    architecture: 'Molmo2ForConditionalGeneration',
+    models: [
+      {
+        name: 'Molmo2',
+        links: ['https://huggingface.co/allenai/MolmoWeb-4B'],
+        notesLink: '#molmo2-notes',
+        genaiCliOnly: true,
+      },
+    ],
+  },
+  {
     architecture: 'MuseGlimmerForConditionalGeneration',
     models: [
       {
@@ -172,6 +198,7 @@ export const VLM_MODELS: VLMModelType[] = [
       {
         name: 'Mistral3',
         links: [
+          'https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512',
           'https://huggingface.co/mistralai/Ministral-3-3B-Reasoning-2512',
         ],
         notesLink: '#mistral3-notes',
@@ -283,6 +310,18 @@ export const VLM_MODELS: VLMModelType[] = [
           'https://huggingface.co/Qwen/Qwen3.8-27B',
         ],
         notesLink: '#qwen3_5-notes',
+      },
+    ],
+  },
+  {
+    architecture: 'Qwen4',
+    models: [
+      {
+        name: 'Qwen4-35B-A3B',
+        links: [
+          'https://huggingface.co/Qwen/Qwen4-35B-A3B',
+        ],
+        notesLink: '#qwen4-notes',
       },
     ],
   },

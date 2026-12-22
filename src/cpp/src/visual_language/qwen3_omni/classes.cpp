@@ -11,6 +11,7 @@
 #include "utils.hpp"
 #include "visual_language/clip.hpp"
 #include "visual_language/vl_sdpa_transformations.hpp"
+#include "visual_language/vlm_utils.hpp"
 
 #include "openvino/core/model.hpp"
 #include "openvino/op/clamp.hpp"
@@ -228,18 +229,10 @@ std::shared_ptr<ov::Model> build_patch_preprocess_model_for_test() {
 
 // --- VisionEncoderQwen3Omni ---
 
-VisionEncoderQwen3Omni::VisionEncoderQwen3Omni(const std::filesystem::path& model_dir,
+VisionEncoderQwen3Omni::VisionEncoderQwen3Omni(const VLMModelSource& source,
                                                const std::string& device,
                                                const ov::AnyMap properties)
-    : VisionEncoderQwen3VL(model_dir, ConfigOnlyTag{}) {
-    initialize_patch_preprocessing(device, properties);
-}
-
-VisionEncoderQwen3Omni::VisionEncoderQwen3Omni(const ModelsMap& models_map,
-                                               const std::filesystem::path& config_dir_path,
-                                               const std::string& device,
-                                               const ov::AnyMap properties)
-    : VisionEncoderQwen3VL(models_map, config_dir_path, ConfigOnlyTag{}) {
+    : VisionEncoderQwen3VL(source, ConfigOnlyTag{}) {
     initialize_patch_preprocessing(device, properties);
 }
 
@@ -459,59 +452,20 @@ EncodedVideo VisionEncoderQwen3Omni::encode_frames(const std::vector<ov::Tensor>
 // --- InputsEmbedderQwen3Omni ---
 
 InputsEmbedderQwen3Omni::InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
-                                                 const std::filesystem::path& model_dir,
+                                                 const VLMModelSource& source,
                                                  const Tokenizer& tokenizer,
                                                  const std::string& device,
                                                  const ov::AnyMap device_config)
-    : InputsEmbedderQwen3VL(vlm_config, model_dir, tokenizer, device, device_config),
+    : InputsEmbedderQwen3VL(vlm_config, source, tokenizer, device, device_config),
       m_audio_token_id(vlm_config.audio_token_id),
       m_tokenizer_encodes_audio_pad(encodes_audio_pad_as_single_token(m_tokenizer, m_audio_token_id)) {
     // Audio encoder is optional — check is_available() / has_audio_encoder() before encoding
-    m_audio_encoder = std::make_unique<AudioEncoderQwen3Omni>(model_dir, vlm_config, device, device_config);
+    m_audio_encoder = std::make_unique<AudioEncoderQwen3Omni>(source, vlm_config, device, device_config);
 
     // Merged vision model is optional — check has_merged_vision_model() before calling
     // run_video_image_embeddings_merger(). Without it the model works as text+audio only.
-    auto vision_model_path = model_dir / "openvino_vision_embeddings_model.xml";
-    if (std::filesystem::exists(vision_model_path)) {
-        auto model = utils::singleton_core().read_model(vision_model_path);
-        // Enable VLSDPA (CM flash-attention) fusion on the vision transformer's self-attention.
-        // Sets rt_info "model_type_hint"="QWenVL" so the GPU SDPAToVLSDPA pass can replace the dense
-        // "attention_mask" parameter with a packed "cu_seq_lens" input (eliminates N*N score I/O).
-        utils::request_vl_sdpa_transformations(model);
-        auto compiled = utils::singleton_core().compile_model(
-            model, device, utils::get_model_properties(device_config, "vision_embeddings", device));
-        m_with_cu_seqlens_input = utils::has_vl_sdpa_input(compiled, "cu_seq_lens");
-        ov::genai::utils::print_compiled_model_properties(compiled,
-            m_with_cu_seqlens_input ? "Omni vision embeddings model with VLSDPA optimization ENABLED"
-                                    : "Omni vision embeddings model with VLSDPA optimization DISABLED");
-        m_ireq_queue_merged_vision = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-            compiled.get_property(ov::optimal_number_of_infer_requests),
-            [&compiled]() -> ov::InferRequest {
-                return compiled.create_infer_request();
-            });
-        // Cache rotary dim to avoid queue lock in get_rotary_pos_emb
-        auto rotary_pshape = compiled.input("rotary_pos_emb").get_partial_shape();
-        m_rotary_dim = static_cast<size_t>(rotary_pshape[rotary_pshape.rank().get_length() - 1].get_length());
-    }
-}
-
-InputsEmbedderQwen3Omni::InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
-                                                 const ModelsMap& models_map,
-                                                 const Tokenizer& tokenizer,
-                                                 const std::filesystem::path& config_dir_path,
-                                                 const std::string& device,
-                                                 const ov::AnyMap device_config)
-    : InputsEmbedderQwen3VL(vlm_config, models_map, tokenizer, config_dir_path, device, device_config),
-      m_audio_token_id(vlm_config.audio_token_id),
-      m_tokenizer_encodes_audio_pad(encodes_audio_pad_as_single_token(m_tokenizer, m_audio_token_id)) {
-    // Audio encoder is optional — check is_available() / has_audio_encoder() before encoding
-    m_audio_encoder = std::make_unique<AudioEncoderQwen3Omni>(config_dir_path, vlm_config, device, device_config);
-
-    // Merged vision model is optional — check has_merged_vision_model() before calling
-    // run_video_image_embeddings_merger(). Without it the model works as text+audio only.
-    if (models_map.count("vision_embeddings")) {
-        const auto& [model_str, weights] = utils::get_model_weights_pair(models_map, "vision_embeddings");
-        auto model = utils::singleton_core().read_model(model_str, weights);
+    if (source.has_model("vision_embeddings")) {
+        auto model = source.read_model("vision_embeddings");
         // Enable VLSDPA (CM flash-attention) fusion on the vision transformer's self-attention.
         // Sets rt_info "model_type_hint"="QWenVL" so the GPU SDPAToVLSDPA pass can replace the dense
         // "attention_mask" parameter with a packed "cu_seq_lens" input (eliminates N*N score I/O).
@@ -619,7 +573,7 @@ ov::Tensor InputsEmbedderQwen3Omni::get_inputs_embeds(
     std::vector<int64_t> input_ids_vec(m_last_input_ids.data<int64_t>(),
                                        m_last_input_ids.data<int64_t>() + m_last_input_ids.get_size());
 
-    qwen3_omni::merge_audio_embeddings(input_embeds, input_ids_vec, audios, audios_sequence, m_audio_token_id);
+    vlm_utils::merge_audio_embeddings(input_embeds, input_ids_vec, audios, audios_sequence, m_audio_token_id);
 
     return input_embeds;
 }
@@ -668,111 +622,6 @@ void expand_audio_tags(std::string& prompt,
     }
 }
 
-void merge_audio_embeddings(ov::Tensor& input_embeds,
-                            const std::vector<int64_t>& input_ids,
-                            const std::vector<EncodedAudio>& audios,
-                            const std::vector<size_t>& audios_sequence,
-                            int64_t audio_token_id) {
-    if (audios_sequence.empty()) {
-        return;
-    }
-    OPENVINO_ASSERT(audio_token_id >= 0,
-                    "Audio was provided but thinker_config.audio_token_id is missing from config.json, so the "
-                    "audio placeholders cannot be located. Re-export the model.");
-
-    // Checked up front because the zero-token skip loops below index audios before the
-    // per-run checks would catch a bad index.
-    for (size_t audio_id : audios_sequence) {
-        OPENVINO_ASSERT(audio_id < audios.size(),
-                        "Audio index ",
-                        audio_id,
-                        " is out of range for ",
-                        audios.size(),
-                        " provided audios. The sequence must be rebased to this turn's audios.");
-    }
-
-    const auto& shape = input_embeds.get_shape();
-    const auto seq_len = shape[1];
-    const auto hidden_size = shape[2];
-
-    OPENVINO_ASSERT(input_ids.size() >= seq_len,
-                    "input_ids size (",
-                    input_ids.size(),
-                    ") must be >= embedding seq_len (",
-                    seq_len,
-                    "). Ensure input_ids are not from a stale or re-tokenized source.");
-
-    auto* embed_data = input_embeds.data<float>();
-    const size_t bytes_per_token = hidden_size * sizeof(float);
-
-    size_t run_index = 0;
-    for (size_t i = 0; i < seq_len;) {
-        if (input_ids[i] != audio_token_id) {
-            i++;
-            continue;
-        }
-
-        size_t run_end = i;
-        while (run_end < seq_len && input_ids[run_end] == audio_token_id) {
-            run_end++;
-        }
-        const size_t run_length = run_end - i;
-
-        // A zero-token audio expands to start+end with no pads, so it contributes no run. Skip
-        // over those entries or run k stops lining up with audios_sequence[k].
-        while (run_index < audios_sequence.size() && audios[audios_sequence[run_index]].num_audio_tokens == 0) {
-            run_index++;
-        }
-
-        OPENVINO_ASSERT(run_index < audios_sequence.size(),
-                        "Found more audio placeholder runs in the prompt than provided audios (",
-                        audios_sequence.size(),
-                        "). A literal audio marker in user text would do this.");
-
-        const auto& audio = audios[audios_sequence[run_index]];
-
-        OPENVINO_ASSERT(run_length == audio.num_audio_tokens,
-                        "Audio placeholder run ",
-                        run_index,
-                        " holds ",
-                        run_length,
-                        " tokens but audio ",
-                        audios_sequence[run_index],
-                        " encodes to ",
-                        audio.num_audio_tokens,
-                        ". The prompt expansion and the encoder disagree - this is an internal "
-                        "inconsistency, please report it with the prompt that triggered it.");
-
-        const auto audio_hidden_size = audio.audio_features.get_shape()[1];
-        OPENVINO_ASSERT(audio_hidden_size == hidden_size,
-                        "Audio embedding hidden_size (",
-                        audio_hidden_size,
-                        ") must match input embedding hidden_size (",
-                        hidden_size,
-                        "). Check that audio encoder output dimension matches the language model.");
-
-        const auto* audio_data = audio.audio_features.data<const float>();
-        for (size_t t = 0; t < run_length; t++) {
-            std::memcpy(embed_data + (i + t) * hidden_size, audio_data + t * hidden_size, bytes_per_token);
-        }
-
-        run_index++;
-        i = run_end;
-    }
-
-    // Trailing zero-token audios also have no run, so consume them before the final check.
-    while (run_index < audios_sequence.size() && audios[audios_sequence[run_index]].num_audio_tokens == 0) {
-        run_index++;
-    }
-
-    OPENVINO_ASSERT(run_index == audios_sequence.size(),
-                    "Placed ",
-                    run_index,
-                    " of ",
-                    audios_sequence.size(),
-                    " audios: the prompt has fewer audio placeholder runs than tags resolved. This is an "
-                    "internal inconsistency, please report it with the prompt that triggered it.");
-}
 
 }  // namespace qwen3_omni
 

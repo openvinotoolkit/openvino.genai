@@ -51,6 +51,11 @@ Explore blogs to setup your first hands-on experience with OpenVINO GenAI:
     ```sh
     optimum-cli export openvino --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --weight-format int4 --trust-remote-code TinyLlama_1_1b_v1_ov
     ```
+    Alternatively, use `genai-cli` (**preview**), the export tool shipped with OpenVINO GenAI. It takes the same options as `optimum-cli export openvino`:
+    ```sh
+    pip install openvino-genai[export]
+    genai-cli export -m TinyLlama/TinyLlama-1.1B-Chat-v1.0 --weight-format int4 TinyLlama_1_1b_v1_ov
+    ```
 3. Run inference:
     ```python
     import openvino_genai as ov_genai
@@ -70,6 +75,7 @@ OpenVINO™ GenAI library provides very lightweight C++, Python, and Node.js API
  - [Speech generation using SpeechT5](https://openvinotoolkit.github.io/openvino.genai/docs/use-cases/speech-generation/) - Convert text to speech using SpeechT5 TTS models
  - [Semantic search using Text Embedding](https://openvinotoolkit.github.io/openvino.genai/docs/use-cases/text-embedding) - Compute embeddings for documents and queries to enable efficient retrieval in RAG workflows
  - [Text Rerank for Retrieval-Augmented Generation (RAG)](https://openvinotoolkit.github.io/openvino.genai/docs/use-cases/text-rerank) - Analyze the relevance and accuracy of documents and queries for your RAG workflows
+ - [Classification](https://openvinotoolkit.github.io/openvino.genai/docs/use-cases/classification) - Score text prompts with optional images against a model's fixed labels
 
 Library efficiently supports LoRA adapters for Text, Image and Video generation scenarios:
 - Load multiple adapters per model
@@ -97,6 +103,7 @@ Continuous batching functionality is used within OpenVINO Model Server (OVMS) to
 
 - [OpenVINO Generative AI workflow](https://docs.openvino.ai/2026/openvino-workflow-generative.html)
 - [Optimum Intel and OpenVINO](https://huggingface.co/docs/optimum/intel/openvino/export)
+- [genai-cli (preview): model export with OpenVINO GenAI](https://openvinotoolkit.github.io/openvino.genai/docs/guides/model-preparation/convert-to-openvino#genai-cli)
 - [OpenVINO Notebooks with GenAI](https://openvinotoolkit.github.io/openvino_notebooks/?libraries=OpenVINO+GenAI)
 
 ## License

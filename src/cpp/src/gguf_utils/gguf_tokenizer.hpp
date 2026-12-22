@@ -4,7 +4,9 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 
@@ -18,6 +20,19 @@ using FactoryCreateType = ov::OutputVector (*)(const std::string& op_type,
 
 namespace ov {
 namespace genai {
+// GGUF token_type values (llama_token_type), used as stored in the file.
+enum GGUFTokenType : int32_t {
+    GGUF_TOKEN_NORMAL = 1,
+    GGUF_TOKEN_UNKNOWN = 2,
+    GGUF_TOKEN_CONTROL = 3,
+    GGUF_TOKEN_USER_DEFINED = 4,
+    GGUF_TOKEN_UNUSED = 5,
+    GGUF_TOKEN_BYTE = 6,
+};
+
+// Tokens matched as a whole during encoding instead of being split by the model.
+bool is_atomic_token(int32_t token_type);
+
 bool is_gguf_model(const std::filesystem::path& file_path);
 
 std::map<std::string, GGUFMetaData> tokenizer_config_from_meta(
@@ -44,6 +59,9 @@ const ov::AnyMap& gguf_tokenizer_metadata_from_model(const std::shared_ptr<ov::M
 ///        the whole vocabulary (tens of MB for large ones) and nothing reads it once the Tokenizer
 ///        is built, so hand ownership to the Tokenizer rather than copying and keeping both.
 ov::AnyMap take_gguf_tokenizer_metadata(const std::shared_ptr<ov::Model>& model);
+
+// Token ids that end generation, as llama.cpp determines them from the GGUF vocabulary.
+std::set<int64_t> gguf_stop_token_ids(const ov::AnyMap& tokenizer_metadata);
 
 /// \brief Drop that metadata without reading it, for callers that build the Tokenizer some other
 ///        way. No-op if absent.
@@ -84,6 +102,11 @@ const T* get_if_exist(const std::map<std::string, GGUFMetaData>& tokenizer_confi
  * pattern matched.
  */
 std::string patch_gguf_chat_template(const std::string& chat_template);
+
+/// \brief Returns the model-specific chat template patcher selected by the GGUF tokenizer metadata,
+///        or an empty function if the tokenizer needs none.
+std::function<std::string(const std::string&)> gguf_chat_template_patcher(
+    const std::map<std::string, GGUFMetaData>& tokenizer_config);
 
 }  // namespace genai
 }  // namespace ov

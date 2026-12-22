@@ -1153,6 +1153,10 @@ WhisperDecodedResults WhisperPipeline::StaticWhisperPipeline::generate(
 
     OPENVINO_ASSERT(!config.initial_prompt.has_value(), "'initial_prompt' parameter is not supported on NPU device.");
     OPENVINO_ASSERT(!config.hotwords.has_value(), "'hotwords' parameter is not supported on NPU device.");
+    OPENVINO_ASSERT(!config.return_avg_logprob,
+                    "'return_avg_logprob' is not supported by the static Whisper pipeline.");
+    OPENVINO_ASSERT(!config.return_no_speech_prob,
+                    "'return_no_speech_prob' is not supported by the static Whisper pipeline.");
 
     size_t max_new_tokens = config.get_max_new_tokens();
 
@@ -1236,11 +1240,6 @@ WhisperDecodedResults WhisperPipeline::StaticWhisperPipeline::generate(
                                                                   m_feature_extractor.nb_max_frames,
                                                                   time_precision,
                                                                   chunk_time_offset);
-
-            ov::genai::utils::filter_non_segment_metrics(raw_metrics,
-                                                          perf_metrics.whisper_raw_metrics,
-                                                          output_tokens.size(),
-                                                          extracted_segments.segment_ranges);
 
             segments.insert(segments.end(), extracted_segments.segments.begin(), extracted_segments.segments.end());
 

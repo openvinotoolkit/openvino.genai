@@ -21,6 +21,7 @@
 #include "openvino/genai/llm_pipeline.hpp"
 #include "openvino/genai/omni/pipeline.hpp"
 #include "openvino/genai/omni/talker_speech_config.hpp"
+#include "openvino/genai/classification/classification_pipeline.hpp"
 #include "openvino/genai/rag/text_embedding_pipeline.hpp"
 #include "openvino/genai/taylorseer_config.hpp"
 #include "openvino/genai/visual_language/pipeline.hpp"
@@ -149,7 +150,7 @@ ov::Any py_object_to_any(const py::object& py_obj, std::string property_name) {
         "DEVICE_PROPERTIES"
     };
 
-    py::object float_32_type = py::module_::import("numpy").attr("float32");
+    py::module_ numpy = py::module_::import("numpy");
     if (py::isinstance<py::str>(py_obj)) {
         if (property_name == "structural_tags_config") {
             std::variant<ov::genai::StructuralTagsConfig, ov::genai::StructuredOutputConfig::StructuralTag>
@@ -163,10 +164,12 @@ ov::Any py_object_to_any(const py::object& py_obj, std::string property_name) {
         return py_obj.cast<std::string>();
     } else if (py::isinstance<py::float_>(py_obj)) {
         return py_obj.cast<float>();
-    } else if (py::isinstance(py_obj, float_32_type)) {
+    } else if (py::isinstance(py_obj, numpy.attr("floating"))) {
         return py_obj.cast<float>();
-    } else if (py::isinstance<py::int_>(py_obj)) {
+    } else if (py::isinstance<py::int_>(py_obj) || py::isinstance(py_obj, numpy.attr("integer"))) {
         return py_obj.cast<int64_t>();
+    } else if (py::isinstance(py_obj, numpy.attr("bool_"))) {
+        return py_obj.cast<bool>();
     } else if (py::isinstance<py::none>(py_obj)) {
         return {};
     } else if (py::isinstance<py::list>(py_obj)) {
@@ -433,8 +436,12 @@ ov::Any py_object_to_any(const py::object& py_obj, std::string property_name) {
         return py::cast<ov::genai::SchedulerConfig>(py_obj);
     } else if (py::isinstance<ov::genai::AdapterConfig>(py_obj)) {
         return py::cast<ov::genai::AdapterConfig>(py_obj);
+    } else if (py::isinstance<ov::genai::LESPredictor>(py_obj)) {
+        return py::cast<ov::genai::LESPredictor>(py_obj);
     } else if (py::isinstance<ov::genai::OmniTalkerSpeechConfig>(py_obj)) {
         return py::cast<ov::genai::OmniTalkerSpeechConfig>(py_obj);
+    } else if (py::isinstance<ov::genai::SpeechOutputMode>(py_obj)) {
+        return py::cast<ov::genai::SpeechOutputMode>(py_obj);
     } else if (py::isinstance<ov::genai::StructuralTagItem>(py_obj)) {
         return py::cast<ov::genai::StructuralTagItem>(py_obj);
     } else if (py::isinstance<ov::genai::StructuralTagsConfig>(py_obj)) {
@@ -466,6 +473,8 @@ ov::Any py_object_to_any(const py::object& py_obj, std::string property_name) {
         return py_obj_to_structural_tag(py_obj);
     } else if (py::isinstance<ov::genai::GenerationConfig>(py_obj)) {
         return py::cast<ov::genai::GenerationConfig>(py_obj);
+    } else if (py::isinstance<ov::genai::ReasoningConfig>(py_obj)) {
+        return py::cast<ov::genai::ReasoningConfig>(py_obj);
     } else if (py::isinstance<ov::genai::ImageGenerationConfig>(py_obj)) {
         return py::cast<ov::genai::ImageGenerationConfig>(py_obj);
     } else if (py::isinstance<ov::genai::TaylorSeerCacheConfig>(py_obj)) {
@@ -476,6 +485,8 @@ ov::Any py_object_to_any(const py::object& py_obj, std::string property_name) {
         return py::cast<ov::genai::TextEmbeddingPipeline::PoolingType>(py_obj);
     } else if (py::isinstance<ov::genai::TextEmbeddingPipeline::Config>(py_obj)) {
         return py::cast<ov::genai::TextEmbeddingPipeline::Config>(py_obj);
+    } else if (py::isinstance<ov::genai::ClassificationActivation>(py_obj)) {
+        return py::cast<ov::genai::ClassificationActivation>(py_obj);
     } else if (py::isinstance<ov::genai::StopCriteria>(py_obj)) {
         return py::cast<ov::genai::StopCriteria>(py_obj);
     } else if (py::isinstance<ov::genai::Generator>(py_obj)) {
@@ -537,6 +548,8 @@ ov::AnyMap kwargs_to_any_map(const py::kwargs& kwargs) {
             params.insert(map.begin(), map.end());
         } else if (py::isinstance<ov::genai::StructuredOutputConfig>(value)) {
             params[key] = py::cast<ov::genai::StructuredOutputConfig>(value);
+        } else if (py::isinstance<ov::genai::ReasoningConfig>(value)) {
+            params[key] = py::cast<ov::genai::ReasoningConfig>(value);
         } else if (value.is_none() && key == "taylorseer_config") {
             params[key] = ov::Any{};
         } else {
@@ -758,6 +771,12 @@ py::object any_to_py_object(const ov::Any& any) {
     }
     if (any.is<std::vector<float>>()) {
         return py::cast(any.as<std::vector<float>>());
+    }
+    if (any.is<ov::Tensor>()) {
+        return py::cast(any.as<ov::Tensor>());
+    }
+    if (any.is<std::vector<ov::Tensor>>()) {
+        return py::cast(any.as<std::vector<ov::Tensor>>());
     }
     if (any.is<std::vector<ov::Any>>()) {
         py::list items;
