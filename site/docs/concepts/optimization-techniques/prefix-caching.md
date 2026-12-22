@@ -11,14 +11,18 @@ sidebar_position: 4
 * the same document queried several times in a RAG pipeline,
 * the earlier turns of a chat that are resent with each new message.
 
+:::info
 Prefix caching requires the PagedAttention backend, see [Continuous Batching](./continuous-batching.md).
+:::
 
 ## How Prefixes Are Reused
 With PagedAttention, the KV cache is stored in fixed-size blocks. Each full block gets a hash computed from its own content and the hash of the block before it, so two blocks have the same hash only if the whole prefix up to and including that block is the same. When a new request arrives, the pipeline looks up the hashes of its prompt blocks, restores the longest matching prefix from the cache, and starts prefill after it.
 
 Because a block hash depends on everything before it, reuse always starts from the first token of the prompt. A prompt that shares text with an earlier prompt only in the middle or at the end does not benefit.
 
+:::info
 For `VLMPipeline`, block hashes are computed from the input embeddings rather than only from token IDs, so images and videos are part of the prefix. Matching text alone is not enough: a cached prefix is reused only if both the text and the visual inputs in it are identical. Changing an image invalidates the cache from the position where that image appears onwards.
+:::
 
 ## Enable or Disable Prefix Caching
 When no `SchedulerConfig` is passed, `LLMPipeline` and `VLMPipeline` on CPU and GPU use the PagedAttention backend where supported, with a latency-oriented scheduler configuration that has prefix caching enabled. `ContinuousBatchingPipeline` always takes a `SchedulerConfig`, and a newly created `SchedulerConfig` has prefix caching disabled.
@@ -31,6 +35,7 @@ Passing your own `SchedulerConfig` replaces the default configuration entirely, 
         import openvino_genai as ov_genai
 
         scheduler_config = ov_genai.SchedulerConfig()
+        # highlight-next-line
         scheduler_config.enable_prefix_caching = True
         scheduler_config.cache_size = 2  # KV cache budget, in GB
 
@@ -49,6 +54,7 @@ Passing your own `SchedulerConfig` replaces the default configuration entirely, 
         #include "openvino/genai/llm_pipeline.hpp"
 
         ov::genai::SchedulerConfig scheduler_config;
+        // highlight-next-line
         scheduler_config.enable_prefix_caching = true;
         scheduler_config.cache_size = 2;  // KV cache budget, in GB
 
@@ -65,7 +71,15 @@ Passing your own `SchedulerConfig` replaces the default configuration entirely, 
     </TabItemCpp>
 </LanguageTabs>
 
-The same `scheduler_config` argument is accepted by `VLMPipeline` and `ContinuousBatchingPipeline`. To disable prefix caching, pass a `SchedulerConfig` with `enable_prefix_caching` set to `False`. `VLMPipeline` on NPU does not use the PagedAttention backend and does not accept `scheduler_config`. See [Supported Pipelines and Configuration](./continuous-batching.md#supported-pipelines-and-configuration) for how the attention backend is selected, and [scheduler_config.hpp](../../../../src/cpp/include/openvino/genai/scheduler_config.hpp) for all `SchedulerConfig` parameters and their defaults.
+:::tip
+The same `scheduler_config` argument is accepted by `VLMPipeline` and `ContinuousBatchingPipeline`.
+:::
+
+:::info
+`VLMPipeline` on NPU does not use the PagedAttention backend and does not accept `scheduler_config`.
+:::
+
+See [Supported Pipelines and Configuration](./continuous-batching.md#supported-pipelines-and-configuration) for how the attention backend is selected, and [`scheduler_config.hpp`](https://github.com/openvinotoolkit/openvino.genai/blob/master/src/cpp/include/openvino/genai/scheduler_config.hpp) for all `SchedulerConfig` parameters and their defaults.
 
 ## Cache Capacity and Eviction
 With prefix caching enabled, the KV cache blocks of a finished request are not released. They stay in the cache, indexed by their hashes, so that later requests can reuse them. As a result, cache memory usage grows up to the configured limit instead of shrinking when requests finish.
