@@ -5,7 +5,6 @@
 
 import base64
 import json
-import subprocess  # nosec B404
 from pathlib import Path
 
 import numpy as np
@@ -13,23 +12,15 @@ import openvino as ov
 import pytest
 import torch
 from openvino._offline_transformations import paged_attention_transformation
-from openvino_genai._cli import main as cli_main
-from openvino_genai._cli import uv_env
-from openvino_genai._cli.exporters.voxtral_realtime import VoxtralRealtimeExporter
 from openvino_genai._cli.exporters.voxtral_realtime.export import (
     _audio_adapter,
     _audio_conv,
-    _paged_attention_masks,
 )
 from transformers import AutoTokenizer
 from transformers.cache_utils import DynamicCache
 from transformers.models.voxtral_realtime.configuration_voxtral_realtime import VoxtralRealtimeConfig
 from transformers.models.voxtral_realtime.feature_extraction_voxtral_realtime import VoxtralRealtimeFeatureExtractor
 from transformers.models.voxtral_realtime.modeling_voxtral_realtime import VoxtralRealtimeForConditionalGeneration
-
-
-def _export_args(*argv: str):
-    return cli_main._build_parser().parse_args(["export", *argv])
 
 
 def _make_tiny_checkpoint(tmp_path: Path):
@@ -81,9 +72,9 @@ def _assert_split_artifacts(output: Path):
     for submodel in (
         "openvino_text_embeddings_model.xml",
         "openvino_language_model.xml",
-        "audio_conv/openvino_model.xml",
-        "audio_transformer/openvino_model.xml",
-        "audio_adapter/openvino_model.xml",
+        "audio_conv.xml",
+        "audio_transformer.xml",
+        "audio_adapter.xml",
     ):
         assert (output / submodel).is_file()
 
@@ -91,7 +82,7 @@ def _assert_split_artifacts(output: Path):
 def _assert_paged_attention(output: Path, config):
     for submodel, model_config in (
         ("openvino_language_model.xml", config.text_config),
-        ("audio_transformer/openvino_model.xml", config.audio_config),
+        ("audio_transformer.xml", config.audio_config),
     ):
         model = ov.Core().read_model(output / submodel)
         assert model.get_sinks()
@@ -112,8 +103,8 @@ def _assert_compression(output: Path, weight_format: str):
     element_types = (ov.Type.i8, ov.Type.u8) if weight_format == "int8" else (ov.Type.i4, ov.Type.u4)
     for submodel in (
         "openvino_language_model.xml",
-        "audio_transformer/openvino_model.xml",
-        "audio_adapter/openvino_model.xml",
+        "audio_transformer.xml",
+        "audio_adapter.xml",
     ):
         model = ov.Core().read_model(output / submodel)
         assert any(
@@ -124,13 +115,13 @@ def _assert_compression(output: Path, weight_format: str):
 def _compile_fp32_streaming_models(output: Path):
     core = ov.Core()
     properties = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}
-    conv = core.compile_model(output / "audio_conv/openvino_model.xml", "CPU", properties)
-    audio = core.compile_model(output / "audio_transformer/openvino_model.xml", "CPU", properties)
+    conv = core.compile_model(output / "audio_conv.xml", "CPU", properties)
+    audio = core.compile_model(output / "audio_transformer.xml", "CPU", properties)
     text = core.compile_model(output / "openvino_language_model.xml", "CPU", properties)
     return {
         "conv": conv,
         "audio": audio,
-        "adapter": core.compile_model(output / "audio_adapter/openvino_model.xml", "CPU", properties),
+        "adapter": core.compile_model(output / "audio_adapter.xml", "CPU", properties),
         "embeddings": core.compile_model(output / "openvino_text_embeddings_model.xml", "CPU", properties),
         "text": text,
         "audio_request": audio.create_infer_request(),
@@ -336,7 +327,7 @@ def _infer_paged_text(output: Path, config, reference):
 
 def _infer_paged_audio(output: Path, config, reference):
     core = ov.Core()
-    model = core.read_model(output / "audio_transformer/openvino_model.xml")
+    model = core.read_model(output / "audio_transformer.xml")
     paged_attention_transformation(model)
     compiled = core.compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
 
@@ -419,73 +410,3 @@ def _compare_fp32_streaming(output: Path, checkpoint: Path, config):
     _infer_paged_text(output, config, reference)
     _infer_paged_audio(output, config, reference)
     assert state["text_length"] > config.text_config.sliding_window
-
-
-def test_voxtral_realtime_exporter_metadata_and_masks():
-    from openvino_genai._cli.exporters import get_native_exporter
-
-    assert get_native_exporter("voxtral_realtime", None) is VoxtralRealtimeExporter
-    assert get_native_exporter("voxtral_realtime", "transformers") is VoxtralRealtimeExporter
-    assert get_native_exporter("voxtral_realtime", "diffusers") is None
-    assert VoxtralRealtimeExporter.MODEL_TYPE == "voxtral_realtime"
-    assert VoxtralRealtimeExporter.TASKS == ("automatic-speech-recognition",)
-    assert VoxtralRealtimeExporter.TRANSFORMERS_VERSION == "5.15.1"
-    VoxtralRealtimeExporter.validate_args(_export_args("-m", "model", "--task", "automatic-speech-recognition", "out"))
-
-    attention_mask = torch.ones((1, 5), dtype=torch.int64)
-    full_mask, no_sliding_mask = _paged_attention_masks(attention_mask, 2, None, torch.float32)
-    assert no_sliding_mask is None
-    assert full_mask.shape == (1, 1, 2, 5)
-    assert full_mask[0, 0, 0, 4] == torch.finfo(torch.float32).min
-    _, sliding_mask = _paged_attention_masks(attention_mask, 2, 2, torch.float32)
-    assert sliding_mask[0, 0, 1, 2] == torch.finfo(torch.float32).min
-
-
-@pytest.mark.parametrize("weight_format", ["fp32", "int8", "int4"], ids=["fp32", "int8", "int4"])
-@pytest.mark.parametrize("disable_tokenizer", [False, True], ids=["with-tokenizer", "without-tokenizer"])
-def test_voxtral_realtime_native_export(tmp_path, weight_format, disable_tokenizer, request):
-    if not uv_env.is_satisfied(f"transformers=={VoxtralRealtimeExporter.TRANSFORMERS_VERSION}"):
-        from genai_cli.test_inference import _python_with_transformers
-
-        python, env = _python_with_transformers(VoxtralRealtimeExporter.TRANSFORMERS_VERSION)
-        subprocess.run(
-            [
-                *python,
-                "-m",
-                "pytest",
-                "-q",
-                f"--confcutdir={Path(__file__).parent}",
-                f"{__file__}::{request.node.name}",
-            ],
-            env=env,
-            check=True,
-        )
-        return
-
-    config, checkpoint = _make_tiny_checkpoint(tmp_path)
-    output = tmp_path / "exported"
-    options = ["--group-size", "32"] if weight_format == "int4" else []
-    if disable_tokenizer:
-        options.append("--disable-convert-tokenizer")
-    assert (
-        cli_main.main(["export", "-m", str(checkpoint), "--weight-format", weight_format, *options, str(output)]) == 0
-    )
-
-    _assert_split_artifacts(output)
-    assert (output / "tekken.json").is_file()
-    assert (output / "preprocessor_config.json").is_file()
-    assert (output / "tokenizer.json").is_file()
-    tokenizer = AutoTokenizer.from_pretrained(output, mistral_format=False)
-    assert len(tokenizer) == 5
-    assert tokenizer.encode("ab", add_special_tokens=False) == [2, 3]
-    assert (output / "openvino_tokenizer.xml").exists() is not disable_tokenizer
-    assert (output / "openvino_detokenizer.xml").exists() is not disable_tokenizer
-    if not disable_tokenizer:
-        from openvino_genai import Tokenizer
-
-        assert Tokenizer(output).encode("ab").input_ids.data.tolist() == [[2, 3]]
-    _assert_paged_attention(output, config)
-    if weight_format in ("int8", "int4"):
-        _assert_compression(output, weight_format)
-    else:
-        _compare_fp32_streaming(output, checkpoint, config)

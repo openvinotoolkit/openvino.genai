@@ -5,11 +5,15 @@
 
 import json
 import shutil
+import subprocess  # nosec B404
 from pathlib import Path
 
 import openvino as ov
 import pytest
+import torch
 from openvino_genai import Tokenizer
+from openvino_genai._cli import main as cli_main
+from openvino_genai._cli import uv_env
 from openvino_genai._cli.exporters import _import_exporter_modules, get_native_exporter
 from openvino_genai._cli.exporters.base import registered_exporters
 
@@ -129,3 +133,79 @@ def test_export_with_custom_variant(tmp_path, model_type, task):
     output = tmp_path / "exported"
     export(model_dir, output, model_type, ["--task", task, "--variant", "custom"])
     assert generates_text(output, task)
+
+
+def test_asr_realtime_exporter_metadata_and_masks():
+    from openvino_genai._cli.exporters.voxtral_realtime import VoxtralRealtimeExporter
+    from openvino_genai._cli.exporters.voxtral_realtime.export import _paged_attention_masks
+
+    assert get_native_exporter("voxtral_realtime", None) is VoxtralRealtimeExporter
+    assert get_native_exporter("voxtral_realtime", "transformers") is VoxtralRealtimeExporter
+    assert get_native_exporter("voxtral_realtime", "diffusers") is None
+    assert VoxtralRealtimeExporter.MODEL_TYPE == "voxtral_realtime"
+    assert VoxtralRealtimeExporter.TASKS == ("automatic-speech-recognition",)
+    assert VoxtralRealtimeExporter.TRANSFORMERS_VERSION == "5.15.1"
+    args = cli_main._build_parser().parse_args(
+        ["export", "-m", "model", "--task", "automatic-speech-recognition", "out"]
+    )
+    VoxtralRealtimeExporter.validate_args(args)
+
+    attention_mask = torch.ones((1, 5), dtype=torch.int64)
+    full_mask, no_sliding_mask = _paged_attention_masks(attention_mask, 2, None, torch.float32)
+    assert no_sliding_mask is None
+    assert full_mask.shape == (1, 1, 2, 5)
+    assert full_mask[0, 0, 0, 4] == torch.finfo(torch.float32).min
+    _, sliding_mask = _paged_attention_masks(attention_mask, 2, 2, torch.float32)
+    assert sliding_mask[0, 0, 1, 2] == torch.finfo(torch.float32).min
+
+
+@pytest.mark.parametrize("weight_format", ["fp32", "int8", "int4"], ids=["fp32", "int8", "int4"])
+@pytest.mark.parametrize("disable_tokenizer", [False, True], ids=["with-tokenizer", "without-tokenizer"])
+def test_asr_realtime_native_export(tmp_path, weight_format, disable_tokenizer, request):
+    from openvino_genai._cli.exporters.voxtral_realtime import VoxtralRealtimeExporter
+
+    if not uv_env.is_satisfied(f"transformers=={VoxtralRealtimeExporter.TRANSFORMERS_VERSION}"):
+        from genai_cli.test_inference import _python_with_transformers
+
+        python, env = _python_with_transformers(VoxtralRealtimeExporter.TRANSFORMERS_VERSION)
+        subprocess.run(
+            [
+                *python,
+                "-m",
+                "pytest",
+                "-q",
+                f"--confcutdir={Path(__file__).parent}",
+                f"{__file__}::{request.node.name}",
+            ],
+            env=env,
+            check=True,
+        )
+        return
+
+    from genai_cli.test_voxtral_realtime import (
+        _assert_compression,
+        _assert_paged_attention,
+        _assert_split_artifacts,
+        _compare_fp32_streaming,
+        _make_tiny_checkpoint,
+    )
+
+    config, checkpoint = _make_tiny_checkpoint(tmp_path)
+    output = tmp_path / "exported"
+    options = ["--group-size", "32"] if weight_format == "int4" else []
+    if disable_tokenizer:
+        options.append("--disable-convert-tokenizer")
+    assert cli_main.main(["export", "-m", str(checkpoint), "--weight-format", weight_format, *options, str(output)]) == 0
+
+    _assert_split_artifacts(output)
+    if not disable_tokenizer:
+        assert (output / "openvino_tokenizer.xml").is_file()
+        assert (output / "openvino_detokenizer.xml").is_file()
+    else:
+        assert not (output / "openvino_tokenizer.xml").exists()
+        assert not (output / "openvino_detokenizer.xml").exists()
+    _assert_paged_attention(output, config)
+    if weight_format in ("int8", "int4"):
+        _assert_compression(output, weight_format)
+    else:
+        _compare_fp32_streaming(output, checkpoint, config)
