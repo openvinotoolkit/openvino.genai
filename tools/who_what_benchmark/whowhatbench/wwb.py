@@ -1822,7 +1822,11 @@ def _format_metrics_summary(all_metrics: pd.DataFrame) -> str:
     return all_metrics.to_string(index=True, float_format=lambda value: f"{value:.7f}")
 
 
-def _similarity_summary(all_metrics_per_question) -> Optional[dict]:
+def _similarity_summary(all_metrics_per_question, model_type) -> Optional[dict]:
+    # speech-recognition reports a corpus-level similarity, not the mean of the per-sample ones,
+    # so an interval for that mean would not describe the reported score and may not even contain it.
+    if model_type == "speech-recognition":
+        return None
     per_question = pd.DataFrame(all_metrics_per_question)
     if "similarity" not in per_question.columns:
         return None
@@ -2059,7 +2063,7 @@ def main():
                 output_dir=args.output,
                 verbose=args.verbose,
             )
-        similarity_stats = _similarity_summary(all_metrics_per_question)
+        similarity_stats = _similarity_summary(all_metrics_per_question, args.model_type)
         if similarity_stats is not None:
             _log_similarity_summary(similarity_stats)
 

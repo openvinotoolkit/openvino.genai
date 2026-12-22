@@ -50,6 +50,13 @@ def test_similarity_summary_leaves_out_non_finite_values():
     assert summary["similarity_ci_low"] <= summary["similarity_ci_high"]
 
 
+def test_no_similarity_summary_for_corpus_level_similarity():
+    per_question = {"similarity": [0.0, 1.0, 1.0]}
+
+    assert wwb._similarity_summary(per_question, "text") is not None
+    assert wwb._similarity_summary(per_question, "speech-recognition") is None
+
+
 def test_cli_logs_ci_before_table_and_saves_it(tmp_path, monkeypatch, caplog):
     per_question = pd.DataFrame({"similarity": [0.6, 0.8, 0.9, 1.0]})
     metrics = pd.DataFrame([{"similarity": per_question["similarity"].mean()}])
