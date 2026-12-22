@@ -1299,6 +1299,28 @@ def test_longform_audio_with_word_level_timestamps(model_descr, sample_from_data
     assert len(words) > 0
 
 
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"long_form": False, "sample_id": 9}], indirect=True)
+@pytest.mark.parametrize("language, return_timestamps, max_new_tokens", [("en", True, 51), ("zh", False, 4)])
+def test_word_timestamps_match_transcript(
+    model_descr, sample_from_dataset, pipeline_type, language, return_timestamps, max_new_tokens
+):
+    genai_pipe = read_asr_model(model_descr, word_timestamps=True, pipeline_type=pipeline_type)[3]
+
+    config_cls = get_config_cls(pipeline_type)
+    config = config_cls(
+        return_timestamps=return_timestamps,
+        word_timestamps=True,
+        language=language,
+        max_new_tokens=max_new_tokens,
+    )
+
+    genai_result = run_genai(genai_pipe, sample_from_dataset, config=config)
+
+    words = genai_result.words[0] if pipeline_type == PipelineType.ASR else genai_result.words
+    assert "".join(get_word_text(word, pipeline_type) for word in words) == genai_result.texts[0]
+
+
 @pytest.mark.transformers_lower_v5(reason="CVS-185784")
 @pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
 @pytest.mark.parametrize(

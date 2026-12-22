@@ -3,8 +3,12 @@
 
 #include "word_level_timestamps.hpp"
 
+#include <algorithm>
+#include <array>
 #include <fstream>
+#include <optional>
 #include <sstream>
+#include <string_view>
 
 #include "debug_utils.hpp"
 #include "openvino/openvino.hpp"
@@ -339,33 +343,32 @@ std::string trim(const std::string& text) {
 std::pair<std::vector<std::string>, std::vector<std::vector<int64_t>>> split_tokens_on_unicode(
     const std::vector<int64_t>& tokens,
     ov::genai::Tokenizer& tokenizer) {
-    const std::string decoded_full = tokenizer.decode(tokens, ov::genai::skip_special_tokens(false));
-    // Spell out U+FFFD's UTF-8 bytes so this remains a std::string under C++20,
-    // where a u8 literal has the incompatible char8_t element type.
-    const std::string replacement_char = "\xEF\xBF\xBD";
+    // Use UTF-8 bytes to avoid C++20's char8_t string literals.
+    constexpr std::string_view replacement_char = "\xEF\xBF\xBD";
 
     std::vector<std::string> words;
     std::vector<std::vector<int64_t>> word_tokens;
     std::vector<int64_t> current_tokens;
-    size_t unicode_offset = 0;
+    const auto decode = [&tokenizer](const std::vector<int64_t>& tokens_to_decode) {
+        return tokenizer.decode(tokens_to_decode, ov::genai::skip_special_tokens(false));
+    };
 
-    for (const auto token : tokens) {
-        current_tokens.push_back(token);
-        const std::string decoded = tokenizer.decode(current_tokens, ov::genai::skip_special_tokens(false));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        current_tokens.push_back(tokens[i]);
+        const std::string decoded = decode(current_tokens);
 
-        const bool has_replacement_char = decoded.find(replacement_char) != std::string::npos;
-
-        const bool decoded_full_has_replacement_char = decoded.find(replacement_char) != std::string::npos;
-
-        const auto char_at_position = decoded_full[unicode_offset + decoded.find(replacement_char)];
-
-        if (!has_replacement_char ||
-            (decoded_full_has_replacement_char && std::string(1, char_at_position) == replacement_char)) {
-            // Finalize current word
+        // U+FFFD may represent incomplete UTF-8. Keep the next token
+        // in the group if decoding it separately changes the text.
+        const auto ends_on_character_boundary = [&] {
+            std::vector<int64_t> joined_tokens = current_tokens;
+            joined_tokens.push_back(tokens[i + 1]);
+            return decode(joined_tokens) == decoded + decode({tokens[i + 1]});
+        };
+        if (i + 1 == tokens.size() || decoded.find(replacement_char) == std::string::npos ||
+            ends_on_character_boundary()) {
             words.push_back(decoded);
             word_tokens.push_back(current_tokens);
             current_tokens.clear();
-            unicode_offset += decoded.size();
         }
     }
 
@@ -378,8 +381,6 @@ std::pair<std::vector<std::string>, std::vector<std::vector<int64_t>>> split_tok
     ov::genai::Tokenizer& tokenizer) {
     const auto [subwords, subword_tokens_list] = split_tokens_on_unicode(tokens, tokenizer);
 
-    const int64_t eot = tokenizer.get_eos_token_id();
-
     std::vector<std::string> words;
     std::vector<std::vector<int64_t>> word_tokens;
 
@@ -387,14 +388,13 @@ std::pair<std::vector<std::string>, std::vector<std::vector<int64_t>>> split_tok
         const std::string& subword = subwords[i];
         const std::vector<int64_t>& subword_tokens = subword_tokens_list[i];
 
-        const bool is_special = subword_tokens.size() && subword_tokens[0] >= eot;
         const bool with_space = !subword.empty() && std::isspace(static_cast<unsigned char>(subword[0]));
 
         const std::string trimmed_subword = trim(subword);
         const bool is_punctuation = !trimmed_subword.empty() && trimmed_subword.size() == 1 &&
                                     std::ispunct(static_cast<unsigned char>(trimmed_subword[0]));
 
-        if (words.empty() || is_special || with_space || is_punctuation) {
+        if (words.empty() || with_space || is_punctuation) {
             words.push_back(subword);
             word_tokens.push_back(subword_tokens);
         } else {
@@ -446,17 +446,20 @@ std::vector<ov::genai::WhisperWordTiming> match_words_to_alignment_path(
         jump_times.push_back(frame_idx * 0.02f);  // 20ms per frame
     }
 
-    // word_boundaries = np.pad(np.cumsum([len(t) for t in word_tokens[:-1]]), (1, 0))
+    // word_boundaries = np.pad(np.cumsum([len(t) for t in word_tokens]), (1, 0))
     std::vector<size_t> word_boundaries;
+    word_boundaries.reserve(word_tokens.size() + 1);
     word_boundaries.push_back(0);
-    for (size_t i = 0; i < word_tokens.size() - 1; ++i) {
-        word_boundaries.push_back(word_boundaries.back() + word_tokens[i].size());
+    for (const auto& tokens : word_tokens) {
+        word_boundaries.push_back(word_boundaries.back() + tokens.size());
     }
+    OPENVINO_ASSERT(word_boundaries.back() < jump_times.size(),
+                    "Whisper alignment path does not cover every text token");
 
     // begin_times = jump_times[word_boundaries[:-1]]
     // end_times = jump_times[word_boundaries[1:]]
     std::vector<ov::genai::WhisperWordTiming> word_timestamps;
-    for (size_t i = 0; i < words.size() - 1; ++i) {
+    for (size_t i = 0; i < words.size(); ++i) {
         const size_t begin_idx = word_boundaries[i];
         const size_t end_idx = word_boundaries[i + 1];
         const float start_time = jump_times[begin_idx] + chunk_time_offset;
@@ -492,8 +495,7 @@ std::vector<std::pair<size_t, size_t>> find_alignment_path(const std::vector<ov:
     return alignment_path;
 }
 
-// https://github.com/openai/whisper/blob/v20250625/whisper/timing.py#L307
-void truncate_long_words_at_sentence_boundaries(std::vector<ov::genai::WhisperWordTiming>& words) {
+std::optional<float> get_max_word_duration(const std::vector<ov::genai::WhisperWordTiming>& words) {
     std::vector<float> word_durations;
     for (const auto& word : words) {
         float duration = word.end_ts - word.start_ts;
@@ -503,7 +505,7 @@ void truncate_long_words_at_sentence_boundaries(std::vector<ov::genai::WhisperWo
     }
 
     if (word_durations.empty()) {
-        return;
+        return std::nullopt;
     }
 
     float median_duration;
@@ -518,8 +520,12 @@ void truncate_long_words_at_sentence_boundaries(std::vector<ov::genai::WhisperWo
         }
     }
     median_duration = std::min(0.7f, median_duration);
-    float max_duration = median_duration * 2.0f;
+    return median_duration * 2.0f;
+}
 
+// https://github.com/openai/whisper/blob/v20250625/whisper/timing.py#L307
+void truncate_long_words_at_sentence_boundaries(std::vector<ov::genai::WhisperWordTiming>& words,
+                                                const float max_duration) {
     const std::string sentence_end_marks = ".。!！?？";
     for (size_t i = 1; i < words.size(); ++i) {
         float duration = words[i].end_ts - words[i].start_ts;
@@ -540,7 +546,8 @@ std::vector<ov::genai::WhisperWordTiming> merge_punctuations(std::vector<ov::gen
     }
 
     const std::string prepend_punctuations = "\"'“¿([{-";
-    const std::string append_punctuations = "\"'.。,，!！?？:：”)]}、";
+    static constexpr auto append_punctuations = std::to_array<std::string_view>(
+        {"\"", "'", ".", "。", ",", "，", "!", "！", "?", "？", ":", "：", "”", ")", "]", "}", "、"});
 
     // merge prepended punctuations
     size_t i = words.size() - 2;
@@ -572,8 +579,8 @@ std::vector<ov::genai::WhisperWordTiming> merge_punctuations(std::vector<ov::gen
     while (j < words.size()) {
         auto& previous = words[i];
         auto& following = words[j];
-        if (!previous.word.empty() && previous.word.back() != ' ' && following.word.size() == 1 &&
-            append_punctuations.find(following.word) != std::string::npos) {
+        if (!previous.word.empty() && previous.word.back() != ' ' &&
+            std::ranges::find(append_punctuations, following.word) != append_punctuations.end()) {
             // append it to the previous word
             previous.word = previous.word + following.word;
             previous.token_ids.insert(previous.token_ids.end(), following.token_ids.begin(), following.token_ids.end());
@@ -642,46 +649,78 @@ std::vector<ov::Tensor> infer_alignments_heads_qks(const std::vector<int64_t>& t
     return ov::genai::get_whisper_alignments_heads_qks(decoder, alignment_heads);
 }
 
+std::vector<int64_t> get_text_tokens(const std::vector<int64_t>& tokens, const int64_t eos_token_id) {
+    std::vector<int64_t> text_tokens;
+    text_tokens.reserve(tokens.size());
+    for (const auto& token : tokens) {
+        if (token < eos_token_id) {
+            text_tokens.push_back(token);
+        }
+    }
+    return text_tokens;
+}
+
+std::vector<ov::genai::WhisperWordTiming> get_word_timings(const std::vector<int64_t>& text_tokens,
+                                                           const std::vector<int64_t>& retained_text_tokens,
+                                                           const std::vector<std::pair<size_t, size_t>>& alignment_path,
+                                                           ov::genai::Tokenizer& tokenizer,
+                                                           const std::string& language,
+                                                           const float chunk_time_offset) {
+    const auto time_words = [&](const std::vector<int64_t>& tokens) {
+        const auto [words, word_tokens] = split_to_word_tokens(tokens, tokenizer, language);
+        return match_words_to_alignment_path(words, word_tokens, alignment_path, chunk_time_offset);
+    };
+
+    auto word_timings = time_words(text_tokens);
+    // Derive the duration limit from the full alignment to preserve
+    // retained word timings when an unfinished segment is discarded.
+    const std::optional<float> aligned_words_max_duration = get_max_word_duration(word_timings);
+
+    if (retained_text_tokens.size() < text_tokens.size()) {
+        word_timings = time_words(retained_text_tokens);
+    }
+
+    if (aligned_words_max_duration.has_value()) {
+        truncate_long_words_at_sentence_boundaries(word_timings, *aligned_words_max_duration);
+    }
+    return merge_punctuations(word_timings);
+}
+
 }  // namespace
 
 namespace ov::genai {
 
 std::vector<ov::genai::WhisperWordTiming> add_word_level_timestamps(const SotTokensResult& sot_result,
                                                                     const std::vector<int64_t>& input_tokens,
+                                                                    const std::vector<int64_t>& retained_tokens,
                                                                     ov::genai::Tokenizer& tokenizer,
                                                                     std::shared_ptr<ov::genai::WhisperDecoder> decoder,
                                                                     const ov::Tensor& hidden_state_tensor,
                                                                     const ov::genai::WhisperGenerationConfig& config,
                                                                     const size_t n_active_frames,
                                                                     const float chunk_time_offset) {
-    // [text_tokens] + [eos_token]
-    std::vector<int64_t> text_tokens;
-    for (const auto& token : input_tokens) {
-        if (token < config.eos_token_id) {
-            text_tokens.push_back(token);
-        }
-    }
-    text_tokens.push_back(config.eos_token_id);
+    const std::vector<int64_t> text_tokens = get_text_tokens(input_tokens, config.eos_token_id);
+    const std::vector<int64_t> retained_text_tokens = get_text_tokens(retained_tokens, config.eos_token_id);
+    OPENVINO_ASSERT(std::ranges::mismatch(retained_text_tokens, text_tokens).in1 == retained_text_tokens.end(),
+                    "Whisper retained tokens must be a prefix of the generated text tokens");
 
     // [sot_tokens] + [no_timestamps_token] + [text_tokens] + [eos_token]
     std::vector<int64_t> infer_tokens = sot_result.tokens;
     infer_tokens.push_back(config.no_timestamps_token_id);
     infer_tokens.insert(infer_tokens.end(), text_tokens.begin(), text_tokens.end());
+    infer_tokens.push_back(config.eos_token_id);
 
     auto alignment_heads_qks =
         infer_alignments_heads_qks(infer_tokens, decoder, hidden_state_tensor, config.alignment_heads);
 
     const auto alignment_path = find_alignment_path(alignment_heads_qks, n_active_frames, sot_result.tokens);
 
-    const auto [words, word_tokens] = split_to_word_tokens(text_tokens, tokenizer, sot_result.language);
-
-    auto words_timestamps = match_words_to_alignment_path(words, word_tokens, alignment_path, chunk_time_offset);
-
-    truncate_long_words_at_sentence_boundaries(words_timestamps);
-
-    auto merged_timestamps = merge_punctuations(words_timestamps);
-
-    return merged_timestamps;
+    return get_word_timings(text_tokens,
+                            retained_text_tokens,
+                            alignment_path,
+                            tokenizer,
+                            sot_result.language,
+                            chunk_time_offset);
 }
 
 std::vector<ov::genai::WhisperWordTiming> add_word_level_timestamps(const SotTokensResult& sot_result,
@@ -692,34 +731,25 @@ std::vector<ov::genai::WhisperWordTiming> add_word_level_timestamps(const SotTok
                                                                     const ov::genai::WhisperGenerationConfig& config,
                                                                     const size_t n_active_frames,
                                                                     const float chunk_time_offset) {
-    // [text_tokens] + [eos_token]
-    std::vector<int64_t> text_tokens;
-    for (const auto& token : input_tokens) {
-        if (token < config.eos_token_id) {
-            text_tokens.push_back(token);
-        }
-    }
-    text_tokens.push_back(config.eos_token_id);
+    const std::vector<int64_t> text_tokens = get_text_tokens(input_tokens, config.eos_token_id);
 
     // [sot_tokens] + [no_timestamps_token] + [text_tokens] + [eos_token]
     std::vector<int64_t> infer_tokens = sot_result.tokens;
     infer_tokens.push_back(config.no_timestamps_token_id);
     infer_tokens.insert(infer_tokens.end(), text_tokens.begin(), text_tokens.end());
+    infer_tokens.push_back(config.eos_token_id);
 
     auto alignment_heads_qks =
         infer_alignments_heads_qks(infer_tokens, decoder, hidden_state_tensor, config.alignment_heads);
 
     const auto alignment_path = find_alignment_path(alignment_heads_qks, n_active_frames, sot_result.tokens);
 
-    const auto [words, word_tokens] = split_to_word_tokens(text_tokens, tokenizer, sot_result.language);
-
-    auto words_timestamps = match_words_to_alignment_path(words, word_tokens, alignment_path, chunk_time_offset);
-
-    truncate_long_words_at_sentence_boundaries(words_timestamps);
-
-    auto merged_timestamps = merge_punctuations(words_timestamps);
-
-    return merged_timestamps;
+    return get_word_timings(text_tokens,
+                            text_tokens,
+                            alignment_path,
+                            tokenizer,
+                            sot_result.language,
+                            chunk_time_offset);
 }
 
 void decompose_scaled_dot_product_attention_for_whisper(std::shared_ptr<ov::Model> model) {
