@@ -3,15 +3,15 @@
 
 #pragma once
 #include <memory>
-#include "openvino/runtime/infer_request.hpp"
 
+#include "circular_buffer_queue.hpp"
 #include "openvino/genai/common_types.hpp"
-#include "visual_language/vlm_config.hpp"
+#include "openvino/genai/visual_language/video_metadata.hpp"
+#include "openvino/runtime/infer_request.hpp"
 #include "visual_language/processor_config.hpp"
 #include "visual_language/video_processor_config.hpp"
-#include "circular_buffer_queue.hpp"
-#include "openvino/genai/visual_language/video_metadata.hpp"
-
+#include "visual_language/vlm_config.hpp"
+#include "visual_language/vlm_model_source.hpp"
 
 namespace ov::genai {
 
@@ -133,32 +133,17 @@ class VisionEncoder {
 public:
     using Ptr = std::shared_ptr<VisionEncoder>;
 
-    /// @brief Constructs the encoder from model_dir.
-    /// @param model_dir A folder containing openvino_vision_embeddings_model.xml and
+    /// @brief Constructs the encoder from a model source.
+    /// @param source Provides openvino_vision_embeddings_model and the directory with
     /// preprocessor_config.json.
     /// @param model_type A type of VLM model.
     /// @param device A device to compile the encoder for.
     /// @param properties A config to be passed to
     /// ov::Core::compile_model().
-    static VisionEncoder::Ptr create(
-        const std::filesystem::path& model_dir,
-        const VLMModelType model_type,
-        const std::string& device,
-        const ov::AnyMap properties = {});
-
-    /// @brief Constructs the encoder from models map.
-    /// @param models_map Models map
-    /// @param config_dir_path A path to directory containing preprocessor_config.json.
-    /// @param model_type A type of VLM model.
-    /// @param device A device to compile the encoder for.
-    /// @param properties A config to be passed to
-    /// ov::Core::compile_model().
-    static VisionEncoder::Ptr create(
-        const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const VLMModelType model_type,
-        const std::string& device,
-        const ov::AnyMap properties = {});
+    static VisionEncoder::Ptr create(const VLMModelSource& source,
+                                     const VLMModelType model_type,
+                                     const std::string& device,
+                                     const ov::AnyMap properties = {});
 
     /// @brief Compute embeddings of an image given
     /// ProcessorConfig members.
@@ -199,20 +184,10 @@ protected:
     VisionEncoder() = default;
     // Loads processor configuration while deferring model compilation to derived encoders.
     struct ConfigOnlyTag {};
-    VisionEncoder(const std::filesystem::path& config_dir, ConfigOnlyTag);
-    VisionEncoder(const ModelsMap& models_map, const std::filesystem::path& config_dir, ConfigOnlyTag);
+    VisionEncoder(const VLMModelSource& source, ConfigOnlyTag);
 
 public:
-    VisionEncoder(
-        const std::filesystem::path& model_dir,
-        const std::string& device,
-        const ov::AnyMap properties);
-
-    VisionEncoder(
-        const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap properties);
+    VisionEncoder(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 };
 
 } // namespace ov::genai
