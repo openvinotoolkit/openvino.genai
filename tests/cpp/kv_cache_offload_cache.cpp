@@ -682,9 +682,15 @@ namespace {
 /// Records every question and write the host puts to the store, in order.
 class RecordingStore : public test::HashKeyedStore {
 public:
-    RecordingStore(std::shared_ptr<test::HashKeyedStore> inner, bool plugin_backed, std::vector<std::string>& events)
+    RecordingStore(std::shared_ptr<test::HashKeyedStore> inner,
+                   bool plugin_backed,
+                   std::vector<std::string>& events,
+                   bool takes_restore_stats = false,
+                   bool wants_prefix_tokens = false)
         : m_inner(std::move(inner)),
           m_plugin_backed(plugin_backed),
+          m_takes_restore_stats(takes_restore_stats),
+          m_wants_prefix_tokens(wants_prefix_tokens),
           m_events(events) {}
 
     bool has_block(size_t hash) const override {
@@ -730,24 +736,111 @@ public:
     bool is_plugin_backed() const override {
         return m_plugin_backed;
     }
+    bool report_restore_stats(const RestoreStats& stats) noexcept override {
+        m_events.push_back("restore_stats " + std::to_string(stats.prompt_tokens) + " " +
+                           std::to_string(stats.device_hit_tokens) + " " + std::to_string(stats.store_hit_tokens) + " " +
+                           std::to_string(stats.reused_tokens));
+        return m_takes_restore_stats;
+    }
+    bool wants_prefix_tokens() const override {
+        return m_wants_prefix_tokens;
+    }
+    void announce_prefix_tokens(const std::vector<PrefixTokens>& prefixes) noexcept override {
+        std::string event = "announce";
+        for (const PrefixTokens& prefix : prefixes) {
+            event += " " + std::to_string(prefix.key.hash) + ":" + std::to_string(prefix.token_ids->size());
+        }
+        m_events.push_back(event);
+    }
 
 private:
     std::shared_ptr<test::HashKeyedStore> m_inner;
     bool m_plugin_backed;
+    bool m_takes_restore_stats;
+    bool m_wants_prefix_tokens;
     std::vector<std::string>& m_events;
 };
 
 std::unique_ptr<KVCacheOffloadCache> make_recording_cache(CacheFixture& fixture,
                                                           bool plugin_backed,
                                                           std::vector<std::string>& events,
-                                                          size_t num_slots = 4) {
+                                                          size_t num_slots = 4,
+                                                          bool takes_restore_stats = false,
+                                                          bool wants_prefix_tokens = false) {
     return std::make_unique<KVCacheOffloadCache>(
         *fixture.cache_manager,
-        std::make_unique<RecordingStore>(make_shared_file_store(fixture, num_slots), plugin_backed, events),
+        std::make_unique<RecordingStore>(make_shared_file_store(fixture, num_slots),
+                                         plugin_backed,
+                                         events,
+                                         takes_restore_stats,
+                                         wants_prefix_tokens),
         /*max_queued_stores=*/8);
 }
 
 }  // namespace
+
+TEST(TestKVCacheOffloadCache, PluginStoreWriteIsPrecededByAProbeOfItsChainFromBlockZero) {
+    CacheFixture fixture;
+    std::vector<std::string> events;
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/true, events);
+    fixture.fill_block(0, /*seed=*/3);
+
+    offload_cache->on_prefix_link(/*hash=*/11, /*parent_hash=*/0, /*has_parent=*/false);
+    offload_cache->on_prefix_link(/*hash=*/22, /*parent_hash=*/11, /*has_parent=*/true);
+    offload_cache->on_prefix_link(/*hash=*/33, /*parent_hash=*/22, /*has_parent=*/true);
+    offload_cache->on_blocks_overwritten(/*hash=*/33, make_block_set(0));
+    offload_cache->flush();
+
+    const std::vector<std::string> expected{"has_blocks 11 22 33", "write_block 33", "flush"};
+    EXPECT_EQ(events, expected);
+}
+
+// The ring of chain links is bounded; the links every prompt starts with are used all the time and must outlive it.
+TEST(TestKVCacheOffloadCache, AChainLinkThatIsUsedAgainOutlivesTheRingOfLinks) {
+    CacheFixture fixture;
+    std::vector<std::string> events;
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/true, events);
+    fixture.fill_block(0, /*seed=*/3);
+
+    offload_cache->on_prefix_link(/*hash=*/1, /*parent_hash=*/0, /*has_parent=*/false);
+    offload_cache->on_prefix_link(/*hash=*/2, /*parent_hash=*/1, /*has_parent=*/true);
+    for (size_t k = 0; k < 70000; ++k) {
+        offload_cache->on_prefix_link(/*hash=*/1000000 + k, /*parent_hash=*/0, /*has_parent=*/false);
+        if (k % 1000 == 0) {
+            offload_cache->on_prefix_link(/*hash=*/1, /*parent_hash=*/0, /*has_parent=*/false);
+        }
+    }
+    // The links are recorded again as a later prompt walks over them, which makes the link of hash 2 newest too.
+    offload_cache->on_prefix_link(/*hash=*/2, /*parent_hash=*/1, /*has_parent=*/true);
+    offload_cache->on_blocks_overwritten(/*hash=*/2, make_block_set(0));
+    offload_cache->flush();
+
+    const std::vector<std::string> expected{"has_blocks 1 2", "write_block 2", "flush"};
+    EXPECT_EQ(events, expected);
+}
+
+// The chains of the blocks that wait for the writer overlap, so each is probed once, from its first block.
+TEST(TestKVCacheOffloadCache, TheChainsOfOneBatchAreProbedOnce) {
+    CacheFixture fixture;
+    std::vector<std::string> events;
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/true, events);
+    fixture.fill_block(0, /*seed=*/3);
+
+    offload_cache->on_prefix_link(/*hash=*/11, /*parent_hash=*/0, /*has_parent=*/false);
+    offload_cache->on_prefix_link(/*hash=*/22, /*parent_hash=*/11, /*has_parent=*/true);
+    offload_cache->on_prefix_link(/*hash=*/33, /*parent_hash=*/22, /*has_parent=*/true);
+    offload_cache->on_prefix_link(/*hash=*/44, /*parent_hash=*/33, /*has_parent=*/true);
+    {
+        KVCacheOffloadCache::ScopedReclamationPause pause(*offload_cache);
+        for (const size_t hash : {22, 33, 44}) {
+            offload_cache->on_blocks_overwritten(hash, make_block_set(0));
+        }
+    }
+    offload_cache->flush();
+
+    const std::vector<std::string> expected{"has_blocks 11 22 33 44", "write_block 22", "write_block 33", "write_block 44", "flush"};
+    EXPECT_EQ(events, expected);
+}
 
 // The blocks that wait for the writer are copies in host memory, so their bytes are bounded, not only their number.
 TEST(TestKVCacheOffloadCache, TheStagingQueueIsBoundedInBytesNotOnlyInBlocks) {
@@ -832,9 +925,78 @@ TEST(TestKVCacheOffloadCache, ABlockDoesNotKeepTheDigestOfAnotherHash) {
     EXPECT_FALSE(block.get_digest().has_value());
 }
 
+TEST(TestKVCacheOffloadCache, AStoreThatWantsPrefixTokensGetsThoseKnownForItsChainBeforeEachProbeAndWrite) {
+    CacheFixture fixture;
+    std::vector<std::string> events;
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/true, events, /*num_slots=*/4,
+                                              /*takes_restore_stats=*/false, /*wants_prefix_tokens=*/true);
+    // The tier asks Sequence to record tokens for blocks of this size; here the registry is filled by hand instead.
+    offload_cache->enable_prefix_tokens(/*block_size=*/4);
+    auto& registry = PrefixTokenRegistry::instance();
+    registry.record(/*hash=*/9011, std::make_shared<const std::vector<int64_t>>(std::vector<int64_t>{1, 2, 3, 4}));
+    registry.record(/*hash=*/9033, std::make_shared<const std::vector<int64_t>>(std::vector<int64_t>(12, 7)));
+    fixture.fill_block(0, /*seed=*/3);
+
+    offload_cache->on_prefix_link(/*hash=*/9011, /*parent_hash=*/0, /*has_parent=*/false);
+    offload_cache->on_prefix_link(/*hash=*/9022, /*parent_hash=*/9011, /*has_parent=*/true);
+    offload_cache->on_prefix_link(/*hash=*/9033, /*parent_hash=*/9022, /*has_parent=*/true);
+    offload_cache->on_blocks_overwritten(/*hash=*/9033, make_block_set(0));
+    offload_cache->flush();
+
+    // 9022 has no tokens recorded and is left out; the write is announced with its own key only.
+    const std::vector<std::string> expected{"announce 9011:4 9033:12", "has_blocks 9011 9022 9033", "announce 9033:12",
+                                            "write_block 9033", "flush"};
+    EXPECT_EQ(events, expected);
+}
+
+TEST(TestKVCacheOffloadCache, AStoreThatDoesNotWantPrefixTokensIsNeverToldAny) {
+    CacheFixture fixture;
+    std::vector<std::string> events;
+    auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/true, events);
+    offload_cache->enable_prefix_tokens(/*block_size=*/4);
+    PrefixTokenRegistry::instance().record(/*hash=*/9111,
+                                           std::make_shared<const std::vector<int64_t>>(std::vector<int64_t>{1, 2, 3, 4}));
+    fixture.fill_block(0, /*seed=*/3);
+
+    offload_cache->on_prefix_link(/*hash=*/9111, /*parent_hash=*/0, /*has_parent=*/false);
+    offload_cache->on_blocks_overwritten(/*hash=*/9111, make_block_set(0));
+    offload_cache->flush();
+
+    const std::vector<std::string> expected{"has_blocks 9111", "write_block 9111", "flush"};
+    EXPECT_EQ(events, expected);
+}
+
+TEST(TestKVCacheOffloadCache, SequenceRecordsThePrefixTokensOfAWantedBlockSizeOnlyWhileALeaseIsHeld) {
+    std::vector<int64_t> tokens(12);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = 100 + static_cast<int64_t>(i);
+    }
+    auto group = make_group(tokens, /*request_id=*/9211);
+    auto sequence = group->get_running_sequences().at(0);
+    auto& registry = PrefixTokenRegistry::instance();
+
+    const size_t unleased_hash = sequence->get_hash(/*content_length=*/4, /*block_size=*/4);
+    EXPECT_EQ(registry.find(unleased_hash), nullptr);
+
+    {
+        PrefixTokenRegistry::Lease lease(/*block_size=*/4);
+        const size_t hash = sequence->get_hash(/*content_length=*/8, /*block_size=*/4);
+        const auto recorded = registry.find(hash);
+        ASSERT_NE(recorded, nullptr);
+        EXPECT_EQ(*recorded, (std::vector<int64_t>{100, 101, 102, 103, 104, 105, 106, 107}));
+
+        // A hash over another block size is not what the lease asked for.
+        const size_t other_hash = sequence->get_hash(/*content_length=*/6, /*block_size=*/3);
+        EXPECT_EQ(registry.find(other_hash), nullptr);
+    }
+
+    const size_t after_hash = sequence->get_hash(/*content_length=*/12, /*block_size=*/4);
+    EXPECT_EQ(registry.find(after_hash), nullptr);
+}
+
 namespace {
 
-/// A store that is addressed by key and records the keys it is asked about.
+/// A plugin-like store that is addressed by key and records the keys it is asked about.
 class KeyRecordingStore : public test::HashKeyedStore {
 public:
     KeyRecordingStore(std::shared_ptr<test::HashKeyedStore> inner, std::vector<std::string>& events)
@@ -902,7 +1064,7 @@ private:
 
 }  // namespace
 
-TEST(TestKVCacheOffloadCache, PersistentStoreIsAddressedByTheDigestOfEveryBlockItIsAskedAbout) {
+TEST(TestKVCacheOffloadCache, PluginStoreIsAddressedByTheDigestOfEveryBlockItIsAskedAbout) {
     CacheFixture fixture;
     std::vector<std::string> events;
     KVCacheOffloadCache offload_cache(*fixture.cache_manager,
@@ -917,9 +1079,11 @@ TEST(TestKVCacheOffloadCache, PersistentStoreIsAddressedByTheDigestOfEveryBlockI
     registry.record(second, ContentHash{1, 5002});
     fixture.fill_block(0, /*seed=*/3);
 
+    offload_cache.on_prefix_link(first, /*parent_hash=*/0, /*has_parent=*/false);
+    offload_cache.on_prefix_link(second, first, /*has_parent=*/true);
     offload_cache.on_blocks_overwritten(second, make_block_set(0));
     offload_cache.flush();
-    EXPECT_EQ(events, (std::vector<std::string>{"write 910022:5002"}));
+    EXPECT_EQ(events, (std::vector<std::string>{"has 910011:5001 910022:5002", "write 910022:5002"}));
 
     events.clear();
     EXPECT_EQ(offload_cache.probe({first, second}), (std::vector<bool>{false, true}));
@@ -1071,12 +1235,31 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheCountsTheStoreTokensOfAllRoundsToge
     block_manager.set_overwritten_block_observer(nullptr);
 }
 
+TEST(TestKVCacheOffloadCache, ReportsRestoreStatsToItsStoreAndSaysWhetherTheStoreTookThem) {
+    CacheFixture fixture;
+    std::vector<std::string> taken_events;
+    auto taking = make_recording_cache(fixture, /*plugin_backed=*/true, taken_events, /*num_slots=*/4,
+                                       /*takes_restore_stats=*/true);
+    EXPECT_TRUE(taking->report_restore_stats(RestoreStats{16384, 1024, 4096, 5000}));
+    EXPECT_EQ(taken_events, (std::vector<std::string>{"restore_stats 16384 1024 4096 5000"}));
+
+    std::vector<std::string> ignored_events;
+    auto ignoring = make_recording_cache(fixture, /*plugin_backed=*/true, ignored_events);
+    EXPECT_FALSE(ignoring->report_restore_stats(RestoreStats{1, 0, 0, 0})) << "the host reports for such a store";
+    EXPECT_EQ(ignored_events, (std::vector<std::string>{"restore_stats 1 0 0 0"}));
+
+    // A store that has no hook at all, like the file store, does not take the report either.
+    auto file_store_cache = make_offload_cache(fixture, 1);
+    EXPECT_FALSE(file_store_cache->report_restore_stats(RestoreStats{1, 0, 0, 0}));
+}
+
 TEST(TestKVCacheOffloadCache, FileStoreIsNotProbedBeforeWrites) {
     CacheFixture fixture;
     std::vector<std::string> events;
     auto offload_cache = make_recording_cache(fixture, /*plugin_backed=*/false, events);
     fixture.fill_block(0, /*seed=*/3);
 
+    offload_cache->on_prefix_link(/*hash=*/11, /*parent_hash=*/0, /*has_parent=*/false);
     offload_cache->on_blocks_overwritten(/*hash=*/11, make_block_set(0));
     offload_cache->flush();
 
@@ -1684,6 +1867,9 @@ public:
         return 4;
     }
     bool is_persistent() const override {
+        return false;
+    }
+    bool wants_chain_context() const override {
         return false;
     }
     void flush() noexcept override {

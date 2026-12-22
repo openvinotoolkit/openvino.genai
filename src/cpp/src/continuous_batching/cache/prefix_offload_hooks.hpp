@@ -45,6 +45,20 @@ public:
         (void)hash;
         (void)blocks;
     }
+
+    /**
+     * @brief Tells where a published block sits in its prompt's chain.
+     * @param hash The prefix hash of the block.
+     * @param parent_hash The prefix hash of the preceding block of the same chain; meaningful when @p has_parent.
+     * @param has_parent False for the first block of a chain.
+     * Lets the observer hand a complete chain from block 0 to the store before it writes a block that was
+     * overwritten long after its predecessors were published.
+     */
+    virtual void on_prefix_link(size_t hash, size_t parent_hash, bool has_parent) {
+        (void)hash;
+        (void)parent_hash;
+        (void)has_parent;
+    }
 };
 
 /**
