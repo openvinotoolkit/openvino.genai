@@ -140,7 +140,7 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
             fdt_list.append(fdt)
 
             num_matched = sum(block.size for block in blocks)
-            length = max(len(a_indexes) , len(b_indexes))
+            length = max(len(a_indexes), len(b_indexes))
             sdt = length - num_matched
             sdt_list.append(sdt)
             sdt_norm = sdt / length
