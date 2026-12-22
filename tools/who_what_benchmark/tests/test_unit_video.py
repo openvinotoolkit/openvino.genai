@@ -29,6 +29,7 @@ from whowhatbench.whowhat_metrics import VideoSimilarity
 
 # The frame size of _write_video: export_to_video would resize a frame to a multiple of 16 pixels
 VIDEO_WIDTH, VIDEO_HEIGHT = 48, 32
+VIDEO_FRAME_BYTES = VIDEO_WIDTH * VIDEO_HEIGHT * 3
 # The transformer config of an LTX-2.5 pipeline loaded from the Hub cache
 LTX2_5_SNAPSHOT = "/hf/hub/models--Lightricks--LTX-2.5-Diffusers/snapshots/0123abcd"
 LTX2_5_TRANSFORMER = {"use_keyframes_abs_pos_embedding": True, "_name_or_path": f"{LTX2_5_SNAPSHOT}/transformer"}
@@ -360,8 +361,14 @@ def test_match_frames_compares_the_common_frames_of_videos_of_one_size(caplog):
 
     assert [len(video) for video in matched] == [9, 9]
     assert "only the first 9 are compared" in caplog.text
+
+
+def test_match_frames_compares_the_only_videos_of_one_size(caplog):
+    gold = np.zeros((17, 32, 48, 3), dtype=np.uint8)  # 17 frames of 48x32
+    larger = np.zeros((17, 64, 96, 3), dtype=np.uint8)  # 17 frames of 96x64
+
     with pytest.raises(ValueError, match="gold.mp4 is 48x32, larger.mp4 is 96x64"):
-        VideoSimilarity.match_frames("gold.mp4", "larger.mp4", gold, np.zeros((17, 64, 96, 3), dtype=np.uint8))
+        VideoSimilarity.match_frames("gold.mp4", "larger.mp4", gold, larger)
 
 
 def _record_decoded_frames(monkeypatch, hide_frame_count):
@@ -390,17 +397,38 @@ def _record_decoded_frames(monkeypatch, hide_frame_count):
     return decoded
 
 
-@pytest.mark.parametrize("hide_frame_count", [False, True], ids=["frame-count", "no-frame-count"])
-def test_load_video_frames_rejects_videos_over_max_bytes(tmp_path, monkeypatch, hide_frame_count):
+def test_load_video_frames_rejects_videos_over_max_bytes(tmp_path):
     path = _write_video(tmp_path / "video.mp4", 41)
-    frame_bytes = VIDEO_WIDTH * VIDEO_HEIGHT * 3
-    decoded = _record_decoded_frames(monkeypatch, hide_frame_count)
 
     with pytest.raises(ValueError, match=f"has more than 8 frames of {VIDEO_WIDTH}x{VIDEO_HEIGHT}"):
-        VideoSimilarity.load_video_frames(path, max_bytes=9 * frame_bytes - 1)  # a byte short of 9 frames
-    # with its frame count, the video is rejected before decoding; without it, at the first frame over the limit
-    assert len(decoded) == (9 if hide_frame_count else 0)
-    assert len(VideoSimilarity.load_video_frames(path, max_bytes=41 * frame_bytes)) == 41
+        VideoSimilarity.load_video_frames(path, max_bytes=9 * VIDEO_FRAME_BYTES - 1)  # a byte short of 9 frames
+
+
+@pytest.mark.parametrize(
+    ("hide_frame_count", "decoded_frames"),
+    [
+        (False, 0),  # the frame count in the file rejects the video before decoding
+        (True, 9),  # without it, the decoding stops at the first frame over the limit
+    ],
+    ids=["frame-count", "no-frame-count"],
+)
+def test_load_video_frames_stops_decoding_at_max_bytes(tmp_path, monkeypatch, hide_frame_count, decoded_frames):
+    path = _write_video(tmp_path / "video.mp4", 41)
+    decoded = _record_decoded_frames(monkeypatch, hide_frame_count)
+
+    with pytest.raises(ValueError):
+        VideoSimilarity.load_video_frames(path, max_bytes=9 * VIDEO_FRAME_BYTES - 1)  # 8 frames fit
+
+    assert len(decoded) == decoded_frames
+
+
+# without the frame count in the file, the decoding reads to the end of the video
+@pytest.mark.parametrize("hide_frame_count", [False, True], ids=["frame-count", "no-frame-count"])
+def test_load_video_frames_loads_videos_within_max_bytes(tmp_path, monkeypatch, hide_frame_count):
+    path = _write_video(tmp_path / "video.mp4", 41)
+    _record_decoded_frames(monkeypatch, hide_frame_count)
+
+    assert len(VideoSimilarity.load_video_frames(path, max_bytes=41 * VIDEO_FRAME_BYTES)) == 41
 
 
 @pytest.mark.parametrize(
@@ -481,13 +509,25 @@ def offline_evaluator(monkeypatch):
     monkeypatch.setattr("whowhatbench.text2video_evaluator.export_to_video", lambda *_args: None)
 
 
-def test_is_ltx2_5_pipeline(tmp_path):
-    assert is_ltx2_5_pipeline(_pipeline({"use_keyframes_abs_pos_embedding": True}))
-    assert not is_ltx2_5_pipeline(_pipeline({"use_keyframes_abs_pos_embedding": False}))
-    assert not is_ltx2_5_pipeline(_pipeline({}))  # LTX-Video, LTX-2.0/2.3
-    assert not is_ltx2_5_pipeline(object())
+@pytest.mark.parametrize("genai", [False, True], ids=["diffusers", "genai"])
+@pytest.mark.parametrize(
+    ("transformer_config", "expected"),
+    [
+        ({"use_keyframes_abs_pos_embedding": True}, True),
+        ({"use_keyframes_abs_pos_embedding": False}, False),
+        ({}, False),  # LTX-Video, LTX-2.0/2.3
+    ],
+    ids=["ltx2.5", "flag-off", "no-flag"],
+)
+def test_is_ltx2_5_pipeline(tmp_path, genai, transformer_config, expected):
     # GenAI: the transformer config is read from the model directory
-    assert is_ltx2_5_pipeline(_genai_pipeline(tmp_path, LTX2_5_TRANSFORMER))
+    model = _genai_pipeline(tmp_path, transformer_config) if genai else _pipeline(transformer_config)
+
+    assert is_ltx2_5_pipeline(model) is expected
+
+
+def test_is_ltx2_5_pipeline_is_false_without_a_transformer():
+    assert is_ltx2_5_pipeline(object()) is False
 
 
 @pytest.mark.parametrize(
