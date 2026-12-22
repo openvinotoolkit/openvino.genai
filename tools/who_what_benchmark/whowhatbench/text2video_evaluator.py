@@ -318,6 +318,11 @@ class Text2VideoEvaluator(BaseEvaluator):
                 logger.info(f"LTX-2.5 pipeline: using the prompts, sizes and frame counts of {prompts_file}")
             data = pd.DataFrame.from_dict(self.collect_default_data(prompts_file))
 
+        if generation_fn is ltx2_distilled_gen_video_fn:
+            if "guidance_scale" in data and (data["guidance_scale"] != 1.0).any():
+                raise ValueError("LTX-2.5 distilled generation requires guidance_scale=1.0.")
+            data["guidance_scale"] = 1.0
+
         optional_data_defaults = {
             "negative_prompt": "",
             "width": self.DEF_WIDTH,
