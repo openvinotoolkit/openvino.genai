@@ -574,12 +574,10 @@ def test_chat_history_speech(omni_chat_pipe: ov_genai.OmniPipeline, frame_sample
     assert _waveform(result).size == 4 * frame_samples
 
 
-@pytest.mark.parametrize("backend", ["SDPA", pytest.param("PA", marks=SKIP_PA_ON_MACOS_ARM64)])
-def test_chat_history_keeps_a_templated_speech_marker(lfm3_omni_model_path: Path, backend: str) -> None:
-    # A template that already ends with the speech marker gets no second one, on ChatHistory as on a prompt.
-    # A fresh pipeline, since the chat template is changed.
-    config = json.loads((lfm3_omni_model_path / "config.json").read_text())
-    pipe = ov_genai.VLMPipeline(lfm3_omni_model_path, "CPU", ATTENTION_BACKEND=backend, **F32)
+def _speech_with_templated_marker(model_path: Path, backend: str) -> tuple[np.ndarray, np.ndarray]:
+    # A fresh pipeline, since the chat template is changed. Returns the speech of a prompt call and a ChatHistory call.
+    config = json.loads((model_path / "config.json").read_text())
+    pipe = ov_genai.VLMPipeline(model_path, "CPU", ATTENTION_BACKEND=backend, **F32)
     tokenizer = pipe.get_tokenizer()
     marker = tokenizer.decode([config["audio_start_token_id"]], skip_special_tokens=False)
     pipe.set_chat_template(tokenizer.chat_template + marker)
@@ -592,7 +590,23 @@ def test_chat_history_keeps_a_templated_speech_marker(lfm3_omni_model_path: Path
     from_prompt = speech(PROMPT)
     history = ov_genai.ChatHistory()
     history.append({"role": "user", "content": PROMPT})
-    np.testing.assert_allclose(speech(history), from_prompt, atol=1e-5)
+    return from_prompt, speech(history)
+
+
+@pytest.mark.parametrize("backend", ["SDPA", pytest.param("PA", marks=SKIP_PA_ON_MACOS_ARM64)])
+def test_chat_history_keeps_a_templated_speech_marker(lfm3_omni_model_path: Path, backend: str) -> None:
+    # A template that already ends with the speech marker gets no second one, on ChatHistory as on a prompt.
+    from_prompt, from_history = _speech_with_templated_marker(lfm3_omni_model_path, backend)
+    np.testing.assert_allclose(from_history, from_prompt, atol=1e-5)
+
+
+@SKIP_PA_ON_MACOS_ARM64
+def test_templated_speech_marker_matches_between_backends(lfm3_omni_model_path: Path) -> None:
+    # Both backends read the marker from the templated prompt, so neither appends a second one.
+    sdpa_prompt, sdpa_history = _speech_with_templated_marker(lfm3_omni_model_path, "SDPA")
+    pa_prompt, pa_history = _speech_with_templated_marker(lfm3_omni_model_path, "PA")
+    np.testing.assert_array_equal(pa_prompt, sdpa_prompt)
+    np.testing.assert_array_equal(pa_history, sdpa_history)
 
 
 def test_chat_turn_after_speech_matches_text_turn(omni_chat_pipe: ov_genai.OmniPipeline) -> None:

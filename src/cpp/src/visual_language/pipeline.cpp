@@ -1050,6 +1050,10 @@ private:
         }
 
         utils::CacheState& cache_state = m_inputs_embedder->get_cache_state();
+        // Read before the full-history reset below: a raw prompt or a custom chat template can end with the mode
+        // marker, and PA checks the same tokens.
+        const std::vector<int64_t>& embedded_tokens = cache_state.get_state();
+        const int64_t last_prompt_token = embedded_tokens.empty() ? -1 : embedded_tokens.back();
 
         if (m_is_chat_conversation) {
             if (m_use_full_chat_history) {
@@ -1098,9 +1102,6 @@ private:
         std::fill_n(new_atten_mask.data<int64_t>(), new_atten_mask.get_size(), 1);
 
         if (speech_request) {
-            // Only a raw prompt can end with a mode marker: a chat template always ends with the assistant header.
-            const bool raw_prompt = !m_is_chat_conversation && !generation_config.apply_chat_template;
-            const int64_t last_prompt_token = raw_prompt && !tokenized_history.empty() ? tokenized_history.back() : -1;
             return decode_with_speech(inputs_embeds,
                                       new_atten_mask,
                                       last_prompt_token,
