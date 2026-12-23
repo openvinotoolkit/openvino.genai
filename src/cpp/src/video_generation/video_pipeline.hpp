@@ -106,9 +106,6 @@ protected:
                             "guidance_scale <= 1 requested, but the compiled model expects CFG (batch size multiplier = ",
                             requested_batch_size_multiplier, "). "
                             "Either set guidance_scale > 1, or reshape/compile the model with guidance_scale <= 1.");
-            OPENVINO_ASSERT(!(requested_batch_size_multiplier == 1 && cfg_requested),
-                            "guidance_scale > 1 requested, but the model was compiled without CFG (batch size multiplier = 1). "
-                            "Either set guidance_scale <= 1, or reshape/compile the model with guidance_scale > 1.");
         }
         const size_t batch_size_multiplier = std::max({requested_batch_size_multiplier,
                                                        m_reshape_batch_size_multiplier,

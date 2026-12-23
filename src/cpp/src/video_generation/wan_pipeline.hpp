@@ -95,11 +95,29 @@ class WanPipeline : public VideoPipeline {
         ov::Tensor negative;  // empty without CFG
     };
 
-    // Mirrors 'WanPipeline.encode_prompt': the embeddings of padding tokens are zeroed
+    // An encoder compiled for one prompt (reshape without CFG) encodes the two CFG prompts in separate calls: the
+    // transformer runs once per prompt anyway, so only the text encoder depends on the compiled batch.
     PromptEmbeds encode_prompt(const std::string& positive_prompt,
                                const std::string& negative_prompt,
                                const VideoGenerationConfig& config,
-                               bool do_classifier_free_guidance) {
+                               bool do_classifier_free_guidance,
+                               bool encode_separately) {
+        if (!do_classifier_free_guidance || !encode_separately) {
+            return encode_prompts(positive_prompt, negative_prompt, config, do_classifier_free_guidance);
+        }
+        PromptEmbeds result;
+        result.negative = encode_prompts(negative_prompt, "", config, false).positive;
+        const float negative_duration = m_perf_metrics.encoder_inference_duration["text_encoder"];
+        result.positive = encode_prompts(positive_prompt, "", config, false).positive;
+        m_perf_metrics.encoder_inference_duration["text_encoder"] += negative_duration;
+        return result;
+    }
+
+    // Mirrors 'WanPipeline.encode_prompt': the embeddings of padding tokens are zeroed
+    PromptEmbeds encode_prompts(const std::string& positive_prompt,
+                                const std::string& negative_prompt,
+                                const VideoGenerationConfig& config,
+                                bool do_classifier_free_guidance) {
         const auto infer_start = std::chrono::steady_clock::now();
         const int max_sequence_length = config.max_sequence_length;
         ov::Tensor embeds = m_text_encoder->infer(wan::prompt_clean(positive_prompt),
@@ -318,9 +336,9 @@ public:
         adjust_sizes(config);
         OPENVINO_ASSERT(config.generator, "Generator must not be null");
 
-        const size_t batch_size_multiplier =
-            resolve_batch_size_multiplier(config, do_classifier_free_guidance(config.guidance_scale));
-        const bool use_cfg = batch_size_multiplier > 1;
+        const bool use_cfg = do_classifier_free_guidance(config.guidance_scale);
+        // 1 when the text encoder was compiled for one prompt, then the CFG prompts are encoded separately
+        const size_t batch_size_multiplier = resolve_batch_size_multiplier(config, use_cfg);
 
         std::shared_ptr<ThreadedCallbackWrapper> callback_ptr = nullptr;
         auto callback_iter = properties.find(ov::genai::callback.name());
@@ -331,7 +349,7 @@ public:
         }
 
         const PromptEmbeds prompt_embeds =
-            encode_prompt(positive_prompt, config.negative_prompt.value_or(""), config, use_cfg);
+            encode_prompt(positive_prompt, config.negative_prompt.value_or(""), config, use_cfg, batch_size_multiplier == 1);
 
         m_scheduler->set_timesteps(static_cast<size_t>(config.num_inference_steps), 1.0f);
         m_scheduler->set_begin_index(0);

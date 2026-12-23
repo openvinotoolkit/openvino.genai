@@ -1867,17 +1867,21 @@ class TestWanPipeline:
         with pytest.raises(RuntimeError, match="have to be divisible by 16"):
             pipe.generate("a cat", **dict(self.WAN_KWARGS, height=40))
 
-    def test_static_reshape_matches_dynamic(self, video_generation_model):
+    @pytest.mark.parametrize("reshape_guidance_scale", [3.0, 1.0])
+    def test_static_reshape_matches_dynamic(self, video_generation_model, reshape_guidance_scale):
+        """Generation with guidance matches the dynamic pipeline, also when reshape() compiled the text encoder for one
+        prompt: the negative and positive prompts are then encoded separately, guidance is not dropped."""
         pipe = ov_genai.Text2VideoPipeline(video_generation_model)
         # reshape() fixes the text encoder's sequence length from the generation config
         config = pipe.get_generation_config()
         config.max_sequence_length = self.WAN_KWARGS["max_sequence_length"]
         pipe.set_generation_config(config)
-        pipe.reshape(1, 9, 32, 64, 3.0)
+        pipe.reshape(1, 9, 32, 64, reshape_guidance_scale)
         pipe.compile("CPU")
-        reshaped = pipe.generate("a cat", generator=ov_genai.TorchGenerator(42), **self.WAN_KWARGS)
+        kwargs = dict(self.WAN_KWARGS, negative_prompt="blurry")
+        reshaped = pipe.generate("a cat", generator=ov_genai.TorchGenerator(42), **kwargs)
         dynamic = ov_genai.Text2VideoPipeline(video_generation_model, "CPU").generate(
-            "a cat", generator=ov_genai.TorchGenerator(42), **self.WAN_KWARGS
+            "a cat", generator=ov_genai.TorchGenerator(42), **kwargs
         )
         assert reshaped.video.shape == [1, 9, 32, 64, 3]
         assert np.abs(reshaped.video.data.astype(np.int16) - dynamic.video.data.astype(np.int16)).max() <= 1
