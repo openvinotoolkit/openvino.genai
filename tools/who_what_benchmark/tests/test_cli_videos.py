@@ -359,7 +359,19 @@ def test_video_model_genai_with_lora(model_id, model_type, tmp_path):
 @pytest.mark.ltx2_5
 @pytest.mark.xfail(sys.platform == "darwin", reason="Not enough memory on macOS CI runners. Ticket CVS-179749")
 @pytest.mark.xfail(sys.platform == "win32", reason="Access violation in OVLTXPipeline on Windows. Ticket CVS-179750")
-@pytest.mark.parametrize("backend_args", [[], ["--genai"]], ids=["optimum", "genai"])
+@pytest.mark.parametrize(
+    "backend_args",
+    [
+        pytest.param([], id="optimum"),
+        pytest.param(
+            ["--genai"],
+            id="genai",
+            marks=pytest.mark.xfail(
+                reason="GenAI supports LTX-2.5 from https://github.com/openvinotoolkit/openvino.genai/pull/4941"
+            ),
+        ),
+    ],
+)
 def test_video_model_ltx2_5(tmp_path, backend_args):
     """LTX-2.5 is recognized without options, for Optimum Intel and GenAI targets: the distilled recipe and the sizes
     of its prompts (1024x512)."""

@@ -320,7 +320,7 @@ config (`use_keyframes_abs_pos_embedding`):
   `DISTILLED_SIGMA_VALUES`) and with CFG, STG and modality guidance off, with `--genai` too. So it takes no
   `--num-inference-steps`.
 
-LTX-2.5 needs `diffusers>=0.40.0` and `transformers>=5.10.0`.
+LTX-2.5 needs `diffusers>=0.40.0` and `transformers>=5.10.0`, and its export needs `optimum-intel>=2.3.0`.
 
 ```sh
 optimum-cli export openvino -m Lightricks/LTX-2.5-Diffusers ltx25-model
