@@ -664,7 +664,6 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
         main_timer.clear();
     }
 
-    m_streaming_was_cancelled = (streaming_status == ov::genai::StreamingStatus::CANCEL);
     if (streamer_ptr) { // push streamer's cache
         streamer_ptr->end();
     }
@@ -680,12 +679,9 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
         results.finish_reasons[0] = GenerationFinishReason::STOP;
     }
 
-    // If not chat conversation, then reset all states.
-    if (!m_is_chat_active) {
-        m_candidates_num = config.num_assistant_tokens.value();
-        m_draft_request->reset_state();
-        m_main_request->reset_state();
-    }
+    m_candidates_num = config.num_assistant_tokens.value();
+    m_draft_request->reset_state();
+    m_main_request->reset_state();
 
     generate_timer.end();
 
@@ -715,14 +711,6 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
 ov::genai::SpeculativeDecodingMetrics
 StatefulSpeculativeLLMPipeline::get_speculative_decoding_metrics() const {
     return m_sd_metrics;
-};
-
-void StatefulSpeculativeLLMPipeline::finish_chat() {
-    // Call base class implementation
-    StatefulSpeculativePipelineBase::finish_chat();
-    // Reset model states
-    m_draft_request->reset_state();
-    m_main_request->reset_state();
 };
 
 StatefulSpeculativeLLMPipeline::~StatefulSpeculativeLLMPipeline() {
