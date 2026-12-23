@@ -296,8 +296,20 @@
   cmd: |-
     # Transformers 5.5 is failing, pin 5.0 for now; tracking issue CVS-194062.
     python -m pip install transformers==5.0.0
-    python -m pytest -v ./tools/who_what_benchmark/tests/test_cli_image.py ./tools/who_what_benchmark/tests/test_cli_vlm.py ./tools/who_what_benchmark/tests/test_cli_videos.py -m "not nanollava and not transformers_lower_v5 and not transformers_higher_v5_1" -k "not videochat and not multi_image_to_image"
+    python -m pytest -v ./tools/who_what_benchmark/tests/test_cli_image.py ./tools/who_what_benchmark/tests/test_cli_vlm.py ./tools/who_what_benchmark/tests/test_cli_videos.py -m "not nanollava and not transformers_lower_v5 and not transformers_higher_v5_1 and not ltx2_5" -k "not videochat and not multi_image_to_image"
   timeout: 120
+  components:
+    - WWB
+
+- name: WWB tests (LTX-2.5)
+  cmd: |-
+    # LTX-2.5 needs diffusers>=0.40.0, transformers>=5.10.0 and, for its export, optimum-intel>=2.3.0. These are the
+    # versions a standalone WWB install resolves to.
+    python -m pip install --no-deps diffusers==0.41.0 transformers==5.13.0 optimum-intel==2.4.1
+    # diffusers 0.41.0 needs huggingface_hub>=1.32.0, which --no-deps does not pull in.
+    python -m pip install huggingface_hub==1.33.0
+    python -m pytest -v ./tools/who_what_benchmark/tests/test_cli_videos.py -m "ltx2_5"
+  timeout: 60
   components:
     - WWB
 

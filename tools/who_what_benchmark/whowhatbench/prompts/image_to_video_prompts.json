@@ -19,40 +19,40 @@
         "img_id": "140556",
         "prompt": "A gentle breeze passes through the scene, causing leaves, hair, and loose fabric to ripple softly. The motion is subtle and natural. The camera is fixed and no objects leave the frame.",
         "negative_prompt": "worst quality, inconsistent motion, blurry, jittery, distorted",
-        "width": 704,
-        "height": 480,
+        "width": 832,
+        "height": 416,
         "guidance_scale": 3
     },
     {
         "img_id": "156643",
         "prompt": "The subject in the image inhales and exhales slowly, their shoulders rising and falling with each breath. Their eyes drift and refocus. The scene is otherwise still. The camera holds its position without movement.",
         "negative_prompt": "worst quality, inconsistent motion, blurry, jittery, distorted",
-        "width": 1216,
-        "height": 704,
+        "width": 1280,
+        "height": 640,
         "guidance_scale": 3
     },
     {
         "img_id": "150265",
         "prompt": "Light in the scene shifts slightly as clouds pass over the sun, casting and releasing soft shadows across the image. The movement is slow and organic. Subjects remain in place. The camera does not pan or zoom.",
         "negative_prompt": "worst quality, inconsistent motion, blurry, jittery, distorted",
-        "width": 704,
-        "height": 480,
+        "width": 832,
+        "height": 416,
         "guidance_scale": 3
     },
     {
         "img_id": "36844",
         "prompt": "The image animates with the subject taking a slow step forward and then pausing, looking into the distance. The motion is deliberate and natural. The background remains static. The camera is stationary.",
         "negative_prompt": "worst quality, inconsistent motion, blurry, jittery, distorted",
-        "width": 704,
-        "height": 480,
+        "width": 832,
+        "height": 416,
         "guidance_scale": 1
     },
     {
         "img_id": "174004",
         "prompt": "Water in the scene begins to flow gently — ripples spread across the surface, reflections shimmer, and small waves lap at the edges. Everything else in the frame stays still. The camera holds steady.",
         "negative_prompt": "worst quality, inconsistent motion, blurry, jittery, distorted",
-        "width": 704,
-        "height": 480,
+        "width": 832,
+        "height": 416,
         "guidance_scale": 1
     },
     {
@@ -67,8 +67,8 @@
         "img_id": "250901",
         "prompt": "Smoke or mist drifts lazily across part of the scene, partially obscuring and then revealing details in the background. The main subject remains stationary. The drift is slow and atmospheric. Camera does not move.",
         "negative_prompt": "worst quality, inconsistent motion, blurry, jittery, distorted",
-        "width": 704,
-        "height": 480,
+        "width": 832,
+        "height": 416,
         "guidance_scale": 3
     },
     {

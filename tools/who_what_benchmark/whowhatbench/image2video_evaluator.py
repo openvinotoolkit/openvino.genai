@@ -63,7 +63,8 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
             test_data=test_data,
             metrics=metrics,
             num_inference_steps=num_inference_steps,
-            num_frames=num_frames,
+            # None selects per-prompt frame counts only in Text2VideoEvaluator._generate_data
+            num_frames=num_frames or self.DEF_NUM_FRAMES,
             crop_prompts=crop_prompts,
             num_samples=num_samples,
             gen_video_fn=gen_video_fn,
