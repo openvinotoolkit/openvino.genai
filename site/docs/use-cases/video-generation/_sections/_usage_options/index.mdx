@@ -199,6 +199,67 @@ The pipeline picks its defaults from the converted model, so no configuration is
 - Enabling Spatio-Temporal Guidance with an empty `spatio_temporal_guidance_blocks` is an error: with no block to perturb, the extra pass would only cost time.
 :::
 
+#### LTX-2.5 Configuration
+
+[LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) generates video and audio like LTX-2.3, with three differences in how a call is configured:
+
+- **Automatic duration.** Leave `num_frames` unset and the model's duration head picks the frame count from the prompt. An explicit `num_frames` bypasses it.
+- **Distilled schedule.** The default export ships the distilled transformer, so the pipeline defaults to its recipe: 8 fixed `sigmas` with classifier-free, spatio-temporal and modality guidance off. An export of the full transformer (`transformer_full`) gets LTX-2.3's guidance defaults instead. Passing `num_inference_steps` without `sigmas` replaces the distilled schedule with the scheduler's own schedule of that many steps. To set a custom schedule instead, pass `sigmas`: its length is the number of steps.
+- **Prompt enhancer.** An export that includes the `prompt_enhancer` and `processor` folders can rewrite a short prompt into the detailed description the model was trained on, with a Gemma 4 VLM. It is off by default: pass `enable_prompt_enhancement=True`, and optionally `system_prompt` to replace its default instructions. The enhancer is loaded on the first call that enables it and generates up to 600 tokens, which adds noticeably to the generation time. Enabling it on a model without these folders raises an exception.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        import openvino_genai as ov_genai
+
+        pipe = ov_genai.Text2VideoPipeline(model_path, "CPU")
+        fps = pipe.get_generation_config().frame_rate
+
+        # The model's own recipe: frame count from the duration head, 8 distilled steps
+        output = pipe.generate(prompt)
+
+        output = pipe.generate(
+          prompt,
+          # highlight-start
+          enable_prompt_enhancement=True,
+          sigmas=[1.0, 0.975, 0.909375, 0.725, 0.421875],
+          # highlight-end
+        )
+
+        save_video("genai_video.avi", output.video, fps)
+        save_audio("genai_audio.wav", output.audio, output.audio_sample_rate)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        #include "openvino/genai/video_generation/text2video_pipeline.hpp"
+        #include "imwrite_video.hpp"
+        #include "save_audio.hpp"
+
+        int main(int argc, char* argv[]) {
+            const std::string models_path = argv[1], prompt = argv[2];
+
+            ov::genai::Text2VideoPipeline pipe(models_path, "CPU");
+            const float fps = pipe.get_generation_config().frame_rate.value();
+
+            // The model's own recipe: frame count from the duration head, 8 distilled steps
+            ov::genai::VideoGenerationResult output = pipe.generate(prompt);
+
+            output = pipe.generate(
+                prompt,
+                // highlight-start
+                ov::genai::enable_prompt_enhancement(true),
+                ov::genai::sigmas(std::vector<float>{1.0f, 0.975f, 0.909375f, 0.725f, 0.421875f})
+                // highlight-end
+            );
+
+            save_video("genai_video.avi", output.video, fps);
+            save_audio("genai_audio.wav", output.audio, output.audio_sample_rate);
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
 #### LTX-2 Export Compatibility and Component Inference
 
 LTX-2 transformers support both legacy exports with `video_coords` and
@@ -296,6 +357,7 @@ LTX-2 family only:
 
 - `audio_guidance_scale`: `guidance_scale` for the audio modality. Unset means the model's own default, which on LTX-2.3 is independent of `guidance_scale`.
 - `audio_guidance_rescale`: `guidance_rescale` for the audio modality, resolved the same way.
+- `sigmas`: Custom denoising schedule, a strictly decreasing list of values in `(0, 1]`. It replaces the schedule built from `num_inference_steps`, and its length is the number of steps. LTX-2.5 defaults to the 8 sigmas of its distilled transformer.
 
 LTX-2.3 only:
 
@@ -306,6 +368,11 @@ LTX-2.3 only:
 - `audio_modality_scale`: `modality_scale` for the audio modality. `<= 1.0` disables it for the audio modality.
 
 Each pair shares one extra transformer pass, but a modality is guided only when its own scale is above the threshold, so you can guide one modality and leave the other untouched. The pass itself runs whenever either scale asks for it.
+
+LTX-2.5 only:
+
+- `enable_prompt_enhancement`: Rewrite the prompt with the model's prompt enhancer before generating. `False` by default.
+- `system_prompt`: Instructions for the prompt enhancer. Unset means LTX-2.5's default text-to-video instructions.
 
 For the full list of generation parameters, refer to the [Video Generation Config API](https://docs.openvino.ai/2026/api/genai_api/_autosummary/openvino_genai.VideoGenerationConfig.html).
 
