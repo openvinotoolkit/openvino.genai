@@ -46,6 +46,9 @@ GenerationConfig StatefulSpeculativePipelineBase::resolve_generation_config(
     }
 
     config.validate();
+    // validate() can't check it: the pipeline sets num_assistant_tokens of the config later.
+    OPENVINO_ASSERT(!utils::requests_token_logprobs(config),
+                    "'top_logprobs' and 'logprob_token_ids' are not supported with assisting generation");
     return config;
 }
 
@@ -55,25 +58,14 @@ TokenizedInputs StatefulSpeculativePipelineBase::tokenize(const std::string& pro
 
     TokenizedInputs tokenized_input;
     std::optional<TimePoint> template_end_time;
-    if (m_is_chat_active) {
-        // In chat mode, append to history and apply template
-        m_chat_history.push_back({{"role", "user"}, {"content", prompt}});
+    if (config.apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
+        ChatHistory history({{{"role", "user"}, {"content", prompt}}});
         constexpr bool add_generation_prompt = true;
-        auto templated_prompt = m_tokenizer.apply_chat_template(m_chat_history, add_generation_prompt);
+        auto templated_prompt = m_tokenizer.apply_chat_template(history, add_generation_prompt);
         template_end_time = std::chrono::steady_clock::now();
-        // for chat ov::genai::add_special_tokens(false) is aligned with stateful pipeline and HF
         tokenized_input = m_tokenizer.encode(templated_prompt, ov::genai::add_special_tokens(false));
     } else {
-        // Non-chat mode: check if chat template should be applied
-        if (config.apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
-            ChatHistory history({{{"role", "user"}, {"content", prompt}}});
-            constexpr bool add_generation_prompt = true;
-            auto templated_prompt = m_tokenizer.apply_chat_template(history, add_generation_prompt);
-            template_end_time = std::chrono::steady_clock::now();
-            tokenized_input = m_tokenizer.encode(templated_prompt, ov::genai::add_special_tokens(false));
-        } else {
-            tokenized_input = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(true));
-        }
+        tokenized_input = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(true));
     }
 
     encode_timer.end();
@@ -135,6 +127,7 @@ DecodedResults StatefulSpeculativePipelineBase::generate(StringInputs inputs,
                                                          StreamerVariant streamer) {
     ManualTimer generate_timer("StatefulSpeculativePipelineBase::generate(StringInputs)");
     generate_timer.start();
+    m_sd_perf_metrics = SDPerModelsPerfMetrics();
 
     // Extract prompt string
     std::string prompt = std::visit(
@@ -161,15 +154,6 @@ DecodedResults StatefulSpeculativePipelineBase::generate(StringInputs inputs,
     decoded_results.scores = encoded_results.scores;
     decoded_results.finish_reasons = encoded_results.finish_reasons;
 
-    // Handle chat history
-    if (m_is_chat_active) {
-        if (m_streaming_was_cancelled) {
-            m_chat_history.pop_back();  // Rollback on cancellation
-        } else {
-            m_chat_history.push_back({{"role", "assistant"}, {"content", decoded_results.texts[0]}});
-        }
-    }
-
     generate_timer.end();
 
     // Update performance metrics with outer layer timings
@@ -186,6 +170,7 @@ DecodedResults StatefulSpeculativePipelineBase::generate(const ChatHistory& hist
                                                          StreamerVariant streamer) {
     ManualTimer generate_timer("StatefulSpeculativePipelineBase::generate(ChatHistory)");
     generate_timer.start();
+    m_sd_perf_metrics = SDPerModelsPerfMetrics();
 
     ManualTimer encode_timer("Encode");
     encode_timer.start();
@@ -235,24 +220,12 @@ DecodedResults StatefulSpeculativePipelineBase::generate(const ChatHistory& hist
 EncodedResults StatefulSpeculativePipelineBase::generate(const EncodedInputs& inputs,
                                                          OptionalGenerationConfig generation_config,
                                                          StreamerVariant streamer) {
+    m_sd_perf_metrics = SDPerModelsPerfMetrics();
     // Resolve configuration
     GenerationConfig config = resolve_generation_config(generation_config);
-    
+
     // Delegate to generate_tokens (implemented by child classes)
     return generate_tokens(inputs, config, streamer);
-}
-
-void StatefulSpeculativePipelineBase::start_chat(const std::string& system_message) {
-    m_is_chat_active = true;
-    m_chat_history.clear();
-    if (!system_message.empty()) {
-        m_chat_history.push_back({{"role", "system"}, {"content", system_message}});
-    }
-}
-
-void StatefulSpeculativePipelineBase::finish_chat() {
-    m_is_chat_active = false;
-    m_chat_history.clear();
 }
 
 }  // namespace ov::genai

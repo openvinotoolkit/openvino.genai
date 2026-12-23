@@ -62,11 +62,15 @@ class Sequence {
 
     TokenIds m_generated_ids;
     LogProbs m_generated_log_probs;
+    // Each is empty or has a row per generated token.
+    std::vector<TokenLogprobs> m_top_logprobs;
+    std::vector<std::vector<float>> m_token_id_logprobs;
     // Empty until a proposal is recorded, then aligned with m_generated_ids.
     std::vector<DraftProposalPtr> m_draft_proposals;
     uint64_t m_grouped_id;
     uint64_t m_id = _get_next_global_sequence_id();
     ov::Tensor m_hidden_state = ov::Tensor();
+    size_t m_hidden_state_first_position = 0;
     // When enabled, one intermediate hidden state is kept per token position
     // (prefill batches are sliced into per-token tensors before accumulation)
     static constexpr size_t kMaxAccumulatedHiddenStates = 512;
@@ -102,9 +106,12 @@ class Sequence {
     Sequence(const Sequence& seq, const uint64_t id) :
         m_generated_ids(seq.m_generated_ids),
         m_generated_log_probs(seq.m_generated_log_probs),
+        m_top_logprobs(seq.m_top_logprobs),
+        m_token_id_logprobs(seq.m_token_id_logprobs),
         m_draft_proposals(seq.m_draft_proposals),
         m_grouped_id(id),
         m_hidden_state(seq.m_hidden_state),
+        m_hidden_state_first_position(seq.m_hidden_state_first_position),
         m_accumulate_hidden_states(seq.m_accumulate_hidden_states),
         m_hidden_state_cap_warned(seq.m_hidden_state_cap_warned),
         m_all_intermediate_hidden_states(seq.m_all_intermediate_hidden_states),
@@ -185,12 +192,27 @@ public:
         }
     }
 
-    void update_hidden_state(const ov::Tensor& tensor) {
+    // Rows of the last appended token.
+    void append_top_logprobs(TokenLogprobs&& top_logprobs) {
+        m_top_logprobs.push_back(std::move(top_logprobs));
+    }
+
+    void append_token_id_logprobs(std::vector<float>&& token_id_logprobs) {
+        m_token_id_logprobs.push_back(std::move(token_id_logprobs));
+    }
+
+    // first_position is the token position of the first row.
+    void update_hidden_state(const ov::Tensor& tensor, size_t first_position = 0) {
         m_hidden_state = tensor;
+        m_hidden_state_first_position = first_position;
     }
 
     ov::Tensor get_hidden_state() const {
         return m_hidden_state;
+    }
+
+    size_t get_hidden_state_first_position() const {
+        return m_hidden_state_first_position;
     }
 
     void set_tree_metadata(TreeMetaData metadata) {
@@ -259,6 +281,12 @@ public:
             m_cumulative_log_prob -= m_generated_log_probs.back();
             m_generated_log_probs.pop_back();
             m_generated_ids.pop_back();
+            if (!m_top_logprobs.empty()) {
+                m_top_logprobs.pop_back();
+            }
+            if (!m_token_id_logprobs.empty()) {
+                m_token_id_logprobs.pop_back();
+            }
             if (!m_draft_proposals.empty()) {
                 m_draft_proposals.pop_back();
             }
@@ -296,6 +324,13 @@ public:
                 output.generated_ids = std::move(token_id);
                 output.generated_log_probs = std::move(log_probs);
                 output.finish_reason = get_finish_reason();
+                if (!m_top_logprobs.empty()) {
+                    output.top_logprobs.assign(m_top_logprobs.begin() + offset, m_top_logprobs.begin() + offset_back);
+                }
+                if (!m_token_id_logprobs.empty()) {
+                    output.token_id_logprobs.assign(m_token_id_logprobs.begin() + offset,
+                                                    m_token_id_logprobs.begin() + offset_back);
+                }
             }
         }
         return output;
@@ -307,6 +342,14 @@ public:
 
     const TokenIds & get_generated_ids() const {
         return m_generated_ids;
+    }
+
+    const std::vector<TokenLogprobs>& get_top_logprobs() const {
+        return m_top_logprobs;
+    }
+
+    const std::vector<std::vector<float>>& get_token_id_logprobs() const {
+        return m_token_id_logprobs;
     }
 
     const LogProbs & get_generated_log_probs() const {
@@ -466,7 +509,7 @@ public:
         return m_prefix_publication_limit;
     }
 
-    static std::pair<ov::Coordinate, ov::Coordinate> get_position_ids_elem_coordinates(const ov::Shape& position_ids_elem_shape, size_t idx, bool need_batch_dimention) {
+    static std::pair<ov::Coordinate, ov::Coordinate> get_position_ids_elem_coordinates(const ov::Shape& position_ids_elem_shape, size_t idx, bool need_batch_dimension) {
 
         ov::Coordinate begin;
         ov::Coordinate end;
@@ -475,7 +518,7 @@ public:
             end = ov::Coordinate{position_ids_elem_shape[0], 1, idx + 1};
         }
         else if (position_ids_elem_shape.size() == 2) {
-            if (need_batch_dimention) {
+            if (need_batch_dimension) {
                 begin = ov::Coordinate{0, idx};
                 end = ov::Coordinate{1, idx + 1};
             }
@@ -758,7 +801,7 @@ public:
         OPENVINO_ASSERT(finished_seqs.size() == num_total_seqs(), "Internal error: get_finished_sequences() must be called when all sequences are "
             "either finished / ignored by OOM or dropped via GenerationStream::stop() / GenerationStream::cancel()");
 
-        std::sort(finished_seqs.begin(), finished_seqs.end(), [=] (Sequence::CPtr s1, Sequence::CPtr s2) -> bool {
+        std::sort(finished_seqs.begin(), finished_seqs.end(), [this] (Sequence::CPtr s1, Sequence::CPtr s2) -> bool {
             bool is_beam_search = m_sampling_params.is_beam_search();
             const float score_1 = is_beam_search ? s1->get_beam_search_score(m_sampling_params) : s1->get_cumulative_log_prob();
             const float score_2 = is_beam_search ? s2->get_beam_search_score(m_sampling_params) : s2->get_cumulative_log_prob();
@@ -868,8 +911,13 @@ public:
     }
 
     void clear_scheduled_tokens() {
-        m_num_scheduled_tokens = 0;
+        unschedule_tokens();
         m_num_validation_tokens = 0;
+    }
+
+    // Unlike clear_scheduled_tokens(), keeps the candidates of a validation window to validate in a later step.
+    void unschedule_tokens() {
+        m_num_scheduled_tokens = 0;
         m_output_seq_len = 0;
     }
 
@@ -891,19 +939,45 @@ public:
         m_stream_window_size = k;
     }
 
+    /// @brief Number of generated tokens prepare_notification() has released to the generation stream.
+    size_t get_num_streamed_tokens() const {
+        return m_num_streamed_tokens;
+    }
+
+    // The pending tokens of a request, the candidates of a validation window or the tokens a draft request takes over
+    // from the main model, are the last tokens of the sequence, and the forward that runs them samples after the last
+    // one, so it runs to the end of the sequence. After a recompute the group counts one row less: without pending
+    // tokens, the last generated token runs on its own in a later step.
     size_t get_num_available_tokens_for_batching() const {
         OPENVINO_ASSERT(!has_finished(), "Internal error: this function cannot be called on finished sequence group");
         OPENVINO_ASSERT(get_num_scheduled_tokens() == 0, "Internal error: this function cannot be called when we are already in scheduling phase");
         // if sequence group has not finished, it has at least one token to process
-        size_t num_available_tokens = std::max(get_prompt_len(), m_max_content_len);
-        return std::max<size_t>(num_available_tokens - m_num_processed_tokens, 1u) + m_num_validation_tokens;
+        const size_t num_available_tokens =
+            std::max<size_t>(std::max(get_prompt_len(), m_max_content_len) - m_num_processed_tokens, 1u) +
+            m_num_validation_tokens;
+        if (m_num_validation_tokens == 0) {
+            return num_available_tokens;
+        }
+        size_t sequence_len = 0;
+        for (const auto& sequence : get_running_sequences()) {
+            sequence_len = std::max(sequence_len, get_prompt_len() + sequence->get_generated_len());
+        }
+        return std::max(num_available_tokens,
+                        sequence_len > m_num_processed_tokens ? sequence_len - m_num_processed_tokens : 0);
     }
 
     void finish_iteration() {
+        finish_iteration_before_validation_window();
+        m_num_validation_tokens = 0;
+    }
+
+    // A forward that ends before the validation window, in a prompt or a recompute, leaves its candidates to the
+    // forward that runs the window.
+    void finish_iteration_before_validation_window() {
         m_num_processed_tokens += m_num_scheduled_tokens;
         // if some processed tokens were evicted, max content len is greater than number of processed tokens
         m_max_content_len = std::max(m_max_content_len, m_num_processed_tokens);
-        clear_scheduled_tokens();
+        unschedule_tokens();
     }
 
     void update_processed_tokens_num(size_t processed_tokens) {
@@ -1125,6 +1199,8 @@ public:
             GenerationOutput output;
             output.generated_ids = sequence->get_generated_ids();
             output.generated_log_probs = sequence->get_generated_log_probs();
+            output.top_logprobs = sequence->get_top_logprobs();
+            output.token_id_logprobs = sequence->get_token_id_logprobs();
             if (m_sampling_params.echo) {
                 output.generated_ids.insert(output.generated_ids.begin(), m_prompt_ids.begin(), m_prompt_ids.end());
                 output.generated_log_probs.insert(output.generated_log_probs.begin(), m_prompt_log_probs.begin(), m_prompt_log_probs.end());

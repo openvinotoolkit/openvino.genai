@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iterator>
 
 #include "automatic_speech_recognition/models/qwen3-asr/streamer.hpp"
+#include "automatic_speech_recognition/models/qwen3-asr/streaming_session.hpp"
 #include "openvino/genai/automatic_speech_recognition/pipeline.hpp"
 #include "utils.hpp"
 
@@ -70,7 +72,9 @@ ASRDecodedResults Qwen3ASRPipelineBase::generate(const AudiosView& audios,
     results.perf_metrics.load_time = m_load_time_ms;
     results.perf_metrics.raw_metrics.m_inference_durations = {{MicroSeconds(0.0f)}};
 
-    const size_t max_chunk_sec = config.word_timestamps ? MAX_TIMESTAMPED_ASR_INPUT_SECONDS : MAX_ASR_INPUT_SECONDS;
+    const size_t max_chunk_sec = config.word_timestamps
+                                     ? std::min(MAX_TIMESTAMPED_ASR_INPUT_SECONDS, m_max_asr_input_seconds)
+                                     : m_max_asr_input_seconds;
     const std::vector<AudioChunk> chunks =
         split_audio_into_chunks(audios, m_feature_extractor.sampling_rate, max_chunk_sec);
     OPENVINO_ASSERT(!streamer || chunks.size() == 1,
@@ -106,7 +110,8 @@ ASRDecodedResults Qwen3ASRPipelineBase::generate(const AudiosView& audios,
     return results;
 }
 
-std::string Qwen3ASRPipelineBase::build_text_prompt(const ASRGenerationConfig& config) const {
+std::string Qwen3ASRPipelineBase::build_text_prompt(const ASRGenerationConfig& config,
+                                                  const std::string& streaming_prefix) const {
     const std::string context = config.context.value_or("");
 
     // Hardcoded chat template to avoid tool-call warnings.
@@ -119,7 +124,40 @@ std::string Qwen3ASRPipelineBase::build_text_prompt(const ASRGenerationConfig& c
         prompt += "language " + config.language.value() + "<asr_text>";
     }
 
-    return prompt;
+    return prompt + streaming_prefix;
+}
+
+std::unique_ptr<ASRStreamingSessionImpl> Qwen3ASRPipelineBase::create_streaming_session_impl(
+    const ASRStreamingConfig& streaming_config,
+    const ASRGenerationConfig& generation_config) {
+    const ASRGenerationConfig resolved_config = resolve_generation_config(generation_config);
+    // With echo, the decoder output starts with the prompt. Streaming would commit it and feed it back in the prefix of
+    // every later pass.
+    OPENVINO_ASSERT(!resolved_config.echo, "echo is not supported for streaming sessions.");
+    // The repetition penalty also covers the prompt tokens. In streaming, the prompt holds the committed text as a
+    // prefix, so the penalty would count words already committed, and the PA backend does not pass the prompt ids.
+    OPENVINO_ASSERT(resolved_config.repetition_penalty == 1.0f,
+                    "repetition_penalty is not supported for streaming sessions.");
+    // Alignment runs on a finished transcript, but a streaming session only produces committed and partial text.
+    OPENVINO_ASSERT(!resolved_config.word_timestamps, "word_timestamps is not supported for streaming sessions.");
+    return std::make_unique<Qwen3ASRStreamingSessionImpl>(this, streaming_config, resolved_config);
+}
+
+std::string Qwen3ASRPipelineBase::infer_streaming_chunk(const std::vector<float>& audio_accum,
+                                                       const std::string& streaming_prefix,
+                                                       const ASRGenerationConfig& config,
+                                                       ASRPerfMetrics& perf_metrics) {
+    // Same minimum length as offline generate(), which pads short audio (see split_audio_into_chunks()). The padding
+    // is applied to a copy used for inference only, so the session's accumulated audio stays unchanged.
+    std::vector<float> wav = audio_accum;
+    const size_t sampling_rate = m_feature_extractor.sampling_rate;
+    const size_t min_samples =
+        static_cast<size_t>(std::round(MIN_ASR_INPUT_SECONDS * static_cast<float>(sampling_rate)));
+    if (wav.size() < min_samples) {
+        wav.resize(min_samples, 0.0f);
+    }
+    const std::vector<AudioChunk> chunks{{0, 0, std::move(wav), sampling_rate, 0.0f}};
+    return infer_streaming(chunks, config, perf_metrics, nullptr, streaming_prefix).at(0);
 }
 
 std::shared_ptr<StreamerBase> Qwen3ASRPipelineBase::create_chunk_streamer(const std::shared_ptr<StreamerBase>& streamer,
@@ -249,6 +287,8 @@ void Qwen3ASRPipelineBase::validate_generation_config(const ASRGenerationConfig&
     config.validate();
 
     OPENVINO_ASSERT(!config.is_beam_search(), "Qwen3-ASR does not support beam search decoding");
+    OPENVINO_ASSERT(!config.return_avg_logprob, "Qwen3-ASR does not support 'return_avg_logprob'");
+    OPENVINO_ASSERT(!config.return_no_speech_prob, "Qwen3-ASR does not support 'return_no_speech_prob'");
 
     OPENVINO_ASSERT(!config.word_timestamps || m_forced_aligner,
                     "Qwen3-ASR word timestamps require a forced aligner. Construct ASRPipeline with "

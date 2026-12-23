@@ -73,7 +73,7 @@ def normalize_kokoro_lang_code(language):
     }
     if normalized in lang_map:
         return lang_map[normalized]
-    if len(normalized) == 1:
+    if normalized in lang_map.values():
         return normalized
 
     raise ValueError(

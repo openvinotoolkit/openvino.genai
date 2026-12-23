@@ -80,11 +80,11 @@ optimum-cli export openvino --model meta-llama/Llama-2-7b-chat-hf --weight-forma
 To benchmark the performance of the LLM, use the following command:
 
 ``` bash
-python benchmark.py -m <model> -d <device> -r <report_csv> -f <framework> -p <prompt text> -n <num_iters> --task <pipeline_type>
+python benchmark.py -m <model> -d <device> -r <report_csv> -f <framework> -p <prompt text> -n <num_iters> --model-type <model_type>
 # e.g.
-python benchmark.py -m models/llama-2-7b-chat/ -n 2 --task text_gen
-python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --task text_gen
-python benchmark.py -m models/llama-2-7b-chat/ -pf prompts/llama-2-7b-chat_l.jsonl -n 2 --task text_gen
+python benchmark.py -m models/llama-2-7b-chat/ -n 2 --model-type text
+python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --model-type text
+python benchmark.py -m models/llama-2-7b-chat/ -pf prompts/llama-2-7b-chat_l.jsonl -n 2 --model-type text
 ```
 
 **General parameters:**
@@ -126,7 +126,9 @@ Input/output descriptors — `input_size` and `output_size` are the **raw** nume
 - `input_size`: **batch-total** count of input tokens the model sequence processed (`= per-prompt tokens × batch_size`). For visual-language models this **includes image/video tokens**, not just text. Empty for tasks whose input is not tokenized into a sequence (speech-to-text audio, super-resolution image); their input size is given by `prompt_repr` instead.
 - `prompt_repr`: human-readable **input** summary of a single prompt: text as a word count (`w` suffix), media as dimensions. Words are runs of letters/digits, so punctuation is not counted (attached or standalone), `don't` and `state-of-the-art` are one word each, and every CJK/kana character is one word. Text-generation, visual-language (chat included) and reranking tasks append the prompt's tokenized length as the model received it (`/<M>t`), reused from the pipeline's own tokenization: chat template, special tokens and image/video tokens included. It is the per-prompt share of `input_size`: `input_size / batch_size` for text generation and visual-language, the tokens new in that turn for chat, one query-document pair for reranking (`input_size / docs`). Reranking also appends the number of documents ranked against the query (`docs:<K>`). Examples: `text:7w/9t`, `text:7w/9t + image:512x512`, `text:5w/7t + docs:3` (reranking), `text:7w` (task without a tokenizer), `audio:30.0s@44100Hz`, `image:128x128` (super-resolution low-res input). When one media key names several files (a list of paths, or a directory) they are folded into a single token: `image:512x512 x3` when they share dimensions, `image:512x512|640x480` when they differ.
 - `output_size`: **batch-total** generated output size — generated text tokens for text/VLM/speech-to-text, **audio samples** for text-to-speech, empty for image/video generation.
-- `output_repr`: human-readable **output** summary of a single item, symmetric with `prompt_repr`: generated text as a word count plus the token count of the text alone (`text:<N>w/<M>t`, same rules as `prompt_repr`; the token count is per item, so not comparable with the batch-total `output_size`), media as dimensions (`image:512x512` — super-resolution upscaled output, `audio:48000sa@22050Hz`, `video:640x480@16f`), reranking as the number of ranked documents returned (`docs:2`; fewer than the input `docs:<K>` when `--rerank_top_n` is set). A generated text that is empty (or whitespace only) is reported as `empty` — typically a broken model whose tokens all decode to nothing, while `output_size` still counts them. Empty for embeddings.
+- `output_repr`: human-readable **output** summary of a single item, symmetric with `prompt_repr`: generated text as a word count plus the token count of the text alone (`text:<N>w/<M>t`, same rules as `prompt_repr`; the token count is per item, so not comparable with the batch-total `output_size`), media as dimensions (`image:512x512` — super-resolution upscaled output, `audio:48000sa@22050Hz`, `video:640x480@16f`), reranking as the number of ranked documents returned (`docs:2`; fewer than the input `docs:<K>` when `--rerank_top_n` is set). A generated text that is empty (or whitespace only) is reported as `empty` — typically a broken model whose tokens all decode to nothing, while `output_size` still counts them. Empty for embeddings. In the `avg` / `min` / `median` rows it is kept only when every measured iteration produced the same output, and is empty otherwise.
+
+In the CSV report `prompt_repr` and `output_repr` are the last two columns, so the positions of all the other columns are unchanged.
 
 > **Batch size:** the `*_size` fields are **batch totals** (× `batch_size`), while the `*_repr` strings describe a **single** prompt/item. Divide by the `batch_size` column for a per-prompt figure. The reprs are intentionally *not* prefixed with a batch count (e.g. no `4×(text:7w)`): batching differs per task — text pipelines replicate the same prompt `batch_size` times, whereas image generation produces `batch_size` images from one prompt — so a single multiplier on the repr would be misleading.
 
@@ -157,7 +159,7 @@ To benchmark the original PyTorch model, first download the model locally and th
 # Download PyTorch Model
 huggingface-cli download meta-llama/Llama-2-7b-chat-hf --local-dir models/llama-2-7b-chat/pytorch
 # Benchmark with PyTorch Framework
-python benchmark.py -m models/llama-2-7b-chat/pytorch -n 2 -f pt --task text_gen
+python benchmark.py -m models/llama-2-7b-chat/pytorch -n 2 -f pt --model-type text
 ```
 
 > **Note:** If needed, You can install a specific OpenVINO version using pip:
@@ -213,7 +215,7 @@ OpenVINO is by default built with [oneTBB](https://github.com/oneapi-src/oneTBB/
 ## 7. Supported use cases
 ### Text Generation Models (LLMs)
 ```sh
-python benchmark.py -m ./models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --task text_gen
+python benchmark.py -m ./models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --model-type text
 ```
 **Some additional parameters:**
 - `--cb_config`: Path to file with Continuous Batching Scheduler settings or dict".
@@ -224,13 +226,18 @@ python benchmark.py -m ./models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --t
 ```sh
 optimum-cli export openvino --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 models/TinyLlama-1.1B-Chat-v1.0
 # speculative decoding
-python benchmark.py -m models/llama-2-7b-chat/ --draft_model models/TinyLlama-1.1B-Chat-v1.0 -p "What is openvino?" -n 2 --task text_gen --num_assistant_tokens 5
+python benchmark.py -m models/llama-2-7b-chat/ --draft_model models/TinyLlama-1.1B-Chat-v1.0 -p "What is openvino?" -n 2 --model-type text --num_assistant_tokens 5
+# speculative decoding on 10 samples of Hugging Face dataset read in streaming mode
+python benchmark.py -m models/llama-2-7b-chat/ --draft_model models/TinyLlama-1.1B-Chat-v1.0 -n 2 --model-type text --dataset openai/gsm8k --dataset_subset main --dataset_split test --dataset_column question --dataset_samples 10
+# 10 samples of a visual Hugging Face dataset shuffled with a fixed seed: --dataset_column takes text, image columns in this order
+# or by role, e.g. --dataset_column text=question
+python benchmark.py -m models/Qwen2.5-VL-3B-Instruct/ -n 2 --model-type visual-text --dataset lmms-lab/textvqa --dataset_split validation --dataset_column question image --dataset_samples 10 --dataset_seed 42
 ```
 
 ```sh
 # chat iteration
-python benchmark.py -m ./models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --task text_gen_chat --chat_iter 3
-python benchmark.py -m ./models/llama-2-7b-chat/ -n 2 --task text_gen_chat -pf ./prompts/llm_chat.jsonl
+python benchmark.py -m ./models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --model-type text-chat --chat_iter 3
+python benchmark.py -m ./models/llama-2-7b-chat/ -n 2 --model-type text-chat -pf ./prompts/llm_chat.jsonl
 ```
 
 **Some additional parameters:**
@@ -240,7 +247,7 @@ python benchmark.py -m ./models/llama-2-7b-chat/ -n 2 --task text_gen_chat -pf .
 
 ```sh
 # prompt lookup decoding
-python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --task text_gen --max_ngram_size 3 --num_assistant_tokens 5
+python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --model-type text --max_ngram_size 3 --num_assistant_tokens 5
 ```
 
 > **Supported LLM model types:** arcee, decoder, falcon, glm, aquila, gpt2, open-llama, openchat, neural-chat, llama, tiny-llama, tinyllama, opt, pythia, stablelm, stable-zephyr, rocket, vicuna, dolly, bloom, red-pajama, xgen, longchat, jais, orca-mini, baichuan, qwen, zephyr, mistral, mixtral, phi2, minicpm, gemma, deci, phi3, deci, internlm, olmo, starcoder, instruct-gpt, granite, granitemoe, gptj, t5, gpt, mpt, blenderbot, chatglm, yi, phi
@@ -250,15 +257,15 @@ python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --tas
 # convert model to OpenVINO IR format
 optimum-cli export openvino --model openbmb/MiniCPM-V-2_6 --trust-remote-code models/MiniCPM-V-2_6
 # run benchmark.py
-python benchmark.py -m models/MiniCPM-V-2_6/ -p "What is openvino?" -n 2 --task visual_text_gen -i ./image.png
+python benchmark.py -m models/MiniCPM-V-2_6/ -p "What is openvino?" -n 2 --model-type visual-text -i ./image.png
 ```
 
 ```sh
 # convert model to OpenVINO IR format
 optimum-cli export openvino -m google/gemma-3n-E2B-it gemma-3n-E2B-it --task=image-text-to-text
 # chat iteration
-python benchmark.py -m ./models/gemma-3n-E2B-it/ -n 2 --task visual_text_gen_chat --chat_iter 3
-python benchmark.py -m ./models/gemma-3n-E2B-it/ -n 2 --task visual_text_gen_chat -pf ./prompts/vlm_chat.jsonl
+python benchmark.py -m ./models/gemma-3n-E2B-it/ -n 2 --model-type visual-text-chat --chat_iter 3
+python benchmark.py -m ./models/gemma-3n-E2B-it/ -n 2 --model-type visual-text-chat -pf ./prompts/vlm_chat.jsonl
 ```
 
 > **Supported VLM model types:** llava, llava-next, qwen2-vl, llava-qwen2, internvl-chat, minicpmv, minicpmv4-7, phi3-v, minicpm-v, minicpmo, maira2, qwen2-5-vl
@@ -268,11 +275,11 @@ python benchmark.py -m ./models/gemma-3n-E2B-it/ -n 2 --task visual_text_gen_cha
 # convert model to OpenVINO IRs format
 optimum-cli export openvino --model dreamlike-art/dreamlike-anime-1.0 --task stable-diffusion --weight-format fp16 models/dreamlike_anime_1_0_ov/FP16
 # text to image
-python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "cat wizard, gandalf, lord of the rings, detailed, fantasy, cute, adorable, Pixar, Disney" -n 2 --task text-to-image
+python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "cat wizard, gandalf, lord of the rings, detailed, fantasy, cute, adorable, Pixar, Disney" -n 2 --model-type text-to-image
 # image to image
-python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "cat wizard, gandalf, lord of the rings, detailed, fantasy, cute, adorable, Pixar, Disney" -n 2 --task image-to-image --media ./image.png
+python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "cat wizard, gandalf, lord of the rings, detailed, fantasy, cute, adorable, Pixar, Disney" -n 2 --model-type image-to-image --media ./image.png
 # inpainting
-python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "cat wizard, gandalf, lord of the rings, detailed, fantasy, cute, adorable, Pixar, Disney" -n 2 --task inpainting --media ./image.png --mask_image ./mask.png
+python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "cat wizard, gandalf, lord of the rings, detailed, fantasy, cute, adorable, Pixar, Disney" -n 2 --model-type image-inpainting --media ./image.png --mask_image ./mask.png
 ```
 
 **Some additional parameters:**
@@ -292,7 +299,7 @@ LoRA is supported for Text Generation and Image Generation OpenVINO GenAI Pipeli
 # load LoRA adapters
 wget -O soulcard.safetensors https://civitai.com/api/download/models/72591
 # run text to image pipeline with lora
-python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "curly-haired unicorn in the forest, anime, line" -n 2 --task text-to-image -i ./image.png --lora soulcard.safetensors --lora_alphas 0.7
+python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "curly-haired unicorn in the forest, anime, line" -n 2 --model-type text-to-image -i ./image.png --lora soulcard.safetensors --lora_alphas 0.7
 ```
 
 **Some additional parameters:**
@@ -301,6 +308,18 @@ python benchmark.py -m models/dreamlike_anime_1_0_ov/FP16 -p "curly-haired unico
 - `--lora_mode`: LoRA adapters loading mode: auto, fuse, static, static_rank, dynamic.
 - `--empty_lora`: Inference with empty lora config.
 
+### Mixture-of-Experts models with LES predictor
+Lookahead expert scheduling (LES) speeds up decoding of MoE models with offloaded experts on GPU: a predictor tells the
+GPU plugin which experts the next MoE layer is likely to select, so it can upload them in advance.
+```sh
+python benchmark.py -m models/moe_model/INT4 -d GPU -p "What is OpenVINO?" -n 2 \
+    --les_predictor predictor.safetensors \
+    --load_config '{"OFFLOAD_RATIO": 50}'
+```
+- `--les_predictor`: Path to the LES predictor file (.safetensors) trained for the model. It is used only with MoE
+  offloading (`OFFLOAD_RATIO` > 0) on devices that support LES; other devices ignore it (GenAI logs a warning with
+  `OPENVINO_LOG_LEVEL=1` or higher).
+
 ### Text to Speech models
 ```sh
 # convert model to OpenVINO IR format
@@ -308,16 +327,16 @@ optimum-cli export openvino --model microsoft/speecht5_tts --model-kwargs "{\"vo
 # load speaker embeddings
 wget https://huggingface.co/datasets/Xenova/cmu-arctic-xvectors-extracted/resolve/main/cmu_us_awb_arctic-wav-arctic_a0001.bin
 # run benchmark.py
-python benchmark.py -m models/speecht5_tts/ -p "Hello OpenVINO GenAI" -n 2 --task text_to_speech --speaker_embeddings ./cmu_us_awb_arctic-wav-arctic_a0001.bin
+python benchmark.py -m models/speecht5_tts/ -p "Hello OpenVINO GenAI" -n 2 --model-type speech-generation --speaker_embeddings ./cmu_us_awb_arctic-wav-arctic_a0001.bin
 
 # Kokoro export (Optimum)
 pip install kokoro
 optimum-cli export openvino --model hexgrad/Kokoro-82M --trust-remote-code models/ov_Kokoro-82M
 # run benchmark.py with Kokoro (Optimum or GenAI)
-python benchmark.py -m models/ov_Kokoro-82M -p "Hello OpenVINO GenAI" -n 2 --task text_to_speech --speech_voice af_heart --speech_language en-us
+python benchmark.py -m models/ov_Kokoro-82M -p "Hello OpenVINO GenAI" -n 2 --model-type speech-generation --speech_voice af_heart --speech_language en-us
 
 # Qwen3-Omni text-to-speech
-python benchmark.py -m models/qwen3-omni/ -p "Hello OpenVINO GenAI" -n 2 --task text_to_speech --speech_voice Ethan
+python benchmark.py -m models/qwen3-omni/ -p "Hello OpenVINO GenAI" -n 2 --model-type speech-generation --speech_voice Ethan
 
 # Qwen3-TTS
 # Install following packages for optimum export:
@@ -329,9 +348,9 @@ optimum-cli export openvino --model Qwen/Qwen3-TTS-12Hz-0.6B-Base models/qwen3-t
 # Optional: provide explicit reference audio. Note: It must be 24 kHz.
 wget https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen3-TTS-Repo/clone.wav
 # Run benchmark.py (xvector mode, no ref text)
-python benchmark.py -m models/qwen3-tts-base/ -p "Hello OpenVINO GenAI" -n 2 --task text_to_speech --speech_ref_audio clone.wav
+python benchmark.py -m models/qwen3-tts-base/ -p "Hello OpenVINO GenAI" -n 2 --model-type speech-generation --speech_ref_audio clone.wav
 # Run benchmark.py with additional ref text (ICL mode)
-python benchmark.py -m models/qwen3-tts-base/ -p "Hello OpenVINO GenAI" -n 2 --task text_to_speech --speech_ref_audio clone.wav --speech_ref_text "Okay. Yeah. I resent you. I love you. I respect you. But you know what? You blew it! And thanks to you."
+python benchmark.py -m models/qwen3-tts-base/ -p "Hello OpenVINO GenAI" -n 2 --model-type speech-generation --speech_ref_audio clone.wav --speech_ref_text "Okay. Yeah. I resent you. I love you. I respect you. But you know what? You blew it! And thanks to you."
 # If --speech_ref_audio is omitted for Qwen3-TTS Base, benchmark.py uses the default
 # clone.wav URL and default reference text above automatically.
 
@@ -339,12 +358,12 @@ python benchmark.py -m models/qwen3-tts-base/ -p "Hello OpenVINO GenAI" -n 2 --t
 # convert model to OpenVINO IR format
 optimum-cli export openvino --model Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --trust-remote-code models/qwen3-tts-customvoice/
 # Run benchmark.py (defaults to speaker Ryan when --speech_voice is omitted)
-python benchmark.py -m models/qwen3-tts-customvoice/ -p "Hello OpenVINO GenAI" -n 2 --task text_to_speech --speech_instruct "Speak with a calm and clear narration style."
+python benchmark.py -m models/qwen3-tts-customvoice/ -p "Hello OpenVINO GenAI" -n 2 --model-type speech-generation --speech_instruct "Speak with a calm and clear narration style."
 
 # Qwen3-TTS VoiceDesign
 optimum-cli export openvino --model Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign --trust-remote-code models/qwen3-tts-voicedesign/
 # Run benchmark.py
-python benchmark.py -m models/qwen3-tts-voicedesign/ -p "Hello OpenVINO GenAI" -n 2 --task text_to_speech --speech_instruct "Male, 17 years old, tenor range"
+python benchmark.py -m models/qwen3-tts-voicedesign/ -p "Hello OpenVINO GenAI" -n 2 --model-type speech-generation --speech_instruct "Male, 17 years old, tenor range"
 # If --speech_instruct is omitted for Qwen3-TTS VoiceDesign, benchmark.py uses a default instruction.
 ```
 
@@ -366,10 +385,14 @@ optimum-cli export openvino --model openai/whisper-base models/whisper-base
 # load audio
 wget https://storage.openvinotoolkit.org/models_contrib/speech/2021.2/librispeech_s5/how_are_you_doing_today.wav
 # run benchmark.py
-python benchmark.py -m models/whisper-base/ --media ./how_are_you_doing_today.wav -n 2 --task speech_to_text
+python benchmark.py -m models/whisper-base/ --media ./how_are_you_doing_today.wav -n 2 --model-type speech-recognition
 
 # Qwen3-Omni speech recognition
-python benchmark.py -m models/qwen3-omni/ --media ./how_are_you_doing_today.wav -p "Transcribe this audio." -n 2 --task speech_to_text
+python benchmark.py -m models/qwen3-omni/ --media ./how_are_you_doing_today.wav -p "Transcribe this audio." -n 2 --model-type speech-recognition
+
+# Gemma 4 speech recognition (requires transformers>=5.5; use transformers==5.10.0 for google/gemma-4-12B-it)
+optimum-cli export openvino --model google/gemma-4-E4B-it --task image-text-to-text models/gemma-4-E4B-it
+python benchmark.py -m models/gemma-4-E4B-it/ --media ./how_are_you_doing_today.wav -p "Transcribe this audio." -n 2 --model-type speech-recognition
 
 # FunASR speech recognition
 optimum-cli export openvino --model FunAudioLLM/Fun-ASR-Nano-2512 models/fun-asr
@@ -380,7 +403,9 @@ optimum-cli export openvino --model FunAudioLLM/SenseVoiceSmall models/sensevoic
 python benchmark.py -m models/sensevoice-small/ --media ./how_are_you_doing_today.wav -n 2
 ```
 
-> **Supported Speech to Text model types:** whisper, qwen3-asr, fun-asr, sense-voice, qwen3-omni
+Gemma 4 supports 16 kHz mono audio up to 30 seconds. For OpenVINO GenAI, `llm_bench` automatically downmixes and resamples input audio. With `--optimum`, provide a 16 kHz file. The loader downmixes multichannel audio without resampling and passes one audio input per prompt.
+
+> **Supported Speech to Text model types:** whisper, qwen3-asr, fun-asr, sense-voice, qwen3-omni, gemma4
 
 
 ### Text Rerank models
@@ -388,7 +413,7 @@ python benchmark.py -m models/sensevoice-small/ --media ./how_are_you_doing_toda
 # convert model to OpenVINO IR format
 optimum-cli export openvino --model cross-encoder/ms-marco-MiniLM-L2-v2 --task text-classification models/ms-marco-MiniLM-L2-v2
 # run benchmark.py
-python benchmark.py -m models/ms-marco-MiniLM-L2-v2/ -n 2 --task text_rerank
+python benchmark.py -m models/ms-marco-MiniLM-L2-v2/ -n 2 --model-type text-reranking
 ```
 
 **Some additional parameters:**
@@ -405,9 +430,8 @@ python benchmark.py -m models/ms-marco-MiniLM-L2-v2/ -n 2 --task text_rerank
 # convert model to OpenVINO IR format
 optimum-cli export openvino --model BAAI/bge-small-en-v1.5 --task feature-extraction models/bge-small-en-v1.5
 # run benchmark.py
-python benchmark.py -m models/bge-small-en-v1.5/ -n 2 --task embed
+python benchmark.py -m models/bge-small-en-v1.5/ -n 2 --model-type embedding
 ```
-> `--task embed` is the recommended value; `text_embed` is kept as an alias for backward compatibility.
 
 **Some additional parameters:**
 - `-p`: Text for creating embeddings. Optional for Qwen3-VL-Embedding when `--media`/`--video` is given — the embedding is then computed for the media alone. Defaults to `"What is OpenVINO?"` for text-only runs.
@@ -420,22 +444,22 @@ python benchmark.py -m models/bge-small-en-v1.5/ -n 2 --task embed
 > **Supported Text Embeddings model types:**: bge, bert, albert, roberta, xlm-roberta, qwen3, qwen3-vl
 
 ### Compare Multimodal (Qwen3-VL) Embedding models
-Qwen3-VL-Embedding shares its architecture with Qwen3-VL text generation; the embedding behavior requires `--task embed` explicitly.
+Qwen3-VL-Embedding shares its architecture with Qwen3-VL text generation; the embedding behavior requires `--model-type embedding` explicitly.
 ```sh
 # convert model to OpenVINO IR format
 optimum-cli export openvino --model Qwen/Qwen3-VL-Embedding-8B --task feature-extraction models/Qwen3-VL-Embedding-8B
 # text-only embedding
-python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --task embed -p "Describe OpenVINO"
+python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --model-type embedding -p "Describe OpenVINO"
 # image embedding
-python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --task embed -p "Represent this image" --media cat.png
+python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --model-type embedding -p "Represent this image" --media cat.png
 # video embedding
-python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --task embed -p "Represent this video" --video video.mp4 -vf 4
+python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --model-type embedding -p "Represent this video" --video video.mp4 -vf 4
 # media-only embedding: -p is optional when media is provided
-python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --task embed --media cat.png
+python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --model-type embedding --media cat.png
 # with Optimum Intel
-python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --task embed --media cat.png --optimum
+python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --model-type embedding --media cat.png --optimum
 # JSONL input (each entry may include prompt/media/video; prompt may be omitted for media-only entries)
-python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --task embed -pf inputs.jsonl
+python benchmark.py -m models/Qwen3-VL-Embedding-8B -n 2 --model-type embedding -pf inputs.jsonl
 ```
 
 The GenAI backend uses `openvino_genai.EmbeddingPipeline` when available (falling back to `TextEmbeddingPipeline` on older `openvino_genai`); multimodal inputs require `EmbeddingPipeline`. For Qwen3-VL-Embedding it applies `LAST_TOKEN` pooling by default and chat-template preprocessing. `--batch_size N` repeats the prompt N times; media (images/videos) are decoded once and applied to every prompt in the batch by the GenAI pipeline.
@@ -445,19 +469,19 @@ The GenAI backend uses `openvino_genai.EmbeddingPipeline` when available (fallin
 # convert model to OpenVINO IR format
 optimum-cli export openvino --model Salesforce/codegen-350M-multi models/codegen-350M-multi
 # run benchmark.py
-python benchmark.py -m models/codegen-350M-multi -p "def hello_world():" -n 2 --task code_gen
+python benchmark.py -m models/codegen-350M-multi -p "def hello_world():" -n 2 --model-type code_gen
 ```
 
 > **Supported Code Generation model types:**: codegen, codegen2, stable-code, replit, codet5
 
 ### Video Generation Models
 ```sh
-python benchmark.py -m models/LTX-Video/FP16 -p "A cat plays with ball on the christmas tree." --negative_prompt "worst quality, inconsistent motion, blurry, jittery, distorted" --num_frames 5 -n 2 --num_steps 25 --task text-to-video
+python benchmark.py -m models/LTX-Video/FP16 -p "A cat plays with ball on the christmas tree." --negative_prompt "worst quality, inconsistent motion, blurry, jittery, distorted" --num_frames 5 -n 2 --num_steps 25 --model-type text-to-video
 ```
 
 Image-to-video requires an input image (`-i`/`--media`) and a model directory containing a `vae_encoder`. The prompt should describe how the input image animates:
 ```sh
-python benchmark.py -m models/LTX-Video/FP16 -i input.png -p "The camera slowly pushes in as the scene comes to life with gentle, natural motion." --num_frames 5 -n 2 --num_steps 25 --task image-to-video
+python benchmark.py -m models/LTX-Video/FP16 -i input.png -p "The camera slowly pushes in as the scene comes to life with gentle, natural motion." --num_frames 5 -n 2 --num_steps 25 --model-type image-to-video
 ```
 
 **Some additional parameters:**
@@ -476,9 +500,11 @@ python benchmark.py -m models/LTX-Video/FP16 -i input.png -p "The camera slowly 
 ## 8. Memory consumption mode
 Enables memory usage information collection mode. This mode affects execution time, so it is not recommended to run memory consumption and performance benchmarking at the same time. Effect on performance can be reduced by specifying a longer --memory_consumption_interval, but the impact is still expected.
 
+In process modes (`-mc 3` and `-mc 4`), the benchmark waits for the memory worker to initialize. If initialization fails, for example because the report directory cannot be created, the worker exits with an error and does not signal readiness. The benchmark stops instead of continuing without a memory monitor.
+
 ```sh
 # run benchmark.py in memory consumption mode
-python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --task text_gen -mc 2 -mc_dir ./mem_output_info
+python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --model-type text -mc 2 -mc_dir ./mem_output_info
 ```
 
 **Parameters:**
@@ -486,7 +512,7 @@ python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --tas
 - `--memory_consumption_interval`: Interval sampling for memory consumption check in seconds, smaller value will lead to more precised memory consumption, but may affects performance.
 - `--memory_consumption_cooldown`: Time for relaxing before workload, it allows to deallocate system resources by portable heap-trimming helper.
 - `-mc_dir, --memory_consumption_dir`: Path to store memory consumption logs and chart. For process-based monitoring (`-mc 3`/`4`) it defaults to `./memory_consumption`.
-- `--memory_sampler`: set of metrics to collect: base, full, or win-gpu.
+- `--memory_sampler`: set of metrics to collect: base, full, win-gpu, or mac (macOS: adds `foot`, the physical footprint -- RSS-like but with compressed and GPU/Metal memory; `full` falls back to it on macOS).
 
 ## 9. Additional Resources
 

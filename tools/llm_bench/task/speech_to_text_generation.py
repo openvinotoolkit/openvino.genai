@@ -13,6 +13,7 @@ import llm_bench_utils.model_utils as model_utils
 import llm_bench_utils.metrics_print as metrics_print
 import llm_bench_utils.gen_output_data as gen_output_data
 from llm_bench_utils.prompt_utils import BenchPrompter
+from llm_bench_utils.config_class import UseCaseVLM
 from llm_bench_utils.hook_forward_whisper import ASRHook
 
 FW_UTILS = {"pt": llm_bench_utils.pt_utils, "ov": llm_bench_utils.ov_utils}
@@ -205,8 +206,8 @@ def run_speech_2_txt_generation(input_param, args, md5_list, iter_data_list):
         asr_hook.clear_statistics()
 
 
-def run_omni_speech_2_txt_benchmark(model_path, framework, device, args, num_iters, mem_consumption, prompter):
-    # Qwen3-Omni treats audio as another VLM modality; reuse the visual-language path.
+def run_vlm_speech_2_txt_benchmark(model_path, framework, device, args, num_iters, mem_consumption, prompter):
+    # Multimodal models treat audio as another VLM modality; reuse the visual-language path.
     from task.visual_language_generation import run_visual_language_generation_benchmark
 
     # Keep the speech default; the VLM path would otherwise cap output at 512 tokens.
@@ -233,10 +234,8 @@ def run_speech_2_txt_benchmark(model_path, framework, device, args, num_iters, m
     # an empty --prompt_index selection is an error, as before BenchPrompter
     prompter = BenchPrompter(args).require_active()
 
-    if args.get("is_omni_model", False):
-        return run_omni_speech_2_txt_benchmark(
-            model_path, framework, device, args, num_iters, mem_consumption, prompter
-        )
+    if isinstance(args["use_case"], UseCaseVLM):
+        return run_vlm_speech_2_txt_benchmark(model_path, framework, device, args, num_iters, mem_consumption, prompter)
 
     speech_idx_list = prompter.active_indices
     speech_list = prompter.active_items

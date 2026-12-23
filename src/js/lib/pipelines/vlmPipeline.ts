@@ -60,43 +60,6 @@ export class VLMPipeline {
     this.pipeline = pipeline;
   }
   /**
-   * Start a chat session with an optional system message.
-   * @param systemMessage - Optional system message to initialize chat context.
-   * @returns Resolves when chat session is started.
-   * @deprecated startChat() / finishChat() API is deprecated and will be removed in the next major release.
-   * Please, use generate() with ChatHistory argument.
-   */
-  async startChat(systemMessage: string = "") {
-    console.warn(
-      "DEPRECATION WARNING: startChat() / finishChat() API is deprecated and will be removed in the next major release.",
-      "Please, use generate() with ChatHistory argument.",
-    );
-    if (!this.pipeline) throw new Error("Pipeline is not initialized");
-
-    const startChatPromise = util.promisify(this.pipeline.startChat.bind(this.pipeline));
-    const result = await startChatPromise(systemMessage);
-
-    return result;
-  }
-  /**
-   * Finish the current chat session and clear chat-related state.
-   * @returns Resolves when chat session is finished.
-   * @deprecated startChat() / finishChat() API is deprecated and will be removed in the next major release.
-   * Please, use generate() with ChatHistory argument.
-   */
-  async finishChat() {
-    console.warn(
-      "DEPRECATION WARNING: startChat() / finishChat() API is deprecated and will be removed in the next major release.",
-      "Please, use generate() with ChatHistory argument.",
-    );
-    if (!this.pipeline) throw new Error("Pipeline is not initialized");
-
-    const finishChatPromise = util.promisify(this.pipeline.finishChat.bind(this.pipeline));
-    const result = await finishChatPromise();
-
-    return result;
-  }
-  /**
    * Stream generation results as an async iterator of strings.
    * The iterator yields subword chunks during generation.
    * When generation finishes, the full decoded text is returned as the final

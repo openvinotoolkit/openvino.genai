@@ -104,7 +104,7 @@ class TextToVideoOptimum(CommonPipeline):
         return self.model(prompt=input_data, **kwargs).frames
 
     def get_input_tokens_num(self, prompt: str):
-        input_text_list = prompt * self.batch_size
+        input_text_list = [prompt] * self.batch_size
         tokenized_input, _ = self.tokenize(input_text_list)
         input_tokens = tokenized_input["input_ids"] if "input_ids" in tokenized_input else tokenized_input
         return input_tokens[0].numel()
@@ -191,7 +191,7 @@ class TextToVideoOptimum(CommonPipeline):
             max_sys_mem=max_sys_mem_consumption,
             max_sys_mem_increase=sys_mem_increase,
             prompt_idx=prompt_index,
-            output_repr=f"video:{self.width}x{self.height}@{self.num_frames}f",
+            output_repr=gen_output_data.video_output_repr(generation_result[0]),
         )
         metrics_print.print_metrics(
             iter_num,
@@ -355,7 +355,7 @@ class TextToVideoGenAI(CommonPipeline):
             max_sys_mem=max_sys_mem_consumption,
             max_sys_mem_increase=sys_mem_increase,
             prompt_idx=prompt_index,
-            output_repr=f"video:{self.width}x{self.height}@{self.num_frames}f",
+            output_repr=gen_output_data.video_output_repr(video_data[0]),
         )
 
         metrics_print.print_metrics(

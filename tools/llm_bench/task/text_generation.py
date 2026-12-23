@@ -18,6 +18,7 @@ from llm_bench_utils.ov_utils import get_genai_chunk_streamer, OptimumChunkStrea
 import llm_bench_utils.output_file
 import llm_bench_utils.gen_output_data as gen_output_data
 from llm_bench_utils.prompt_utils import BenchPrompter
+from llm_bench_utils.metrics_collection_utils import get_sd_metrics
 
 FW_UTILS = {"pt": llm_bench_utils.pt_utils, "ov": llm_bench_utils.ov_utils}
 
@@ -404,7 +405,10 @@ def genai_generate(streaming, model, tokens_len, gen_config, empty_lora, input_d
         generated_tokens = np.array(generation_result.tokens)
 
     perf_metrics = generation_result[0].perf_metrics if cb_pipeline else generation_result.perf_metrics
-    return generated_tokens, perf_metrics, end - start
+    extended_perf_metrics = (
+        generation_result[0].extended_perf_metrics if cb_pipeline else generation_result.extended_perf_metrics
+    )
+    return generated_tokens, perf_metrics, extended_perf_metrics, end - start
 
 
 # ===== GenAI Utils =====
@@ -455,6 +459,29 @@ def genai_generation_config_setup(model: object, max_gen_tokens: int, args: dict
     return gen_config
 
 
+def _permute_input_data(input_data, tokenizer, num):
+    """Permute a non-BOS token of tokenized input_data to vary benchmark iterations."""
+    from openvino_genai import TokenizedInputs
+    import openvino as ov
+
+    input_ids = input_data.input_ids.data
+    if tokenizer.get_bos_token_id() == -1:
+        input_ids[:, 0] = num + 1
+    elif input_ids.shape[1] < 2:
+        log.warning(
+            "Prompt tokenizes to a single token; skipping input permutation for this iteration. "
+            "Use --disable_prompt_permutation to suppress this warning."
+        )
+        return input_data
+    else:
+        if tokenizer.get_eos_token_id() != num + 1:
+            input_ids[:, 1] = num + 1
+        else:
+            input_ids[:, 1] = num + 3
+    attention_mask = input_data.attention_mask
+    return TokenizedInputs(input_ids=ov.Tensor(input_ids), attention_mask=attention_mask)
+
+
 def run_text_generation_genai(
     input_text,
     num,
@@ -493,19 +520,7 @@ def run_text_generation_genai(
             "Enabled input prompt permutations. It means that generated results may vary on different steps. "
             "If it is not expected, please specify --disable_prompt_permutation in your benchmarking command to disable this behavior"
         )
-        from openvino_genai import TokenizedInputs
-        import openvino as ov
-
-        input_ids = input_data.input_ids.data
-        if tokenizer.get_bos_token_id() == -1:
-            input_ids[:, 0] = num + 1
-        else:
-            if tokenizer.get_eos_token_id() != num + 1:
-                input_ids[:, 1] = num + 1
-            else:
-                input_ids[:, 1] = num + 3
-        attention_mask = input_data.attention_mask
-        input_data = TokenizedInputs(input_ids=ov.Tensor(input_ids), attention_mask=attention_mask)
+        input_data = _permute_input_data(input_data, tokenizer, num)
 
     target_prefill_tokens = args.get("num_prefill_tokens", None)
     if target_prefill_tokens is not None:
@@ -540,7 +555,7 @@ def run_text_generation_genai(
 
     # ===== Generate =====
     mem_consumption.start(num)
-    generated_tokens, perf_metrics, generation_time = genai_generate(
+    generated_tokens, perf_metrics, extended_perf_metrics, generation_time = genai_generate(
         streaming, model, tokens_len, gen_config, args["empty_lora"], input_data, args["batch_size"], prefix
     )
     memory_metrics = mem_consumption.iter_stop_and_collect_data(num)
@@ -582,7 +597,9 @@ def run_text_generation_genai(
     else:
         log.warning("No generated tokens")
     first_token_time = perf_metrics.get_ttft().mean
-    second_tokens_durations = (np.array(perf_metrics.raw_metrics.m_durations) / 1000).tolist()
+    # GenAI reports decode durations per token (the time of a step is divided by the batch size),
+    # while the metrics below are per step (ms/<batch_size>tokens) and are multiplied by batch_size to get throughput
+    second_tokens_durations = (np.array(perf_metrics.raw_metrics.m_durations) * args["batch_size"] / 1000).tolist()
     tm_list = (np.array([first_token_time] + second_tokens_durations) / 1000).tolist()
     inference_durations = (np.array(perf_metrics.raw_metrics.token_infer_durations) / 1000 / 1000).tolist()
     log.debug("latency of all tokens:")
@@ -624,6 +641,7 @@ def run_text_generation_genai(
         prompt_idx=prompt_index,
         cb_metric=cache_usage,
         prefill_time=inference_durations[0] * 1000 if args.get("num_prefill_tokens", None) else "",
+        sd_metric=get_sd_metrics(extended_perf_metrics),
     )
 
     print_generated_output(prompt_index, num, result_md5_list, md5_list, generated_text, enable_prompt_permutations)
@@ -672,19 +690,14 @@ def run_text_generation_genai_with_stream(
             "Enabled input prompt permutations. It means that generated results may vary on different steps. "
             "If it is not expected, please specify --disable_prompt_permutation in your benchmarking command to disable this behavior"
         )
-        from openvino_genai import TokenizedInputs
-        import openvino as ov
-
-        input_ids = input_data.input_ids.data
-        input_ids[:, 0] = num + 1
-        attention_mask = input_data.attention_mask
-        input_data = TokenizedInputs(input_ids=ov.Tensor(input_ids), attention_mask=attention_mask)
+        input_data = _permute_input_data(input_data, pipe_tokenizer, num)
 
     # === Generate ===
     mem_consumption.start(num)
     log.info("%s Text generation start: %s", prefix, datetime.datetime.now().isoformat())
     start = time.perf_counter()
-    generated_tokens = model.generate(input_data, gen_config, streamer=streamer).tokens
+    generation_result = model.generate(input_data, gen_config, streamer=streamer)
+    generated_tokens = generation_result.tokens
     end = time.perf_counter()
     log.info("%s Text generation end: %s", prefix, datetime.datetime.now().isoformat())
     generation_time = end - start
@@ -751,6 +764,7 @@ def run_text_generation_genai_with_stream(
         tokenization_time=(tok_encode_time, tok_decode_time),
         batch_size=args["batch_size"],
         prompt_idx=prompt_index,
+        sd_metric=get_sd_metrics(generation_result.extended_perf_metrics),
     )
 
     print_generated_output(prompt_index, num, result_md5_list, md5_list, generated_text, enable_prompt_permutations)

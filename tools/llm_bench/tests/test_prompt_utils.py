@@ -12,6 +12,7 @@ filtering, ``--subsequent`` scheduling, chat-turn expansion and the
 import json
 import types
 import wave
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -67,7 +68,7 @@ def make_args(task, prompt_file=None, **overrides):
     """A minimal args dict of the shape ``model_utils.analyze_args`` produces."""
     args = {
         "use_case": types.SimpleNamespace(task=task),
-        "prompt_file": [prompt_file] if prompt_file else None,
+        "prompt_file": (prompt_file if isinstance(prompt_file, list) else [prompt_file]) if prompt_file else None,
         "prompt": None,
         "prompt_index": None,
         "subsequent": False,
@@ -510,3 +511,56 @@ def test_image_gen_without_cli_strength_adds_none(tmp_path):
     pf = write_jsonl(tmp_path / "p.jsonl", [{"prompt": "a"}, {"prompt": "b", "strength": 0.3}])
     prompter = BenchPrompter(make_args("image_gen", pf))
     assert [p.get("strength") for p in prompter] == [None, 0.3]
+
+
+# --------------------------------------------------------------------------- #
+# Master features carried into BenchPrompter                                   #
+# --------------------------------------------------------------------------- #
+
+
+def test_media_paths_resolve_against_each_entrys_own_prompt_file(tmp_path):
+    """With several --prompt_file in several directories, an entry's media is
+    looked up next to its own prompt file, not next to the first one."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    for directory, size in ((first, (16, 16)), (second, (32, 8))):
+        (directory / "img").mkdir(parents=True)
+        make_image(directory / "img" / "a.png", size)
+    pf1 = write_jsonl(first / "p.jsonl", [{"prompt": "one", "media": "./img/a.png"}])
+    pf2 = write_jsonl(second / "p.jsonl", [{"prompt": "two", "media": "./img/a.png"}])
+    prompter = BenchPrompter(make_args("visual_text_gen", prompt_file=[pf1, pf2]))
+    assert [repr(p) for p in prompter] == ["text:1w + image:16x16", "text:1w + image:32x8"]
+
+
+def test_text_to_speech_ref_audio_resolves_against_its_prompt_file(tmp_path):
+    (tmp_path / "voices").mkdir()
+    ref = make_wav(tmp_path / "voices" / "ref.wav", 0.1, 8000)
+    pf = write_jsonl(tmp_path / "p.jsonl", [{"prompt": "hello", "speech_ref_audio": "voices/ref.wav"}])
+    prompter = BenchPrompter(make_args("text_to_speech", pf))
+    assert prompter[0]["speech_ref_audio"] == str(Path(ref).resolve())
+
+
+@pytest.mark.parametrize("task, expected", [("text_gen", "a cat"), ("visual_text_gen", {"prompt": "a cat"})])
+def test_dataset_samples_feed_the_prompter(monkeypatch, task, expected):
+    import llm_bench_utils.prompt_utils as pu
+
+    monkeypatch.setattr(pu, "get_dataset_samples", lambda args: [{"prompt": "a cat"}])
+    prompter = BenchPrompter(make_args(task, dataset="some/dataset"))
+    assert len(prompter) == 1
+    assert prompter[0] == ({"prompt": expected} if isinstance(expected, str) else expected)
+
+
+def test_dataset_pil_image_is_probed_and_logged_without_a_path():
+    prompt = BenchPrompt({"prompt": "what is it", "media": Image.new("RGB", (20, 10))})
+    assert repr(prompt) == "text:3w + image:20x10"
+    assert prompt.media_sources() == "image=<dataset image>"
+
+
+def test_media_sources_name_every_media_file():
+    prompt = BenchPrompt({"prompt": "x", "media": ["a.png", "b.png"], "audio": "https://host/s.wav"})
+    assert prompt.media_sources() == "image=a.png, image=b.png, audio=https://host/s.wav"
+    assert BenchPrompt("text only").media_sources() == ""
+
+
+def test_remote_audio_is_not_probed():
+    assert BenchPrompt._get_audio_info("https://example.invalid/a.wav") is None
+    assert repr(BenchPrompt({"audio": "https://example.invalid/a.wav"})) == "audio:?s@?Hz"

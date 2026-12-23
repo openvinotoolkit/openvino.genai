@@ -3,13 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import io
 import os
 import numpy as np
 from PIL import Image
 import logging as log
 import librosa
 from transformers.image_utils import load_image
-from .model_utils import get_param_from_file, resolve_media_file_path
+from .model_utils import get_param_from_file, resolve_media_file_path, with_prompt_files
 from .gen_output_data import count_words
 from .parse_json_data import (
     parse_text_json_data,
@@ -27,9 +28,9 @@ import math
 import cv2
 
 
-def _get_text_to_speech_prompts_from_json(output_data_list, prompt_file_list):
+def _get_text_to_speech_prompts_from_json(output_data_list, sources):
     text_list = []
-    for json_data in output_data_list:
+    for json_data, source in with_prompt_files(output_data_list, sources):
         if not isinstance(json_data, dict):
             raise RuntimeError("== text_to_speech prompt data must be a JSON object ==")
         if "prompt" not in json_data or json_data["prompt"] == "":
@@ -46,12 +47,46 @@ def _get_text_to_speech_prompts_from_json(output_data_list, prompt_file_list):
             if param in json_data:
                 prompt_data[param] = json_data[param]
 
-        if "speech_ref_audio" in prompt_data and prompt_file_list:
-            prompt_data["speech_ref_audio"] = resolve_media_file_path(
-                prompt_data["speech_ref_audio"], prompt_file_list[0]
-            )
+        if "speech_ref_audio" in prompt_data and source:
+            prompt_data["speech_ref_audio"] = resolve_media_file_path(prompt_data["speech_ref_audio"], source)
         text_list.append(prompt_data)
     return text_list
+
+
+def _dataset_image(value):
+    if isinstance(value, dict):
+        # Not decoded datasets.Image value: {"bytes": ..., "path": ...}
+        if value.get("bytes"):
+            return Image.open(io.BytesIO(value["bytes"]))
+        return value["path"]
+    if isinstance(value, (str, Image.Image)):
+        return value
+    raise RuntimeError(f"== Unsupported image value type in dataset: {type(value)} ==")
+
+
+def get_dataset_samples(args):
+    from datasets import load_dataset
+
+    columns = args["dataset_columns"]
+    log.info(
+        f"Read {args['dataset_samples']} samples from dataset {args['dataset']} "
+        f"(subset: {args['dataset_subset']}, split: {args['dataset_split']}, columns: {columns}, "
+        f"seed: {args['dataset_seed']}) in streaming mode"
+    )
+    dataset = load_dataset(args["dataset"], name=args["dataset_subset"], split=args["dataset_split"], streaming=True)
+    if args["dataset_seed"] is not None:
+        dataset = dataset.shuffle(seed=args["dataset_seed"])
+
+    samples = []
+    for sample in dataset.take(args["dataset_samples"]):
+        missing = [column for column in columns.values() if column not in sample]
+        if missing:
+            raise RuntimeError(f"== Column(s) {missing} do not exist in dataset {args['dataset']}: {list(sample)} ==")
+        data = {"prompt": sample[columns["prompt"]]}
+        if sample.get(columns.get("media")) is not None:
+            data["media"] = _dataset_image(sample[columns["media"]])
+        samples.append(data)
+    return samples
 
 
 def print_video_frames_number_and_convert_to_tensor(func):
@@ -72,21 +107,29 @@ def print_video_frames_number_and_convert_to_tensor(func):
 @print_video_frames_number_and_convert_to_tensor
 def make_video_tensor(video_path, decim_frames=None):
     assert os.path.exists(video_path), f"no input video file: {video_path}"
-    cap = cv2.VideoCapture(video_path)
+    cap = cv2.VideoCapture(str(video_path))
 
     output_frames = []
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"Cannot open video: {video_path}")
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
 
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        pil_image = Image.fromarray(frame_rgb)
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            pil_image = Image.fromarray(frame_rgb)
 
-        np_img_array = np.array(pil_image)
-        log.debug(f"Video shape: {np_img_array.shape}")
-        log.debug(f"Video dtype: {np_img_array.dtype}")
-        output_frames.append(np_img_array)
+            np_img_array = np.array(pil_image)
+            log.debug(f"Video shape: {np_img_array.shape}")
+            log.debug(f"Video dtype: {np_img_array.dtype}")
+            output_frames.append(np_img_array)
+    finally:
+        cap.release()
+
+    if not output_frames:
+        raise ValueError(f"No decodable frames in video: {video_path}")
 
     if not decim_frames:
         log.info(f"Video decim: no-set: {decim_frames}: skip")
@@ -129,7 +172,7 @@ def load_audio_genai(audio_path):
 
 
 def load_audio_optimum(audio_path):
-    # Optimum processors resample internally; return (array, native_rate).
+    # Preserve the native rate and pass it to processors that accept sampling-rate metadata.
     return librosa.load(audio_path, sr=None, mono=True)
 
 
@@ -162,6 +205,11 @@ def _expand_media_entries(value):
         else:
             entries.append(item)
     return entries
+
+
+def _image_source(item):
+    """Argument for ``load_image``: a PIL image (decoded by HF datasets) as is, a path / URL as ``str``."""
+    return item if isinstance(item, Image.Image) else str(item)
 
 
 def extract_prompt_data(inputs, required_frames, genai_flag):
@@ -208,7 +256,7 @@ def extract_prompt_data(inputs, required_frames, genai_flag):
         # supersede the ones probe() guessed before inference.
         loaded_sizes = []
         for media_item in _expand_media_entries(input_data.get("media")):
-            pil_img = load_image(str(media_item))
+            pil_img = load_image(_image_source(media_item))
             loaded_sizes.append(pil_img.size)
             images.append(ov.Tensor(np.array(pil_img)[None]) if genai_flag else pil_img)
         if loaded_sizes and isinstance(input_data, BenchPrompt):
@@ -349,7 +397,7 @@ class BenchPrompt(dict):
         either, so ``Image.open()`` is not sufficient here.
         """
         try:
-            return load_image(str(path)).size
+            return load_image(_image_source(path)).size
         except Exception as exc:
             log.warning(f"BenchPrompt: cannot probe image '{path}': {exc}")
             return None
@@ -366,6 +414,7 @@ class BenchPrompt(dict):
         account for the decimation applied during the run. It is displayed for
         information only.
         """
+        cap = None
         try:
             cap = cv2.VideoCapture(str(path))
             if not cap.isOpened():
@@ -373,15 +422,24 @@ class BenchPrompt(dict):
             w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            cap.release()
             return (n, h, w)
         except Exception as exc:
             log.warning(f"BenchPrompt: cannot probe video '{path}': {exc}")
             return None
+        finally:
+            if cap is not None:
+                cap.release()
 
     @staticmethod
     def _get_audio_info(path):
-        """Return ``(duration_sec, sample_rate)`` or ``None`` on failure."""
+        """Return ``(duration_sec, sample_rate)`` or ``None`` on failure.
+
+        A remote file (HTTP(S) URL, e.g. the default speech prompt) is not
+        probed: librosa cannot read a URL, and fetching it only for the repr
+        would download it once more.
+        """
+        if str(path).startswith(("http://", "https://")):
+            return None
         try:
             import librosa
 
@@ -497,6 +555,21 @@ class BenchPrompt(dict):
 
         return " + ".join(parts) if parts else "<empty prompt>"
 
+    #: media keys and the names they are logged with by :meth:`media_sources`
+    _MEDIA_LOG_NAMES = (("media", "image"), ("mask_image", "mask"), ("video", "video"), ("audio", "audio"))
+
+    def media_sources(self):
+        """Where the prompt's media come from, e.g. ``"image=/data/cat.png, audio=https://.../a.wav"``.
+
+        ``repr()`` gives only the media sizes; the file names / URLs identify
+        the prompt in the log. An image decoded by HF datasets has no path.
+        """
+        sources = []
+        for key, name in self._MEDIA_LOG_NAMES:
+            for item in _normalize_to_list(self.get(key)):
+                sources.append(f"{name}={'<dataset image>' if isinstance(item, Image.Image) else item}")
+        return ", ".join(sources)
+
     def introduce_in_stdout(self, num, prefix):
         if num == 0:
             if self.get("prompt"):
@@ -505,6 +578,9 @@ class BenchPrompt(dict):
                     f"{prefix} Unable print input text",
                     max_output=metrics_print.MAX_INPUT_TXT_IN_LOG,
                 )
+            media = self.media_sources()
+            if media:
+                log.info(f"{prefix} Input media: {media}")
         prompt_repr = repr(self)
         log.info(f"{prefix} Prompt: {prompt_repr}")
 
@@ -592,6 +668,9 @@ class BenchChatPrompt(list):
                         f"{prefix}[P{turn_idx}] Unable print input text",
                         max_output=metrics_print.MAX_INPUT_TXT_IN_LOG,
                     )
+                media = turn.media_sources()
+                if media:
+                    log.info(f"{prefix}[P{turn_idx}] Input media: {media}")
         log.info(f"{prefix} Prompt: {repr(self)}")
 
     def stamp_repr(self, iter_data_list, start_index):
@@ -772,7 +851,7 @@ _PROMPT_SPECS = {
     # kept with it; a reference audio path is resolved against the prompt file
     "text_to_speech": _PromptSpec(
         "prompt",
-        lambda data: _get_text_to_speech_prompts_from_json(data, None),
+        lambda data: _get_text_to_speech_prompts_from_json(data, [None] * len(data)),
         path_keys=("speech_ref_audio",),
     ),
     "ldm_super_resolution": _PromptSpec(
@@ -903,20 +982,44 @@ class BenchPrompter(list):
             log.info(f"Default prompt file is used: {default_prompt_file}")
             args = dict(args, prompt_file=[str(default_prompt_file)])
 
-        output_data_list, is_json_data = get_param_from_file(args, input_key)
+        if args.get("dataset"):
+            # --dataset is accepted for text_gen and visual_text_gen only (see
+            # model_utils.analyze_args): text generation takes the prompt text,
+            # visual language the whole {"prompt", "media"} sample.
+            samples = get_dataset_samples(args)
+            raw_list = samples if self._task == "visual_text_gen" else [sample["prompt"] for sample in samples]
+        else:
+            raw_list = self._read_prompt_args(args, spec, input_key)
 
+        if not raw_list:
+            raise RuntimeError("==Failure prompts is empty ==")
+
+        for key in spec.arg_defaults:
+            if args.get(key) is None:
+                continue
+            for entry in raw_list:
+                for item in entry if isinstance(entry, list) else [entry]:
+                    if isinstance(item, dict):
+                        item.setdefault(key, args[key])
+
+        for entry in raw_list:
+            self.append(self._wrap(entry, args))
+
+    @staticmethod
+    def _read_prompt_args(args, spec, input_key):
+        """Read the raw prompt entries from the CLI args or the --prompt_file(s)."""
+        output_data_list, is_json_data, sources = get_param_from_file(args, input_key)
         if is_json_data:
             # parse_text_json_data returns plain strings; all other parsers
             # return dicts — both are accepted by BenchPrompt.__init__.
             raw_list = spec.parse(output_data_list)
-            # Path resolution needs the prompt file to resolve relative paths,
-            # so it is applied only when one is present.  Key renames (e.g.
+            # Relative media paths are resolved against the prompt file each entry
+            # was read from (several --prompt_file may live in several
+            # directories); the parsers return one entry per prompt file line, so
+            # entries and sources pair up one to one.  Key renames (e.g.
             # speech_to_text 'media' -> 'audio') run unconditionally instead, so
-            # that downstream consumers always find the expected key even on a
-            # JSON-without-prompt_file input.
-            prompt_file = args.get("prompt_file")
-            base = prompt_file[0] if prompt_file else None
-            for entry in raw_list:
+            # that downstream consumers always find the expected key.
+            for entry, base in with_prompt_files(raw_list, sources):
                 # A chat entry is a list of turn dicts, a single-prompt entry is
                 # one dict (or a plain string, from parse_text_json_data).
                 # Resolving per leaf dict keeps both on one code path.  This
@@ -938,24 +1041,10 @@ class BenchPrompter(list):
                     for src, dst in spec.rename.items():
                         if src in item:
                             item[dst] = item.pop(src)
-        elif spec.nonjson_wrap is not None:
-            raw_list = [spec.nonjson_wrap(item) for item in output_data_list]
-        else:
-            raw_list = output_data_list
-
-        if not raw_list:
-            raise RuntimeError("BenchPrompter: prompt list is empty")
-
-        for key in spec.arg_defaults:
-            if args.get(key) is None:
-                continue
-            for entry in raw_list:
-                for item in entry if isinstance(entry, list) else [entry]:
-                    if isinstance(item, dict):
-                        item.setdefault(key, args[key])
-
-        for entry in raw_list:
-            self.append(self._wrap(entry, args))
+            return raw_list
+        if spec.nonjson_wrap is not None:
+            return [spec.nonjson_wrap(item) for item in output_data_list]
+        return output_data_list
 
     # ------------------------------------------------------------------ #
     # List interface                                                       #
