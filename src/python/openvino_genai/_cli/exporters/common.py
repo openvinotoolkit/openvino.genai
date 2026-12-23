@@ -103,7 +103,7 @@ def make_stateful(ov_model: ov.Model, batch_dim: int = 0) -> None:
         for consumer in consumers:
             consumer.replace_source_output(gather.output(0))
     ov_model.validate_nodes_and_infer_types()
-    
+
     kv_input_map = {
         name.removeprefix("past_key_values"): name
         for port in ov_model.inputs

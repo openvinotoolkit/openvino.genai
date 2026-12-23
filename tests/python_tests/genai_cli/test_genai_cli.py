@@ -285,6 +285,7 @@ def test_copy_model_files_keeps_new_irs_over_irs_of_a_previous_export(tmp_path):
     assert (output / "openvino_language_model.xml").read_text() == "<new export/>"
     assert sorted(path.name for path in output.iterdir()) == ["config.json", "openvino_language_model.xml"]
 
+
 def _named_parameter(shape: list[int], dtype, name: str):
     from openvino import opset13
 
@@ -308,6 +309,7 @@ def test_make_stateful_rejects_mismatched_kv_cache_names():
     with pytest.raises(ValueError, match=r"past_key_values\.0\.value"):
         make_stateful(model)
 
+
 @pytest.mark.parametrize(
     "key_shape, value_shape",
     [
@@ -315,7 +317,6 @@ def test_make_stateful_rejects_mismatched_kv_cache_names():
         ([1, 2, 4, 8], [1, 4, 4, 16]),  # different shapes: prevents C++ assign.cpp shape mismatch crash
     ],
 )
-
 def test_make_stateful_pairs_kv_cache_by_name_not_order(key_shape, value_shape):
     """When present outputs are in a different order than past_key_values inputs, pair them by suffix."""
     import numpy as np
@@ -339,6 +340,7 @@ def test_make_stateful_pairs_kv_cache_by_name_not_order(key_shape, value_shape):
         "past_key_values.0.keypresent.0.key",
         "past_key_values.0.valuepresent.0.value",
     }
+
 
 def test_weight_compression_defaults():
     assert weight_compression_config_from_args(_export_args("-m", "m", "out")) is None
