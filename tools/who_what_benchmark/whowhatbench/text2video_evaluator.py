@@ -15,13 +15,35 @@ from .registry import register_evaluator, BaseEvaluator
 from .whowhat_metrics import VideoSimilarity
 
 
+# Generation options that change the result unless they hold their neutral value: a pipeline that does not accept such
+# an option can only drop the neutral value, any other value is an error. Options outside this table (e.g.
+# ``frame_rate``, which Wan only needs to save the video) are dropped whatever their value.
+_NEUTRAL_VALUE_CHECKS = {
+    "guidance_rescale": lambda value: value is None or pd.isna(value) or value == 0,
+    "decode_timestep": lambda value: value is None or pd.isna(value),
+    "decode_noise_scale": lambda value: value is None or pd.isna(value),
+}
+
+
+def _drop_unsupported_kwargs(pipeline, kwargs: dict, params) -> dict:
+    supported = {}
+    for name, value in kwargs.items():
+        if name in params:
+            supported[name] = value
+        elif name in _NEUTRAL_VALUE_CHECKS and not _NEUTRAL_VALUE_CHECKS[name](value):
+            raise ValueError(f"{type(pipeline).__name__} does not support {name}={value}")
+    return supported
+
+
 def filter_supported_call_kwargs(pipeline, kwargs: dict) -> dict:
     """Keep only the generation kwargs accepted by the pipeline ``__call__``.
 
     Video pipelines expose different generation parameters (e.g. LTX-Video accepts
     ``frame_rate``/``guidance_rescale`` while Wan does not). Unsupported optional
     parameters are dropped so the same evaluator can drive any diffusers/Optimum
-    video pipeline. Pipelines accepting ``**kwargs`` receive everything unchanged.
+    video pipeline, unless they hold a value that would change the generation (e.g.
+    ``guidance_rescale=0.7`` for Wan): then a ``ValueError`` names the option.
+    Pipelines accepting ``**kwargs`` receive everything unchanged.
     """
     # Optimum-Intel pipelines wrap ``__call__(*args, **kwargs)`` and forward the call to the
     # underlying diffusers pipeline exposed as ``auto_model_class``; inspect that signature too.
@@ -37,7 +59,7 @@ def filter_supported_call_kwargs(pipeline, kwargs: dict) -> dict:
             return kwargs
         if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
             continue
-        return {name: value for name, value in kwargs.items() if name in params}
+        return _drop_unsupported_kwargs(pipeline, kwargs, params)
     return kwargs
 
 
