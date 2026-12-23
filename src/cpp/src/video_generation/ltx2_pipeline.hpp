@@ -96,6 +96,8 @@ const VideoGenerationConfig LTX2_5_DEFAULT_CONFIG = VideoGenerationConfig{
     1.0f,                      // audio_modality_scale
     0.0f,                      // audio_guidance_rescale
     std::vector<int64_t>{28},  // spatio_temporal_guidance_blocks
+    std::nullopt,              // decode_timestep
+    std::nullopt,              // decode_noise_scale
     std::vector<float>{1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f, 0.909375f, 0.725f, 0.421875f}  // sigmas
 };
 

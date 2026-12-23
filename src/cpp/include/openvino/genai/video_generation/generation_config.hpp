@@ -96,6 +96,16 @@ struct VideoGenerationConfig {
     /// block range are ignored, matching the reference implementation.
     std::optional<std::vector<int64_t>> spatio_temporal_guidance_blocks = std::nullopt;
 
+    /// Timestep conditioning for a VAE decoder, applied to every video in the latent batch.
+    /// If unset, the decoder uses 0.0.
+    /// Setting any value requires a timestep-conditioned decoder.
+    std::optional<float> decode_timestep = std::nullopt;
+
+    /// Decode-time interpolation factor between denoised latents and random noise.
+    /// If unset, decode_timestep is used. Setting any value requires a timestep-conditioned decoder.
+    /// Applied to every video in the batch.
+    std::optional<float> decode_noise_scale = std::nullopt;
+
     /// Custom denoising schedule, a decreasing list of sigmas in (0, 1]. It replaces the schedule the scheduler
     /// would build from `num_inference_steps`, and its length is the number of steps. The scheduler's shifting
     /// is applied to it as diffusers does. LTX-2.5 exports default to the 8 sigmas of its distilled transformer.
@@ -107,16 +117,6 @@ struct VideoGenerationConfig {
 
     /// System prompt of the prompt enhancer. Unset means LTX-2.5's default for text-to-video.
     std::optional<std::string> system_prompt = std::nullopt;
-
-    /// Timestep conditioning for a VAE decoder, applied to every video in the latent batch.
-    /// If unset, the decoder uses 0.0.
-    /// Setting any value requires a timestep-conditioned decoder.
-    std::optional<float> decode_timestep = std::nullopt;
-
-    /// Decode-time interpolation factor between denoised latents and random noise.
-    /// If unset, decode_timestep is used. Setting any value requires a timestep-conditioned decoder.
-    /// Applied to every video in the batch.
-    std::optional<float> decode_noise_scale = std::nullopt;
 };
 
 /**
