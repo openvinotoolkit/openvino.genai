@@ -1387,13 +1387,12 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
     // max_new_tokens is only an upper bound (it defaults to SIZE_MAX - prompt_length when the
     // caller relies on EOS instead of an explicit limit), so clamp it to the KV-cache capacity
     // instead of failing requests that would have stopped on EOS well within that capacity.
-    // The prompt itself not fitting is the only truly unsatisfiable case.
     const auto clamp_to_capacity = [&](const Eagle3InferWrapperBase& model) {
         const size_t capacity = model.max_total_len();
-        OPENVINO_ASSERT(m_prompt_length <= capacity,
+        OPENVINO_ASSERT(m_prompt_length < capacity,
                         "KV-Cache is full: prompt length ",
                         m_prompt_length,
-                        " exceeds capacity ",
+                        " must be less than capacity ",
                         capacity,
                         ".");
         const size_t budget = capacity - m_prompt_length;
