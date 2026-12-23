@@ -28,7 +28,11 @@ def _minicpmv_generate(model_dir: str, image_path: str, prompt: str, config: Gen
     model.llm.generation_config.eos_token_id = None
     results = {}
     for name, images in (("text", []), ("image", [Image.open(image_path).convert("RGB")])):
-        content = "\n".join(["<image>./</image>"] * len(images) + [prompt])
+        # The parentheses are required here, unlike in the "<image>./</image>" tag of the GenAI MiniCPM-V pipeline
+        # (src/cpp/src/visual_language/minicpm/classes.cpp): MiniCPMVProcessor counts the images with the regular
+        # expression "(<image>./</image>)", where the parentheses are a group, but splits the prompt with the same
+        # string taken literally, so only "(<image>./</image>)" in the prompt is replaced with the image tokens.
+        content = "\n".join(["(<image>./</image>)"] * len(images) + [prompt])
         text = processor.tokenizer.apply_chat_template(
             [{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True
         )
