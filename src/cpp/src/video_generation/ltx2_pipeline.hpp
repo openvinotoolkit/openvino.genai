@@ -108,24 +108,6 @@ const VideoGenerationConfig LTX2_5_FULL_DEFAULT_CONFIG = [] {
     return config;
 }();
 
-// Repeats each batch entry of a [halves, ...] tensor num_videos times: [neg, pos] -> [neg x n, pos x n],
-// matching the [uncond videos, cond videos] latent layout
-ov::Tensor repeat_per_video(const ov::Tensor& input, size_t num_videos_per_prompt) {
-    if (num_videos_per_prompt == 1) {
-        return input;
-    }
-    ov::Shape repeated_shape = input.get_shape();
-    const size_t halves = repeated_shape[0];
-    repeated_shape[0] *= num_videos_per_prompt;
-    ov::Tensor repeated(input.get_element_type(), repeated_shape);
-    for (size_t h = 0; h < halves; ++h) {
-        for (size_t v = 0; v < num_videos_per_prompt; ++v) {
-            numpy_utils::batch_copy(input, repeated, h, h * num_videos_per_prompt + v);
-        }
-    }
-    return repeated;
-}
-
 // Half of a CFG-batched [uncond, cond] tensor: [2N, ...] -> [N, ...]
 ov::Tensor cfg_half(const ov::Tensor& tensor, size_t num_videos_per_prompt, size_t half_index) {
     ov::Shape shape = tensor.get_shape();
