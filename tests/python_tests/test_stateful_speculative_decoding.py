@@ -581,6 +581,30 @@ def test_eagle3_npu_prompt_at_cache_capacity(target_model, draft_model, prompt):
                     pipe.generate(inputs, config)
 
 
+@pytest.mark.parametrize("target_model,draft_model,prompt", [eagle3_models_and_input[0]])
+def test_eagle3_single_token_does_not_require_draft_capacity(target_model, draft_model, prompt):
+    target_model_path = download_and_convert_model(target_model).models_path
+    draft_model_path = download_and_convert_model(draft_model).models_path
+    npu_config = get_npu_llm_properties_for_test()
+    draft = ov_genai.draft_model(draft_model_path, "NPU", **(npu_config | {"MAX_PROMPT_LEN": 64, "MIN_RESPONSE_LEN": 0}))
+    pipe = ov_genai.LLMPipeline(target_model_path, "NPU", draft_model=draft,
+                               **(npu_config | {"MAX_PROMPT_LEN": 128, "MIN_RESPONSE_LEN": 0}))
+    token_ids = pipe.get_tokenizer().encode(prompt * 20).input_ids.data
+    assert token_ids.shape[1] >= 127
+
+    for length, max_new_tokens in ((64, 1), (127, 2)):
+        ids = np.ascontiguousarray(token_ids[:, :length], dtype=np.int64)
+        inputs = ov_genai.TokenizedInputs(ov.Tensor(ids), ov.Tensor(np.ones_like(ids)))
+        config = ov_genai.GenerationConfig(max_new_tokens=max_new_tokens, ignore_eos=True, do_sample=False)
+        assert len(pipe.generate(inputs, config).tokens[0]) == 1
+
+    ids = np.ascontiguousarray(token_ids[:, :64], dtype=np.int64)
+    inputs = ov_genai.TokenizedInputs(ov.Tensor(ids), ov.Tensor(np.ones_like(ids)))
+    config = ov_genai.GenerationConfig(max_new_tokens=2, ignore_eos=True, do_sample=False)
+    with pytest.raises(RuntimeError, match="KV-Cache is full"):
+        pipe.generate(inputs, config)
+
+
 @pytest.mark.parametrize("branching_factor,tree_depth,num_assistant_tokens", eagle3_tree_params)
 @pytest.mark.parametrize("target_model,draft_model,prompt", eagle3_models_and_input)
 @pytest.mark.parametrize("target_device,draft_device", eagle3_devices)

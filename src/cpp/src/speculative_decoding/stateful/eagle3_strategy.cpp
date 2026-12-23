@@ -1405,7 +1405,7 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
         config.max_new_tokens = std::min(config.max_new_tokens, budget);
     };
     clamp_to_capacity(*m_target);
-    if (m_draft_enabled) {
+    if (m_draft_enabled && config.max_new_tokens > 1) {
         clamp_to_capacity(*m_draft);
     }
 
