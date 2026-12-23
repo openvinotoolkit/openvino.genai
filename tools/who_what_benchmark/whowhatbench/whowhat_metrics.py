@@ -258,8 +258,10 @@ class KLDivergency:
     def evaluate(self, gts, predictions):
         if len(gts) == 0 or len(gts) != len(predictions):
             raise ValueError(f"KLD requires equal nonzero sample counts, got {len(gts)} and {len(predictions)}")
-        if "prompt_input_ids_path" not in gts or "prompt_input_ids_path" not in predictions:
-            raise ValueError("KLD requires reference and target prompt token IDs")
+        for gold_path, prediction_path in zip(gts["prompt_input_ids_path"], predictions["prompt_input_ids_path"]):
+            if not np.array_equal(np.load(gold_path), np.load(prediction_path)):
+                raise ValueError(f"KLD prompt token IDs differ: {gold_path} and {prediction_path}")
+
         logits_gold = gts["logits_path"].values
         logits_prediction = predictions["logits_path"].values
 
@@ -273,33 +275,25 @@ class KLDivergency:
         }
         all_kl_values = []
 
-        for index, (gold_path, prediction_path) in enumerate(tqdm(
+        for gold_path, prediction_path in tqdm(
             zip(logits_gold, logits_prediction),
-            total=len(logits_gold),
+            total=min(len(logits_gold), len(logits_prediction)),
             desc="KL divergence evaluation",
-        )):
-            gold_tokens = np.load(gts["prompt_input_ids_path"].iloc[index], allow_pickle=False)
-            prediction_tokens = np.load(predictions["prompt_input_ids_path"].iloc[index], allow_pickle=False)
-            if gold_tokens.size == 0 or not np.array_equal(gold_tokens, prediction_tokens):
-                raise ValueError(f"KLD prompt token IDs differ or are empty for sample {index}")
+        ):
             with open(gold_path, "rb") as f:
-                gold_logits = torch.from_numpy(np.load(f, allow_pickle=False))
+                gold_logits = torch.from_numpy(np.load(f))
 
             with open(prediction_path, "rb") as f:
-                prediction_logits = torch.from_numpy(np.load(f, allow_pickle=False))
+                prediction_logits = torch.from_numpy(np.load(f))
 
             if gold_logits.shape != prediction_logits.shape:
                 raise ValueError(
                     f"Logit tensor shape mismatch: {gold_path} has shape {gold_logits.shape}, "
                     f"but {prediction_path} has shape {prediction_logits.shape}"
                 )
-            if gold_logits.ndim != 2 or gold_logits.numel() == 0:
-                raise ValueError(f"KLD logits must be a nonempty 2D array for sample {index}")
-            if not torch.isfinite(gold_logits).all() or not torch.isfinite(prediction_logits).all():
-                raise ValueError(f"KLD logits must be finite for sample {index}")
+            if torch.isnan(gold_logits).any() or torch.isnan(prediction_logits).any():
+                raise ValueError(f"NaN logits in {gold_path} or {prediction_path}")
             kl_per_step = self._calculate_kl_per_token(gold_logits, prediction_logits)
-            if not torch.isfinite(kl_per_step).all():
-                raise ValueError(f"KLD contains non-finite values for sample {index}")
             kl_values = kl_per_step.detach().cpu().numpy().reshape(-1)
 
             metric_per_question["kl_divergency"].append(round(float(np.mean(kl_values)), 7))

@@ -82,16 +82,6 @@ def positive_integer(value: str) -> int:
     return value
 
 
-def _should_use_chat_template(args, tokenizer):
-    if args.omit_chat_template:
-        return False
-    if args.llamacpp:
-        return args.llamacpp_chat or args.force_chat_template
-    if Metrics.KL_DIVERGENCY.value in args.metrics and not args.force_chat_template:
-        return False
-    return tokenizer is not None and tokenizer.chat_template is not None
-
-
 class NewlineHelpFormatter(argparse.HelpFormatter):
     def _split_lines(self, text, width):
         lines = []
@@ -129,11 +119,6 @@ def parse_args():
         action="store_true",
         help="Do not apply the default chat template if it's present for LLMs."
         " The flag is ignored for VLMs because they depend on the chat template to merge images and text.",
-    )
-    parser.add_argument(
-        "--force-chat-template",
-        action="store_true",
-        help="Force chat templating for KLD on text models; raw-text prompts are the default.",
     )
     parser.add_argument(
         "--chat-template-source",
@@ -673,10 +658,7 @@ def check_args(args):
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 
-    visual_text_only_kld = (
-        args.model_type == "visual-text-only"
-        and args.metrics == [Metrics.KL_DIVERGENCY.value]
-    )
+    visual_text_only_kld = args.model_type == "visual-text-only" and args.metrics == [Metrics.KL_DIVERGENCY.value]
     if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text" and not visual_text_only_kld:
         raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
 
@@ -1406,11 +1388,10 @@ def create_evaluator(base_model, args):
     # task = TasksManager.infer_task_from_model(config._name_or_path)
     # TODO: Add logic to auto detect task based on model_id (TaskManager does not work for locally saved models)
     task = args.model_type
-    kld_reference_dir = (
-        os.path.join(os.path.dirname(os.path.abspath(args.gt_data)), "reference")
-        if base_model is not None and args.gt_data and args.metrics == [Metrics.KL_DIVERGENCY.value]
-        else None
-    )
+    kld_reference_dir = None
+    if args.metrics == [Metrics.KL_DIVERGENCY.value]:
+        # Keep the reference logits next to --gt-data instead of the working directory.
+        kld_reference_dir = os.path.join(os.path.dirname(os.path.abspath(args.gt_data)), "reference")
 
     try:
         EvaluatorCLS = EVALUATOR_REGISTRY[task]
@@ -1424,7 +1405,13 @@ def create_evaluator(base_model, args):
 
         if task == "text":
             tokenizer = load_tokenizer(args) if not args.llamacpp else None
-            use_chat_template = _should_use_chat_template(args, tokenizer)
+
+            if args.llamacpp:
+                use_chat_template = args.llamacpp_chat and not args.omit_chat_template
+            else:
+                use_chat_template = (
+                    tokenizer is not None and tokenizer.chat_template is not None and not args.omit_chat_template
+                )
 
             return EvaluatorCLS(
                 base_model=base_model,
@@ -1721,12 +1708,6 @@ def create_evaluator(base_model, args):
 
 
 def print_text_results(evaluator):
-    if (
-        "similarity" not in evaluator.last_cmp.columns
-        and Metrics.KL_DIVERGENCY.value in evaluator.last_cmp.columns
-    ):
-        return print_text_results_metrics_list(evaluator, Metrics.KL_DIVERGENCY.value)
-
     metric_of_interest = "similarity"
     worst_examples = evaluator.worst_examples(
         top_k=5, metric=metric_of_interest)
@@ -2091,10 +2072,9 @@ def main():
             "visual-video-text",
             "visual-text-chat",
             "speech-recognition",
-            "visual-text-only",
         ]:
             print_text_results(evaluator)
-        elif args.model_type in ["text"]:
+        elif args.model_type in ["text", "visual-text-only"]:
             for metrcis in args.metrics:
                 print_text_results_metrics_list(evaluator, metrcis)
         elif (

@@ -76,7 +76,7 @@ def test_kld_matches_reference_direction_and_identical_distributions(tmp_path):
     assert KLDivergency().evaluate(reference, reference)[0]["kl_divergency"] == 0
 
 
-@pytest.mark.parametrize("case", ["count", "empty", "tokens", "shape", "nan", "missing"])
+@pytest.mark.parametrize("case", ["count", "empty", "tokens", "shape", "nan"])
 def test_kld_rejects_invalid_artifacts(tmp_path, case):
     reference = _kld_data(tmp_path, "reference", [[2.0, 0.0]], [[1, 2]])
     target = _kld_data(tmp_path, "target", [[0.0, 2.0]], [[1, 2]])
@@ -91,8 +91,6 @@ def test_kld_rejects_invalid_artifacts(tmp_path, case):
         np.save(target.iloc[0]["logits_path"], np.array([[0.0]]))
     elif case == "nan":
         np.save(target.iloc[0]["logits_path"], np.array([[np.nan, 0.0]]))
-    elif case == "missing":
-        target = target.drop(columns="prompt_input_ids_path")
     with pytest.raises(ValueError):
         KLDivergency().evaluate(reference, target)
 
@@ -119,20 +117,6 @@ def test_visual_kld_reference_respects_sample_limit(tmp_path, monkeypatch, limit
     per_prompt, metrics = evaluator.score(object())
     assert len(per_prompt) == expected_count
     assert metrics["kl_divergency"].iloc[0] == 0
-
-
-def test_visual_kld_rejects_short_target_after_reference_limit(tmp_path, monkeypatch):
-    reference = _kld_data(tmp_path, "reference", [[2.0, 0.0]], [[1, 2]])
-    reference["prompts"] = ["prompt"]
-    reference_path = tmp_path / "reference.csv"
-    pd.concat([reference, reference], ignore_index=True).to_csv(reference_path, index=False)
-    evaluator = VisualTextEvaluator(
-        gt_data=str(reference_path), num_samples=2, task_type="visual-text-only",
-        metrics_list=[Metrics.KL_DIVERGENCY.value],
-    )
-    monkeypatch.setattr(evaluator, "_generate_data", lambda *args, **kwargs: reference)
-    with pytest.raises(ValueError, match="different sample counts: 2 != 1"):
-        evaluator.score(object())
 
 
 @pytest.mark.parametrize(

@@ -67,14 +67,13 @@ class VisualTextEvaluator(TextEvaluator):
         self.relevance_weight = relevance_weight
         self.generation_config_extra = generation_config_extra or {}
         self.generation_fn = gen_answer_fn
-        effective_metrics_list = metrics_list or ["similarity"]
 
         super().__init__(
             base_model=base_model,
             tokenizer=tokenizer,
             gt_data=gt_data,
             test_data=test_data,
-            metrics=None,
+            metrics_list=metrics_list,
             similarity_model_id=similarity_model_id,
             max_new_tokens=max_new_tokens,
             crop_question=crop_question,
@@ -86,42 +85,22 @@ class VisualTextEvaluator(TextEvaluator):
             long_prompt=long_prompt,
             kld_ctx=kld_ctx,
             kld_chunk=kld_chunk,
-            metrics_list=effective_metrics_list,
             is_genai=is_genai,
             output_dir=output_dir,
         )
 
-    def score(self, model_or_data, gen_answer_fn=None, output_dir="wwb_target", **kwargs):
+    def score(self, model_or_data, gen_answer_fn=None, **kwargs):
+        if Metrics.KL_DIVERGENCY.value in self.metrics_list:
+            return super().score(model_or_data, gen_answer_fn, **kwargs)
+
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
-            reference_token_ids_path = None
-            if isinstance(self.gt_data, pd.DataFrame) and "prompt_input_ids_path" in self.gt_data.columns:
-                reference_token_ids_path = [
-                    row["prompt_input_ids_path"]
-                    for _, row in self.gt_data.iterrows()
-                    if isinstance(row.get("prompt_input_ids_path"), str)
-                ]
-            predictions = self._generate_data(
-                model_or_data,
-                gen_answer_fn,
-                self.generation_config,
-                reference_token_ids_path=reference_token_ids_path,
-                output_dir=output_dir,
-            )
+            predictions = self._generate_data(model_or_data, gen_answer_fn, self.generation_config)
         self.predictions = predictions
 
-        if Metrics.KL_DIVERGENCY.value in self.metrics_list:
-            if len(self.gt_data) != len(predictions):
-                raise ValueError(
-                    "KLD reference and target have different sample counts: "
-                    f"{len(self.gt_data)} != {len(predictions)}"
-                )
-        else:
-            # Align gt_data with predictions (handles skipped prompts).
-            # KLD matches by row order and token IDs; long-prompt references store
-            # prompt artifact paths here rather than the prompt text.
-            self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
+        # Align gt_data with predictions (handles skipped prompts)
+        self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
 
         all_metrics_per_prompt = {}
         all_metrics = {}
@@ -140,19 +119,10 @@ class VisualTextEvaluator(TextEvaluator):
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
-        if hasattr(self, "kl_divergency") and self.kl_divergency:
-            metric_dict, metric_per_question = self.kl_divergency.evaluate(
-                self.gt_data, predictions
-            )
-            all_metrics.update(metric_dict)
-            all_metrics_per_prompt.update(metric_per_question)
-
         self.last_cmp = all_metrics_per_prompt
         self.last_cmp["prompts"] = predictions["prompts"].values
-        if "answers" in self.gt_data:
-            self.last_cmp["source_model"] = self.gt_data["answers"].values
-        if "answers" in predictions:
-            self.last_cmp["optimized_model"] = predictions["answers"].values
+        self.last_cmp["source_model"] = self.gt_data["answers"].values
+        self.last_cmp["optimized_model"] = predictions["answers"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
         self.last_cmp.rename(columns={"prompts": "prompt"}, inplace=True)
 
@@ -161,7 +131,7 @@ class VisualTextEvaluator(TextEvaluator):
     def worst_examples(self, top_k: int = 5, metric="similarity"):
         assert self.last_cmp is not None
 
-        if metric in ["SDT", "SDT norm"]:
+        if metric in ["SDT", "SDT norm", "kl_divergency"]:
             res = self.last_cmp.nlargest(top_k, metric)
         else:
             res = self.last_cmp.nsmallest(top_k, metric)
@@ -173,15 +143,7 @@ class VisualTextEvaluator(TextEvaluator):
     def _generate_data(self, model, gen_answer_fn=None, generation_config=None,
                        reference_token_ids_path=None, output_dir=None):
         if Metrics.KL_DIVERGENCY.value in self.metrics_list:
-            if not self.is_text_only:
-                raise ValueError("KL divergence is supported only for --model-type visual-text-only.")
-            return super()._generate_data(
-                model,
-                self.generation_strategy.run_generation,
-                generation_config,
-                reference_token_ids_path=reference_token_ids_path,
-                output_dir=output_dir,
-            )
+            return super()._generate_data(model, gen_answer_fn, generation_config, reference_token_ids_path, output_dir)
 
         def default_gen_answer(
             model,

@@ -2,47 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from whowhatbench.text_evaluator import TextEvaluator
-from whowhatbench.wwb import _should_use_chat_template
+
+from whowhatbench.text_evaluator import TextEvaluator, split_into_token_blocks
 
 
-def test_kld_disables_chat_template_by_default():
-    args = SimpleNamespace(
-        metrics=["kl_divergency"],
-        omit_chat_template=False,
-        force_chat_template=False,
-        llamacpp=False,
-        llamacpp_chat=False,
-    )
-    tokenizer = SimpleNamespace(chat_template="template")
+class _CharTokenizer:
+    def __call__(self, text, add_special_tokens=True):
+        return {"input_ids": [ord(char) for char in text]}
 
-    assert _should_use_chat_template(args, tokenizer) is False
+    def decode(self, token_ids, clean_up_tokenization_spaces=False):
+        return "".join(chr(token_id) for token_id in token_ids)
 
 
-def test_kld_chat_template_can_be_enabled_explicitly():
-    args = SimpleNamespace(
-        metrics=["kl_divergency"],
-        omit_chat_template=False,
-        force_chat_template=True,
-        llamacpp=False,
-        llamacpp_chat=False,
-    )
-    tokenizer = SimpleNamespace(chat_template="template")
-
-    assert _should_use_chat_template(args, tokenizer) is True
-
-
-def test_non_kld_keeps_automatic_chat_template_behavior():
-    args = SimpleNamespace(
-        metrics=["similarity"],
-        omit_chat_template=False,
-        force_chat_template=False,
-        llamacpp=False,
-        llamacpp_chat=False,
-    )
-    tokenizer = SimpleNamespace(chat_template="template")
-
-    assert _should_use_chat_template(args, tokenizer) is True
+def test_split_into_token_blocks_skips_empty_texts_and_incomplete_tail():
+    assert split_into_token_blocks(_CharTokenizer(), ["abcd", " ", "efg"], block_size=4) == ["abcd", "\n\nef"]
 
 
 def test_text_evaluator_batch_generation_path(monkeypatch):
