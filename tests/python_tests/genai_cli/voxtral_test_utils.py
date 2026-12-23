@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Voxtral Realtime native-export tests."""
+"""Helpers of the Voxtral Realtime native-export tests."""
 
 import platform
 import sys

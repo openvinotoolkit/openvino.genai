@@ -184,7 +184,7 @@ def test_asr_realtime_native_export(tmp_path, weight_format, disable_tokenizer, 
         )
         return
 
-    from genai_cli.test_voxtral_realtime import (
+    from genai_cli.voxtral_test_utils import (
         _assert_compression,
         _assert_paged_attention,
         _assert_split_artifacts,
