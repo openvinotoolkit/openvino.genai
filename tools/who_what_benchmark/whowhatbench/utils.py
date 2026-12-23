@@ -294,6 +294,17 @@ def prepare_default_data_image(num_samples=None):
     return default_dataset.map(lambda x: preprocess_fn(x), remove_columns=default_dataset.column_names)
 
 
+def prepare_default_data_ocr(num_samples=None):
+    OCR_PROMPTS_FILES = "ocr_en_prompts.jsonl"
+    records = read_json_dataset(resolve_json_dataset_path(OCR_PROMPTS_FILES))
+    if num_samples is not None:
+        records = records[:num_samples]
+    return [
+        {"prompts": record["prompt"], "images": load_image(record["image_source"]), "videos": None}
+        for record in records
+    ]
+
+
 def prepare_default_data_video(num_samples=None, num_frames=10):
     from huggingface_hub import hf_hub_download
     from transformers.video_utils import load_video
