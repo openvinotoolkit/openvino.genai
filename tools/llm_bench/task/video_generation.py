@@ -100,7 +100,7 @@ class TextToVideoOptimum(CommonPipeline):
         return self.model(prompt=input_data, **kwargs).frames
 
     def get_input_tokens_num(self, prompt: str):
-        input_text_list = prompt * self.batch_size
+        input_text_list = [prompt] * self.batch_size
         tokenized_input, _ = self.tokenize(input_text_list)
         input_tokens = tokenized_input["input_ids"] if "input_ids" in tokenized_input else tokenized_input
         return input_tokens[0].numel()
