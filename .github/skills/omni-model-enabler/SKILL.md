@@ -40,11 +40,11 @@ Put all intermediate assets in `.model_enabler/<model_type>/`. Take `<model_type
 `any-to-any` is the HuggingFace Hub `pipeline_tag`. Neither optimum nor optimum-intel defines an `any-to-any` export task, so always export with `--task image-text-to-text`. Classify first ([omni.md Step 0](../model-checker/omni.md#step-0-classify)), then export the pinned snapshot:
 
 ```bash
-hf download <model_id> --revision <commit> --local-dir <src_dir>
+hf download <model_id> --revision <commit> --local-dir <src_dir> || exit 1
 optimum-cli export openvino -m <src_dir> --task image-text-to-text --weight-format fp16 --trust-remote-code <out_dir>
 ```
 
-Keep `--trust-remote-code` only when the checkpoint's `config.json` has `auto_map` (class B worked example: LFM3-Omni), and only after reviewing the files it points to in `<src_dir>`. Drop it otherwise (class A worked example: Qwen3-Omni is native in transformers). The OpenVINO export command has no `--revision` flag, so the snapshot pinned with `--revision <commit>` is what ties the export to the reviewed code. `--weight-format fp16` stops optimum-intel from compressing large submodels to int8 by default ([omni.md Export](../model-checker/omni.md#export)).
+Keep `--trust-remote-code` only when the checkpoint's `config.json` has `auto_map` (class B worked example: LFM3-Omni), and only after reviewing the files it points to in `<src_dir>`. Drop it otherwise (class A worked example: Qwen3-Omni is native in transformers). The OpenVINO export command has no `--revision` flag, so the snapshot pinned with `--revision <commit>` is what ties the export to the reviewed code. `--weight-format fp16` stops optimum-intel from compressing large submodels to int8 by default ([omni.md Export](../model-checker/omni.md#export)). The installed optimum-intel must support the model type. [omni.md Environment notes](../model-checker/omni.md#environment-notes) says how to check it and which commit to install.
 
 Without `--task`, `infer_task` in `optimum/exporters/openvino/__main__.py` (optimum-intel) runs before the omni redirect and raises `KeyError`, because the Hub tag `any-to-any` has no mapping. `main_export` and `_main_quantize` in the same file force `image-text-to-text` for omni model types (optimum-intel#1700, optimum-intel#2087). The optimum-intel runtime class is `OVModelForMultimodalLM`, gated by `MULTIMODAL_LM_MODEL_TYPES`. GenAI test fixtures convert tiny omni models the same way (`tests/python_tests/samples/conftest.py`: `--trust-remote-code --task image-text-to-text`).
 

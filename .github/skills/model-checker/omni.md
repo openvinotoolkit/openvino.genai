@@ -20,7 +20,7 @@ Download only the pinned `config.json` first. This runs no model code, and it ke
 hf download <HF_ID> config.json --revision <REV> --local-dir <SRC_DIR>
 ```
 
-If the input is an existing OpenVINO IR directory, skip the download and run the classifier on that directory. It becomes `<OV_DIR>`, and [Export](#export) is skipped. Steps 1 and 2 still need an HF reference, so ask the caller for `<HF_ID>` and `<REV>`.
+If the input is an existing OpenVINO IR directory, skip this download and run the classifier on that directory. It becomes `<OV_DIR>`. Steps 1 and 2 still need the HF reference weights, so ask the caller for `<HF_ID>` and `<REV>`, then follow [Export](#export) for the pinned snapshot download and the remote-code review, and skip only its `optimum-cli export` command.
 
 Then classify from the raw `config.json`. Do not use `AutoConfig` here: without remote code it fails on models that ship their own config class, which hides the class.
 
@@ -67,12 +67,12 @@ Neither optimum nor optimum-intel defines an `any-to-any` export task, so always
 
 Always pass `--weight-format fp16`. Without it, `_apply_model_size_based_quantization` in the same file compresses every submodel with 1e9 or more parameters to int8 when nncf is installed, and WWB's requirements install `optimum-intel[nncf]`. The visual-text gate is calibrated on fp16.
 
-Step 0 downloaded only `config.json`. Download the full pinned snapshot into the same directory before export:
+Step 0 downloaded only `config.json`. Download the full pinned snapshot into the same directory before export. `pipefail` does not stop a failed standalone command, so the download exits on failure instead of exporting an older snapshot left in `<SRC_DIR>`:
 
 ```bash
 set -o pipefail
 W=$PWD/.model_enabler/<model_type>/omni_check
-hf download <HF_ID> --revision <REV> --local-dir <SRC_DIR>
+hf download <HF_ID> --revision <REV> --local-dir <SRC_DIR> || exit 1
 optimum-cli export openvino -m <SRC_DIR> --task image-text-to-text --weight-format fp16 <OV_DIR> 2>&1 | tee "${W:?}/export.log"
 ```
 
@@ -176,6 +176,7 @@ The 0.85 gate is a reviewer proposal, set below the published 30B MoE fp16 refer
 
 - One venv per model. Qwen3-Omni and LFM3-Omni cannot share one (#4772, #4886).
 - Export needs the exporter's transformers range. Read `MIN_TRANSFORMERS_VERSION` and `MAX_TRANSFORMERS_VERSION` from the model's OpenVINOConfig in optimum-intel `optimum/exporters/openvino/model_configs.py`. With merged optimum-intel, LFM3-Omni (`LFM3OmniOpenVINOConfig`, MIN = MAX = `5.20.0`) needs exactly `5.20.0`. GenAI CI installs `5.20.2` together with the optimum-intel commit pinned in the CI matrix, which accepts it.
+- Export also needs an optimum-intel that supports `<model_type>`: its OpenVINOConfig must be registered in `optimum/exporters/openvino/model_configs.py` of the installed package. If the support is not in a release yet, install optimum-intel from the commit that adds it, as the GenAI CI matrix does (`optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@<sha>`).
 - Analyzers report environment errors and never install packages. Only the enabler changes the venv.
 - WWB and llm_bench omni paths need transformers >= 5.1. Version 5.0.x cannot read the talker config field `use_sliding_window` (#4575). Omni tests carry the `transformers_higher_v5_1` marker in `tools/who_what_benchmark/tests/pytest.ini` and `tests/python_tests/pytest.ini`.
 - An editable GenAI build must find the OpenVINO runtime it was built against. Otherwise `import openvino_genai` raises `ImportError: libopenvino_*.so.<ver>` before any omni code runs.
