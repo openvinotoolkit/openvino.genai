@@ -1300,10 +1300,17 @@ def test_longform_audio_with_word_level_timestamps(model_descr, sample_from_data
 
 
 @pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
-@pytest.mark.parametrize("sample_from_dataset", [{"long_form": False, "sample_id": 9}], indirect=True)
-@pytest.mark.parametrize("language, return_timestamps, max_new_tokens", [("en", True, 51), ("zh", False, 4)])
+@pytest.mark.parametrize(
+    "sample_from_dataset, language, return_timestamps, max_new_tokens, merged_marks",
+    [
+        ({"long_form": False, "sample_id": 9}, "en", True, 51, ""),
+        ({"long_form": False, "sample_id": 9}, "zh", False, 4, ""),
+        ({"long_form": False, "sample_id": 7}, "ja", False, 100, "。、"),
+    ],
+    indirect=["sample_from_dataset"],
+)
 def test_word_timestamps_match_transcript(
-    model_descr, sample_from_dataset, pipeline_type, language, return_timestamps, max_new_tokens
+    model_descr, sample_from_dataset, pipeline_type, language, return_timestamps, max_new_tokens, merged_marks
 ):
     genai_pipe = read_asr_model(model_descr, word_timestamps=True, pipeline_type=pipeline_type)[3]
 
@@ -1318,7 +1325,12 @@ def test_word_timestamps_match_transcript(
     genai_result = run_genai(genai_pipe, sample_from_dataset, config=config)
 
     words = genai_result.words[0] if pipeline_type == PipelineType.ASR else genai_result.words
-    assert "".join(get_word_text(word, pipeline_type) for word in words) == genai_result.texts[0]
+    word_texts = [get_word_text(word, pipeline_type) for word in words]
+    assert "".join(word_texts) == genai_result.texts[0]
+    for mark in merged_marks:
+        assert mark in genai_result.texts[0]
+        assert mark not in word_texts
+        assert any(len(text) > len(mark) and text.endswith(mark) for text in word_texts)
 
 
 @pytest.mark.transformers_lower_v5(reason="CVS-185784")
