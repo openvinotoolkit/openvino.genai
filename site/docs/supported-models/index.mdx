@@ -83,6 +83,15 @@ Exporting `Lightricks/LTX-Video-0.9.5` with `optimum-cli` requires an `optimum-i
 ```bash
 pip install "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@cd3363521fdd460a756de08c6726098765672748"
 ```
+
+#### LTX-2.5 {#ltx-2_5-notes}
+
+Exporting `Lightricks/LTX-2.5-Diffusers` with `optimum-cli` requires `transformers==5.15.1`, `diffusers==0.41.0` and an `optimum-intel` revision with LTX-2.5 export support (commit `de335303729852a0ae24123b0fd028f4db8ebe03` or newer):
+
+```bash
+pip install transformers==5.15.1 diffusers==0.41.0
+pip install "optimum-intel @ git+https://github.com/huggingface/optimum-intel.git@de335303729852a0ae24123b0fd028f4db8ebe03"
+```
 :::
 
 ## Vision Language Models (VLMs)

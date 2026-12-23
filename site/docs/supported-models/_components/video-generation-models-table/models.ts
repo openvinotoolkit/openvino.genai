@@ -36,5 +36,6 @@ export const VIDEO_GENERATION_MODELS: VideoGenerationModelType[] = [
     imageToVideo: false,
     loraSupport: false,
     links: ['https://huggingface.co/Lightricks/LTX-2.5-Diffusers'],
+    notesLink: '#ltx-2_5-notes',
   },
 ];

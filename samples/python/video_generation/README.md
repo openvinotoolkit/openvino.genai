@@ -66,6 +66,8 @@ LTX-2.3 generates a synchronized audio track, so [`text2video.py`](./text2video.
 optimum-cli export openvino --model Lightricks/LTX-2.5-Diffusers ltx_2_5_ov
 ```
 
+The export needs newer `transformers`, `diffusers` and `optimum-intel` versions than the other models; see the [LTX-2.5 notes](https://openvinotoolkit.github.io/openvino.genai/docs/supported-models/#ltx-2_5-notes) for the versions to install.
+
 LTX-2.5 ships a distilled transformer, so the pipeline defaults to its recipe: 8 fixed `sigmas`, with classifier-free, spatio-temporal and modality guidance off. When `num_frames` is not given, the model's duration head chooses it from the prompt.
 
 LTX-2.5 also ships a prompt enhancer, a small Gemma 4 VLM that rewrites a short prompt into the detailed description the model was trained on. It is off by default; pass `enable_prompt_enhancement=True` to `generate()`. `system_prompt` replaces its default instructions.
