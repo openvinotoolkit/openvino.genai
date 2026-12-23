@@ -1818,45 +1818,6 @@ class TestLTX2_5TextToVideo:
         assert config.num_frames == 0
 
     @pytest.mark.parametrize("video_generation_model", [LTX2_5_MODEL_ID], indirect=True)
-    @pytest.mark.parametrize(
-        ("name_or_path", "is_full"),
-        [
-            ("Lightricks/LTX-2.5-Diffusers/transformer_full", True),
-            ("C:\\models\\LTX-2.5-Diffusers\\transformer_full\\", True),
-            ("Lightricks/LTX-2.5-Diffusers/transformer", False),
-        ],
-        ids=["full", "full-windows-path", "distilled"],
-    )
-    def test_default_config_follows_transformer_variant(self, video_generation_model, name_or_path, is_full, tmp_path):
-        """The export keeps the folder the transformer came from: 'transformer_full' gets LTX-2.3's guidance recipe."""
-        model_path = tmp_path / "ltx2.5"
-        shutil.copytree(video_generation_model, model_path)
-        config_path = model_path / "transformer" / "config.json"
-        transformer_config = json.loads(config_path.read_text(encoding="utf-8"))
-        transformer_config["_name_or_path"] = name_or_path
-        config_path.write_text(json.dumps(transformer_config), encoding="utf-8")
-
-        config = ov_genai.Text2VideoPipeline(model_path, "CPU").get_generation_config()
-        assert config.num_frames == 0
-        if is_full:
-            assert config.sigmas is None
-            assert config.num_inference_steps == 30
-            assert config.guidance_scale == pytest.approx(3.0)
-            assert config.guidance_rescale == pytest.approx(0.7)
-            assert config.audio_guidance_scale == pytest.approx(7.0)
-            assert config.audio_guidance_rescale == pytest.approx(0.7)
-            assert config.stg_scale == pytest.approx(1.0)
-            assert config.audio_stg_scale == pytest.approx(1.0)
-            assert config.modality_scale == pytest.approx(3.0)
-            assert config.audio_modality_scale == pytest.approx(3.0)
-            assert config.spatio_temporal_guidance_blocks == [28]
-        else:
-            assert config.sigmas == pytest.approx(DISTILLED_SIGMAS)
-            assert config.num_inference_steps == 8
-            assert config.guidance_scale == pytest.approx(1.0)
-            assert config.stg_scale == pytest.approx(0.0)
-
-    @pytest.mark.parametrize("video_generation_model", [LTX2_5_MODEL_ID], indirect=True)
     def test_duration_head_picks_num_frames(self, video_generation_model):
         pipe = ov_genai.Text2VideoPipeline(video_generation_model, "CPU")
         result, steps = _count_steps(pipe, "a cat", **self.GENERATE_KWARGS)

@@ -101,13 +101,6 @@ const VideoGenerationConfig LTX2_5_DEFAULT_CONFIG = VideoGenerationConfig{
     std::vector<float>{1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f, 0.909375f, 0.725f, 0.421875f}  // sigmas
 };
 
-// LTX-2.5 with its full (non-distilled) transformer: LTX-2.3's guidance defaults, and the duration head
-const VideoGenerationConfig LTX2_5_FULL_DEFAULT_CONFIG = [] {
-    VideoGenerationConfig config = LTX2_3_DEFAULT_CONFIG;
-    config.num_frames = 0;
-    return config;
-}();
-
 // Half of a CFG-batched [uncond, cond] tensor: [2N, ...] -> [N, ...]
 ov::Tensor cfg_half(const ov::Tensor& tensor, size_t num_videos_per_prompt, size_t half_index) {
     ov::Shape shape = tensor.get_shape();
@@ -262,28 +255,6 @@ class LTX2Pipeline : public VideoPipeline {
         m_perf_metrics.encoder_inference_duration["connectors"] = Ms{infer_end - infer_start}.count();
 
         return connected;
-    }
-
-    // Lightricks/LTX-2.5-Diffusers ships the distilled transformer in 'transformer/' and the full one in
-    // 'transformer_full/'. Their configs are identical, but the export keeps the folder it was loaded from.
-    static bool is_full_transformer_export(const std::filesystem::path& transformer_dir) {
-        std::ifstream file(transformer_dir / "config.json");
-        if (!file.is_open()) {
-            return false;
-        }
-        const nlohmann::json config = nlohmann::json::parse(file);
-        const auto name_or_path = config.find("_name_or_path");
-        if (name_or_path == config.end() || !name_or_path->is_string()) {
-            return false;
-        }
-        std::string source = name_or_path->get<std::string>();
-        std::replace(source.begin(), source.end(), '\\', '/');
-        while (!source.empty() && source.back() == '/') {
-            source.pop_back();
-        }
-        const std::string suffix = "transformer_full";
-        return source.size() >= suffix.size() &&
-               source.compare(source.size() - suffix.size(), suffix.size(), suffix) == 0;
     }
 
     // diffusers' enhance_prompt
@@ -545,8 +516,7 @@ public:
         }
 
         if (m_duration_head) {
-            m_default_config = is_full_transformer_export(root_dir / "transformer") ? &LTX2_5_FULL_DEFAULT_CONFIG
-                                                                                    : &LTX2_5_DEFAULT_CONFIG;
+            m_default_config = &LTX2_5_DEFAULT_CONFIG;
         } else {
             // 'perturbed_attn' is set on LTX-2.3 and absent on LTX-2.0
             m_default_config =
