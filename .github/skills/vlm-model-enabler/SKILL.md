@@ -157,7 +157,7 @@ Create and run `.model_enabler/<model_type>/test_text_only_compare.py` — compa
 
 **Goal:** VLMPipeline generates correct text with image input, semantically close to optimum-intel. For `vlm-video`, it also generates correct text with video input, and WWB similarity with video inputs meets the model-checker threshold.
 
-Image and video input share one implementation path. Video differs from image only in what the upstream processor does before the model runs: frame sampling, pixel preprocessing parameters, and the placeholder text it puts into the prompt.
+Image and video input share one implementation path. Video adds frame sampling, video preprocessing parameters and prompt placeholders, and can exercise different branches in shared stages.
 
 | Stage                                             | Image and video                                         | Video only                                                             |
 | ------------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------- |
@@ -166,11 +166,11 @@ Image and video input share one implementation path. Video differs from image on
 | Vision encoder, projector / merger / resampler    | Same IR sub-models, same inference code                 | —                                                                      |
 | Prompt placeholder expansion                      | One routine                                             | Video token, tokens per frame, per-frame text (timestamps, separators) |
 | Embedding merge                                   | One function, parameterized by the placeholder token ID | —                                                                      |
-| Position IDs, LM inputs, chat history, generation | Same code                                               | —                                                                      |
+| Position IDs, LM inputs, chat history, generation | Shared code; verify video-dependent branches            | —                                                                      |
 
 Rules that follow from the table:
 
-- Implement and verify image input first. It validates every shared stage, so a later video failure is in a video-only cell.
+- Implement and verify image input first. Then validate video inputs in both video-specific and shared stages; image tests do not cover branches that depend on video shapes or temporal grids.
 - Do not copy image code for video. Call the shared function with video parameters.
 - The parts marked **Video** below apply to `vlm-video` only.
 - Exception: if the analysis report shows that upstream runs a module for video features only (for example pooling or a resampler that image features skip), implement it as a video-only stage and list it under Gaps in Step 1.
@@ -244,6 +244,8 @@ Do this after 3.3 passes. Rebuild, then create and run:
 
 - `.model_enabler/<model_type>/test_video_text_compare.py` — compare GenAI vs optimum-intel on 3 video prompts
 
+Compare shared-stage inputs and outputs on video prompts through the position IDs and language-model inputs. Include a multi-frame input that exercises temporal-grid handling when the model uses it.
+
 Re-run `test_text_only_compare.py` and `test_image_text_compare.py`. Video support must not change text-only or image results.
 
 Then measure accuracy with who-what-benchmark (`--model-type visual-video-text`). Run it through the **model-checker** skill; do not call `wwb` directly:
@@ -253,18 +255,20 @@ python3 .github/skills/model-checker/scripts/check_model.py \
     --model-id <model_id_or_path> \
     --task image-text-to-text \
     --work-dir .model_enabler/<model_type>/model_checker \
-    --skip-export --skip-llm-bench
+   --skip-llm-bench
 ```
+
+To reuse a local IR, pass its directory as `--model-id` and the reference checkpoint as `--hf-model`. With a Hugging Face model ID, add `--skip-export` only if `<work-dir>/model_ir` already contains the exported IR.
 
 For a `vlm-video` model the script runs the image pass (`visual-text`, `<work-dir>/wwb`) and the video pass (`visual-video-text`, `<work-dir>/wwb_video`). Add `--skip-wwb-ground-truth` on later runs to reuse both ground-truth files.
 
-If video output differs while image output is correct, the shared stages are already validated. Compare the video-only stages first, in order:
+If video output differs while image output is correct, start by comparing the video-specific stages, in order:
 
 1. number of frames and their indices after sampling (WWB passes already sampled frames; GenAI must not resample them differently from the upstream processor);
 2. video processor outputs: parameters taken from the video config, shapes, value ranges, grouping of frames, spatial grids;
 3. video placeholder count, positions and per-frame text in the prompt.
 
-Only then go through the list in 3.3. For WWB, read `<work-dir>/wwb_video/*.log` and the per-sample CSV files in `<work-dir>/wwb_video/genai`.
+If those match, use the list in 3.3 with video inputs, including position IDs, temporal grids and other language-model inputs. For WWB, read `<work-dir>/wwb_video/*.log` and the per-sample CSV files in `<work-dir>/wwb_video/genai`.
 
 If the Optimum target evaluation of the video pass fails or is below the threshold, the gap is in optimum-intel, not in GenAI. Report it to the caller instead of changing GenAI.
 

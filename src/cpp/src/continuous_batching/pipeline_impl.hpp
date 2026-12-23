@@ -39,11 +39,16 @@ protected:
 
     // for perf metrics
     size_t m_batch_size = 0; // stored number of processed tokens on last step
+    // the validation windows that the last step validated, by request id
+    std::unordered_map<uint64_t, SamplerOutput::ValidatedWindow> m_validated_windows;
 
     // flag to enable validation mode for sampler
     bool m_is_validation_mode_enabled = false;
 
     size_t m_num_decoder_layers = 0;
+
+    // Vocabulary size of the "logits" output, 0 if it is dynamic.
+    size_t m_vocab_size = 0;
 
     // Pre-allocated per-layer storages for the per-token cache re-rotation deltas used in cache eviction case
     std::vector<ov::Tensor> m_rotation_deltas_stores;
@@ -92,7 +97,7 @@ protected:
     void _fill_prompt_log_probs(std::vector<SequenceGroup::Ptr>& sequence_groups, ov::Tensor& logits);
 
     /**
-     * Performs KV cache eviction is enabled / requireed
+     * Performs KV cache eviction is enabled / required
      */
     void _maybe_evict_cache_blocks(const SchedulerConfig& sched_config, const ContinuousBatchingScheduler::Output& scheduler_output);
 
@@ -169,6 +174,9 @@ public:
                                  const ov::genai::GenerationConfig& sampling_params) override;
 
     bool has_non_finished_requests() override;
+
+    // Removes a request that add_request() queued and no step has pulled yet.
+    void discard_awaiting_request(uint64_t request_id);
 
     virtual void generate_candidates_for_prompt_lookup();
 

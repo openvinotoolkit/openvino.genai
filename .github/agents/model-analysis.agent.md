@@ -15,7 +15,7 @@ You are a model-analysis specialist for OpenVINO GenAI. You produce a structured
 ## Inputs
 
 - **model_id_or_ir_path** (required): HuggingFace model id (`org/name`) or path to an exported OpenVINO IR directory.
-- **task** (optional): optimum-cli task. If omitted and an export is needed, use the export task printed by `detect_model_kind.py` (Step 1); ask the user if the model is not an LLM or VLM.
+- **task** (optional): optimum-cli task. If omitted and an export is needed, use the task printed by `detect_model_kind.py` (Step 1) only after confirming causal text generation or vision-language generation from the architecture or supported tasks. Otherwise, ask the user for the task.
 
 If the input is a HuggingFace id and no exported IR exists, export it first via `optimum-cli export openvino --model <model_id> --task <task> .model_analysis/model_ir`. If an IR path is given, skip export.
 
@@ -51,13 +51,13 @@ Track each step with the todo tool.
 - If input is an IR directory: read `config.json` → `model_type`, architecture class name, and any `auto_map`.
 - If input is a HuggingFace id: read its `config.json` from the HF cache after export (or via `huggingface_hub.snapshot_download(..., allow_patterns=["config.json","preprocessor_config.json"])` if export hasn't run).
 - Record: `model_id`, `model_type`, architecture class, declared task, modality (text / vision-text / audio-text / text-to-image / etc.).
-- Detect the model kind and record the printed kind and evidence. This needs no exported IR; for a HuggingFace id only the config files are downloaded:
+- For causal language-generation or vision-language generation models with a supported config layout, detect the model kind and record the printed kind and evidence. For other tasks, such as speech or diffusion, record `not applicable` and skip the detector. This needs no exported IR; for a HuggingFace id only the config files are downloaded:
 
   ```bash
   python .github/skills/model-checker/scripts/detect_model_kind.py <model_id_or_ir_path>
   ```
 
-  The kind is `llm`, `vlm-image` (image input only) or `vlm-video` (image and video input). The detector reads config files only. If Step 3 shows that the upstream processor accepts video while the detector printed `vlm-image`, record `vlm-video` and name the upstream file and function that prove it.
+  The detector reads config files only and reports `llm`, `vlm-image` (image input only) or `vlm-video` (image and video input). The `llm` result alone does not establish support for causal text generation. If Step 3 shows that the upstream processor accepts video while the detector printed `vlm-image`, record `vlm-video` and name the upstream file and function that prove it.
 
 ### Step 2 — Inspect exported IR
 
@@ -112,7 +112,7 @@ Write `.model_analysis/<model_type>_analysis.md` with this exact structure:
 - model_type: <…>
 - architecture: <class name>
 - task / modality: <…>
-- model kind: <llm | vlm-image | vlm-video> — <detector evidence or upstream source>
+- model kind: <llm | vlm-image | vlm-video | not applicable> — <detector evidence, upstream source or task/modality>
 - transformers version: <…>   optimum-intel version: <…>
 
 ## Exported IR

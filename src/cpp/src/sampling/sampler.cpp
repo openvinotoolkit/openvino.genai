@@ -8,6 +8,7 @@
 #include "sampling/candidates_validation.hpp"
 #include "sampling/sampling_distribution.hpp"
 #include "tokenizer/tokenizer_impl.hpp"
+#include "utils.hpp"
 
 namespace ov::genai {
 // Modified Knuth–Morris–Pratt algorithm which returns tokens following after every needle occurrence in haystack
@@ -289,7 +290,7 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
     next_beams.reserve(m_parameters.num_beams);
 
     // parent sequence ID -> number of child sequences
-    std::map<uint64_t, uint64_t> parent_2_num_childs_map;
+    std::map<uint64_t, uint64_t> parent_2_num_children_map;
 
     for (Group& group : m_groups) {
         if (!group.done) {
@@ -307,7 +308,7 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
                 } (parent_seq_id);
 
                 // zero out all parent forks counts
-                parent_2_num_childs_map[parent_seq_id] = 0;
+                parent_2_num_children_map[parent_seq_id] = 0;
             }
         }
     }
@@ -372,7 +373,7 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
                 }
             }
 
-            // apply n_gramm
+            // apply n-gram
             std::vector<int64_t> full_text{m_sequence_group->get_prompt_ids()};
             full_text.insert(full_text.end(), beam.m_sequence->get_generated_ids().begin(), beam.m_sequence->get_generated_ids().end());
             if (full_text.size() > 1 && full_text.size() >= m_parameters.no_repeat_ngram_size) {
@@ -446,7 +447,7 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
                 }
             }
 
-            parent_2_num_childs_map[candidate.m_sequence->get_id()] += 1;
+            parent_2_num_children_map[candidate.m_sequence->get_id()] += 1;
             child_beams_per_group[group_id].push_back(candidate);
 
             // if num children are enough
@@ -482,20 +483,20 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
         if (!group.done) {
             for (Beam& child_beam : child_beams_per_group[group_id]) {
                 uint64_t parent_sequence_id = child_beam.m_sequence->get_id();
-                uint64_t& num_childs = parent_2_num_childs_map[parent_sequence_id];
+                uint64_t& num_children = parent_2_num_children_map[parent_sequence_id];
 
                 // if current beam is forked multiple times
-                if (num_childs > 1) {
+                if (num_children > 1) {
                     child_beam.m_sequence = m_sequence_group->fork_sequence(child_beam.m_sequence);
                     child_beam.m_sequence->append_token(child_beam.m_token_id, child_beam.m_log_prob);
 
                     // reduce forks count, since fork already happened and next loop iteration
-                    // will go by the second branch (num_childs == 1)
-                    --num_childs;
+                    // will go by the second branch (num_children == 1)
+                    --num_children;
 
                     // fill out sampler output
                     sampler_output.m_forked_sequences[parent_sequence_id].push_back(child_beam.m_sequence->get_id());
-                } else if (num_childs == 1) {
+                } else if (num_children == 1) {
                     // keep current sequence going and add a new token
                     child_beam.m_sequence->append_token(child_beam.m_token_id, child_beam.m_log_prob);
                 }
@@ -503,8 +504,8 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
 
             // drop beams which are not forked by current group
             for (const Beam& beam : group.ongoing) {
-                size_t num_childs = parent_2_num_childs_map[beam.m_sequence->get_id()];
-                if (num_childs == 0) {
+                size_t num_children = parent_2_num_children_map[beam.m_sequence->get_id()];
+                if (num_children == 0) {
                     // drop sequence as not forked
                     sampler_output.m_dropped_sequences.push_back(beam.m_sequence->get_id());
                     m_sequence_group->remove_sequence(beam.m_sequence->get_id());
@@ -1022,6 +1023,51 @@ void append_sampled_token(const Token& sampled_token, const Sequence::Ptr& seque
     sequence->append_token(sampled_token.m_index, sampled_token.m_log_prob);
 }
 
+// Must be called before a logit processor changes the logits.
+PositionLogprobs get_position_logprobs(Logits& logits, const GenerationConfig& sampling_params) {
+    PositionLogprobs position_logprobs;
+    if (!utils::requests_token_logprobs(sampling_params)) {
+        return position_logprobs;
+    }
+    const float log_sum_exp = LogitTransformers::log_sum_exp(logits.m_data, logits.m_size);
+    if (sampling_params.logprobs > 0) {
+        // FullVocabLogSumExpTransform reuses it.
+        logits.m_full_vocab_log_sum_exp = log_sum_exp;
+    }
+    position_logprobs.token_ids.reserve(sampling_params.logprob_token_ids.size());
+    for (const int64_t token_id : sampling_params.logprob_token_ids) {
+        position_logprobs.token_ids.push_back(logits.m_data[token_id] - log_sum_exp);
+    }
+    TokenLogprobs& top = position_logprobs.top;
+    if (sampling_params.top_logprobs >= logits.m_size) {
+        top.logprobs.resize(logits.m_size);
+        std::transform(logits.m_data, logits.m_data + logits.m_size, top.logprobs.begin(), [log_sum_exp](float logit) {
+            return logit - log_sum_exp;
+        });
+    } else if (sampling_params.top_logprobs > 0) {
+        Logits most_likely{logits.m_data, logits.m_size};
+        LogitTransformers::TopKFilter{sampling_params.top_logprobs}.apply(most_likely);
+        std::sort(most_likely.m_vector.begin(), most_likely.m_vector.end(), LogitTransformers::is_more_likely);
+        top.token_ids.reserve(most_likely.m_size);
+        top.logprobs.reserve(most_likely.m_size);
+        for (const Token& token : most_likely.m_vector) {
+            top.token_ids.push_back(token.m_index);
+            top.logprobs.push_back(token.m_log_prob - log_sum_exp);
+        }
+    }
+    return position_logprobs;
+}
+
+// Appends the results of the token appended last.
+void append_position_logprobs(PositionLogprobs&& position_logprobs, const Sequence::Ptr& sequence) {
+    if (!position_logprobs.top.logprobs.empty()) {
+        sequence->append_top_logprobs(std::move(position_logprobs.top));
+    }
+    if (!position_logprobs.token_ids.empty()) {
+        sequence->append_token_id_logprobs(std::move(position_logprobs.token_ids));
+    }
+}
+
 // With assistant_confidence_threshold, a draft stops drafting at a token it is not confident about.
 void pause_if_unconfident(const Token& sampled_token, const Sequence::Ptr& sequence, LogitProcessor& logit_processor) {
     const float threshold = logit_processor.get_assistant_confidence_threshold();
@@ -1069,7 +1115,8 @@ std::map<size_t, int32_t> Sampler::get_beam_idxs(SequenceGroup::CPtr sequence_gr
 std::list<uint64_t>
 create_n_forked_sequences(SequenceGroup::Ptr sequence_group,
                           LogitProcessor& logit_processor,
-                          const std::vector<Token>& sampled_tokens) {
+                          const std::vector<Token>& sampled_tokens,
+                          const PositionLogprobs& position_logprobs) {
     const auto& running_sequences = sequence_group->get_running_sequences();
     OPENVINO_ASSERT(running_sequences.size() == 1);
     Sequence::Ptr sequence_to_fork = running_sequences[0];
@@ -1083,6 +1130,7 @@ create_n_forked_sequences(SequenceGroup::Ptr sequence_group,
         const auto forked_seq_id = forked_sequence->get_id();
         forked_seq_ids.push_back(forked_seq_id);
         append_sampled_token(sampled_tokens[i], forked_sequence, logit_processor);
+        append_position_logprobs(PositionLogprobs{position_logprobs}, forked_sequence);
         pause_if_unconfident(sampled_tokens[i], forked_sequence, logit_processor);
     }
     return forked_seq_ids;
@@ -1098,7 +1146,7 @@ align_all_sequence_len(SequenceGroup::Ptr& sequence_group,
         if (generated_len > min_generated_tokens) {
             auto removed_token_cnt = generated_len - min_generated_tokens;
             for (size_t i = min_generated_tokens + 1; i < generated_len; ++i) {
-                logit_processor.decrease_generated_token_occurance(generated_token_ids[i]);
+                logit_processor.decrease_generated_token_occurrence(generated_token_ids[i]);
             }
             sequence->remove_last_tokens(removed_token_cnt);
         }
@@ -1112,7 +1160,9 @@ align_all_sequence_len(SequenceGroup::Ptr& sequence_group,
 size_t Sampler::verify_draft_tree(Sequence::Ptr& sequence,
                                   const ov::Tensor& sequence_group_logits,
                                   LogitProcessor& logit_processor,
-                                  size_t num_tokens_to_validate) {
+                                  size_t num_tokens_to_validate,
+                                  size_t& num_accepted_candidates) {
+    num_accepted_candidates = 0;
     OPENVINO_ASSERT(num_tokens_to_validate > 0,
                     "verify_draft_tree: num_tokens_to_validate must be > 0, got ",
                     num_tokens_to_validate);
@@ -1233,6 +1283,7 @@ size_t Sampler::verify_draft_tree(Sequence::Ptr& sequence,
                         num_tokens_to_validate,
                         ")");
         logit_idx = num_tokens_to_validate - retrieve_index_u;
+        ++num_accepted_candidates;
 
         if (is_stop_token_id_hit(pred_token, sampling_params.stop_token_ids) && !sampling_params.ignore_eos) {
             // The accepted token is EOS/stop; treat it as the bonus token so the sequence
@@ -1287,7 +1338,8 @@ size_t Sampler::verify_draft_tree(Sequence::Ptr& sequence,
 Token Sampler::_multinomial_sample(SequenceGroup::Ptr sequence_group,
                                    const SamplingDistribution& distribution,
                                    RequestSamplerContext& ctx,
-                                   SamplerOutput& sampler_output) {
+                                   SamplerOutput& sampler_output,
+                                   const PositionLogprobs& position_logprobs) {
     const size_t num_return_sequences = sequence_group->get_sampling_parameters().num_return_sequences;
     const bool is_generate_n_tokens = sequence_group->num_total_seqs() == 1 && num_return_sequences > 1;
     std::vector<Token> sampled_tokens(is_generate_n_tokens ? num_return_sequences : 1);
@@ -1297,7 +1349,8 @@ Token Sampler::_multinomial_sample(SequenceGroup::Ptr sequence_group,
     if (is_generate_n_tokens) {
         const uint64_t forked_sequence_id = sequence_group->get_running_sequences().front()->get_id();
         sampler_output.m_forked_sequences.insert(
-            {forked_sequence_id, create_n_forked_sequences(sequence_group, ctx.logit_processor, sampled_tokens)});
+            {forked_sequence_id,
+             create_n_forked_sequences(sequence_group, ctx.logit_processor, sampled_tokens, position_logprobs)});
     }
     return sampled_tokens.front();
 }
@@ -1338,7 +1391,8 @@ void Sampler::_sample_next_tokens(SequenceGroup::Ptr sequence_group,
             }
 
             auto logit_vector = _get_logit_vector(sequence_group_logits, running_sequence_id, 0);
-            logit_processor.update_generated_len(generated_len);
+            PositionLogprobs position_logprobs = get_position_logprobs(logit_vector, sampling_params);
+            logit_processor.update_generated_ids(running_sequence->get_generated_ids(), generated_len);
             logit_processor.apply(logit_vector);
             std::optional<SamplingDistribution> distribution;
             Token sampled_token;
@@ -1346,13 +1400,18 @@ void Sampler::_sample_next_tokens(SequenceGroup::Ptr sequence_group,
                 sampled_token = _greedy_sample(logit_vector, sampling_params.logprobs);
             } else {
                 distribution.emplace(logit_vector);
-                sampled_token = _multinomial_sample(sequence_group, *distribution, ctx, sg_sampling_info.sampler_output);
+                sampled_token = _multinomial_sample(sequence_group,
+                                                    *distribution,
+                                                    ctx,
+                                                    sg_sampling_info.sampler_output,
+                                                    position_logprobs);
             }
             // An EAGLE draft samples over its own vocabulary.
             if (d2t) {
                 sampled_token.m_index += d2t[sampled_token.m_index];
             }
             append_sampled_token(sampled_token, running_sequence, logit_processor);
+            append_position_logprobs(std::move(position_logprobs), running_sequence);
             pause_if_unconfident(sampled_token, running_sequence, logit_processor);
             if (is_draft_proposal_needed) {
                 running_sequence->set_draft_proposal(running_sequence->get_generated_len() - 1,
@@ -1382,9 +1441,11 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
                                                     : SamplingDistribution(logits).sample(ctx.rng_engine);
     };
     size_t num_sampled_rows = 0;
+    size_t num_accepted = num_candidates;
     const std::vector<Sequence::Ptr> running_sequences = sequence_group->get_running_sequences();
     for (size_t running_sequence_id = 0; running_sequence_id < running_sequences.size(); ++running_sequence_id) {
         const Sequence::Ptr& running_sequence = running_sequences[running_sequence_id];
+        size_t num_accepted_by_sequence = 0;
         // Row i predicts the position of candidate i, and the last row the token after the window.
         for (size_t i = 0; i <= num_tokens_to_process; ++i) {
             if (running_sequence->has_finished())
@@ -1403,7 +1464,7 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
             auto logit_vector = _get_logit_vector(sequence_group_logits, running_sequence_id, logit_token_offset);
             // The processor is shared by the sequences of the group and by the positions of a validation window,
             // so min_new_tokens is evaluated against the tokens generated before this position of this sequence.
-            logit_processor.update_generated_len(generated_and_verified_len);
+            logit_processor.update_generated_ids(running_sequence->get_generated_ids(), generated_and_verified_len);
             logit_processor.apply(logit_vector);
             num_sampled_rows = i + 1;
 
@@ -1414,7 +1475,8 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
                         : _multinomial_sample(sequence_group,
                                               SamplingDistribution(logit_vector),
                                               ctx,
-                                              sg_sampling_info.sampler_output);
+                                              sg_sampling_info.sampler_output,
+                                              {});
                 append_sampled_token(sampled_token, running_sequence, logit_processor);
                 finish_at_stop_token(sampled_token,
                                      running_sequence,
@@ -1442,6 +1504,7 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
             }
             running_sequence->update_generated_log_prob(candidate_index, verdict.token.m_log_prob);
             running_sequence->clear_draft_proposal(candidate_index);
+            ++num_accepted_by_sequence;
             logit_processor.register_new_generated_token(candidate);
             finish_at_stop_token(verdict.token,
                                  running_sequence,
@@ -1449,8 +1512,15 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
                                  sampling_params,
                                  sg_sampling_info);
         }
+        num_accepted = std::min(num_accepted, num_accepted_by_sequence);
         assisting_pipeline_info.min_generated_len =
             std::min(assisting_pipeline_info.min_generated_len, running_sequence->get_generated_len());
+    }
+
+    if (num_candidates > 0) {
+        sg_sampling_info.sampler_output.validated_windows.emplace(
+            sequence_group->get_request_id(),
+            SamplerOutput::ValidatedWindow{num_candidates, num_accepted});
     }
 
     if (sampling_params.is_greedy_decoding() && num_candidates > 0) {
@@ -1477,7 +1547,8 @@ process_stop_strings(const std::set<std::string>& stop_strings, Tokenizer& token
 
 SampledBlock Sampler::_start_block(const SequenceGroup::Ptr& sequence_group, size_t first_row) {
     const ov::genai::GenerationConfig& sampling_params = sequence_group->get_sampling_parameters();
-    OPENVINO_ASSERT(sampling_params.is_greedy_decoding(), "The DFlash draft supports greedy decoding only.");
+    OPENVINO_ASSERT(sampling_params.is_greedy_decoding() || sampling_params.is_multinomial(),
+                    "Block sampling supports greedy and multinomial decoding only.");
     std::vector<Sequence::Ptr> running_sequences = sequence_group->get_running_sequences();
     OPENVINO_ASSERT(running_sequences.size() == 1);
     Sequence::Ptr sequence = running_sequences.front();
@@ -1508,13 +1579,23 @@ int64_t Sampler::_sample_block_token(const Sequence::Ptr& sequence,
                                      const ov::genai::GenerationConfig& sampling_params,
                                      Logits& logits,
                                      RequestSamplerContext& context) {
-    LogitProcessor& logit_processor = context.logit_processor;
-    logit_processor.update_generated_len(sequence->get_generated_len());
-    logit_processor.apply(logits);
-    const Token token = _greedy_sample(logits, sampling_params.logprobs);
-    append_sampled_token(token, sequence, logit_processor);
-    pause_if_unconfident(token, sequence, logit_processor);
-    return token.m_index;
+    context.logit_processor.update_generated_ids(sequence->get_generated_ids(), sequence->get_generated_len());
+    context.logit_processor.apply(logits);
+    BlockToken block_token;
+    if (sampling_params.is_greedy_decoding()) {
+        const Token token = _greedy_sample(logits, sampling_params.logprobs);
+        block_token = {token.m_index, token.m_log_prob, nullptr};
+    } else {
+        const SamplingDistribution distribution(logits);
+        const Token token = distribution.sample(context.rng_engine);
+        block_token = {token.m_index,
+                       token.m_log_prob,
+                       m_collect_draft_proposals
+                           ? std::make_shared<const DraftProposal>(detail::make_draft_proposal(distribution))
+                           : nullptr};
+    }
+    _append_block_token(sequence, block_token, context);
+    return block_token.token;
 }
 
 void Sampler::_append_block_token(const Sequence::Ptr& sequence,
@@ -1523,6 +1604,9 @@ void Sampler::_append_block_token(const Sequence::Ptr& sequence,
     const Token sampled_token(token.log_prob, token.token);
     append_sampled_token(sampled_token, sequence, context.logit_processor);
     pause_if_unconfident(sampled_token, sequence, context.logit_processor);
+    if (m_collect_draft_proposals && token.proposal) {
+        sequence->set_draft_proposal(sequence->get_generated_len() - 1, token.proposal);
+    }
 }
 
 SequenceGroupSamplingInfo Sampler::_sample_block_from_sequence_group(const SequenceGroup::Ptr& sequence_group,
@@ -1579,7 +1663,7 @@ std::vector<SequenceGroupSamplingInfo> Sampler::_sample_blocks(const std::vector
         std::vector<std::future<size_t>> futures;
         for (size_t block = 0; block < blocks.size(); ++block) {
             futures.push_back(m_thread_pool.submit([&, block]() -> size_t {
-                if (auto tokens = m_block_row_source->draw(block, params(block))) {
+                if (auto tokens = m_block_row_source->draw(block, params(block), contexts[block]->rng_engine)) {
                     for (const auto& token : *tokens) {
                         _append_block_token(sequences[block], token, *contexts[block]);
                     }
@@ -1674,7 +1758,14 @@ SequenceGroupSamplingInfo Sampler::sample_from_sequence_group(SequenceGroup::Ptr
     LogitProcessor& logit_processor = ctx.logit_processor;
     const std::pair<size_t, std::set<std::string>>& stop_strings = ctx.stop_strings;
 
-    if (num_tokens_to_process > output_seq_len - 1) {
+    if (is_validation_mode_enabled) {
+        OPENVINO_ASSERT(num_tokens_to_process < output_seq_len,
+                        "The validation window of sequence group ", sequence_group->get_request_id(), " has ",
+                        num_tokens_to_process, " candidates but ", output_seq_len,
+                        " rows; the scheduler runs a validation window in one forward");
+    } else if (num_tokens_to_process > output_seq_len - 1) {
+        // A draft request can run the tokens it took over from the main model over several forwards; the rest stay
+        // pending.
         auto delta = num_tokens_to_process - (output_seq_len - 1);
         assisting_pipeline_info.updated_validation_len = std::max(assisting_pipeline_info.updated_validation_len, delta);
         num_tokens_to_process -= delta;
@@ -1727,10 +1818,15 @@ SequenceGroupSamplingInfo Sampler::sample_from_sequence_group(SequenceGroup::Ptr
             // Target-model validation pass: validate the candidate tree against target logits.
             std::vector<Sequence::Ptr> running_sequences = sequence_group->get_running_sequences();
             OPENVINO_ASSERT(running_sequences.size() == 1);
+            size_t num_accepted_candidates = 0;
             size_t valid_tokens = verify_draft_tree(running_sequences[0],
                                                     sequence_group_logits,
                                                     logit_processor,
-                                                    num_generated_tokens_to_validate);
+                                                    num_generated_tokens_to_validate,
+                                                    num_accepted_candidates);
+            sg_sampling_info.sampler_output.validated_windows.emplace(
+                request_id,
+                SamplerOutput::ValidatedWindow{num_generated_tokens_to_validate, num_accepted_candidates});
             assisting_pipeline_info.max_removed_tokens_per_request =
                 std::max(assisting_pipeline_info.max_removed_tokens_per_request,
                          num_generated_tokens_to_validate + 1 - valid_tokens);
@@ -1808,6 +1904,14 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
                     " entries, fewer than the ",
                     vocab_size,
                     " draft logits.");
+
+    // Checked before a request context is created: a failed request must not leave one for the next
+    // generate() to reuse, since stateful pipelines reuse the request id.
+    for (const auto& sequence_group : sequence_groups) {
+        if (sequence_group->is_scheduled()) {
+            utils::assert_logprob_token_ids_in_vocab(sequence_group->get_sampling_parameters(), vocab_size);
+        }
+    }
 
     SamplerOutput sampler_output;
     std::unordered_map<uint64_t, std::future<SequenceGroupSamplingInfo>> sg_sampling_future_map;
@@ -1900,7 +2004,8 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
             continue;
         SequenceGroupSamplingInfo sg_sampling_info;
         const auto request_id = sequence_group->get_request_id();
-        if (sg_sampling_future_map.find(request_id) != sg_sampling_future_map.end()) {
+        const bool is_sampled = sg_sampling_future_map.find(request_id) != sg_sampling_future_map.end();
+        if (is_sampled) {
             // If there is a future assigned to a sequence group we read it's result (blocking if results not available yet)
             sg_sampling_info = sg_sampling_future_map[request_id].get();
             sampler_output.num_generated_tokens += sg_sampling_info.sampler_output.num_generated_tokens;
@@ -1909,6 +2014,8 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
             sampler_output.acceptance_by_sequence.insert(
                 sg_sampling_info.sampler_output.acceptance_by_sequence.begin(),
                 sg_sampling_info.sampler_output.acceptance_by_sequence.end());
+            sampler_output.validated_windows.insert(sg_sampling_info.sampler_output.validated_windows.begin(),
+                                                    sg_sampling_info.sampler_output.validated_windows.end());
 
             // Merge sampler output from sequence group to the main one
             sampler_output.m_dropped_sequences.insert(
@@ -1935,7 +2042,9 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
         const bool defer_updates = defer_sequence_group_updates &&
                                    sampler_output.acceptance_by_sequence.count(
                                        sequence_group->get_sequences().front()->get_id()) > 0;
-        if (!defer_updates) {
+        if (is_validation_mode_enabled && !is_sampled) {
+            sequence_group->finish_iteration_before_validation_window();
+        } else if (!defer_updates) {
             sequence_group->finish_iteration();
         }
         // decrease sequence_group context in case of candidates generated by draft_model were not accepted by main_model
@@ -2001,7 +2110,7 @@ void Sampler::set_d2t_for_decoding(const std::shared_ptr<ov::op::v0::Constant>& 
 }
 
 int64_t Sampler::GroupBeamSearcher::Group::finish(Beam beam, const ov::genai::GenerationConfig& sampling_params) {
-    int64_t preeempted_sequence_id = -1;
+    int64_t preempted_sequence_id = -1;
     float generated_len = beam.get_generated_len() + (is_stop_token_id_hit(beam.m_token_id, sampling_params.stop_token_ids) ? 1 : 0); // HF counts EOS token in generation length
     beam.m_score /= std::pow(generated_len, sampling_params.length_penalty);
 
@@ -2012,11 +2121,11 @@ int64_t Sampler::GroupBeamSearcher::Group::finish(Beam beam, const ov::genai::Ge
     size_t group_size = sampling_params.num_beams / sampling_params.num_beam_groups;
     if (min_heap.size() > group_size) {
         std::pop_heap(min_heap.begin(), min_heap.end(), greater);
-        preeempted_sequence_id = min_heap.back().m_sequence->get_id();
+        preempted_sequence_id = min_heap.back().m_sequence->get_id();
         min_heap.pop_back();
     }
 
-    return preeempted_sequence_id;
+    return preempted_sequence_id;
 }
 
 void Sampler::GroupBeamSearcher::Group::is_done() {

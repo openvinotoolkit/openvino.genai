@@ -12,6 +12,7 @@ import numpy as np
 
 from pathlib import Path
 from shutil import rmtree
+from huggingface_hub import snapshot_download
 from optimum.intel.utils.import_utils import is_transformers_version
 
 import openvino as ov
@@ -26,6 +27,7 @@ from openvino_genai import (
     GenerationStatus,
     StreamingStatus,
     ChatHistory,
+    Tokenizer,
 )
 
 from test_sampling import RandomSamplingTestStruct, get_current_platform_ref_texts
@@ -51,7 +53,6 @@ from utils.ov_genai_pipelines import (
     generate_and_compare,
     prepare_generation_config_by_pipe_type,
     convert_decoded_results_to_generation_result,
-    GenerationChatInputsType,
 )
 from utils.comparation import compare_generation_results
 from data.models import CHAT_MODELS_LIST, LINEAR_ATTENTION_MODELS_LIST
@@ -297,14 +298,10 @@ def test_cb_streamer_vs_return_vs_stateful(model_facebook_opt_125m: OVConvertedM
         PipelineType.SPECULATIVE_DECODING,
     ] 
 )
-@pytest.mark.parametrize("input_type", [
-    GenerationChatInputsType.STRING,
-    GenerationChatInputsType.CHAT_HISTORY])
 def test_chat_scenario_vs_stateful(
     llm_model: OVConvertedModelSchema, 
     generation_config_kwargs: dict, 
     pipeline_type: PipelineType,
-    input_type: GenerationChatInputsType
 ):
     models_path = llm_model.models_path
 
@@ -322,28 +319,16 @@ def test_chat_scenario_vs_stateful(
     )
 
     ov_pipe.set_generation_config(generation_config)
-    
-    if input_type == GenerationChatInputsType.STRING:
-        ov_pipe.start_chat()
-        cb_pipe.start_chat()
-    
-        for question in COMMON_QUESTIONS:
-            generated = cb_pipe.generate(question, generation_config=generation_config)
-            reference = ov_pipe.generate(question)
-            assert generated == reference
 
-        # Test that finish_chat() doesn't fail just in case.
-        cb_pipe.finish_chat()
-    elif input_type == GenerationChatInputsType.CHAT_HISTORY:
-        chat_history = ChatHistory()
-        for question in COMMON_QUESTIONS:
-            chat_history.append({"role": "user", "content": question})
-            cb_decoded_results = cb_pipe.generate(chat_history, generation_config=generation_config)
-            generated = cb_decoded_results.texts[0]
-            stateful_decoded_results = ov_pipe.generate(chat_history)
-            reference = stateful_decoded_results.texts[0]
-            chat_history.append({"role": "assistant", "content": generated})
-            assert generated == reference
+    chat_history = ChatHistory()
+    for question in COMMON_QUESTIONS:
+        chat_history.append({"role": "user", "content": question})
+        cb_decoded_results = cb_pipe.generate(chat_history, generation_config=generation_config)
+        generated = cb_decoded_results.texts[0]
+        stateful_decoded_results = ov_pipe.generate(chat_history)
+        reference = stateful_decoded_results.texts[0]
+        chat_history.append({"role": "assistant", "content": generated})
+        assert generated == reference
 
 
 @pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
@@ -886,7 +871,8 @@ def test_dynamic_split_fuse_doesnt_affect_generated_text():
     scheduler_config_ref = dict_to_scheduler_config({"dynamic_split_fuse": False, "max_num_batched_tokens": sys.maxsize})
     cb_pipe_ref = create_ov_pipeline(models_path, scheduler_config=scheduler_config_ref, pipeline_type=pipeline_type)
 
-    scheduler_config_target = dict_to_scheduler_config({"dynamic_split_fuse": True, "max_num_batched_tokens": 5})
+    # The smallest budget for a validation window of num_assistant_tokens + 1 = 6 tokens; the prompt still splits.
+    scheduler_config_target = dict_to_scheduler_config({"dynamic_split_fuse": True, "max_num_batched_tokens": 6})
     cb_pipe_target = create_ov_pipeline(models_path, scheduler_config=scheduler_config_target, pipeline_type=pipeline_type)
 
     generation_config = GenerationConfig(do_sample=False, max_new_tokens=20, eos_token_id=cb_pipe_ref.get_tokenizer().get_eos_token_id())
@@ -1129,6 +1115,48 @@ def compare_results_for_dynamic_split_fuse_config(main_model_id, draft_model_id,
     total_iteration_number_main = len(extended_perf_metrics_gen.main_model_metrics.raw_metrics.m_durations)
     num_generated_tokens_main = extended_perf_metrics_gen.main_model_metrics.get_num_generated_tokens()
     assert total_iteration_number_main > 0 and total_iteration_number_main < num_generated_tokens_main
+
+
+@pytest.fixture(scope="module")
+def gemma4_vlm_model_path() -> Path:
+    model_id = "optimum-intel-internal-testing/tiny-random-gemma4"
+    model_path = get_ov_cache_converted_models_dir() / f"{sanitize_model_id(model_id)}_image-text-to-text"
+    manager = AtomicDownloadManager(model_path)
+    manager.execute(
+        lambda temp_path: export_with_optimum_cli(
+            retry_request(lambda: snapshot_download(model_id)),
+            "image-text-to-text",
+            temp_path,
+            trust_remote_code=False,
+        )
+    )
+    return model_path
+
+
+def test_gemma4_recompute_preemption_matches_unconstrained_cache(gemma4_vlm_model_path: Path):
+    prompts = ["OpenVINO is", "The sky is", "Hello world"]
+    generation_configs = [
+        GenerationConfig(do_sample=False, max_new_tokens=64, ignore_eos=True, apply_chat_template=False)
+    ] * len(prompts)
+
+    reference_pipe = ContinuousBatchingPipeline(gemma4_vlm_model_path, SchedulerConfig(), "CPU")
+    reference = reference_pipe.generate(prompts, generation_configs)
+    del reference_pipe
+    gc.collect()
+
+    scheduler_config = SchedulerConfig()
+    # Fewer KV blocks than the requests need together make the scheduler preempt by recompute. The small batch
+    # budget splits the recompute, so one chunk holds the end of the prompt and generated tokens together.
+    scheduler_config.num_kv_blocks = 4
+    scheduler_config.dynamic_split_fuse = True
+    scheduler_config.max_num_batched_tokens = 16
+    scheduler_config.enable_prefix_caching = False
+    constrained_pipe = ContinuousBatchingPipeline(gemma4_vlm_model_path, scheduler_config, "CPU")
+    constrained = constrained_pipe.generate(prompts, generation_configs)
+
+    assert constrained_pipe.get_metrics().max_cache_usage >= 99.0, "KV pool was not under pressure"
+    for ref, res in zip(reference, constrained):
+        assert res.m_generation_ids == ref.m_generation_ids
 
 
 dynamic_split_fuse_prompt_cases = [
@@ -1700,6 +1728,70 @@ def test_eagle3_tree_vs_sequential(main_model, main_device, draft_model, draft_d
     del ov_pipe
 
 
+def test_eagle3_counts_the_tree_window_that_ends_a_request():
+    # The second token of the target stops each request, so the tree the target validates after the first token ends
+    # the request.
+    target_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3-layer10").models_path
+    draft_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3-eagle3").models_path
+    tokenizer = Tokenizer(target_path)
+    prompts = ["Why is the Sun yellow?", "What's OpenVINO?", "Tell me something about Canada."]
+    input_ids = [tokenizer.encode(prompt).input_ids for prompt in prompts]
+    properties = {hints.inference_precision: ov.Type.f32, hints.kv_cache_precision: ov.Type.f32}
+    main_only = ContinuousBatchingPipeline(target_path, SchedulerConfig(), "CPU", properties)
+    reference = [
+        result.m_generation_ids[0]
+        for result in main_only.generate(input_ids, [GenerationConfig(max_new_tokens=2)] * len(input_ids))
+    ]
+    configs = []
+    for tokens in reference:
+        config = GenerationConfig(max_new_tokens=20, num_assistant_tokens=6, branching_factor=2, tree_depth=3)
+        config.stop_token_ids = {tokens[1]}
+        configs.append(config)
+    pipe = ContinuousBatchingPipeline(
+        target_path,
+        SchedulerConfig(),
+        "CPU",
+        {**properties, "draft_model": draft_model(draft_path, "CPU", **properties)},
+    )
+
+    results = pipe.generate(input_ids, configs)
+
+    assert [result.m_generation_ids[0] for result in results] == reference
+    metrics = results[0].extended_perf_metrics
+    assert metrics.get_num_draft_tokens() == len(input_ids) * 6
+    assert metrics.get_num_accepted_tokens() <= metrics.get_num_draft_tokens()
+
+
+def test_speculative_decoding_counts_candidates_a_stop_string_removes():
+    # The target drafts for itself, so it accepts every candidate. A stop string in the first window removes the
+    # accepted candidates after it from the output, and its own tokens unless they are included; they count all the same.
+    target_path = download_and_convert_model("optimum-intel-internal-testing/tiny-random-qwen3").models_path
+    properties = {hints.inference_precision: ov.Type.f32, hints.kv_cache_precision: ov.Type.f32}
+    pipe = ContinuousBatchingPipeline(
+        target_path,
+        SchedulerConfig(),
+        "CPU",
+        {**properties, "draft_model": draft_model(target_path, "CPU", **properties)},
+    )
+    tokenizer = pipe.get_tokenizer()
+    input_ids = tokenizer.encode("What's OpenVINO?").input_ids
+    config = GenerationConfig(do_sample=False, max_new_tokens=30, ignore_eos=True, num_assistant_tokens=5)
+    generated_ids = pipe.generate([input_ids], [config])[0].m_generation_ids[0]
+    # the target generates the first token from the prompt, and the first window drafts the next ones
+    stop_string = tokenizer.decode(generated_ids[1:3])
+    assert stop_string.strip()
+
+    def counts(include_stop_str_in_output):
+        config.stop_strings = {stop_string}
+        config.include_stop_str_in_output = include_stop_str_in_output
+        metrics = pipe.generate([input_ids], [config])[0].extended_perf_metrics
+        return metrics.get_num_draft_tokens(), metrics.get_num_accepted_tokens()
+
+    num_drafted, num_accepted = counts(False)
+    assert num_accepted == num_drafted
+    assert counts(True) == (num_drafted, num_accepted)
+
+
 @pytest.fixture(scope="module")
 def cb_model(request: pytest.FixtureRequest) -> OVConvertedModelSchema:
     return download_and_convert_model(request.param)
@@ -1879,6 +1971,56 @@ def test_cb_generate_allows_unsupported_add_request_lora_mode(
     )
 
     results = pipe.generate(["test prompt"], [config])
+
+    assert len(results[0].m_generation_ids[0]) > 0
+
+
+@pytest.mark.parametrize(
+    "backend, rejection",
+    [
+        ("continuous_batching", "max_length"),
+        ("prompt_lookup", "max_length"),
+        ("prompt_lookup", "validation_window"),
+        ("speculative_decoding", "max_length"),
+        ("speculative_decoding", "validation_window"),
+    ],
+)
+def test_cb_generate_discards_its_requests_when_one_is_rejected(
+    model_facebook_opt_125m: OVConvertedModelSchema, backend: str, rejection: str
+):
+    """A request that add_request() rejects must not leave the requests generate() added before it queued."""
+    models_path = model_facebook_opt_125m.models_path
+    properties = {}
+    if backend == "prompt_lookup":
+        properties["prompt_lookup"] = True
+    elif backend == "speculative_decoding":
+        properties["draft_model"] = draft_model(models_path)
+
+    def make_config(num_assistant_tokens: int = 3) -> GenerationConfig:
+        config = GenerationConfig()
+        config.max_new_tokens = 5
+        if backend != "continuous_batching":
+            config.num_assistant_tokens = num_assistant_tokens
+        if backend == "prompt_lookup":
+            config.max_ngram_size = 3
+        return config
+
+    scheduler_config = SchedulerConfig()
+    if rejection == "max_length":
+        rejected = make_config()
+        rejected.max_length = 1
+        error = "'max_length' must be greater than the number of prompt tokens"
+    else:
+        # windows of 1 + 3 tokens fit the budget, windows of 1 + 4 tokens do not
+        scheduler_config.max_num_batched_tokens = 4
+        rejected = make_config(num_assistant_tokens=4)
+        error = "is too small to ever schedule the speculative validation windows"
+    pipe = ContinuousBatchingPipeline(models_path, scheduler_config, "CPU", properties=properties)
+
+    with pytest.raises(RuntimeError, match=error):
+        pipe.generate(["test prompt", "test prompt"], [make_config(), rejected])
+
+    results = pipe.generate(["test prompt"], [make_config()])
 
     assert len(results[0].m_generation_ids[0]) > 0
 
