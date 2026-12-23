@@ -18,8 +18,7 @@ import openvino_genai
 
 from .registry import register_evaluator
 from .text2video_evaluator import Text2VideoEvaluator
-from .utils import parquet_generate_tables
-from .inpaint_evaluator import patched_parquet
+from .utils import parquet_generate_tables, patched_parquet
 
 
 def prepare_default_data(num_samples=None):
@@ -53,6 +52,8 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
         is_genai=False,
         empty_adapters=False,
         image_dir=None,
+        decode_timestep=Text2VideoEvaluator.DEF_DECODE_TIMESTEP,
+        decode_noise_scale=Text2VideoEvaluator.DEF_DECODE_NOISE_SCALE,
     ) -> None:
         # Read by _generate_data(), which the base constructor calls.
         self.image_dir = image_dir
@@ -69,13 +70,15 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
             seed=seed,
             is_genai=is_genai,
             empty_adapters=empty_adapters,
+            decode_timestep=decode_timestep,
+            decode_noise_scale=decode_noise_scale,
         )
 
     def collect_default_data(self):
         from importlib.resources import files
 
         data_path = files("whowhatbench.prompts").joinpath("image_to_video_prompts.json")
-        with open(data_path) as input_file:
+        with open(data_path, encoding="utf-8") as input_file:
             prompts = json.load(input_file)
 
         num = self.num_samples if self.num_samples is not None else len(prompts)
@@ -140,10 +143,16 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
             frame_rate=self.DEF_FRAME_RATE,
             guidance_scale=self.DEF_GUIDANCE_SCALE,
             guidance_rescale=self.DEF_GUIDANCE_RESCALE,
+            decode_timestep=None,
+            decode_noise_scale=None,
             generator=None,
             empty_adapters=False,
         ):
             kwargs = {"negative_prompt": negative_prompt} if guidance_scale > 1 else {}
+            if decode_timestep is not None:
+                kwargs["decode_timestep"] = decode_timestep
+            if decode_noise_scale is not None:
+                kwargs["decode_noise_scale"] = decode_noise_scale
             with torch.no_grad():
                 output = model(
                     image=image,
@@ -182,6 +191,8 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
 
         res_keys = ["prompt", "negative_prompt", "width", "height", "guidance_scale"]
         res_data = {key: data[key].tolist() for key in res_keys if key in data.columns}
+        decode_timesteps = []
+        decode_noise_scales = []
         videos = []
 
         rng = torch.Generator(device="cpu")
@@ -192,6 +203,13 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
         for i, (_, row) in tqdm(enumerate(data.iterrows()), total=len(data), desc="Evaluate pipeline"):
             set_seed(self.seed)
             rng = rng.manual_seed(self.seed)
+            decode_timestep = self._get_optional_data_value(row, "decode_timestep", self.decode_timestep)
+            decode_noise_scale = self._get_optional_data_value(row, "decode_noise_scale", self.decode_noise_scale)
+            decode_kwargs = {}
+            if decode_timestep is not None:
+                decode_kwargs["decode_timestep"] = decode_timestep
+            if decode_noise_scale is not None:
+                decode_kwargs["decode_noise_scale"] = decode_noise_scale
             frames = generation_fn(
                 model,
                 prompt=row["prompt"],
@@ -206,11 +224,18 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
                 guidance_rescale=row.get("guidance_rescale", self.DEF_GUIDANCE_RESCALE),
                 generator=openvino_genai.TorchGenerator(self.seed) if self.is_genai else rng,
                 empty_adapters=self.empty_adapters,
+                **decode_kwargs,
             )
+            decode_timesteps.append(decode_timestep)
+            decode_noise_scales.append(decode_noise_scale)
             video_path = os.path.join(videos_dir, f"video_{i}.mp4")
             export_to_video(frames, video_path, self.frame_rate)
             videos.append(video_path)
 
+        if any(value is not None for value in decode_timesteps):
+            res_data["decode_timestep"] = decode_timesteps
+        if any(value is not None for value in decode_noise_scales):
+            res_data["decode_noise_scale"] = decode_noise_scales
         res_data["videos"] = videos
         df = pd.DataFrame(res_data)
 

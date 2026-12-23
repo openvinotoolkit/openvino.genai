@@ -10,6 +10,7 @@
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/genai/extensions.hpp"
 
 namespace ov::genai {
 
@@ -18,6 +19,8 @@ extern const std::string LEGACY_GGUF_READER;
 extern const std::string LLAMA_CPP_GGUF_READER;
 
 namespace gguf_utils {
+
+inline constexpr char LOGITS_VOCAB_EXTENSION[] = "genai_logits_vocab_extension";
 
 struct GGUFProperties {
     ov::AnyMap rest;
@@ -39,7 +42,8 @@ struct GGUFProperties {
 
 GGUFProperties extract_gguf_properties(const ov::AnyMap& properties);
 std::shared_ptr<ov::Model> read_gguf_model(const std::filesystem::path& model_path,
-                                         const GGUFProperties& properties);
+                                         const GGUFProperties& properties,
+                                         const ov::genai::ExtensionList& frontend_extensions);
 bool has_gguf_recurrent_states(const ov::Model& model);
 
 }  // namespace gguf_utils
