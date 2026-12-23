@@ -8,7 +8,9 @@
 
 #include "utils.hpp"
 #include "lora/helper.hpp"
+#include "openvino/op/interpolate.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/convert.hpp"
@@ -45,6 +47,35 @@ std::shared_ptr<ov::Node> create_f32_nchw_input(std::shared_ptr<ov::Node> input)
 }
 
 /**
+ * Creates a bicubic resize operation using OpenVINO nodes
+ * @param input The input tensor node to resize
+ * @param target_size Node containing the target width and height [height, width]
+ * @return Node representing the resized tensor
+ */
+std::shared_ptr<ov::Node> create_bicubic_resize(std::shared_ptr<ov::Node> input,
+                                                const std::shared_ptr<ov::Node>& target_size) {
+    // Create axes for height and width dimensions (assuming NCHW layout)
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {2, 3});
+
+    // Configure interpolation attributes for bicubic resize
+    ov::op::v11::Interpolate::InterpolateAttrs attrs;
+    // Antialiased like the Hugging Face resize. CUBIC isn't, so shrunk images lose small text.
+    attrs.mode = ov::op::v11::Interpolate::InterpolateMode::BICUBIC_PILLOW;
+    attrs.shape_calculation_mode = ov::op::v11::Interpolate::ShapeCalcMode::SIZES;
+    attrs.coordinate_transformation_mode = ov::op::v11::Interpolate::CoordinateTransformMode::HALF_PIXEL;
+    attrs.cube_coeff = -0.5f;  // Pillow's bicubic coefficient
+    attrs.nearest_mode = ov::op::v11::Interpolate::NearestMode::ROUND_PREFER_FLOOR;
+    attrs.pads_begin = {0, 0};
+    attrs.pads_end = {0, 0};
+    attrs.antialias = true;
+
+    // Create interpolate operation
+    auto interpolate = std::make_shared<ov::op::v11::Interpolate>(input, target_size, axes, attrs);
+
+    return interpolate;
+}
+
+/**
  * Creates a normalization operation using OpenVINO nodes
  * @param input The input tensor node to normalize (uint8 format)
  * @param mean Node containing the mean values for each channel
@@ -54,8 +85,11 @@ std::shared_ptr<ov::Node> create_f32_nchw_input(std::shared_ptr<ov::Node> input)
 std::shared_ptr<ov::Node> create_normalization(std::shared_ptr<ov::Node> input,
                                                const std::shared_ptr<ov::Node>& mean,
                                                const std::shared_ptr<ov::Node>& std) {
+    // round and clamp to 0 ~ 255, as Hugging Face resizes to u8
+    auto image_round = std::make_shared<ov::op::v5::Round>(input, ov::op::v5::Round::RoundMode::HALF_AWAY_FROM_ZERO);
+    auto image_clamp = std::make_shared<ov::op::v0::Clamp>(image_round, 0, 255);
     // Subtract mean
-    auto mean_subtracted = std::make_shared<ov::op::v1::Subtract>(input, mean);
+    auto mean_subtracted = std::make_shared<ov::op::v1::Subtract>(image_clamp, mean);
 
     // Divide by std
     auto normalized = std::make_shared<ov::op::v1::Multiply>(mean_subtracted, std);
@@ -92,15 +126,17 @@ std::shared_ptr<ov::Node> create_flatten_patches(std::shared_ptr<ov::Node> input
 
 std::pair<std::shared_ptr<ov::Model>, std::shared_ptr<ov::op::v0::Result>> patch_preprocess_branch_image(
     const std::shared_ptr<ov::op::v0::Parameter>& raw_image_1,
+    const std::shared_ptr<ov::op::v0::Parameter>& resize_shape,
     const std::shared_ptr<ov::op::v0::Constant>& image_mean,
     const std::shared_ptr<ov::op::v0::Constant>& image_scale,
     const std::shared_ptr<ov::op::v0::Parameter>& tile_shape) {
     auto img_f32_nchw = create_f32_nchw_input(raw_image_1);
-    auto img_normalized = create_normalization(img_f32_nchw, image_mean, image_scale);
+    auto img_resized = create_bicubic_resize(img_f32_nchw, resize_shape);
+    auto img_normalized = create_normalization(img_resized, image_mean, image_scale);
     auto temporal_images = std::make_shared<ov::op::v0::Tile>(img_normalized, tile_shape);
     auto results = std::make_shared<ov::op::v0::Result>(temporal_images);
     return {
-        std::make_shared<ov::Model>(results, ov::ParameterVector{raw_image_1, tile_shape}, "then_body"),
+        std::make_shared<ov::Model>(results, ov::ParameterVector{raw_image_1, resize_shape, tile_shape}, "then_body"),
         results};
 }
 
@@ -108,13 +144,16 @@ std::pair<std::shared_ptr<ov::Model>, std::shared_ptr<ov::op::v0::Result>> patch
     const std::shared_ptr<ov::op::v0::Parameter>& cond_img_vid,
     const std::shared_ptr<ov::op::v0::Parameter>& raw_frame_1,
     const std::shared_ptr<ov::op::v0::Parameter>& raw_frame_2,
+    const std::shared_ptr<ov::op::v0::Parameter>& resize_shape,
     const std::shared_ptr<ov::op::v0::Constant>& image_mean,
     const std::shared_ptr<ov::op::v0::Constant>& image_scale) {
     auto img_f32_nchw_1 = create_f32_nchw_input(raw_frame_1);
-    auto img_normalized_1 = create_normalization(img_f32_nchw_1, image_mean, image_scale);
+    auto img_resized_1 = create_bicubic_resize(img_f32_nchw_1, resize_shape);
+    auto img_normalized_1 = create_normalization(img_resized_1, image_mean, image_scale);
 
     auto img_f32_nchw_2 = create_f32_nchw_input(raw_frame_2);
-    auto img_normalized_2 = create_normalization(img_f32_nchw_2, image_mean, image_scale);
+    auto img_resized_2 = create_bicubic_resize(img_f32_nchw_2, resize_shape);
+    auto img_normalized_2 = create_normalization(img_resized_2, image_mean, image_scale);
 
     int64_t concat_axis = 0;
     ov::OutputVector inputs_to_concat = {img_normalized_1->output(0), img_normalized_2->output(0)};
@@ -125,7 +164,7 @@ std::pair<std::shared_ptr<ov::Model>, std::shared_ptr<ov::op::v0::Result>> patch
     // If node's limitation: condition node must be output.
     auto result_ignore = std::make_shared<ov::op::v0::Result>(cond_img_vid);
     return {std::make_shared<ov::Model>(ov::ResultVector{result_temperal_images, result_ignore},
-                                        ov::ParameterVector{cond_img_vid, raw_frame_1, raw_frame_2},
+                                        ov::ParameterVector{cond_img_vid, raw_frame_1, raw_frame_2, resize_shape},
                                         "else_body"),
             result_temperal_images};
 }
@@ -137,6 +176,7 @@ std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov:
     auto raw_images_1 = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::PartialShape{-1, -1, -1, -1});
     auto raw_images_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::PartialShape{-1, -1, -1, -1});
 
+    auto resize_shape = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{2});
     auto tile_shape = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{4});
     auto reshape_shape8d = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{8});
     auto reshape_shape4d = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{4});
@@ -148,6 +188,9 @@ std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov:
     raw_images_1->output(0).get_tensor().set_names({"raw_images_1"});
     raw_images_2->set_friendly_name("raw_images_2");
     raw_images_2->output(0).get_tensor().set_names({"raw_images_2"});
+
+    resize_shape->set_friendly_name("resize_shape");
+    resize_shape->output(0).get_tensor().set_names({"resize_shape"});
 
     tile_shape->set_friendly_name("tile_shape");
     tile_shape->output(0).get_tensor().set_names({"tile_shape"});
@@ -163,8 +206,10 @@ std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov:
 
     // If
     auto then_raw_image_1 = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::PartialShape{-1, -1, -1, -1});
+    auto then_resize_target_shape = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{2});
     auto then_tile_shape = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{4});
     auto model_then = patch_preprocess_branch_image(then_raw_image_1,
+                                                    then_resize_target_shape,
                                                     image_mean,
                                                     image_scale,
                                                     then_tile_shape);
@@ -172,9 +217,11 @@ std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov:
     auto else_video = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
     auto else_raw_frame_1 = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::PartialShape{-1, -1, -1, -1});
     auto else_raw_frame_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::PartialShape{-1, -1, -1, -1});
+    auto else_resize_target_shape = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{2});
     auto model_else = patch_preprocess_branch_video(else_video,
                                                     else_raw_frame_1,
                                                     else_raw_frame_2,
+                                                    else_resize_target_shape,
                                                     image_mean,
                                                     image_scale);
 
@@ -185,8 +232,10 @@ std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov:
     
     if_op->set_input(raw_images_1->output(0), nullptr, else_raw_frame_1);
     if_op->set_input(raw_images_2->output(0), nullptr, else_raw_frame_2);
+    if_op->set_input(resize_shape->output(0), nullptr, else_resize_target_shape);
 
     if_op->set_input(raw_images_1->output(0), then_raw_image_1, nullptr);
+    if_op->set_input(resize_shape->output(0), then_resize_target_shape, nullptr);
     if_op->set_input(tile_shape->output(0), then_tile_shape, nullptr);
 
     auto temporal_images = if_op->set_output(model_then.second, model_else.second);
@@ -214,6 +263,7 @@ std::shared_ptr<ov::Model> patch_preprocess_into_model(const std::shared_ptr<ov:
                                        ov::ParameterVector{cond_img_vid,
                                                            raw_images_1,
                                                            raw_images_2,
+                                                           resize_shape,
                                                            tile_shape,
                                                            reshape_shape8d,
                                                            reshape_shape4d,
@@ -728,6 +778,9 @@ void VisionEncoderQwen2VL::encode_with_imagepreprocess_ov(const std::vector<ov::
                                                           ImageSize& out_rsz_size,
                                                           size_t frame_num,
                                                           size_t frame_id) {
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
+    ov::InferRequest& encoder = infer_request_guard.get();
+
     OPENVINO_ASSERT(images.size() == 1 || images.size() == 2);
     if (images.size() == 2) {
         OPENVINO_ASSERT(images[0].get_shape() == images[1].get_shape(), "Video frames should have same layout.");
@@ -754,26 +807,20 @@ void VisionEncoderQwen2VL::encode_with_imagepreprocess_ov(const std::vector<ov::
     const float IMAGE_BRANCH_CONDITION = 1.f;
     std::vector<float> cond_img_vid_data{images.size() == 2u ? VIDEO_BRANCH_CONDITION : IMAGE_BRANCH_CONDITION};
     ov::Tensor cond_img_vid(ov::element::f32, ov::Shape{1}, cond_img_vid_data.data());
+    // const_cast is safe as ov::Tensor only views the data and doesn't modify it.
+    ov::Tensor input_image_1(
+        ov::element::u8, 
+        image_shape, 
+        const_cast<uint8_t*>(images[0].data<uint8_t>())
+    );
+    ov::Tensor input_image_2(
+        ov::element::u8,
+        image_shape,
+        const_cast<uint8_t*>(images.size() == 2 ? images[1].data<uint8_t>() : images[0].data<uint8_t>())
+    );
 
-    // Resized outside of the graph to match Pillow, as Hugging Face does, on every device. The antialiased bicubic mode
-    // of Interpolate, BICUBIC_PILLOW, generates x86 code proportional to the image size: over 1 GB for a 1080p image.
-    // The buffers must outlive infer(): the inputs of resized images point into them.
-    std::array<clip_image_u8, 2> resized_images;
-    const auto resize_if_needed = [&target_image_size](const ov::Tensor& image, clip_image_u8& resized) {
-        if (image.get_shape().at(1) == target_image_size.height && image.get_shape().at(2) == target_image_size.width) {
-            return image;
-        }
-        bicubic_resize(image,
-                       resized,
-                       static_cast<int>(target_image_size.width),
-                       static_cast<int>(target_image_size.height));
-        return ov::Tensor(ov::element::u8,
-                          {1, target_image_size.height, target_image_size.width, 3},
-                          resized.buf.data());
-    };
-    const ov::Tensor input_image_1 = resize_if_needed(images[0], resized_images[0]);
-    const ov::Tensor input_image_2 =
-        images.size() == 2 ? resize_if_needed(images[1], resized_images[1]) : input_image_1;
+    uint64_t a_target_shape[2] = {target_image_size.height, target_image_size.width};
+    ov::Tensor target_shape(ov::element::i64, ov::Shape{2}, a_target_shape);
 
     auto patches_shape = images[0].get_shape();
     size_t temporal_patch_size = std::max(static_cast<size_t>(patches_shape.at(0)), static_cast<size_t>(config.temporal_patch_size));
@@ -804,11 +851,10 @@ void VisionEncoderQwen2VL::encode_with_imagepreprocess_ov(const std::vector<ov::
     ov::Tensor reshape_shape4d(ov::element::i64, ov::Shape{4}, a_temp_shape4d);
     ov::Tensor reshape_shape2d(ov::element::i64, ov::Shape{2}, last_output_shape);
 
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
-    ov::InferRequest& encoder = infer_request_guard.get();
     encoder.set_tensor("cond_img_vid", cond_img_vid);
     encoder.set_tensor("raw_images_1", input_image_1);
     encoder.set_tensor("raw_images_2", input_image_2);
+    encoder.set_tensor("resize_shape", target_shape);
     encoder.set_tensor("tile_shape", tile_shape);
     encoder.set_tensor("reshape_shape8d", reshape_shape8d);
     encoder.set_tensor("reshape_shape4d", reshape_shape4d);

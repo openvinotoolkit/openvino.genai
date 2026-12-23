@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Hugging Face resizes Qwen-VL images with antialiased bicubic, which bicubic_resize() implements like Pillow. The
-// default preprocessing path (VISION_PREPROCESS isn't CPP) has to give the same pixels. A stand-in vision model returns
-// its input, so the encoder output is the preprocessed pixels.
+// default preprocessing path (VISION_PREPROCESS isn't CPP) resizes inside the graph and has to give the same pixels up
+// to rounding. A stand-in vision model returns its input, so the encoder output is the preprocessed pixels.
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -26,11 +27,20 @@ constexpr size_t PATCH_SIZE = 2;
 constexpr size_t MERGE_SIZE = 2;
 constexpr size_t TEMPORAL_PATCH_SIZE = 2;
 
+// Covers the f32 normalization. Without a resize nothing else can differ.
+constexpr float NORMALIZATION_TOLERANCE = 0.001f;
+// bicubic_resize() also rounds to u8 between the horizontal and the vertical pass, the graph only at the end. That
+// rounding is off by at most 0.5 and the vertical filter scales it by at most 1.3 (the sum of its absolute weights). A
+// difference of 0.65 before the final rounding is at most one level after it.
+constexpr float RESIZE_TOLERANCE = 1.0f + NORMALIZATION_TOLERANCE;
+
+// The values stay within [64, 191], so the bicubic overshoot never leaves the u8 range. bicubic_resize() would clamp it
+// after each pass, the graph only once.
 ov::Tensor make_frame(size_t height, size_t width, size_t seed) {
     ov::Tensor frame(ov::element::u8, {1, height, width, 3});
     uint8_t* data = frame.data<uint8_t>();
     for (size_t i = 0; i < frame.get_size(); ++i) {
-        data[i] = static_cast<uint8_t>(i * 37 + seed * 101);
+        data[i] = static_cast<uint8_t>(64 + (i * 37 + seed * 101) % 128);
     }
     return frame;
 }
@@ -58,11 +68,12 @@ ov::Tensor make_expected_patches(const std::vector<ov::Tensor>& frames, size_t h
                                                          MERGE_SIZE));
 }
 
-void expect_same_pixels(const ov::Tensor& actual, const ov::Tensor& expected) {
+void expect_near_pixels(const ov::Tensor& actual, const ov::Tensor& expected, float tolerance) {
     ASSERT_EQ(actual.get_size(), expected.get_size());
     for (size_t i = 0; i < expected.get_size(); ++i) {
-        // The tolerance only covers the f32 normalization.
-        ASSERT_NEAR(actual.data<const float>()[i], expected.data<const float>()[i], 0.001f) << "flat index " << i;
+        const float value = actual.data<const float>()[i];
+        ASSERT_NEAR(value, expected.data<const float>()[i], tolerance) << "flat index " << i;
+        ASSERT_NEAR(value, std::round(value), NORMALIZATION_TOLERANCE) << "not rounded, flat index " << i;
     }
 }
 
@@ -106,14 +117,19 @@ TEST(Qwen2VLVisionPreprocess, DefaultPathMatchesBicubicResize) {
     };
     for (const ResizeCase& resize_case : cases) {
         SCOPED_TRACE(std::to_string(resize_case.height) + "x" + std::to_string(resize_case.width));
+        const bool is_resized =
+            resize_case.height != resize_case.target_height || resize_case.width != resize_case.target_width;
+        const float tolerance = is_resized ? RESIZE_TOLERANCE : NORMALIZATION_TOLERANCE;
         const ov::Tensor frame_1 = make_frame(resize_case.height, resize_case.width, 1);
         const ov::Tensor frame_2 = make_frame(resize_case.height, resize_case.width, 2);
 
-        expect_same_pixels(
+        expect_near_pixels(
             encoder.encode(frame_1, {}).resized_source,
-            make_expected_patches({frame_1, frame_1}, resize_case.target_height, resize_case.target_width));
-        expect_same_pixels(
+            make_expected_patches({frame_1, frame_1}, resize_case.target_height, resize_case.target_width),
+            tolerance);
+        expect_near_pixels(
             encoder.encode_frames({frame_1, frame_2}).video_features,
-            make_expected_patches({frame_1, frame_2}, resize_case.target_height, resize_case.target_width));
+            make_expected_patches({frame_1, frame_2}, resize_case.target_height, resize_case.target_width),
+            tolerance);
     }
 }
