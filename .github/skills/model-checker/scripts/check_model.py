@@ -326,9 +326,7 @@ def _validate_wwb_ground_truth_file(gt_data_path: Path) -> None:
 
 
 class HFWWBGroundTruthTool(ToolWrapper):
-    def __init__(
-        self, model_id: str, task: str, work_dir: Path, num_samples: int, device: str, name_suffix: str = ""
-    ):
+    def __init__(self, model_id: str, task: str, work_dir: Path, num_samples: int, device: str, name_suffix: str = ""):
         cmd = [
             "wwb",
             "--base-model",
