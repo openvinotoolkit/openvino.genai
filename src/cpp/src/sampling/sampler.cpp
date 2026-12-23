@@ -379,7 +379,10 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
             if (full_text.size() > 1 && full_text.size() >= m_parameters.no_repeat_ngram_size) {
                 auto tail_start = full_text.end() - ptrdiff_t(m_parameters.no_repeat_ngram_size) + 1;
                 for (int64_t banned_token : kmp_search(full_text, {tail_start, full_text.end()})) {
-                    tokens[banned_token].m_log_prob = -std::numeric_limits<float>::infinity();
+                    // a negative id is a placeholder of an image embedding, not a token to ban
+                    if (banned_token >= 0) {
+                        tokens[banned_token].m_log_prob = -std::numeric_limits<float>::infinity();
+                    }
                 }
             }
 

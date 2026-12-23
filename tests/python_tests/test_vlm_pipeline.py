@@ -3579,15 +3579,17 @@ def test_vlm_continuous_batching_generate_vs_add_request_for_videochat(
         )
 
 
-@pytest.mark.parametrize("repetition_penalty", [1.0, 1.1])
+@pytest.mark.parametrize(
+    "properties",
+    [{}, {"repetition_penalty": 1.1}, {"no_repeat_ngram_size": 2}],
+    ids=["default", "repetition_penalty", "no_repeat_ngram_size"],
+)
 def test_vlm_continuous_batching_echo_for_videochat(
     ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
     synthetic_video_32x32_tensor: openvino.Tensor,
-    repetition_penalty: float,
+    properties: dict,
 ):
-    config = GenerationConfig(
-        max_new_tokens=2, echo=True, logprobs=1, top_logprobs=1, repetition_penalty=repetition_penalty
-    )
+    config = GenerationConfig(max_new_tokens=2, echo=True, logprobs=1, top_logprobs=1, **properties)
     handle = ov_continuous_batching_pipe_videochat.add_request(
         0, "describe this video", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
     )
@@ -3605,16 +3607,28 @@ def test_vlm_continuous_batching_echo_for_videochat(
             assert log_prob <= top.logprobs[0] <= 0.0
 
 
+# The tokens tiny-random-qwen2vl generates for each prompt depend on the prompt tokens.
+PROMPT_DEPENDENT_GENERATION = [
+    # A repetition penalty below 1 favours the prompt tokens.
+    pytest.param(PROMPTS[0], {"repetition_penalty": 0.5}, id="repetition_penalty"),
+    # The model starts its answer about the cat image with "∈" unless the 1-gram ban finds it in the prompt.
+    pytest.param("∈", {"no_repeat_ngram_size": 1}, id="no_repeat_ngram_size"),
+]
+
+
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
 def test_vlm_continuous_batching_echo_keeps_generated_tokens(
-    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline, cat_tensor: openvino.Tensor
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
 ):
     max_new_tokens = 8
     generated = []
     for echo in [False, True]:
-        # A repetition penalty below 1 favours the prompt tokens, so the output depends on them.
-        config = GenerationConfig(max_new_tokens=max_new_tokens, echo=echo, repetition_penalty=0.5)
+        config = GenerationConfig(max_new_tokens=max_new_tokens, echo=echo, **properties)
         handle = ov_continuous_batching_pipe_qwen2vl.add_request(
-            0, PROMPTS[0], images=[cat_tensor], generation_config=config
+            0, prompt, images=[cat_tensor], generation_config=config
         )
         while handle.get_status() != GenerationStatus.FINISHED:
             ov_continuous_batching_pipe_qwen2vl.step()
@@ -3622,14 +3636,17 @@ def test_vlm_continuous_batching_echo_keeps_generated_tokens(
     assert generated[0] == generated[1]
 
 
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
 def test_vlm_continuous_batching_echo_with_chat_history(
-    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline, cat_tensor: openvino.Tensor
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
 ):
-    history = ChatHistory([{"role": "user", "content": PROMPTS[0]}])
+    history = ChatHistory([{"role": "user", "content": prompt}])
     texts = []
     for echo in [False, True]:
-        # A repetition penalty below 1 favours the prompt tokens, so the output depends on them.
-        config = GenerationConfig(max_new_tokens=8, echo=echo, repetition_penalty=0.5)
+        config = GenerationConfig(max_new_tokens=8, echo=echo, **properties)
         results = ov_continuous_batching_pipe_qwen2vl.generate(
             [history], images=[[cat_tensor]], generation_config=[config]
         )

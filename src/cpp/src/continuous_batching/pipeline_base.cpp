@@ -5,6 +5,7 @@
 #include "generation_stream.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "visual_language/chat_history_state.hpp"
@@ -36,9 +37,11 @@ ov::genai::GenerationStatus status_from_vlm_finish_reasons(
     return ov::genai::GenerationStatus::RUNNING;
 }
 
-// _fill_prompt_log_probs() reads the prompt token ids for echo, LogitProcessor for the repetition penalty.
+// _fill_prompt_log_probs() reads the prompt token ids for echo, the sampler for the repetition penalty and n-gram ban.
 bool reads_prompt_ids(const ov::genai::GenerationConfig& config) {
-    return config.echo || config.repetition_penalty != 1.0f;
+    const bool bans_ngrams =
+        config.no_repeat_ngram_size > 0 && config.no_repeat_ngram_size != std::numeric_limits<size_t>::max();
+    return config.echo || config.repetition_penalty != 1.0f || bans_ngrams;
 }
 
 }  // namespace
