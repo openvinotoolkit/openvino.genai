@@ -5760,11 +5760,10 @@ class StructuredOutputConfig:
         
             JSONSchema structural tag constrains output to a JSON document that
             must conform to the provided JSON Schema string.
-
+        
             max_whitespace_count: maximum number of consecutive whitespace characters allowed
                                   between JSON tokens. None means unlimited.
         """
-        max_whitespace_count: int | None
         value: str
         def __add__(self, arg0: typing.Any) -> StructuredOutputConfig.Concat:
             ...
@@ -5774,18 +5773,23 @@ class StructuredOutputConfig:
             ...
         def __repr__(self) -> str:
             ...
+        @property
+        def max_whitespace_count(self) -> int | None:
+            ...
+        @max_whitespace_count.setter
+        def max_whitespace_count(self, arg0: typing.SupportsInt | None) -> None:
+            ...
     class QwenXMLParametersFormat:
         """
         
             QwenXMLParametersFormat instructs the generator to output an XML
             parameters block derived from the provided JSON schema. This is a
             specialized helper for Qwen-style XML parameter formatting.
-
+        
             max_whitespace_count: maximum whitespace at grammar-generated whitespace positions.
                                   Does not constrain string values. None means unlimited.
         """
         json_schema: str
-        max_whitespace_count: int | None
         def __add__(self, arg0: typing.Any) -> StructuredOutputConfig.Concat:
             ...
         def __init__(self, json_schema: str, max_whitespace_count: typing.SupportsInt | None = None) -> None:
@@ -5793,6 +5797,12 @@ class StructuredOutputConfig:
         def __or__(self, arg0: typing.Any) -> StructuredOutputConfig.Union:
             ...
         def __repr__(self) -> str:
+            ...
+        @property
+        def max_whitespace_count(self) -> int | None:
+            ...
+        @max_whitespace_count.setter
+        def max_whitespace_count(self, arg0: typing.SupportsInt | None) -> None:
             ...
     class Regex:
         """
