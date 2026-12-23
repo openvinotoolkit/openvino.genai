@@ -15,7 +15,7 @@ import pytest
 from openvino_genai import GenerationConfig, LLMPipeline
 from openvino_genai._cli import main as cli_main
 from openvino_genai._cli import optimum_fallback, uv_env
-from openvino_genai._cli.exporters.common import copy_model_files, weight_compression_config_from_args
+from openvino_genai._cli.exporters.common import copy_model_files, make_stateful, weight_compression_config_from_args
 from packaging.requirements import Requirement
 
 from utils.export import genai_cli_command
@@ -285,6 +285,60 @@ def test_copy_model_files_keeps_new_irs_over_irs_of_a_previous_export(tmp_path):
     assert (output / "openvino_language_model.xml").read_text() == "<new export/>"
     assert sorted(path.name for path in output.iterdir()) == ["config.json", "openvino_language_model.xml"]
 
+def _named_parameter(shape: list[int], dtype, name: str):
+    from openvino import opset13
+
+    parameter = opset13.parameter(shape, dtype, name=name)
+    parameter.output(0).get_tensor().set_names({name})
+    return parameter
+
+
+def test_make_stateful_rejects_mismatched_kv_cache_names():
+    """Unmatched past_key_values / present names must raise ValueError instead of silently dropping inputs."""
+    import openvino as ov
+    from openvino import opset13
+
+    input_ids = _named_parameter([1, 4], ov.Type.i64, "input_ids")
+    past_k = _named_parameter([1, 2, 4, 8], ov.Type.f32, "past_key_values.0.key")
+    past_v = _named_parameter([1, 2, 4, 8], ov.Type.f32, "past_key_values.0.value")
+    present_k = opset13.add(past_k, past_v, name="present.0.key")
+    present_k.output(0).get_tensor().set_names({"present.0.key"})
+
+    model = ov.Model([present_k], [input_ids, past_k, past_v], "mismatched_kv_cache")
+    with pytest.raises(ValueError, match=r"past_key_values\.0\.value"):
+        make_stateful(model)
+
+@pytest.mark.parametrize(
+    "key_shape, value_shape",
+    [
+        ([1, 2, 4, 8], [1, 2, 4, 8]),  # same shape: catches silent K/V cross-wiring
+        ([1, 2, 4, 8], [1, 4, 4, 16]),  # different shapes: prevents C++ assign.cpp shape mismatch crash
+    ],
+)
+
+def test_make_stateful_pairs_kv_cache_by_name_not_order(key_shape, value_shape):
+    """When present outputs are in a different order than past_key_values inputs, pair them by suffix."""
+    import numpy as np
+    import openvino as ov
+    from openvino import opset13
+
+    input_ids = _named_parameter([1, 4], ov.Type.i64, "input_ids")
+    past_k = _named_parameter(key_shape, ov.Type.f32, "past_key_values.0.key")
+    past_v = _named_parameter(value_shape, ov.Type.f32, "past_key_values.0.value")
+    present_k = opset13.add(past_k, opset13.constant(np.zeros(key_shape, dtype=np.float32)))
+    present_k.output(0).get_tensor().set_names({"present.0.key"})
+    present_v = opset13.add(past_v, opset13.constant(np.ones(value_shape, dtype=np.float32)))
+    present_v.output(0).get_tensor().set_names({"present.0.value"})
+
+    # Intentionally swap output order ([value, key]) relative to input order ([key, value]).
+    model = ov.Model([present_v, present_k], [input_ids, past_k, past_v], "swapped_kv_cache")
+    make_stateful(model)
+
+    variable_ids = {sink.get_variable_id() for sink in model.get_sinks()}
+    assert variable_ids == {
+        "past_key_values.0.keypresent.0.key",
+        "past_key_values.0.valuepresent.0.value",
+    }
 
 def test_weight_compression_defaults():
     assert weight_compression_config_from_args(_export_args("-m", "m", "out")) is None
