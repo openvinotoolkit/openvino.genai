@@ -545,9 +545,16 @@ def test_eagle3_npu_cache_capacity(target_model, draft_model, prompt):
         target_only = pipe.generate(inputs, config)
         assert speculative.tokens[0] == target_only.tokens[0]
 
+    # A budget beyond capacity is only an upper bound: generation stops at capacity instead of failing.
     config = ov_genai.GenerationConfig(max_new_tokens=remaining + 1, ignore_eos=True, do_sample=False)
+    overbudget = pipe.generate(inputs, config)
+    assert len(overbudget.tokens[0]) == remaining
+
+    # The prompt alone not fitting in the cache is the only unsatisfiable case.
+    long_inputs = pipe.get_tokenizer().encode(prompt * 20)
+    assert long_inputs.input_ids.shape[1] > 128
     with pytest.raises(RuntimeError, match="KV-Cache is full"):
-        pipe.generate(inputs, config)
+        pipe.generate(long_inputs, ov_genai.GenerationConfig(max_new_tokens=1, ignore_eos=True, do_sample=False))
 
 
 @pytest.mark.parametrize("branching_factor,tree_depth,num_assistant_tokens", eagle3_tree_params)

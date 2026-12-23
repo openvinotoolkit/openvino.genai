@@ -10,6 +10,7 @@
 #include <numeric>
 
 #include "continuous_batching/timer.hpp"
+#include "logger.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "sampling/sampler.hpp"
@@ -1379,21 +1380,34 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
     m_prompt_length = input_ids.get_shape().at(1);
     auto config = generation_config;
     config.max_new_tokens = generation_config.get_max_new_tokens(m_prompt_length);
+    // Only warn for an explicit budget: an unset max_new_tokens/max_length resolves to
+    // SIZE_MAX - prompt_length, which is not a real request and would make for a bogus warning.
+    const bool explicit_budget = generation_config.max_new_tokens != SIZE_MAX;
 
-    const auto validate_capacity = [&](const Eagle3InferWrapperBase& model) {
+    // max_new_tokens is only an upper bound (it defaults to SIZE_MAX - prompt_length when the
+    // caller relies on EOS instead of an explicit limit), so clamp it to the KV-cache capacity
+    // instead of failing requests that would have stopped on EOS well within that capacity.
+    // The prompt itself not fitting is the only truly unsatisfiable case.
+    const auto clamp_to_capacity = [&](const Eagle3InferWrapperBase& model) {
         const size_t capacity = model.max_total_len();
-        OPENVINO_ASSERT(m_prompt_length <= capacity && config.max_new_tokens <= capacity - m_prompt_length,
+        OPENVINO_ASSERT(m_prompt_length <= capacity,
                         "KV-Cache is full: prompt length ",
                         m_prompt_length,
-                        ", max_new_tokens ",
-                        config.max_new_tokens,
-                        ", capacity ",
+                        " exceeds capacity ",
                         capacity,
                         ".");
+        const size_t budget = capacity - m_prompt_length;
+        if (explicit_budget && config.max_new_tokens > budget) {
+            GENAI_WARN("Requested max_new_tokens (%zu) exceeds the NPU KV-cache capacity for prompt length %zu; "
+                       "generation will stop after %zu tokens. Increase MIN_RESPONSE_LEN/MAX_PROMPT_LEN when "
+                       "compiling the model to generate more.",
+                       config.max_new_tokens, m_prompt_length, budget);
+        }
+        config.max_new_tokens = std::min(config.max_new_tokens, budget);
     };
-    validate_capacity(*m_target);
+    clamp_to_capacity(*m_target);
     if (m_draft_enabled) {
-        validate_capacity(*m_draft);
+        clamp_to_capacity(*m_draft);
     }
 
     // Reset model states.
