@@ -658,12 +658,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_commit_linear_attentio
                 continue;
             }
 
-            const auto& params = sequence_group->get_sampling_parameters();
-            const bool uses_explicit_acceptance =
-                (params.is_greedy_decoding() || params.is_multinomial()) &&
-                params.num_return_sequences == 1 && sequence_group->num_total_seqs() == 1;
             size_t checkpoint_slot = 0;
-            if (uses_explicit_acceptance) {
+            if (Sampler::uses_explicit_acceptance(*sequence_group)) {
                 const auto acceptance_it = sampler_output.acceptance_by_sequence.find(seq_id);
                 OPENVINO_ASSERT(acceptance_it != sampler_output.acceptance_by_sequence.end(),
                                 "Missing explicit linear-attention acceptance result for sequence ", seq_id);
