@@ -20,6 +20,8 @@ from utils.kokoro_test_assets import prepare_tiny_kokoro_ov_path
 from utils.les_predictor import write_les_predictor
 from conftest import SAMPLES_PY_DIR, convert_model, download_test_content
 
+import re
+
 convert_draft_model = convert_model
 download_mask_image = download_test_content
 
@@ -247,6 +249,40 @@ LTX2_OPTIMUM = pytest.mark.skipif(not optimum_supports_ltx2(), reason="optimum-i
 
 
 class TestBenchmarkLLM:
+    @pytest.mark.samples
+    @pytest.mark.parametrize("convert_model", ["tiny-random-qwen2"], indirect=True)
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    def test_python_tool_llm_benchmark_batch_decode_throughput(self, convert_model, batch_size, tmp_path):
+        # GenAI decode durations are per token, so with batch_size > 1 the reported 2nd token latency
+        # must still be per step (it can't be lower than the latency of one model infer) to get a correct throughput
+        report = tmp_path / "report.json"
+        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
+        benchmark_py_command = [
+            sys.executable,
+            benchmark_script,
+            "-m",
+            convert_model,
+            "-d",
+            "cpu",
+            "-n",
+            "3",
+            "-ic",
+            "20",
+            "-b",
+            str(batch_size),
+            "-p",
+            "'The capital of France is'",
+            "-rj",
+            report,
+        ]
+        run_sample(benchmark_py_command)
+
+        perfdata = json.loads(report.read_text(encoding="utf-8"))["perfdata"]
+        for result in [*perfdata["results"][1:], perfdata["results_averaged"]]:
+            assert result["second_avg_latency"] >= result["second_infer_avg_latency"]
+            assert result["second_token_throughput"] == pytest.approx(
+                batch_size * 1000 / result["second_avg_latency"], rel=0.001
+            )
 
     @pytest.mark.samples
     @pytest.mark.parametrize("download_model, sample_args", [
@@ -311,7 +347,25 @@ class TestBenchmarkLLM:
         # Run Python benchmark
         benchmark_script = SAMPLES_PY_DIR / 'llm_bench/benchmark.py'
         benchmark_py_command = [sys.executable, benchmark_script, "-m" , convert_model, "--draft_model", convert_draft_model, "-p", prompt] + sample_args
-        run_sample(benchmark_py_command)
+        result = run_sample(benchmark_py_command)
+        assert "Speculative decoding: draft tokens processed:" in result.stdout, (
+            "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
+        )
+        rates = re.findall(
+            r"draft candidate tokens: (\d+), accepted by main model: (\d+), "
+            r"rejected by main model: (\d+), acceptance rate: ([\d.]+)%, miss rate: ([\d.]+)%",
+            result.stdout,
+        )
+        control_command = [sys.executable, benchmark_script, "-m", convert_model, "-p", prompt] + sample_args
+        control = run_sample(control_command)
+        assert "Speculative decoding:" not in control.stdout
+        assert "Speculative decoding main model:" not in control.stdout
+        assert "Speculative decoding draft model:" not in control.stdout
+        assert len(rates) >= 2, "Expected numerical SD metrics for warm-up and measured generation"
+        for candidates, accepted, rejected, acceptance, miss in rates:
+            candidates, accepted, rejected = int(candidates), int(accepted), int(rejected)
+            assert float(acceptance) == pytest.approx(accepted / candidates * 100 if candidates else 0, abs=0.01)
+            assert float(miss) == pytest.approx(rejected / candidates * 100 if candidates else 0, abs=0.01)
 
     @pytest.mark.samples
     @pytest.mark.parametrize(
@@ -364,6 +418,9 @@ class TestBenchmarkLLM:
         assert "Speculative Decoding is activated" in result.stdout, (
             "Expected log message `Speculative Decoding is activated`not found in output"
         )
+        assert "Speculative decoding: draft tokens processed:" in result.stdout, (
+            "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
+        )
 
     @pytest.mark.samples
     @pytest.mark.parametrize(
@@ -401,6 +458,9 @@ class TestBenchmarkLLM:
         result = run_sample(benchmark_py_command)
         assert "Speculative Decoding is activated" in result.stdout, (
             "Expected log message `Speculative Decoding is activated`not found in output"
+        )
+        assert "Speculative decoding: draft tokens processed:" in result.stdout, (
+            "Expected log message `Speculative decoding: draft tokens processed:` not found in output"
         )
 
     @pytest.mark.samples
@@ -1434,6 +1494,35 @@ class TestBenchmarkLLM:
         run_sample(benchmark_py_command)
 
     @pytest.mark.samples
+    @pytest.mark.parametrize("download_test_content", ["how_are_you_doing_today.wav"], indirect=True)
+    @pytest.mark.parametrize(
+        "convert_model",
+        ["tiny-random-gemma4", "tiny-random-gemma4-unified-it"],
+        indirect=True,
+    )
+    @pytest.mark.parametrize(
+        "sample_args",
+        [
+            ["-d", "cpu", "-n", "1", "-ic", "4", "--model-type", "speech-recognition", "--optimum"],
+            ["-d", "cpu", "-n", "1", "-ic", "4", "--model-type", "speech-recognition", "--genai"],
+        ],
+    )
+    def test_python_tool_llm_benchmark_gemma4_speech_to_text(self, download_test_content, convert_model, sample_args):
+        benchmark_script = SAMPLES_PY_DIR / "llm_bench/benchmark.py"
+        benchmark_py_command = [
+            sys.executable,
+            benchmark_script,
+            "-m",
+            convert_model,
+            "--media",
+            download_test_content,
+            "--prompt",
+            "Transcribe this audio.",
+        ] + sample_args
+        result = run_sample(benchmark_py_command)
+        assert "Input audio nums: 1" in result.stdout
+
+    @pytest.mark.samples
     @pytest.mark.transformers_higher_v5_1
     @pytest.mark.parametrize("convert_model", ["tiny-random-qwen3-omni"], indirect=True)
     @pytest.mark.parametrize(
@@ -1627,6 +1716,20 @@ class TestBenchmarkLLM:
 
         with pytest.raises(RuntimeError, match=f"--dataset_column sets the {repeated_role} column more than once"):
             parse_dataset_columns(dataset_columns)
+
+    @pytest.mark.samples
+    def test_python_tool_llm_benchmark_output_file_nested_dir_and_utf8(self, monkeypatch, tmp_path):
+        monkeypatch.syspath_prepend(str(SAMPLES_PY_DIR / "llm_bench"))
+        from llm_bench_utils.output_file import get_file_path, save_text_to_file
+
+        nested_dir = tmp_path / "nested" / "run1"
+        text = "Hello — world 中文"
+        save_text_to_file(text, "out.txt", {"output_dir": str(nested_dir)})
+
+        out_file = nested_dir / "out.txt"
+        assert out_file.read_text(encoding="utf-8") == text
+        assert get_file_path(str(nested_dir), "second.txt") == os.path.join(str(nested_dir), "second.txt")
+        assert get_file_path(None, "local.txt") == os.path.join(".", "local.txt")
 
     @pytest.mark.samples
     @pytest.mark.parametrize("download_test_content", ["cat.png"], indirect=True)

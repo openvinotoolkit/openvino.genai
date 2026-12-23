@@ -7,7 +7,6 @@
 #include <cstring>
 #include <numeric>
 
-#include "lora/helper.hpp"
 #include "openvino/genai/visual_language/perf_metrics.hpp"
 
 namespace ov::genai {
@@ -68,38 +67,17 @@ void expand_audio_tags_in_prompt(std::string& prompt,
 }  // namespace
 
 InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
-                                               const std::filesystem::path& model_dir,
+                                               const VLMModelSource& source,
                                                const Tokenizer& tokenizer,
                                                const std::string& device,
                                                const ov::AnyMap& properties)
     : InputsEmbedderQwen3ASR(config,
                              tokenizer,
-                             EmbeddingsModel::create(model_dir, config.scale_emb, device,
-                                                     *extract_adapters_from_properties(properties)),
-                             utils::singleton_core().read_model(model_dir / "openvino_audio_encoder_model.xml"),
-                             model_dir,
+                             EmbeddingsModel::create(source, config.scale_emb, device, properties),
+                             source.read_model("audio_encoder"),
+                             source.get_config_dir(),
                              device,
                              properties) {}
-
-InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
-                                               const ModelsMap& models_map,
-                                               const Tokenizer& tokenizer,
-                                               const std::filesystem::path& config_dir,
-                                               const std::string& device,
-                                               const ov::AnyMap& properties)
-    : InputsEmbedderQwen3ASR(
-          config,
-          tokenizer,
-          EmbeddingsModel::create(utils::get_model_weights_pair(models_map, "text_embeddings").first,
-                                  utils::get_model_weights_pair(models_map, "text_embeddings").second,
-                                  config.scale_emb,
-                                  device,
-                                  *extract_adapters_from_properties(properties)),
-          utils::singleton_core().read_model(utils::get_model_weights_pair(models_map, "audio_encoder").first,
-                                             utils::get_model_weights_pair(models_map, "audio_encoder").second),
-          config_dir,
-          device,
-          properties) {}
 
 InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
                                                const Tokenizer& tokenizer,
@@ -109,7 +87,7 @@ InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
                                                const std::string& device,
                                                const ov::AnyMap& properties)
     : IInputsEmbedder(config, tokenizer, std::move(embedding)),
-      m_audio_encoder(config, audio_model, config_dir, device, *extract_adapters_from_properties(properties)) {
+      m_audio_encoder(config, audio_model, config_dir, device, properties) {
     const auto vocab = tokenizer.get_vocab();
     const auto audio_token = vocab.find(AUDIO_PAD);
     OPENVINO_ASSERT(audio_token != vocab.end() && audio_token->second == config.audio_token_id,
@@ -118,6 +96,9 @@ InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
 }
 
 std::vector<EncodedAudio> InputsEmbedderQwen3ASR::encode_audios(const std::vector<ov::Tensor>& audios) {
+    // Runs at the start of every request, before its prompt ids are read from the token history. Qwen3-ASR has no chat
+    // mode, so earlier requests' history is not needed; clearing it keeps the history from growing without bound.
+    m_cache_state.reset_state();
     return m_audio_encoder.encode(audios);
 }
 
@@ -273,7 +254,7 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen3ASR::get_positi
     return {position_ids, 0};
 }
 
-void InputsEmbedderQwen3ASR::start_chat(const std::string& system_message) {
+void InputsEmbedderQwen3ASR::start_chat() {
     OPENVINO_THROW("Qwen3-ASR does not support chat mode");
 }
 

@@ -142,6 +142,18 @@
 - 'samples/python/rag/**/*'
 - 'tests/python_tests/samples/test_rag_sample.py'
 
+'category: classification':
+- 'src/cpp/include/openvino/genai/classification/**/*'
+- 'src/cpp/src/classification/**/*'
+- 'src/python/py_classification_pipeline.cpp'
+- 'tests/python_tests/test_classification_pipeline.py'
+- 'tests/python_tests/utils/classification.py'
+
+'category: classification samples':
+- 'samples/cpp/classification/**/*'
+- 'samples/python/classification/**/*'
+- 'tests/python_tests/samples/test_minicpm_ocr_jev_sample.py'
+
 'category: structured output generation':
 - 'src/cpp/src/sampling/structured_output/*'
 - 'tests/python_tests/test_structured_output.py'
@@ -156,6 +168,7 @@
 - 'src/python/py_asr_pipeline.cpp'
 - 'src/python/py_whisper_pipeline.cpp'
 - 'tests/python_tests/test_asr_pipeline.py'
+- 'tests/python_tests/test_asr_streaming.py'
 - 'tests/python_tests/test_whisper_pipeline_static.py'
 - 'tests/python_tests/test_asr_forced_aligner.py'
 - 'tests/python_tests/samples/test_automatic_speech_recognition.py'
@@ -188,6 +201,7 @@
 - 'src/python/py_speech_generation.cpp'
 - 'tests/python_tests/test_kokoro_pipeline.py'
 - 'tests/python_tests/test_qwen3_tts_pipeline.py'
+- 'tests/python_tests/deps/kokoro/**/*'
 
 'category: Speech generation samples':
 - 'samples/c/speech_generation/**/*'

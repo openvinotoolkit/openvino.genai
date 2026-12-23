@@ -21,16 +21,27 @@ std::pair<int64_t, int64_t> get_compression_ratio(const std::filesystem::path& c
     OPENVINO_ASSERT(file.is_open(), "Failed to open ", config_path);
     nlohmann::json data = nlohmann::json::parse(file);
 
-    std::vector<bool> spatio_temporal_scaling;
-    int64_t patch_size, patch_size_t;
+    std::vector<bool> spatio_temporal_scaling{true, true, true, false};
+    // Match Diffusers VAE defaults when the corresponding config keys are absent
+    int64_t patch_size = 4;
+    int64_t patch_size_t = 1;
+    int64_t spatial_compression_ratio = 0;
+    int64_t temporal_compression_ratio = 0;
 
     utils::read_json_param(data, "spatio_temporal_scaling", spatio_temporal_scaling);
     utils::read_json_param(data, "patch_size", patch_size);
     utils::read_json_param(data, "patch_size_t", patch_size_t);
+    utils::read_json_param(data, "spatial_compression_ratio", spatial_compression_ratio);
+    utils::read_json_param(data, "temporal_compression_ratio", temporal_compression_ratio);
 
-    const auto compression_factor = std::pow(2, std::accumulate(spatio_temporal_scaling.begin(), spatio_temporal_scaling.end(), 0));
-    const int64_t spatial_compression_ratio = patch_size * compression_factor;
-    const int64_t temporal_compression_ratio = patch_size_t * compression_factor;
+    const auto compression_factor =
+        std::pow(2, std::accumulate(spatio_temporal_scaling.begin(), spatio_temporal_scaling.end(), 0));
+    if (spatial_compression_ratio == 0) {
+        spatial_compression_ratio = patch_size * compression_factor;
+    }
+    if (temporal_compression_ratio == 0) {
+        temporal_compression_ratio = patch_size_t * compression_factor;
+    }
 
     return {spatial_compression_ratio, temporal_compression_ratio};
 }
@@ -167,7 +178,9 @@ ov::Tensor LTXVideoTransformer3DModel::infer(const ov::Tensor& latent_model_inpu
         const ov::Shape& latent_shape = latent_model_input.get_shape();
         OPENVINO_ASSERT(latent_shape.size() == 3,
                         "Packed latents must be rank-3 [B, S, C], got rank ", latent_shape.size());
-        shape = {latent_shape[0], latent_shape[1]};
+        // All tokens share one timestep; pass [B, 1] when allowed, since [B, S] increases memory with the token count.
+        const bool broadcastable = timestep_shape[1].compatible(1);
+        shape = {latent_shape[0], broadcastable ? size_t{1} : latent_shape[1]};
     }
 
     ov::Tensor timestep_tensor(ov::element::f32, shape);
