@@ -436,8 +436,11 @@ class VideoSimilarity:
                 all frames, times the fewest 224x224 crops that cover the whole frame after its shorter side is
                 resized to 224, so the frame edges are scored too. Clips and crops are spread evenly, so
                 neighbours overlap when the frame count or the resized longer side is not a multiple of 32 or
-                224. On 32m + 1 frames, the last frame is left out (see window_starts). Videos of fewer than
-                32 frames are stretched to 32 by repeating frames.
+                224. Overlaps count twice: similarity is inflated when the videos differ only where one view
+                covers them, such as the frame edges, and deflated when they differ only where views overlap, thus
+                it is recommeneded to use video sizes whose longer side is a whole multiple of the shorter one and
+                32m or 32m + 1 frames. On 32m + 1 frames, the last frame is left out (see window_starts). Videos of
+                fewer than 32 frames are stretched to 32 by repeating frames.
     SSIM        SSIM between the frames at the same index of the two videos, in grayscale, averaged over the frames.
     LPIPS       LPIPS (AlexNet) between the frames at the same index of the two videos, averaged over the frames.
     tLPIPS      LPIPS between the frame-to-frame differences of the two videos, i.e. of their motion, averaged
