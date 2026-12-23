@@ -16,10 +16,6 @@
 namespace ov {
 namespace genai {
 
-/// Internal VLMPipeline property: greedy and multinomial decoding apply no_repeat_ngram_size, as diffusers' LTX-2.5
-/// prompt enhancer does. Off by default, where only beam search applies it.
-inline constexpr char GREEDY_NO_REPEAT_NGRAM_PROPERTY[] = "greedy_no_repeat_ngram";
-
 /**
  * @brief Internal Omni-aware base for `VLMPipeline` implementations.
  */
@@ -80,12 +76,6 @@ public:
     VLMDecodedResults generate(const std::string& prompt, const ov::AnyMap& config_map) override;
     VLMDecodedResults generate(const ChatHistory& history, const ov::AnyMap& config_map) override;
 
-    /// @brief Activate chat mode (legacy stateful path; deprecated on `VLMPipeline` itself
-    /// but kept on the internal base because OmniPipeline / pipeline_base.cpp still calls
-    /// these to thread through impls).
-    virtual void start_chat(const std::string& system_message) = 0;
-    virtual void finish_chat() = 0;
-
     void set_attention_backend(const std::string& attention_backend) {
         m_attention_backend = attention_backend;
     }
@@ -101,10 +91,6 @@ public:
     float get_load_time() const {
         return m_load_time_ms;
     }
-
-    /// @brief Internal: makes greedy and multinomial decoding apply no_repeat_ngram_size, which otherwise only beam
-    /// search does. For LTX-2.5's prompt enhancer.
-    virtual void set_greedy_no_repeat_ngram(bool enabled) = 0;
 };
 
 }  // namespace genai

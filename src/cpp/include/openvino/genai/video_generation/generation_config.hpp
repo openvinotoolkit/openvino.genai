@@ -107,6 +107,16 @@ struct VideoGenerationConfig {
 
     /// System prompt of the prompt enhancer. Unset means LTX-2.5's default for text-to-video.
     std::optional<std::string> system_prompt = std::nullopt;
+
+    /// Timestep conditioning for a VAE decoder, applied to every video in the latent batch.
+    /// If unset, the decoder uses 0.0.
+    /// Setting any value requires a timestep-conditioned decoder.
+    std::optional<float> decode_timestep = std::nullopt;
+
+    /// Decode-time interpolation factor between denoised latents and random noise.
+    /// If unset, decode_timestep is used. Setting any value requires a timestep-conditioned decoder.
+    /// Applied to every video in the batch.
+    std::optional<float> decode_noise_scale = std::nullopt;
 };
 
 /**
@@ -135,6 +145,10 @@ static constexpr ov::Property<float> frame_rate{"frame_rate"};
 /// Guidance scale for the audio modality. Unset means the loaded model's default, which on LTX-2.3 is
 /// independent of `guidance_scale` - see 'VideoGenerationConfig::audio_guidance_scale'.
 static constexpr ov::Property<float> audio_guidance_scale{"audio_guidance_scale"};
+/// Timestep conditioning value passed to the VAE decoder.
+static constexpr ov::Property<float> decode_timestep{"decode_timestep"};
+/// Decode-time interpolation factor between denoised latents and random noise.
+static constexpr ov::Property<float> decode_noise_scale{"decode_noise_scale"};
 /// Scale of the Spatio-Temporal Guidance term. 0.0 disables the extra transformer pass.
 static constexpr ov::Property<float> stg_scale{"stg_scale"};
 /// Spatio-Temporal Guidance scale for audio. 0.0 disables the audio term.

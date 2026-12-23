@@ -17,7 +17,6 @@
 #include "openvino/genai/json_container.hpp"
 #include "openvino/genai/visual_language/pipeline.hpp"
 #include "video_generation/ltx2_system_prompts.hpp"
-#include "visual_language/pipeline_base.hpp"
 
 namespace ov::genai {
 
@@ -44,7 +43,7 @@ public:
                      tokenizer,
                      root_dir / "prompt_enhancer",
                      device,
-                     with_greedy_no_repeat_ngram(properties),
+                     properties,
                      read_generation_config(root_dir / "prompt_enhancer")) {}
 
     std::string enhance(const std::string& prompt, const std::optional<std::string>& system_prompt) {
@@ -99,12 +98,6 @@ public:
     }
 
 private:
-    // diffusers' greedy decoding bans repeated n-grams, which GenAI's greedy decoding applies only when asked
-    static ov::AnyMap with_greedy_no_repeat_ngram(ov::AnyMap properties) {
-        properties[GREEDY_NO_REPEAT_NGRAM_PROPERTY] = true;
-        return properties;
-    }
-
     // The VLM's generation config, e.g. its end-of-turn token as an EOS: VLMPipeline built from a ModelsMap does not
     // read it from the folder
     static GenerationConfig read_generation_config(const std::filesystem::path& dir) {
