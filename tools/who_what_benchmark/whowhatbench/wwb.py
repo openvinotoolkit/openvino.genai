@@ -160,6 +160,7 @@ def parse_args():
             "visual-text-chat",
             "visual-text-only",
             "visual-video-text",
+            "visual-ocr",
             "image-to-image",
             "multi-image-to-image",
             "image-inpainting",
@@ -179,6 +180,7 @@ def parse_args():
         "visual-text-chat - for Visual Language Models with image inputs in chat mode, \n"
         "visual-text-only - for validating Visual Language Models with text-only prompts (no images/video), \n"
         "visual-video-text - for Visual Language Models with video inputs, \n"
+        "visual-ocr - for OCR-capable Visual Language Models, uses the built-in CC-OCR-V2 images and prompts, \n"
         "text-to-image - for image generation, \n"
         "image-to-image - for image generation based on image and prompt, \n"
         "multi-image-to-image - for image generation based on multiple images and a prompt, \n"
@@ -266,9 +268,10 @@ def parse_args():
     parser.add_argument(
         "--language",
         type=str,
-        choices=["en", "cn"],
+        choices=["en", "cn", "zh"],
         default="en",
-        help="Used to select default prompts based on the primary model language, e.g. 'en', 'cn'.",
+        help="Used to select default prompts based on the primary model language, e.g. 'en', 'cn'. "
+        "'zh' is an alias of 'cn' supported only by --model-type visual-ocr.",
     )
     parser.add_argument(
         "--hf",
@@ -654,6 +657,9 @@ def check_args(args):
 
     if args.llamacpp_chat and not args.llamacpp:
         raise ValueError("--llamacpp-chat requires --llamacpp")
+
+    if args.language == "zh" and args.model_type != "visual-ocr":
+        raise ValueError("--language zh is supported only with --model-type visual-ocr, use 'cn' instead")
 
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
@@ -1518,7 +1524,7 @@ def create_evaluator(base_model, args):
                 speech_ref_text=args.speech_ref_text,
                 max_new_tokens=args.max_new_tokens,
             )
-        elif task == "visual-text" or task == "visual-video-text" or task == "visual-text-only":
+        elif task in ("visual-text", "visual-video-text", "visual-text-only", "visual-ocr"):
             processor, config = load_processor(args)
             tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else load_tokenizer(args)
             if config and is_model_with_automatic_crop(config) and args.hf:
@@ -2062,6 +2068,7 @@ def main():
             "visual-text-chat",
             "speech-recognition",
             "visual-text-only",
+            "visual-ocr",
         ]:
             print_text_results(evaluator)
         elif args.model_type in ["text"]:

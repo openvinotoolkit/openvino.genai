@@ -149,6 +149,7 @@ def _add_genai_draft_model_config(ov_config, device, model_type, **kwargs):
         "visual-video-text",
         "visual-text-chat",
         "visual-text-only",
+        "visual-ocr",
     ):
         raise RuntimeError(f"Draft model is not supported for OpenVINO GenAI {model_type} pipelines on NPU in WWB")
 
@@ -197,10 +198,10 @@ class GenAIModelWrapper:
             "embedding",
             "text-reranking",
             "visual-text-chat",
-            "visual-text-only",
             "visual-text-agent",
             "visual-text-only",
             "visual-text-agent",
+            "visual-ocr",
         ):
             config_path = Path(model_dir) / "config.json"
             if config_path.is_file() and get_json_config(config_path).get("model_type") == "minicpmv4_7":
@@ -1404,6 +1405,7 @@ def load_model(
         "visual-text-chat",
         "visual-text-agent",
         "visual-text-only",
+        "visual-ocr",
     ):
         sanitized_kwargs["model_type"] = model_type
         return load_visual_text_model(model_id, device, ov_options, use_hf, use_genai, **sanitized_kwargs)
