@@ -28,7 +28,7 @@ def _minicpmv_generate(model_dir: str, image_path: str, prompt: str, config: Gen
     model.llm.generation_config.eos_token_id = None
     results = {}
     for name, images in (("text", []), ("image", [Image.open(image_path).convert("RGB")])):
-        content = "\n".join(["(<image>./</image>)"] * len(images) + [prompt])
+        content = "\n".join(["<image>./</image>"] * len(images) + [prompt])
         text = processor.tokenizer.apply_chat_template(
             [{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True
         )
