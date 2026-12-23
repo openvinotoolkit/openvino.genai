@@ -53,6 +53,12 @@ inline bool is_stop_token_id_hit_in_sequence_group(SequenceGroup::Ptr sequence_g
 
 std::vector<Token> log_softmax(const ov::Tensor& logits, size_t batch_idx);
 
+// GenerationConfig::top_logprobs and logprob_token_ids results for one generated token. Each is empty if not requested.
+struct PositionLogprobs {
+    TokenLogprobs top;
+    std::vector<float> token_ids;
+};
+
 struct SamplerOutput {
     struct AcceptanceResult {
         size_t accepted_depth = 0;
@@ -160,11 +166,12 @@ class Sampler {
                                                  const std::pair<size_t, std::set<std::string>>& stop_strings);
 
     // Draws the token of the running sequence. The first step of a request with num_return_sequences > 1 draws a
-    // token per sequence and forks the other sequences off the running one.
+    // token per sequence and forks the other sequences off the running one, each with position_logprobs.
     Token _multinomial_sample(SequenceGroup::Ptr sequence_group,
                               const SamplingDistribution& distribution,
                               RequestSamplerContext& context,
-                              SamplerOutput& sampler_output);
+                              SamplerOutput& sampler_output,
+                              const PositionLogprobs& position_logprobs);
 
     // A draft or target-only step: samples the token after the last row of each running sequence. A draft records the
     // proposal of each sampled token.

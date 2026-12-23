@@ -19,6 +19,7 @@ import itertools
 import transformers
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import importlib.metadata
 import pyarrow.parquet as pq
@@ -534,6 +535,69 @@ def load_audio_dataset(args):
     return {"prompts": ids, "audio": audios}
 
 
+def load_video_prompts(args, load_dataset_fn=None):
+    """Load prompts and metadata columns for text-to-video and image-to-video evaluation."""
+    import pandas as pd
+
+    if args.dataset is None:
+        return None
+
+    dataset_path = Path(args.dataset)
+    if dataset_path.suffix.lower() == ".csv" and dataset_path.is_file():
+        base_dir = dataset_path.resolve().parent
+        df = pd.read_csv(dataset_path)
+        if "prompts" not in df.columns:
+            raise ValueError(
+                f"Local dataset CSV '{dataset_path}' must contain a 'prompts' column, got columns: {list(df.columns)}."
+            )
+
+        def _resolve_video_path(value):
+            if value is None or (isinstance(value, float) and pd.isna(value)):
+                return None
+            text = str(value).strip()
+            if text == "" or text.lower() == "none":
+                return None
+            path = Path(text)
+            if not path.is_absolute():
+                path = base_dir / path
+            return str(path)
+
+        prompts = list(df["prompts"])
+        if "videos" in df.columns:
+            videos = [_resolve_video_path(v) for v in df["videos"]]
+        else:
+            videos = [None] * len(prompts)
+
+        if "negative_prompt" in df.columns:
+            df["negative_prompt"] = df["negative_prompt"].fillna("")
+        # Image paths stay unresolved: Image2VideoEvaluator resolves them against --image-dir
+        data = df.to_dict(orient="list")
+        data["prompt"] = data.pop("prompts")
+        data["videos"] = videos
+        return data
+
+    dataset_split = args.split if args.split is not None else "validation"
+    path, separator, name = args.dataset.partition(",")
+    candidate_path = Path(path).expanduser()
+    is_json_dataset_file = path.lower().endswith((".json", ".jsonl"))
+    looks_like_local_path = (
+        candidate_path.is_absolute() or path.startswith(("./", "../", "~/")) or candidate_path.exists()
+    )
+    if is_json_dataset_file and looks_like_local_path:
+        raise ValueError(
+            "--dataset points to a local .json/.jsonl file, which is supported only for "
+            "--model-type text-agent or --model-type visual-text-agent. "
+            "For non-agent model types, pass a Hugging Face dataset id/path[,name] instead."
+        )
+    if not separator:
+        name = None
+    loader = load_dataset_fn or datasets.load_dataset
+    data = loader(path=path, name=name, split=dataset_split)
+    res = data.to_dict()
+    res["prompt"] = res.pop(args.dataset_field)
+    return res
+
+
 def read_model_json(model_id, filename):
     model_path = Path(model_id)
     if model_path.is_dir():
@@ -612,6 +676,34 @@ def read_json_dataset(dataset_path: str):
 
     logger.info(f"Loaded {len(items)} records from JSON dataset")
     return items
+
+
+def load_reranking_csv(dataset_path):
+    # A text-reranking CSV has one row per query: a "query" column and a "passages"
+    # column holding a JSON list of strings, e.g. ["first passage", "second passage"].
+    df = pd.read_csv(dataset_path, keep_default_na=False)
+    if not {"query", "passages"} <= set(df.columns):
+        raise ValueError(
+            f"Local dataset CSV '{dataset_path}' for text-reranking must contain 'query' and 'passages' columns, "
+            f"got columns: {list(df.columns)}."
+        )
+
+    passages = []
+    for row, value in enumerate(df["passages"], start=1):
+        try:
+            docs = json.loads(value)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"Row {row} of '{dataset_path}': 'passages' must be a JSON list of strings, got {value!r}."
+            ) from e
+        if not isinstance(docs, list) or not docs or not all(isinstance(doc, str) for doc in docs):
+            raise ValueError(
+                f"Row {row} of '{dataset_path}': 'passages' must be a non-empty JSON list of strings, got {value!r}."
+            )
+        passages.append(docs)
+
+    logger.info("Reranking dataset loaded from %s: count=%d", dataset_path, len(df))
+    return {"query": [str(query) for query in df["query"]], "passages": passages}
 
 
 def patch_transformers_gguf_support():

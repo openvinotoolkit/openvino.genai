@@ -6,7 +6,7 @@ import numpy as np
 import copy
 from pathlib import Path
 import llm_bench_utils.output_json as output_json
-from llm_bench_utils.gen_output_data import get_end_to_end_token_throughput
+from llm_bench_utils.gen_output_data import get_end_to_end_token_throughput, get_latency_samples
 from llm_bench_utils.memory_monitor import MemThreadHandler, MemoryUnit
 
 
@@ -84,6 +84,12 @@ def output_comments(result, use_case, writer):
 
 
 def output_avg_min_median(iter_data_list, include_tts_metrics=False):
+    latency_keys = (
+        "first_token_latency",
+        "other_tokens_avg_latency",
+        "first_token_infer_latency",
+        "other_tokens_infer_avg_latency",
+    )
     # In chat mode prompt_idx is the turn inside a chat, so the same prompt_idx
     # appears in every chat. Group by (chat_idx, prompt_idx) to keep chats apart.
     input_keys = list(dict.fromkeys((data.get("chat_idx", ""), data["prompt_idx"]) for data in iter_data_list))
@@ -104,10 +110,7 @@ def output_avg_min_median(iter_data_list, include_tts_metrics=False):
             "generation_time",
             "output_size",
             "latency",
-            "first_token_latency",
-            "other_tokens_avg_latency",
-            "first_token_infer_latency",
-            "other_tokens_infer_avg_latency",
+            *latency_keys,
             "tokenization_time",
             "detokenization_time",
             "throughput_token_count",
@@ -124,6 +127,8 @@ def output_avg_min_median(iter_data_list, include_tts_metrics=False):
                 for prompt in same_prompt_datas:
                     if key in prompt and prompt[key] != "":
                         values.append(prompt[key])
+                if key in latency_keys:
+                    values = get_latency_samples(values)
                 if len(values) > 0:
                     result[input_key][0][key] = np.mean(values)
                     result[input_key][1][key] = np.min(values)
@@ -217,7 +222,9 @@ def gen_data_to_csv(
         )
     input_idx = chat_idx if chat_idx != "" else iter_data["prompt_idx"]
     result["start"], result["end"] = output_json.get_timestamp(iter_data["iteration"], input_idx, iter_timestamp)
-    result = result | output_json.get_pre_gen_memory_data(memory_data_collector, print_unit=mem_unit)
+    result |= output_json.get_pre_gen_memory_data(memory_data_collector, print_unit=mem_unit)
+    result.pop("compile_max_share_rss_mem", None)
+    result.pop("compile_max_share_sys_mem", None)
 
 
 def write_result(
