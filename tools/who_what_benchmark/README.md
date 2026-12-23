@@ -344,6 +344,13 @@ views. The last frame of a video with 32m + 1 frames, as LTX generates, is left 
 32 frames are stretched to 32 by repeating frames. All frames of both videos are kept in memory, so a video whose
 frames take more than 1 GiB is rejected: more than 682 frames at 1024x512, or 172 at 1920x1080.
 
+Neighbouring views overlap when the resized longer side is not a multiple of 224, or when a video of more than 33
+frames has a frame count other than 32m or 32m + 1. `similarity` then depends on where the two such videos differ:
+it is inflated when they differ only in parts that one view covers, such as the frame edges, and deflated when they 
+differ only where views overlap. Overlaps in both the size and the frame count compound this. To avoid overlaps, use
+sizes whose longer side is a whole multiple of the shorter one, such as 1:1 (512x512), 2:1 (832x416, 1024x512) or
+3:1, and 32m or 32m + 1 frames.
+
 ### Compare Text-to-video models with LoRA (LTX-Video)
 
 Community LoRA adapters for LTX-Video are available on [HuggingFace](https://huggingface.co/models?other=base_model:adapter:Lightricks/LTX-Video).

@@ -131,8 +131,10 @@ class Text2VideoEvaluator(BaseEvaluator):
     DEF_NUM_FRAMES = 33
     DEF_NUM_INF_STEPS = 25
     DEF_FRAME_RATE = 25
-    DEF_WIDTH = 704
-    DEF_HEIGHT = 480
+    # Diffusers' LTX default 704x480 made the ViViT crops of VideoSimilarity overlap; 832x416 is 2:1, with about as
+    # many pixels, so they tile the frame exactly
+    DEF_WIDTH = 832
+    DEF_HEIGHT = 416
     DEF_GUIDANCE_SCALE = 3
     DEF_GUIDANCE_RESCALE = 0
     DEF_DECODE_TIMESTEP = None
