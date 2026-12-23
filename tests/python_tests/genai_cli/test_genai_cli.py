@@ -472,11 +472,15 @@ def test_fallback_imports_export_configs_only_with_supported_transformers(monkey
 
 def test_native_exporters_are_found_through_their_registration():
     from openvino_genai._cli.exporters import get_native_exporter
+    from openvino_genai._cli.exporters.internvl_chat import InternVLChatExporter
     from openvino_genai._cli.exporters.molmo2 import Molmo2Exporter
 
     assert get_native_exporter("molmo2", None) is Molmo2Exporter
     assert get_native_exporter("molmo2", "transformers") is Molmo2Exporter
     assert get_native_exporter("molmo2", "diffusers") is None
+    assert get_native_exporter("internvl_chat", None) is InternVLChatExporter
+    assert get_native_exporter("internvl_chat", "transformers") is InternVLChatExporter
+    assert get_native_exporter("internvl_chat", "diffusers") is None
     assert get_native_exporter("llama", None) is None
     assert get_native_exporter(None, None) is None
 
@@ -521,6 +525,93 @@ def test_molmo2_hub_download_includes_pytorch_weights():
     ]
     downloaded = set(filter_repo_objects(files, allow_patterns=molmo2._ALLOW_PATTERNS))
     assert downloaded == set(files) - {"model_and_optim/__0_0.distcp", "model_and_optim/.metadata", "config.yaml"}
+
+
+def test_internvl_chat_exporter_attributes():
+    from openvino_genai._cli.exporters.internvl_chat import InternVLChatExporter
+
+    assert InternVLChatExporter.MODEL_TYPE == "internvl_chat"
+    assert InternVLChatExporter.TASKS == ("image-text-to-text",)
+    assert InternVLChatExporter.TRANSFORMERS_VERSION == "4.52.1"
+    # The vision tower is rebuilt in the exporter and the language model is a native transformers class.
+    assert InternVLChatExporter.REQUIRES_REMOTE_CODE is False
+
+
+def test_internvl_chat_hub_download_skips_unused_files():
+    from huggingface_hub.utils import filter_repo_objects
+
+    from openvino_genai._cli.exporters.internvl_chat import export as internvl_chat
+
+    files = [
+        "config.json",
+        "model.safetensors",
+        "model-00001-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "pytorch_model.bin",
+        "modeling_internvl_chat.py",
+        "chat_template.jinja",
+        "merges.txt",
+        "examples/image1.jpg",
+        "README.md",
+    ]
+    downloaded = set(filter_repo_objects(files, allow_patterns=internvl_chat._ALLOW_PATTERNS))
+    assert downloaded == set(files) - {"examples/image1.jpg", "README.md"}
+
+
+@pytest.mark.parametrize(
+    "llm_config, error",
+    [
+        ({"architectures": ["InternLM2ForCausalLM"], "model_type": "internlm2"}, "InternLM2ForCausalLM"),
+        ({"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe"}, "Qwen3MoeForCausalLM"),
+        (
+            {"architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2", "use_sliding_window": True},
+            "sliding window",
+        ),
+    ],
+)
+def test_internvl_chat_rejects_unsupported_language_models(llm_config, error):
+    from openvino_genai._cli.exporters.internvl_chat import export as internvl_chat
+
+    with pytest.raises(ValueError, match=error):
+        internvl_chat._load_language_model(llm_config, {})
+
+
+@pytest.mark.parametrize(
+    "llm_config, native",
+    [
+        ({"architectures": ["Qwen3ForCausalLM"]}, True),
+        ({"architectures": ["Qwen2ForCausalLM"]}, True),
+        ({"architectures": ["LlamaForCausalLM"]}, True),
+        ({"architectures": ["Qwen2ForCausalLM"], "use_sliding_window": True}, False),
+        ({"architectures": ["InternLM2ForCausalLM"]}, False),
+        ({"architectures": ["Phi3ForCausalLM"]}, False),
+        ({}, False),
+    ],
+)
+def test_internvl_chat_language_models_without_native_export_go_to_optimum_intel(llm_config, native):
+    from openvino_genai._cli.exporters.internvl_chat import InternVLChatExporter
+
+    config = {"model_type": "internvl_chat", "llm_config": llm_config}
+    assert cli_main._native_exporter_for_config(config, None) == (
+        "internvl_chat",
+        InternVLChatExporter if native else None,
+    )
+
+
+def test_internvl_chat_weight_files(tmp_path):
+    from openvino_genai._cli.exporters.internvl_chat import export as internvl_chat
+
+    (tmp_path / "model.custom.safetensors").touch()
+    assert internvl_chat._weight_files(tmp_path, "custom") == [tmp_path / "model.custom.safetensors"]
+    with pytest.raises(FileNotFoundError):
+        internvl_chat._weight_files(tmp_path, None)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "model-2.safetensors", "b": "model-1.safetensors", "c": "model-2.safetensors"}})
+    )
+    assert internvl_chat._weight_files(tmp_path, None) == [
+        tmp_path / "model-1.safetensors",
+        tmp_path / "model-2.safetensors",
+    ]
 
 
 def test_uv_resolves_requirements_without_excluded_distributions():
