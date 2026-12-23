@@ -62,7 +62,11 @@ EmbeddingsModel::EmbeddingsModel(const VLMModelSource& source,
     ov::CompiledModel compiled_model = core.compile_model(m_model, text_embeddings_device, text_embeddings_props);
     ov::genai::utils::print_compiled_model_properties(compiled_model, "text embeddings model");
     try {
-        m_remote_context = compiled_model.get_context();
+        // A multi-device model (e.g. MULTI:GPU,CPU) may run a request on a device that cannot write to the
+        // remote tensor of its context, so a remote context is used only for a single execution device.
+        if (compiled_model.get_property(ov::execution_devices).size() == 1) {
+            m_remote_context = compiled_model.get_context();
+        }
     } catch (const ov::Exception&) {
         // No remote context (e.g. CPU): only host tensors are produced.
     }

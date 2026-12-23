@@ -225,7 +225,9 @@ bool is_offloaded_embeddings_role(const std::string& model_role);
 ///        When @p default_device is a GPU device, returns `"CPU"`, so the embedding table
 ///        stays memory-mapped (`mmap`) in OS file cache instead of being copied into GPU memory.
 ///        Other default devices are returned unchanged.
-///        Can be overridden via `MODEL_PROPERTIES[role]["device"]`, which accepts a CPU or GPU device only.
+///        `MODEL_PROPERTIES[role]["device"]` overrides the device and is passed to ov::Core as is.
+///        For AUTO and other meta devices, `DEVICE_PROPERTIES` of child devices is not applied;
+///        put per-device settings in `MODEL_PROPERTIES[role]`.
 /// @param properties The main properties map. Not modified.
 /// @param model_role Sub-model role. Must be accepted by is_offloaded_embeddings_role().
 /// @param default_device Pipeline device used for the sub-model when no override applies.
@@ -237,6 +239,7 @@ std::pair<std::string, ov::AnyMap> get_offloaded_embeddings_device_and_propertie
 /// @brief Drop global properties that @p device does not support. Properties consumed by ov::Core
 ///        (e.g. CACHE_DIR), `MODEL_PROPERTIES` and `DEVICE_PROPERTIES` are kept unchanged.
 ///        Used when a sub-model runs on a device other than the pipeline device.
+///        A meta device with a device list (e.g. `AUTO:GPU,CPU`) is queried as the meta device (`AUTO`).
 ov::AnyMap filter_device_supported_properties(ov::Core& core, const std::string& device, const ov::AnyMap& properties);
 
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);

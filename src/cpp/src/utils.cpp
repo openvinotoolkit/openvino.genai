@@ -541,19 +541,14 @@ std::pair<std::string, ov::AnyMap> get_offloaded_embeddings_device_and_propertie
         }
     }
 
-    // Accepts GPU, GPU.<N> and the multi-tile form GPU.<N>.<M>.
+    // Matches GPU, GPU.<N> and the multi-tile form GPU.<N>.<M>.
     const auto is_gpu_device = [](const std::string& device) {
         static const std::regex gpu_device_pattern(R"(GPU(\.\d+){0,2})");
         return std::regex_match(device, gpu_device_pattern);
     };
     std::string resolved_device = default_device;
     if (explicit_role_device.has_value()) {
-        OPENVINO_ASSERT(*explicit_role_device == "CPU" || is_gpu_device(*explicit_role_device),
-                        "MODEL_PROPERTIES['",
-                        model_role,
-                        "']['device'] must be CPU, GPU, GPU.<N> or GPU.<N>.<M>, got '",
-                        *explicit_role_device,
-                        "'");
+        // Passed to ov::Core as is; ov::Core rejects invalid device names at compile time.
         resolved_device = *explicit_role_device;
     } else if (is_gpu_device(default_device)) {
         // 2. A GPU pipeline runs the lookup on CPU so the table stays memory-mapped instead of being copied to GPU.
@@ -572,7 +567,10 @@ ov::AnyMap filter_device_supported_properties(ov::Core& core, const std::string&
                                                           ov::enable_mmap.name(),
                                                           ov::force_tbb_terminate.name()};
     std::set<std::string> supported(core_properties);
-    for (const auto& name : core.get_property(device, ov::supported_properties)) {
+    // ov::Core::get_property() rejects meta device names with a device list (e.g. "AUTO:GPU,CPU"),
+    // so query the meta device itself.
+    const std::string query_device = device.substr(0, device.find(':'));
+    for (const auto& name : core.get_property(query_device, ov::supported_properties)) {
         supported.insert(name);
     }
     // Meta keys are resolved later by get_model_properties() and sub-model constructors.
