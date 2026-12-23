@@ -14,6 +14,9 @@ class NativeExporter:
     TASKS: tuple[str, ...]
     # The transformers version the model is exported with, provided by a uv overlay when not installed.
     TRANSFORMERS_VERSION: str
+    # The requirement installed in that overlay when the version is not released (e.g. a transformers pull request,
+    # `transformers @ git+https://...@<commit>`); by default `transformers==TRANSFORMERS_VERSION`.
+    TRANSFORMERS_REQUIREMENT: str | None = None
     # Whether the modeling code is only available as remote code in the model repository.
     REQUIRES_REMOTE_CODE: bool = False
     # Whether the exporter converts the tokenizer given with --tokenizer instead of the checkpoint's one.
@@ -21,6 +24,17 @@ class NativeExporter:
 
     def __init__(self, args: Namespace):
         self.args = args
+
+    @classmethod
+    def transformers_requirement(cls) -> str:
+        return cls.TRANSFORMERS_REQUIREMENT or f"transformers=={cls.TRANSFORMERS_VERSION}"
+
+    @classmethod
+    def transformers_satisfied(cls) -> bool:
+        """Whether the installed transformers can export the model (otherwise genai-cli re-runs in a uv overlay)."""
+        from openvino_genai._cli.uv_env import is_satisfied
+
+        return is_satisfied(cls.transformers_requirement())
 
     @classmethod
     def matches_config(cls, config: dict) -> bool:

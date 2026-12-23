@@ -97,7 +97,7 @@ def _native_exporter_for_config(config: dict | None, library: str | None):
 
 
 def _export_openvino(parser: ArgumentParser, args, argv: list[str], export_argv: list[str]) -> int:
-    from openvino_genai._cli.uv_env import installed_version, is_satisfied, reexec_with
+    from openvino_genai._cli.uv_env import installed_version, reexec_with
 
     config = _read_model_config(args.model, args.cache_dir)
     model_type, exporter_cls = _native_exporter_for_config(config, args.library)
@@ -113,8 +113,8 @@ def _export_openvino(parser: ArgumentParser, args, argv: list[str], export_argv:
         exporter_cls.validate_args(args)
     except ValueError as error:
         parser.error(str(error))
-    transformers_requirement = f"transformers=={exporter_cls.TRANSFORMERS_VERSION}"
-    if not is_satisfied(transformers_requirement):
+    transformers_requirement = exporter_cls.transformers_requirement()
+    if not exporter_cls.transformers_satisfied():
         logger.info(
             f"`{model_type}` is exported with {transformers_requirement}, "
             f"transformers {installed_version('transformers')} is installed."

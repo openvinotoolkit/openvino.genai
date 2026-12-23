@@ -65,9 +65,16 @@ Models should belong to the same family and have the same tokenizers.
    ```bash
    genai-cli export -m state-spaces/mamba3-siso-1.5b mamba3-siso-1.5b-ov
    ```
-2. Mamba-3 has no attention layers: it runs with the stateful backend (`ATTENTION_BACKEND="SDPA"`, selected
+   The export uses the Mamba-3 implementation of transformers
+   ([huggingface/transformers#50926](https://github.com/huggingface/transformers/pull/50926), not released yet):
+   if the installed transformers does not have it, `genai-cli` installs that pull request in an ephemeral `uv` overlay.
+   Checkpoints converted to transformers (`model_type: mamba3`) are exported as well.
+2. The selective scan of every layer is exported as one `SelectiveSSM` operation, which OpenVINO GenAI loads
+   automatically. It is not part of a public OpenVINO opset: to read the model with OpenVINO alone, register it with
+   `core.add_extension(<path to the OpenVINO CPU plugin library>)` before `core.read_model`.
+3. Mamba-3 has no attention layers: it runs with the stateful backend (`ATTENTION_BACKEND="SDPA"`, selected
    automatically). Continuous batching and the PagedAttention backend are not supported yet.
-3. The pretrained checkpoints are base models without a chat template.
+4. The pretrained checkpoints are base models without a chat template.
 :::
 
 ## Image Generation Models

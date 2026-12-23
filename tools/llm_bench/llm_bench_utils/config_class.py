@@ -286,6 +286,8 @@ USE_CASES = {
                 "lfm2",
                 "lfm2-moe",
                 "afmoe",
+                # Mamba-3 exports of mamba_ssm checkpoints have no model_type in config.json: matched by name.
+                "mamba3",
             ]
         ),
         UseCaseTextGen(["t5"], ov_cls=OVModelForSeq2SeqLM, pt_cls=T5ForConditionalGeneration),

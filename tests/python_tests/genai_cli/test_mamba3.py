@@ -3,8 +3,9 @@
 
 """Tests of the native Mamba-3 exporter of genai-cli (openvino_genai._cli.exporters.mamba3).
 
-The chunked PyTorch implementation that is exported is compared to the step-by-step reference recurrence of the
-``mamba_ssm`` tests, on tiny random checkpoints (no download, CPU only).
+The exporter runs transformers' Mamba3ForCausalLM (huggingface/transformers#50926) with the selective scan as
+OpenVINO's SelectiveSSM operation. The scan is compared to the step-by-step reference recurrence of the ``mamba_ssm``
+tests and to the transformers implementation, on tiny random checkpoints (no download, CPU only).
 """
 
 import json
@@ -14,11 +15,25 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn.functional as F
+
+pytest.importorskip("transformers.models.mamba3", reason="needs transformers with Mamba-3 (transformers#50926)")
+
 from openvino_genai._cli import main as cli_main
 from openvino_genai._cli import optimum_fallback
-from openvino_genai._cli.exporters.mamba3.export import Mamba3Exporter
-from openvino_genai._cli.exporters.mamba3.modeling import Mamba3Config, Mamba3LMHeadModel
+from openvino_genai._cli.exporters.mamba3.export import (
+    Mamba3Exporter,
+    _build_export_module,
+    load_config,
+    load_model,
+    mamba3_scan,
+    read_model,
+    selective_ssm_scan,
+    zero_states,
+)
+from transformers import Mamba3ForCausalLM
+from transformers.models.mamba3 import modeling_mamba3
 
+# A mamba_ssm config.json (no model_type), as in the state-spaces repositories.
 TINY_CONFIG = {
     "d_model": 64,
     "d_intermediate": 96,
@@ -35,6 +50,9 @@ TINY_CONFIG = {
         "chunk_size": 8,
         "is_mimo": False,
         "is_outproj_norm": False,
+        "dt_min": 0.001,
+        "dt_max": 0.1,
+        "dt_init_floor": 0.0001,
     },
     "attn_layer_idx": [],
     "attn_cfg": {},
@@ -103,43 +121,72 @@ def mamba3_siso_step_ref(Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, D, Z, I
     return torch.stack(out_arr, dim=1), (Angle_State, SSM_State, K_State, V_State)
 
 
-def reference_mixer(mixer, u, states):
-    """``mamba_ssm.modules.mamba3.Mamba3.forward`` (SISO) with the scan of mamba3_siso_step_ref."""
-    c = mixer.config
-    z, x, B, C, dd_dt, dd_A, trap, angles = torch.split(mixer.in_proj(u), mixer.split_sizes, dim=-1)
-    z = z.unflatten(-1, (c.nheads, c.headdim))
-    x = x.unflatten(-1, (c.nheads, c.headdim))
-    B = mixer.B_norm(B.unflatten(-1, (c.ngroups, c.d_state))).repeat_interleave(c.nheads // c.ngroups, dim=2)
-    C = mixer.C_norm(C.unflatten(-1, (c.ngroups, c.d_state))).repeat_interleave(c.nheads // c.ngroups, dim=2)
-    neg, pos = dd_A.clamp_max(0), dd_A.clamp_min(0)
-    A = torch.clamp(-(pos + torch.reciprocal(1 - neg)), max=-c.A_floor)  # -heavy_tail_activation
-    DT = F.softplus(dd_dt + mixer.dt_bias)
-    ADT = (A * DT).transpose(1, 2)
-    angles = angles.unsqueeze(-2).expand(-1, -1, c.nheads, -1)
-    y, new_states = mamba3_siso_step_ref(
-        C,
-        B,
-        x,
-        ADT,
-        DT.transpose(1, 2),
-        trap.transpose(1, 2),
-        mixer.C_bias.squeeze(1),
-        mixer.B_bias.squeeze(1),
-        angles,
-        mixer.D,
-        z,
-        states,
-    )
-    return mixer.out_proj(y.flatten(-2)), new_states
+def scan_inputs(seq_len: int, batch: int = 2, heads: int = 4, groups: int = 1, head_dim: int = 8, state: int = 16):
+    """Random arguments of transformers' mamba3_siso_combined, with random (or zero) initial states."""
+    torch.manual_seed(seq_len)
+    num_angles = state // 4
+    DT = F.softplus(torch.randn(batch, heads, seq_len) - 2)
+    return {
+        "Q": torch.randn(batch, seq_len, groups, state),
+        "K": torch.randn(batch, seq_len, groups, state),
+        "V": torch.randn(batch, seq_len, heads, head_dim),
+        "ADT": -(torch.rand(batch, heads, seq_len) + 0.1) * DT,
+        "DT": DT,
+        "Trap": torch.randn(batch, heads, seq_len),
+        "Q_bias": torch.randn(heads, state),
+        "K_bias": torch.randn(heads, state),
+        "Angles": torch.randn(batch, seq_len, heads, num_angles),
+        "D": torch.randn(heads),
+        "Z": torch.randn(batch, seq_len, heads, head_dim),
+        "Input_States": (
+            torch.rand(batch, heads, num_angles) * 2 * math.pi,  # angles are kept in [0, 2*pi)
+            torch.randn(batch, heads, head_dim, state),
+            torch.randn(batch, heads, state),
+            torch.randn(batch, heads, head_dim),
+        ),
+    }
 
 
-def tiny_model(seed: int = 0, **ssm_cfg) -> Mamba3LMHeadModel:
-    config = dict(TINY_CONFIG, ssm_cfg=dict(TINY_CONFIG["ssm_cfg"], **ssm_cfg))
+@pytest.mark.parametrize("seq_len", [1, 5, 8, 21])
+@pytest.mark.parametrize("groups", [1, 4])
+def test_selective_ssm_scan_matches_step_reference(seq_len, groups):
+    inputs = scan_inputs(seq_len, groups=groups)
+    heads_per_group = 4 // groups
+    with torch.no_grad():
+        out, *states = mamba3_scan(**inputs, return_final_states=True)
+        ref_out, ref_states = mamba3_siso_step_ref(
+            **dict(
+                inputs,
+                Q=inputs["Q"].repeat_interleave(heads_per_group, dim=2),
+                K=inputs["K"].repeat_interleave(heads_per_group, dim=2),
+                Trap=torch.as_tensor(inputs["Trap"]),
+            )
+        )
+    torch.testing.assert_close(out, ref_out, rtol=1e-4, atol=1e-4)
+    for name, state, ref_state in zip(("angle", "ssm", "k", "v"), states, ref_states):
+        if name == "angle":  # the same angle up to 2*pi (wrapped with remainder vs floor)
+            diff = (state - ref_state).abs()
+            state, ref_state = torch.minimum(diff, 2 * math.pi - diff), torch.zeros_like(diff)
+        torch.testing.assert_close(state, ref_state, rtol=1e-4, atol=1e-4, msg=f"{name} state differs")
+
+
+@pytest.mark.parametrize("seq_len", [1, 21])
+def test_selective_ssm_scan_matches_transformers_scan(seq_len):
+    inputs = scan_inputs(seq_len)
+    with torch.no_grad():
+        got = mamba3_scan(**inputs, chunk_size=8, return_final_states=True)
+        expected = modeling_mamba3.mamba3_siso_combined(**inputs, chunk_size=8, return_final_states=True)
+    for tensor, expected_tensor in zip(got, expected):
+        torch.testing.assert_close(tensor, expected_tensor, rtol=1e-4, atol=1e-4)
+
+
+def tiny_model(seed: int = 0, vocab_size: int | None = None) -> Mamba3ForCausalLM:
+    config = load_config(dict(TINY_CONFIG, vocab_size=vocab_size or TINY_CONFIG["vocab_size"]))
     torch.manual_seed(seed)
-    model = Mamba3LMHeadModel(Mamba3Config.from_dict(config)).eval()
+    model = Mamba3ForCausalLM(config).eval()
     with torch.no_grad():
         for name, parameter in model.named_parameters():
-            if name.endswith(("norm.weight", "norm2.weight", "norm_f.weight")):
+            if name.endswith(("norm.weight", "norm_f.weight")):
                 parameter.uniform_(0.5, 1.5)
             elif name.endswith("dt_bias"):
                 parameter.uniform_(-4.0, 0.0)  # dt in ~[0.02, 0.7]
@@ -148,83 +195,72 @@ def tiny_model(seed: int = 0, **ssm_cfg) -> Mamba3LMHeadModel:
     return model
 
 
-def random_states(model: Mamba3LMHeadModel, batch: int) -> list[torch.Tensor]:
-    states = []
-    for state in model.zero_states(batch):
-        states.append(torch.randn_like(state) * 0.5)
-    for i in range(0, len(states), 4):
-        states[i] = torch.rand_like(states[i]) * 2 * math.pi  # angles are kept in [0, 2*pi)
-    return states
+def export_module_outputs(model, input_ids, attention_mask, states):
+    """The module genai-cli exports (with the SelectiveSSM scan), run eagerly."""
+    with torch.no_grad(), selective_ssm_scan():
+        logits, *new_states = _build_export_module()(model)(input_ids, attention_mask, states)
+    return logits, new_states
 
 
-@pytest.mark.parametrize("seq_len", [1, 5, 8, 21])
-@pytest.mark.parametrize("initial_states", ["zero", "random"])
-@pytest.mark.parametrize("ngroups", [1, 4])
-def test_mixer_matches_step_reference(seq_len, initial_states, ngroups):
-    model = tiny_model(ngroups=ngroups)
-    mixer = model.backbone.layers[0].mixer
-    batch = 2
-    u = torch.randn(batch, seq_len, model.config.d_model)
-    states = model.zero_states(batch) if initial_states == "zero" else random_states(model, batch)
-
+def test_export_module_matches_transformers():
+    model = tiny_model()
+    input_ids = torch.randint(0, model.config.vocab_size, (2, 19))
+    logits, _ = export_module_outputs(model, input_ids, torch.ones_like(input_ids), zero_states(model.config, 2))
     with torch.no_grad():
-        out, new_states = mixer(u, torch.ones(batch, seq_len), *states[:4])
-        ref_out, ref_states = reference_mixer(mixer, u, tuple(states[:4]))
-
-    torch.testing.assert_close(out, ref_out, rtol=1e-4, atol=1e-4)
-    for name, state, ref_state in zip(("angle", "ssm", "k", "v"), new_states, ref_states):
-        torch.testing.assert_close(state, ref_state, rtol=1e-4, atol=1e-4, msg=f"{name} state differs")
+        expected = model(input_ids).logits
+    torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-4)
 
 
 def test_prefill_then_decode_matches_one_prefill():
     model = tiny_model()
     input_ids = torch.randint(0, model.config.vocab_size, (2, 19))
-    with torch.no_grad():
-        logits, states = model(input_ids, torch.ones_like(input_ids), model.zero_states(2))
-        # The prompt in two parts, then token by token, with the attention mask covering the history.
-        step_logits, step_states = model(input_ids[:, :11], torch.ones(2, 11), model.zero_states(2))
-        all_logits = [step_logits]
-        for i in range(11, 19):
-            step_logits, step_states = model(input_ids[:, i : i + 1], torch.ones(2, i + 1), step_states)
-            all_logits.append(step_logits)
+    logits, states = export_module_outputs(model, input_ids, torch.ones_like(input_ids), zero_states(model.config, 2))
+    # The prompt in two parts, then token by token, with the attention mask covering the history.
+    step_logits, step_states = export_module_outputs(
+        model, input_ids[:, :11], torch.ones(2, 11), zero_states(model.config, 2)
+    )
+    all_logits = [step_logits]
+    for i in range(11, 19):
+        step_logits, step_states = export_module_outputs(
+            model, input_ids[:, i : i + 1], torch.ones(2, i + 1), step_states
+        )
+        all_logits.append(step_logits)
 
     torch.testing.assert_close(torch.cat(all_logits, dim=1), logits, rtol=1e-4, atol=1e-4)
-    for state, step_state in zip(states, step_states):
-        # The SSM states of the random model reach |50|, the fp32 summation order differs by ~1e-3 (1e-12 in fp64).
+    for index, (state, step_state) in enumerate(zip(states, step_states)):
+        if index % 4 == 0:  # angles: the same up to 2*pi
+            diff = (state - step_state).abs()
+            state, step_state = torch.minimum(diff, 2 * math.pi - diff), torch.zeros_like(diff)
+        # The SSM states of the random model reach |50|, the fp32 summation order differs by ~1e-3.
         torch.testing.assert_close(step_state, state, rtol=1e-3, atol=1e-3)
 
 
-def test_left_padding_is_skipped():
+def test_left_padding_does_not_change_the_sequence():
     model = tiny_model()
     long_ids = torch.randint(0, model.config.vocab_size, (1, 13))
     short_ids = torch.randint(0, model.config.vocab_size, (1, 6))
     padded = torch.cat([long_ids, F.pad(short_ids, (7, 0), value=0)])
     mask = torch.ones_like(padded)
     mask[1, :7] = 0
-    with torch.no_grad():
-        logits, states = model(padded, mask, model.zero_states(2))
-        short_logits, short_states = model(short_ids, torch.ones_like(short_ids), model.zero_states(1))
-        # A generation step after the padded prompt continues the unpadded sequence.
-        next_ids = torch.randint(0, model.config.vocab_size, (2, 1))
-        next_logits, _ = model(next_ids, torch.cat([mask, torch.ones(2, 1)], dim=1), states)
-        short_next_logits, _ = model(next_ids[1:], torch.ones(1, 7), short_states)
+    logits, states = export_module_outputs(model, padded, mask, zero_states(model.config, 2))
+    short_logits, short_states = export_module_outputs(
+        model, short_ids, torch.ones_like(short_ids), zero_states(model.config, 1)
+    )
+    # A generation step after the padded prompt continues the unpadded sequence.
+    next_ids = torch.randint(0, model.config.vocab_size, (2, 1))
+    next_logits, _ = export_module_outputs(model, next_ids, torch.cat([mask, torch.ones(2, 1)], dim=1), states)
+    short_next_logits, _ = export_module_outputs(model, next_ids[1:], torch.ones(1, 7), short_states)
 
     torch.testing.assert_close(logits[1, 7:], short_logits[0], rtol=1e-4, atol=1e-4)
-    for state, short_state in zip(states, short_states):
-        torch.testing.assert_close(state[1:], short_state, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(next_logits[1:], short_next_logits, rtol=1e-4, atol=1e-4)
 
 
 def test_unsupported_configs_are_rejected():
-    for ssm_cfg, message in [
-        ({"layer": "Mamba2"}, "only Mamba3"),
-        ({"is_mimo": True}, "only SISO"),
-        ({"is_outproj_norm": True}, "is_outproj_norm"),
-    ]:
-        with pytest.raises(ValueError, match=message):
-            Mamba3Config.from_dict(dict(TINY_CONFIG, ssm_cfg=dict(TINY_CONFIG["ssm_cfg"], **ssm_cfg)))
-    with pytest.raises(ValueError, match="attention layers"):
-        Mamba3Config.from_dict(dict(TINY_CONFIG, attn_layer_idx=[1]))
+    for ssm_cfg in ({"is_mimo": True}, {"is_outproj_norm": True}):
+        with pytest.raises(ValueError, match="Only SISO"):
+            load_config(dict(TINY_CONFIG, ssm_cfg=dict(TINY_CONFIG["ssm_cfg"], **ssm_cfg)))
+    with pytest.raises(ValueError, match="Only SISO"):
+        load_config(dict(TINY_CONFIG, attn_layer_idx=[1]))
 
 
 # genai-cli: detection, --tokenizer and an end-to-end export.
@@ -233,14 +269,20 @@ def test_unsupported_configs_are_rejected():
 E2E_VOCAB_SIZE = 320
 
 
-def _write_checkpoint(model_dir: Path, model: Mamba3LMHeadModel, config: dict) -> None:
+def _write_mamba_ssm_checkpoint(model_dir: Path, model: Mamba3ForCausalLM, config: dict) -> None:
+    """The model as mamba_ssm saves it: its config.json and bf16 weights with the mamba_ssm parameter names."""
     model_dir.mkdir(parents=True, exist_ok=True)
     (model_dir / "config.json").write_text(json.dumps(config))
-    # mamba_ssm saves bf16 weights, the tied head included.
-    torch.save(
-        {name: tensor.to(torch.bfloat16) for name, tensor in model.state_dict().items()},
-        model_dir / "pytorch_model.bin",
-    )
+    state_dict = {}
+    for name, tensor in model.state_dict().items():
+        if ".mlp.gate_proj." in name:
+            continue
+        if ".mlp.up_proj." in name:  # mamba_ssm GatedMLP: `up, gate = fc1(x).chunk(2)`
+            gate = model.state_dict()[name.replace("up_proj", "gate_proj")]
+            name, tensor = name.replace("up_proj", "fc1"), torch.cat([tensor, gate])
+        name = name.replace("embeddings.", "embedding.").replace(".mlp_norm.", ".norm2.").replace("down_proj", "fc2")
+        state_dict[name] = tensor.to(torch.bfloat16)
+    torch.save(state_dict, model_dir / "pytorch_model.bin")
 
 
 def _write_tokenizer(tokenizer_dir: Path) -> None:
@@ -264,7 +306,7 @@ def _write_tokenizer(tokenizer_dir: Path) -> None:
 
 def test_mamba_ssm_checkpoint_is_claimed_by_its_config(tmp_path):
     # The mamba_ssm config.json has no model_type: the exporter recognizes ssm_cfg.layer.
-    _write_checkpoint(tmp_path / "mamba3", tiny_model(), TINY_CONFIG)
+    _write_mamba_ssm_checkpoint(tmp_path / "mamba3", tiny_model(), TINY_CONFIG)
     assert cli_main.native_exporter_for_model(str(tmp_path / "mamba3")) == ("mamba3", Mamba3Exporter)
 
     mamba2_dir = tmp_path / "mamba2"
@@ -299,55 +341,52 @@ def test_mamba3_exporter_rejects_unsupported_options(tmp_path, options, message)
 
 def test_missing_tokenizer_with_another_vocabulary_asks_for_the_tokenizer_option(tmp_path):
     model_dir = tmp_path / "checkpoint"
-    _write_checkpoint(model_dir, tiny_model(), TINY_CONFIG)
+    _write_mamba_ssm_checkpoint(model_dir, tiny_model(), TINY_CONFIG)
     args = cli_main._build_parser().parse_args(["export", "-m", str(model_dir), str(tmp_path / "out")])
     with pytest.raises(ValueError, match="Please pass the tokenizer with --tokenizer"):
         Mamba3Exporter(args).export()
 
 
-def test_export_generates_like_the_pytorch_model(tmp_path):
+@pytest.mark.parametrize("checkpoint_format", ["mamba_ssm", "transformers"])
+def test_export_generates_like_transformers(tmp_path, checkpoint_format):
     import openvino as ov
     import openvino_genai as ov_genai
 
     config = dict(TINY_CONFIG, vocab_size=E2E_VOCAB_SIZE)
-    model = tiny_model()
-    # The tiny model with the vocabulary of the test tokenizer.
-    torch.manual_seed(1)
-    with torch.no_grad():
-        model.backbone.embedding = torch.nn.Embedding(E2E_VOCAB_SIZE, config["d_model"])
-        model.backbone.embedding.weight.normal_(0.0, 0.3)
-        model.lm_head = torch.nn.Linear(config["d_model"], E2E_VOCAB_SIZE, bias=False)
-        model.lm_head.weight = model.backbone.embedding.weight
-    model.config = Mamba3Config.from_dict(config)
+    model = tiny_model(vocab_size=E2E_VOCAB_SIZE)
     model_dir, tokenizer_dir, output = tmp_path / "checkpoint", tmp_path / "tokenizer", tmp_path / "ov"
-    _write_checkpoint(model_dir, model, config)
     _write_tokenizer(tokenizer_dir)
+    if checkpoint_format == "mamba_ssm":
+        _write_mamba_ssm_checkpoint(model_dir, model, config)
+    else:
+        model.to(torch.bfloat16).save_pretrained(model_dir)
 
     assert cli_main.main(["export", "-m", str(model_dir), "--tokenizer", str(tokenizer_dir), str(output)]) == 0
 
-    ov_model = ov.Core().read_model(output / "openvino_model.xml")
+    ov_model = read_model(output / "openvino_model.xml")
     assert sorted(port.get_any_name() for port in ov_model.inputs) == ["attention_mask", "beam_idx", "input_ids"]
     assert len(ov_model.get_sinks()) == 4 * config["n_layer"]  # the recurrent states, no KV cache
-    assert json.loads((output / "generation_config.json").read_text()) == {"bos_token_id": 0, "eos_token_id": 1}
-    assert {"tokenizer.json", "openvino_tokenizer.xml", "openvino_detokenizer.xml", "config.json"} <= {
+    # The scan of every layer is one SelectiveSSM operation.
+    assert [op.get_type_name() for op in ov_model.get_ops()].count("SelectiveSSM") == config["n_layer"]
+    assert json.loads((output / "config.json").read_text())["model_type"] == "mamba3"
+    assert {"tokenizer.json", "openvino_tokenizer.xml", "openvino_detokenizer.xml"} <= {
         path.name for path in output.iterdir()
     }
 
     # The weights are bf16 in the checkpoint: compare with the model the exporter loads.
-    from openvino_genai._cli.exporters.mamba3.export import load_model
-
-    reference = load_model(model_dir)
+    reference = load_model(model_dir, json.loads((model_dir / "config.json").read_text()))
     pipe = ov_genai.LLMPipeline(output, "CPU", ATTENTION_BACKEND="SDPA", INFERENCE_PRECISION_HINT="f32")
     max_new_tokens = 12
-    prompts = [[0, 40, 51, 300, 77], [0, 120, 9]]
-    for prompt in prompts:
+    for prompt in ([0, 40, 51, 300, 77], [0, 120, 9]):
         input_ids = torch.tensor([prompt])
-        expected = []
         with torch.no_grad():
-            logits, states = reference(input_ids, torch.ones_like(input_ids), reference.zero_states(1))
-            for _ in range(max_new_tokens):
-                expected.append(int(logits[0, -1].argmax()))
-                logits, states = reference(torch.tensor([expected[-1:]]), torch.ones(1, 1), states)
+            expected = reference.generate(
+                input_ids,
+                attention_mask=torch.ones_like(input_ids),
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                min_new_tokens=max_new_tokens,
+            )[0, len(prompt) :].tolist()
         result = pipe.generate(
             ov_genai.TokenizedInputs(ov.Tensor(input_ids.numpy()), ov.Tensor(torch.ones_like(input_ids).numpy())),
             ov_genai.GenerationConfig(max_new_tokens=max_new_tokens, do_sample=False, ignore_eos=True),

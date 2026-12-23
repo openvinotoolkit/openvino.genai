@@ -671,7 +671,7 @@ export const LLM_MODELS: LLMModelType[] = [
     ],
   },
   {
-    architecture: 'MambaLMHeadModel',
+    architecture: 'Mamba3ForCausalLM',
     models: [
       {
         name: 'Mamba-3 (SISO)',
