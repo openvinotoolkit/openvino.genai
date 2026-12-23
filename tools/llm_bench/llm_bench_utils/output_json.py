@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 from llm_bench_utils.gen_output_data import get_end_to_end_token_throughput
 from llm_bench_utils.memory_monitor import MemoryUnit, MemThreadHandler
 
@@ -152,7 +153,9 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
     if len(results_averaged) > 0:
         output_result['perfdata']['results_averaged'] = results_averaged
 
-    with open(report_file, 'w') as outfile:
+    out_file = Path(report_file)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_file, 'w', encoding='utf-8') as outfile:
         json.dump(output_result, outfile, indent=4)
 
 
