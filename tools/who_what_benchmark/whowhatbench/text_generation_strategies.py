@@ -333,6 +333,9 @@ class KLDivergencyGeneration(BaseGenerationStrategy):
                 "return_dict": True,
                 "attention_mask": torch.ones(chunk_input_ids.shape, dtype=torch.long, device=chunk_input_ids.device),
             }
+            if model.config.model_type in ("qwen3_5", "qwen3_5_moe"):
+                # Qwen3.5 expects modality ids; 0 marks text tokens.
+                model_inputs["mm_token_type_ids"] = torch.zeros_like(chunk_input_ids, dtype=torch.int32)
             outputs = model(**model_inputs)
 
             logits_start = chunk_len // 2

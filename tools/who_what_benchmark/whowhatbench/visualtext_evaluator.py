@@ -23,6 +23,7 @@ from .utils import (
     fix_phi3_v_eos_token_id,
 )
 from .inputs_preprocessors import MODEL_TYPE_TO_CLS_MAPPING
+from .artifacts_manager import Metrics
 
 DEF_VIDEO_FRAMES_AMOUNT = 10
 DEF_VIDEO_FRAMES_AMOUNT_GEMMA4 = 32
@@ -52,6 +53,11 @@ class VisualTextEvaluator(TextEvaluator):
         generation_config_extra=None,
         language="en",
         long_prompt=True,
+        metrics_list=None,
+        kld_ctx=None,
+        kld_chunk=None,
+        is_genai=False,
+        output_dir=None,
     ) -> None:
         self.processor = processor
         self.is_image_input = task_type == "visual-text"
@@ -67,7 +73,7 @@ class VisualTextEvaluator(TextEvaluator):
             tokenizer=tokenizer,
             gt_data=gt_data,
             test_data=test_data,
-            metrics="similarity",
+            metrics_list=metrics_list,
             similarity_model_id=similarity_model_id,
             max_new_tokens=max_new_tokens,
             crop_question=crop_question,
@@ -77,9 +83,16 @@ class VisualTextEvaluator(TextEvaluator):
             generation_config_extra=self.generation_config_extra,
             language=language,
             long_prompt=long_prompt,
+            kld_ctx=kld_ctx,
+            kld_chunk=kld_chunk,
+            is_genai=is_genai,
+            output_dir=output_dir,
         )
 
     def score(self, model_or_data, gen_answer_fn=None, **kwargs):
+        if Metrics.KL_DIVERGENCY.value in self.metrics_list:
+            return super().score(model_or_data, gen_answer_fn, **kwargs)
+
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
@@ -118,7 +131,7 @@ class VisualTextEvaluator(TextEvaluator):
     def worst_examples(self, top_k: int = 5, metric="similarity"):
         assert self.last_cmp is not None
 
-        if metric in ["SDT", "SDT norm"]:
+        if metric in ["SDT", "SDT norm", "kl_divergency"]:
             res = self.last_cmp.nlargest(top_k, metric)
         else:
             res = self.last_cmp.nsmallest(top_k, metric)
@@ -127,7 +140,11 @@ class VisualTextEvaluator(TextEvaluator):
 
         return res
 
-    def _generate_data(self, model, gen_answer_fn=None, generation_config=None, output_dir=None):
+    def _generate_data(self, model, gen_answer_fn=None, generation_config=None,
+                       reference_token_ids_path=None, output_dir=None):
+        if Metrics.KL_DIVERGENCY.value in self.metrics_list:
+            return super()._generate_data(model, gen_answer_fn, generation_config, reference_token_ids_path, output_dir)
+
         def default_gen_answer(
             model,
             prompt,

@@ -20,6 +20,16 @@ PROMPTS_FILE = 'text_prompts.yaml'
 LONG_PROMPTS_FILE = 'text_long_prompts.yaml'
 
 
+def split_into_token_blocks(tokenizer, texts, block_size):
+    """Joins non-empty texts and splits them into blocks of `block_size` tokens, dropping the incomplete tail."""
+    corpus = "\n\n".join(text for text in texts if isinstance(text, str) and text.strip())
+    token_ids = tokenizer(corpus, add_special_tokens=False)["input_ids"]
+    return [
+        tokenizer.decode(token_ids[start:start + block_size], clean_up_tokenization_spaces=False)
+        for start in range(0, len(token_ids) - block_size + 1, block_size)
+    ]
+
+
 @register_evaluator("text")
 class TextEvaluator(BaseEvaluator):
     def __init__(
@@ -109,6 +119,9 @@ class TextEvaluator(BaseEvaluator):
             )
         else:
             self.gt_data = pd.read_csv(gt_data, keep_default_na=False)
+            if Metrics.KL_DIVERGENCY.value in self.metrics_list:
+                # KLD compares the reference and the target sample by sample.
+                self.gt_data = self.gt_data.iloc[: self.num_samples]
 
         # Take language ground truth if no base model provided
         if self.language is None and "language" in self.gt_data.columns:
@@ -216,6 +229,10 @@ class TextEvaluator(BaseEvaluator):
                 else:
                     data = {"prompts": list(self.test_data)}
                 data = pd.DataFrame.from_dict(data)
+            if Metrics.KL_DIVERGENCY.value in self.metrics_list and self.kld_ctx and self.tokenizer is not None:
+                # The dataset is scored as one text split into kld_ctx-token blocks.
+                blocks = split_into_token_blocks(self.tokenizer, data["prompts"], self.kld_ctx)
+                data = pd.DataFrame({"prompts": blocks})
         else:
             prompts_file_path = LONG_PROMPTS_FILE if self.long_prompt else PROMPTS_FILE
             data_path = files('whowhatbench.prompts').joinpath(prompts_file_path)

@@ -658,7 +658,8 @@ def check_args(args):
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 
-    if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text":
+    visual_text_only_kld = args.model_type == "visual-text-only" and args.metrics == [Metrics.KL_DIVERGENCY.value]
+    if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text" and not visual_text_only_kld:
         raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
 
 
@@ -1387,6 +1388,10 @@ def create_evaluator(base_model, args):
     # task = TasksManager.infer_task_from_model(config._name_or_path)
     # TODO: Add logic to auto detect task based on model_id (TaskManager does not work for locally saved models)
     task = args.model_type
+    kld_reference_dir = None
+    if args.metrics == [Metrics.KL_DIVERGENCY.value]:
+        # Keep the reference logits next to --gt-data instead of the working directory.
+        kld_reference_dir = os.path.join(os.path.dirname(os.path.abspath(args.gt_data)), "reference")
 
     try:
         EvaluatorCLS = EVALUATOR_REGISTRY[task]
@@ -1433,6 +1438,7 @@ def create_evaluator(base_model, args):
                 metrics_list=args.metrics,
                 is_genai=args.genai,
                 is_llamacpp=args.llamacpp,
+                output_dir=kld_reference_dir,
             )
         elif task == "text-agent" or task == "visual-text-agent":
             tokenizer = load_tokenizer(args)
@@ -1544,6 +1550,11 @@ def create_evaluator(base_model, args):
                 generation_config_extra=args.generation_config_extra,
                 language=args.language,
                 long_prompt=(not args.short_prompt),
+                metrics_list=args.metrics,
+                kld_ctx=args.kld_ctx,
+                kld_chunk=args.kld_chunk,
+                is_genai=args.genai,
+                output_dir=kld_reference_dir,
             )
         elif task in ("image-to-image", "multi-image-to-image"):
             resolution = None
@@ -2061,10 +2072,9 @@ def main():
             "visual-video-text",
             "visual-text-chat",
             "speech-recognition",
-            "visual-text-only",
         ]:
             print_text_results(evaluator)
-        elif args.model_type in ["text"]:
+        elif args.model_type in ["text", "visual-text-only"]:
             for metrcis in args.metrics:
                 print_text_results_metrics_list(evaluator, metrcis)
         elif (

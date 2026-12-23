@@ -2,7 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from whowhatbench.text_evaluator import TextEvaluator
+
+from whowhatbench.text_evaluator import TextEvaluator, split_into_token_blocks
+
+
+class _CharTokenizer:
+    def __call__(self, text, add_special_tokens=True):
+        return {"input_ids": [ord(char) for char in text]}
+
+    def decode(self, token_ids, clean_up_tokenization_spaces=False):
+        return "".join(chr(token_id) for token_id in token_ids)
+
+
+def test_split_into_token_blocks_skips_empty_texts_and_incomplete_tail():
+    assert split_into_token_blocks(_CharTokenizer(), ["abcd", " ", "efg"], block_size=4) == ["abcd", "\n\nef"]
 
 
 def test_text_evaluator_batch_generation_path(monkeypatch):
