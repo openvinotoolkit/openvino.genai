@@ -17,9 +17,9 @@
 #include "logger.hpp"
 #include "lora/helper.hpp"
 #include "openvino/genai/image_generation/t5_encoder_model.hpp"
-#include "openvino/genai/video_generation/autoencoder_kl_wan.hpp"
-#include "openvino/genai/video_generation/wan_transformer_3d_model.hpp"
 #include "utils.hpp"
+#include "video_generation/models/autoencoder_kl_wan.hpp"
+#include "video_generation/models/wan_transformer_3d_model.hpp"
 #include "video_generation/video_generation_utils.hpp"
 #include "video_generation/video_pipeline.hpp"
 

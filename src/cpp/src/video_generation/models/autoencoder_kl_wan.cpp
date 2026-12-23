@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "openvino/genai/video_generation/autoencoder_kl_wan.hpp"
+#include "video_generation/models/autoencoder_kl_wan.hpp"
 
 #include <cmath>
 #include <cstring>

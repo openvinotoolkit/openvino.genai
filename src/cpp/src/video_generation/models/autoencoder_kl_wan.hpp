@@ -11,7 +11,6 @@
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
-#include "openvino/genai/visibility.hpp"
 
 namespace ov::genai {
 
@@ -21,9 +20,9 @@ namespace ov::genai {
 /// (genai-cli), the first latent frame is decoded by 'openvino_model.xml' and every following one by
 /// 'openvino_model_with_cache.xml' with the feature cache of the causal convolutions, as diffusers decodes: the memory
 /// does not grow with the number of frames.
-class OPENVINO_GENAI_EXPORTS AutoencoderKLWan {
+class AutoencoderKLWan {
 public:
-    struct OPENVINO_GENAI_EXPORTS Config {
+    struct Config {
         size_t z_dim = 16;
         int64_t scale_factor_spatial = 8;
         int64_t scale_factor_temporal = 4;

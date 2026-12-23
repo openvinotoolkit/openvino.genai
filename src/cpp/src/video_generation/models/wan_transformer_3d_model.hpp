@@ -11,15 +11,14 @@
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
-#include "openvino/genai/visibility.hpp"
 
 namespace ov::genai {
 
 /// @brief Wrapper of the Wan transformer (diffusers `WanTransformer3DModel`) exported by optimum-intel.
 /// The model takes the latents unpacked, as [B, C, F, H, W], and computes the patch embedding and RoPE internally.
-class OPENVINO_GENAI_EXPORTS WanTransformer3DModel {
+class WanTransformer3DModel {
 public:
-    struct OPENVINO_GENAI_EXPORTS Config {
+    struct Config {
         size_t in_channels = 16;
         size_t out_channels = 16;
         /// (temporal, height, width) patch size

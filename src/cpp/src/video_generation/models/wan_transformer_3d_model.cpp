@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
-#include "openvino/genai/video_generation/wan_transformer_3d_model.hpp"
+#include "video_generation/models/wan_transformer_3d_model.hpp"
 
 #include <cstring>
 #include <fstream>
