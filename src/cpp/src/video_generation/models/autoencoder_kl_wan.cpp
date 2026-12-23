@@ -3,6 +3,7 @@
 
 #include "video_generation/models/autoencoder_kl_wan.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -44,6 +45,21 @@ ov::Tensor copy_frames(const ov::Tensor& src, size_t frame_dim, size_t begin, si
 /// Copies a [B, F, ...] tensor into frames [begin, begin + F) of a [B, F_total, ...] tensor.
 void paste_frames(const ov::Tensor& src, ov::Tensor& dst, size_t begin) {
     const ov::Shape src_shape = src.get_shape(), dst_shape = dst.get_shape();
+    // The video is allocated from the config's scale factors: a decoder that disagrees with them must not be copied
+    // past the end of it.
+    const bool frames_match = src_shape.size() == 5 && dst_shape.size() == 5 && src_shape[0] == dst_shape[0] &&
+                              std::equal(src_shape.begin() + 2, src_shape.end(), dst_shape.begin() + 2) &&
+                              src.get_element_type() == dst.get_element_type();
+    OPENVINO_ASSERT(frames_match,
+                    "VAE decoder output ",
+                    src_shape,
+                    " (",
+                    src.get_element_type(),
+                    ") does not match the video ",
+                    dst_shape,
+                    " (",
+                    dst.get_element_type(),
+                    "): the decoder disagrees with the VAE config");
     OPENVINO_ASSERT(begin + src_shape[1] <= dst_shape[1], "Decoded frames exceed the video length");
     size_t frame_bytes = src.get_element_type().size();
     for (size_t i = 2; i < src_shape.size(); ++i)
