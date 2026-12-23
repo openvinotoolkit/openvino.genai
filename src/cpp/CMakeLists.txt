@@ -120,6 +120,9 @@ if(NOT TARGET minja)
     if(NOT minja_POPULATED)
         FetchContent_Populate(minja)
 
+        include("${OpenVINOGenAI_SOURCE_DIR}/cmake/patch_minja.cmake")
+        ov_genai_patch_minja("${minja_SOURCE_DIR}")
+
         add_library(minja INTERFACE)
         target_include_directories(minja INTERFACE
             $<BUILD_INTERFACE:${minja_SOURCE_DIR}/include>

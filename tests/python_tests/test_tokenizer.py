@@ -1081,6 +1081,43 @@ What is the weather in Paris?assistant: {
 
 
 @pytest.mark.parametrize(
+    "arguments",
+    [{"city": "It's\nParis"}, json.dumps({"city": "It's\nParis"})],
+    ids=["object_arguments", "json_string_arguments"],
+)
+def test_apply_chat_template_python_style_tool_calls(tmp_path, arguments):
+    tokenizer = generate_tokenizer(tmp_path, ChatTemplates(None, None, None, None, None))
+    # Shortened LFM2 template: tool calls look like get_weather(city='Paris') and strings are escaped with
+    # the replace filter. It must be used as is, without replacing tool calls and tool responses with JSON.
+    template = (
+        "{% for m in messages %}<{{ m['role'] }}>"
+        "{% if m['tool_calls'] %}{% for tc in m['tool_calls'] %}"
+        "{% if tc['function']['arguments'] is string %}{{ raise_exception('arguments must be a mapping') }}{% endif %}"
+        "{{ tc['function']['name'] }}("
+        "{% for name, value in tc['function']['arguments'].items() %}"
+        "{{ name }}='{{ value | replace(\"'\", \"\\\\'\") | replace('\\n', '\\\\n') }}'"
+        "{% endfor %}){% endfor %}"
+        "{% else %}{{ m['content'] | replace('a', 'b', 1) }}{% endif %}"
+        "{% endfor %}"
+    )
+    history = [
+        {"role": "user", "content": "a a"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": arguments}}
+            ],
+        },
+        {"role": "tool", "name": "get_weather", "tool_call_id": "call_1", "content": "22C"},
+    ]
+
+    prompt = tokenizer.apply_chat_template(history, add_generation_prompt=False, chat_template=template)
+
+    assert prompt == "<user>b a<assistant>get_weather(city='It\\'s\\nParis')<tool>22C"
+
+
+@pytest.mark.parametrize(
     "property_dict",
     [
         {props.num_streams: 2},
