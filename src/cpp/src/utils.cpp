@@ -555,30 +555,49 @@ std::pair<std::string, ov::AnyMap> get_offloaded_embeddings_device_and_propertie
         resolved_device = "CPU";
     }
 
-    ov::AnyMap resolved_props = get_model_properties(properties, model_role, resolved_device);
+    // Global properties configure the pipeline device and are valid for any device of the same plugin
+    // (e.g. GPU and GPU.0). A device of another plugin gets only the cross-device ones.
+    const auto plugin_name = [](const std::string& device) {
+        return device.find(':') == std::string::npos ? device.substr(0, device.find('.')) : device;
+    };
+    ov::AnyMap global_props;
+    if (resolved_device == default_device) {
+        global_props = properties;
+    } else if (plugin_name(resolved_device) == plugin_name(default_device)) {
+        global_props = properties;
+        // A global DEVICE_ID selects the pipeline device and conflicts with an explicit GPU.<N>.
+        global_props.erase(ov::device::id.name());
+    } else {
+        global_props = filter_cross_device_properties(properties);
+    }
+    ov::AnyMap resolved_props = get_model_properties(global_props, model_role, resolved_device);
     return {std::move(resolved_device), std::move(resolved_props)};
 }
 
-ov::AnyMap filter_device_supported_properties(ov::Core& core, const std::string& device, const ov::AnyMap& properties) {
-    // Core-level properties are consumed by ov::Core and are not listed in the plugin's supported properties.
-    static const std::set<std::string> core_properties = {ov::cache_dir.name(),
-                                                          ov::cache_mode.name(),
-                                                          ov::cache_encryption_callbacks.name(),
-                                                          ov::enable_mmap.name(),
-                                                          ov::force_tbb_terminate.name()};
-    std::set<std::string> supported(core_properties);
-    // ov::Core::get_property() rejects meta device names with a device list (e.g. "AUTO:GPU,CPU"),
-    // so query the meta device itself.
-    const std::string query_device = device.substr(0, device.find(':'));
-    for (const auto& name : core.get_property(query_device, ov::supported_properties)) {
-        supported.insert(name);
-    }
-    // Meta keys are resolved later by get_model_properties() and sub-model constructors.
-    supported.insert({PER_MODEL_PROPERTIES, FORWARDED_ADAPTERS_PROPERTY, ov::device::properties.name()});
+namespace {
+
+// Properties that keep their meaning on any device: the ones consumed by ov::Core and the cache settings
+// that ov::Core passes on to the plugin. ENABLE_MMAP keeps offloaded weights memory-mapped.
+const std::set<std::string> cross_device_properties = {ov::cache_dir.name(),
+                                                       ov::cache_path.name(),
+                                                       ov::cache_model_path.name(),
+                                                       ov::cache_blob_id.name(),
+                                                       ov::enable_mmap.name(),
+                                                       ov::force_tbb_terminate.name(),
+                                                       ov::cache_mode.name(),
+                                                       ov::cache_encryption_callbacks.name(),
+                                                       // Resolved by get_model_properties(), sub-model
+                                                       // constructors and ov::Core for the target device.
+                                                       PER_MODEL_PROPERTIES,
+                                                       FORWARDED_ADAPTERS_PROPERTY,
+                                                       ov::device::properties.name()};
+
+}  // namespace
+
+ov::AnyMap filter_cross_device_properties(const ov::AnyMap& properties) {
     ov::AnyMap result;
     for (const auto& property : properties) {
-        // A global DEVICE_ID selects the pipeline device, not the sub-model device.
-        if (property.first != ov::device::id.name() && supported.count(property.first)) {
+        if (cross_device_properties.count(property.first)) {
             result.insert(property);
         }
     }

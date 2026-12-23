@@ -46,15 +46,8 @@ EmbeddingsModel::EmbeddingsModel(const VLMModelSource& source,
                                  const ov::AnyMap& properties) {
     ov::Core core = utils::singleton_core();
     // GPU pipelines run the embedding table on CPU.
-    auto [text_embeddings_device, text_embeddings_props] =
+    const auto [text_embeddings_device, text_embeddings_props] =
         utils::get_offloaded_embeddings_device_and_properties(properties, "text_embeddings", device);
-    if (text_embeddings_device != device) {
-        // Global properties target the pipeline device; drop the ones the embeddings device rejects.
-        text_embeddings_props = utils::get_model_properties(
-            utils::filter_device_supported_properties(core, text_embeddings_device, properties),
-            "text_embeddings",
-            text_embeddings_device);
-    }
     std::shared_ptr<ov::Model> m_model = source.read_model("text_embeddings", text_embeddings_props);
     // apply embedding postprocessing step by merging them into the model
     merge_postprocess(m_model, scale_emb);

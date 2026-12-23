@@ -315,52 +315,107 @@ TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, gpu_to_cpu_applies_cpu_devic
     EXPECT_EQ(props.count(ov::device::properties.name()), 0u);
 }
 
-TEST(TestFilterDeviceSupportedProperties, keeps_cpu_and_core_properties_only) {
-    ov::AnyMap props = {
+TEST(TestFilterCrossDeviceProperties, keeps_core_cache_and_meta_properties) {
+    const ov::AnyMap props = {
         {ov::cache_dir.name(), std::string("/tmp")},
-        {ov::hint::performance_mode.name(), ov::hint::PerformanceMode::LATENCY},
-        {"GPU_ENABLE_SDPA_OPTIMIZATION", true},
-        {ov::device::id.name(), std::string("1")},
+        {ov::cache_path.name(), std::string("/tmp")},
+        {ov::cache_model_path.name(), std::string("/models")},
+        {ov::cache_blob_id.name(), std::string("1")},
+        {ov::enable_mmap.name(), true},
+        {ov::force_tbb_terminate.name(), false},
+        {ov::cache_mode.name(), ov::CacheMode::OPTIMIZE_SPEED},
+        {ov::device::properties.name(), ov::AnyMap{{"CPU", ov::AnyMap{{"INFERENCE_NUM_THREADS", 2}}}}},
+        {PER_MODEL_PROPERTIES, ov::AnyMap{{TEXT_EMBEDDINGS_ROLE, ov::AnyMap{{"NUM_STREAMS", 1}}}}},
     };
-    ov::Core core;
-    auto filtered = filter_device_supported_properties(core, "CPU", props);
-    EXPECT_EQ(filtered.count(ov::cache_dir.name()), 1u);
-    EXPECT_EQ(filtered.count(ov::hint::performance_mode.name()), 1u);
-    EXPECT_EQ(filtered.count("GPU_ENABLE_SDPA_OPTIMIZATION"), 0u);
-    EXPECT_EQ(filtered.count(ov::device::id.name()), 0u);
-}
-
-TEST(TestFilterDeviceSupportedProperties, keeps_explicit_role_and_device_properties) {
-    ov::AnyMap props = {
-        {"GPU_ENABLE_SDPA_OPTIMIZATION", true},
-        {ov::device::properties.name(), ov::AnyMap{{"CPU", ov::AnyMap{{"INFERENCE_NUM_THREAD", 2}}}}},
-        {PER_MODEL_PROPERTIES, ov::AnyMap{{TEXT_EMBEDDINGS_ROLE, ov::AnyMap{{"NUM_STREAM", 1}}}}},
-    };
-    ov::Core core;
-    auto filtered = filter_device_supported_properties(core, "CPU", props);
-    EXPECT_EQ(filtered.count("GPU_ENABLE_SDPA_OPTIMIZATION"), 0u);
-    // Misspelled keys set for CPU or for the role reach the plugin, which rejects them.
-    auto merged = get_model_properties(filtered, TEXT_EMBEDDINGS_ROLE, "CPU");
-    EXPECT_EQ(merged.count("INFERENCE_NUM_THREAD"), 1u);
-    EXPECT_EQ(merged.count("NUM_STREAM"), 1u);
-}
-
-TEST(TestFilterDeviceSupportedProperties, queries_meta_device_without_device_list) {
-    ov::AnyMap props = {
-        {ov::cache_dir.name(), std::string("/tmp")},
-        {ov::hint::performance_mode.name(), ov::hint::PerformanceMode::LATENCY},
-        {"GPU_ENABLE_SDPA_OPTIMIZATION", true},
-        {ov::device::id.name(), std::string("1")},
-    };
-    ov::Core core;
-    for (const std::string device : {"AUTO", "AUTO:CPU"}) {
-        ov::AnyMap filtered;
-        ASSERT_NO_THROW(filtered = filter_device_supported_properties(core, device, props)) << device;
-        EXPECT_EQ(filtered.count(ov::cache_dir.name()), 1u) << device;
-        EXPECT_EQ(filtered.count(ov::hint::performance_mode.name()), 1u) << device;
-        EXPECT_EQ(filtered.count("GPU_ENABLE_SDPA_OPTIMIZATION"), 0u) << device;
-        EXPECT_EQ(filtered.count(ov::device::id.name()), 0u) << device;
+    auto filtered = filter_cross_device_properties(props);
+    for (const auto& property : props) {
+        EXPECT_EQ(filtered.count(property.first), 1u) << property.first;
     }
+}
+
+TEST(TestFilterCrossDeviceProperties, drops_device_properties) {
+    // Each of these configures the pipeline device; KV_CACHE_PRECISION=i8 and ENABLE_CPU_RESERVATION
+    // break a CPU sub-model of a GPU pipeline.
+    const ov::AnyMap props = {
+        {ov::hint::kv_cache_precision.name(), ov::element::i8},
+        {ov::hint::enable_cpu_reservation.name(), true},
+        {ov::hint::inference_precision.name(), ov::element::f16},
+        {ov::hint::performance_mode.name(), ov::hint::PerformanceMode::THROUGHPUT},
+        {ov::device::id.name(), std::string("1")},
+        {"GPU_ENABLE_SDPA_OPTIMIZATION", true},
+    };
+    EXPECT_TRUE(filter_cross_device_properties(props).empty());
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, gpu_to_cpu_drops_global_device_properties) {
+    ov::AnyMap main_props = {
+        {ov::cache_dir.name(), std::string("/tmp")},
+        {ov::hint::kv_cache_precision.name(), ov::element::i8},
+        {ov::hint::enable_cpu_reservation.name(), true},
+        {ov::device::properties.name(), ov::AnyMap{{"CPU", ov::AnyMap{{"INFERENCE_NUM_THREADS", 4}}}}},
+        {PER_MODEL_PROPERTIES,
+         ov::AnyMap{{TEXT_EMBEDDINGS_ROLE, ov::AnyMap{{ov::hint::kv_cache_precision.name(), ov::element::u8}}}}},
+    };
+    auto [device, props] = get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "GPU");
+    EXPECT_EQ(device, "CPU");
+    EXPECT_EQ(props.count(ov::cache_dir.name()), 1u);
+    EXPECT_EQ(props.count(ov::hint::enable_cpu_reservation.name()), 0u);
+    // Values set for CPU or for the role still apply.
+    ASSERT_EQ(props.count("INFERENCE_NUM_THREADS"), 1u);
+    EXPECT_EQ(props.at("INFERENCE_NUM_THREADS").as<int>(), 4);
+    ASSERT_EQ(props.count(ov::hint::kv_cache_precision.name()), 1u);
+    EXPECT_EQ(props.at(ov::hint::kv_cache_precision.name()).as<ov::element::Type>(), ov::element::u8);
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, pipeline_device_keeps_global_properties) {
+    const ov::AnyMap main_props = {
+        {ov::hint::kv_cache_precision.name(), ov::element::i8},
+        {ov::hint::enable_cpu_reservation.name(), true},
+    };
+    for (const std::string default_device : {"CPU", "NPU", "AUTO:GPU,CPU"}) {
+        auto [device, props] =
+            get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, default_device);
+        EXPECT_EQ(device, default_device);
+        EXPECT_EQ(props.count(ov::hint::kv_cache_precision.name()), 1u) << default_device;
+        EXPECT_EQ(props.count(ov::hint::enable_cpu_reservation.name()), 1u) << default_device;
+    }
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, same_plugin_override_keeps_global_properties) {
+    // GPU and GPU.0 name the same device; global properties are valid for any device of the plugin.
+    const ov::AnyMap main_props = {
+        {ov::hint::inference_precision.name(), ov::element::f32},
+        {PER_MODEL_PROPERTIES, ov::AnyMap{{TEXT_EMBEDDINGS_ROLE, ov::AnyMap{{"device", std::string("GPU")}}}}},
+    };
+    for (const std::string default_device : {"GPU.0", "GPU.1", "GPU.0.1"}) {
+        auto [device, props] =
+            get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, default_device);
+        EXPECT_EQ(device, "GPU") << default_device;
+        EXPECT_EQ(props.count(ov::hint::inference_precision.name()), 1u) << default_device;
+    }
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, same_plugin_override_drops_global_device_id) {
+    // A global DEVICE_ID selects the pipeline device and conflicts with an explicit GPU.<N> override.
+    const ov::AnyMap main_props = {
+        {ov::device::id.name(), std::string("1")},
+        {ov::hint::inference_precision.name(), ov::element::f32},
+        {PER_MODEL_PROPERTIES, ov::AnyMap{{TEXT_EMBEDDINGS_ROLE, ov::AnyMap{{"device", std::string("GPU.0")}}}}},
+    };
+    auto [device, props] = get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "GPU");
+    EXPECT_EQ(device, "GPU.0");
+    EXPECT_EQ(props.count(ov::device::id.name()), 0u);
+    EXPECT_EQ(props.count(ov::hint::inference_precision.name()), 1u);
+}
+
+TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, same_device_keeps_global_device_id) {
+    const ov::AnyMap main_props = {
+        {ov::device::id.name(), std::string("1")},
+        {PER_MODEL_PROPERTIES, ov::AnyMap{{TEXT_EMBEDDINGS_ROLE, ov::AnyMap{{"device", std::string("GPU")}}}}},
+    };
+    auto [device, props] = get_offloaded_embeddings_device_and_properties(main_props, TEXT_EMBEDDINGS_ROLE, "GPU");
+    EXPECT_EQ(device, "GPU");
+    EXPECT_EQ(props.count(ov::device::id.name()), 1u);
 }
 
 TEST(TestGetOffloadedEmbeddingsDeviceAndProperties, explicit_role_device_is_passed_through) {
