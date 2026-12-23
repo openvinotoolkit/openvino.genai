@@ -62,8 +62,8 @@ def check_ltx2_5_distilled(model) -> None:
     ):
         raise ValueError(
             "LTX-2.5 is supported only with its distilled transformer currently, but this pipeline is set up for the "
-            f"full one (`transformer_full/` of Lightricks/LTX-2.5-Diffusers): its transformer config records {source!r},"
-            f"and its scheduler has use_dynamic_shifting={scheduler.get('use_dynamic_shifting')} and "
+            "full one (`transformer_full/` of Lightricks/LTX-2.5-Diffusers): its transformer config records "
+            f"{source!r}, and its scheduler has use_dynamic_shifting={scheduler.get('use_dynamic_shifting')} and "
             f"shift_terminal={scheduler.get('shift_terminal')}, while the distilled sigma schedule needs a scheduler "
             "that takes the sigmas as given."
         )
@@ -101,8 +101,8 @@ def ltx2_distilled_gen_video_fn(
     is_genai=False,
     **_ignored,
 ):
-    """Generation function of LTX-2.5 pipelines, with distilled version of the transformer: Diffusers,
-    Optimum Intel pipelines, and GenAI Text2VideoPipeline with `is_genai`.
+    """Generation function of LTX-2.5 pipelines with the distilled transformer: Diffusers and Optimum Intel
+    pipelines, and GenAI Text2VideoPipeline with `is_genai`.
 
     The recipe fixes the schedule and the guidance, so the evaluator's negative_prompt, num_inference_steps,
     guidance_scale and guidance_rescale are ignored. max_sequence_length is left at the pipeline default too.

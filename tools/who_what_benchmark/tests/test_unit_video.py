@@ -386,7 +386,7 @@ def test_match_frames_compares_the_common_frames_of_videos_of_one_size(caplog):
     assert "only the first 9 are compared" in caplog.text
 
 
-def test_match_frames_compares_the_only_videos_of_one_size(caplog):
+def test_match_frames_rejects_videos_of_different_sizes():
     gold = np.zeros((17, 32, 48, 3), dtype=np.uint8)  # 17 frames of 48x32
     larger = np.zeros((17, 64, 96, 3), dtype=np.uint8)  # 17 frames of 96x64
 
