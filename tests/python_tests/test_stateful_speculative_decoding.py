@@ -569,8 +569,9 @@ def test_eagle3_npu_prompt_at_cache_capacity(target_model, draft_model, prompt):
     assert token_ids.shape[1] >= 65
 
     for num_assistant_tokens in (0, 7):
-        config = ov_genai.GenerationConfig(max_new_tokens=2, ignore_eos=True, do_sample=False,
-                                           num_assistant_tokens=num_assistant_tokens)
+        config = ov_genai.GenerationConfig(
+            max_new_tokens=2, ignore_eos=True, do_sample=False, num_assistant_tokens=num_assistant_tokens
+        )
         for length in (63, 64, 65):
             ids = np.ascontiguousarray(token_ids[:, :length], dtype=np.int64)
             inputs = ov_genai.TokenizedInputs(ov.Tensor(ids), ov.Tensor(np.ones_like(ids)))
@@ -586,9 +587,12 @@ def test_eagle3_single_token_does_not_require_draft_capacity(target_model, draft
     target_model_path = download_and_convert_model(target_model).models_path
     draft_model_path = download_and_convert_model(draft_model).models_path
     npu_config = get_npu_llm_properties_for_test()
-    draft = ov_genai.draft_model(draft_model_path, "NPU", **(npu_config | {"MAX_PROMPT_LEN": 64, "MIN_RESPONSE_LEN": 0}))
-    pipe = ov_genai.LLMPipeline(target_model_path, "NPU", draft_model=draft,
-                               **(npu_config | {"MAX_PROMPT_LEN": 128, "MIN_RESPONSE_LEN": 0}))
+    draft = ov_genai.draft_model(
+        draft_model_path, "NPU", **(npu_config | {"MAX_PROMPT_LEN": 64, "MIN_RESPONSE_LEN": 0})
+    )
+    pipe = ov_genai.LLMPipeline(
+        target_model_path, "NPU", draft_model=draft, **(npu_config | {"MAX_PROMPT_LEN": 128, "MIN_RESPONSE_LEN": 0})
+    )
     token_ids = pipe.get_tokenizer().encode(prompt * 20).input_ids.data
     assert token_ids.shape[1] >= 127
 
