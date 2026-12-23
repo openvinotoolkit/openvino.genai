@@ -32,6 +32,9 @@ VISION_LORA_MODEL_ID = "optimum-intel-internal-testing/tiny-random-qwen3.5"
 # An architecture whose inputs embedder does not support visual LoRA.
 UNSUPPORTED_VISION_LORA_MODEL_ID = "optimum-intel-internal-testing/tiny-random-mistral3"
 UNSUPPORTED_LORA_MODULE = "targets a model part that this model doesn't apply LoRA to"
+VISION_TENSOR_PREFIX = "base_model.model.model.visual"
+# transformers<4.52 keeps the vision tower at the model root.
+LEGACY_VISION_TENSOR_PREFIX = "base_model.model.visual"
 
 pytestmark = pytest.mark.vlm
 
@@ -41,7 +44,9 @@ def model_id() -> str:
     return VISION_LORA_MODEL_ID
 
 
-def _build_vision_lora(models_path: Path, adapter_path: Path, rank: int = 2) -> int:
+def _build_vision_lora(
+    models_path: Path, adapter_path: Path, rank: int = 2, vision_prefix: str = VISION_TENSOR_PREFIX
+) -> int:
     """Creates a LoRA adapter targeting every linear layer of the vision merger sub-model.
 
     Layer names follow the PyTorch frontend convention `__module.<module path>/aten::linear/MatMul`,
@@ -61,7 +66,7 @@ def _build_vision_lora(models_path: Path, adapter_path: Path, rank: int = 2) -> 
         transpose_b = op.get_attributes()["transpose_b"]
         input_dim = weight_shape[1 if transpose_b else 0].get_length()
         output_dim = weight_shape[0 if transpose_b else 1].get_length()
-        key = f"base_model.model.model.visual.{module_path.group(1)}"
+        key = f"{vision_prefix}.{module_path.group(1)}"
         tensors[f"{key}.lora_A.weight"] = np.full((rank, input_dim), 0.5, dtype=np.float32)
         tensors[f"{key}.lora_B.weight"] = np.full((output_dim, rank), 0.5, dtype=np.float32)
 
@@ -76,6 +81,14 @@ def vision_lora(model_id: str, tmp_path_factory: pytest.TempPathFactory) -> tupl
     adapter_path = tmp_path_factory.mktemp("vision_lora") / "adapter.safetensors"
     assert _build_vision_lora(models_path, adapter_path) > 0, "No vision layer to adapt was found"
     return models_path, Adapter(str(adapter_path))
+
+
+@pytest.fixture(scope="module")
+def legacy_vision_lora(vision_lora, tmp_path_factory: pytest.TempPathFactory) -> Adapter:
+    models_path, _ = vision_lora
+    adapter_path = tmp_path_factory.mktemp("legacy_vision_lora") / "adapter.safetensors"
+    _build_vision_lora(models_path, adapter_path, vision_prefix=LEGACY_VISION_TENSOR_PREFIX)
+    return Adapter(str(adapter_path))
 
 
 @pytest.fixture(scope="module", params=ATTENTION_BACKEND)
@@ -138,6 +151,43 @@ def test_vlm_vision_lora_switched_per_generate(vision_lora, vision_lora_referenc
     assert generate(pipe) == alpha_1, "An omitted adapters argument must keep the configuration of the constructor"
     assert generate(pipe, adapters=dynamic(2.0)) == alpha_2, "Changing only the alpha must upload the new alpha"
     assert generate(pipe, adapters=AdapterConfig()) == without_adapters, "Dropping the adapter must undo it"
+
+
+def test_vlm_vision_lora_legacy_naming(
+    vision_lora, legacy_vision_lora, vision_lora_reference, cat_tensor: openvino.Tensor
+) -> None:
+    models_path, adapter = vision_lora
+    backend, without_adapters = vision_lora_reference
+    config = GenerationConfig(max_new_tokens=10, do_sample=False)
+
+    def dynamic(adapter: Adapter) -> AdapterConfig:
+        return AdapterConfig(adapter, 1.0, AdapterConfig.Mode.MODE_DYNAMIC)
+
+    def generate(pipe: VLMPipeline, **kwargs) -> str:
+        return pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=config, **kwargs).texts[0]
+
+    adapted = generate(VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=dynamic(adapter)))
+    assert adapted != without_adapters, "Equal references would make the checks below meaningless"
+
+    legacy_pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=dynamic(legacy_vision_lora))
+    assert generate(legacy_pipe) == adapted, "Vision tensors named by transformers<4.52 must be applied"
+
+    pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=dynamic(adapter))
+    assert generate(pipe, adapters=dynamic(legacy_vision_lora)) == adapted, (
+        "Vision tensors named by transformers<4.52 must be applied when passed to generate()"
+    )
+
+
+@pytest.mark.parametrize("backend", ATTENTION_BACKEND)
+def test_vlm_vision_lora_mixed_naming_rejected(backend, vision_lora, legacy_vision_lora) -> None:
+    models_path, adapter = vision_lora
+    adapters = AdapterConfig([adapter, legacy_vision_lora])
+    with pytest.raises(RuntimeError, match="LoRA adapters mix vision tensors named"):
+        VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=adapters)
+
+    pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=AdapterConfig(adapter))
+    with pytest.raises(RuntimeError, match="LoRA adapters mix vision tensors named"):
+        pipe.generate(PROMPTS[0], max_new_tokens=1, adapters=adapters)
 
 
 @pytest.mark.parametrize("with_tokenizer", [False, True])
@@ -251,7 +301,16 @@ def test_vlm_unsupported_visual_lora_generate(backend, unsupported_vision_lora_m
 
 
 @pytest.mark.parametrize("backend", ATTENTION_BACKEND)
-@pytest.mark.parametrize("module", ["model.visual.patch_embed.proj", "model.visual.pos_embed"])
+@pytest.mark.parametrize(
+    "module",
+    [
+        "model.visual.patch_embed.proj",
+        "model.visual.pos_embed",
+        # transformers<4.52 naming
+        "visual.patch_embed.proj",
+        "visual.pos_embed",
+    ],
+)
 def test_vlm_visual_lora_outside_merger_rejected(backend, module, vision_lora, tmp_path) -> None:
     from safetensors.numpy import save_file
 
