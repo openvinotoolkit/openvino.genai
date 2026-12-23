@@ -3,6 +3,8 @@
 
 #include "openvino/genai/text_streamer.hpp"
 
+#include <utility>
+
 namespace {
 bool is_incomplete(std::string& text) {
     // MSVC with /utf-8 fails to compile � directly with newline in string literal error.
@@ -17,6 +19,42 @@ constexpr size_t delay_n_tokens = 3;
 namespace ov {
 namespace genai {
 
+class TextParserStreamer::TextParserStreamerImpl {
+public:
+    TextParserStreamerImpl(TextParserStreamer& streamer, std::vector<std::shared_ptr<IncrementalParser>>&& parsers)
+        : m_streamer{streamer}, m_parsers{std::move(parsers)} {
+        m_parsed_message["content"] = "";
+    }
+
+    std::vector<int64_t> take_tokens(size_t last) {
+        const auto begin = m_streamer.m_tokens_cache.begin();
+        std::vector<int64_t> tokens(begin + m_first_unprinted, begin + last);
+        m_first_unprinted = last;
+        return tokens;
+    }
+
+    CallbackTypeVariant operator()(std::string text) {
+        const auto& lengths = m_streamer.m_decoded_lengths;
+        // A subclass may also invoke the text callback without a decoded token prefix.
+        if (lengths.size() < delay_n_tokens) {
+            return parse(std::move(text), std::vector<int64_t>{});
+        }
+        size_t last = lengths.size() - delay_n_tokens + 1;
+        // Keep already decoded zero-width tokens with the text they follow.
+        while (last < lengths.size() && lengths[last] == lengths[last - 1]) {
+            ++last;
+        }
+        return parse(std::move(text), take_tokens(last));
+    }
+
+    CallbackTypeVariant parse(std::string delta_text, const std::optional<std::vector<int64_t>>& delta_tokens);
+
+    TextParserStreamer& m_streamer;
+    std::vector<std::shared_ptr<IncrementalParser>> m_parsers;
+    JsonContainer m_parsed_message;
+    size_t m_first_unprinted = 0;
+};
+
 TextStreamer::TextStreamer(const Tokenizer& tokenizer,
                            std::function<ov::genai::CallbackTypeVariant(std::string)> callback,
                            const ov::AnyMap& detokenization_params) {
@@ -26,51 +64,38 @@ TextStreamer::TextStreamer(const Tokenizer& tokenizer,
 }
 
 StreamingStatus TextStreamer::write(int64_t token) {
-    std::stringstream res;
     m_tokens_cache.push_back(token);
     std::string text = m_tokenizer.decode(m_tokens_cache, m_additional_detokenization_params);
     m_decoded_lengths.push_back(text.length());
 
     if (!text.empty() && '\n' == text.back() && text.size() > m_printed_len) {
-        // Flush the cache after the new line symbol
-        res << std::string_view{text.data() + m_printed_len, text.size() - m_printed_len};
-
-        auto res_status = run_callback_if_needed(res.str());
-        m_tokens_cache.clear();
-        m_decoded_lengths.clear();
-        m_printed_len = 0;
-        return res_status;
+        return flush(text);
     }
 
     if (is_incomplete(text)) {
         m_decoded_lengths[m_decoded_lengths.size() - 1] = -1;
         // Don't print incomplete text
-        return run_callback_if_needed(res.str());
+        return StreamingStatus::RUNNING;
     }
 
     // In some cases adding the next token can shorten the text,
     // e.g. when apostrophe removing regex had worked after adding new tokens.
     // Printing several last tokens is delayed.
     if (m_decoded_lengths.size() < delay_n_tokens) {
-        return run_callback_if_needed(res.str());
+        return StreamingStatus::RUNNING;
     }
 
     compute_decoded_length_for_position(m_decoded_lengths.size() - delay_n_tokens);
 
-    auto print_until = m_decoded_lengths[m_decoded_lengths.size() - delay_n_tokens];
+    const int64_t print_until = m_decoded_lengths[m_decoded_lengths.size() - delay_n_tokens];
+    if (print_until < 0 || static_cast<size_t>(print_until) <= m_printed_len ||
+        static_cast<size_t>(print_until) > text.size()) {
+        return StreamingStatus::RUNNING;
+    }
 
-    if (print_until > -1 && print_until > m_printed_len) {
-        // It is possible to have a shorter text after adding new token.
-        // Print to output only if text length is increased.
-        res << std::string_view{text.data() + m_printed_len, print_until - m_printed_len} << std::flush;
-    }
-    
-    auto status = run_callback_if_needed(res.str());
-    
-    if (print_until > -1 && print_until > m_printed_len) {
-        m_printed_len = print_until;
-    }
-    return status;
+    const size_t start = m_printed_len;
+    m_printed_len = static_cast<size_t>(print_until);
+    return run_callback_if_needed(text.substr(start, m_printed_len - start));
 }
 
 void TextStreamer::compute_decoded_length_for_position(size_t cache_position) {
@@ -118,68 +143,45 @@ StreamingStatus TextStreamer::run_callback_if_needed(const std::string& text) {
     }
 }
 
-void TextStreamer::end() {
-    std::stringstream res;
-    std::string text = m_tokenizer.decode(m_tokens_cache, m_additional_detokenization_params);
-    if (text.size() <= m_printed_len)
-        return;
-    res << std::string_view{text.data() + m_printed_len, text.size() - m_printed_len} << std::flush;
-    m_tokens_cache.clear();
+StreamingStatus TextStreamer::flush(const std::string& text) {
+    std::string tail = text.size() > m_printed_len ? text.substr(m_printed_len) : std::string{};
+    // Save the unreported IDs before resetting the cache, even if they decode to no text.
+    using ParserCallback = std::reference_wrapper<TextParserStreamer::TextParserStreamerImpl>;
+    auto* parser = m_subword_callback.target<ParserCallback>();
+    auto tokens = parser ? parser->get().take_tokens(m_tokens_cache.size()) : std::vector<int64_t>{};
     m_decoded_lengths.clear();
+    m_tokens_cache.clear();
     m_printed_len = 0;
-    m_subword_callback(res.str());
-    return;
+
+    if (!parser) {
+        return run_callback_if_needed(tail);
+    }
+    // Any tokens retained as decoding context have already been reported.
+    parser->get().m_first_unprinted = m_tokens_cache.size();
+    if (tokens.empty()) {
+        return StreamingStatus::RUNNING;
+    }
+    return set_streaming_status(parser->get().parse(std::move(tail), std::move(tokens)));
+}
+
+void TextStreamer::end() {
+    flush(m_tokenizer.decode(m_tokens_cache, m_additional_detokenization_params));
 }
 
 StreamerBase::~StreamerBase() = default;
 
-// Is used to hide internal states of TextParserStreamer
-class TextParserStreamer::TextParserStreamerImpl {
-public:
-
-std::vector<std::shared_ptr<IncrementalParser>> m_parsers;
-JsonContainer m_parsed_message;
-
-TextParserStreamerImpl(std::vector<std::shared_ptr<IncrementalParser>> parsers) : m_parsers{parsers} {}
-
-};
-
-TextParserStreamer::TextParserStreamer(const Tokenizer& tokenizer, std::vector<std::shared_ptr<IncrementalParser>> parsers) 
-    : TextStreamer(tokenizer, [this](std::string s) -> CallbackTypeVariant {
-                return this->write(s);
-    }), m_pimpl{std::make_unique<TextParserStreamerImpl>(parsers)} {
-        m_pimpl->m_parsed_message["content"] = "";
-    }
+TextParserStreamer::TextParserStreamer(const Tokenizer& tokenizer, std::vector<std::shared_ptr<IncrementalParser>> parsers)
+    : TextStreamer(tokenizer, {}), m_pimpl{std::make_unique<TextParserStreamerImpl>(*this, std::move(parsers))} {
+    m_subword_callback = std::ref(*m_pimpl);
+}
 
 CallbackTypeVariant TextParserStreamer::write(std::string delta_text) {
-    // When 'write' is called with string, it means new chunk of tokens is decoded into text
+    return m_pimpl->parse(std::move(delta_text), std::vector<int64_t>{});
+}
 
-    auto flushed_tokens = std::vector<int64_t>();
-    if (delta_text.back() == '\n') {
-        // Flush all tokens
-        flushed_tokens.assign(m_tokens_cache.begin(), m_tokens_cache.end());
-    } else if (m_decoded_lengths.size() >= delay_n_tokens) {
-        // prompt          = "I was waiting for the bus.\n"
-        // tokens          = [2,2,  3,      45, 67, 89,4,2]
-        // decoded_lengths = [1,5,  13,     17, 21, 25,26,27]
-        // let printed_len = 13 (after "I was waiting")
-        // then delta_text = "for the bus.\n"
-        // delta_tokens = [45, 67, 89,4,2]
-        // delta_tokens = m_tokens_cache[4..end]
-
-        // Find where the last printed tokens are located based on m_printed_len and print_until
-        auto print_until = m_decoded_lengths[m_decoded_lengths.size() - delay_n_tokens];
-        auto first = std::upper_bound(m_decoded_lengths.begin(), m_decoded_lengths.end(), static_cast<long long>(m_printed_len))
-                     - m_decoded_lengths.begin();
-        auto last  = std::upper_bound(m_decoded_lengths.begin(), m_decoded_lengths.end(), static_cast<long long>(print_until))
-                     - m_decoded_lengths.begin();
-        
-        // Before calling base write from TextStreamer save the current token.
-        if (last >= first) {
-            flushed_tokens.assign(m_tokens_cache.begin() + first, m_tokens_cache.begin() + last);
-        }
-    }
-
+CallbackTypeVariant TextParserStreamer::TextParserStreamerImpl::parse(
+    std::string delta_text,
+    const std::optional<std::vector<int64_t>>& delta_tokens) {
     // Every time we start to cycle through iterative parsers we create a new delta_message.
     // Parsers should neither delete fields nor rewrite existing non-string data; they may only add fields
     // to delta_message or set string fields whose values will be concatenated with the accumulated message.
@@ -187,8 +189,8 @@ CallbackTypeVariant TextParserStreamer::write(std::string delta_text) {
 
     JsonContainer delta_message;
     // Iterate over all parsers and apply them to the message
-    for (auto& parser: m_pimpl->m_parsers) {
-        delta_text = parser->parse(delta_message, delta_text, flushed_tokens);
+    for (auto& parser : m_parsers) {
+        delta_text = parser->parse(delta_message, delta_text, delta_tokens);
         parser_last_status = parser->get_status();
         // If there is any stop status from parser we will stop streaming and this signal
         // has priority over streaming status from write method of TextStreamer.
@@ -200,8 +202,8 @@ CallbackTypeVariant TextParserStreamer::write(std::string delta_text) {
     }
     delta_message["content"] = delta_text;
     
-    m_pimpl->m_parsed_message.concatenate(delta_message);
-    auto stream_status = write(delta_message);
+    m_parsed_message.concatenate(delta_message);
+    auto stream_status = m_streamer.write(delta_message);
     if (parser_last_status != StreamingStatus::RUNNING) {
         // stopping statuses from parser have priority over status from write
         return parser_last_status;
@@ -214,6 +216,10 @@ JsonContainer TextParserStreamer::get_parsed_message() const {
 }
 
 void TextParserStreamer::reset() {
+    m_tokens_cache.clear();
+    m_decoded_lengths.clear();
+    m_printed_len = 0;
+    m_pimpl->m_first_unprinted = 0;
     m_pimpl->m_parsed_message = JsonContainer();
     m_pimpl->m_parsed_message["content"] = "";
     for (auto& parser : m_pimpl->m_parsers) {

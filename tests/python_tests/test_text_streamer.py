@@ -4,7 +4,7 @@
 import pytest
 from transformers import AutoTokenizer
 from huggingface_hub import snapshot_download
-from openvino_genai import Tokenizer, TextStreamer
+from openvino_genai import IncrementalParser, StreamingStatus, TextParserStreamer, TextStreamer, Tokenizer
 from utils.hugging_face import convert_and_save_tokenizer
 from utils.network import retry_request
 from optimum.intel.utils.import_utils import is_transformers_version
@@ -141,3 +141,71 @@ def test_encoded_prompts(tmp_path, encoded_prompt, model_id):
             streamer.write(token_chunk)
         streamer.end()
         assert ''.join(accumulated) == ov_tokenizer.decode(encoded_prompt)
+
+
+@pytest.fixture(scope="module")
+def parser_tokenizer(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("parser_tokenizer")
+    model_cached = snapshot_download("hf-internal-testing/tiny-random-gpt2", allow_patterns=["*.json", "*.txt"])
+    hf_tokenizer = retry_request(lambda: AutoTokenizer.from_pretrained(model_cached))
+    convert_and_save_tokenizer(hf_tokenizer, tmp_path)
+    return Tokenizer(tmp_path)
+
+
+@pytest.fixture
+def recording_streamer(parser_tokenizer):
+    calls = []
+
+    class Recorder(IncrementalParser):
+        def parse(self, delta_message, delta_text, delta_tokens=None):
+            calls.append((delta_text, delta_tokens))
+            return delta_text
+
+        def reset(self):
+            calls.clear()
+
+    class Streamer(TextParserStreamer):
+        def write(self, message):
+            return StreamingStatus.RUNNING
+
+    return Streamer(parser_tokenizer, [Recorder()]), calls
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3, 5])
+def test_parser_delta_tokens(parser_tokenizer, recording_streamer, chunk_size):
+    tokenizer = parser_tokenizer
+    streamer, calls = recording_streamer
+    for text in [
+        "",
+        "A",
+        "ABCD\nEFG\nHI",
+        "AB\nCD",
+        "AB\u20acCD\n",
+        "A\n<|endoftext|>",
+        "<|endoftext|>",
+        "A<|endoftext|><|endoftext|>",
+        "BC",
+    ]:
+        calls.clear()
+        tokens = tokenizer.encode(text, add_special_tokens=False).input_ids.data[0].tolist()
+        for chunk in chunks(tokens, chunk_size):
+            streamer._write(chunk)
+        streamer.end()
+        streamer.end()
+
+        assert [token for _, ids in calls for token in ids] == tokens
+        assert "".join(delta for delta, _ in calls) == tokenizer.decode(tokens)
+        for delta, ids in calls:
+            assert ids
+            assert tokenizer.decode(ids) == delta
+
+
+def test_parser_reset_discards_pending_tokens(parser_tokenizer, recording_streamer):
+    streamer, calls = recording_streamer
+    tokens = parser_tokenizer.encode("ABCD", add_special_tokens=False).input_ids.data[0].tolist()
+    streamer._write(tokens)
+    assert calls == [(parser_tokenizer.decode(tokens[:-2]), tokens[:-2])]
+    streamer.reset()
+    streamer._write(tokens[-1:])
+    streamer.end()
+    assert calls == [(parser_tokenizer.decode(tokens[-1:]), tokens[-1:])]
