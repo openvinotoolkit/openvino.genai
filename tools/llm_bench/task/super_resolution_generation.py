@@ -116,7 +116,7 @@ def get_ldm_image_prompt(args):
         if len(image_param_list) > 0:
             for image, source in model_utils.with_prompt_files(image_param_list, sources):
                 if source:
-                    image["prompt"] = os.path.join(os.path.dirname(source), image["prompt"].replace("./", ""))
+                    image["prompt"] = model_utils.resolve_media_file_path(image["prompt"], source)
                 images.append(image)
     else:
         images.append({'prompt': output_data_list[0]})
