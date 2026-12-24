@@ -169,6 +169,22 @@ Tensor init_attention_mask(const Tensor& input_ids) {
     return attention_mask;
 }
 
+void validate_tokenized_inputs(const TokenizedInputs& inputs) {
+    OPENVINO_ASSERT(inputs.input_ids.get_element_type() == ov::element::i64,
+                    "input_ids tensor element type should be an i64");
+    OPENVINO_ASSERT(inputs.input_ids.get_shape().size() == 2,
+                    "input_ids tensor should be of rank 2 with shape [batch_size, seq_len]");
+    OPENVINO_ASSERT(inputs.attention_mask.get_element_type() == ov::element::i64,
+                    "attention_mask tensor element type should be an i64");
+    OPENVINO_ASSERT(inputs.attention_mask.get_shape().size() == 2,
+                    "attention_mask tensor should be of rank 2 with shape [batch_size, seq_len]");
+    OPENVINO_ASSERT(inputs.input_ids.get_shape() == inputs.attention_mask.get_shape(),
+                    "input_ids and attention_mask tensors should have the same shape, got ",
+                    inputs.input_ids.get_shape(),
+                    " and ",
+                    inputs.attention_mask.get_shape());
+}
+
 /**
  * Initializes position ids based on attention mask and starting position
  */
@@ -181,6 +197,11 @@ void initialize_position_ids(ov::Tensor& position_ids, const ov::Tensor& attenti
                     "attention_mask tensor element type should be an i64");
     OPENVINO_ASSERT(attention_mask.get_shape().size() == 2,
                     "attention_mask tensor should of rank 2 with shape [batch_size, seq_len]");
+    OPENVINO_ASSERT(position_ids.get_shape() == attention_mask.get_shape(),
+                    "position_ids and attention_mask tensors should have the same shape, got ",
+                    position_ids.get_shape(),
+                    " and ",
+                    attention_mask.get_shape());
 
     const size_t batch_size = attention_mask.get_shape()[0];
     const size_t seq_length = attention_mask.get_shape()[1];

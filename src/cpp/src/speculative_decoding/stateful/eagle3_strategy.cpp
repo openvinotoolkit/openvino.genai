@@ -1370,6 +1370,7 @@ EncodedResults StatefulEagle3LLMPipeline::generate_tokens(const EncodedInputs& i
     if (const auto* tensor_input = std::get_if<ov::Tensor>(&inputs)) {
         input_ids = *tensor_input;
     } else if (const auto* tokenized_input = std::get_if<TokenizedInputs>(&inputs)) {
+        ov::genai::utils::validate_tokenized_inputs(*tokenized_input);
         input_ids = tokenized_input->input_ids;
     }
 

@@ -424,6 +424,7 @@ EncodedResults StatefulSpeculativeLLMPipeline::generate_tokens(const EncodedInpu
         input_ids = *data;
         attention_mask = ov::genai::utils::init_attention_mask(input_ids);
     } else if (auto data = std::get_if<TokenizedInputs>(&inputs)) {
+        ov::genai::utils::validate_tokenized_inputs(*data);
         input_ids = data->input_ids;
         attention_mask = data->attention_mask;
     }
