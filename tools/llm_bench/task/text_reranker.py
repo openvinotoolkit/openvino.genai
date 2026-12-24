@@ -456,6 +456,8 @@ def get_texts_from_file(args: dict) -> list:
             log.info(f"Read texts from {input_texts_file}")
             with open(input_texts_file, "r", encoding="utf-8") as f:
                 for line in f:
+                    if not line.strip():
+                        continue
                     data = json.loads(line)
                     texts_list.append(data["text"])
     else:
