@@ -88,7 +88,7 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
     fdt_list = []  # each value = the position of first divergent (different) token.
     sdt_list = []  # each value = number of tokens to correct in the prediction.
     sdtn_list = []  # each value = share of tokens to correct in the prediction
-    fdt_max = []  # each value = total number of tokens in the reference
+    fdt_norms = []  # each value = share of matched tokens until the first divergent one
     for a_answer, b_answer in zip(answers_gold, answers_prediction):
         # in chat mode - gold, prediction are list of answers
         # let's check only last answer
@@ -117,20 +117,19 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
             sdt_list.append(0)
             fdt_list.append(0)
             sdtn_list.append(0)
-            fdt_max.append(0)
+            # Nothing diverged. A zero reference length cannot be the denominator.
+            fdt_norms.append(1.0)
         elif a_indexes and not b_indexes:
             sdt_list.append(len(a_indexes))
             fdt_list.append(0)
             sdtn_list.append(1)
-            fdt_max.append(len(a_indexes))
+            fdt_norms.append(0.0)
         elif not a_indexes and b_indexes:
             sdt_list.append(len(b_indexes))
             fdt_list.append(0)
             sdtn_list.append(1)
-            fdt_max.append(0)
+            fdt_norms.append(0.0)
         else:
-            fdt_max.append(len(a_indexes))
-
             # autojunk is off: for answers of 200+ tokens it skips frequent tokens such as
             # punctuation when matching, which inflates SDT and can shorten FDT.
             matcher = SequenceMatcher(None, a_indexes, b_indexes, autojunk=False)
@@ -140,6 +139,7 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
             if a == 0 and b == 0:
                 fdt = blocks[0].size
             fdt_list.append(fdt)
+            fdt_norms.append(fdt / len(a_indexes))
 
             num_matched = sum(block.size for block in blocks)
             length = max(len(a_indexes), len(b_indexes))
@@ -158,11 +158,10 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
                     matched = b_indexes[b : b + size + 1]
                     print(matched)
                     print(tokenizer.decode(matched))
-    fdt_max = np.average(fdt_max)
     metric_per_question = {
         "FDT": fdt_list,
         "SDT": sdt_list,
-        "FDT norm": np.array(fdt_list) / fdt_max,
+        "FDT norm": np.array(fdt_norms),
         "SDT norm": sdtn_list,
     }
 
@@ -170,7 +169,7 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
     metric_dict = {
         "FDT": fdt_avg,
         "SDT": np.average(sdt_list),
-        "FDT norm": fdt_avg / fdt_max,
+        "FDT norm": np.average(fdt_norms),
         "SDT norm": np.average(sdtn_list),
     }
 
@@ -416,7 +415,7 @@ class RerankingSimilarity:
                 scores_diff = self.MISSING_DOCUMENT_PENALTY
                 if document_idx in prediction_scores:
                     scores_diff = abs(gold_score - prediction_scores[document_idx])
-                per_query_text.append(scores_diff.item())
+                per_query_text.append(float(scores_diff))
 
             metric_per_query.append(per_query_text)
             dist = np.linalg.norm(per_query_text)
@@ -506,12 +505,10 @@ class VideoSimilarity:
             diff = video[i + 1].astype(np.float32) - video[i].astype(np.float32)
             differences.append(diff)
 
-        # Convert to tensor [-1, 1] range as LPIPS expects
-        differences = torch.Tensor(np.array(differences))
-        max_diff = differences.abs().max()
-        # if no changes occurred, max_diff will be 0; no normalization is required
-        if max_diff.item() != 0.0:
-            differences = differences / max_diff
+        # Convert to tensor [-1, 1] range as LPIPS expects.
+        # Differences of uint8 frames are in [-255, 255], so divide by the fixed range
+        # instead of each video's own max: gold and prediction stay on the same scale.
+        differences = torch.Tensor(np.array(differences)) / 255.0
         return differences.permute(0, 3, 1, 2)
 
     def get_temporal_lpips(self, gold_video: np.ndarray, pred_video: np.ndarray):
