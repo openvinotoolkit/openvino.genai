@@ -267,11 +267,13 @@ TEST_P(VerifierCheckpointTest, real_sampler_acceptance_promotes_linear_attention
         std::vector<int64_t> candidates;
         size_t expected_depth;
         int64_t stop_token;
+        bool trim_stop_string = false;
     };
     const std::vector<AcceptanceCase> cases{
         {{4, 2, 3}, 1, -1},
         {{1, 4, 3}, 2, -1},
         {{1, 2, 3}, 4, -1},
+        {{1, 2, 3}, 4, -1, true},
         {{1, 2, 3}, 2, 2},
         // No trailing candidates to roll back, but the bonus row was not sampled.
         {{1, 2, 3}, 3, 3},
@@ -334,6 +336,13 @@ TEST_P(VerifierCheckpointTest, real_sampler_acceptance_promotes_linear_attention
         ASSERT_EQ(sampler_output.acceptance_by_sequence.count(sequence_id), 1u);
         EXPECT_EQ(sampler_output.acceptance_by_sequence.at(sequence_id).accepted_depth,
                   acceptance_case.expected_depth);
+        if (acceptance_case.trim_stop_string) {
+            // Model a stop-string match after verification: remove the last candidate and the bonus token.
+            sequence->remove_last_tokens(2);
+            sequence->set_status(SequenceStatus::FINISHED);
+            sequence->set_finish_reason(GenerationFinishReason::STOP);
+            ASSERT_EQ(sequence->get_prefix_identity_length(), 7u);
+        }
         EXPECT_EQ(sequence_group->get_num_processed_tokens(), prompt.size());
         auto& kv_block_manager = orchestrator->get_block_manager(CacheType::KV_CACHE);
         const size_t allocated_kv_blocks = kv_block_manager.get_block_tables(sequence_id).front().size();
@@ -351,10 +360,13 @@ TEST_P(VerifierCheckpointTest, real_sampler_acceptance_promotes_linear_attention
         EXPECT_FALSE(la_block_manager.has_temporary_blocks(sequence_id));
         const auto& kv_block_tables = orchestrator->get_kv_block_tables(sequence_id);
         ASSERT_FALSE(kv_block_tables.empty());
-        EXPECT_EQ(kv_block_tables.front().size(), expected_kv_blocks);
+        ASSERT_EQ(kv_block_tables.front().size(), expected_kv_blocks);
+        if (prefix_caching && accepted_endpoint % TEST_BLOCK_SIZE == 0) {
+            EXPECT_EQ(kv_block_tables.front().back()->has_published_hash(), !acceptance_case.trim_stop_string);
+        }
         EXPECT_EQ(kv_block_manager.num_free_blocks(),
               free_kv_blocks_before + allocated_kv_blocks - expected_kv_blocks);
-        EXPECT_EQ(sequence->has_finished(), acceptance_case.stop_token >= 0);
+        EXPECT_EQ(sequence->has_finished(), acceptance_case.stop_token >= 0 || acceptance_case.trim_stop_string);
         if (acceptance_case.stop_token >= 0) {
             EXPECT_EQ(sequence->get_finish_reason(), GenerationFinishReason::STOP);
         }
