@@ -1722,13 +1722,19 @@ def print_text_results(evaluator):
 
 
 def print_text_results_metrics_list(evaluator, metric_of_interest=None):
-    worst_examples = evaluator.worst_examples(top_k=5, metric=metric_of_interest)
+    if metric_of_interest == Metrics.TOKEN_SIMILARITY.value:
+        # token_similarity only collects tokens and has no score to rank the examples by
+        return
+
+    # divergency is reported as FDT, SDT and their normalized versions, there is no "divergency" column
+    score_column = "SDT norm" if metric_of_interest == Metrics.DIVERGENCY.value else metric_of_interest
+    worst_examples = evaluator.worst_examples(top_k=5, metric=score_column)
     for i, e in enumerate(worst_examples):
         logger.info(
             "======================================================================================================="
         )
         logger.info("## Prompt %d:\n%s\n", i + 1, e["prompt"])
-        logger.info("## %s value:%.4f\n", metric_of_interest, e[metric_of_interest])
+        logger.info("## %s value:%.4f\n", score_column, e[score_column])
 
         if metric_of_interest in [Metrics.DIVERGENCY.value, Metrics.SIMILARITY.value]:
             ref_text = ""
