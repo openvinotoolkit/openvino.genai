@@ -189,7 +189,9 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
         if (main_position_ids) {
             m_inputs_embedder->set_position_ids(create_draft_position_ids(main_position_ids));
         }
-        m_draft_generations.insert_or_assign(request_id, m_draft_pipeline->add_request(request_id, draft_input_embeds, draft_sampling_params));
+        m_awaiting_draft_generations.insert_or_assign(
+            request_id,
+            m_draft_pipeline->add_request(request_id, draft_input_embeds, draft_sampling_params));
         if (main_position_ids) {
             m_inputs_embedder->set_position_ids(main_position_ids);
         }
@@ -206,6 +208,9 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
 }
 
 void ContinuousBatchingPipeline::MtpDecodingImpl::align_request_pair_processed_prefix(uint64_t request_id) {
+    if (!m_main_pipeline->is_prefix_caching_enabled()) {
+        return;
+    }
     const auto main_group = m_main_pipeline->find_awaiting_request(request_id);
     const auto draft_group = m_draft_pipeline->find_awaiting_request(request_id);
     OPENVINO_ASSERT(main_group && draft_group, "MTP alignment requires both awaiting requests: ", request_id);

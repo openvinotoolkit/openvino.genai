@@ -293,7 +293,7 @@ GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
     // insert_or_assign drops a stale handle a finished request may leave under the same request_id.
     try {
         if (has_draft_request(main_sampling_params)) {
-            m_draft_generations.insert_or_assign(
+            m_awaiting_draft_generations.insert_or_assign(
                 request_id,
                 m_draft_pipeline->add_request(request_id, input_ids, make_draft_generation_config(main_sampling_params), prompt_ids));
         }
