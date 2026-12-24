@@ -82,3 +82,17 @@ def test_divergency_ignores_special_tokens(gold, prediction, expected_fdt, expec
 def test_divergency_sdt_counts_missing_tokens(gold, prediction, expected_sdt):
     _, per_question = _divergency(gold, prediction)
     assert list(per_question["SDT"]) == [expected_sdt]
+
+
+@pytest.mark.parametrize(
+    "gold, prediction, expected_fdt",
+    [
+        ("The cat sat Yes The cat sat on a mat", "The cat sat on a mat", 3),  # the longest match is not the prefix
+        ("The cat sat on", "The cat cat sat on", 2),  # the longest match takes a part of the prefix
+        ("The cat sat on a mat", "The cat", 2),  # truncated answer
+        ("The cat sat", "No cat sat", 0),  # first token differs
+    ],
+)
+def test_divergency_fdt_is_common_prefix_length(gold, prediction, expected_fdt):
+    _, per_question = _divergency(gold, prediction)
+    assert list(per_question["FDT"]) == [expected_fdt]
