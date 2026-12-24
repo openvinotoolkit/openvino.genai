@@ -87,13 +87,14 @@ def generation_config_to_hf(
 
     # copy penalties
     kwargs["repetition_penalty"] = generation_config.repetition_penalty
+    if generation_config.no_repeat_ngram_size != SIZE_MAX:
+        kwargs["no_repeat_ngram_size"] = generation_config.no_repeat_ngram_size
 
     if generation_config.is_beam_search():
         # beam search case
         kwargs["num_beam_groups"] = generation_config.num_beam_groups
         kwargs["num_beams"] = generation_config.num_beams
         kwargs["length_penalty"] = generation_config.length_penalty
-        kwargs["no_repeat_ngram_size"] = generation_config.no_repeat_ngram_size
         kwargs["num_return_sequences"] = generation_config.num_return_sequences
         kwargs["output_scores"] = True
 
@@ -344,7 +345,11 @@ def sanitize_model_id(model_id: str) -> str:
     return model_id.replace("/", "_")
 
 
-TRUST_REMOTE_CODE_MODELS = ("AngelSlim/Qwen3-1.7B_eagle3", "optimum-intel-internal-testing/tiny-random-qwen3-vl-eagle3")
+TRUST_REMOTE_CODE_MODELS = (
+    "AngelSlim/Qwen3-1.7B_eagle3",
+    "optimum-intel-internal-testing/tiny-random-qwen3-eagle3",
+    "optimum-intel-internal-testing/tiny-random-qwen3-vl-eagle3",
+)
 
 # Some models require optimum-cli export instead of the Python API path.
 # This maps model_id to the --task value used during export - CVS-183496

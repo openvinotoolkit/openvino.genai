@@ -92,9 +92,6 @@ public:
 
     ov::genai::SpeculativeDecodingMetrics get_speculative_decoding_metrics() const;
 
-    // Override to reset model states
-    void finish_chat() override;
-
 protected:
     // Override base class methods
     GenerationConfig resolve_generation_config(OptionalGenerationConfig generation_config) override;
