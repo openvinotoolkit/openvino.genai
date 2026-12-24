@@ -13,6 +13,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 | model-checker           | skill | `.github/skills/model-checker/SKILL.md`           |
 | model-analysis          | agent | `.github/agents/model-analysis.agent.md`          |
 | vlm-model-enabler       | skill | `.github/skills/vlm-model-enabler/SKILL.md`       |
+| t2v-model-enabler       | skill | `.github/skills/t2v-model-enabler/SKILL.md`       |
 | update-genai-cli        | skill | `.github/skills/update-genai-cli/SKILL.md`        |
 | tiny-model-builder      | skill | `.github/skills/tiny-model-builder/SKILL.md`      |
 | update-docs             | skill | `.github/skills/update-docs/SKILL.md`             |
@@ -24,7 +25,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 Expect the user to provide:
 
 - **model_id**: HuggingFace model identifier (e.g. `google/gemma-3-4b-it`), or path to local directory with exported OpenVINO IR model (tiny-random or real weights).
-- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`)
+- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`, `text-to-video`)
 
 If either is missing, ask for them before proceeding.
 
@@ -66,6 +67,7 @@ Select the enablement skill based on the task:
 - **Export by genai-cli** (optimum-intel cannot export the model, the model type already has a native genai-cli exporter, or the user asked for a native export) → Read and follow the **update-genai-cli** skill first. It produces the OpenVINO IRs the pipeline consumes. Then continue with the pipeline enablement below if the pipeline also needs changes.
 - **No tiny-random model exists** for the tests → Read and follow the **tiny-model-builder** skill. Do not upload the model.
 - **`image-text-to-text`** → Read and follow the **vlm-model-enabler** skill. Pass the `model_id` and `task` as input. The skill will read the analysis report from Step 2.
+- **`text-to-video`**, **`image-to-video`** → Read and follow the **t2v-model-enabler** skill. Pass the `model_id` and the export (optimum-intel, or genai-cli after **update-genai-cli**) as input. The skill compares GenAI against optimum-intel for an optimum-intel export and against diffusers for a genai-cli export. The skill will read the analysis report from Step 2.
 - Other tasks → Proceed with implementation based on the failure analysis and the analysis report from Step 2.
 
 Before modifying shared model code, check backward compatibility:
@@ -93,6 +95,7 @@ Report a structured summary:
 - **Analysis Report**: `.model_analysis/<model_type>_analysis.md` (path, key findings)
 - **Performance** (if passed):
   - 1st token latency, 2nd token latency, throughput
+  - For video generation: video generation time and per-step denoising time instead of token latencies
   - Optimum similarity / GenAI similarity
 - **Tools Failure Analysis** (if wwb-fail-analyzer or llm-bench-fail-analyzer was run):
   - **Root Cause**: Brief description of what failed and why
