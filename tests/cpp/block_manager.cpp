@@ -564,6 +564,34 @@ TEST(TestBlockManager, PrefixCachingCompleteCheckpointReuseAllocatesOwnedWriteBl
     block_manager.free_sequence(second_seq_id);
 }
 
+TEST(TestBlockManager, PrefixCachingEvictsTailOfReleasedSequenceFirst) {
+    constexpr size_t block_size = 4;
+    for (size_t num_layers : {1u, 2u}) {
+        ov::genai::BlockManager manager(/*num_blocks=*/6, /*enable_prefix_caching=*/true, block_size, num_layers);
+        const std::vector<int64_t> cached_tokens = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        auto producer = create_sequence_group(cached_tokens, 70);
+        producer->schedule_tokens(cached_tokens.size());
+        manager.append_slots(producer);
+        producer->finish_iteration();
+        manager.free_sequence(producer->get_running_sequences().front()->get_id());
+
+        // Needs three blocks while only two are fresh, so exactly one cached block is evicted.
+        auto other = create_sequence_group({20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}, 71);
+        other->schedule_tokens(12);
+        manager.append_slots(other);
+        other->finish_iteration();
+
+        std::vector<int64_t> repeated_tokens = cached_tokens;
+        repeated_tokens.push_back(16);
+        auto consumer = create_sequence_group(repeated_tokens, 72);
+        ASSERT_TRUE(manager.restore_cached_blocks(consumer));
+        EXPECT_EQ(consumer->get_num_processed_tokens(), 3 * block_size);
+
+        manager.free_sequence(consumer->get_running_sequences().front()->get_id());
+        manager.free_sequence(other->get_running_sequences().front()->get_id());
+    }
+}
+
 TEST(TestBlockManager, SequenceHashRejectsZeroContentLength) {
     auto sequence_group = create_sequence_group();
     auto sequence = sequence_group->get_running_sequences().at(0);
