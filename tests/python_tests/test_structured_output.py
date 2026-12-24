@@ -138,6 +138,41 @@ def test_structured_ebnf(ov_pipe, prompt_and_ebnf, use_compound_grammar):
     assert re.match(r"^\d{4}-\d{2}-\d{2}$", res_str), f"Output {res_str} does not match date format"
 
 
+@pytest.mark.parametrize("ov_pipe", structured_id_models, indirect=True)
+@pytest.mark.parametrize(
+    "constraint,allowed",
+    [
+        ({"json_schema": json.dumps({"enum": ["New York", "Los Angeles"]})}, ('"New York"', '"Los Angeles"')),
+        (
+            {
+                "json_schema": json.dumps(
+                    {
+                        "type": "object",
+                        "properties": {"home city": {"enum": ["New York", "Los Angeles"]}},
+                        "required": ["home city"],
+                        "additionalProperties": False,
+                    }
+                )
+            },
+            ('{"home city":"New York"}', '{"home city":"Los Angeles"}'),
+        ),
+        ({"regex": "New York|Los Angeles"}, ("New York", "Los Angeles")),
+        ({"grammar": 'root ::= "New York" | "Los Angeles"'}, ("New York", "Los Angeles")),
+        ({"regex": "New\nYork"}, ("New\nYork",)),
+    ],
+    ids=["enum", "object", "regex", "ebnf", "newline"],
+)
+def test_structured_output_with_space_or_newline(ov_pipe, constraint, allowed):
+    gen_config = ov_genai.GenerationConfig()
+    gen_config.max_new_tokens = 30
+    gen_config.do_sample = False
+    gen_config.structured_output_config = ov_genai.StructuredOutputConfig(**constraint)
+
+    res_str = ov_pipe.generate("Name a city.", generation_config=gen_config)
+
+    assert res_str in allowed, f"Output {res_str} is not one of {allowed}"
+
+
 @pytest.mark.parametrize(
     "ov_pipe", [model_id for model_id in structured_id_models if "random" not in model_id], indirect=True
 )
