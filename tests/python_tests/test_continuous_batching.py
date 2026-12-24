@@ -12,6 +12,7 @@ import numpy as np
 
 from pathlib import Path
 from shutil import rmtree
+from huggingface_hub import snapshot_download
 from optimum.intel.utils.import_utils import is_transformers_version
 
 import openvino as ov
@@ -1114,6 +1115,48 @@ def compare_results_for_dynamic_split_fuse_config(main_model_id, draft_model_id,
     total_iteration_number_main = len(extended_perf_metrics_gen.main_model_metrics.raw_metrics.m_durations)
     num_generated_tokens_main = extended_perf_metrics_gen.main_model_metrics.get_num_generated_tokens()
     assert total_iteration_number_main > 0 and total_iteration_number_main < num_generated_tokens_main
+
+
+@pytest.fixture(scope="module")
+def gemma4_vlm_model_path() -> Path:
+    model_id = "optimum-intel-internal-testing/tiny-random-gemma4"
+    model_path = get_ov_cache_converted_models_dir() / f"{sanitize_model_id(model_id)}_image-text-to-text"
+    manager = AtomicDownloadManager(model_path)
+    manager.execute(
+        lambda temp_path: export_with_optimum_cli(
+            retry_request(lambda: snapshot_download(model_id)),
+            "image-text-to-text",
+            temp_path,
+            trust_remote_code=False,
+        )
+    )
+    return model_path
+
+
+def test_gemma4_recompute_preemption_matches_unconstrained_cache(gemma4_vlm_model_path: Path):
+    prompts = ["OpenVINO is", "The sky is", "Hello world"]
+    generation_configs = [
+        GenerationConfig(do_sample=False, max_new_tokens=64, ignore_eos=True, apply_chat_template=False)
+    ] * len(prompts)
+
+    reference_pipe = ContinuousBatchingPipeline(gemma4_vlm_model_path, SchedulerConfig(), "CPU")
+    reference = reference_pipe.generate(prompts, generation_configs)
+    del reference_pipe
+    gc.collect()
+
+    scheduler_config = SchedulerConfig()
+    # Fewer KV blocks than the requests need together make the scheduler preempt by recompute. The small batch
+    # budget splits the recompute, so one chunk holds the end of the prompt and generated tokens together.
+    scheduler_config.num_kv_blocks = 4
+    scheduler_config.dynamic_split_fuse = True
+    scheduler_config.max_num_batched_tokens = 16
+    scheduler_config.enable_prefix_caching = False
+    constrained_pipe = ContinuousBatchingPipeline(gemma4_vlm_model_path, scheduler_config, "CPU")
+    constrained = constrained_pipe.generate(prompts, generation_configs)
+
+    assert constrained_pipe.get_metrics().max_cache_usage >= 99.0, "KV pool was not under pressure"
+    for ref, res in zip(reference, constrained):
+        assert res.m_generation_ids == ref.m_generation_ids
 
 
 dynamic_split_fuse_prompt_cases = [

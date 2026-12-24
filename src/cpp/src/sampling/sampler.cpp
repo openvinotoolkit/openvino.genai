@@ -1392,7 +1392,7 @@ void Sampler::_sample_next_tokens(SequenceGroup::Ptr sequence_group,
 
             auto logit_vector = _get_logit_vector(sequence_group_logits, running_sequence_id, 0);
             PositionLogprobs position_logprobs = get_position_logprobs(logit_vector, sampling_params);
-            logit_processor.update_generated_len(generated_len);
+            logit_processor.update_generated_ids(running_sequence->get_generated_ids(), generated_len);
             logit_processor.apply(logit_vector);
             std::optional<SamplingDistribution> distribution;
             Token sampled_token;
@@ -1464,7 +1464,7 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
             auto logit_vector = _get_logit_vector(sequence_group_logits, running_sequence_id, logit_token_offset);
             // The processor is shared by the sequences of the group and by the positions of a validation window,
             // so min_new_tokens is evaluated against the tokens generated before this position of this sequence.
-            logit_processor.update_generated_len(generated_and_verified_len);
+            logit_processor.update_generated_ids(running_sequence->get_generated_ids(), generated_and_verified_len);
             logit_processor.apply(logit_vector);
             num_sampled_rows = i + 1;
 
@@ -1579,7 +1579,7 @@ int64_t Sampler::_sample_block_token(const Sequence::Ptr& sequence,
                                      const ov::genai::GenerationConfig& sampling_params,
                                      Logits& logits,
                                      RequestSamplerContext& context) {
-    context.logit_processor.update_generated_len(sequence->get_generated_len());
+    context.logit_processor.update_generated_ids(sequence->get_generated_ids(), sequence->get_generated_len());
     context.logit_processor.apply(logits);
     BlockToken block_token;
     if (sampling_params.is_greedy_decoding()) {
