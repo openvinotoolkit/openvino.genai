@@ -34,7 +34,8 @@ All six strategies are available through the `LLMPipeline` Python and C++ APIs.
 Prompt Lookup Decoding, EAGLE3, DFlash, DSpark and DFlash-2 are additionally supported in `VLMPipeline` (e.g. Qwen3-VL, Qwen3.5, MiniCPM-V 4.7).
 
 The Continuous Batching backend supports multi-request batching; the Stateful backend is single-request.
-Multinomial sampling is supported on the Continuous Batching backend, except with EAGLE3 tree drafting; the Stateful backend supports greedy decoding only.
+Multinomial sampling is supported on the Continuous Batching backend, except with EAGLE3 tree drafting, and requires `num_return_sequences=1`.
+The Stateful backend supports greedy decoding only.
 :::
 
 Every strategy is configured in two places: the drafter is selected when the pipeline is **constructed**, and the drafting behavior is tuned **per request** through `GenerationConfig`.
