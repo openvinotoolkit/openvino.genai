@@ -112,7 +112,7 @@ The model must be in `OMNI_MODEL_TYPES` (`tools/who_what_benchmark/whowhatbench/
 
 - [ ] Visual-text at fp16, int8 and int4, Optimum and GenAI, PA and SDPA. The HF fp32 reference (`--hf --torch-dtype fp32`) gives a stable CPU reference (#4465). Reference values and the gate: [omni.md Step 1](../model-checker/omni.md#step-1-wwb-visual-text) and [Verdict](../model-checker/omni.md#verdict).
 - [ ] Speech-generation: record the `overall similarity` and `text WER` columns. No published threshold exists (#4077).
-- [ ] HF omni `generate` ignores plain `max_new_tokens` and `eos_token_id`; pass `thinker_`-prefixed kwargs and `return_audio=False` for text (#4015).
+- [ ] Pass each architecture's own HF `generate` arguments. Qwen3-Omni ignores plain `max_new_tokens` and `eos_token_id`, so it needs `thinker_`-prefixed kwargs and `return_audio=False` for text (#4015). LFM3-Omni takes plain `max_new_tokens` and `generation_mode="text"`.
 - [ ] WWB ignores `--seed` and `--max_new_tokens` for omni speech; the wrappers hardcode seed 42 and 128 tokens (#4077).
 - [ ] The WWB omni CLI test passes `None` thresholds: it is a smoke test, not an accuracy gate (#4575). Report real-model numbers separately.
 

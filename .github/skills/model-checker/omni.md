@@ -25,22 +25,7 @@ If the input is an existing OpenVINO IR directory, skip this download and run th
 Then classify from the raw `config.json`. Do not use `AutoConfig` here: without remote code it fails on models that ship their own config class, which hides the class.
 
 ```bash
-python - <SRC_DIR> <<'EOF'
-import json, os, re, sys
-with open(os.path.join(sys.argv[1], "config.json")) as f:
-    c = json.load(f)
-mt = c["model_type"]
-assert re.fullmatch(r"[a-z0-9_-]+", mt), f"unexpected model_type {mt!r}"
-speech_out = any(k in c for k in ("talker_config", "tts_config", "audio_out_token_id")) or True in (c.get("enable_audio_output"), c.get("init_tts"))
-omni = speech_out or "omni" in mt
-cls = "A" if "talker_config" in c else "C" if "tts_config" in c else "B" if omni else "-"
-line = f"model_type={mt} omni={omni} class={cls} auto_map={'auto_map' in c}"
-out = os.path.join(".model_enabler", mt, "omni_check")
-os.makedirs(out, exist_ok=True)
-with open(os.path.join(out, "step0_config.log"), "w") as f:
-    f.write(line + "\n")
-print(line)
-EOF
+python3 .github/skills/model-checker/scripts/classify_omni.py <SRC_DIR>
 ```
 
 **Omni predicate:** `omni=True` when `config.json` has `talker_config`, `tts_config`, `enable_audio_output: true`, `init_tts: true`, an audio-output token key (`audio_out_token_id`), or a `model_type` containing `omni`. The model-enabler agent uses this predicate in Steps 1 and 3. If `omni=False` and the task is not `any-to-any`, this file does not apply.
@@ -165,8 +150,8 @@ The visual-text result decides PASS or FAIL, and a broken GenAI speech path bloc
 | `<model_type>` not registered in WWB `OMNI_MODEL_TYPES` or llm_bench `USE_CASES` | NOT REGISTERED | Step 2, then Step 3. Enablement adds the WWB and llm_bench entries, or records the custom scripts ([omni-validation.md](../omni-model-enabler/omni-validation.md#real-model-checks)) |
 | WWB crashes in the tool itself during Step 1 | TOOL FAILURE | wwb-fail-analyzer, then rerun Step 1 |
 | Optimum `similarity` < 0.85 | FAIL: Optimum | Step 5 |
-| GenAI `similarity` < 0.85 and its input token count differs from the reference's ([wwb-fail-analyzer](../wwb-fail-analyzer/SKILL.md), similarity failure points) | FAIL: reference preprocessing | wwb-fail-analyzer: fix the WWB or Optimum preprocessor, then rerun Step 1 |
-| GenAI pipeline fails, or GenAI `similarity` < 0.85 with matching input token counts | FAIL: GenAI | Step 2, then Step 3 |
+| GenAI `similarity` < 0.85, its input token count differs from the reference's, and the reference differs from the model's native processor ([wwb-fail-analyzer](../wwb-fail-analyzer/SKILL.md), similarity failure points) | FAIL: reference preprocessing | wwb-fail-analyzer: fix the WWB or Optimum preprocessor, then rerun Step 1 |
+| GenAI pipeline fails, or GenAI `similarity` < 0.85 with input token counts that match the reference or differ from the native processor | FAIL: GenAI | Step 2, then Step 3 |
 | GenAI speech generation fails in the backend (Step 2 GenAI run or Step 3 TTS throws in `OmniPipeline`, or `Output size` is 0), and the error is not in [Known gaps](#known-gaps) | FAIL: GenAI speech | Step 2, then Step 3 |
 | Both visual-text `similarity` values against the HF fp32 reference are >= 0.85 | PASS | Step 4 |
 

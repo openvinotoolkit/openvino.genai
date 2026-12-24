@@ -81,6 +81,8 @@ Read `.model_analysis/<model_type>_analysis.md`. List the exported IRs (`openvin
 
 Full comparison: [omni-architecture.md](omni-architecture.md#class-a-vs-class-b).
 
+(C) Separate TTS module ([omni.md Step 0](../model-checker/omni.md#step-0-classify), worked example MiniCPM-o) has no GenAI speech path yet. Stop here and report the model as an unsupported speech architecture. Do not map it onto A or B.
+
 ### 1.3 Map the rest
 
 - **Sibling VL model**: the closest existing `src/cpp/src/visual_language/*/classes.hpp`. Reusing it gives image, video and chat for free (#4738, #4772).

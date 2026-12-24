@@ -20,22 +20,9 @@ Public headers: `src/cpp/include/openvino/genai/omni/`. Internal sources: `src/c
 
 ## OmniPipeline
 
-```cpp
-// Path constructor: builds VLMPipeline, then a Talker unless the model speaks in-stream.
-ov::genai::OmniPipeline pipe(models_path, "CPU");
+Two constructors: the path constructor builds a `VLMPipeline`, then a `Talker` unless the model speaks in-stream. The dependency-injection constructor `OmniPipeline(vlm, talker)` takes any `VLMPipelineBase` and `TalkerBase`, Python subclasses included. Usage: [qwen3_omni_chat.py](../../../samples/python/omni/qwen3_omni_chat.py) and [omni_chat.cpp](../../../samples/cpp/omni/omni_chat.cpp).
 
-// Dependency injection: any VLMPipelineBase and TalkerBase, including Python subclasses.
-ov::genai::OmniPipeline pipe(vlm, talker);
-
-auto result = pipe.generate(prompt,
-                            ov::genai::audios(audios),
-                            ov::genai::text_config(text_cfg),
-                            ov::genai::talker_speech_config(speech_cfg),
-                            ov::genai::speech_streamer(on_chunk));
-// result.speech_result.waveforms holds the audio when return_audio is true.
-```
-
-Header: `src/cpp/include/openvino/genai/omni/pipeline.hpp`. Implementation: `src/cpp/src/omni/pipeline.cpp`, `pipeline_impl.{hpp,cpp}`.
+Header: [pipeline.hpp](../../../src/cpp/include/openvino/genai/omni/pipeline.hpp). Implementation: `src/cpp/src/omni/pipeline.cpp`, `pipeline_impl.{hpp,cpp}`.
 
 - **Property keys**: `text_config` (`GenerationConfig` for the text decode), `talker_speech_config` (`OmniTalkerSpeechConfig`), `speech_streamer`.
 - **Leftover AnyMap keys** are broadcast to both configs, so `max_new_tokens` and `rng_seed` land on text and speech (`extract_omni_props`, `pipeline.cpp`).
@@ -56,25 +43,7 @@ Two queries on `VLMPipelineBase` (`src/cpp/include/openvino/genai/visual_languag
 
 ## TalkerBase and Talker
 
-```cpp
-class TalkerBase {
-public:
-    virtual TalkerResults generate(const VLMDecodedResults& vlm_result,
-                                   const OmniTalkerSpeechConfig& talker_speech_config,
-                                   const OmniSpeechStreamerVariant& speech_streamer = std::monostate{}) = 0;
-    virtual TalkerResults generate(const VLMDecodedResults& vlm_result, const ov::AnyMap& properties) = 0;
-    virtual OmniTalkerSpeechConfig get_speech_config() const = 0;
-    virtual void set_speech_config(const OmniTalkerSpeechConfig& config) = 0;
-    // Optional: needed only for stream_text2speech. The default ends the streamer and throws.
-    virtual TalkerResults generate(const std::shared_ptr<OmniTextSourceBase>& text_source,
-                                   const OmniTalkerSpeechConfig& talker_speech_config,
-                                   const OmniSpeechStreamerVariant& speech_streamer = std::monostate{});
-    virtual std::vector<std::string> list_speakers() const = 0;
-    virtual ov::Tensor get_speaker_embedding(const std::string& name) const = 0;
-};
-```
-
-Abbreviated from `src/cpp/include/openvino/genai/omni/talker.hpp` (destructor and docs omitted).
+Interface: [talker.hpp](../../../src/cpp/include/openvino/genai/omni/talker.hpp). Pure virtual: `generate(vlm_result, config, streamer)`, `generate(vlm_result, AnyMap)`, `get_speech_config`, `set_speech_config`, `list_speakers`, `get_speaker_embedding`. Optional: `generate(text_source, config, streamer)`, needed only for `stream_text2speech`; the default ends the streamer and throws.
 
 - **Interface rules** (#4218 review): no templates and no data members on `TalkerBase`. The variadic `generate(vlm, props...)` lives on `Talker`. Stored config lives in `Talker::Impl`.
 - **Ambiguity**: write `generate(vlm, OmniTalkerSpeechConfig{})` or `generate(vlm, ov::AnyMap{})`. A bare `{}` is ambiguous.
@@ -115,15 +84,7 @@ Reject fields the model cannot honor at validation time, before the VLM streams 
 
 ## Speech streamer contract
 
-```cpp
-class OmniSpeechStreamerBase {
-public:
-    virtual StreamingStatus write(const ov::Tensor& audio_chunk) = 0;  // [1,1,N] f32
-    virtual void end() = 0;
-};
-```
-
-Header: `src/cpp/include/openvino/genai/omni/speech_streamer_base.hpp`. Helpers: `src/cpp/src/omni/speech_streamer_utils.hpp`.
+Header: [speech_streamer_base.hpp](../../../src/cpp/include/openvino/genai/omni/speech_streamer_base.hpp): `write(audio_chunk)` gets a `[1,1,N]` f32 chunk and returns `StreamingStatus`, `end()` closes the stream. Helpers: `src/cpp/src/omni/speech_streamer_utils.hpp`.
 
 - `end()` runs **exactly once**, on every path, including requests rejected before speech starts (#4247, #4772).
 - Use `SpeechStreamerGuard` (RAII). It calls `end()` on scope exit and logs, not rethrows, an `end()` that throws during unwinding.
@@ -201,7 +162,7 @@ Lets a class A talker start speaking while the thinker still generates. Set `Gen
 - **Embedder API** (`inputs_embedder.hpp`): pure `encode_audios` returning `std::vector<EncodedAudio>`, 7-arg `normalize_prompt`, audio-aware `get_inputs_embeds`. The base embedder throws on audio for models without an audio tower.
 - **Merge**: `vlm_utils::merge_audio_embeddings` (`src/cpp/src/visual_language/vlm_utils.hpp`) binds run k to `audios_sequence[k]` and asserts run lengths. #4772 moved it there from `qwen3_omni`.
 - **Registry**: `EmbeddingsRegistry` (`embeddings_registry.hpp`, renamed in #4702) caches encoded audio. Identical tensors on later turns are not re-encoded, and hits are checked byte for byte.
-- **CB**: audio goes through `audios_batches`; `add_request()` has no audio path and throws on audio (#4422).
+- **CB**: batched `generate()` takes audio through `audios_batches`; per request, the `add_request()` overload with `audios` encodes it and merges it the same way (`pipeline_base.cpp`).
 - **Features**: `WhisperFeatureExtractor` numeric constructor and `extract_uncentered` (`src/cpp/src/whisper/feature_extractor.hpp`).
 
 ## Hard-coded routing points
