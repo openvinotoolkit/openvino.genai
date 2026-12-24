@@ -414,8 +414,10 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         const auto [position_ids, rope_delta] = m_inputs_embedder->get_position_ids(input_ids.get_shape()[1], 0);
         // Token IDs instead of embeddings: embed_scheduled_prompt_tokens() embeds them right before they run.
+        // prompt_ids tell that the embedder has prepared this prompt. The public add_request() with token IDs has none,
+        // and its positions would be those of an earlier prompt.
         const size_t deferred_hidden_size =
-            input_ids.get_element_type() == ov::element::i64
+            input_ids.get_element_type() == ov::element::i64 && prompt_ids.has_value()
                 ? m_inputs_embedder->embed_tokens(input_ids.data<const int64_t>(), 1).get_shape().at(2)
                 : 0;
         sequence_group = std::make_shared<SequenceGroup>(request_id,
