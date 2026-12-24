@@ -14,13 +14,14 @@ from llm_bench_utils.tts_utils import is_kokoro_model_id, normalize_kokoro_lang_
 
 
 def set_bf16(model, device, **kwargs):
+    if not (len(kwargs["config"]) > 0 and kwargs["config"].get("PREC_BF16") is True):
+        return model.to(device)
     try:
-        if len(kwargs['config']) > 0 and kwargs['config'].get('PREC_BF16') and kwargs['config']['PREC_BF16'] is True:
-            model = model.to(device.lower(), dtype=torch.bfloat16)
-            log.info('Set inference precision to bf16')
-    except Exception:
-        log.error('Catch exception for setting inference precision to bf16.')
-        raise RuntimeError('Set prec_bf16 fail.')
+        model = model.to(device, dtype=torch.bfloat16)
+    except Exception as e:
+        log.error("Catch exception for setting inference precision to bf16.")
+        raise RuntimeError("Set prec_bf16 fail.") from e
+    log.info("Set inference precision to bf16")
     return model
 
 
@@ -103,14 +104,10 @@ def create_text_gen_model(model_path, device, memory_data_collector, **kwargs):
     log.info(f'Real base model={real_base_model_name}')
     # bfclm will trigger generate crash.
 
-    # If the device is set to GPU there's a need to substitute it with 'cuda' so it will be accepted by PyTorch
-    if device.upper() == 'GPU':
-        device = torch.device('cuda') if torch.cuda.is_available() else log.info('CUDA device is unavailable')
-    else:
-        device = torch.device(device.lower())
+    device = _select_torch_device(device)
     log.info(f'Torch device was set to: {device}')
 
-    if any(x in real_base_model_name for x in [gptjfclm, lfclm, bfclm, gpt2lmhm, gptneoxclm, chatglmfcg]):
+    if any(x.lower() in real_base_model_name for x in [gptjfclm, lfclm, bfclm, gpt2lmhm, gptneoxclm, chatglmfcg]):
         model = set_bf16(model, device, **kwargs)
     else:
         if len(kwargs['config']) > 0 and kwargs['config'].get('PREC_BF16') and kwargs['config']['PREC_BF16'] is True:
@@ -165,11 +162,7 @@ def create_image_gen_model(model_path, device, memory_data_collector, **kwargs):
     log.info(f'Model path:{model_path}, from pretrained time: {from_pretrain_time:.2f}s')
 
     if device:
-        # If the device is set to GPU there's a need to substitute it with 'cuda' so it will be accepted by PyTorch
-        if device.upper() == 'GPU':
-            device = torch.device('cuda') if torch.cuda.is_available() else log.info('CUDA device is unavailable')
-        else:
-            device = torch.device(device.lower())
+        device = _select_torch_device(device)
         log.info(f'Torch device was set to: {device}')
 
         pipe.to(device)
@@ -522,11 +515,7 @@ def create_text_2_speech_model(model_path, device, memory_data_collector, **kwar
     log.info(f'Model path:{model_path}, from pretrained time: {from_pretrain_time:.2f}s')
 
     if device:
-        # If the device is set to GPU there's a need to substitute it with 'cuda' so it will be accepted by PyTorch
-        if device.upper() == 'GPU':
-            device = torch.device('cuda') if torch.cuda.is_available() else log.info('CUDA device is unavailable')
-        else:
-            device = torch.device(device.lower())
+        device = _select_torch_device(device)
         log.info(f'Torch device was set to: {device}')
 
         pipe.to(device)
@@ -565,11 +554,7 @@ def create_ldm_super_resolution_model(model_path, device, memory_data_collector,
     log.info(f'Model path:{model_path}, from pretrained time: {from_pretrain_time:.2f}s')
 
     if device:
-        # If the device is set to GPU there's a need to substitute it with 'cuda' so it will be accepted by PyTorch
-        if device.upper() == 'GPU':
-            device = torch.device('cuda') if torch.cuda.is_available() else log.info('CUDA device is unavailable')
-        else:
-            device = torch.device(device.lower())
+        device = _select_torch_device(device)
         log.info(f'Torch device was set to: {device}')
 
         pipe.to(device)
@@ -615,11 +600,7 @@ def create_text_reranker_model(model_path: Path, device: str, memory_monitor, **
     processor = token_class.from_pretrained(model_path)
     log.info(f'Model path:{model_path}, from pretrained time: {from_pretrain_time:.2f}s')
 
-    # If the device is set to GPU there's a need to substitute it with 'cuda' so it will be accepted by PyTorch
-    if device.upper() == 'GPU':
-        device = torch.device('cuda') if torch.cuda.is_available() else log.info('CUDA device is unavailable')
-    else:
-        device = torch.device(device.lower())
+    device = _select_torch_device(device)
     log.info(f'Torch device was set to: {device}')
 
     pipe.to(device)
@@ -663,11 +644,7 @@ def create_video_gen_model(model_path, device, memory_data_collector, **kwargs):
     log.info(f"Model path:{model_path}, from pretrained time: {from_pretrain_time:.2f}s")
 
     if device:
-        # If the device is set to GPU there's a need to substitute it with 'cuda' so it will be accepted by PyTorch
-        if device.upper() == "GPU":
-            device = torch.device("cuda") if torch.cuda.is_available() else log.info("CUDA device is unavailable")
-        else:
-            device = torch.device(device.lower())
+        device = _select_torch_device(device)
         log.info(f"Torch device was set to: {device}")
 
         pipe.to(device)

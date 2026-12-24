@@ -462,6 +462,8 @@ python benchmark.py -m models/LTX-Video/FP16 -i input.png -p "The camera slowly 
 ## 8. Memory consumption mode
 Enables memory usage information collection mode. This mode affects execution time, so it is not recommended to run memory consumption and performance benchmarking at the same time. Effect on performance can be reduced by specifying a longer --memory_consumption_interval, but the impact is still expected.
 
+In process modes (`-mc 3` and `-mc 4`), the benchmark waits for the memory worker to initialize. If initialization fails, for example because the report directory cannot be created, the worker exits with an error and does not signal readiness. The benchmark stops instead of continuing without a memory monitor.
+
 ```sh
 # run benchmark.py in memory consumption mode
 python benchmark.py -m models/llama-2-7b-chat/ -p "What is openvino?" -n 2 --model-type text -mc 2 -mc_dir ./mem_output_info
