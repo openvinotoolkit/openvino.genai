@@ -95,6 +95,7 @@ When analyzing failures and implementing fixes, refer to the following key locat
 
 **Some common failure points for similarity**:
 - If threshold is low, check whether chat_template is correctly applied and the model output correctly processed in the evaluator.
+- If one backend scores low on `visual-text` and the other passes, compare their input token counts for one prompt before blaming the runtime: `input_ids.shape[-1]` from the reference `preprocess_inputs` against `perf_metrics.get_num_input_tokens()` from GenAI. When they differ, diff the reference prompt against the prompt the model's own `chat()` and processor build for that model version. The reference comes from `whowhatbench/inputs_preprocessors/<model_type>.py` for `--hf` and from `preprocess_inputs` in optimum-intel `modeling_visual_language.py` for OpenVINO models. Extra or missing placeholder tokens mean the reference preprocessor is wrong: fix it there, not in GenAI.
 
 **Omni models (any-to-any)**:
 

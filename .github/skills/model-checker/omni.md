@@ -165,7 +165,8 @@ The visual-text result decides PASS or FAIL, and a broken GenAI speech path bloc
 | `<model_type>` not registered in WWB `OMNI_MODEL_TYPES` or llm_bench `USE_CASES` | NOT REGISTERED | Step 2, then Step 3. Enablement adds the WWB and llm_bench entries, or records the custom scripts ([omni-validation.md](../omni-model-enabler/omni-validation.md#real-model-checks)) |
 | WWB crashes in the tool itself during Step 1 | TOOL FAILURE | wwb-fail-analyzer, then rerun Step 1 |
 | Optimum `similarity` < 0.85 | FAIL: Optimum | Step 5 |
-| GenAI pipeline fails, or GenAI `similarity` < 0.85 | FAIL: GenAI | Step 2, then Step 3 |
+| GenAI `similarity` < 0.85 and its input token count differs from the reference's ([wwb-fail-analyzer](../wwb-fail-analyzer/SKILL.md), similarity failure points) | FAIL: reference preprocessing | wwb-fail-analyzer: fix the WWB or Optimum preprocessor, then rerun Step 1 |
+| GenAI pipeline fails, or GenAI `similarity` < 0.85 with matching input token counts | FAIL: GenAI | Step 2, then Step 3 |
 | GenAI speech generation fails in the backend (Step 2 GenAI run or Step 3 TTS throws in `OmniPipeline`, or `Output size` is 0), and the error is not in [Known gaps](#known-gaps) | FAIL: GenAI speech | Step 2, then Step 3 |
 | Both visual-text `similarity` values against the HF fp32 reference are >= 0.85 | PASS | Step 4 |
 

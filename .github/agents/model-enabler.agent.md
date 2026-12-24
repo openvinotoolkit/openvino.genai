@@ -54,7 +54,7 @@ A model is omni when the task is `any-to-any`, or when [omni.md Step 0](../skill
 
 ### Step 1: Model Validation
 
-For an omni model, follow [omni.md](../skills/model-checker/omni.md) instead of `check_model.py`. Its [Verdict](../skills/model-checker/omni.md#verdict) table gives the next step for every outcome: PASS, FAIL: Optimum, FAIL: GenAI, FAIL: GenAI speech, FAIL: transformers, NOT REGISTERED and TOOL FAILURE. A GenAI speech backend failure that is not a known gap is FAIL: GenAI speech and goes to Steps 2 and 3. Other speech and llm_bench outcomes, known gaps included, are notes next to the verdict and do not change the next step.
+For an omni model, follow [omni.md](../skills/model-checker/omni.md) instead of `check_model.py`. Its [Verdict](../skills/model-checker/omni.md#verdict) table gives the next step for every outcome: PASS, FAIL: Optimum, FAIL: GenAI, FAIL: GenAI speech, FAIL: reference preprocessing, FAIL: transformers, NOT REGISTERED and TOOL FAILURE. A GenAI speech backend failure that is not a known gap is FAIL: GenAI speech and goes to Steps 2 and 3. Other speech and llm_bench outcomes, known gaps included, are notes next to the verdict and do not change the next step.
 
 For every other model, read and follow the **model-checker** skill.
 
