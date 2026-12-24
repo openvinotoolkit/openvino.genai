@@ -31,9 +31,9 @@ with open(os.path.join(sys.argv[1], "config.json")) as f:
     c = json.load(f)
 mt = c["model_type"]
 assert re.fullmatch(r"[a-z0-9_-]+", mt), f"unexpected model_type {mt!r}"
-speech_out = "talker_config" in c or c.get("enable_audio_output") is True or "audio_out_token_id" in c
+speech_out = any(k in c for k in ("talker_config", "tts_config", "audio_out_token_id")) or True in (c.get("enable_audio_output"), c.get("init_tts"))
 omni = speech_out or "omni" in mt
-cls = "A" if "talker_config" in c else "B" if omni else "-"
+cls = "A" if "talker_config" in c else "C" if "tts_config" in c else "B" if omni else "-"
 line = f"model_type={mt} omni={omni} class={cls} auto_map={'auto_map' in c}"
 out = os.path.join(".model_enabler", mt, "omni_check")
 os.makedirs(out, exist_ok=True)
@@ -43,12 +43,13 @@ print(line)
 EOF
 ```
 
-**Omni predicate:** `omni=True` when `config.json` has `talker_config`, `enable_audio_output: true`, an audio-output token key (`audio_out_token_id`), or a `model_type` containing `omni`. The model-enabler agent uses this predicate in Steps 1 and 3. If `omni=False` and the task is not `any-to-any`, this file does not apply.
+**Omni predicate:** `omni=True` when `config.json` has `talker_config`, `tts_config`, `enable_audio_output: true`, `init_tts: true`, an audio-output token key (`audio_out_token_id`), or a `model_type` containing `omni`. The model-enabler agent uses this predicate in Steps 1 and 3. If `omni=False` and the task is not `any-to-any`, this file does not apply.
 
 | Class | Signature | Worked example |
 |---|---|---|
 | A: thinker plus talker | `talker_config` and `code2wav_config` in `config.json`; the IRs include `openvino_talker_model.xml`, `openvino_code2wav_model.xml` | Qwen3-Omni |
-| B: in-stream speech | No `talker_config`. The LM emits audio slots (`audio_out_token_id`), a depth decoder samples codebooks | LFM3-Omni |
+| B: in-stream speech | No `talker_config` or `tts_config`. The LM emits audio slots (`audio_out_token_id`), a depth decoder samples codebooks | LFM3-Omni |
+| C: separate TTS module | `tts_config` (often with `init_tts: true`) and no `talker_config`. A TTS model turns LM hidden states into audio codes, and a separate vocoder makes the waveform | MiniCPM-o (`minicpmo`) |
 
 **Registered?** Check both tools by name:
 
@@ -192,7 +193,7 @@ The only list of omni known gaps. Other skills link here. Each gap is keyed on i
 - `thinker_eos_token_id=151645` is hardcoded in `Qwen3OmniSpeechWrapper.generate()`.
 - WWB `--model-type speech-recognition` sends omni models to the generic audio-VLM path (`MultimodalTranscriber`, `GenAIMultimodalTranscriber` in `speech_recognition_model_wrappers/model_wrappers.py`). The HF branch calls `generate(max_new_tokens=...)` without `thinker_*` kwargs or `return_audio=False`, so it fails on omni HF models. Use llm_bench for omni ASR numbers.
 - llm_bench `is_omni_model` in `analyze_args()` is a `startswith("qwen3-omni")` prefix check (`tools/llm_bench/llm_bench_utils/model_utils.py`).
-- Class B (LFM3-Omni) has no WWB or llm_bench entries.
+- Class B (LFM3-Omni) and class C (MiniCPM-o) have no WWB or llm_bench speech entries. Record it as a note; the visual-text checks still run.
 - "The checkpoint you are trying to load has model type `qwen3_omni` but Transformers does not recognize this architecture" from WWB or llm_bench: dense Qwen3-Omni is not in transformers 5.1.0. Dense export support is optimum-intel #1640.
 - Related PRs that can close these gaps; check their state first: genai #4785, #4596, #4886, and optimum-intel #2042, #1640.
 
@@ -210,7 +211,7 @@ The only list of omni known gaps. Other skills link here. Each gap is keyed on i
 
 ## Final Deliverables
 
-- **Class and config:** `<model_type>`, class A or B, `<HF_ID>` and `<REV>`, `auto_map`, WWB and llm_bench registration.
+- **Class and config:** `<model_type>`, class A, B or C, `<HF_ID>` and `<REV>`, `auto_map`, WWB and llm_bench registration.
 - **Export:** weight format (`fp16`), whether `--trust-remote-code` was used and which files were reviewed.
 - **Per step:** exact command, return code, log path under `.model_enabler/<model_type>/omni_check/`.
 - **Visual-text:** `similarity` per backend (Optimum, GenAI).
