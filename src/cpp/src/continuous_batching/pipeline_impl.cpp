@@ -542,6 +542,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_linear_attenti
 
     // Sampling may finish a sequence before throwing. Release from the immutable
     // schedule instead of consulting mutable post-sampling sequence status.
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     for (const auto& [seq_id, paging_data] : scheduler_output.m_linear_attention_paging_data) {
         if (paging_data.is_speculative) {
             m_scheduler->release_linear_attention_checkpoints(seq_id);
@@ -751,11 +752,15 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
 
     _pull_awaiting_requests();
     _validate_linear_verifier_constraints();
-    _reserve_linear_attention_scratch();
 
     ContinuousBatchingScheduler::Output scheduler_output;
 
     {
+        // Serialize scheduling (capacity checks + slot allocation) with concurrent add_request()
+        // prefix restoration, while keeping model forward and sampling unlocked.
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        _reserve_linear_attention_scratch();
+
         static ManualTimer scheduling_timer("scheduling");
         scheduling_timer.start();
         scheduler_output = m_scheduler->schedule(m_requests);
@@ -838,6 +843,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     // evict unimportant blocks from KV cache, if requested
     const auto& sched_config = m_scheduler->get_config();
     if (sched_config.use_cache_eviction) {
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _maybe_evict_cache_blocks(sched_config, scheduler_output);
     }
 
@@ -892,16 +898,17 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
             sequence_group->prepare_echo_only_notification(echo_range.first, echo_range.second));
     }
 
-    _publish_completed_cache_blocks(scheduler_output);
-    _cache_completed_hidden_state_blocks(scheduler_output);
-
-    // Promote the committed linear-attention state to the correct physical row for any
-    // Commit after sampling rewinds the accepted prefix and before fork/free can release LA rows.
-    _commit_linear_attention_checkpoint_transactions(scheduler_output, sampler_output);
-    borrowed_rows_guard.m_armed = false;
-
-    // process sampler_output (e.g. fork or drop sequences from BlockScheduler)
     {
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        _publish_completed_cache_blocks(scheduler_output);
+        _cache_completed_hidden_state_blocks(scheduler_output);
+
+        // Promote the committed linear-attention state to the correct physical row for any
+        // Commit after sampling rewinds the accepted prefix and before fork/free can release LA rows.
+        _commit_linear_attention_checkpoint_transactions(scheduler_output, sampler_output);
+        borrowed_rows_guard.m_armed = false;
+
+        // process sampler_output (e.g. fork or drop sequences from BlockScheduler)
         static ManualTimer free_fork_timer("fork / free sequence");
         free_fork_timer.start();
 
@@ -1403,14 +1410,16 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
                     request->notify_handle_stopped_or_cancelled();
                 }
             }
-
-            for (const auto& sequence : request->get_sequences()) {
-                if (m_scheduler->has_block_table(sequence->get_id())) {
-                    m_scheduler->free_sequence(sequence->get_id());
+            {
+                std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+                for (const auto& sequence : request->get_sequences()) {
+                    if (m_scheduler->has_block_table(sequence->get_id())) {
+                        m_scheduler->free_sequence(sequence->get_id());
+                    }
                 }
+                m_sampler->clear_request_info(request->get_request_id());
+                requests_iterator = m_requests.erase(requests_iterator);
             }
-            m_sampler->clear_request_info(request->get_request_id());
-            requests_iterator = m_requests.erase(requests_iterator);
         } else {
             requests_iterator++;
         }
@@ -1443,6 +1452,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reset_cache_usage_stat
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     for (const std::shared_ptr<ov::genai::SequenceGroup> request : m_requests) {
         for (const auto& sequence : request->get_sequences()) {
             if (m_scheduler->has_block_table(sequence->get_id())) {
