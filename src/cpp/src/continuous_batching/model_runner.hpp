@@ -936,7 +936,10 @@ public:
                         }
                     } else if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
                         const auto& generated_embeds = sequence->get_generated_ids_embeds();
-                        const float* src = position_id < prompt_len ? sequence_group->get_input_embeds()[position_id].data() :  generated_embeds[position_id - prompt_len].data();
+                        const auto& row = position_id < prompt_len ? sequence_group->get_input_embeds()[position_id]
+                                                                   : generated_embeds[position_id - prompt_len];
+                        OPENVINO_ASSERT(row.size() == hidden_size, "No embedding for token ", position_id);
+                        const float* src = row.data();
                         std::copy_n(src, hidden_size, inputs_embeds_data + token_id * hidden_size);
                         if (m_mtp_draft_positions) {
                             position_ids_data[position_ids_idx] = position_id;

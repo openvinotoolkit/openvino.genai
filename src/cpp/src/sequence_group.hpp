@@ -544,6 +544,8 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     ov::genai::GenerationConfig m_sampling_params;
     TokenIds m_prompt_ids;
     std::vector<std::vector<float>> m_input_embeds;
+    size_t m_hidden_size = 0;
+    bool m_has_deferred_embeds = false;
     std::optional<std::vector<int64_t>> m_token_type_ids;
 
     ov::Tensor m_deepstack_visual_embeds;
@@ -616,10 +618,13 @@ public:
                   const std::optional<std::unordered_map<std::string, ov::Tensor>>& lm_extra_inputs = std::nullopt,
                   const std::optional<ov::Tensor>& position_ids = std::nullopt,
                   const std::optional<int64_t>& rope_delta = std::nullopt,
-                  const std::optional<ov::Tensor>& prompt_ids = std::nullopt)
+                  const std::optional<ov::Tensor>& prompt_ids = std::nullopt,
+                  // Not 0: input_ids are the token IDs of an embeddings request. Its rows start empty and are filled with
+                  // set_input_embeds() right before they run, so a prefix restored from the cache is never embedded.
+                  size_t deferred_hidden_size = 0)
         : SequenceGroup(request_id, sampling_params) {
         size_t prompt_len;
-        size_t hidden_size = 0;
+        size_t hidden_size = deferred_hidden_size;
         if (input_ids.get_shape().size() > 1) {
             prompt_len = input_ids.get_shape()[1];
         } else {
@@ -630,7 +635,13 @@ public:
         if (input_ids.get_element_type() == ov::element::i64) {
             m_prompt_ids.resize(prompt_len);
             std::copy_n(input_ids.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
-            m_sequence_group_type = SequenceGroupType::TOKENS;
+            if (deferred_hidden_size > 0) {
+                m_has_deferred_embeds = true;
+                m_input_embeds.resize(prompt_len);
+                m_sequence_group_type = SequenceGroupType::EMBEDDINGS;
+            } else {
+                m_sequence_group_type = SequenceGroupType::TOKENS;
+            }
         } else if (input_ids.get_element_type() == ov::element::f32) {
             hidden_size = input_ids.get_shape()[2];
             m_input_embeds.resize(prompt_len);
@@ -685,6 +696,7 @@ public:
         else {
             OPENVINO_THROW("Unknown tensor format.");
         }
+        m_hidden_size = hidden_size;
         m_prompt_log_probs.reserve(prompt_len);
 
         auto sequence = Sequence::create(m_next_sequence_id++, m_sequence_group_type, hidden_size);
@@ -1037,7 +1049,37 @@ public:
     size_t get_hidden_size() const {
         OPENVINO_ASSERT(m_sequence_group_type == SequenceGroupType::EMBEDDINGS);
         OPENVINO_ASSERT(m_input_embeds.size() > 0, "Embeddings should be set to get hidden size.");
-        return m_input_embeds[0].size();
+        return m_hidden_size;
+    }
+
+    // True if the prompt was given as token IDs, which then identify it in the prefix cache.
+    bool has_deferred_embeds() const {
+        return m_has_deferred_embeds;
+    }
+
+    // Prompt rows [first, second) that the scheduled tokens need and that have no embeddings yet.
+    std::pair<size_t, size_t> get_missing_input_embeds_range() const {
+        if (!m_has_deferred_embeds) {
+            return {0, 0};
+        }
+        const size_t end = std::min(get_num_processed_tokens() + get_num_scheduled_tokens(), m_input_embeds.size());
+        size_t begin = std::min(get_num_processed_tokens(), end);
+        // rows stay filled when a preempted request starts again
+        while (begin < end && !m_input_embeds[begin].empty()) {
+            ++begin;
+        }
+        return {begin, end};
+    }
+
+    void set_input_embeds(size_t begin, const ov::Tensor& embeds) {
+        const auto& shape = embeds.get_shape();
+        OPENVINO_ASSERT(m_has_deferred_embeds && shape.size() == 3 && shape[0] == 1 && shape[2] == m_hidden_size &&
+                            begin + shape[1] <= m_input_embeds.size(),
+                        "Unexpected prompt embeddings of shape ", shape, " for row ", begin);
+        const float* data = embeds.data<const float>();
+        for (size_t i = 0; i < shape[1]; ++i, data += m_hidden_size) {
+            m_input_embeds[begin + i].assign(data, data + m_hidden_size);
+        }
     }
 
     void append_prompt_log_prob(float log_prob) {

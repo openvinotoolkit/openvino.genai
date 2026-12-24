@@ -30,6 +30,11 @@ public:
 
     using InputsEmbedderQwen3_5::get_inputs_embeds;
 
+    // A prompt also needs its n-gram embeddings and chat-dependent positions.
+    std::optional<ov::Tensor> get_text_prompt_ids(const std::string&, ov::genai::VLMPerfMetrics&) override {
+        return std::nullopt;
+    }
+
     ov::Tensor get_inputs_embeds(
         const std::string& prompt,
         const std::vector<EncodedImage>& images,
