@@ -12,6 +12,7 @@ import numpy as np
 
 from pathlib import Path
 from shutil import rmtree
+from huggingface_hub import snapshot_download
 from optimum.intel.utils.import_utils import is_transformers_version
 
 import openvino as ov
@@ -53,7 +54,6 @@ from utils.ov_genai_pipelines import (
     generate_and_compare,
     prepare_generation_config_by_pipe_type,
     convert_decoded_results_to_generation_result,
-    GenerationChatInputsType,
 )
 from utils.comparation import compare_generation_results
 from data.models import CHAT_MODELS_LIST, LINEAR_ATTENTION_MODELS_LIST
@@ -299,14 +299,10 @@ def test_cb_streamer_vs_return_vs_stateful(model_facebook_opt_125m: OVConvertedM
         PipelineType.SPECULATIVE_DECODING,
     ] 
 )
-@pytest.mark.parametrize("input_type", [
-    GenerationChatInputsType.STRING,
-    GenerationChatInputsType.CHAT_HISTORY])
 def test_chat_scenario_vs_stateful(
     llm_model: OVConvertedModelSchema, 
     generation_config_kwargs: dict, 
     pipeline_type: PipelineType,
-    input_type: GenerationChatInputsType
 ):
     models_path = llm_model.models_path
 
@@ -324,28 +320,16 @@ def test_chat_scenario_vs_stateful(
     )
 
     ov_pipe.set_generation_config(generation_config)
-    
-    if input_type == GenerationChatInputsType.STRING:
-        ov_pipe.start_chat()
-        cb_pipe.start_chat()
-    
-        for question in COMMON_QUESTIONS:
-            generated = cb_pipe.generate(question, generation_config=generation_config)
-            reference = ov_pipe.generate(question)
-            assert generated == reference
 
-        # Test that finish_chat() doesn't fail just in case.
-        cb_pipe.finish_chat()
-    elif input_type == GenerationChatInputsType.CHAT_HISTORY:
-        chat_history = ChatHistory()
-        for question in COMMON_QUESTIONS:
-            chat_history.append({"role": "user", "content": question})
-            cb_decoded_results = cb_pipe.generate(chat_history, generation_config=generation_config)
-            generated = cb_decoded_results.texts[0]
-            stateful_decoded_results = ov_pipe.generate(chat_history)
-            reference = stateful_decoded_results.texts[0]
-            chat_history.append({"role": "assistant", "content": generated})
-            assert generated == reference
+    chat_history = ChatHistory()
+    for question in COMMON_QUESTIONS:
+        chat_history.append({"role": "user", "content": question})
+        cb_decoded_results = cb_pipe.generate(chat_history, generation_config=generation_config)
+        generated = cb_decoded_results.texts[0]
+        stateful_decoded_results = ov_pipe.generate(chat_history)
+        reference = stateful_decoded_results.texts[0]
+        chat_history.append({"role": "assistant", "content": generated})
+        assert generated == reference
 
 
 @pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
@@ -1132,6 +1116,48 @@ def compare_results_for_dynamic_split_fuse_config(main_model_id, draft_model_id,
     total_iteration_number_main = len(extended_perf_metrics_gen.main_model_metrics.raw_metrics.m_durations)
     num_generated_tokens_main = extended_perf_metrics_gen.main_model_metrics.get_num_generated_tokens()
     assert total_iteration_number_main > 0 and total_iteration_number_main < num_generated_tokens_main
+
+
+@pytest.fixture(scope="module")
+def gemma4_vlm_model_path() -> Path:
+    model_id = "optimum-intel-internal-testing/tiny-random-gemma4"
+    model_path = get_ov_cache_converted_models_dir() / f"{sanitize_model_id(model_id)}_image-text-to-text"
+    manager = AtomicDownloadManager(model_path)
+    manager.execute(
+        lambda temp_path: export_with_optimum_cli(
+            retry_request(lambda: snapshot_download(model_id)),
+            "image-text-to-text",
+            temp_path,
+            trust_remote_code=False,
+        )
+    )
+    return model_path
+
+
+def test_gemma4_recompute_preemption_matches_unconstrained_cache(gemma4_vlm_model_path: Path):
+    prompts = ["OpenVINO is", "The sky is", "Hello world"]
+    generation_configs = [
+        GenerationConfig(do_sample=False, max_new_tokens=64, ignore_eos=True, apply_chat_template=False)
+    ] * len(prompts)
+
+    reference_pipe = ContinuousBatchingPipeline(gemma4_vlm_model_path, SchedulerConfig(), "CPU")
+    reference = reference_pipe.generate(prompts, generation_configs)
+    del reference_pipe
+    gc.collect()
+
+    scheduler_config = SchedulerConfig()
+    # Fewer KV blocks than the requests need together make the scheduler preempt by recompute. The small batch
+    # budget splits the recompute, so one chunk holds the end of the prompt and generated tokens together.
+    scheduler_config.num_kv_blocks = 4
+    scheduler_config.dynamic_split_fuse = True
+    scheduler_config.max_num_batched_tokens = 16
+    scheduler_config.enable_prefix_caching = False
+    constrained_pipe = ContinuousBatchingPipeline(gemma4_vlm_model_path, scheduler_config, "CPU")
+    constrained = constrained_pipe.generate(prompts, generation_configs)
+
+    assert constrained_pipe.get_metrics().max_cache_usage >= 99.0, "KV pool was not under pressure"
+    for ref, res in zip(reference, constrained):
+        assert res.m_generation_ids == ref.m_generation_ids
 
 
 dynamic_split_fuse_prompt_cases = [
@@ -2129,14 +2155,13 @@ def test_cb_chat_turn_failed_by_streamer_is_rolled_back(model_tinyllama_1_1b_cha
 
     def second_turn(fail_first: bool) -> str:
         pipe = LLMPipeline(model_tinyllama_1_1b_chat.models_path, "CPU", ATTENTION_BACKEND="PA")
-        pipe.start_chat()
-        try:
-            pipe.generate("Hi", STREAMER_FAILURE_CONFIG)
-            if fail_first:
-                with pytest.raises(RuntimeError, match="streamer failure"):
-                    pipe.generate("What is 2 + 2?", STREAMER_FAILURE_CONFIG, RaisingStreamer())
-            return str(pipe.generate("What is 2 + 2?", STREAMER_FAILURE_CONFIG))
-        finally:
-            pipe.finish_chat()
+        history = ChatHistory([{"role": "user", "content": "Hi"}])
+        history.append({"role": "assistant", "content": pipe.generate(history, STREAMER_FAILURE_CONFIG).texts[0]})
+        history.append({"role": "user", "content": "What is 2 + 2?"})
+        if fail_first:
+            with pytest.raises(RuntimeError, match="streamer failure"):
+                pipe.generate(history, STREAMER_FAILURE_CONFIG, RaisingStreamer())
+            assert len(history) == 3
+        return pipe.generate(history, STREAMER_FAILURE_CONFIG).texts[0]
 
     assert second_turn(fail_first=True) == second_turn(fail_first=False)

@@ -67,6 +67,16 @@ def _text_and_tokens(result: VLMDecodedResults) -> tuple[str, int]:
     return result.texts[0], result.perf_metrics.get_num_input_tokens()
 
 
+def _chat_turn(pipe: VLMPipeline, history: ChatHistory, **media: list[openvino.Tensor]) -> None:
+    answer = pipe.generate(history, generation_config=ROLLBACK_CONFIG, **media).texts[0]
+    history.append({"role": "assistant", "content": answer})
+
+
+def _prefill_whole_history_next(pipe: VLMPipeline) -> None:
+    """A failed call drops the KV cache. This makes the baseline's next call prefill the whole history too."""
+    pipe.set_chat_template(pipe.get_tokenizer().chat_template)
+
+
 def test_vlm_failed_prompt_call_leaves_next_call_clean(
     rollback_pipe_factory: Callable[[], VLMPipeline], rollback_image: openvino.Tensor
 ):
@@ -80,19 +90,24 @@ def test_vlm_failed_prompt_call_leaves_next_call_clean(
     assert _text_and_tokens(after_failure) == _text_and_tokens(fresh)
 
 
-def test_vlm_failed_chat_turn_is_rolled_back(
-    rollback_any_backend_pipe_factory: Callable[[], VLMPipeline], rollback_image: openvino.Tensor
-):
+@pytest.mark.parametrize("attention_backend", ["SDPA", "PA"])
+def test_vlm_failed_chat_turn_is_rolled_back(attention_backend: str, rollback_image: openvino.Tensor):
+    pipe_factory = _rollback_pipe_factory(attention_backend)
+
     def second_turn(fail_first: bool) -> tuple[str, int]:
-        pipe = rollback_any_backend_pipe_factory()
-        pipe.start_chat()
-        pipe.generate("Hi", images=[rollback_image], generation_config=ROLLBACK_CONFIG)
+        pipe = pipe_factory()
+        history = ChatHistory([{"role": "user", "content": "Hi"}])
+        _chat_turn(pipe, history, images=[rollback_image])
+        history.append({"role": "user", "content": "Again"})
         if fail_first:
             with pytest.raises(RuntimeError, match="streamer failure"):
                 pipe.generate(
-                    "Again", images=[rollback_image], generation_config=ROLLBACK_CONFIG, streamer=RaisingStreamer()
+                    history, images=[rollback_image], generation_config=ROLLBACK_CONFIG, streamer=RaisingStreamer()
                 )
-        return _text_and_tokens(pipe.generate("Again", images=[rollback_image], generation_config=ROLLBACK_CONFIG))
+        elif attention_backend == "SDPA":
+            # PA prefills the whole history on every call.
+            _prefill_whole_history_next(pipe)
+        return _text_and_tokens(pipe.generate(history, images=[rollback_image], generation_config=ROLLBACK_CONFIG))
 
     assert second_turn(fail_first=True) == second_turn(fail_first=False)
 
@@ -100,17 +115,17 @@ def test_vlm_failed_chat_turn_is_rolled_back(
 def test_vlm_failed_first_chat_turn_is_rolled_back(
     rollback_any_backend_pipe_factory: Callable[[], VLMPipeline], rollback_image: openvino.Tensor
 ):
-    """The first turn after start_chat() has no history to keep, so its whole KV cache must go."""
+    """The first turn of a chat has no history to keep, so its whole KV cache must go."""
 
     def first_turn(fail_first: bool) -> tuple[str, int]:
         pipe = rollback_any_backend_pipe_factory()
-        pipe.start_chat()
+        history = ChatHistory([{"role": "user", "content": "Hi"}])
         if fail_first:
             with pytest.raises(RuntimeError, match="streamer failure"):
                 pipe.generate(
-                    "Hi", images=[rollback_image], generation_config=ROLLBACK_CONFIG, streamer=RaisingStreamer()
+                    history, images=[rollback_image], generation_config=ROLLBACK_CONFIG, streamer=RaisingStreamer()
                 )
-        return _text_and_tokens(pipe.generate("Hi", images=[rollback_image], generation_config=ROLLBACK_CONFIG))
+        return _text_and_tokens(pipe.generate(history, images=[rollback_image], generation_config=ROLLBACK_CONFIG))
 
     assert first_turn(fail_first=True) == first_turn(fail_first=False)
 
@@ -133,17 +148,18 @@ def test_vlm_failed_chat_turn_with_rewritten_history_is_rolled_back(
         # Shares its state with the pipeline, so the template changes in the middle of the chat.
         tokenizer = pipe.get_tokenizer()
         tokenizer.chat_template = plain
-        pipe.start_chat()
+        history = ChatHistory([{"role": "user", "content": "Hi"}])
         # Every turn has an image: text-only turns of this model fail on SDPA.
-        pipe.generate("Hi", images=[rollback_image], generation_config=ROLLBACK_CONFIG)
+        _chat_turn(pipe, history, images=[rollback_image])
+        history.append({"role": "user", "content": "Again"})
         if fail_first:
             tokenizer.chat_template = rewritten
             with pytest.raises(RuntimeError, match="streamer failure"):
                 pipe.generate(
-                    "Again", images=[rollback_image], generation_config=ROLLBACK_CONFIG, streamer=RaisingStreamer()
+                    history, images=[rollback_image], generation_config=ROLLBACK_CONFIG, streamer=RaisingStreamer()
                 )
             tokenizer.chat_template = plain
-        return _text_and_tokens(pipe.generate("Again", images=[rollback_image], generation_config=ROLLBACK_CONFIG))
+        return _text_and_tokens(pipe.generate(history, images=[rollback_image], generation_config=ROLLBACK_CONFIG))
 
     assert second_turn(fail_first=True) == second_turn(fail_first=False)
 
@@ -152,28 +168,21 @@ def test_vlm_chat_turn_failed_before_kv_cache_change_keeps_history(
     rollback_pipe_factory: Callable[[], VLMPipeline], rollback_image: openvino.Tensor
 ):
     """A turn that fails before it changes the KV cache must keep all of the old history, media included."""
-    template = (
-        "{% for message in messages %}{{ message['role'] }}: "
-        "{% if message['role'] == 'user' and not loop.last %}EARLIER_PROMPT_PREFIX{% endif %}"
-        "{{ message['content'] }}\n{% endfor %}"
-        "{% if add_generation_prompt %}assistant: {% endif %}"
-    )
-    plain = template.replace("EARLIER_PROMPT_PREFIX", "")
-    # Renders text before the first image, so the turn must embed that image again. Its features are released.
-    rewritten = template.replace("EARLIER_PROMPT_PREFIX", "Note. ")
 
     def second_turn(fail_first: bool) -> tuple[str, int]:
         pipe = rollback_pipe_factory()
-        tokenizer = pipe.get_tokenizer()
-        tokenizer.chat_template = plain
-        pipe.start_chat()
-        pipe.generate("Hi", images=[rollback_image], generation_config=ROLLBACK_CONFIG)
+        history = ChatHistory([{"role": "user", "content": "Hi"}])
+        _chat_turn(pipe, history, images=[rollback_image])
         if fail_first:
-            tokenizer.chat_template = rewritten
-            with pytest.raises(RuntimeError, match="does not match image pad tokens"):
-                pipe.generate("Again", images=[rollback_image], generation_config=ROLLBACK_CONFIG)
-            tokenizer.chat_template = plain
-        return _text_and_tokens(pipe.generate("Again", images=[rollback_image], generation_config=ROLLBACK_CONFIG))
+            # Index 5 does not exist, so the turn fails in normalization, before the KV cache changes.
+            history.append({"role": "user", "content": "Again " + get_universal_tag(ModalityType.IMAGE, 5)})
+            with pytest.raises(RuntimeError, match="Missing image/video/audio with index 5"):
+                pipe.generate(history, images=[rollback_image], generation_config=ROLLBACK_CONFIG)
+            history.pop()
+        else:
+            _prefill_whole_history_next(pipe)
+        history.append({"role": "user", "content": "Again"})
+        return _text_and_tokens(pipe.generate(history, images=[rollback_image], generation_config=ROLLBACK_CONFIG))
 
     assert second_turn(fail_first=True) == second_turn(fail_first=False)
 
@@ -190,12 +199,15 @@ def test_vlm_failed_chat_turn_rolls_back_videochat_embedder_state():
 
     def second_turn(fail_first: bool) -> tuple[str, int]:
         pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND="SDPA")
-        pipe.start_chat()
-        pipe.generate("Hi", videos=[video], generation_config=ROLLBACK_CONFIG)
+        history = ChatHistory([{"role": "user", "content": "Hi"}])
+        _chat_turn(pipe, history, videos=[video])
+        history.append({"role": "user", "content": "Again"})
         if fail_first:
             with pytest.raises(RuntimeError, match="streamer failure"):
-                pipe.generate("Again", videos=[video], generation_config=ROLLBACK_CONFIG, streamer=RaisingStreamer())
-        return _text_and_tokens(pipe.generate("Again", videos=[video], generation_config=ROLLBACK_CONFIG))
+                pipe.generate(history, videos=[video], generation_config=ROLLBACK_CONFIG, streamer=RaisingStreamer())
+        else:
+            _prefill_whole_history_next(pipe)
+        return _text_and_tokens(pipe.generate(history, videos=[video], generation_config=ROLLBACK_CONFIG))
 
     assert second_turn(fail_first=True) == second_turn(fail_first=False)
 
@@ -329,20 +341,19 @@ def test_vlm_failed_audio_chat_history_call_is_rolled_back(rollback_pa_pipe_fact
 
 
 def test_vlm_failed_chat_turn_drops_its_video(rollback_pa_pipe_factory: Callable[[], VLMPipeline]):
-    """A start_chat turn that throws after storing its video must not leave that video behind."""
+    """A chat turn that throws after storing its video must not leave that video behind."""
     long_video = openvino.Tensor(np.zeros((8, 32, 32, 3), dtype=np.uint8))
     short_video = openvino.Tensor(np.zeros((4, 32, 32, 3), dtype=np.uint8))
     invalid_audio = openvino.Tensor(np.zeros((2, 16000), dtype=np.float32))
 
     def second_turn(fail_first: bool) -> tuple[str, int]:
         pipe = rollback_pa_pipe_factory()
-        pipe.start_chat()
-        pipe.generate("Hi", generation_config=ROLLBACK_CONFIG)
+        history = ChatHistory([{"role": "user", "content": "Hi"}])
+        _chat_turn(pipe, history)
+        history.append({"role": "user", "content": "Describe"})
         if fail_first:
             with pytest.raises(RuntimeError, match="1-D tensor"):
-                pipe.generate(
-                    "Describe", videos=[long_video], audios=[invalid_audio], generation_config=ROLLBACK_CONFIG
-                )
-        return _text_and_tokens(pipe.generate("Describe", videos=[short_video], generation_config=ROLLBACK_CONFIG))
+                pipe.generate(history, videos=[long_video], audios=[invalid_audio], generation_config=ROLLBACK_CONFIG)
+        return _text_and_tokens(pipe.generate(history, videos=[short_video], generation_config=ROLLBACK_CONFIG))
 
     assert second_turn(fail_first=True) == second_turn(fail_first=False)

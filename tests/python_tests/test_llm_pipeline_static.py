@@ -444,12 +444,6 @@ def test_chat_generation(
     ov_model: LLMPipeline,
     npu_model: LLMPipeline,
 ):
-    def generate_with_chat_mode(pipe: LLMPipeline, questions: list[str]) -> list[str]:
-        pipe.start_chat()
-        answers = [pipe.generate(question, max_new_tokens=50, do_sample=False) for question in questions]
-        pipe.finish_chat()
-        return answers
-
     def generate_with_chat_history(pipe: LLMPipeline, questions: list[str]) -> ChatHistory:
         chat_history = ChatHistory()
         for question in questions:
@@ -460,22 +454,11 @@ def test_chat_generation(
 
     questions = ["1+1=", "What is the previous answer?", "Why is the Sun yellow?", "What was my first question?"]
 
-    answers_chat_mode_stateful = generate_with_chat_mode(ov_model, questions)
-    answers_chat_mode_static = generate_with_chat_mode(npu_model, questions)
-    assert answers_chat_mode_stateful == answers_chat_mode_static, (
-        f"CPU output:\n{answers_chat_mode_stateful}\nNPU output:\n{answers_chat_mode_static}"
-    )
-
     chat_history_stateful = generate_with_chat_history(ov_model, questions)
     messages_stateful = chat_history_stateful.get_messages()
     chat_history_static = generate_with_chat_history(npu_model, questions)
     messages_static = chat_history_static.get_messages()
     assert messages_stateful == messages_static, f"CPU output:\n{messages_stateful}\nNPU output:\n{messages_static}"
-
-    answers_chat_history_static = [msg["content"] for msg in messages_static if msg["role"] == "assistant"]
-    assert answers_chat_mode_static == answers_chat_history_static, (
-        f"NPU chat mode output:\n{answers_chat_mode_static}\nNPU chat history output:\n{answers_chat_history_static}"
-    )
 
 
 @pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)

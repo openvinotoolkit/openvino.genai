@@ -142,10 +142,9 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     ov::InferRequest m_language;
     // LoRA adapter controller
     std::optional<AdapterController> m_adapter_controller;
-    // True if chat mode is activated to save conversation
-    // history between generate() calls.
+    // True while generate(ChatHistory) runs.
     bool m_is_chat_conversation = false;
-    // True if generate(ChatHistory) put m_inputs_embedder into chat mode and finish_chat() hasn't reset it.
+    // True if generate(ChatHistory) put m_inputs_embedder into chat mode and a later string generate() hasn't reset it.
     bool m_embedder_has_chat_history = false;
     // InputsEmbedder
     std::shared_ptr<InputsEmbedder> m_inputs_embedder;
@@ -154,31 +153,11 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     size_t m_max_prompt_len = std::numeric_limits<size_t>::max();
     bool m_is_npu = false;
     bool m_has_position_ids = true;
-    size_t m_image_id = 0;
-    size_t m_video_id = 0;
-    size_t m_audio_id = 0;
-    ChatHistory m_history;
-    // Set when a failed chat turn dropped the KV cache while earlier turns had media. Their embeddings
-    // are already released, so the history cannot be prefilled again.
-    bool m_chat_state_lost = false;
-    // Set once a chat turn starts to change the KV cache. A turn that fails before that keeps the whole
-    // history in the KV cache.
-    bool m_kv_cache_changed = false;
 
     // if True, full history will be used as prompt on each chat generation
     bool m_use_full_chat_history = false;
-    std::weak_ptr<ChatHistoryInternalState> m_active_history;
-    // It stores encoded images, videos and vision count in case when m_use_full_chat_history is true
-    std::vector<ov::genai::EncodedImage> m_encoded_images;
-    std::vector<ov::genai::EncodedVideo> m_encoded_videos;
-    std::vector<ov::genai::EncodedAudio> m_encoded_audios;
-    std::vector<size_t> m_history_image_sequence;
-    std::vector<size_t> m_history_video_sequence;
-    // Prompt-order audio ids across turns. Unlike 0..N, keeps reversed and repeated tags.
-    std::vector<size_t> m_history_audio_sequence;
-    std::vector<std::pair<std::size_t, std::size_t>> m_history_vision_count;  // pair<video count, image count>
+    std::weak_ptr<ChatHistoryInternalState> m_active_history_state;
 
-    std::string m_system_message;
     std::shared_ptr<EmbeddingsRegistry> m_embeddings_registry;
 
     // LFM3-Omni speaks in the language model stream: the engine replaces the text decode loop. It is unset when the
@@ -564,26 +543,20 @@ public:
     ) override {
         // Local mutable copy: setup_generation_config(...) and downstream callees mutate fields
         // (rng_seed, eos_token_id, ...). The public-base signature is const-ref by contract.
-        m_active_history.reset();
+        m_active_history_state.reset();
         GenerationConfig generation_config = generation_config_in;
         auto generate_start_time = std::chrono::steady_clock::now();
         VLMPerfMetrics perf_metrics;
         auto& raw_counters = perf_metrics.raw_metrics;
 
-        OPENVINO_ASSERT(!m_chat_state_lost,
-                        "A failed chat turn dropped the KV cache, and the media of earlier turns is no longer "
-                        "available to prefill the history again. Call finish_chat() and start a new chat.");
-
-        if (!m_is_chat_conversation) {
-            reset_language_state();
-            m_language.get_tensor("attention_mask").set_shape({1, 0});
-            // A previous generate() that threw after tokenization skipped the cache_state.reset_state() at the end of
-            // generate().
-            m_inputs_embedder->get_cache_state().reset_state();
-            if (m_embedder_has_chat_history) {
-                m_inputs_embedder->finish_chat();
-                m_embedder_has_chat_history = false;
-            }
+        reset_language_state();
+        m_language.get_tensor("attention_mask").set_shape({1, 0});
+        // A previous generate() that threw after tokenization skipped the cache_state.reset_state() at the end of
+        // generate().
+        m_inputs_embedder->get_cache_state().reset_state();
+        if (m_embedder_has_chat_history) {
+            m_inputs_embedder->finish_chat();
+            m_embedder_has_chat_history = false;
         }
 
         setup_generation_config(generation_config);
@@ -617,95 +590,21 @@ public:
 
         vlm_utils::update_image_slice_counts(perf_metrics, encoded_images);
 
-        auto [unified_prompt, image_sequence, video_sequence, audio_sequence] = m_inputs_embedder->normalize_prompt(prompt, m_image_id, m_video_id, m_audio_id, encoded_images, encoded_videos, encoded_audios);
+        auto [unified_prompt, image_sequence, video_sequence, audio_sequence] = m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
 
-        const size_t new_image_count = encoded_images.size();
-        // Restores the chat history on CANCEL or on any exception thrown during this turn.
-        // CANCEL leaves the KV cache to update_chat_history(); an exception also restores it here.
-        struct ChatTurnRollback {
+        // A throw past this point leaves per-call embedder state, like visual token counts, set.
+        struct PromptCallRollback {
             VLMPipelineImpl& pipe;
-            const size_t history = pipe.m_history.size();
-            const size_t images = pipe.m_encoded_images.size();
-            const size_t videos = pipe.m_encoded_videos.size();
-            const size_t audios = pipe.m_encoded_audios.size();
-            const size_t image_sequence = pipe.m_history_image_sequence.size();
-            const size_t video_sequence = pipe.m_history_video_sequence.size();
-            const size_t audio_sequence = pipe.m_history_audio_sequence.size();
-            const size_t vision_count = pipe.m_history_vision_count.size();
-            // Only chat with KV cache reuse restores from the snapshot, so other modes skip the copy.
-            utils::CacheState cache_state = pipe.m_is_chat_conversation && !pipe.m_use_full_chat_history
-                                                ? pipe.m_inputs_embedder->get_cache_state()
-                                                : utils::CacheState{};
             bool active = true;
-
-            explicit ChatTurnRollback(VLMPipelineImpl& pipe) : pipe(pipe) {
-                pipe.m_kv_cache_changed = false;
-            }
-            ~ChatTurnRollback() {
+            ~PromptCallRollback() {
                 if (active) {
-                    restore();
-                    pipe.recover_cache_after_failed_turn(cache_state);
+                    pipe.recover_embedder_after_failed_call();
                 }
             }
+        } prompt_call_rollback{*this};
 
-            void restore() {
-                while (pipe.m_history.size() > history) {
-                    pipe.m_history.pop_back();
-                }
-                pipe.m_encoded_images.resize(images);
-                pipe.m_encoded_videos.resize(videos);
-                pipe.m_encoded_audios.resize(audios);
-                pipe.m_history_image_sequence.resize(image_sequence);
-                pipe.m_history_video_sequence.resize(video_sequence);
-                pipe.m_history_audio_sequence.resize(audio_sequence);
-                pipe.m_history_vision_count.resize(vision_count);
-                active = false;
-            }
-        } chat_turn_rollback{*this};
-
-        if (m_is_chat_conversation) {
-            m_history.push_back({{"role", "user"}, {"content", unified_prompt}});
-
-            const auto template_start = std::chrono::steady_clock::now();
-            unified_prompt = m_tokenizer.apply_chat_template(m_history, true);
-            PerfMetrics::emplace_duration(raw_counters.chat_template_durations, template_start);
-
-            if (m_use_full_chat_history) {
-                m_history_vision_count.emplace_back(std::make_pair(video_sequence.size(), image_sequence.size()));
-
-                m_encoded_images.reserve(m_encoded_images.size() + encoded_images.size());
-                m_encoded_images.insert(m_encoded_images.end(), encoded_images.begin(), encoded_images.end());
-                m_history_image_sequence.insert(m_history_image_sequence.end(),
-                                                image_sequence.begin(), image_sequence.end());
-                image_sequence = m_history_image_sequence;
-                encoded_images = m_encoded_images;
-
-                m_encoded_videos.reserve(m_encoded_videos.size() + encoded_videos.size());
-                m_encoded_videos.insert(m_encoded_videos.end(), encoded_videos.begin(), encoded_videos.end());
-                m_history_video_sequence.insert(m_history_video_sequence.end(),
-                                                video_sequence.begin(), video_sequence.end());
-                video_sequence = m_history_video_sequence;
-                encoded_videos = m_encoded_videos;
-
-                m_encoded_audios.reserve(m_encoded_audios.size() + encoded_audios.size());
-                m_encoded_audios.insert(m_encoded_audios.end(), encoded_audios.begin(), encoded_audios.end());
-                // Ids are absolute, so they index m_encoded_audios directly.
-                m_history_audio_sequence.insert(m_history_audio_sequence.end(),
-                                                audio_sequence.begin(),
-                                                audio_sequence.end());
-                audio_sequence = m_history_audio_sequence;
-                encoded_audios = m_encoded_audios;
-
-                m_inputs_embedder->start_chat(m_system_message);
-            } else {
-                vlm_utils::rebase_media_sequence(image_sequence, m_image_id);
-                vlm_utils::rebase_media_sequence(video_sequence, m_video_id);
-                vlm_utils::rebase_media_sequence(audio_sequence, m_audio_id);
-            }
-        } else {
-            m_inputs_embedder->set_prompt_formatting(
-                generation_config.apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
-        }
+        m_inputs_embedder->set_prompt_formatting(
+            generation_config.apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
 
         auto finish_info = prepare_inputs_and_generate(
             unified_prompt,
@@ -715,7 +614,7 @@ public:
             image_sequence,
             video_sequence,
             audio_sequence,
-            m_history_vision_count,
+            {},
             generation_config,
             perf_metrics,
             streamer,
@@ -735,47 +634,8 @@ public:
         decoded.finish_reasons = encoded_result.finish_reasons;
         auto decode_end_time = std::chrono::steady_clock::now();
 
-        std::string decoded_results = decoded.texts.at(0);
-        if (m_is_chat_conversation) {
-            // Update m_history with pruned content if pruning is enabled
-            if (generation_config.pruning_ratio > 0) {
-                auto history_state = ChatHistoryInternalState::get_or_create(m_history, m_embeddings_registry);
-                size_t last_user_idx = history_state->get_last_user_message_index();
-
-                // Replace the original prompt with the pruned prompt after CDPruner
-                auto user_message = m_history[last_user_idx];
-                std::string original_prompt = user_message["content"].get_string();
-                user_message["content"] = m_inputs_embedder->get_last_pruned_prompt(original_prompt);
-                m_history[last_user_idx] = user_message;
-            }
-
-            m_inputs_embedder->update_chat_history(decoded_results, finish_info.streaming_finish_status);
-
-            if (finish_info.streaming_finish_status != ov::genai::GenerationStatus::CANCEL) {
-                // Tail of chat template is missing in KV cache.
-                // Find the tail to concatenate it with the next input prompt.
-                m_history.push_back({{"role", "assistant"}, {"content", decoded_results}});
-                m_image_id += new_image_count;
-                m_video_id += videos.size();
-                m_audio_id += audios.size();
-            } else {
-                chat_turn_rollback.restore();
-            }
-        } else {
-            utils::CacheState& cache_state = m_inputs_embedder->get_cache_state();
-            cache_state.reset_state();
-        }
-        chat_turn_rollback.active = false;
-
-        if (!(m_is_chat_conversation && m_use_full_chat_history)) {
-            m_encoded_images.clear();
-            m_encoded_videos.clear();
-            m_encoded_audios.clear();
-            m_history_image_sequence.clear();
-            m_history_video_sequence.clear();
-            m_history_audio_sequence.clear();
-            m_history_vision_count.clear();
-        }
+        m_inputs_embedder->get_cache_state().reset_state();
+        prompt_call_rollback.active = false;
 
         auto generate_end_time = std::chrono::steady_clock::now();
         decoded.perf_metrics = VLMPerfMetrics(encoded_result.perf_metrics);
@@ -886,14 +746,12 @@ public:
         auto& raw_counters = perf_metrics.raw_metrics;
 
         // ChatHistory carries the conversation, so a later string generate() must not continue it.
-        const bool was_chat_conversation = m_is_chat_conversation;
         struct ChatModeGuard {
             bool& flag;
-            const bool saved;
             ~ChatModeGuard() {
-                flag = saved;
+                flag = false;
             }
-        } chat_mode_guard{m_is_chat_conversation, was_chat_conversation};
+        } chat_mode_guard{m_is_chat_conversation};
         m_is_chat_conversation = true;
 
         setup_generation_config(generation_config);
@@ -952,15 +810,15 @@ public:
 
         const auto history_state = ChatHistoryInternalState::get_or_create(history, m_embeddings_registry);
         bool use_full_history = processed_chat_data.needs_kv_cache_reset || m_use_full_chat_history ||
-                                m_active_history.lock() != history_state ||
+                                m_active_history_state.lock() != history_state ||
                                 m_inputs_embedder->get_cache_state().get_state().empty();
-        m_active_history = history_state;
+        m_active_history_state = history_state;
 
         if (use_full_history) {
             reset_language_state();
             m_language.get_tensor("attention_mask").set_shape({1, 0});
             m_inputs_embedder->get_cache_state().reset_state();
-            m_inputs_embedder->start_chat("");
+            m_inputs_embedder->start_chat();
             m_embedder_has_chat_history = true;
         }
 
@@ -1099,48 +957,14 @@ public:
         return decoded;
     }
 
-    void start_chat(const std::string& system_message) override {
-        m_active_history.reset();
-        m_is_chat_conversation = true;
-        m_system_message = system_message;
-        m_inputs_embedder->start_chat(m_system_message);
-        if (system_message.empty()) {
-            return;
-        }
-        m_history.clear();
-        m_history.push_back({{"role", "system"}, {"content", m_system_message}});
-    }
-
-    void finish_chat() override {
-        m_active_history.reset();
-        m_is_chat_conversation = false;
-        m_chat_state_lost = false;
-        m_image_id = 0;
-        m_video_id = 0;
-        m_audio_id = 0;
-        // Resetting state may be slow.
-        reset_language_state();
-        m_language.get_tensor("attention_mask").set_shape({0, 0});
-        // clear all chat history
-        m_inputs_embedder->finish_chat();
-        m_embedder_has_chat_history = false;
-        m_history.clear();
-        m_encoded_images.clear();
-        m_encoded_videos.clear();
-        m_encoded_audios.clear();
-        m_history_image_sequence.clear();
-        m_history_video_sequence.clear();
-        m_history_audio_sequence.clear();
-        m_history_vision_count.clear();
-    }
-
     Tokenizer get_tokenizer() const override {
         return m_tokenizer;
     }
 
     void set_chat_template(const std::string& new_template) override {
-        OPENVINO_ASSERT(!m_is_chat_conversation, "Chat template cannot be changed once start_chat() is called. Please, finish current chat via finish_chat()");
         m_tokenizer.set_chat_template(new_template);
+        // The cached conversation was templated with the previous template.
+        m_active_history_state.reset();
     }
 
     GenerationConfig get_generation_config() const override {
@@ -1184,69 +1008,15 @@ private:
         }
     }
 
-    size_t get_kv_cache_length(size_t seq_length_axis) {
-        for (auto& state : m_language.query_state()) {
-            if (!m_adapter_controller || !m_adapter_controller->has_state_name(state.get_name())) {
-                return state.get_state().get_shape().at(seq_length_axis);
-            }
-        }
-        return 0;
-    }
-
-    // Runs while a failed turn unwinds, so it must not throw.
-    void recover_cache_after_failed_turn(utils::CacheState& snapshot) noexcept {
-        // A turn that failed before it changed the KV cache leaves the whole history there. Keeping only a
-        // prefix would make the next turn prefill earlier media, whose features are already released.
-        auto& history_tokens = snapshot.get_state();
-        size_t kept_length = history_tokens.size();
-        if (m_kv_cache_changed) {
-            // align_cache_and_history() may have trimmed inside the old history, and the turn then wrote
-            // its own tokens there. Only the prefix still shared with the live token cache holds the old
-            // tokens. Measured before update_chat_history() resizes the live cache.
-            const auto& live_tokens = m_inputs_embedder->get_cache_state().get_state();
-            kept_length =
-                std::mismatch(history_tokens.begin(), history_tokens.end(), live_tokens.begin(), live_tokens.end())
-                    .first -
-                history_tokens.begin();
-        }
+    // Runs while a failed call unwinds, so it must not throw.
+    void recover_embedder_after_failed_call() noexcept {
         try {
-            // Undoes model-specific embedder state the same way as a cancelled turn. Its token cache
-            // changes do not matter: every path below overwrites the cache state.
+            // Undoes model-specific embedder state the same way as a cancelled turn.
             m_inputs_embedder->update_chat_history("", ov::genai::GenerationStatus::CANCEL);
         } catch (const std::exception& error) {
-            GENAI_ERR("Failed to roll back the inputs embedder after a failed chat turn: %s", error.what());
+            GENAI_ERR("Failed to roll back the inputs embedder after a failed call: %s", error.what());
         }
-        utils::CacheState& cache_state = m_inputs_embedder->get_cache_state();
-        if (!m_is_chat_conversation || m_use_full_chat_history) {
-            // Nothing in the cache outlives such a call: the next one prefills from scratch.
-            cache_state.reset_state();
-            return;
-        }
-        if (snapshot.get_state().empty()) {
-            // A failed first turn: trimming the whole KV cache would build a zero-size tensor, see
-            // update_chat_history(). Drop it instead.
-            drop_kv_cache();
-            return;
-        }
-        try {
-            // Whatever lies past the kept prefix is trimmed by the next turn, like a cancelled answer.
-            const size_t kv_length = get_kv_cache_length(snapshot.seq_length_axis);
-            if (kept_length > 0 && kv_length >= kept_length) {
-                history_tokens.resize(kept_length);
-                cache_state = snapshot;
-                cache_state.num_tokens_to_trim = kv_length - kept_length;
-                m_language.get_tensor("attention_mask").set_shape({1, kv_length});
-                return;
-            }
-            GENAI_ERR("KV cache holds %zu tokens after a failed chat turn, %zu of them match the chat history.",
-                      kv_length,
-                      kept_length);
-        } catch (const std::exception& error) {
-            GENAI_ERR("Failed to restore the KV cache after a failed chat turn: %s", error.what());
-        }
-        drop_kv_cache();
-        // Media ids advance only after a successful turn, so they count the media of earlier turns.
-        m_chat_state_lost = m_image_id > 0 || m_video_id > 0 || m_audio_id > 0;
+        m_inputs_embedder->get_cache_state().reset_state();
     }
 
     // Runs while a failed call unwinds: throwing here would call std::terminate and hide the original error.
@@ -1339,7 +1109,6 @@ private:
                 m_language.get_tensor("attention_mask").set_shape({1, 0});
             } else {
                 bool needs_full_reset = cache_state.needs_reset();
-                m_kv_cache_changed = true;
                 utils::trim_kv_cache(m_language, cache_state, m_adapter_controller);
                 if (needs_full_reset) {
                     m_language.get_tensor("attention_mask").set_shape({1, 0});
@@ -1746,15 +1515,6 @@ VLMDecodedResults VLMPipeline::generate(
     const ov::AnyMap& config_map
 ) {
     return m_pimpl->generate(history, config_map);
-}
-
-void VLMPipeline::start_chat(const std::string& system_message) {
-    m_pimpl->finish_chat();
-    m_pimpl->start_chat(system_message);
-}
-
-void VLMPipeline::finish_chat() {
-    m_pimpl->finish_chat();
 }
 
 void VLMPipeline::set_chat_template(const std::string& new_template) {
