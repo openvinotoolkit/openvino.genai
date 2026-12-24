@@ -8,11 +8,10 @@ mismatch comes from. Keep the scripts in `.model_enabler/<model_type>/`.
 Use two Python environments and exchange results through `.npz` files:
 
 - **Reference**: diffusers and torch, plus optimum-intel for an optimum-intel export (a version that exports the
-  model). Produces exports and reference outputs. For a genai-cli export, use the transformers and diffusers versions
-  the exporter pins (`get_native_exporter(<model_type>, None).requirements()`, e.g. `transformers==5.15.1` and
-  `diffusers==0.41.0` for Wan): genai-cli itself exports with them, and a reference run with other versions can differ.
-  Without such an environment, overlay them with uv, as genai-cli and its tests do:
-  `uv run --no-project --with transformers==<x> --with diffusers==<y> python <script>`.
+  model). Produces exports and reference outputs. For a genai-cli export, use the library versions the exporter pins
+  (`TRANSFORMERS_VERSION`, and the diffusers version if it pins one): genai-cli itself exports with them, and a
+  reference run with other versions can differ. Without such an environment, overlay them with uv, as genai-cli and
+  its tests do: `uv run --no-project --with transformers==<x> --with diffusers==<y> python <script>`.
 - **GenAI**: the editable GenAI build (see `genai-t2v-architecture.md`, "Build and Run Notes"). If its import fails
   on `libopenvino_*.so`, set `LD_LIBRARY_PATH=<venv>/lib/python3.*/site-packages/openvino/libs`.
 
@@ -28,6 +27,7 @@ optimum-cli export openvino --model optimum-intel-internal-testing/tiny-random-<
 optimum-cli export openvino --model <org>/<model> --task text-to-video full_ov
 
 # genai-cli: the same options; models with a native exporter are converted by genai-cli, others go to optimum-intel
+# (every diffusers repository, until genai-cli has a native diffusers exporter)
 genai-cli export -m optimum-intel-internal-testing/tiny-random-<model> --task text-to-video tiny_ov
 genai-cli export -m <org>/<model> --task text-to-video full_ov
 ```
@@ -37,8 +37,8 @@ From Python, optimum-intel's `main_export(model_id, Path(out), task="text-to-vid
 tokenizer unless `--disable-convert-tokenizer` is given. Without `--weight-format`, both compress the components
 with more than 1B weights to int8: export with `--weight-format fp32` for parity runs against an fp32 reference.
 
-genai-cli re-executes itself with the exporter's pinned transformers and diffusers (overlaid with uv), so it needs
-`uv` on `PATH` when the environment has other versions.
+genai-cli re-executes itself with the exporter's pinned transformers version (overlaid with uv), so it needs `uv` on
+`PATH` when the environment has another version.
 
 Check the export before anything else: component list in `model_index.json`, IR inputs/outputs, `rt_info` flags
 (`ov.Core().read_model(xml).has_rt_info([...])`).
@@ -64,7 +64,7 @@ python .github/skills/t2v-model-enabler/scripts/make_reference.py \
 
 Pass every setting the model's defaults depend on explicitly: the defaults of the reference and of GenAI may differ.
 Settings without an option go in `--extra` as JSON. Keep `--prompt ""` for tiny fixtures whose vocabulary maps every
-word to `<unk>` (see "Known Causes"); fixtures with a real vocabulary (Wan's UMT5) take a real prompt.
+word to `<unk>` (see "Known Causes"); fixtures with a real vocabulary (e.g. a UMT5 tokenizer) take a real prompt.
 
 For an optimum-intel export, validate optimum-intel against diffusers on the same inputs separately (optimum-intel's
 own tests do), so a GenAI comparison only has the host code left to explain.
@@ -87,8 +87,8 @@ Expected on the tiny model at f32:
 
 | Reference | Video | Audio |
 |---|---|---|
-| optimum-intel, same export | max ≤ 1 (out of 255, rounding), mean ≪ 0.01 (Wan: 0; LTX-2: 1) | ~1e-6 (LTX-2: 3e-8) |
-| diffusers, genai-cli export | max ≤ 1, mean ≪ 0.01 (Wan: max 1, mean 3e-4) | — |
+| optimum-intel, same export | max ≤ 1 (out of 255, rounding), mean ≪ 0.01 (LTX-2: 1) | ~1e-6 (LTX-2: 3e-8) |
+| diffusers, genai-cli export | max ≤ 1, mean ≪ 0.01 (Wan2.2 tiny: max 1, mean 3e-4) | — |
 | any | max a few levels, mean ~0.4: not rounding, bisect | |
 
 ## Bisecting a Mismatch
@@ -104,11 +104,11 @@ Work from the inputs forward and stop at the first stage that differs.
      wrappers (`pipe.connectors(...)`, `pipe.transformer(...)`);
    - genai-cli export, or a private wrapper: the IR compiled at f32 (`ov.Core().compile_model(xml, "CPU",
      {"INFERENCE_PRECISION_HINT": "f32"})`) against the module the exporter traced, built on the fp32 diffusers model
-     with the exporter's patches (Wan: `_build_export_modules()`, `_patch_vae_for_export`), and against the
-     unpatched diffusers module, which tells an export rewrite from a tracing problem.
+     with the exporter's patches, and against the unpatched diffusers module, which tells an export rewrite from a
+     tracing problem.
 
    A match (~1e-6 against the same IR, ~1e-5 against PyTorch) clears the component and its host-side inputs (RoPE,
-   masks). For IRs that split one diffusers call (Wan's VAE decoder with cache), check that running them in sequence
+   masks). For IRs that split one diffusers call (e.g. a per-frame VAE decoder step), check that running them in sequence
    gives the output of the whole-video IR.
 3. **Per-step latents.** Record the latents after every step on both sides and compare them step by step:
    - GenAI: `generate(..., callback=lambda step, total, latent: steps.append(np.array(latent.data)) or False)`
@@ -129,7 +129,7 @@ Work from the inputs forward and stop at the first stage that differs.
 | Matches until conditioning is involved | A trace-time flag in the export differs from the reference default of that diffusers version (LTX-2: `use_cross_timestep`). | Run the reference with the flag the export traced. |
 | Small per-step growth everywhere | Host-side position or RoPE precision (fp32 vs fp64), a shifted schedule. | Step 2 with the coordinates the reference computes. |
 | Off by one frame or one grid step | Python `round` is half-to-even (`std::nearbyint`), integer flooring of sizes. | Compare the derived sizes directly. |
-| Different video size than the reference | diffusers rounds sizes down with a warning (Wan: to multiples of VAE scale × patch size, frames to `4k + 1`) after `check_inputs` rejected others. | Port `check_inputs` and the rounding; compare the output shapes. |
+| Different video size than the reference | diffusers rounds sizes down with a warning (Wan2.2: to multiples of VAE scale × patch size, frames to `4k + 1`) after `check_inputs` rejected others. | Port `check_inputs` and the rounding; compare the output shapes. |
 | Image-conditioned outputs differ | Resizing that is not bit-exact with PIL. | Compare the resized image arrays. |
 | Generated text diverges (prompt enhancer) | Decoding settings applied differently (`no_repeat_ngram_size`), prompt tokens missing from the sampler history, image preprocessing. | Compare token by token against HF `generate`. |
 | genai-cli export: GenAI and the IRs differ from diffusers, every host step matches | The reference ran with other transformers or diffusers versions than the exporter pins, or an export rewrite is not exact for these sizes. | Rerun the reference with the pinned versions; Step 2 against the unpatched module. |
