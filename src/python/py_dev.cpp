@@ -16,6 +16,7 @@
 #include "openvino/genai/dev/extension_export.hpp"
 #include "openvino/genai/dev/extensions.hpp"
 #include "openvino/genai/dev/generic_pipeline.hpp"
+#include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "py_utils.hpp"
 
@@ -151,6 +152,37 @@ py::object tensor_to_numpy(const ov::Tensor& tensor) {
     return py::array(element_type_to_dtype(tensor.get_element_type()), shape, strides, tensor.data(), owner);
 }
 
+// The chunk of the streamer callback: a tensor it holds must own its memory, because the callback (and the result it
+// returns) outlive generate(). A copy is only made where a tensor does not own its buffer already.
+ov::Tensor owning_tensor(const ov::Tensor& tensor) {
+    if (!tensor || tensor.is<ov::RemoteTensor>()) {
+        return tensor;  // nothing to copy: empty, or the buffer lives outside the host
+    }
+    ov::Tensor copy(tensor.get_element_type(), tensor.get_shape());
+    tensor.copy_to(copy);
+    return copy;
+}
+
+ov::AnyMap owning_chunk(const ov::AnyMap& map) {
+    ov::AnyMap result;
+    for (const auto& [key, value] : map) {
+        if (value.is<ov::Tensor>()) {
+            result.emplace(key, owning_tensor(value.as<ov::Tensor>()));
+        } else if (value.is<std::vector<ov::Tensor>>()) {
+            std::vector<ov::Tensor> tensors;
+            for (const auto& tensor : value.as<std::vector<ov::Tensor>>()) {
+                tensors.push_back(owning_tensor(tensor));
+            }
+            result.emplace(key, std::move(tensors));
+        } else if (value.is<ov::AnyMap>()) {
+            result.emplace(key, owning_chunk(value.as<ov::AnyMap>()));
+        } else {
+            result.emplace(key, value);
+        }
+    }
+    return result;
+}
+
 py::object any_to_py(const ov::Any& value) {
     if (value.empty()) return py::none();
     if (value.is<bool>()) return py::cast(value.as<bool>());
@@ -206,7 +238,7 @@ ov::genai::dev::GenericStreamerCallback wrap_callback(const py::object& callable
         try {
             // A key the extension sends with a type outside the canonical set is a contract violation of that extension:
             // any_to_py throws TypeError (naming the type) instead of dropping the value from the callback's dict.
-            py::dict py_chunk = any_map_to_dict(chunk);
+            py::dict py_chunk = any_map_to_dict(owning_chunk(chunk));
             py::object result = (*holder)(py_chunk);
             if (result.is_none()) {
                 return ov::genai::StreamingStatus::RUNNING;
@@ -261,12 +293,15 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
         py::sequence seq = obj.cast<py::sequence>();
         const auto n = seq.size();
         if (n == 0) {
-            return ov::Any(std::vector<int64_t>{});
+            // No element to take the type from. Guessing (int64) would hand the extension a value the caller never wrote;
+            // the previous silent narrowing is the kind of conversion the canonical set exists to rule out.
+            throw py::type_error(path + ": an empty list has no element type; omit the argument or pass None");
         }
         bool all_bool = true, all_int = true, all_unsigned = true, all_number = true, all_str = true, all_dict = true,
              all_tensor = true;
         for (const auto& item : seq) {
             const bool is_numpy_scalar = py::isinstance(item, numpy.attr("generic"));
+
             const auto scalar_kind = [&]() -> char {
                 if (py::isinstance<py::bool_>(item)) return 'b';
                 if (py::isinstance<py::int_>(item)) return 'i';
@@ -332,7 +367,21 @@ ov::AnyMap kwargs_to_properties(const py::kwargs& kwargs) {
     // The properties are handed to the pipeline, which outlives this function: a tensor over the caller's numpy buffer
     // (or over the contiguous copy in `ctx`, released on return) would dangle. They are copied into owning tensors.
     InputContext ctx;
-    return dict_to_any_map(kwargs, ctx, "properties", /*owning_tensors=*/true);
+    ov::AnyMap result;
+    for (const auto& item : kwargs) {
+        const std::string key = py::str(item.first).cast<std::string>();
+        const auto value = py::reinterpret_borrow<py::object>(item.second);
+        if (key == "extensions") {
+            // Not a canonical value: the public `extensions` property keeps the conversion every other pipeline uses.
+            if (!py::isinstance<py::list>(value) && !py::isinstance<py::tuple>(value)) {
+                throw py::type_error("properties.extensions must be a list");
+            }
+            result.merge(ov::genai::pybind::utils::properties_to_any_map({{key, py::list(value)}}));
+            continue;
+        }
+        result.emplace(key, py_to_any(value, ctx, "properties." + key, /*owning_tensors=*/true));
+    }
+    return result;
 }
 
 }  // namespace
@@ -401,8 +450,9 @@ void init_dev(py::module_& main_module) {
                                            "Task agnostic pipeline served by an extension loaded with add_extension().\n\n"
                                            "Inputs and outputs of generate() are restricted to the canonical value set: None, "
                                            "bool, int, float, str, numpy arrays / ov::Tensor, lists of one canonical type, dicts "
-                                           "and callables (inputs only). Narrow integers and floats are normalized like the C++ "
-                                           "API normalizes them (int -> int64, unsigned -> uint64, float -> double). Input "
+                                           "and callables (inputs only); empty lists are rejected. Narrow integers and floats "
+                                           "are normalized like the C++ API normalizes them (int -> int64, unsigned -> uint64, "
+                                           "float -> double). Input "
                                            "tensors only borrow the caller's memory: numpy arrays are viewed in place (strided "
                                            "ones are copied for the duration of the call) and are only read while generate() "
                                            "runs, so the extension must not keep a reference to their buffer after it returns. "
