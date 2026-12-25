@@ -33,6 +33,8 @@ class StatefulLLMPipeline final : public LLMPipelineImplBase {
     int64_t m_ngram_padding_token = 0;
 
     void reset_state();
+    std::pair<ov::Tensor, ov::Tensor> get_ngram_embeddings(const ov::Tensor& input_ids,
+                                                           const ov::Tensor& ngram_history);
     void drop_cached_history();
 
     EncodedResults generate_tokens(
@@ -41,8 +43,6 @@ class StatefulLLMPipeline final : public LLMPipelineImplBase {
         StreamerVariant streamer,
         const bool continue_history
     );
-    std::pair<ov::Tensor, ov::Tensor> get_ngram_embeddings(const ov::Tensor& input_ids,
-                                                           const ov::Tensor& ngram_history);
 public:
 
     StatefulLLMPipeline(
