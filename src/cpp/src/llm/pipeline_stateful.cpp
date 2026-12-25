@@ -15,6 +15,14 @@
 
 namespace ov::genai {
 
+namespace {
+
+// NPUW variable state that reports the stored token count and, with continuous prefill,
+// carries the per-turn keep proposal and grant. The name is defined by the NPU plugin.
+constexpr const char* NPUW_STORED_TOKENS_STATE = "npuw_stored_tokens_state";
+
+} // namespace
+
 StatefulLLMPipeline::StatefulLLMPipeline(
     const ov::InferRequest& request,
     const ov::genai::Tokenizer& tokenizer,
@@ -27,6 +35,7 @@ StatefulLLMPipeline::StatefulLLMPipeline(
         OPENVINO_ASSERT(execution_devices.size() == 1u);
         m_is_npu = true;
         m_max_prompt_len = compiled_model.get_property("NPUW_LLM_MAX_PROMPT_LEN").as<uint32_t>();
+        init_npu_chat_mode(compiled_model);
     }
 }
 
@@ -87,6 +96,7 @@ StatefulLLMPipeline::StatefulLLMPipeline(
         utils::KVDesc kv_desc;
         std::tie(compiled_model, kv_desc) = utils::compile_decoder_for_npu(model, *filtered_properties, kv_pos);
         m_max_prompt_len = kv_desc.max_prompt_len;
+        init_npu_chat_mode(compiled_model);
     } else {
        compiled_model = utils::singleton_core().compile_model(model, device, *filtered_properties);
     }
@@ -259,6 +269,8 @@ DecodedResults StatefulLLMPipeline::generate(
         encoded_input = new_chat_tokens;
     } else {
         ov::genai::align_cache_and_history(new_chat_tokens.input_ids, m_cache_state);
+        if (m_npu_continuous_prefill)
+            negotiate_npu_history_reuse(new_chat_tokens.input_ids.get_shape().at(1));
         encoded_input = get_chat_encoded_input(new_chat_tokens.input_ids, m_cache_state);
     }
     return get_decoded_results(
@@ -354,10 +366,13 @@ EncodedResults StatefulLLMPipeline::generate_tokens(
                     "but you have '" + std::to_string(num_inputs) + "' inputs");
 
     if (continue_history) {
-        if (m_use_full_chat_history)
+        if (m_use_full_chat_history) {
             reset_state();
-        else
+        } else if (!m_npu_continuous_prefill) {
             ov::genai::utils::trim_kv_cache(m_model_runner, m_cache_state, m_adapter_controller);
+        }
+        // With continuous prefill the negotiation already issued this turn's only plugin
+        // command, so there is nothing to trim.
     }
 
     size_t cache_len = 0;
@@ -458,6 +473,68 @@ EncodedResults StatefulLLMPipeline::generate_tokens(
     metrics.raw_metrics.generate_durations.emplace_back(PerfMetrics::get_microsec(stop_time - start_time));
     metrics.evaluate_statistics(start_time);
     return result;
+}
+
+void StatefulLLMPipeline::init_npu_chat_mode(const ov::CompiledModel& compiled_model) {
+    // Only the compiled model knows whether continuous prefill applies to it. The plugin
+    // reports the effective state through the enable option, and without it every chat
+    // turn resends the full history.
+    m_npu_continuous_prefill = compiled_model.get_property("NPUW_LLM_ENABLE_CONTINUOUS_PREFILL").as<bool>();
+    m_use_full_chat_history = !m_npu_continuous_prefill;
+}
+
+void StatefulLLMPipeline::negotiate_npu_history_reuse(size_t full_history_len) {
+    OPENVINO_ASSERT(m_npu_continuous_prefill);
+
+    // The prompt limit applies to the full history, not just the delta sent below. It is
+    // checked before the proposal so that a rejected turn leaves no pending plugin command.
+    OPENVINO_ASSERT(full_history_len <= m_max_prompt_len,
+                    "Stateful LLM pipeline on NPU may only process prompts or hold chat history up to ",
+                    m_max_prompt_len,
+                    " tokens. ",
+                    full_history_len,
+                    " is passed.\n Set the \"MAX_PROMPT_LEN\" config option to increase the limit.");
+
+    auto& state = m_cache_state.get_state();
+    const size_t k_common = state.size();
+    int64_t granted = 0;
+    if (k_common > 0) {
+        // Propose the common prefix and read the grant back. The write is not idempotent,
+        // the plugin clamps by capacity, chunk alignment and its prefill watermark, so
+        // slicing must happen at the granted value, never at the proposed one.
+        std::optional<ov::VariableState> channel;
+        for (auto& st : m_model_runner.query_state()) {
+            if (st.get_name() == NPUW_STORED_TOKENS_STATE) {
+                channel = st;
+                break;
+            }
+        }
+        OPENVINO_ASSERT(channel.has_value(),
+                        NPUW_STORED_TOKENS_STATE,
+                        " is missing while continuous prefill is enabled.");
+
+        ov::Tensor proposal(ov::element::i64, {1});
+        proposal.data<int64_t>()[0] = static_cast<int64_t>(k_common);
+        channel->set_state(proposal);
+        granted = channel->get_state().data<int64_t>()[0];
+        OPENVINO_ASSERT(granted >= 0 && static_cast<size_t>(granted) <= k_common,
+                        "NPU continuous prefill granted an invalid keep of ",
+                        granted,
+                        " for a proposal of ",
+                        k_common,
+                        ".");
+    }
+    if (granted == 0) {
+        // Nothing is kept, so the plugin must start over with a full prefill instead of
+        // building on whatever its cache still holds, such as a cancelled turn. The reset
+        // is idempotent after a zero grant.
+        reset_state();
+    }
+
+    // The tokens in [granted, k_common) become part of the delta, since the full
+    // tokenized history is still available to the caller.
+    state.resize(static_cast<size_t>(granted));
+    m_cache_state.num_tokens_to_trim = 0;
 }
 
 void StatefulLLMPipeline::reset_state() {
