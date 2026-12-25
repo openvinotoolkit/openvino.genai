@@ -425,7 +425,6 @@ class ModelRunner {
     std::shared_ptr<InputsEmbedder> m_inputs_embedder;
 
     std::set<std::string> m_static_inputs;
-    bool m_returns_last_logits_only = false;  // a static one-row logits output
 
     // Cached pre-allocated tensors to avoid CPU->GPU copy
     ov::Tensor m_cached_input_ids;
@@ -480,7 +479,7 @@ public:
           m_is_use_adaptive_rkv(m_is_use_adaptive_rkv_inputs) {
         OPENVINO_ASSERT(m_num_decoder_layers != 0, "num_decoder_layers must be non-zero");
         _reset_cache_rotation_coefficients();
-        _discover_static_shapes();
+        _discover_static_inputs();
 
         // Discover linear attention paging groups from model inputs.
         // Each group has {prefix}block_indices, {prefix}block_indices_begins,
@@ -655,10 +654,6 @@ public:
                 deepstack_context.aggregate_deepstack_data(sequence_group, num_sequence_groups);
             }
         }
-        OPENVINO_ASSERT(
-            !m_returns_last_logits_only || batch_size_in_sequences == 1,
-            "The model returns the logits of one sequence only: beam search, several sequences per prompt and "
-            "batches are not supported");
 
         // Use cached pre-allocated tensors instead of creating new ones
         ov::Tensor input_ids = _get_or_resize_tensor(m_cached_input_ids, "input_ids", {total_num_tokens}, ov::element::i64);
@@ -806,9 +801,6 @@ public:
             const bool echo_output = sequence_group->get_sampling_parameters().echo;
             const bool sampling_is_required = sequence_group->requires_sampling();
             size_t tokens_to_sample_per_sequence = 1 + sequence_group->get_num_tokens_to_validate();
-            OPENVINO_ASSERT(!m_returns_last_logits_only || (!echo_output && tokens_to_sample_per_sequence == 1),
-                            "The model returns the logits of the last token only: echo and token validation are not "
-                            "supported");
 
             if (sequence_group_type == SequenceGroupType::EMBEDDINGS 
                 && deepstack_context.have_deepstack_visual_inputs
@@ -1052,9 +1044,7 @@ public:
                 block_indices_begins_data += 1;
                 score_aggregation_window_data += 1;
             }
-            sequence_group->set_output_seq_len(matmul_gathering_is_available ? output_seq_len
-                                               : m_returns_last_logits_only  ? 1
-                                                                             : num_scheduled_tokens);
+            sequence_group->set_output_seq_len(matmul_gathering_is_available ? output_seq_len : num_scheduled_tokens);
         }
         
         // Note: A ireq will pre-allocate a USM for each model's input. For tensor optimization, we cache pre-allocated USM gotten from a ireq for these tensors.
@@ -1145,7 +1135,16 @@ public:
         if (matmul_gathering_is_available) {
             // use pre-allocated tensor for gather_indices as well
             ov::Tensor gather_indices = m_request.get_tensor("sampled_tokens_indices");
-            gather_indices.set_shape({gather_indices_values.size()});
+            if (_is_static_input("sampled_tokens_indices")) {  // the model's logits have this many rows
+                OPENVINO_ASSERT(gather_indices_values.size() <= gather_indices.get_size(),
+                                "The model returns the logits of ",
+                                gather_indices.get_size(),
+                                " token per step, ",
+                                gather_indices_values.size(),
+                                " are needed");
+            } else {
+                gather_indices.set_shape({gather_indices_values.size()});
+            }
             std::memcpy(gather_indices.data(), gather_indices_values.data(), gather_indices_values.size() * sizeof(int64_t));
         }
 
@@ -1617,17 +1616,11 @@ private:
         return cached_tensor;
     }
 
-    void _discover_static_shapes() {
+    void _discover_static_inputs() {
         const ov::CompiledModel compiled_model = m_request.get_compiled_model();
         for (const auto& input : compiled_model.inputs()) {
             if (input.get_partial_shape().is_static()) {
                 m_static_inputs.insert(input.get_names().begin(), input.get_names().end());
-            }
-        }
-        for (const auto& output : compiled_model.outputs()) {
-            if (output.get_names().count("logits")) {
-                const auto shape = output.get_partial_shape();
-                m_returns_last_logits_only = shape.is_static() && shape[1] == 1;
             }
         }
     }

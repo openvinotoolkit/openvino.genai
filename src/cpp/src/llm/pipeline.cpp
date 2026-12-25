@@ -51,6 +51,7 @@ std::pair<ov::AnyMap, ov::genai::SchedulerConfig> npu_paged_kernel_config(const 
         OPENVINO_ASSERT(can_rewind || !scheduler_config.enable_prefix_caching,
                         "This model keeps state that cannot be rewound, set enable_prefix_caching=False");
     }
+    model->input("sampled_tokens_indices");  // throws: without it the sampler expects the logits of every token
     scheduler_config.num_kv_blocks = model->input("key_cache.0").get_shape().at(0);
     scheduler_config.max_num_batched_tokens = model->input("input_ids").get_shape().at(0);
     scheduler_config.max_num_seqs = 1;
