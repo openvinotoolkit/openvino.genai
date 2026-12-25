@@ -141,3 +141,27 @@ def test_encoded_prompts(tmp_path, encoded_prompt, model_id):
             streamer.write(token_chunk)
         streamer.end()
         assert ''.join(accumulated) == ov_tokenizer.decode(encoded_prompt)
+
+
+@pytest.mark.parametrize("num_special_tokens", [1, 2, 3])
+def test_streamer_is_reusable_when_end_has_nothing_to_print(tmp_path, num_special_tokens):
+    model_id = "hf-internal-testing/tiny-random-bert"
+    model_cached = snapshot_download(model_id)  # required to avoid HF rate limits
+    hf_tokenizer = retry_request(lambda: AutoTokenizer.from_pretrained(model_cached))
+    convert_and_save_tokenizer(hf_tokenizer, tmp_path)
+    ov_tokenizer = Tokenizer(tmp_path)
+
+    def stream(streamer, prompt):
+        accumulated.clear()
+        tokens = ov_tokenizer.encode(prompt, add_special_tokens=False).input_ids.data[0].tolist()
+        # Special tokens are decoded to an empty string, so all text may be printed before end() is called.
+        streamer.write(tokens + [hf_tokenizer.sep_token_id] * num_special_tokens)
+        streamer.end()
+        return "".join(accumulated)
+
+    accumulated = []
+    reused_streamer = TextStreamer(ov_tokenizer, lambda x: accumulated.append(x))
+    stream(reused_streamer, "hello big world")
+    actual = stream(reused_streamer, "second answer")
+
+    assert actual == stream(TextStreamer(ov_tokenizer, lambda x: accumulated.append(x)), "second answer")

@@ -121,14 +121,14 @@ StreamingStatus TextStreamer::run_callback_if_needed(const std::string& text) {
 void TextStreamer::end() {
     std::stringstream res;
     std::string text = m_tokenizer.decode(m_tokens_cache, m_additional_detokenization_params);
-    if (text.size() <= m_printed_len)
-        return;
-    res << std::string_view{text.data() + m_printed_len, text.size() - m_printed_len} << std::flush;
+    if (text.size() > m_printed_len) {
+        res << std::string_view{text.data() + m_printed_len, text.size() - m_printed_len} << std::flush;
+    }
+    // Reset the state even if there is nothing left to print, so the streamer can be reused
     m_tokens_cache.clear();
     m_decoded_lengths.clear();
     m_printed_len = 0;
-    m_subword_callback(res.str());
-    return;
+    run_callback_if_needed(res.str());
 }
 
 StreamerBase::~StreamerBase() = default;
