@@ -706,6 +706,49 @@ def load_reranking_csv(dataset_path):
     return {"query": [str(query) for query in df["query"]], "passages": passages}
 
 
+def load_reranking_hf_dataset(args):
+    from datasets import load_dataset
+
+    data = load_dataset(path=args.dataset, name=args.dataset_subset, split=args.split)
+    if isinstance(data, dict):
+        # Without --split, load_dataset returns all splits
+        if len(data) != 1:
+            raise ValueError(f"Dataset '{args.dataset}' has several splits, select one with --split: {list(data)}.")
+        data = next(iter(data.values()))
+
+    # The passages field is a column, or column,field for a nested one, e.g. passages,passage_text in MS MARCO
+    query_field, passages_field = args.dataset_field
+    passages_column, _, nested_field = passages_field.partition(",")
+    missing = {query_field, passages_column} - set(data.column_names)
+    if missing:
+        raise ValueError(
+            f"Dataset '{args.dataset}' has no columns {sorted(missing)}, select the query and passages fields with "
+            f"--dataset-field. Available columns: {data.column_names}."
+        )
+
+    num_samples = args.num_samples if args.num_samples is not None else 24
+    data = data.shuffle(seed=args.dataset_seed).select(range(min(num_samples, len(data))))
+
+    passages = []
+    for value in data[passages_column]:
+        docs = value.get(nested_field) if nested_field and isinstance(value, dict) else value
+        if not isinstance(docs, list) or not docs or not all(isinstance(doc, str) for doc in docs):
+            raise ValueError(
+                f"The passages field '{passages_field}' must hold a non-empty list of strings, got {value!r}. "
+                "Use column,field in --dataset-field to select a nested field."
+            )
+        passages.append(docs)
+
+    logger.info(
+        "Reranking dataset source path %s subset %s split %s: count=%d",
+        args.dataset,
+        args.dataset_subset,
+        data.split,
+        len(data),
+    )
+    return {"query": [str(query) for query in data[query_field]], "passages": passages}
+
+
 def patch_transformers_gguf_support():
     try:
         gguf_version = importlib.metadata.version("gguf")

@@ -249,6 +249,16 @@ How do I bake sourdough bread?,"[""Mix flour, water and starter."", ""Bake at 23
 wwb --base-model BAAI/bge-reranker-v2-m3 --gt-data rerank_test/gt.csv --model-type text-reranking --dataset my_queries.csv --hf
 ```
 
+`--dataset` can also be a Hugging Face dataset:
+- `--dataset-subset` selects the subset, if the dataset has several.
+- `--split` selects the split. It can be omitted if the dataset has only one.
+- `--dataset-field` takes the query field and the passages field (default: `query passages`). The passages field must hold a list of strings. If the list is nested in the column, use `column,field`.
+- `--num-samples` rows (default: 24) are taken after shuffling the dataset with `--dataset-seed` (default: 42).
+
+```sh
+wwb --base-model BAAI/bge-reranker-v2-m3 --gt-data rerank_test/gt.csv --model-type text-reranking --dataset microsoft/ms_marco --dataset-subset v2.1 --split validation --dataset-field query passages,passage_text --hf
+```
+
 ### Compare Text Embedding models
 
 **Supported options:**
