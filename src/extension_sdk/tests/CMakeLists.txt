@@ -105,6 +105,8 @@ set_target_properties(mock_rt_ext PROPERTIES
 
 add_mock_extension(mock_ok)
 add_mock_extension(mock_ok2 DEFINITIONS MOCK_TASK="ext_echo2")
+# Tasks of their own for the tests that are about one input the echo task does not act on (callbacks inside containers).
+add_mock_extension(mock_nested_cb DEFINITIONS MOCK_TASK="ext_nested_cb")
 # GA-12 #3: the same manifest name as mock_ok, a different task: the duplicate name must be rejected. mock_ok_named
 # declares another name (no conflict) and mock_ok_unnamed has no name at all (a placeholder, never a conflict).
 add_mock_extension(mock_ok_dup_name DEFINITIONS MOCK_TASK="ext_dup_name" MOCK_NAME="mock_ok")
@@ -152,7 +154,8 @@ add_mock_extension(mock_dep_ok DEFINITIONS MOCK_TASK="ext_dep_ok" MOCK_DEP_SONAM
 # entry point to forward and the case cannot be expressed.
 if(MOCK_OV_DEV_API_TARGET)
     add_mock_extension(mock_ov_forwarder DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_FORWARD_OV_ENTRY
-                       MOCK_DEP_SONAME="$<TARGET_FILE_NAME:mock_rt_ext>" LINK mock_rt_ext)
+                       MOCK_DEP_SONAME="$<TARGET_FILE_NAME:mock_rt_ext>"
+                       MOCK_DEP_MODULE="$<TARGET_FILE_NAME:mock_rt_ext>" LINK mock_rt_ext)
 endif()
 # Declares a library that is not loaded.
 add_mock_extension(mock_dep_missing DEFINITIONS MOCK_TASK="ext_dep_missing" MOCK_DEP_SONAME="libmock_not_loaded.so")
@@ -169,10 +172,10 @@ if(NOT WIN32)
     endif()
 endif()
 
-set(MOCK_TARGETS mock_ok mock_ok2 mock_ok3 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry mock_dual mock_ov_fail
-                 mock_ov_only mock_exporter mock_exporter_dup mock_rt_ext mock_dep_ok mock_dep_missing
-                 mock_undefined_symbol mock_exporter_only mock_no_capability mock_ov_query_only mock_lazy
-                 mock_no_tasks_exporter mock_no_tasks_dep
+set(MOCK_TARGETS mock_ok mock_ok2 mock_nested_cb mock_ok3 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry
+                 mock_dual mock_ov_fail mock_ov_only mock_exporter mock_exporter_dup mock_rt_ext mock_dep_ok
+                 mock_dep_missing mock_undefined_symbol mock_exporter_only mock_no_capability mock_ov_query_only
+                 mock_lazy mock_no_tasks_exporter mock_no_tasks_dep
                  mock_ok_dup_name mock_ok_named mock_ok_unnamed mock_target_ok mock_target_major mock_target_future
                  mock_target_garbage mock_legacy_manifest)
 if(MOCK_OV_DEV_API_TARGET)
@@ -225,6 +228,10 @@ enable_testing()
 add_host_test(ov_genai_host_ext_tests host/host_ext_tests.cpp)
 if(WIN32 AND TARGET mock_dir_user)
     target_compile_definitions(ov_genai_host_ext_tests PRIVATE MOCK_DIR_USER="$<TARGET_FILE:mock_dir_user>")
+endif()
+# The forwarder fixture exists only with the OpenVINO developer API; the host test that loads it skips otherwise.
+if(TARGET mock_ov_forwarder)
+    target_compile_definitions(ov_genai_host_ext_tests PRIVATE MOCK_HAS_OV_FORWARDER=1)
 endif()
 # GA-4: the loader search path (LD_LIBRARY_PATH, read by the dynamic loader at process startup) must name the fixtures
 # in a test process of its own, before anything is loaded: the bare-name load of a mock that is not in the current

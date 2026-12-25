@@ -13,7 +13,8 @@
 // sorted `;` list (the OS-arch pair is the first field), so an exact string catches a property that silently disappears.
 TEST(HostAbiTag, IsTheExpectedList) {
     const std::string tag = ov::genai::extension_sdk::abi_tag();
-#if defined(_MSC_VER)  // also clang-cl: the MSVC ABI
+    // Same compiler selection as abi_tag(): clang-cl defines _MSC_VER too but reports the clang tag.
+#if defined(_MSC_VER) && !defined(__clang__)
     const std::string compiler = "msvc-" OV_GENAI_SDK_STR(_MSC_VER);
 #elif defined(__clang__)
     const std::string compiler = "clang-" OV_GENAI_SDK_STR(__clang_major__);

@@ -15,6 +15,7 @@
 //   MOCK_EXPORT_TYPE       also offers the ModelExporter capability for this model type
 //   MOCK_DEP_SONAME        declares this library as a Runtime extension dependency in the manifest
 //   MOCK_DEP_LINKED        also references a symbol of that library, so it is a DT_NEEDED of this one
+//   MOCK_DEP_MODULE        Windows only, with MOCK_FORWARD_OV_ENTRY: module name that defines create_extensions
 //   MOCK_UNDEFINED_SYMBOL  references a function that nothing provides (RTLD_NOW must reject the load)
 //   MOCK_NAME              manifest `name` (default "mock_extension"); two libraries with the same name are a conflict
 //   MOCK_TARGET_VERSION    manifest `runtime_extension_target_version` (default: field left null)
@@ -72,8 +73,16 @@
 #ifdef MOCK_DEP_LINKED
 extern "C" MOCK_IMPORTED_SYMBOL int mock_unrelated_symbol();
 #    ifdef MOCK_FORWARD_OV_ENTRY
-#        if defined(_WIN32)  // the definition of the dependency is reached through its import library
+#        if defined(_WIN32)
+// Windows: this DLL must EXPORT create_extensions, and GetProcAddress() searches one module only -- never its
+// dependencies -- so linking the import library of the dependency is not enough. The linker export directive defines no
+// body: it forwards the export to the copy inside the dependency (which the import library loads), and the forwarder
+// then has an export in its own export directory.
 extern "C" __declspec(dllimport) void create_extensions(std::vector<ov::Extension::Ptr>& ext);
+#            if !defined(MOCK_DEP_MODULE)
+#                error "MOCK_FORWARD_OV_ENTRY on Windows needs MOCK_DEP_MODULE: the module that defines create_extensions"
+#            endif
+#            pragma comment(linker, "/export:create_extensions=" MOCK_DEP_MODULE ".create_extensions")
 #        else
 // The reference below is the only thing that keeps the dependency in the dynamic section: this library has no GenAI
 // entry, so the mock never calls it.
@@ -141,6 +150,8 @@ public:
                 out["cb"] = std::function<void()>([] {});
             } else if (key == "stream") {
                 stream(in, static_cast<int64_t>(value.as<int64_t>()), out);
+            } else if (key == "nested_map" || key == "listed_map") {
+                continue;  // inputs of nested_callbacks: never echoed back
             } else if (key == "video_streamer") {
                 continue;  // callbacks are never echoed back
             } else if (key == "chunk") {
@@ -168,6 +179,11 @@ public:
                 out["type_of_" + key] = type_name(value);
                 out[key] = value;
             }
+        }
+        // Not part of the if / else chain above, whose `make_tensor` head is false for it: the chunk is sent through the
+        // callbacks the caller passed inside containers.
+        if (in.count("nested_callbacks")) {
+            nested_callbacks(in, out);
         }
         const auto chunk_it = in.find("chunk");
         if (chunk_it != in.end()) {
@@ -273,6 +289,25 @@ private:
             return;  // stream() already sent the chunks, this one is its last one
         }
         it->second.as<Callback>()(chunk);
+    }
+
+    // Sends the `chunk` template once through the callback held by the map under "nested_map" and through the callback
+    // of the first element of the list of maps under "listed_map", and reports the status each of them returned.
+    static void nested_callbacks(const ov::AnyMap& in, ov::AnyMap& out) {
+        const auto call = [](const ov::AnyMap& callback, const ov::AnyMap& chunk) {
+            const auto it = callback.find("video_streamer");
+            if (it == callback.end() || !it->second.is<Callback>()) {
+                throw std::runtime_error("nested_callbacks requires a 'video_streamer' callback");
+            }
+            return static_cast<int64_t>(it->second.as<Callback>()(chunk));
+        };
+        const ov::AnyMap chunk = in.at("chunk").as<ov::AnyMap>();
+        if (in.count("nested_map")) {
+            out["nested_status"] = call(in.at("nested_map").as<ov::AnyMap>(), chunk);
+        }
+        if (in.count("listed_map")) {
+            out["listed_status"] = call(in.at("listed_map").as<std::vector<ov::AnyMap>>().at(0), chunk);
+        }
     }
 
     std::string m_device;
@@ -437,7 +472,8 @@ extern "C" OPENVINO_EXTENSION_C_API void create_extensions(std::vector<ov::Exten
 
 #ifdef MOCK_FORWARD_OV_ENTRY
 // D5: the legacy entry point this library only forwards. It is not defined by a body here: a POSIX build references the
-// definition of libmock_rt_ext, a Windows build reaches it through that library's import library.
+// definition of libmock_rt_ext, a Windows build takes the address through that library's import library (which the
+// export directive above needs as well) and exports it itself.
 namespace {
 void (*volatile keeps_the_forwarded_symbol)(std::vector<ov::Extension::Ptr>&) = &create_extensions;
 }  // namespace

@@ -92,7 +92,8 @@ std::filesystem::path make_model_dir(const std::string& name, const std::string&
                                                               {"echo2.marker", "ext_echo2"},
                                                               {"echo3.marker", "ext_echo3"},
                                                               {"dual.marker", "ext_dual"},
-                                                              {"any.marker", "ext_echo"}};
+                                                              {"any.marker", "ext_echo"},
+                                                              {"nestedcb.marker", "ext_nested_cb"}};
     auto dir = root / name;
     std::filesystem::create_directories(dir);
     if (!marker.empty()) {
@@ -444,12 +445,17 @@ TEST_F(HostExtensionTest, LibraryForwardingCreateExtensionsFromItsDependencyIsHa
     // D5: a library with no GenAI entry and no OpenVINO entry of its own is a library for ov::Core to accept or reject --
     // here it exports `create_extensions` only through the Runtime extension it links, which is what the OpenVINO loader
     // has always accepted, so the host must not refuse it for having neither entry point.
+#ifndef MOCK_HAS_OV_FORWARDER
+    // The fixture links the OpenVINO developer target: a build without it cannot express the case.
+    GTEST_SKIP() << "mock_ov_forwarder is built only with openvino::core::dev";
+#else
     const auto msg = error_of([] {
         ov::genai::dev::add_extension(mock_path("mock_ov_forwarder"));
     });
     EXPECT_EQ(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
     // Accepted or rejected by the Core: here accepted, and registered once.
     EXPECT_EQ(error_of([] { ov::genai::dev::add_extension(mock_path("mock_ov_forwarder")); }), "");
+#endif
 }
 
 TEST_F(HostExtensionTest, NonCanonicalPropertyIsRejectedWithPath) {
