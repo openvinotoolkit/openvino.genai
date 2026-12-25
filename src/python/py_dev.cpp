@@ -176,6 +176,12 @@ ov::AnyMap owning_chunk(const ov::AnyMap& map) {
             result.emplace(key, std::move(tensors));
         } else if (value.is<ov::AnyMap>()) {
             result.emplace(key, owning_chunk(value.as<ov::AnyMap>()));
+        } else if (value.is<std::vector<ov::AnyMap>>()) {
+            std::vector<ov::AnyMap> maps;
+            for (const auto& map : value.as<std::vector<ov::AnyMap>>()) {
+                maps.push_back(owning_chunk(map));
+            }
+            result.emplace(key, std::move(maps));
         } else {
             result.emplace(key, value);
         }

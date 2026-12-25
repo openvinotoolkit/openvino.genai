@@ -172,6 +172,15 @@ class GenericPipelineTest(unittest.TestCase):
         gc.collect()
         np.testing.assert_array_equal(out["x"], [0, 2, 4, 6])
 
+    def test_nested_passthrough_output_does_not_borrow_input(self):
+        """A tensor inside an output map, or inside a list of maps, is detached like a top level one: the echo runner
+        returns the input dict as is, so a nested output would otherwise be a view of the caller's buffer."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("nested_passthrough"), "CPU")
+        arr = np.arange(8, dtype=np.float32)
+        out = pipe.generate(m={"y": arr}, vm=[{"y": arr}])
+        self.assertFalse(np.shares_memory(out["m"]["y"], arr))
+        self.assertFalse(np.shares_memory(out["vm"][0]["y"], arr))
+
     def test_extensions_property(self):
         """`extensions` keeps the conversion every other pipeline uses for that property: a list of paths or pathlib
         paths, not a canonical value."""

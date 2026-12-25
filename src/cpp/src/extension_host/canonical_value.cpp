@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <variant>
@@ -29,11 +30,6 @@ namespace {
 struct Context {
     bool outputs;  // false: inputs (callbacks allowed), true: outputs (re-wrap)
 };
-
-// A map value cannot be recognized with is<ov::AnyMap>(): that also accepts the string form a map is printed as.
-bool is_map_value(const ov::Any& value) {
-    return value.is<std::string>() && value.as<std::string>().rfind("{\n", 0) == 0;
-}
 
 std::string type_name(const ov::Any& value) {
     const char* raw = value.type_info().name();
@@ -105,8 +101,11 @@ void collect_ranges(const ov::Tensor& tensor, ByteRanges& ranges) {
     }
 }
 
-// The entries of a map are walked by the map walkers below. A map value is not tested for with `is<ov::AnyMap>()`: that
-// also accepts the string form a map is printed as, and reading that string back yields the very same nested map again.
+// A nested map -- in a map value or in an element of a std::vector<ov::AnyMap> -- is walked by the ov::AnyMap overload.
+// Declared before the ov::Any overload so that the std::vector<ov::AnyMap> element call below resolves to the map
+// overload (a forward declaration only; `using MapWalker = void(ov::AnyMap&, ...)` would bind it to the Any value).
+void collect_ranges(const ov::AnyMap& map, ByteRanges& ranges);
+
 void collect_ranges(const ov::Any& value, ByteRanges& ranges) {
     if (value.is<ov::Tensor>()) {
         collect_ranges(value.as<ov::Tensor>(), ranges);
@@ -114,6 +113,8 @@ void collect_ranges(const ov::Any& value, ByteRanges& ranges) {
         for (const auto& tensor : value.as<std::vector<ov::Tensor>>()) {
             collect_ranges(tensor, ranges);
         }
+    } else if (value.is<ov::AnyMap>()) {
+        collect_ranges(value.as<ov::AnyMap>(), ranges);
     } else if (value.is<std::vector<ov::AnyMap>>()) {
         for (const auto& map : value.as<std::vector<ov::AnyMap>>()) {
             collect_ranges(map, ranges);
@@ -139,7 +140,9 @@ ov::Tensor detach(const ov::Tensor& tensor, const ByteRanges& borrowed) {
     return tensor;
 }
 
-ov::Any detach_borrowed(const ov::Any& value, const ByteRanges& borrowed) {
+// Returns nullopt when the value holds no tensor and no nested map: it needs no rebuild then. A map in a value is copied,
+// detached and returned, so a nested tensor is detached wherever it sits.
+std::optional<ov::Any> detach_value(const ov::Any& value, const ByteRanges& borrowed) {
     if (value.is<ov::Tensor>()) {
         return ov::Any(detach(value.as<ov::Tensor>(), borrowed));
     }
@@ -150,16 +153,27 @@ ov::Any detach_borrowed(const ov::Any& value, const ByteRanges& borrowed) {
         }
         return ov::Any(std::move(tensors));
     }
+    if (value.is<ov::AnyMap>()) {
+        ov::AnyMap map = value.as<ov::AnyMap>();
+        for (auto& [key, item] : map) {
+            if (auto detached = detach_value(item, borrowed)) {
+                item = std::move(*detached);
+            }
+        }
+        return ov::Any(std::move(map));
+    }
     if (value.is<std::vector<ov::AnyMap>>()) {
         auto maps = value.as<std::vector<ov::AnyMap>>();
         for (auto& map : maps) {
-            detach_borrowed(map, borrowed);
+            for (auto& [key, item] : map) {
+                if (auto detached = detach_value(item, borrowed)) {
+                    item = std::move(*detached);
+                }
+            }
         }
         return ov::Any(std::move(maps));
     }
-    // A nested map is left to detach_borrowed(ov::AnyMap&), which replaces a tensor entry by the detached copy in place:
-    // rebuilding the map here would rebuild every entry once more, and a canonicalized map cannot be told from one here.
-    return value;
+    return std::nullopt;
 }
 
 ov::AnyMap canonicalize_map(const ov::AnyMap& map, const std::string& path, const Context& ctx) {
@@ -266,7 +280,9 @@ void detach_borrowed(ov::AnyMap& map, const ByteRanges& borrowed) {
     // In place: a tensor is only ever replaced by a copy, and rebuilding the map would drop the callbacks it holds (an
     // ov::Any carrying a std::function is not one of the canonical alternatives it can be stored in).
     for (auto& [key, value] : map) {
-        value = detach_borrowed(value, borrowed);
+        if (auto detached = detach_value(value, borrowed)) {
+            value = std::move(*detached);
+        }
     }
 }
 

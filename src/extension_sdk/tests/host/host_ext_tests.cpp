@@ -544,8 +544,6 @@ TEST_F(HostExtensionTest, PassthroughOutputsDoNotBorrowInputMemory) {
     ov::genai::dev::GenericPipeline pipe(dir, "CPU");
     std::vector<float> buffer{1.f, 2.f, 3.f, 4.f};
     const ov::Tensor input(ov::element::f32, ov::Shape{4}, buffer.data());
-    // The echo runner returns each input value as is, a nested map included. (`out.at("m")` prints a nested map in its
-    // string form and cannot be read back as a map, so the nested case goes through a map the extension was given.)
     auto out = pipe.generate(ov::AnyMap{{"x", input}, {"v", std::vector<ov::Tensor>{input}}});
     const auto x = out.at("x").as<ov::Tensor>();
     const auto v = out.at("v").as<std::vector<ov::Tensor>>().at(0);
@@ -554,6 +552,24 @@ TEST_F(HostExtensionTest, PassthroughOutputsDoNotBorrowInputMemory) {
     EXPECT_FLOAT_EQ(x.data<float>()[0], 1.f);
     EXPECT_NE(v.data<float>(), buffer.data());
     EXPECT_FLOAT_EQ(v.data<float>()[3], 4.f);
+}
+
+TEST_F(HostExtensionTest, NestedPassthroughOutputsDoNotBorrowInputMemory) {
+    // The echo runner returns each input value as is, a tensor inside a map or a list of maps included: every one of
+    // them is detached, not only the top level output.
+    auto dir = make_model_dir("nested_passthrough", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f, 3.f, 4.f};
+    const ov::Tensor input(ov::element::f32, ov::Shape{4}, buffer.data());
+    auto out = pipe.generate(ov::AnyMap{{"m", ov::AnyMap{{"y", input}}},
+                                        {"vm", std::vector<ov::AnyMap>{{{"y", input}}}}});
+    const auto m = out.at("m").as<ov::AnyMap>().at("y").as<ov::Tensor>();
+    const auto vm = out.at("vm").as<std::vector<ov::AnyMap>>().at(0).at("y").as<ov::Tensor>();
+    buffer.assign(4, -1.f);
+    EXPECT_NE(m.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(m.data<float>()[0], 1.f);
+    EXPECT_NE(vm.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(vm.data<float>()[3], 4.f);
 }
 
 // A chunk is handed to the caller's callback, which may keep it: it must not borrow the input either.
