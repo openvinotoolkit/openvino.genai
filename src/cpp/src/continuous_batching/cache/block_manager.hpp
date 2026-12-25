@@ -2628,7 +2628,10 @@ public:
     void publish_completed_blocks(const Sequence::Ptr& sequence, size_t processed_before, size_t processed_after) {
         OPENVINO_ASSERT(processed_after >= processed_before,
                         "Cache block publication cannot precede the scheduled forward pass");
-        processed_after = std::min(processed_after, sequence->get_prefix_publication_limit());
+        // Stop-string trimming can leave fewer tokens to hash than the verifier processed.
+        processed_after = std::min({processed_after,
+                                    sequence->get_prefix_publication_limit(),
+                                    sequence->get_prefix_identity_length()});
         if (processed_after <= processed_before) {
             return;
         }

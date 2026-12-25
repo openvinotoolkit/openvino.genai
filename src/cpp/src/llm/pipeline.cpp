@@ -20,7 +20,6 @@
 #include "speculative_decoding/stateful/gemma4_mtp_strategy.hpp"
 #include "utils.hpp"
 #include "logger.hpp"
-#include "gguf_utils/gguf_modeling.hpp"
 #include "gguf_utils/gguf_utils.hpp"
 #include "gguf_utils/gguf_tokenizer.hpp"
 #include "model_desc.hpp"
@@ -72,12 +71,13 @@ bool should_use_stateful_pipeline(bool is_npu_requested,
                                   bool has_draft_model,
                                   const std::string& attention_backend,
                                   const std::shared_ptr<ov::Model>& main_model,
-                                  const ov::AnyMap& properties) {
+                                  const ov::AnyMap& properties,
+                                  const ov::AnyMap& user_properties) {
     if (is_npu_requested) {
         return true;
     }
     // Both pipelines feed the split GGUF n-gram lookup.
-    if (has_gguf_ngram_embeddings_model(main_model)) {
+    if (ov::genai::gguf_utils::has_gguf_ngram_embeddings_model(main_model)) {
         OPENVINO_ASSERT(!has_draft_model,
                         "Speculative decoding is not supported yet for GGUF models with n-gram embeddings");
         return attention_backend != ov::genai::PA_BACKEND;
@@ -320,7 +320,8 @@ ov::genai::LLMPipeline::LLMPipeline(
                                                               device_properties,
                                                               generation_config,
                                                               models_path);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
+    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties,
+                                            user_properties)) {
         m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
     } else if (utils::explicitly_requires_paged_attention(user_properties)) {
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
@@ -395,7 +396,8 @@ ov::genai::LLMPipeline::LLMPipeline(
                                                               device_properties,
                                                               generation_config,
                                                               models_path);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
+    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties,
+                                            user_properties)) {
         m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
     } else if (utils::explicitly_requires_paged_attention(user_properties)) {
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
@@ -455,7 +457,8 @@ ov::genai::LLMPipeline::LLMPipeline(
                                                               device,
                                                               device_properties,
                                                               generation_config);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
+    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties,
+                                            user_properties)) {
         m_pimpl = StatefulPipeline::create(
             model,
             tokenizer,
@@ -557,14 +560,6 @@ ov::genai::GenerationConfig ov::genai::LLMPipeline::get_generation_config() cons
 
 ov::genai::Tokenizer ov::genai::LLMPipeline::get_tokenizer() {
     return m_pimpl->get_tokenizer();
-}
-
-void ov::genai::LLMPipeline::start_chat(const std::string& system_message) {
-    m_pimpl->start_chat(system_message);
-}
-
-void ov::genai::LLMPipeline::finish_chat() {
-    m_pimpl->finish_chat();
 }
 
 void ov::genai::LLMPipeline::set_generation_config(const GenerationConfig& config) {

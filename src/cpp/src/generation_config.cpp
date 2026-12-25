@@ -60,6 +60,8 @@ GenerationConfig::GenerationConfig(const std::filesystem::path& json_path) {
     read_json_param(data, "echo", echo);
     // note that logprobs is not present in HF GenerationConfig
     read_json_param(data, "logprobs", logprobs);
+    read_json_param(data, "top_logprobs", top_logprobs);
+    read_json_param(data, "logprob_token_ids", logprob_token_ids);
 
     // penalties
     read_json_param(data, "repetition_penalty", repetition_penalty);
@@ -144,6 +146,8 @@ void GenerationConfig::update_generation_config(const ov::AnyMap& properties) {
     // generic
     read_anymap_param(properties, "echo", echo);
     read_anymap_param(properties, "logprobs", logprobs);
+    read_anymap_param(properties, "top_logprobs", top_logprobs);
+    read_anymap_param(properties, "logprob_token_ids", logprob_token_ids);
     read_anymap_param(properties, "num_return_sequences", num_return_sequences);
     read_anymap_param(properties, "adapters", adapters);
     read_anymap_param(properties, "apply_chat_template", apply_chat_template);
@@ -336,9 +340,16 @@ void GenerationConfig::validate() const {
     OPENVINO_ASSERT(num_return_sequences == 1 || (is_multinomial() || is_beam_search()), 
         "'num_return_sequences' can be more than 1 only in case of beam search or multinomial sampling, but got ", num_return_sequences);
 
+    if (top_logprobs > 0 || !logprob_token_ids.empty()) {
+        OPENVINO_ASSERT(is_greedy_decoding() || is_multinomial(),
+            "'top_logprobs' and 'logprob_token_ids' are supported for greedy and multinomial decoding only");
+        OPENVINO_ASSERT(!is_assisting_generation(),
+            "'top_logprobs' and 'logprob_token_ids' are not supported with assisting generation");
+    }
+
     // generic penalties, but not supported by beam search currently
     if (!is_beam_search()) {
-        OPENVINO_ASSERT(frequency_penalty >= -2.0f && frequency_penalty <= 2.0f, "'frequence_penalty' penalty must be within [-2.0; 2.0], but got ", frequency_penalty);
+        OPENVINO_ASSERT(frequency_penalty >= -2.0f && frequency_penalty <= 2.0f, "'frequency_penalty' penalty must be within [-2.0; 2.0], but got ", frequency_penalty);
         OPENVINO_ASSERT(presence_penalty >= -2.0f && presence_penalty <= 2.0f, "'presence_penalty' penalty must be within [-2.0; 2.0], but got ", presence_penalty);
         OPENVINO_ASSERT(repetition_penalty > 0.0f, "'repetition_penalty' must be a strictly positive float, but got ", repetition_penalty);
     } else {
@@ -370,18 +381,17 @@ void GenerationConfig::validate() const {
         OPENVINO_ASSERT(!do_sample,
                         "Beam search with sampling is not supported yet. "
                         "Please either set do_sample=false to use beam search "
-                        "or set num_beams=1 if you with to use multinomial sampling.");
+                        "or set num_beams=1 if you wish to use multinomial sampling.");
 
         OPENVINO_ASSERT(no_repeat_ngram_size > 0, "'no_repeat_ngram_size' must be positive");
         if (num_beam_groups > 1) {
-            OPENVINO_ASSERT(diversity_penalty != 0.0f, "For grouped beam search 'diversity_penalty' should not be zero, otherwise it fallbacks to non-grouped beam search");
+            OPENVINO_ASSERT(diversity_penalty != 0.0f, "For grouped beam search 'diversity_penalty' should not be zero, otherwise it falls back to non-grouped beam search");
         } else {
             OPENVINO_ASSERT(diversity_penalty == 0.0f, "For beam search 'diversity_penalty' is applicable only when grouped beam search is used, but got 'num_beam_groups' == 1");
         }
     } else {
         // parameters requiring beam search
         // OPENVINO_ASSERT(num_beam_groups == 1, "'num_beam_groups' is supported by beam search only and should be 1 otherwise, but got ", num_beam_groups);
-        // OPENVINO_ASSERT(no_repeat_ngram_size == std::numeric_limits<size_t>::max(), "'no_repeat_ngram_size' is supported only by beam search, otherwise should be set to max of size_t, but got ", no_repeat_ngram_size);
         // OPENVINO_ASSERT(diversity_penalty == 0.0f, "'diversity_penalty' is set to ", diversity_penalty, " (default is 0.0f), which is supported only by beam search sampling");
         // OPENVINO_ASSERT(length_penalty == 1.0f, "'length_penalty' is set to ", length_penalty, " (default is 1.0f), which is supported only by beam search sampling");
     }
@@ -398,6 +408,9 @@ void GenerationConfig::validate() const {
         OPENVINO_ASSERT(num_beams == 1,
                         "Tree search (EAGLE) is incompatible with beam search; "
                         "set tree_depth=0 or num_beams=1");
+        OPENVINO_ASSERT(no_repeat_ngram_size == 0 || no_repeat_ngram_size == std::numeric_limits<size_t>::max(),
+                        "Tree search (EAGLE) does not support 'no_repeat_ngram_size'; "
+                        "set tree_depth=0 or leave 'no_repeat_ngram_size' unset");
         OPENVINO_ASSERT(branching_factor > 0,
                         "'branching_factor' must be > 0 when tree search is enabled, but got ",
                         branching_factor);

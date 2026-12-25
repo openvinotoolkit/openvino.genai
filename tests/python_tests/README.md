@@ -48,7 +48,7 @@ the regular Optimum export path:
 
 ```sh
 python -m pip install transformers==5.0.0
-python -m pytest tests/python_tests/test_gguf_frontend.py -v
+python -m pytest tests/python_tests/gguf_tests/test_gguf_frontend.py -v
 ```
 
 It downloads pinned Llama, Qwen3, Phi-3 and Gemma-3 GGUFs (about 79 MB total), plus
@@ -62,6 +62,16 @@ pipeline built directly from each GGUF serves greedy and beam-search requests wi
 together; it checks GGUF tokenizer IDs, generated token IDs and beam scores. The Optimum
 Gemma-3 reference requires Transformers 5.0, matching the regular LLM job. The existing reader
 suite separately retains its model/quantization and native-tokenizer coverage.
+
+The VLM cases convert pinned tiny Gemma-3, Gemma-4, unified Gemma-4, Qwen3.5,
+Qwen3.5 MoE and Muse Glimmer checkpoints into language/projector GGUF pairs under
+`OV_CACHE` (`converted_models/gguf_vlm/`, keyed by checkpoint and converter revisions).
+They cover CPU image, video and Gemma-4 audio generation with SDPA and PA. Image/streaming
+checks reuse `test_vlm_pipeline.py` helpers; these VLM checks cover integration and backend agreement, not Optimum output parity.
+A Gemma-3 regression covers truncated image slots, chat-cache resets and cancellation;
+adapter tests cover language-model overrides in SDPA and prompt-lookup pipelines.
+A non-strict xfail tracks pending Muse Glimmer image/video handling in
+`test_vlm_pipeline.py` (`CVS-192673`).
 
 This suite validates GenAI integration rather than standalone frontend translation.
 OpenVINO frontend tests should check graph conversion, operators and metadata handling
@@ -87,7 +97,7 @@ The same precommit jobs also run generated-model architecture tests:
 
 ```sh
 python -m pip install cmake==3.26.4
-python -m pytest tests/python_tests/test_gguf_generated.py -v
+python -m pytest tests/python_tests/gguf_tests/test_gguf_generated.py -v
 ```
 
 These tests fetch a SHA-256-verified source archive of llama.cpp at
@@ -129,13 +139,13 @@ versus 456 cases and 339.88 seconds on the original test-expansion branch
 The new llama.cpp pin and LFM3 decode coverage have not yet been measured in CI.
 The job has a 30-minute timeout. CI timings depend on download caches and runner load.
 
-The 41 model cases cover 36 architecture IDs. Generated cases: BailingMoE2, ERNIE4.5-MoE,
+The 42 model cases cover 37 architecture IDs. Generated cases: BailingMoE2, ERNIE4.5-MoE,
 EXAONE4, Gemma, Gemma2, GLM4-MoE, GPT-OSS, Hunyuan-Dense, Hunyuan-MoE, Jais2, LFM2, LFM2-MoE,
 Llama, Maincoder, Mamba2, MiniCPM, MiniMax-M2, Mistral3, Nemotron-H, OLMoE, Phi3, Qwen2, Qwen3,
 Qwen3.5, Qwen3.5-MoE, Qwen3MoE and SmolLM3. Llama, MiniCPM and Mistral3 have separate dense and
 MoE cases. Each two-layer generated F32 model is about 4-12 MiB. OpenVINO fixture cases: AFMoE,
 DeepSeek2-OCR, EXAONE-MoE, Gemma3, Gemma4 (MoE, MQA and per-layer-embedding variants), LFM3,
-Mellum, Muse-Glimmer and PLaMo3. Together they cover the frontend's text decoder architectures,
+Mellum, Muse-Glimmer, PLaMo3 and Qwen4. Together they cover the frontend's text decoder architectures,
 except the speculative-decoding draft head (`dspark`) and the embedding-only `llama-embed`.
 The architecture list is explicit: missing exports fail setup rather than silently
 skipping coverage. Continuous batching log probabilities allow F32 reduction-order drift:
@@ -151,6 +161,7 @@ Known limitations are isolated from the passing cases:
 | Nemotron-H explicit PA/continuous batching | Non-strict xfail: SelectiveSSM fusion-count check fails during PA conversion |
 | Gemma2 explicit PA/continuous batching | Non-strict xfail: soft-capped attention has no SDPA node for PA conversion; automatic fallback passes |
 | LFM3 prefix-caching continuous batching | Non-strict xfail, [CVS-196941](https://jira.devtools.intel.com/browse/CVS-196941): restored cached state changes log probabilities by up to 0.047 on the synthetic fixture (token IDs match) |
+| Qwen4 prefix-caching continuous batching | Non-strict xfail, [CVS-196941](https://jira.devtools.intel.com/browse/CVS-196941): restored cached state changes log probabilities by up to 0.04 on the synthetic fixture, which flips the fifth generated token |
 | Qwen3.5/Qwen3.5-MoE prefix-caching continuous batching | Non-strict xfail, [CVS-196941](https://jira.devtools.intel.com/browse/CVS-196941): restored GatedDeltaNet state changes log probabilities by about 3e-3 on synthetic fixtures (token IDs match; LFM2 restores exactly) |
 
 Expected failures still execute. Unexpected passes are reported as XPASS without failing

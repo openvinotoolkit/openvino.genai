@@ -55,7 +55,7 @@ class TestChatSample:
         def gen_answer(answer):
             return {'role': 'assistant', 'content': answer}
        
-        chat_history = []
+        chat_history = [{"role": "system", "content": "You are a helpful assistant."}]
      
         for prompt in prompts:
             chat_history.append(gen_prompt(prompt))

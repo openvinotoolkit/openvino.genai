@@ -74,5 +74,31 @@ bool has_gguf_recurrent_states(const ov::Model& model) {
            !recurrent_states->second.as<std::vector<std::string>>().empty();
 }
 
+bool has_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model) {
+    return model && model->get_rt_info().count(NGRAM_EMBEDDINGS_MODEL_RT_KEY) > 0;
+}
+
+std::shared_ptr<ov::Model> take_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model) {
+    if (!has_gguf_ngram_embeddings_model(model))
+        return nullptr;
+    auto& rt_info = model->get_rt_info();
+    auto ngram = rt_info.at(NGRAM_EMBEDDINGS_MODEL_RT_KEY).as<std::shared_ptr<ov::Model>>();
+    rt_info.erase(NGRAM_EMBEDDINGS_MODEL_RT_KEY);
+    return ngram;
+}
+
+ov::CompiledModel compile_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& ngram_model,
+                                                      const ov::AnyMap& properties) {
+    ov::AnyMap overlays;
+    for (const auto& key : {utils::PER_MODEL_PROPERTIES, std::string(ov::device::properties.name())}) {
+        if (const auto it = properties.find(key); it != properties.end())
+            overlays.insert(*it);
+    }
+    auto compiled = utils::singleton_core().compile_model(
+        ngram_model, "CPU", utils::get_model_properties(overlays, "ngram_embeddings", "CPU"));
+    utils::print_compiled_model_properties(compiled, "GGUF n-gram embeddings model");
+    return compiled;
+}
+
 }  // namespace gguf_utils
 }  // namespace ov::genai

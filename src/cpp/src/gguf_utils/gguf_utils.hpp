@@ -10,6 +10,7 @@
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/runtime/compiled_model.hpp"
 #include "openvino/genai/extensions.hpp"
 
 namespace ov::genai {
@@ -18,6 +19,8 @@ extern const std::string FRONTEND_GGUF_READER;
 extern const std::string LEGACY_GGUF_READER;
 
 namespace gguf_utils {
+
+inline constexpr char LOGITS_VOCAB_EXTENSION[] = "genai_logits_vocab_extension";
 
 struct GGUFProperties {
     ov::AnyMap rest;
@@ -34,6 +37,25 @@ std::shared_ptr<ov::Model> read_gguf_model(const std::filesystem::path& model_pa
                                          const GGUFProperties& properties,
                                          const ov::genai::ExtensionList& frontend_extensions);
 bool has_gguf_recurrent_states(const ov::Model& model);
+
+/// rt_info key of the hashed n-gram lookup (Qwen4) that create_from_gguf splits from the language model.
+inline constexpr char NGRAM_EMBEDDINGS_MODEL_RT_KEY[] = "genai_gguf_ngram_embeddings_model";
+
+/// \brief Whether a model from create_from_gguf carries a split n-gram lookup model.
+bool has_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model);
+
+/// \brief Remove and return the n-gram lookup model carried by a model from create_from_gguf, or null.
+///
+/// The lookup maps input_ids [B,T] and ngram_history [B,n-1] to ngram_embeddings [B,T,1,W] and
+/// new_ngram_history; its "ngram_padding_token_id" rt_info fills the history of a new sequence.
+std::shared_ptr<ov::Model> take_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model);
+
+/// \brief Compile the n-gram lookup on CPU, where its 64-bit hash is exact.
+///
+/// Only DEVICE_PROPERTIES["CPU"] and MODEL_PROPERTIES["ngram_embeddings"] from \p properties apply;
+/// the other properties target the language model's device.
+ov::CompiledModel compile_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& ngram_model,
+                                                      const ov::AnyMap& properties);
 
 }  // namespace gguf_utils
 }  // namespace ov::genai
