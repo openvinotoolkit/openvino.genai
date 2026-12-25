@@ -124,7 +124,9 @@ std::unique_ptr<StepRequestState> Qwen3TTSStepHook::before_add_request(
     return std::make_unique<RequestState>(std::move(tts_payload), prefill_len);
 }
 
-void Qwen3TTSStepHook::after_remove_request(StepRequestState& step_state, GenerationStatus status) {
+void Qwen3TTSStepHook::after_remove_request(StepRequestState& step_state,
+                                            const SequenceGroup::Ptr&,
+                                            GenerationStatus status) {
     if (status == GenerationStatus::FAILED || status == GenerationStatus::IGNORED) {
         // FAILED may run no model, and the driver throws on IGNORED before reading a result, so a decode is wasted.
         GENAI_DEBUG("Qwen3-TTS request ends without speech, status %d", static_cast<int>(status));

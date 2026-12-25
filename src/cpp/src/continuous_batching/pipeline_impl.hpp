@@ -157,14 +157,12 @@ protected:
 
     void _fail_pipeline(std::exception_ptr error) noexcept;
     void _throw_if_failed() const;
-    /// Lets m_model_runner ask per request what to export; the rule reads m_step_hook on every call.
-    void _install_hidden_state_export_policy();
-    /// What m_model_runner exports for request: Accumulate for return_omni_outputs, else the step hook's answer.
-    HiddenStateExport _hidden_state_export_of(const SequenceGroup& request) const;
     /// The caller holds m_awaiting_requests_mutex.
     void _install_step_hook_locked(std::shared_ptr<IStepHook> hook);
     /// Installs the omni streamer hook unless a hook is installed, and returns the installed hook.
     std::shared_ptr<IStepHook> _install_omni_streamer_hook();
+    /// Lets m_model_runner ask per request what to export; the rule reads m_step_hook on every call.
+    void _install_hidden_state_export_policy();
     /// What m_model_runner exports for request: Accumulate for return_omni_outputs, else the step hook's answer.
     HiddenStateExport _hidden_state_export_of(const SequenceGroup& request) const;
     void _step();

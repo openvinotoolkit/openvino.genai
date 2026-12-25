@@ -168,7 +168,9 @@ HiddenStateExport OmniStreamerStepHook::hidden_state_export(const SequenceGroup&
     return HiddenStateExport::Accumulate;
 }
 
-void OmniStreamerStepHook::after_remove_request(StepRequestState& step_state, GenerationStatus status) {
+void OmniStreamerStepHook::after_remove_request(StepRequestState& step_state,
+                                                const SequenceGroup::Ptr&,
+                                                GenerationStatus status) {
     auto& state = static_cast<RequestState&>(step_state);
     if (!state.cancelled && (status == GenerationStatus::FINISHED || status == GenerationStatus::STOP)) {
         state.end();
