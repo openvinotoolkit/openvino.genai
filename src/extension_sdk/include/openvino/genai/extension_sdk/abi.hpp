@@ -36,16 +36,15 @@
 #    define OV_GENAI_SDK_TAG_ARCH "unknown"
 #endif
 
-// The C++ ABI family, not the compiler release: every VS 2015..2022 toolset is binary compatible, and gcc and clang share
-// the Itanium ABI within one standard library (the standard library fields below tell them apart).
-#if defined(_MSC_VER)  // also clang-cl, which has the MSVC ABI
-#    if _MSC_VER >= 1900 && _MSC_VER < 2000
-#        define OV_GENAI_SDK_TAG_ABI "msvc-v14x"
-#    else
-#        define OV_GENAI_SDK_TAG_ABI "msvc-" OV_GENAI_SDK_STR(_MSC_VER)
-#    endif
+// The compiler, by the identity of its C++ ABI: the exact toolset (_MSC_VER) or the major release of gcc / clang.
+#if defined(_MSC_VER) && !defined(__clang__)
+#    define OV_GENAI_SDK_TAG_COMPILER "msvc-" OV_GENAI_SDK_STR(_MSC_VER)
+#elif defined(__clang__)
+#    define OV_GENAI_SDK_TAG_COMPILER "clang-" OV_GENAI_SDK_STR(__clang_major__)
+#elif defined(__GNUC__)
+#    define OV_GENAI_SDK_TAG_COMPILER "gcc-" OV_GENAI_SDK_STR(__GNUC__)
 #else
-#    define OV_GENAI_SDK_TAG_ABI "itanium"
+#    define OV_GENAI_SDK_TAG_COMPILER "unknown"
 #endif
 
 #if defined(_MSC_VER)
@@ -75,13 +74,13 @@ namespace genai {
 namespace extension_sdk {
 
 /**
- * @brief Build configuration string, e.g. `linux-x86_64;itanium;libstdc++;cxx11abi=1;genai=2027.0;ov=2027.0`. The host and
+ * @brief Build configuration string, e.g. `linux-x86_64;gcc-13;libstdc++;cxx11abi=1;genai=2027.0;ov=2027.0`. The host and
  * an extension must produce the same string; otherwise the extension is rejected before any C++ object crosses the
  * boundary. `ov` is the OpenVINO release: `ov::Core`, `ov::Tensor` and `ov::Any` cross it as well, and their ABI is only
  * guaranteed inside one release series.
  */
 inline const char* abi_tag() noexcept {
-    return OV_GENAI_SDK_TAG_OS "-" OV_GENAI_SDK_TAG_ARCH ";" OV_GENAI_SDK_TAG_ABI ";" OV_GENAI_SDK_TAG_RUNTIME
+    return OV_GENAI_SDK_TAG_OS "-" OV_GENAI_SDK_TAG_ARCH ";" OV_GENAI_SDK_TAG_COMPILER ";" OV_GENAI_SDK_TAG_RUNTIME
            ";genai=" OV_GENAI_SDK_STR(OPENVINO_GENAI_VERSION_MAJOR) "." OV_GENAI_SDK_STR(OPENVINO_GENAI_VERSION_MINOR)  //
            ";ov=" OV_GENAI_SDK_STR(OPENVINO_VERSION_MAJOR) "." OV_GENAI_SDK_STR(OPENVINO_VERSION_MINOR);
 }

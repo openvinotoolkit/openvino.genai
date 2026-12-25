@@ -14,9 +14,13 @@
 TEST(HostAbiTag, IsTheExpectedList) {
     const std::string tag = ov::genai::extension_sdk::abi_tag();
 #if defined(_MSC_VER)  // also clang-cl: the MSVC ABI
-    const std::string abi = "msvc-v14x";
+    const std::string compiler = "msvc-" OV_GENAI_SDK_STR(_MSC_VER);
+#elif defined(__clang__)
+    const std::string compiler = "clang-" OV_GENAI_SDK_STR(__clang_major__);
+#elif defined(__GNUC__)
+    const std::string compiler = "gcc-" OV_GENAI_SDK_STR(__GNUC__);
 #else
-    const std::string abi = "itanium";  // gcc and clang share the C++ ABI
+    const std::string compiler = "unknown";
 #endif
 #if defined(_LIBCPP_VERSION)
     const std::string runtime = "libc++-abi" OV_GENAI_SDK_STR(_LIBCPP_ABI_VERSION);
@@ -27,7 +31,7 @@ TEST(HostAbiTag, IsTheExpectedList) {
 #else
     const std::string runtime = "stdlib=unknown";
 #endif
-    const std::string expected = std::string(OV_GENAI_SDK_TAG_OS) + "-" + OV_GENAI_SDK_TAG_ARCH + ";" + abi + ";" +
+    const std::string expected = std::string(OV_GENAI_SDK_TAG_OS) + "-" + OV_GENAI_SDK_TAG_ARCH + ";" + compiler + ";" +
                                  runtime + ";genai=" + OV_GENAI_SDK_STR(OPENVINO_GENAI_VERSION_MAJOR) + "." +
                                  OV_GENAI_SDK_STR(OPENVINO_GENAI_VERSION_MINOR) + ";ov=" +
                                  std::to_string(OPENVINO_VERSION_MAJOR) + "." + std::to_string(OPENVINO_VERSION_MINOR);
@@ -39,14 +43,6 @@ TEST(HostAbiTag, CarriesTheOpenVinoRelease) {
     const std::string expected =
         ";ov=" + std::to_string(OPENVINO_VERSION_MAJOR) + "." + std::to_string(OPENVINO_VERSION_MINOR);
     EXPECT_NE(tag.find(expected), std::string::npos) << tag;
-}
-
-// Reversed on purpose: the C++ ABI of a compiler does not change with its minor release, so the tag must not reject a
-// binary compatible combination of compilers.
-TEST(HostAbiTag, DoesNotPinTheCompilerRelease) {
-    const std::string tag = ov::genai::extension_sdk::abi_tag();
-    EXPECT_EQ(tag.find("gcc-"), std::string::npos) << tag;
-    EXPECT_EQ(tag.find("clang-"), std::string::npos) << tag;
 }
 
 #ifdef _MSC_VER
