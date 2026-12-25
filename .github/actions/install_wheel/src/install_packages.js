@@ -1,4 +1,5 @@
 import * as core from '@actions/core';
+import { exec as actionsExec } from '@actions/exec';
 import { readdir } from 'fs/promises';
 import path from 'path';
 import { exec } from 'child_process';
@@ -20,15 +21,11 @@ async function getPythonVersion() {
   }
 }
 
-async function installPackages(packages, localWheelDir, requirementsFiles) {
-  core.debug(`Packages to install: ${packages}`);
-  core.debug(`Local wheel directory: ${localWheelDir}`);
-  core.debug(`Requirements files: ${requirementsFiles}`);
-
-  const pythonVersion = await getPythonVersion();
-  core.debug(`Detected Python version: ${JSON.stringify(pythonVersion)}`);
-
-  // Resolve local wheels
+async function resolveWheels(packages, localWheelDir, pythonVersion) {
+  const pythonTag = `${pythonVersion.major}${pythonVersion.minor}`;
+  core.info(
+    `Looking for cp${pythonTag} and generic wheels in ${localWheelDir}`
+  );
   const localWheels = {};
   if (localWheelDir) {
     const entries = await readdir(localWheelDir);
@@ -47,55 +44,36 @@ async function installPackages(packages, localWheelDir, requirementsFiles) {
       }
     }
   }
-  core.debug(`Resolved local wheels: ${JSON.stringify(localWheels)}`);
 
-  // Collect wheel paths
-  const wheelPaths = [];
-  for (const pkg of packages) {
+  return packages.map(pkg => {
     const packageName = pkg.split('[')[0];
-    if (localWheels[packageName]) {
-      const wheelPath = localWheels[packageName];
-      wheelPaths.push(`"${wheelPath}${pkg.slice(packageName.length)}"`);
-    } else {
-      core.setFailed(`Package ${pkg} not found locally.`);
-      return;
+    const wheelPath = localWheels[packageName];
+    if (!wheelPath) {
+      throw new Error(`Package ${pkg} not found locally.`);
     }
-  }
-  core.debug(`Collected wheel paths: ${wheelPaths}`);
+    core.info(`${pkg}: ${wheelPath}`);
+    return wheelPath + pkg.slice(packageName.length);
+  });
+}
 
-  // Collect requirements files
-  const requirementsArgs = requirementsFiles.map(reqFile => `-r ${reqFile}`);
-  core.debug(`Requirements arguments: ${requirementsArgs}`);
-
-  // Install all wheels and requirements in one command
-  const installArgs = [...wheelPaths, ...requirementsArgs];
-  if (installArgs.length > 0) {
-    core.debug(`Installing packages with arguments: ${installArgs.join(' ')}`);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        core.debug(`Attempt ${attempt} of 3`);
-        const { stdout, stderr } = await execAsync(
-          `python -m pip install ${installArgs.join(' ')}`,
-          {
-            stdio: 'inherit'
-          }
-        );
-        if (stdout) {
-          core.debug('stdout:', stdout);
-        }
-        if (stderr) {
-          core.error('stderr:', stderr);
-        }
-        break;
-      } catch (error) {
-        core.error(`Attempt ${attempt + 1} failed:`, error.message);
-        if (attempt === 2) {
-          throw error;
-        }
-        const sleepTime = Math.pow(2, attempt) * 1000;
-        core.debug(`Waiting ${sleepTime / 1000} seconds before retry...`);
-        await new Promise(resolve => setTimeout(resolve, sleepTime));
-      }
+async function installPackages(args) {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const label = `pip install (attempt ${attempt}/${maxAttempts})`;
+    const start = performance.now();
+    const elapsed = () => `${((performance.now() - start) / 1000).toFixed(1)}s`;
+    try {
+      await core.group(label, () =>
+        actionsExec('python', ['-m', 'pip', 'install', ...args])
+      );
+      core.info(`${label} succeeded in ${elapsed()}`);
+      return;
+    } catch (error) {
+      const message = `${label} failed after ${elapsed()}: ${error.message}`;
+      if (attempt === maxAttempts) throw new Error(message);
+      const delay = 2 ** (attempt - 1);
+      core.warning(`${message}. Retrying in ${delay}s.`);
+      await new Promise(resolve => setTimeout(resolve, delay * 1000));
     }
   }
 }
@@ -104,16 +82,34 @@ async function run() {
   try {
     const packagesInput = core.getInput('packages');
     const localWheelDir = core.getInput('local_wheel_dir') || null;
-    const requirementsInput = core.getInput('requirements_files') || '';
     const packages = packagesInput.split(';');
-    const requirementsFiles = requirementsInput
+    const requirementsFiles = core
+      .getInput('requirements_files')
       .split(';')
       .filter(Boolean)
       .map(reqFile => path.normalize(reqFile));
     const normalizedLocalWheelDir = localWheelDir
       ? path.normalize(localWheelDir)
       : null;
-    await installPackages(packages, normalizedLocalWheelDir, requirementsFiles);
+
+    const pythonVersion = await core.group(
+      'Detect Python version',
+      async () => {
+        const version = await getPythonVersion();
+        core.info(`Python ${version.major}.${version.minor}.${version.patch}`);
+        return version;
+      }
+    );
+    const wheelPaths = await core.group(
+      'Resolve local wheels and requirements',
+      async () => {
+        for (const file of requirementsFiles)
+          core.info(`Requirements: ${file}`);
+        return resolveWheels(packages, normalizedLocalWheelDir, pythonVersion);
+      }
+    );
+    const requirementsArgs = requirementsFiles.flatMap(file => ['-r', file]);
+    await installPackages([...wheelPaths, ...requirementsArgs]);
   } catch (error) {
     core.setFailed(error.message);
   }

@@ -98,6 +98,9 @@ jobs:
       volumes:
         - /mount:/mount
         - ${{ github.workspace }}:${{ github.workspace }}
+    env:
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
     - uses: openvinotoolkit/openvino/.github/actions/openvino_provider@master
@@ -152,6 +155,8 @@ jobs:
       BUILD_DIR: ${{ github.workspace }}/build
       SRC_DIR: ${{ github.workspace }}/src
       MANIFEST_PATH: ${{ github.workspace }}/manifest.yml
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
     steps:
       - name: Normalize sccache Azure endpoint
         run: |
@@ -280,6 +285,8 @@ jobs:
       INSTALL_DIR: ${{ github.workspace }}/install
       WHEELS_DIR: ${{ github.workspace }}/install/wheels
       SRC_DIR: ${{ github.workspace }}/src
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Normalize sccache Azure endpoint
@@ -348,6 +355,8 @@ jobs:
       OpenVINODeveloperPackage_DIR: ${{ github.workspace }}/ov/developer_package/cmake
       # Per-Python-version cache prefix so each matrix leg keeps its own sccache entries.
       SCCACHE_AZURE_KEY_PREFIX: genai/manylinux_2_28/py${{ matrix.python-version }}
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Normalize sccache Azure endpoint
@@ -382,7 +391,7 @@ jobs:
       - name: Clean sccache stats
         run: ${SCCACHE_PATH} --zero-stats
 
-      - name: Build GenAI Wheel
+      - name: Install GenAI wheel build dependencies
         run: |
           # Free threaded interpreters are not exposed as python3.Xt in the manylinux image
           if [[ "${{ matrix.python-version }}" == "3.14t" ]]; then
@@ -390,8 +399,7 @@ jobs:
           else
             python_exec_path=$(python${{ matrix.python-version }} -c "import sys; print(sys.executable)")
           fi
-          # Put the interpreter's console-scripts dir on PATH so CMake's find_program locates pybind11-stubgen with --no-build-isolation.
-          export PATH="$(dirname "$python_exec_path"):$PATH"
+          echo "WHEEL_PYTHON=$python_exec_path" >> "$GITHUB_ENV"
 
           # This image's pip predates free-threaded wheel tag support (needs packaging>=24.1),
           # so it can silently accept a GIL-built wheel for the free-threaded interpreter.
@@ -402,6 +410,12 @@ jobs:
           # Install build requirements read from pyproject so the list isn't duplicated here; --no-build-isolation skips pip's auto build-deps and a stable OpenVINO path keeps sccache warm.
           mapfile -t build_reqs < <(python3.11 -c "import sys, tomllib; print('\n'.join(tomllib.load(open(sys.argv[1], 'rb'))['build-system']['requires']))" "${{ env.SRC_DIR }}/pyproject.toml")
           $python_exec_path -m pip install "${build_reqs[@]}" ${{ needs.openvino_download.outputs.ov_wheel_source }}
+        working-directory: ${{ env.OV_INSTALL_DIR }}
+
+      - name: Build GenAI Wheel
+        run: |
+          # Put the interpreter's console-scripts dir on PATH so CMake's find_program locates pybind11-stubgen with --no-build-isolation.
+          export PATH="$(dirname "$WHEEL_PYTHON"):$PATH"
 
           # Free-threaded interpreters ship without the GIL, so the bindings must be built accordingly.
           # py-build-cmake only reads the `local`, `cross` and `override` config settings, any other
@@ -412,14 +426,21 @@ jobs:
             gil_option="OFF"
           fi
 
-          $python_exec_path -m pip wheel -v --no-deps --no-build-isolation --wheel-dir ${{ env.WHEELS_DIR }} \
+          "$WHEEL_PYTHON" -m pip wheel -v --no-deps --no-build-isolation --wheel-dir ${{ env.WHEELS_DIR }} \
               --config-settings=override=cmake.options.ENABLE_GIL_PYTHON_API="$gil_option" \
               ${{ needs.openvino_download.outputs.ov_wheel_source }} \
               ${{ env.SRC_DIR }}
+        working-directory: ${{ env.OV_INSTALL_DIR }}
 
-          # Downstream tests run on Python 3.11 only, so make sure the wheel loads in its own interpreter
-          $python_exec_path -m pip install --no-deps ${{ env.WHEELS_DIR }}/openvino_genai-*.whl
-          $python_exec_path -c "import openvino_genai; print(openvino_genai.__version__)"
+      - name: Install GenAI wheel for smoke test
+        run: |
+          "$WHEEL_PYTHON" -m pip install --no-deps ${{ env.WHEELS_DIR }}/openvino_genai-*.whl
+        working-directory: ${{ env.OV_INSTALL_DIR }}
+
+      # Downstream tests run on Python 3.11 only, so check each wheel in its own interpreter.
+      - name: Smoke test GenAI wheel
+        run: |
+          "$WHEEL_PYTHON" -c "import openvino_genai; print(openvino_genai.__version__)"
         working-directory: ${{ env.OV_INSTALL_DIR }}
 
       - name: Show sccache stats
@@ -456,6 +477,8 @@ jobs:
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/build
       INSTALL_DIR: ${{ github.workspace }}/openvino.genai/src/js/bin
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
     steps:
       - name: Normalize sccache Azure endpoint
         run: |
@@ -526,6 +549,8 @@ jobs:
       MANIFEST_PATH: ${{ github.workspace }}/manifest.yml
       NODEJS_PATH: ${{ github.workspace }}/genai_nodejs_bindings
       NODEJS_PACKAGE: ${{ github.workspace }}/genai_nodejs_bindings.tar.gz
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Download genai package
@@ -623,6 +648,8 @@ jobs:
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/build
       EXTENSION_LIB_PATH: ${{ github.workspace }}/install/tests/
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Setup Variables
@@ -656,6 +683,11 @@ jobs:
           CMAKE_C_COMPILER_LAUNCHER: ""
         run: python -m pip install --prefer-binary -c "${{ env.SRC_DIR }}/tests/python_tests/constraints-wwb.txt" llama-cpp-python
 
+      - name: Install test dependencies
+        if: ${{ matrix.test.install_cmd != '' }}
+        run: ${{ matrix.test.install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
       - name: Tests
         run: ${{ matrix.test.cmd }}
         working-directory: ${{ env.SRC_DIR }}
@@ -665,6 +697,16 @@ jobs:
           PYTEST_ADDOPTS: >-
             --reruns 2 --reruns-delay 30 --max-suite-reruns 2
             --only-rerun "Too Many Requests|\b5\d\d Server Error|Gateway Time-?out|Temporary failure in name resolution|Name or service not known|nodename nor servname provided|getaddrinfo failed|Connection reset by peer|forcibly closed by the remote host|Server disconnected without sending a response|Read timed out|The read operation timed out"
+
+      - name: Install dependencies for second test phase
+        if: ${{ matrix.test.second_install_cmd != '' }}
+        run: ${{ matrix.test.second_install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
+      - name: Tests (second phase)
+        if: ${{ matrix.test.second_cmd != '' }}
+        run: ${{ matrix.test.second_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
 
   genai_nodejs_tests:
     name: Node.js bindings tests (Node ${{ matrix.nodejs-version }})
@@ -691,6 +733,8 @@ jobs:
       SRC_DIR: ${{ github.workspace }}/src
       NODE_VERSION: ${{ matrix.nodejs-version }}
       PY_INSTALL_DIR: ${{ github.workspace }}/install
+      PIP_INDEX_URL: "http://pip-proxy.pip-proxy.svc.cluster.local/simple/"
+      PIP_TRUSTED_HOST: "pip-proxy.pip-proxy.svc.cluster.local"
 
     steps:
       - name: Setup Variables
