@@ -158,6 +158,10 @@ void Tokenizer::set_chat_template(const std::string& chat_template) {
 }
 
 void set_chat_template_patcher(Tokenizer& tokenizer, std::function<std::string(const std::string&)> patcher) {
+    // A default-constructed Tokenizer has no chat template to patch.
+    if (!tokenizer.m_pimpl) {
+        return;
+    }
     tokenizer.m_pimpl->set_chat_template_patcher(std::move(patcher));
 }
 

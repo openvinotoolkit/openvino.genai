@@ -535,6 +535,22 @@ std::string patch_chat_template_multiline_strings(const std::string& chat_templa
  */
 std::string patch_chat_template_undefined_tests(const std::string& chat_template);
 
+/**
+ * @brief Rewrites "x is [not] sameas <true|false>" tests, which minja cannot parse, to the equivalent
+ * "(x ==/!= <true|false>)". x must be a variable name, optionally dotted ("a.b").
+ * Only the code inside {{ }} and {% %} is changed, not string literals.
+ */
+std::string patch_chat_template_sameas_tests(const std::string& chat_template);
+
+/**
+ * @brief Rewrites "x | replace(a, b)" filters, which minja does not provide, to the str.replace() method:
+ * "x | replace(a, b) | replace(c, d)" -> "(x | string).replace(a, b).replace(c, d)".
+ * x is a name with optional calls, subscripts and argument-less filters. A chain that is not the whole operand of
+ * the filters (e.g. "x | f(y) | replace(a, b)") is kept as is.
+ * Only the code inside {{ }} and {% %} is changed, not string literals.
+ */
+std::string patch_chat_template_replace_filters(const std::string& chat_template);
+
 }  // namespace utils
 }  // namespace genai
 }  // namespace ov

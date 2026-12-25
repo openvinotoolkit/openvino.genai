@@ -72,6 +72,7 @@ private:
 
     ov::Tensor apply_chat_template_tokenize(const std::string& prompt, VLMPerfMetrics& metrics) override;
     void encode_vision_token_ids();
+    void patch_chat_template();
 };
 
 }  // namespace ov::genai

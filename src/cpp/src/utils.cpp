@@ -5,6 +5,7 @@
 #include "model_desc.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <variant>
 #include <fstream>
 #include <limits>
@@ -1401,6 +1402,141 @@ std::string patch_chat_template_multiline_strings(const std::string& chat_templa
 std::string patch_chat_template_undefined_tests(const std::string& chat_template) {
     const std::regex var_is_undefined{R"((\b[\w\.]+)\s+is\s+undefined)"};
     return std::regex_replace(chat_template, var_is_undefined, "not $1 is defined");
+}
+
+namespace {
+
+// Applies `rewrite` to the code of each {{ ... }} and {% ... %} tag, leaving the text outside tags and comments intact.
+// String literals in the code are replaced with placeholders while `rewrite` runs, so it never changes literal text.
+std::string rewrite_chat_template_code(const std::string& chat_template,
+                                       const std::function<std::string(const std::string&)>& rewrite) {
+    constexpr char placeholder_begin = '\x01';
+    constexpr char placeholder_end = '\x02';
+    std::string result;
+    size_t pos = 0;
+    while (pos < chat_template.size()) {
+        const size_t open = chat_template.find('{', pos);
+        if (open == std::string::npos || open + 1 >= chat_template.size()) {
+            break;
+        }
+        const char kind = chat_template[open + 1];
+        if (kind == '#') {
+            const size_t close = chat_template.find("#}", open + 2);
+            if (close == std::string::npos) {
+                break;
+            }
+            result.append(chat_template, pos, close + 2 - pos);
+            pos = close + 2;
+            continue;
+        }
+        if (kind != '{' && kind != '%') {
+            result.append(chat_template, pos, open + 1 - pos);
+            pos = open + 1;
+            continue;
+        }
+
+        const char* closing = kind == '{' ? "}}" : "%}";
+        std::string code;
+        std::vector<std::string> literals;
+        size_t i = open + 2;
+        bool closed = false;
+        // Braces of dict literals in the code, so that "}}" closing a nested dict does not end the tag.
+        size_t brace_depth = 0;
+        while (i < chat_template.size()) {
+            const char c = chat_template[i];
+            if (c == '\'' || c == '"') {
+                size_t j = i + 1;
+                while (j < chat_template.size() && chat_template[j] != c) {
+                    j += chat_template[j] == '\\' ? 2 : 1;
+                }
+                j = std::min(j + 1, chat_template.size());
+                code += placeholder_begin + std::to_string(literals.size()) + placeholder_end;
+                literals.emplace_back(chat_template, i, j - i);
+                i = j;
+                continue;
+            }
+            if (brace_depth == 0 && chat_template.compare(i, 2, closing) == 0) {
+                closed = true;
+                break;
+            }
+            if (c == '{') {
+                ++brace_depth;
+            } else if (c == '}' && brace_depth > 0) {
+                --brace_depth;
+            }
+            code += c;
+            ++i;
+        }
+        if (!closed) {
+            break;
+        }
+
+        const std::string rewritten = rewrite(code);
+        result.append(chat_template, pos, open + 2 - pos);
+        for (size_t k = 0; k < rewritten.size(); ++k) {
+            if (rewritten[k] == placeholder_begin) {
+                const size_t k_end = rewritten.find(placeholder_end, k);
+                result += literals.at(std::stoul(rewritten.substr(k + 1, k_end - k - 1)));
+                k = k_end;
+            } else {
+                result += rewritten[k];
+            }
+        }
+        result += closing;
+        pos = i + 2;
+    }
+    result.append(chat_template, pos, std::string::npos);
+    return result;
+}
+
+}  // namespace
+
+std::string patch_chat_template_sameas_tests(const std::string& chat_template) {
+    // "sameas" with a boolean argument is an identity check, which minja "==" gives exactly for every value type.
+    // The result is parenthesized, so that a following filter still applies to the test result.
+    // "sameas none" is kept: unlike Jinja "sameas none", minja "is none" is also true for an undefined variable.
+    static const std::regex is_not_sameas{R"((\b[\w\.]+)\s+is\s+not\s+sameas\s+(true|false|True|False)\b)"};
+    static const std::regex is_sameas{R"((\b[\w\.]+)\s+is\s+sameas\s+(true|false|True|False)\b)"};
+    return rewrite_chat_template_code(chat_template, [](const std::string& code) {
+        return std::regex_replace(std::regex_replace(code, is_not_sameas, "($1 != $2)"), is_sameas, "($1 == $2)");
+    });
+}
+
+std::string patch_chat_template_replace_filters(const std::string& chat_template) {
+    // <operand> followed by one or more "| replace(<args>)" filters. <operand> is a dotted name with optional calls and
+    // subscripts, followed by argument-less filters. "." binds tighter than "|", so the operand is wrapped in
+    // parentheses. It is also converted to a string, as the Jinja filter does: minja str.replace() needs a string.
+    static const std::regex replace_chain{
+        R"(([\w\.]+(?:\([^()]*\)|\[[^\[\]]*\])*(?:\s*\|\s*(?!replace\b)\w+\b(?!\s*\())*)((?:\s*\|\s*replace\s*\([^()]*\))+))"};
+    static const std::regex replace_filter{R"(\s*\|\s*replace\s*\()"};
+    static const std::regex ends_with_string_filter{R"(\|\s*string\s*$)"};
+    return rewrite_chat_template_code(chat_template, [](const std::string& code) {
+        std::string result;
+        auto last = code.cbegin();
+        for (std::sregex_iterator it{code.cbegin(), code.cend(), replace_chain}, end; it != end; ++it) {
+            const std::smatch& match = *it;
+            result.append(last, match[0].first);
+            // A match that continues an expression (e.g. "x | f(y) | replace()" matches from "f(y)") covers only the
+            // end of the filter chain. Keep it as is: rewriting only the end would change what the filters apply to.
+            auto before = match[0].first;
+            while (before != code.cbegin() && std::isspace(static_cast<unsigned char>(*(before - 1)))) {
+                --before;
+            }
+            const char previous = before == code.cbegin() ? ' ' : *(before - 1);
+            if (previous == '|' || previous == '.' || previous == ']' || previous == ')') {
+                result.append(match[0].first, match[0].second);
+            } else {
+                std::string operand = match[1].str();
+                if (!std::regex_search(operand, ends_with_string_filter)) {
+                    operand += " | string";
+                }
+                result += '(' + operand + ')' + std::regex_replace(match[2].str(), replace_filter, ".replace(");
+            }
+            last = match[0].second;
+        }
+        result.append(last, code.cend());
+        return result;
+    });
 }
 
 }  // namespace utils
