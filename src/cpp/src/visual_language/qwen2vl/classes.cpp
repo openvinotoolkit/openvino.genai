@@ -59,14 +59,15 @@ std::shared_ptr<ov::Node> create_bicubic_resize(std::shared_ptr<ov::Node> input,
 
     // Configure interpolation attributes for bicubic resize
     ov::op::v11::Interpolate::InterpolateAttrs attrs;
-    attrs.mode = ov::op::v11::Interpolate::InterpolateMode::CUBIC;
+    // Antialiased like the Hugging Face resize. CUBIC isn't, so shrunk images lose small text.
+    attrs.mode = ov::op::v11::Interpolate::InterpolateMode::BICUBIC_PILLOW;
     attrs.shape_calculation_mode = ov::op::v11::Interpolate::ShapeCalcMode::SIZES;
-    attrs.coordinate_transformation_mode = ov::op::v11::Interpolate::CoordinateTransformMode::PYTORCH_HALF_PIXEL;
-    attrs.cube_coeff = -0.75f;  // Standard bicubic coefficient
+    attrs.coordinate_transformation_mode = ov::op::v11::Interpolate::CoordinateTransformMode::HALF_PIXEL;
+    attrs.cube_coeff = -0.5f;  // Pillow's bicubic coefficient
     attrs.nearest_mode = ov::op::v11::Interpolate::NearestMode::ROUND_PREFER_FLOOR;
     attrs.pads_begin = {0, 0};
     attrs.pads_end = {0, 0};
-    attrs.antialias = false;
+    attrs.antialias = true;
 
     // Create interpolate operation
     auto interpolate = std::make_shared<ov::op::v11::Interpolate>(input, target_size, axes, attrs);
@@ -84,8 +85,9 @@ std::shared_ptr<ov::Node> create_bicubic_resize(std::shared_ptr<ov::Node> input,
 std::shared_ptr<ov::Node> create_normalization(std::shared_ptr<ov::Node> input,
                                                const std::shared_ptr<ov::Node>& mean,
                                                const std::shared_ptr<ov::Node>& std) {
-    // clamp to 0 ~ 255
-    auto image_clamp = std::make_shared<ov::op::v0::Clamp>(input, 0, 255);
+    // round and clamp to 0 ~ 255, as Hugging Face resizes to u8
+    auto image_round = std::make_shared<ov::op::v5::Round>(input, ov::op::v5::Round::RoundMode::HALF_AWAY_FROM_ZERO);
+    auto image_clamp = std::make_shared<ov::op::v0::Clamp>(image_round, 0, 255);
     // Subtract mean
     auto mean_subtracted = std::make_shared<ov::op::v1::Subtract>(image_clamp, mean);
 
