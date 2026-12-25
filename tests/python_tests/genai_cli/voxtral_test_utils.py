@@ -1,0 +1,351 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+"""Helpers of the Voxtral Realtime native-export tests."""
+
+import platform
+import sys
+from pathlib import Path
+
+import numpy as np
+import openvino as ov
+import torch
+from openvino._offline_transformations import paged_attention_transformation
+from openvino_genai._cli.exporters.voxtral_realtime.export import (
+    _audio_adapter,
+    _audio_conv,
+)
+from transformers.cache_utils import DynamicCache
+from transformers.models.voxtral_realtime.modeling_voxtral_realtime import VoxtralRealtimeForConditionalGeneration
+
+# CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon.
+CPU_SUPPORTS_PAGED_ATTENTION = not (sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"})
+
+# Number of tokens the CPU plugin stores in a block of the PagedAttention key/value cache.
+PAGED_BLOCK_SIZE = 32
+# Lengths of the chunks streamed through the PagedAttention models.
+PAGED_CHUNK_LENGTHS = (16, 48, 16, 8, 48, 16)
+PAGED_BLOCKS_PER_SEQUENCE = -(-sum(PAGED_CHUNK_LENGTHS) // PAGED_BLOCK_SIZE)
+
+
+def _assert_split_artifacts(output: Path):
+    for submodel in (
+        "openvino_text_embeddings_model.xml",
+        "openvino_language_model.xml",
+        "audio_conv.xml",
+        "audio_transformer.xml",
+        "audio_adapter.xml",
+    ):
+        assert (output / submodel).is_file()
+
+
+def _assert_paged_attention(output: Path, config):
+    for submodel, model_config in (
+        ("openvino_language_model.xml", config.text_config),
+        ("audio_transformer.xml", config.audio_config),
+    ):
+        model = ov.Core().read_model(output / submodel)
+        assert model.get_sinks()
+        assert "beam_idx" in {name for port in model.inputs for name in port.get_names()}
+        paged_attention_transformation(model)
+        paged_nodes = [node for node in model.get_ops() if node.get_type_name() == "PagedAttentionExtension"]
+        assert len(paged_nodes) == model_config.num_hidden_layers
+        for node in paged_nodes:
+            window = node.input_value(10).get_node()
+            while window.get_type_name() in ("Convert", "Squeeze", "Unsqueeze", "Reshape"):
+                window = window.input_value(0).get_node()
+            assert window.get_type_name() == "Constant"
+            assert int(window.get_data().flatten()[0]) == model_config.sliding_window
+        if CPU_SUPPORTS_PAGED_ATTENTION:
+            ov.Core().compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
+
+
+def _assert_compression(output: Path, weight_format: str):
+    element_types = (ov.Type.i8, ov.Type.u8) if weight_format == "int8" else (ov.Type.i4, ov.Type.u4)
+    for submodel in (
+        "openvino_language_model.xml",
+        "audio_transformer.xml",
+        "audio_adapter.xml",
+    ):
+        model = ov.Core().read_model(output / submodel)
+        assert any(
+            node.get_type_name() == "Constant" and node.get_element_type() in element_types for node in model.get_ops()
+        ), submodel
+
+
+def _compile_fp32_streaming_models(output: Path):
+    core = ov.Core()
+    properties = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}
+    conv = core.compile_model(output / "audio_conv.xml", "CPU", properties)
+    audio = core.compile_model(output / "audio_transformer.xml", "CPU", properties)
+    text = core.compile_model(output / "openvino_language_model.xml", "CPU", properties)
+    return {
+        "conv": conv,
+        "audio": audio,
+        "adapter": core.compile_model(output / "audio_adapter.xml", "CPU", properties),
+        "embeddings": core.compile_model(output / "openvino_text_embeddings_model.xml", "CPU", properties),
+        "text": text,
+        "audio_request": audio.create_infer_request(),
+        "text_request": text.create_infer_request(),
+    }
+
+
+def _run_conv_chunk(models, references, conv_caches, features):
+    with torch.no_grad():
+        expected_conv = references["conv"](features, *conv_caches)
+    actual_conv = (
+        models["conv"]
+        .create_infer_request()
+        .infer(
+            {
+                "input_features": features.numpy(),
+                "conv1_cache": conv_caches[0].numpy(),
+                "conv2_cache": conv_caches[1].numpy(),
+            }
+        )
+    )
+    for index, name in enumerate(("inputs_embeds", "conv1_cache", "conv2_cache")):
+        np.testing.assert_allclose(
+            actual_conv[models["conv"].output(index)], expected_conv[name].numpy(), rtol=1e-4, atol=1e-5
+        )
+    return expected_conv, (expected_conv["conv1_cache"], expected_conv["conv2_cache"])
+
+
+def _run_audio_chunk(models, references, audio_cache, audio_length, expected_conv):
+    audio_input = expected_conv["inputs_embeds"]
+    chunk_length = audio_input.shape[1]
+    audio_mask = torch.ones(expected_conv["inputs_embeds"].shape[0], audio_length + chunk_length, dtype=torch.int64)
+    audio_positions = torch.arange(audio_length, audio_length + chunk_length).repeat(audio_input.shape[0], 1)
+    with torch.no_grad():
+        expected_audio = references["audio"](
+            inputs_embeds=audio_input,
+            attention_mask=audio_mask,
+            position_ids=audio_positions,
+            past_key_values=audio_cache,
+            use_cache=True,
+        )
+    actual_audio = models["audio_request"].infer(
+        {
+            "inputs_embeds": audio_input.numpy(),
+            "attention_mask": audio_mask.numpy(),
+            "position_ids": audio_positions.numpy(),
+            "beam_idx": np.arange(audio_input.shape[0], dtype=np.int32),
+        }
+    )
+    np.testing.assert_allclose(
+        actual_audio["last_hidden_state"], expected_audio["last_hidden_state"].numpy(), rtol=1e-4, atol=1e-5
+    )
+    new_audio_cache = expected_audio.past_key_values
+    return actual_audio, expected_audio, new_audio_cache, chunk_length
+
+
+def _run_text_chunk(models, references, config, text_cache, text_length, actual_audio, expected_audio):
+    with torch.no_grad():
+        expected_adapter = references["adapter"](expected_audio["last_hidden_state"])["audio_embeddings"]
+    actual_adapter = models["adapter"]({"hidden_states": actual_audio["last_hidden_state"]})["audio_embeddings"]
+    np.testing.assert_allclose(actual_adapter, expected_adapter.numpy(), rtol=1e-4, atol=1e-5)
+
+    token_ids = torch.randint(config.text_config.vocab_size, (actual_adapter.shape[0], actual_adapter.shape[1]))
+    with torch.no_grad():
+        expected_embeddings = references["reference"].model.language_model.get_input_embeddings()(token_ids)
+    actual_embeddings = models["embeddings"]({"input": token_ids.numpy()})["inputs_embeds"]
+    np.testing.assert_allclose(actual_embeddings, expected_embeddings.numpy(), rtol=1e-5, atol=1e-6)
+
+    text_input = expected_embeddings + expected_adapter
+    text_chunk_length = text_input.shape[1]
+    text_mask = torch.ones(actual_adapter.shape[0], text_length + text_chunk_length, dtype=torch.int64)
+    text_positions = torch.arange(text_length, text_length + text_chunk_length).repeat(actual_adapter.shape[0], 1)
+    with torch.no_grad():
+        time_condition = references["reference"].model.time_embedding(torch.tensor([6.0]))[None, ...]
+        expected_text = references["text"](
+            inputs_embeds=text_input,
+            attention_mask=text_mask,
+            position_ids=text_positions,
+            past_key_values=text_cache,
+            use_cache=True,
+            t_cond=time_condition,
+        )
+        expected_logits = references["reference"].lm_head(expected_text.last_hidden_state)
+    actual_text = models["text_request"].infer(
+        {
+            "inputs_embeds": text_input.numpy(),
+            "attention_mask": text_mask.numpy(),
+            "position_ids": text_positions.numpy(),
+            "num_delay_tokens": np.array([6.0], dtype=np.float32),
+            "beam_idx": np.arange(actual_adapter.shape[0], dtype=np.int32),
+        }
+    )
+    np.testing.assert_allclose(actual_text["logits"], expected_logits.numpy(), rtol=1e-4, atol=1e-5)
+    new_text_cache = expected_text.past_key_values
+    return new_text_cache, text_chunk_length
+
+
+def _run_fp32_streaming_chunk(models, references, state, config, features):
+    expected_conv, conv_caches = _run_conv_chunk(models, references, state["conv_caches"], features)
+    actual_audio, expected_audio, audio_cache, chunk_length = _run_audio_chunk(
+        models,
+        references,
+        state["audio_cache"],
+        state["audio_length"],
+        expected_conv,
+    )
+    text_cache, text_chunk_length = _run_text_chunk(
+        models,
+        references,
+        config,
+        state["text_cache"],
+        state["text_length"],
+        actual_audio,
+        expected_audio,
+    )
+    return {
+        "conv_caches": conv_caches,
+        "audio_cache": audio_cache,
+        "text_cache": text_cache,
+        "audio_length": state["audio_length"] + chunk_length,
+        "text_length": state["text_length"] + text_chunk_length,
+    }
+
+
+def _paged_caches(batch_size, model_config, num_heads):
+    """A key and a value cache per layer. PagedAttention updates the tensors in place, so a stream has to pass the
+    same ones with every chunk."""
+    shape = (batch_size * PAGED_BLOCKS_PER_SEQUENCE, num_heads, PAGED_BLOCK_SIZE, model_config.head_dim)
+    return {
+        f"{cache}.{layer}": ov.Tensor(np.zeros(shape, dtype=np.float32))
+        for layer in range(model_config.num_hidden_layers)
+        for cache in ("key_cache", "value_cache")
+    }
+
+
+def _paged_layout(batch_size, past_length, sequence_length):
+    # Every sequence owns the same blocks for the whole stream.
+    block_indices_begins = np.arange(batch_size + 1, dtype=np.int32) * PAGED_BLOCKS_PER_SEQUENCE
+    return {
+        "max_context_len": np.array(past_length + sequence_length, dtype=np.int32),
+        "past_lens": np.full(batch_size, past_length, dtype=np.int32),
+        "subsequence_begins": np.arange(batch_size + 1, dtype=np.int32) * sequence_length,
+        "block_indices_begins": block_indices_begins,
+        "block_indices": np.arange(block_indices_begins[-1], dtype=np.int32),
+    }
+
+
+def _infer_paged_text(output: Path, config, reference):
+    core = ov.Core()
+    model = core.read_model(output / "openvino_language_model.xml")
+    paged_attention_transformation(model)
+    compiled = core.compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
+
+    batch_size = 2
+    text_cache = DynamicCache(config=config.text_config)
+    paged_caches = _paged_caches(batch_size, config.text_config, config.text_config.num_key_value_heads)
+    infer_request = compiled.create_infer_request()
+    past_length = 0
+    for sequence_length in PAGED_CHUNK_LENGTHS:
+        inputs_embeds = torch.randn(batch_size, sequence_length, config.text_config.hidden_size)
+        attention_mask = torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64)
+        position_ids = torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1)
+        time_condition = reference.model.time_embedding(torch.tensor([6.0]))[None, ...]
+        with torch.no_grad():
+            expected = reference.model.language_model(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=text_cache,
+                use_cache=True,
+                t_cond=time_condition,
+            )
+        expected_logits = reference.lm_head(expected.last_hidden_state)
+
+        feed = {
+            "inputs_embeds": inputs_embeds.reshape(batch_size * sequence_length, -1).numpy(),
+            "position_ids": torch.cat(
+                [torch.arange(past_length, past_length + sequence_length) for _ in range(batch_size)]
+            ).numpy(),
+            "num_delay_tokens": np.array([6.0], dtype=np.float32),
+            **_paged_layout(batch_size, past_length, sequence_length),
+            **paged_caches,
+        }
+        actual = infer_request.infer(feed)
+        actual_logits = actual["logits"][..., : config.text_config.vocab_size].reshape(
+            batch_size, sequence_length, config.text_config.vocab_size
+        )
+        np.testing.assert_allclose(actual_logits, expected_logits.detach().numpy(), rtol=1e-4, atol=1e-5)
+        text_cache = expected.past_key_values
+        past_length += sequence_length
+    assert past_length > config.text_config.sliding_window
+
+
+def _infer_paged_audio(output: Path, config, reference):
+    core = ov.Core()
+    model = core.read_model(output / "audio_transformer.xml")
+    paged_attention_transformation(model)
+    compiled = core.compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
+
+    batch_size = 2
+    audio_cache = DynamicCache(config=config.audio_config)
+    paged_caches = _paged_caches(batch_size, config.audio_config, config.audio_config.num_attention_heads)
+    infer_request = compiled.create_infer_request()
+    past_length = 0
+    for sequence_length in PAGED_CHUNK_LENGTHS:
+        inputs_embeds = torch.randn(batch_size, sequence_length, config.audio_config.hidden_size)
+        attention_mask = torch.ones(batch_size, past_length + sequence_length, dtype=torch.int64)
+        position_ids = torch.arange(past_length, past_length + sequence_length).repeat(batch_size, 1)
+        with torch.no_grad():
+            expected = reference.model.audio_tower(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=audio_cache,
+                use_cache=True,
+            )
+
+        feed = {
+            "inputs_embeds": inputs_embeds.reshape(batch_size * sequence_length, -1).numpy(),
+            "position_ids": torch.cat(
+                [torch.arange(past_length, past_length + sequence_length) for _ in range(batch_size)]
+            ).numpy(),
+            **_paged_layout(batch_size, past_length, sequence_length),
+            **paged_caches,
+        }
+        actual = infer_request.infer(feed)
+        actual_hidden = actual["last_hidden_state"][...].reshape(
+            batch_size, sequence_length, config.audio_config.hidden_size
+        )
+        np.testing.assert_allclose(actual_hidden, expected.last_hidden_state.detach().numpy(), rtol=1e-4, atol=1e-5)
+        audio_cache = expected.past_key_values
+        past_length += sequence_length
+    assert past_length > config.audio_config.sliding_window
+
+
+def _compare_fp32_streaming(output: Path, checkpoint: Path, config):
+    reference = VoxtralRealtimeForConditionalGeneration.from_pretrained(checkpoint, attn_implementation="sdpa").eval()
+    references = {
+        "reference": reference,
+        "conv": _audio_conv(reference.model.audio_tower).eval(),
+        "audio": reference.model.audio_tower,
+        "adapter": _audio_adapter(
+            reference.model.audio_tower, reference.model.multi_modal_projector, config.downsample_factor
+        ).eval(),
+        "text": reference.model.language_model,
+    }
+    models = _compile_fp32_streaming_models(output)
+    batch_size = 2
+    state = {
+        "conv_caches": (
+            torch.zeros(batch_size, config.audio_config.num_mel_bins, 2),
+            torch.zeros(batch_size, config.audio_config.hidden_size, 1),
+        ),
+        "audio_cache": None,
+        "text_cache": None,
+        "audio_length": 0,
+        "text_length": 0,
+    }
+    for frames in (16, 48, 16, 8, 256, 16):
+        features = torch.randn(batch_size, config.audio_config.num_mel_bins, frames)
+        state = _run_fp32_streaming_chunk(models, references, state, config, features)
+    assert state["audio_length"] > config.audio_config.sliding_window
+    assert state["text_length"] > config.text_config.sliding_window
+    if CPU_SUPPORTS_PAGED_ATTENTION:
+        _infer_paged_text(output, config, reference)
+        _infer_paged_audio(output, config, reference)
