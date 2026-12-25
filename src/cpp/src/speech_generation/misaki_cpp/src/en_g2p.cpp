@@ -1673,9 +1673,11 @@ private:
     }
 
     const bool negative = value < 0;
-    std::uint64_t number = negative ? static_cast<std::uint64_t>(-value) : static_cast<std::uint64_t>(value);
+    // Negate as unsigned, -value overflows for the smallest int64.
+    std::uint64_t number = negative ? 0ULL - static_cast<std::uint64_t>(value) : static_cast<std::uint64_t>(value);
 
     static const std::vector<std::pair<std::uint64_t, std::string>> scales = {
+        {1000000000000000000ULL, "quintillion"}, {1000000000000000ULL, "quadrillion"}, {1000000000000ULL, "trillion"},
         {1000000000ULL, "billion"}, {1000000ULL, "million"}, {1000ULL, "thousand"}};
 
     std::vector<std::string> chunks;
@@ -1794,14 +1796,18 @@ private:
   }
 
   std::optional<std::string> lookup_numeric_word_pronunciation(const std::string &word) const {
+    // The lexicon has "quadrillion" and "quintillion", but not all of their ordinals.
     static const std::unordered_map<std::string, std::string> numeric_us = {
       {"zero", "zˈiəɹO"},
       {"eleven", "ɪlˈɛvən"},
+      {"quadrillionth", "kwɑdɹˈɪljənθ"},
     };
 
     static const std::unordered_map<std::string, std::string> numeric_gb = {
       {"zero", "zˈiəɹO"},
       {"eleven", "ɪlˈɛvən"},
+      {"quadrillionth", "kwɒdɹˈɪljənθ"},
+      {"quintillionth", "kwɪntˈɪljənθ"},
     };
 
     const auto key = ascii_lower(word);
