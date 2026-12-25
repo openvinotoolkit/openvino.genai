@@ -57,6 +57,10 @@ class TextRerankerOptimum(CommonPipeline):
         super().__init__(model, tokenizer, args, model_path, mem_consumption_meter)
         self.genai = False
 
+        if self.batch_size != 1:
+            log.warning("Only batch size 1 available for Text Reranker Pipeline")
+            self.batch_size = 1
+
         self.texts = get_texts_from_file(args)
 
         self.top_n = args.get("rerank_top_n")
@@ -172,7 +176,7 @@ class TextRerankerOptimum(CommonPipeline):
             num_input_tokens,
             iter_num,
             len(tm_list),
-            generation_time + tokenization_time[0],
+            generation_time + (tokenization_time[0] / 1000 if tokenization_time else 0),
             sum(tm_list) * 1000,
             max_rss_mem_consumption,
             rss_mem_increase,
@@ -191,14 +195,14 @@ class TextRerankerOptimum(CommonPipeline):
             batch_size=self.batch_size,
             prompt_idx=prompt_index,
             latency_unit="prompt",
-            text_emb=True,
+            text_rerank={"texts_num": len(self.texts)},
         )
         self.print_generated(iter_num, generation_result, prompt_index)
 
         return iter_data, []
 
     def run(self, input_text: str, iter_num: int, prompt_index: int, proc_id: int, bench_hook: object | None) -> tuple[dict, list]:
-        if self.model.config.model_type == "qwen3":
+        if self.use_case.is_qwen_causallm_arch(self.model.config):
             tokenized_input, tokenization_time = self.tokenize_qwen(input_text)
         else:
             tokenized_input, tokenization_time = self.tokenize(input_text)
