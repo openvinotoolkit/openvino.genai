@@ -96,6 +96,13 @@ public:
     std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
     get_ngram_embeddings_callback();
 
+    // returns true if this embedder produces ngram embeddings (e.g. Qwen4Exp)
+    bool has_ngram_embeddings() const;
+
+    // when enabled (ContinuousBatching), defer prompt ngram embedding lookup to per-chunk forward()
+    // so prefix-cached prompt tokens never touch the ngram table and full-prompt buffers are avoided
+    void set_lazy_ngram_embeddings(bool enabled);
+
     std::vector<ov::genai::EncodedImage> encode_images(const std::vector<ov::Tensor>& images);
 
     std::vector<ov::genai::EncodedVideo> encode_videos(
@@ -252,6 +259,12 @@ private:
         get_ngram_embeddings_callback() {
             return nullptr;
         }
+
+        virtual bool has_ngram_embeddings() const {
+            return false;
+        }
+
+        virtual void set_lazy_ngram_embeddings(bool /*enabled*/) {}
 
         virtual std::vector<ov::genai::EncodedImage> encode_images(const std::vector<ov::Tensor>& images);
 
