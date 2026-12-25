@@ -130,8 +130,9 @@ TEST_F(HostExtensionTest, AddExtensionIsIdempotent) {
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok")));
 }
 
-#ifndef _WIN32
-// Unix only: dlopen() has a search path an env variable can extend without touching the loader's cache.
+#if !defined(_WIN32) && !defined(__APPLE__)
+// Unix only: dlopen() has a search path an env variable can extend without touching the loader's cache. dyld reads
+// DYLD_LIBRARY_PATH once, at process startup, so an Apple process cannot change it from inside a test.
 TEST_F(HostExtensionTest, BareLibraryNameIsResolvedThroughLD_LIBRARY_PATH) {
     // mock_ok is already registered by SetUpTestSuite through its full path: the bare name must be a no-op, not a
     // second registration of the same file.
@@ -167,7 +168,7 @@ TEST_F(HostExtensionTest, BareLibraryNameInCurrentDirectoryIsDeduplicatedWithThe
     EXPECT_EQ(ov::genai::dev::GenericPipeline(dir, "CPU").task_type(), "ext_echo3");
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 // GA-4. Every other bare-name case either finds the mock in the current directory or resolves a library that is already
 // registered. This one runs in its own process (CTest ENVIRONMENT, src/extension_sdk/tests/CMakeLists.txt) whose
 // LD_LIBRARY_PATH names the fixture directory, so the first load of "mock_ok3.so" is a genuine loader search path lookup
@@ -247,7 +248,7 @@ TEST_F(HostExtensionTest, UndefinedSymbolIsRejectedAtLoadTime) {
 #ifdef _WIN32
     // The fixture is Unix only (src/extension_sdk/tests/CMakeLists.txt): on Windows an unresolved import fails the
     // link of the mock itself, so there is no library left to load.
-    GTEST_SKIP() << "mock_undefined_symbol is built only on Unix (--unresolved-symbols=ignore-all)";
+    GTEST_SKIP() << "mock_undefined_symbol is built only on Unix (-undefined dynamic_lookup / --unresolved-symbols)";
 #else
     // RTLD_NOW resolves every symbol in dlopen; RTLD_LAZY would only fail when the function is first called.
     auto msg = error_of([] {
@@ -375,6 +376,16 @@ TEST_F(HostExtensionTest, ExtensionsPropertyLoadsThroughTheRegistryAndIsStripped
         {ov::genai::extensions(std::vector<std::filesystem::path>{mock_path("mock_ok2")})}));
 }
 
+// The `extensions` property is loaded before the task is routed. Both are arguments of one construction, and C++ leaves
+// their evaluation order unspecified: only a statement sequence makes the order independent of the compiler.
+TEST_F(HostExtensionTest, TaskOfAPropertyOnlyExtensionIsResolved) {
+    auto dir = make_model_dir("lazy", "");
+    const ov::AnyMap properties{
+        ov::genai::extensions(std::vector<std::filesystem::path>{mock_path("mock_lazy")})};
+    ov::genai::dev::GenericPipeline pipe("ext_lazy", dir, "CPU", properties);
+    EXPECT_EQ(pipe.task_type(), "ext_lazy");
+}
+
 TEST_F(HostExtensionTest, ExtensionsPropertyWithRejectedLibraryFails) {
     auto dir = make_model_dir("strip_bad", "echo.marker");
     const auto msg = error_of([&] {
@@ -391,6 +402,22 @@ TEST_F(HostExtensionTest, ExporterOnlyLibraryIsAccepted) {
     const auto report = ov::genai::dev::export_model_with_extensions("mock_model_only", "/model", "/out", {}, true);
     EXPECT_TRUE(report.has_value());
 }
+
+// A provider that declares no task is a capability that is absent, not an error: the other capabilities of the extension
+// (here the exporter) are kept.
+TEST_F(HostExtensionTest, ExtensionDeclaringNoTasksKeepsItsOtherCapabilities) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_no_tasks_exporter")));
+    const auto types = ov::genai::dev::declared_model_types();
+    EXPECT_NE(std::find(types.begin(), types.end(), "mock_model_no_tasks"), types.end());
+}
+
+#ifdef _WIN32
+// The dependency sits next to the library, in a directory no search path names: only the library's own directory search
+// (which the OpenVINO loader performs) finds it.
+TEST_F(HostExtensionTest, DependencyNextToTheLibraryIsFound) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(std::filesystem::path(MOCK_DIR_USER)));
+}
+#endif
 
 TEST_F(HostExtensionTest, LibraryWithoutAnyCapabilityIsRejected) {
     const auto msg = error_of([] {

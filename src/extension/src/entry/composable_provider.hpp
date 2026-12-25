@@ -26,6 +26,10 @@ public:
 
     std::vector<std::string> declared_tasks() const override;
 
+    bool empty() const noexcept {
+        return m_tasks.empty();
+    }
+
     std::unique_ptr<extension_sdk::IGenericRunner> create_runner(const std::string& task,
                                                        const std::filesystem::path& models_path,
                                                        const std::string& device,

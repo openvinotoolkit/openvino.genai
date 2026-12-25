@@ -31,7 +31,7 @@ public:
     void* query_capability(extension_sdk::CapabilityId id) noexcept override {
         switch (id) {
         case extension_sdk::CapabilityId::GenericPipelineProvider:
-            return static_cast<extension_sdk::IGenericPipelineProvider*>(&m_provider);
+            return m_provider.empty() ? nullptr : static_cast<extension_sdk::IGenericPipelineProvider*>(&m_provider);
         case extension_sdk::CapabilityId::ModelExporter:
             return m_exporter.empty() ? nullptr : static_cast<extension_sdk::IModelExporter*>(&m_exporter);
         default:
