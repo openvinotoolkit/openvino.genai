@@ -5,6 +5,7 @@
 #include "model_desc.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <variant>
 #include <fstream>
 #include <limits>
@@ -1439,6 +1440,8 @@ std::string rewrite_chat_template_code(const std::string& chat_template,
         std::vector<std::string> literals;
         size_t i = open + 2;
         bool closed = false;
+        // Braces of dict literals in the code, so that "}}" closing a nested dict does not end the tag.
+        size_t brace_depth = 0;
         while (i < chat_template.size()) {
             const char c = chat_template[i];
             if (c == '\'' || c == '"') {
@@ -1452,9 +1455,14 @@ std::string rewrite_chat_template_code(const std::string& chat_template,
                 i = j;
                 continue;
             }
-            if (chat_template.compare(i, 2, closing) == 0) {
+            if (brace_depth == 0 && chat_template.compare(i, 2, closing) == 0) {
                 closed = true;
                 break;
+            }
+            if (c == '{') {
+                ++brace_depth;
+            } else if (c == '}' && brace_depth > 0) {
+                --brace_depth;
             }
             code += c;
             ++i;
@@ -1484,32 +1492,46 @@ std::string rewrite_chat_template_code(const std::string& chat_template,
 }  // namespace
 
 std::string patch_chat_template_sameas_tests(const std::string& chat_template) {
-    // "sameas" with a boolean or none argument is an identity check, which minja "==" and "is none" give exactly.
-    static const std::regex is_not_sameas_bool{R"((\b[\w\.]+)\s+is\s+not\s+sameas\s+(true|false|True|False)\b)"};
-    static const std::regex is_sameas_bool{R"((\b[\w\.]+)\s+is\s+sameas\s+(true|false|True|False)\b)"};
-    static const std::regex is_not_sameas_none{R"((\b[\w\.]+)\s+is\s+not\s+sameas\s+(none|None)\b)"};
-    static const std::regex is_sameas_none{R"((\b[\w\.]+)\s+is\s+sameas\s+(none|None)\b)"};
+    // "sameas" with a boolean argument is an identity check, which minja "==" gives exactly for every value type.
+    // The result is parenthesized, so that a following filter still applies to the test result.
+    // "sameas none" is kept: unlike Jinja "sameas none", minja "is none" is also true for an undefined variable.
+    static const std::regex is_not_sameas{R"((\b[\w\.]+)\s+is\s+not\s+sameas\s+(true|false|True|False)\b)"};
+    static const std::regex is_sameas{R"((\b[\w\.]+)\s+is\s+sameas\s+(true|false|True|False)\b)"};
     return rewrite_chat_template_code(chat_template, [](const std::string& code) {
-        std::string result = std::regex_replace(code, is_not_sameas_bool, "$1 != $2");
-        result = std::regex_replace(result, is_sameas_bool, "$1 == $2");
-        result = std::regex_replace(result, is_not_sameas_none, "$1 is not none");
-        return std::regex_replace(result, is_sameas_none, "$1 is none");
+        return std::regex_replace(std::regex_replace(code, is_not_sameas, "($1 != $2)"), is_sameas, "($1 == $2)");
     });
 }
 
 std::string patch_chat_template_replace_filters(const std::string& chat_template) {
-    // <operand> followed by one or more "| replace(<args>)" filters. <operand> is a dotted name, optionally called,
-    // followed by argument-less filters. It is wrapped in parentheses, because "." binds tighter than "|".
+    // <operand> followed by one or more "| replace(<args>)" filters. <operand> is a dotted name with optional calls and
+    // subscripts, followed by argument-less filters. "." binds tighter than "|", so the operand is wrapped in
+    // parentheses. It is also converted to a string, as the Jinja filter does: minja str.replace() needs a string.
     static const std::regex replace_chain{
-        R"(([\w\.]+(?:\([^()]*\))?(?:\s*\|\s*(?!replace\b)\w+\b(?!\s*\())*)((?:\s*\|\s*replace\s*\([^()]*\))+))"};
+        R"(([\w\.]+(?:\([^()]*\)|\[[^\[\]]*\])*(?:\s*\|\s*(?!replace\b)\w+\b(?!\s*\())*)((?:\s*\|\s*replace\s*\([^()]*\))+))"};
     static const std::regex replace_filter{R"(\s*\|\s*replace\s*\()"};
+    static const std::regex ends_with_string_filter{R"(\|\s*string\s*$)"};
     return rewrite_chat_template_code(chat_template, [](const std::string& code) {
         std::string result;
         auto last = code.cbegin();
         for (std::sregex_iterator it{code.cbegin(), code.cend(), replace_chain}, end; it != end; ++it) {
             const std::smatch& match = *it;
             result.append(last, match[0].first);
-            result += '(' + match[1].str() + ')' + std::regex_replace(match[2].str(), replace_filter, ".replace(");
+            // A match that continues an expression (e.g. "x | f(y) | replace()" matches from "f(y)") covers only the
+            // end of the filter chain. Keep it as is: rewriting only the end would change what the filters apply to.
+            auto before = match[0].first;
+            while (before != code.cbegin() && std::isspace(static_cast<unsigned char>(*(before - 1)))) {
+                --before;
+            }
+            const char previous = before == code.cbegin() ? ' ' : *(before - 1);
+            if (previous == '|' || previous == '.' || previous == ']' || previous == ')') {
+                result.append(match[0].first, match[0].second);
+            } else {
+                std::string operand = match[1].str();
+                if (!std::regex_search(operand, ends_with_string_filter)) {
+                    operand += " | string";
+                }
+                result += '(' + operand + ')' + std::regex_replace(match[2].str(), replace_filter, ".replace(");
+            }
             last = match[0].second;
         }
         result.append(last, code.cend());
