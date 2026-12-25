@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "logger.hpp"
 #include "visual_language/chat_history_state.hpp"
 #include "visual_language/vlm_chat_context.hpp"
 #include "visual_language/vlm_utils.hpp"
@@ -63,6 +64,16 @@ std::optional<AdapterConfig> ContinuousBatchingPipeline::IContinuousBatchingPipe
 
 PipelineMetrics ContinuousBatchingPipeline::IContinuousBatchingPipeline::get_metrics() const {
     return m_pipeline_metrics;
+}
+
+void ContinuousBatchingPipeline::IContinuousBatchingPipeline::recover_embedder_after_failed_turn() noexcept {
+    try {
+        // The embedder runs in non-chat mode and clears its per-image token counts at the end of
+        // get_inputs_embeds(). A throw before that end leaves them set; CANCEL drops them.
+        m_inputs_embedder->update_chat_history("", ov::genai::GenerationStatus::CANCEL);
+    } catch (const std::exception& error) {
+        GENAI_ERR("Failed to roll back the inputs embedder after a failed chat turn: %s", error.what());
+    }
 }
 
 Tokenizer ContinuousBatchingPipeline::IContinuousBatchingPipeline::get_tokenizer() {
@@ -323,6 +334,16 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     std::vector<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs_list;
 
     std::vector<VLMPerfMetrics> vlm_perf_metrics(prompts.size());
+    // A throw inside get_inputs_embeds() leaves the embedder's per-call visual token counts set.
+    struct EmbedderRollback {
+        IContinuousBatchingPipeline& pipe;
+        bool active = true;
+        ~EmbedderRollback() {
+            if (active) {
+                pipe.recover_embedder_after_failed_turn();
+            }
+        }
+    } embedder_rollback{*this};
     bool recalculate_merged_embeddings = images_vector.size() > 0 || videos_vector.size() > 0;
 
     const auto& generation_config = sampling_params[0];
@@ -457,6 +478,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
 
         results.emplace_back(gen_result);
     }
+    embedder_rollback.active = false;
     return results;
 }
 
@@ -589,6 +611,22 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     chat_contexts.reserve(histories.size());
     // Every request carries its full history, so the embedder keeps no tokens from earlier calls.
     m_inputs_embedder->get_cache_state().reset_state();
+
+    // Each process() commits media to its own history, so a failure later in the batch must undo
+    // the items that already succeeded too. rollback() is idempotent.
+    struct ChatContextsRollback {
+        std::vector<VLMChatContext>& chat_contexts;
+        IContinuousBatchingPipeline& pipe;
+        bool active = true;
+        ~ChatContextsRollback() {
+            if (active) {
+                for (auto& chat_context : chat_contexts) {
+                    chat_context.rollback();
+                }
+                pipe.recover_embedder_after_failed_turn();
+            }
+        }
+    } chat_contexts_rollback{chat_contexts, *this};
 
     for (size_t i = 0; i < histories.size(); i++) {
         OPENVINO_ASSERT(sampling_params[i].apply_chat_template,
@@ -728,6 +766,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
             chat_contexts[i].rollback();
         }
     }
+    chat_contexts_rollback.active = false;
 
     return results;
 }
