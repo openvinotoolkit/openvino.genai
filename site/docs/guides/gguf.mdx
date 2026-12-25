@@ -124,10 +124,18 @@ target and the draft once, and they share weights.
 
 `ContinuousBatchingPipeline` accepts the same property. Passing the same GGUF file as `draft_model_path`
 is equivalent; a draft from another file, or a GGUF draft with an OpenVINO IR target, is not supported.
-The GGUF frontend builds drafts for `qwen35` checkpoints with one NextN block that shares the target
-token embeddings, such as Qwen3.8-27B files exported with their NextN layers and the Ternary-Bonsai-2 and
-Ternary-Bonsai-2.5 MTP files. Other architectures with NextN blocks, such as Qwen4 (`qwen4exp`) and
-`qwen35moe`, are not supported yet. A GGUF file without NextN weights raises an error.
+The GGUF frontend builds drafts for checkpoints with one NextN block that shares the target token
+embeddings:
+
+- `qwen35`, such as Qwen3.8-27B files exported with their NextN layers and the Ternary-Bonsai-2 and
+  Ternary-Bonsai-2.5 MTP files;
+- `qwen4exp` (Qwen4), such as Qwen4-35B-A3B. Its hashed n-gram embeddings are looked up on CPU and passed
+  to the language model, as for the stateful pipeline. The chat template stored in Qwen4 GGUF files is
+  not supported yet: format the prompt yourself and set `apply_chat_template=False`, or provide a
+  template with `set_chat_template()`.
+
+Other architectures with NextN blocks, such as `qwen35moe`, are not supported yet. A GGUF file without
+NextN weights raises an error.
 
 GGUF MTP runs on the paged attention backend and supports greedy or multinomial decoding, one returned
 sequence and a fixed positive `num_assistant_tokens`; an unset value means 3. Confidence-based drafting

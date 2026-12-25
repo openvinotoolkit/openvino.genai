@@ -66,11 +66,13 @@ public:
                    const std::string& device,
                    const ov::AnyMap device_config);
 
-    /// Text-only embedder over a token embedding model, used by GGUF MTP targets.
+    /// Text-only embedder over a token embedding model, used by GGUF MTP targets. An optional hashed
+    /// n-gram lookup (Qwen4) runs on CPU and feeds the language model's ngram_embeddings input.
     InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings,
                    const Tokenizer& tokenizer,
                    const std::string& device,
-                   const ov::AnyMap& properties);
+                   const ov::AnyMap& properties,
+                   const std::shared_ptr<ov::Model>& ngram_embeddings = nullptr);
 
     // compute input embedding for prompt and multiple images
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {});
@@ -101,6 +103,9 @@ public:
     // returns ngram embeddings callback, or nullptr if not available
     std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
     get_ngram_embeddings_callback();
+
+    // Language model extra inputs for a pre-tokenized prompt that starts a sequence, or an empty map.
+    std::unordered_map<std::string, ov::Tensor> get_token_prompt_lm_extra_inputs(const ov::Tensor& input_ids);
 
     std::vector<ov::genai::EncodedImage> encode_images(const std::vector<ov::Tensor>& images);
 
@@ -257,6 +262,10 @@ private:
         virtual std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
         get_ngram_embeddings_callback() {
             return nullptr;
+        }
+
+        virtual std::unordered_map<std::string, ov::Tensor> get_token_prompt_lm_extra_inputs(const ov::Tensor&) {
+            return {};
         }
 
         virtual std::vector<ov::genai::EncodedImage> encode_images(const std::vector<ov::Tensor>& images);

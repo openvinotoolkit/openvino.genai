@@ -98,7 +98,11 @@ GGUFMtpParts load_gguf_mtp_parts(const std::filesystem::path& models_path,
     const auto generation_config = utils::from_config_json_or_model(models_path, *models.target);
     auto embedder_config = plugin_config;
     embedder_config.erase("sampler_num_threads");
-    auto embedder = std::make_shared<InputsEmbedder>(models.text_embeddings, mtp_tokenizer, device, embedder_config);
+    auto embedder = std::make_shared<InputsEmbedder>(models.text_embeddings,
+                                                     mtp_tokenizer,
+                                                     device,
+                                                     embedder_config,
+                                                     models.ngram_embeddings);
     return {ModelDesc(models.target, mtp_tokenizer, device, plugin_config, scheduler_config, generation_config),
             ModelDesc(models.draft, mtp_tokenizer, device, plugin_config, {}, generation_config),
             std::move(embedder)};

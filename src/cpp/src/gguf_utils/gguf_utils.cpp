@@ -78,12 +78,14 @@ GGUFMtpModels read_gguf_mtp_models(const std::filesystem::path& model_path,
     auto frontend = load_gguf_frontend(manager, frontend_extensions);
     ov::frontend::gguf::GenAIAdaptOptions adapt_options;
     adapt_options.input = ov::frontend::gguf::pass::AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS_TEXT;
+    adapt_options.split_ngram_embeddings = true;
     const auto models = convert_gguf_with_frontend(*frontend,
                                                    model_path.string(),
                                                    adapt_options,
                                                    ov::frontend::gguf::LoadOptions{true});
     for (const auto& [name, model] : models) {
-        OPENVINO_ASSERT(name == "language" || name == "text_embeddings" || name == "mtp_draft",
+        OPENVINO_ASSERT(name == "language" || name == "text_embeddings" || name == "text_embeddings_ngram" ||
+                            name == "mtp_draft",
                         "GGUF MTP does not support the '",
                         name,
                         "' model that the GGUF frontend returned for ",
@@ -98,7 +100,8 @@ GGUFMtpModels read_gguf_mtp_models(const std::filesystem::path& model_path,
                     model_path.string());
     const auto embeddings = models.find("text_embeddings");
     OPENVINO_ASSERT(embeddings != models.end(), "The GGUF frontend did not return text embeddings for an MTP model.");
-    return {models.at("language"), embeddings->second, draft->second};
+    const auto ngram = models.find("text_embeddings_ngram");
+    return {models.at("language"), embeddings->second, draft->second, ngram == models.end() ? nullptr : ngram->second};
 #else
     OPENVINO_THROW("GGUF support is switched off. Please, recompile with 'cmake -DENABLE_GGUF=ON'");
 #endif

@@ -4,6 +4,8 @@
 #include "openvino/genai/visual_language/perf_metrics.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
+#include <mutex>
+
 #include "visual_language/clip.hpp"
 #include "visual_language/vision_encoder.hpp"
 #include "visual_language/embedding_model.hpp"
@@ -411,11 +413,31 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
 InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings,
                                const Tokenizer& tokenizer,
                                const std::string& device,
-                               const ov::AnyMap& properties) {
+                               const ov::AnyMap& properties,
+                               const std::shared_ptr<ov::Model>& ngram_embeddings) {
     class TextInputsEmbedder : public IInputsEmbedder {
     public:
-        TextInputsEmbedder(const Tokenizer& tokenizer, EmbeddingsModel::Ptr embedding)
-            : IInputsEmbedder(VLMConfig{}, tokenizer, std::move(embedding)) {}
+        TextInputsEmbedder(const Tokenizer& tokenizer,
+                           EmbeddingsModel::Ptr embedding,
+                           const std::shared_ptr<ov::Model>& ngram_embeddings,
+                           const ov::AnyMap& properties)
+            : IInputsEmbedder(VLMConfig{}, tokenizer, std::move(embedding)) {
+            if (!ngram_embeddings)
+                return;
+            const auto& history_shape = ngram_embeddings->input("ngram_history").get_partial_shape();
+            OPENVINO_ASSERT(history_shape.rank().is_static() && history_shape.rank().get_length() == 2 &&
+                                history_shape[1].is_static(),
+                            "The n-gram lookup input ngram_history must have shape [batch, ngram_size - 1], got ",
+                            history_shape);
+            m_ngram_context_length = static_cast<size_t>(history_shape[1].get_length());
+            m_ngram_padding_token = ngram_embeddings->get_rt_info<int64_t>("ngram_padding_token_id");
+            // The exact 64-bit n-gram hash is computed on CPU.
+            m_ngram_request = utils::singleton_core()
+                                  .compile_model(ngram_embeddings,
+                                                 "CPU",
+                                                 utils::get_model_properties(properties, "ngram_embeddings", "CPU"))
+                                  .create_infer_request();
+        }
 
         std::vector<EncodedImage> encode_images(const std::vector<ov::Tensor>& images) override {
             OPENVINO_ASSERT(images.empty(), "This text-only model does not accept images.");
@@ -433,6 +455,8 @@ InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings
             auto embeddings = get_text_embedding(guard.get(), ids, metrics);
             ov::Tensor copy(embeddings.get_element_type(), embeddings.get_shape());
             embeddings.copy_to(copy);
+            if (m_ngram_request)
+                set_prompt_ngram_inputs(ids);
             return copy;
         }
 
@@ -441,6 +465,78 @@ InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings
                                           const std::vector<EncodedImage>& images) const override {
             OPENVINO_ASSERT(images.empty(), "This text-only model does not accept images.");
             return {prompt, {}, {}, {}};
+        }
+
+        const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override {
+            return m_lm_extra_inputs;
+        }
+
+        std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
+        get_ngram_embeddings_callback() override {
+            if (!m_ngram_request)
+                return nullptr;
+            return [this](const ov::Tensor& input_ids, const ov::Tensor& ngram_history) {
+                return run_ngram(input_ids, ngram_history).first;
+            };
+        }
+
+        std::unordered_map<std::string, ov::Tensor> get_token_prompt_lm_extra_inputs(const ov::Tensor& ids) override {
+            if (!m_ngram_request)
+                return {};
+            ov::Tensor history(ov::element::i64, {1, m_ngram_context_length});
+            std::fill_n(history.data<int64_t>(), m_ngram_context_length, m_ngram_padding_token);
+            auto [embeddings, new_history] = run_ngram(ids, history);
+            return {{"ngram_embeddings", std::move(embeddings)}, {"ngram_history", std::move(new_history)}};
+        }
+
+        void start_chat() override {
+            IInputsEmbedder::start_chat();
+            m_lm_extra_inputs.clear();
+        }
+
+        void finish_chat() override {
+            IInputsEmbedder::finish_chat();
+            m_lm_extra_inputs.clear();
+        }
+
+    private:
+        ov::InferRequest m_ngram_request;
+        std::mutex m_ngram_mutex;
+        size_t m_ngram_context_length = 0;
+        int64_t m_ngram_padding_token = 0;
+        std::unordered_map<std::string, ov::Tensor> m_lm_extra_inputs;
+
+        std::pair<ov::Tensor, ov::Tensor> run_ngram(const ov::Tensor& input_ids, const ov::Tensor& ngram_history) {
+            std::lock_guard<std::mutex> lock(m_ngram_mutex);
+            m_ngram_request.set_tensor("input_ids", input_ids);
+            m_ngram_request.set_tensor("ngram_history", ngram_history);
+            m_ngram_request.infer();
+            // Copies: the request reuses its output buffers on the next call.
+            const auto copy = [](const ov::Tensor& source) {
+                ov::Tensor target(source.get_element_type(), source.get_shape());
+                source.copy_to(target);
+                return target;
+            };
+            return {copy(m_ngram_request.get_tensor("ngram_embeddings")),
+                    copy(m_ngram_request.get_tensor("new_ngram_history"))};
+        }
+
+        // The history holds the tokens before the prompt: padding for a new sequence, the cached tail
+        // of the conversation when the KV cache is reused.
+        void set_prompt_ngram_inputs(const ov::Tensor& ids) {
+            ov::Tensor history(ov::element::i64, {1, m_ngram_context_length});
+            std::fill_n(history.data<int64_t>(), m_ngram_context_length, m_ngram_padding_token);
+            if (m_is_chat_conversation && !m_cache_state.needs_reset()) {
+                const auto& cached = m_cache_state.get_state();
+                OPENVINO_ASSERT(cached.size() >= ids.get_size(), "The token cache is shorter than the current prompt.");
+                const size_t prefix = cached.size() - ids.get_size();
+                const size_t n = std::min(prefix, m_ngram_context_length);
+                std::copy_n(cached.begin() + prefix - n, n, history.data<int64_t>() + m_ngram_context_length - n);
+            }
+            auto [embeddings, new_history] = run_ngram(ids, history);
+            m_lm_extra_inputs["ngram_embeddings"] = std::move(embeddings);
+            // Seeds the history of generated tokens; not a language model input.
+            m_lm_extra_inputs["ngram_history"] = std::move(new_history);
         }
     };
     class TextEmbeddingsSource : public VLMModelSource {
@@ -473,7 +569,9 @@ InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings
     };
     m_impl = std::make_shared<TextInputsEmbedder>(
         tokenizer,
-        EmbeddingsModel::create(TextEmbeddingsSource(text_embeddings), 1.0f, device, properties));
+        EmbeddingsModel::create(TextEmbeddingsSource(text_embeddings), 1.0f, device, properties),
+        ngram_embeddings,
+        properties);
 }
 
 ov::Tensor InputsEmbedder::get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings, const std::vector<size_t>& image_sequence) {
@@ -513,6 +611,10 @@ std::function<ov::Tensor(const ov::Tensor& new_input_ids)> InputsEmbedder::get_p
 std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
 InputsEmbedder::get_ngram_embeddings_callback() {
     return m_impl->get_ngram_embeddings_callback();
+}
+
+std::unordered_map<std::string, ov::Tensor> InputsEmbedder::get_token_prompt_lm_extra_inputs(const ov::Tensor& input_ids) {
+    return m_impl->get_token_prompt_lm_extra_inputs(input_ids);
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedder::encode_images(const std::vector<ov::Tensor>& images) {

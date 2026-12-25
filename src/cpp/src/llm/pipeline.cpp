@@ -107,10 +107,10 @@ bool should_use_stateful_pipeline(bool is_npu_requested,
     }
     // Only the stateful pipeline feeds the split GGUF n-gram lookup.
     if (ov::genai::gguf_utils::has_gguf_ngram_embeddings_model(main_model)) {
-        // The MTP draft reads no n-gram rows, but this model's recurrent states need the continuous
-        // batching pipeline for speculative decoding, which does not feed a split GGUF lookup yet.
+        // The file's own MTP draft is routed to continuous batching before this check.
         OPENVINO_ASSERT(!has_draft_model,
-                        "Speculative decoding is not supported yet for GGUF models with n-gram embeddings");
+                        "GGUF models with n-gram embeddings support speculative decoding only with their own MTP "
+                        "draft (speculative_type=\"mtp\")");
         OPENVINO_ASSERT(!ov::genai::utils::explicitly_requires_paged_attention(user_properties),
                         "GGUF models with n-gram embeddings support only the SDPA attention backend. "
                         "Remove ATTENTION_BACKEND=PA and the scheduler config.");

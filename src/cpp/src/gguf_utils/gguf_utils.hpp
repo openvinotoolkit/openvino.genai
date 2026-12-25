@@ -40,6 +40,8 @@ struct GGUFMtpModels {
     std::shared_ptr<ov::Model> target;
     std::shared_ptr<ov::Model> text_embeddings;
     std::shared_ptr<ov::Model> draft;
+    /// Hashed n-gram lookup (Qwen4) split from the target, or null.
+    std::shared_ptr<ov::Model> ngram_embeddings;
 };
 /// Converts the target, its token embeddings and its MTP draft once, with shared weight buffers.
 GGUFMtpModels read_gguf_mtp_models(const std::filesystem::path& model_path,

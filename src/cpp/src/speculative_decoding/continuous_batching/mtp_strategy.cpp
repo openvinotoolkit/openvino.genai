@@ -199,6 +199,11 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
         OPENVINO_ASSERT(!m_main_pipeline->has_mrope_position_ids() && !m_draft_pipeline->has_mrope_position_ids(),
                         "MTP token-ID inputs are not supported for models with M-RoPE positions; use text prompts.");
         // Pre-tokenized input; both MTP models consume embeddings.
+        if (!lm_extra_inputs.has_value()) {
+            auto token_extra_inputs = m_inputs_embedder->get_token_prompt_lm_extra_inputs(input_ids);
+            if (!token_extra_inputs.empty())
+                lm_extra_inputs = std::move(token_extra_inputs);
+        }
         return add_request(request_id,
                            embed_prompt_ids(input_ids),
                            sampling_params,
