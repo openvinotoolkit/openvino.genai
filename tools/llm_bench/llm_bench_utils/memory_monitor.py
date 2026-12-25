@@ -1584,9 +1584,9 @@ class MemoryMarkerMonitor(list):
         set flush_all). The buffer is time-ordered, so the finalized samples are
         a contiguous prefix. Each entry is ``(ts, *raw_vals)``."""
         cutoff = math.inf if self.flush_all else self.watermark_ts
-        finalized = []
-        while self and self[0][0] < cutoff:
-            finalized.append(self.pop(0))
+        count = bisect.bisect_left(self, cutoff, key=lambda sample: sample[0])
+        finalized = self[:count]
+        del self[:count]
         return finalized
 
     def write_chunk(self):
