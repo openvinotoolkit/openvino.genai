@@ -942,11 +942,49 @@ Logits Sampler::_get_logit_vector(ov::Tensor logits, size_t batch_idx, size_t to
     return Logits{logits_data, vocab_size};
 }
 
+namespace {
+// Index of the first maximum of x[0..n), skipping NaN; 0 when no element is greater than -inf.
+// Same result as the scalar top-1 scan below, in two passes the compiler vectorizes: a max reduction without
+// index tracking (independent lanes), then a search for the first element equal to it.
+size_t first_argmax(const float* x, size_t n) {
+    constexpr size_t lanes = 16;
+    float acc[lanes];
+    for (size_t l = 0; l < lanes; ++l) {
+        acc[l] = -std::numeric_limits<float>::infinity();
+    }
+    size_t i = 0;
+    for (; i + lanes <= n; i += lanes) {
+        for (size_t l = 0; l < lanes; ++l) {
+            acc[l] = x[i + l] > acc[l] ? x[i + l] : acc[l];
+        }
+    }
+    float mx = -std::numeric_limits<float>::infinity();
+    for (size_t l = 0; l < lanes; ++l) {
+        mx = acc[l] > mx ? acc[l] : mx;
+    }
+    for (; i < n; ++i) {
+        mx = x[i] > mx ? x[i] : mx;
+    }
+    if (!(mx > -std::numeric_limits<float>::infinity())) {
+        return 0;
+    }
+    for (size_t j = 0; j < n; ++j) {
+        if (x[j] == mx) {
+            return j;
+        }
+    }
+    return 0;
+}
+}  // namespace
+
 Token Sampler::_greedy_sample(const Logits& logits, size_t top_logprobs) const {
     // For greedy sampling we do not expect sorting or shrinking considered tokens.
     // When logprobs > 0, m_vector is initialized (penalties wrote there, m_data is pristine);
     // scan m_vector so penalty effects influence token selection.
     // Otherwise operate directly on m_data.
+    if (top_logprobs == 0 && !logits.is_vector_initialized()) {
+        return Token(0.0f, static_cast<int64_t>(first_argmax(logits.m_data, logits.m_size)));
+    }
     size_t m = std::max(size_t(1), top_logprobs); // ensure m is at least 1
     std::vector<float> top_values(m, -std::numeric_limits<float>::infinity());
     std::vector<size_t> top_indexes(m, 0);
@@ -1930,6 +1968,14 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
     // the requests whose blocks a row source gives the rows of, with the first logits row of each
     std::vector<SequenceGroup::Ptr> block_sequence_groups;
     std::vector<size_t> block_first_rows;
+    // A single request is sampled on the calling thread: handing it to the thread pool only adds a wake-up and a wait
+    size_t num_sampled_groups = 0;
+    for (const auto& sequence_group : sequence_groups) {
+        if (sequence_group->is_scheduled() && sequence_group->requires_sampling()) {
+            ++num_sampled_groups;
+        }
+    }
+    const bool sample_inline = num_sampled_groups == 1;
 
     for (size_t sequence_group_id = 0, currently_processed_tokens = 0; sequence_group_id < sequence_groups.size(); ++sequence_group_id) {
         SequenceGroup::Ptr sequence_group = sequence_groups[sequence_group_id];
@@ -1976,13 +2022,23 @@ SamplerOutput Sampler::sample(const std::vector<SequenceGroup::Ptr> & sequence_g
                 request_id,
                 std::future<SequenceGroupSamplingInfo>{});
             OPENVINO_ASSERT(inserted, "A sampler task is already submitted for request ", request_id);
-            future_it->second = m_thread_pool.submit(&Sampler::sample_from_sequence_group,
-                                                     this,
-                                                     sequence_group,
-                                                     sequence_group_logits,
-                                                     std::ref(ctx),
-                                                     is_validation_mode_enabled,
-                                                     notify_handles);
+            if (sample_inline) {
+                std::promise<SequenceGroupSamplingInfo> sampled;
+                sampled.set_value(sample_from_sequence_group(sequence_group,
+                                                             sequence_group_logits,
+                                                             ctx,
+                                                             is_validation_mode_enabled,
+                                                             notify_handles));
+                future_it->second = sampled.get_future();
+            } else {
+                future_it->second = m_thread_pool.submit(&Sampler::sample_from_sequence_group,
+                                                         this,
+                                                         sequence_group,
+                                                         sequence_group_logits,
+                                                         std::ref(ctx),
+                                                         is_validation_mode_enabled,
+                                                         notify_handles);
+            }
         } else {
             // we are in prompt processing phase when prompt is split into chunks and processed step by step
         }

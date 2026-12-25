@@ -438,6 +438,9 @@ class ModelRunner {
     ov::Tensor m_cached_visual_pos_masks;
     ov::Tensor m_cached_per_layer_inputs;
     ov::Tensor m_cached_ngram_embeddings;
+    // Names the request has no tensor for, so _get_or_resize_tensor() does not look them up (and throw) on every step
+    std::set<std::string> m_missing_tensor_names;
+
 public:
     /**
      * Constructs the ModelRunner.
@@ -713,7 +716,8 @@ public:
             if (m_mtp_draft_positions) {
                 position_ids_shape = {total_num_tokens};
             } else {
-                auto position_ids_elem = sequence_groups[0]->get_running_sequences()[0]->get_position_ids_list();
+                // by reference: the list holds one tensor per token of the sequence
+                const auto& position_ids_elem = sequence_groups[0]->get_running_sequences()[0]->get_position_ids_list();
                 position_ids_shape = position_ids_elem[0].get_shape();
                 if (position_ids_shape.size() == 3) {
                     position_ids_shape[2] = total_num_tokens;
@@ -1574,12 +1578,16 @@ private:
                                    const ov::Shape& required_shape,
                                    ov::element::Type element_type) {
        if (!cached_tensor) {
+            if (m_missing_tensor_names.count(tensor_name) != 0) {
+                return ov::Tensor(element_type, required_shape);
+            }
             // If cached tensor is not initialized, try to get the tensor from the m_request.
             try {
                 cached_tensor = m_request.get_tensor(tensor_name);
             } catch (const ov::Exception&) {
                 // Fall back to default construction methods when exception occurs.
                 // For example, score_aggregation_window may not be used by a model but a Tensor is required for following operation.
+                m_missing_tensor_names.insert(tensor_name);
                 return ov::Tensor(element_type, required_shape);
             }
        }
