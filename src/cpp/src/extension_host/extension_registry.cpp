@@ -62,7 +62,9 @@ void* open_library(const std::filesystem::path& path) {
         SetDllDirectoryW(path.parent_path().c_str());
         handle = LoadLibraryW(path.wstring().c_str());
         const DWORD error = GetLastError();
-        SetDllDirectoryW(previous.c_str());
+        // nullptr, not L"": an empty string would *add* the current directory to the search order instead of restoring
+        // the previous state, which no directory at all spells as nullptr.
+        SetDllDirectoryW(previous.empty() ? nullptr : previous.c_str());
         SetLastError(error);
     } else {
         handle = LoadLibraryW(path.wstring().c_str());  // bare name: system search

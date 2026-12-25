@@ -415,7 +415,8 @@ TEST_F(HostExtensionTest, ExtensionDeclaringNoTasksKeepsItsOtherCapabilities) {
     EXPECT_NE(std::find(types.begin(), types.end(), "mock_model_no_tasks"), types.end());
 }
 
-#ifdef _WIN32
+// MOCK_DIR_USER exists only where the mock does; _WIN32 alone is not enough (the fixture needs the OpenVINO developer API).
+#ifdef MOCK_DIR_USER
 // The dependency sits next to the library, in a directory no search path names: only the library's own directory search
 // (which the OpenVINO loader performs) finds it.
 TEST_F(HostExtensionTest, DependencyNextToTheLibraryIsFound) {
