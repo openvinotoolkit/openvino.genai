@@ -454,7 +454,7 @@ def get_texts_from_file(args: dict) -> list:
             if not os.path.exists(input_texts_file):
                 raise RuntimeError(f"== The texts file:{input_texts_file} does not exist ==")
             log.info(f"Read texts from {input_texts_file}")
-            with open(input_texts_file, "r", encoding="utf-8") as f:
+            with open(input_texts_file, "r", encoding="utf-8-sig") as f:
                 for line in f:
                     data = json.loads(line)
                     texts_list.append(data["text"])

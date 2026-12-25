@@ -119,8 +119,8 @@ def get_param_from_file(args, input_key):
         for input_prompt in input_prompt_list:
             if input_prompt.endswith('.jsonl'):
                 if os.path.exists(input_prompt):
-                    log.info(f'Read prompts from {input_prompt}')
-                    with open(input_prompt, 'r', encoding='utf-8') as f:
+                    log.info(f"Read prompts from {input_prompt}")
+                    with open(input_prompt, "r", encoding="utf-8-sig") as f:
                         for line in f:
                             data = json.loads(line)
                             data_list.append(data)
@@ -428,7 +428,7 @@ def analyze_args(args):
 
 def get_config(config):
     if Path(config).is_file():
-        with open(config, 'r') as f:
+        with open(config, "r", encoding="utf-8-sig") as f:
             try:
                 ov_config = json.load(f)
             except Exception:
