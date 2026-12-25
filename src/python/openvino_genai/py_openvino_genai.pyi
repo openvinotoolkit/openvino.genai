@@ -314,6 +314,10 @@ class ASRPerfMetrics(PerfMetrics):
         :param asr_raw_metrics: ASR specific raw metrics
         :type ASRRawPerfMetrics:
     """
+    def __add__(self, metrics: ASRPerfMetrics) -> ASRPerfMetrics:
+        ...
+    def __iadd__(self, right: ASRPerfMetrics) -> ASRPerfMetrics:
+        ...
     def __init__(self) -> None:
         ...
     def get_decode_inference_duration(self) -> MeanStdPair:
@@ -7184,6 +7188,10 @@ class VLMPerfMetrics(PerfMetrics):
         :param vlm_raw_metrics: VLM specific raw metrics
         :type VLMRawPerfMetrics:
     """
+    def __add__(self, metrics: VLMPerfMetrics) -> VLMPerfMetrics:
+        ...
+    def __iadd__(self, right: VLMPerfMetrics) -> VLMPerfMetrics:
+        ...
     def __init__(self) -> None:
         ...
     def get_audio_encoding_duration(self) -> MeanStdPair:
@@ -8164,6 +8172,10 @@ class WhisperPerfMetrics(PerfMetrics):
         :param whisper_raw_metrics: Whisper specific raw metrics
         :type WhisperRawPerfMetrics:
     """
+    def __add__(self, metrics: WhisperPerfMetrics) -> WhisperPerfMetrics:
+        ...
+    def __iadd__(self, right: WhisperPerfMetrics) -> WhisperPerfMetrics:
+        ...
     def __init__(self) -> None:
         ...
     def get_decode_inference_duration(self) -> MeanStdPair:

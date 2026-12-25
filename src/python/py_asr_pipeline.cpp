@@ -398,6 +398,8 @@ void init_asr_pipeline(py::module_& m) {
              &ASRPerfMetrics::get_word_level_timestamps_processing_duration)
         .def("get_encode_inference_duration", &ASRPerfMetrics::get_encode_inference_duration)
         .def("get_decode_inference_duration", &ASRPerfMetrics::get_decode_inference_duration)
+        .def("__add__", &ASRPerfMetrics::operator+, py::arg("metrics"))
+        .def("__iadd__", &ASRPerfMetrics::operator+=, py::arg("right"))
         .def_readonly("asr_raw_metrics", &ASRPerfMetrics::asr_raw_metrics);
 
     py::class_<ASRDecodedResultChunk>(m, "ASRDecodedResultChunk", asr_decoded_result_chunk_docstring)
