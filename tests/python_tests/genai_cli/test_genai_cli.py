@@ -103,6 +103,7 @@ def test_native_export_reexecutes_with_pinned_transformers(tmp_path, monkeypatch
         # Formats without a zero point have no symmetric variant.
         (["--trust-remote-code", "--weight-format", "nf4", "--sym"], "--sym"),
         (["--trust-remote-code", "--weight-format", "mxfp4", "--sym"], "--sym"),
+        (["--trust-remote-code", "--weight-format", "mxfp8", "--sym"], "--sym"),
         (["--trust-remote-code", "--weight-format", "cb4", "--sym"], "--sym"),
     ],
 )
@@ -319,6 +320,7 @@ def test_customized_int4_keeps_the_nncf_group_size_fallback_default(monkeypatch)
     [
         (["--weight-format", "int8"], "INT8_ASYM"),
         (["--weight-format", "int8", "--sym"], "INT8_SYM"),
+        (["--weight-format", "mxfp8"], "MXFP8_E4M3"),
         (["--weight-format", "int4"], "INT4_ASYM"),
         (["--weight-format", "int4", "--sym"], "INT4_SYM"),
         (["--weight-format", "mxfp4"], "MXFP4"),

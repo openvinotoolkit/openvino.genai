@@ -111,7 +111,7 @@ and works in two modes:
   `~/.cache/openvino_genai/genai-cli`, and `torch`, `openvino` and `nncf` are taken from the active environment.
   Set `GENAI_CLI_OPTIMUM_INTEL_SPEC` to export with another `optimum-intel` version, for example
   `optimum-intel @ git+https://github.com/huggingface/optimum-intel.git`.
-- **Native exporters** support FP32, FP16 and data-free weight compression (`int8`, `int4`, `mxfp4`, `nf4`, `cb4`,
+- **Native exporters** support FP32, FP16 and data-free weight compression (`int8`, `mxfp8`, `int4`, `mxfp4`, `nf4`, `cb4`,
   with `--ratio`, `--group-size`, `--sym`, `--awq` and the other data-free options). Data-aware compression
   (`--dataset`), full quantization (`--quant-mode`), `--disable-stateful` and `--model-kwargs` are rejected for them.
 
