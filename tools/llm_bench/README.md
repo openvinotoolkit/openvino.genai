@@ -27,7 +27,7 @@ pip install -r requirements.txt
 Login to Hugging Face if you want to use non-public models:
 
 ```bash
-huggingface-cli login
+hf auth login
 ```
 
 ### 2. Convert Model to OpenVINO IR Format
@@ -119,7 +119,7 @@ To benchmark the original PyTorch model, first download the model locally and th
 
 ```bash
 # Download PyTorch Model
-huggingface-cli download meta-llama/Llama-2-7b-chat-hf --local-dir models/llama-2-7b-chat/pytorch
+hf download meta-llama/Llama-2-7b-chat-hf --local-dir models/llama-2-7b-chat/pytorch
 # Benchmark with PyTorch Framework
 python benchmark.py -m models/llama-2-7b-chat/pytorch -n 2 -f pt --model-type text
 ```
@@ -141,7 +141,7 @@ The `--torch_compile_backend` option enables you to use `torch.compile()` to acc
 Before benchmarking, you need to download the original PyTorch model. Use the following command to download the model locally:
 
 ```bash
-huggingface-cli download meta-llama/Llama-2-7b-chat-hf --local-dir models/llama-2-7b-chat/pytorch
+hf download meta-llama/Llama-2-7b-chat-hf --local-dir models/llama-2-7b-chat/pytorch
 ```
 
 To run the benchmarking script with `torch.compile()`, use the `--torch_compile_backend` option to specify the backend. You can choose between `pytorch` or `openvino` (default). Example:
