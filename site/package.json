@@ -37,9 +37,9 @@
     "@eslint/js": "9.39.2",
     "eslint": "9.39.2",
     "eslint-plugin-react": "7.37.5",
-    "globals": "17.15.0",
-    "typescript": "6.0.3",
-    "typescript-eslint": "8.75.0"
+    "globals": "17.15.1",
+    "typescript": "7.1.2",
+    "typescript-eslint": "8.77.0"
   },
   "overrides": {
     "css-what": "^8.1.0",
