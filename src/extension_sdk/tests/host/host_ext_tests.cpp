@@ -91,7 +91,8 @@ std::filesystem::path make_model_dir(const std::string& name, const std::string&
     static const std::map<std::string, std::string> tasks = {{"echo.marker", "ext_echo"},
                                                               {"echo2.marker", "ext_echo2"},
                                                               {"echo3.marker", "ext_echo3"},
-                                                              {"dual.marker", "ext_dual"}};
+                                                              {"dual.marker", "ext_dual"},
+                                                              {"any.marker", "ext_echo"}};
     auto dir = root / name;
     std::filesystem::create_directories(dir);
     if (!marker.empty()) {
@@ -534,6 +535,47 @@ TEST_F(HostExtensionTest, NonCanonicalOutputIsRejected) {
         pipe.generate(ov::AnyMap{{"callback_output", true}});
     });
     EXPECT_NE(msg2.find("outputs.cb"), std::string::npos) << msg2;
+}
+
+// v5.7 5.1: an output owns its memory. The echo runner returns its inputs as is, so an output that is not detached
+// still points into the caller's buffer.
+TEST_F(HostExtensionTest, PassthroughOutputsDoNotBorrowInputMemory) {
+    auto dir = make_model_dir("passthrough", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f, 3.f, 4.f};
+    const ov::Tensor input(ov::element::f32, ov::Shape{4}, buffer.data());
+    // The echo runner returns each input value as is, a nested map included. (`out.at("m")` prints a nested map in its
+    // string form and cannot be read back as a map, so the nested case goes through a map the extension was given.)
+    auto out = pipe.generate(ov::AnyMap{{"x", input}, {"v", std::vector<ov::Tensor>{input}}});
+    const auto x = out.at("x").as<ov::Tensor>();
+    const auto v = out.at("v").as<std::vector<ov::Tensor>>().at(0);
+    buffer.assign(4, -1.f);
+    EXPECT_NE(x.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(x.data<float>()[0], 1.f);
+    EXPECT_NE(v.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(v.data<float>()[3], 4.f);
+}
+
+// A chunk is handed to the caller's callback, which may keep it: it must not borrow the input either.
+// A chunk is handed to the caller's callback, which may keep it: it must not borrow the input either.
+TEST_F(HostExtensionTest, StreamedChunksDoNotBorrowInputMemory) {
+    auto dir = make_model_dir("chunk_passthrough", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f};
+    ov::Tensor seen;
+    // The mock streams its chunk owning its memory (as the streaming contract requires); the only buffer left to borrow
+    // is the input's. A tensor of the chunk is taken by value: a reference would be a view of the chunk object, not of
+    // its (copied) buffer.
+    ov::genai::dev::GenericStreamerCallback cb = [&](const ov::AnyMap& chunk) {
+        seen = chunk.at("t").as<ov::Tensor>();
+        return ov::genai::StreamingStatus::RUNNING;
+    };
+    const ov::Tensor input(ov::element::f32, ov::Shape{2}, buffer.data());
+    pipe.generate(ov::AnyMap{{"chunk", ov::AnyMap{{"t", input}}}, {"video_streamer", cb}});
+    ASSERT_TRUE(seen);
+    buffer.assign(2, -1.f);
+    EXPECT_NE(seen.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(seen.data<float>()[1], 2.f);
 }
 
 TEST_F(HostExtensionTest, ExtensionExceptionIsTranslated) {

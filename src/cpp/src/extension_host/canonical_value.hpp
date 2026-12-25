@@ -6,6 +6,8 @@
 
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "openvino/core/any.hpp"
 
@@ -26,6 +28,18 @@ ov::AnyMap canonicalize_inputs(const ov::AnyMap& value, const std::string& path)
  * rejected.
  */
 ov::AnyMap rewrap_outputs(const ov::AnyMap& value, const std::string& path);
+
+/** Host memory ranges of every tensor of a canonical map, recursively. */
+using ByteRanges = std::vector<std::pair<const uint8_t*, const uint8_t*>>;
+
+ByteRanges tensor_ranges(const ov::AnyMap& map);
+
+/**
+ * Replaces every tensor of `map` (recursively) that overlaps a range of `borrowed` by an owning copy. A tensor the
+ * caller still owns -- an input handed back by the extension, a chunk the callback may keep -- must not be released with
+ * the caller's buffer.
+ */
+void detach_borrowed(ov::AnyMap& map, const ByteRanges& borrowed);
 
 }  // namespace detail
 }  // namespace genai

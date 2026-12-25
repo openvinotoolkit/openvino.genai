@@ -152,7 +152,7 @@ public:
         }
         const auto chunk_it = in.find("chunk");
         if (chunk_it != in.end()) {
-            stream_chunk(in, chunk_it->second.as<ov::AnyMap>(), out);
+            stream_chunk_owning_memory(in, chunk_it->second.as<ov::AnyMap>(), out);
         }
         return out;
     }
@@ -188,6 +188,12 @@ private:
         return it->second;
     }
 
+    // A canonicalized map: the map itself, or the text it prints as (ov::Any reports a readable conversion).
+    static bool is_map_value(const ov::Any& v) {
+        return (v.type_info() == typeid(ov::AnyMap) && !v.is<std::string>()) ||
+               (v.is<std::string>() && v.as<std::string>().rfind("{\n", 0) == 0);
+    }
+
     static std::string type_name(const ov::Any& v) {
         if (v.is<int64_t>()) return "int64";
         if (v.is<uint64_t>()) return "uint64";
@@ -199,7 +205,8 @@ private:
         if (v.is<std::vector<uint64_t>>()) return "vec_uint64";
         if (v.is<std::vector<double>>()) return "vec_double";
         if (v.is<std::vector<std::string>>()) return "vec_string";
-        if (v.is<ov::AnyMap>()) return "map";
+        // A map cannot be recognized with is<ov::AnyMap>(): that also accepts the text a map prints as.
+        if (is_map_value(v)) return "map";
         if (v.is<std::vector<ov::AnyMap>>()) return "vec_map";
         if (v.is<Callback>()) return "callback";
         return "other";
@@ -246,6 +253,38 @@ private:
             return;  // stream() already sent the chunks, this one is its last one
         }
         it->second.as<Callback>()(chunk);
+    }
+
+    // The chunk keeps the input's layout, but owns its memory: the host copies a chunk tensor that borrows an input
+    // before the callback sees it, so the chunk object itself would otherwise share that buffer.
+    static void stream_chunk_owning_memory(const ov::AnyMap& in, const ov::AnyMap& chunk, ov::AnyMap& /*out*/) {
+        auto it = in.find("video_streamer");
+        if (it == in.end() || !it->second.is<Callback>()) {
+            return;
+        }
+        if (in.count("stream")) {
+            return;
+        }
+        ov::AnyMap payload;
+        for (const auto& [key, value] : chunk) {
+            if (value.is<ov::Tensor>()) {
+                const auto& tensor = value.as<ov::Tensor>();
+                ov::Tensor copy(tensor.get_element_type(), tensor.get_shape());
+                tensor.copy_to(copy);
+                payload.emplace(key, copy);
+            } else if (value.is<std::vector<ov::Tensor>>()) {
+                std::vector<ov::Tensor> copies;
+                for (const auto& tensor : value.as<std::vector<ov::Tensor>>()) {
+                    ov::Tensor copy(tensor.get_element_type(), tensor.get_shape());
+                    tensor.copy_to(copy);
+                    copies.push_back(copy);
+                }
+                payload.emplace(key, std::move(copies));
+            } else {
+                payload.emplace(key, value);
+            }
+        }
+        it->second.as<Callback>()(payload);
     }
 
     std::string m_device;

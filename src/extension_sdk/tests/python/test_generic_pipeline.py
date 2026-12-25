@@ -10,6 +10,7 @@ Environment:
 
 import gc
 import os
+import pathlib
 import sys
 import tempfile
 import threading
@@ -27,7 +28,8 @@ MOCK_EXT_DIR = os.environ["MOCK_EXT_DIR"]
 
 
 def mock_path(name):
-    return os.path.join(MOCK_EXT_DIR, name + ".so")
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    return os.path.join(MOCK_EXT_DIR, name + suffix)
 
 
 def model_dir(name, task="ext_echo"):
@@ -159,6 +161,26 @@ class GenericPipelineTest(unittest.TestCase):
         np.testing.assert_array_equal(arr, np.arange(16, dtype=np.float32))
         self.assertFalse(arr.flags.owndata)
 
+    def test_passthrough_output_does_not_borrow_input(self):
+        """The input tensor is a view of the numpy buffer (or of the contiguous copy that dies with the call), so an
+        output the extension returns as is must be detached from it before the call returns."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("passthrough"), "CPU")
+        arr = np.arange(8, dtype=np.float32)
+        out = pipe.generate(x=arr)
+        self.assertFalse(np.shares_memory(out["x"], arr))
+        out = pipe.generate(x=arr[::2])  # strided: the contiguous copy dies with the call
+        gc.collect()
+        np.testing.assert_array_equal(out["x"], [0, 2, 4, 6])
+
+    def test_extensions_property(self):
+        """`extensions` keeps the conversion every other pipeline uses for that property: a list of paths or pathlib
+        paths, not a canonical value."""
+        for value in (mock_path("mock_ok"), pathlib.Path(mock_path("mock_ok"))):
+            pipe = ov_genai.dev.GenericPipeline(model_dir("extprop"), "CPU", extensions=[value])
+            self.assertEqual(pipe.generate()["prop_keys"], [])
+        with self.assertRaisesRegex(TypeError, "extensions must be a list"):
+            ov_genai.dev.GenericPipeline(model_dir("extprop"), "CPU", extensions="x.so")
+
     def test_empty_tensor_dropped(self):
         pipe = ov_genai.dev.GenericPipeline(model_dir("empty"), "CPU")
         self.assertNotIn("empty", pipe.generate(empty_tensor=True))
@@ -177,6 +199,12 @@ class GenericPipelineTest(unittest.TestCase):
             pipe.generate(z=np.complex64(1 + 2j))
         with self.assertRaisesRegex(TypeError, "unsupported numpy scalar dtype"):
             pipe.generate(z=np.datetime64("2026-01-01"))
+        # An empty list has no element type: guessing one (int64, never produced by this conversion for a C++ caller)
+        # would hand the extension a value the caller never wrote.
+        with self.assertRaisesRegex(TypeError, "inputs.x: an empty list has no element type"):
+            pipe.generate(x=[])
+        with self.assertRaisesRegex(TypeError, "inputs.m.v: an empty list"):
+            pipe.generate(m={"v": ()})
 
     def test_extension_exception_translated(self):
         pipe = ov_genai.dev.GenericPipeline(model_dir("throw"), "CPU")
