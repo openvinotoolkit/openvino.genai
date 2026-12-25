@@ -433,6 +433,18 @@ bool explicitly_requires_paged_attention(const ov::AnyMap& properties, bool is_n
 
 std::pair<ov::AnyMap, std::string> extract_attention_backend(const ov::AnyMap& external_properties, bool is_npu_requested = false);
 
+// With the main model on NPU, NPUW_PA=YES selects the NPU PA front-end, which runs under continuous batching.
+// It is read from the language model's compile properties, the ones continuous batching compiles with.
+// Without it the NPU runs the stateful pipeline, so explicit PA requests are rejected instead of ignored.
+bool use_npuw_pa(const std::string& device,
+                 const ov::AnyMap& user_properties,
+                 const ov::AnyMap& properties,
+                 const std::string& attention_backend);
+
+// The VLM embedders of a language model on NPU compile on AUTO with CPU first: AUTO hands CPU only the properties
+// CPU supports, so the language model's NPU properties stay out. Adds the AUTO defaults to properties on NPU.
+std::string get_embedder_device(const std::string& device, ov::AnyMap& properties);
+
 /**
  * @brief Extracts the "extensions" key from the provided properties map and returns the corresponding
  * list of extensions.
