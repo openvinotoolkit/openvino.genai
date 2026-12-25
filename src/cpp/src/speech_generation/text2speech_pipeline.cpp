@@ -11,6 +11,7 @@
 #include "json_utils.hpp"
 #include "kokoro_tts_model.hpp"
 #include "openvino/genai/speech_generation/speech_generation_config.hpp"
+#include "speech_generation/qwen3_tts/qwen3_tts_cb_impl.hpp"
 #include "speech_generation/qwen3_tts/qwen3_tts_model.hpp"
 #include "speecht5_tts_model.hpp"
 #include "utils.hpp"
@@ -91,7 +92,16 @@ Text2SpeechPipeline::Text2SpeechPipeline(const std::filesystem::path& root_dir,
         m_impl = std::make_shared<SpeechT5TTSImpl>(root_dir, device, properties, tokenizer);
     } else if (backend == SpeechBackend::Qwen3TTS) {
         auto tokenizer = ov::genai::Tokenizer(root_dir);
-        m_impl = std::make_shared<Qwen3TTSImpl>(root_dir, device, properties, tokenizer);
+        // SDPA stays the default; PagedAttention runs only on request and fails loudly instead of falling back.
+        const auto properties_without_backend = utils::extract_attention_backend(properties).first;
+        if (utils::explicitly_requires_paged_attention(properties)) {
+            m_impl = std::make_shared<Qwen3TTSContinuousBatchingImpl>(root_dir,
+                                                                      device,
+                                                                      properties_without_backend,
+                                                                      tokenizer);
+        } else {
+            m_impl = std::make_shared<Qwen3TTSImpl>(root_dir, device, properties_without_backend, tokenizer);
+        }
     } else {
         m_impl = std::make_shared<KokoroTTSImpl>(root_dir, device, properties);
     }

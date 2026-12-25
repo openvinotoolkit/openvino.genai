@@ -11,9 +11,9 @@
 
 namespace ov::genai {
 
-// DFlash speculative decoding on continuous batching: the target validates candidates and exports the
-// hidden states of the requested layers; the draft proposes each request's candidates in one forward
-// over the window [target hidden-state context rows ; seed + mask block rows].
+// DFlash speculative decoding on continuous batching: the target validates candidates in a core pipeline and hands the
+// hidden states of the requested layers to the draft hook; the draft proposes each request's candidates in one
+// forward over the window [target hidden-state context rows ; seed + mask block rows].
 class ContinuousBatchingPipeline::DFlashDecodingImpl : public ContinuousBatchingPipeline::SpeculativeDecodingImpl {
 public:
     DFlashDecodingImpl(const ov::genai::ModelDesc& main_model_desc,
@@ -39,14 +39,26 @@ public:
              const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
 
 protected:
-    DFlashDecodingImpl() = default;
-    void align_request_pair_processed_prefix(uint64_t request_id) override;
-    void validate_awaiting_requests(const std::vector<SequenceGroup::Ptr>& main_awaiting_requests,
-                                    const std::vector<SequenceGroup::Ptr>& draft_awaiting_requests) const override;
+    /// @brief Runs main with the DFlash draft behind a DraftPipelineHook.
+    DFlashDecodingImpl(std::shared_ptr<ContinuousBatchingImpl> main,
+                       std::shared_ptr<ContinuousBatchingForDFlashDecodingImpl> draft);
     void validate_request_config(const GenerationConfig& config) const;
     static GenerationConfig make_draft_generation_config(const GenerationConfig& config);
 
-    ov::genai::utils::dflash::DFlashRTInfo m_rt_info;
+    // Read from the stateful target, since the core main exposes no linear-attention getter.
+    bool m_target_has_linear_attention = false;
+
+private:
+    struct DFlashPipelines {
+        std::shared_ptr<ContinuousBatchingImpl> main;
+        std::shared_ptr<ContinuousBatchingForDFlashDecodingImpl> draft;
+        bool target_has_linear_attention = false;
+    };
+
+    explicit DFlashDecodingImpl(DFlashPipelines pipelines);
+    static DFlashPipelines create_pipelines(const ov::genai::ModelDesc& main_model_desc,
+                                            const ov::genai::ModelDesc& draft_model_desc,
+                                            ov::genai::utils::dflash::DFlashRTInfo rt_info);
 };
 
 }  // namespace ov::genai

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <new>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -22,8 +23,10 @@
 #include "continuous_batching/paged_attention_transformations.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "lora/helper.hpp"
+#include "omni/omni_streamer_step_hook.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
+#include "sampling/candidates_validation.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -84,11 +87,50 @@ template <class... Ts>
 struct overloaded : Ts... {
     using Ts::operator()...;
 };
+
+namespace {
+
+// Pads a window to its static width; the sampler never accepts -1.
+constexpr int64_t PADDING_TOKEN_ID = -1;
+
+GenerationFinishReason model_stop_reason(GenerationFinishReason reason) {
+    return reason == GenerationFinishReason::TOOL_CALL || reason == GenerationFinishReason::LENGTH
+               ? reason
+               : GenerationFinishReason::STOP;
+}
+
+void set_finish_reason(const std::vector<Sequence::Ptr>& sequences, GenerationFinishReason reason) {
+    for (const auto& sequence : sequences) {
+        sequence->set_finish_reason(reason);
+    }
+}
+
+// ov::Exception has no public constructor, so the error that fails only this request is thrown and caught.
+std::exception_ptr missing_next_input_error(uint64_t request_id) {
+    try {
+        OPENVINO_THROW("Request ",
+                       request_id,
+                       " goes on but its step hook outcome lacks next_embedding or position_ids, which a pipeline "
+                       "without an inputs embedder needs");
+    } catch (...) {
+        return std::current_exception();
+    }
+}
+
+}  // namespace
 template <class... Ts>
 overloaded(Ts...) -> overloaded<Ts...>;
 
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config) {
+    // A speculative strategy converts the main model itself, for example with a query-to-query bias input.
+    const auto& ops = model->get_ops();
+    if (std::any_of(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& op) {
+            return std::string(op->get_type_name()) == "PagedAttentionExtension";
+        })) {
+        GENAI_DEBUG("The model already has PagedAttentionExtension operations, so it is not converted again");
+        return;
+    }
     const bool need_per_layer_kv_cache_control = scheduler_config.use_cache_eviction;
     const bool allow_cache_rotation = scheduler_config.cache_eviction_config.apply_rotation;
     const bool allow_xattention = scheduler_config.use_sparse_attention &&
@@ -140,10 +182,18 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::ContinuousBatchingImpl(
 
     prepare_model_for_paged_attention(model, scheduler_config);
     initialize_pipeline(model, scheduler_config, device, properties);
-    m_sampler->set_suppressed_token_ids(inputs_embedder->get_suppressed_token_ids());
+    _init_embeddings_inputs();
+}
 
-    // Note: set_inputs_embedder also sets the embedding model internally.
-    m_model_runner->set_inputs_embedder(inputs_embedder);
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_init_embeddings_inputs() {
+    if (m_inputs_embedder) {
+        m_sampler->set_suppressed_token_ids(m_inputs_embedder->get_suppressed_token_ids());
+        // Note: set_inputs_embedder also sets the embedding model internally.
+        m_model_runner->set_inputs_embedder(m_inputs_embedder);
+    } else {
+        // forward() needs the fillers for embeddings inputs; null callbacks fail only if a request carries their input.
+        m_model_runner->set_extra_input_fillers(create_extra_input_fillers(nullptr, nullptr));
+    }
     m_model_input_type = ModelInputType::EMBEDDINGS;
     m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
 }
@@ -165,13 +215,76 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::~ContinuousBatchingImpl() {
     }
 }
 
-void ContinuousBatchingPipeline::ContinuousBatchingImpl::generate_candidates_for_prompt_lookup() {}
-
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    // Every pulled request is in m_requests before the hook runs, so a throwing hook leaves it to _fail_pipeline.
     m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.end());
+    const std::vector<SequenceGroup::Ptr> pulled = std::move(m_awaiting_requests);
     m_awaiting_requests.clear();
+    if (m_speculation_hook) {
+        std::vector<SequenceGroup::Ptr> failed;
+        // The lock stays held because add_request() restores prefixes in the scheduler under it.
+        for (const SequenceGroup::Ptr& request : pulled) {
+            const size_t matched_prefix = m_speculation_hook->on_request_added(request);
+            // Inserted before the rewind, whose assert fails the pipeline, so the hook still hears of the removal.
+            m_speculation_requests.insert(request->get_request_id());
+            if (!_rewind_awaiting_request_prefix(request, matched_prefix)) {
+                failed.push_back(request);
+            }
+        }
+        _release_failed_requests(failed);
+    }
     m_pipeline_metrics.requests = m_requests.size();
+}
+
+bool ContinuousBatchingPipeline::ContinuousBatchingImpl::_rewind_awaiting_request_prefix(
+    const SequenceGroup::Ptr& request,
+    size_t processed_tokens) {
+    const size_t current_processed_tokens = request->get_num_processed_tokens();
+    OPENVINO_ASSERT(processed_tokens <= current_processed_tokens,
+                    "Cannot rewind awaiting request forward, request_id=",
+                    request->get_request_id(),
+                    ", current_processed_tokens=",
+                    current_processed_tokens,
+                    ", target_processed_tokens=",
+                    processed_tokens);
+    if (processed_tokens == current_processed_tokens) {
+        return true;
+    }
+    if (!m_scheduler->has_linear_attention_cache()) {
+        request->update_processed_tokens_num(processed_tokens);
+        request->set_num_prefix_cache_hit_tokens(processed_tokens);
+        std::vector<SequenceGroup::Ptr> requests_to_cleanup{request};
+        m_scheduler->clean_empty_blocks(requests_to_cleanup);
+        return true;
+    }
+    // A plain rewind would keep the live linear-attention state at the restored checkpoint. The restore picks a
+    // KV position and a checkpoint that agree, at or below the hook's prefix.
+    try {
+        _restore_awaiting_request_prefix(request, processed_tokens);
+    } catch (const std::bad_alloc&) {
+        GENAI_WARN("Request %llu failed: out of memory while restoring its prefix up to %zu tokens",
+                   static_cast<unsigned long long>(request->get_request_id()),
+                   processed_tokens);
+        request->fail_generation(std::current_exception());
+        return false;
+    }
+    GENAI_DEBUG("Request %llu prefix restored again: hook=%zu main=%zu",
+                static_cast<unsigned long long>(request->get_request_id()),
+                processed_tokens,
+                request->get_num_processed_tokens());
+    return true;
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_restore_awaiting_request_prefix(
+    const SequenceGroup::Ptr& request,
+    size_t ceiling) {
+    for (const auto& sequence : request->get_sequences()) {
+        m_scheduler->free_sequence(sequence->get_id());
+    }
+    request->update_processed_tokens_num(0);
+    m_scheduler->restore_cached_blocks(request, ceiling);
+    request->set_num_prefix_cache_hit_tokens(request->get_num_processed_tokens());
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std::shared_ptr<ov::Model> model,
@@ -232,6 +345,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         normalized_config.enable_prefix_caching ? get_hidden_state_bytes_per_token(compiled_model) : 0;
     auto cache_orchestrator =
         CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
+    m_cache_orchestrator = cache_orchestrator;
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 
     if (cache_orchestrator->has_kv_cache()) {
@@ -295,6 +409,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                                                        is_use_xattention,
                                                        /* is_use_adaptive_rkv = */ false);
     }
+    _install_hidden_state_export_policy();
 
     if (hidden_state_bytes_per_token > 0) {
         m_hidden_state_cache = std::make_unique<HiddenStateCache>([cache_orchestrator, kv_block_size] {
@@ -351,9 +466,27 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     const ov::genai::GenerationConfig& sampling_params,
     std::optional<ov::Tensor> prompt_ids,
     std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
+    return _add_request(request_id,
+                        input_ids,
+                        sampling_params,
+                        std::move(prompt_ids),
+                        std::move(lm_extra_inputs),
+                        nullptr);
+}
+
+GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::_add_request(
+    uint64_t request_id,
+    const ov::Tensor& input_ids,
+    const GenerationConfig& sampling_params,
+    std::optional<ov::Tensor> prompt_ids,
+    std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs,
+    std::shared_ptr<StepRequestPayload> step_payload) {
+    std::shared_ptr<IStepHook> step_hook;
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
+        // A null copy is harmless: a hook installs only on an empty pipeline, and this request is pushed later.
+        step_hook = m_step_hook;
     }
 
     auto sampling_params_copy = sampling_params;
@@ -368,6 +501,7 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
                     "Beam search is not supported for this model because it has suppressed token ids");
+
     if (utils::requests_token_logprobs(sampling_params_copy)) {
         // The pipeline that verifies draft candidates takes their tokens without the results.
         OPENVINO_ASSERT(!m_is_validation_mode_enabled,
@@ -377,11 +511,37 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
                         "'logprob_token_ids' requires a model with a static vocabulary size");
         utils::assert_logprob_token_ids_in_vocab(sampling_params_copy, m_vocab_size);
     }
+
+    StepRequestInputs request_inputs{input_ids, std::move(prompt_ids), {}, std::nullopt};
+    std::unique_ptr<StepRequestState> step_state;
+    if (step_hook) {
+        step_state = step_hook->before_add_request(request_inputs, step_payload);
+    }
+    const ov::Tensor& inputs = request_inputs.inputs;
+    // Step work assumes one running sequence per request.
+    OPENVINO_ASSERT(!step_state ||
+                        ((sampling_params_copy.is_greedy_decoding() || sampling_params_copy.is_multinomial()) &&
+                         sampling_params_copy.num_return_sequences == 1 &&
+                         !sampling_params_copy.is_assisting_generation() && !m_is_validation_mode_enabled),
+                    "Model-specific step work supports one greedy or sampled sequence per request, without beam "
+                    "search, tree search, assisted generation or prompt lookup");
+    OPENVINO_ASSERT(!step_payload || step_state,
+                    "Request ", request_id, " carries a step payload that no step hook took");
+    OPENVINO_ASSERT(m_inputs_embedder || m_model_input_type != ModelInputType::EMBEDDINGS || step_state,
+                    "Request ",
+                    request_id,
+                    " needs a step hook state on a pipeline without an inputs embedder");
+    OPENVINO_ASSERT(
+        m_inputs_embedder || m_model_input_type != ModelInputType::EMBEDDINGS || request_inputs.position_ids,
+        "Request ",
+        request_id,
+        " needs prefill position ids from the step hook on a pipeline without an inputs embedder");
+
     size_t prompt_len;
-    if (input_ids.get_shape().size() > 1) {
-        prompt_len = input_ids.get_shape()[1];
+    if (inputs.get_shape().size() > 1) {
+        prompt_len = inputs.get_shape()[1];
     } else {
-        prompt_len = input_ids.get_size();
+        prompt_len = inputs.get_size();
     }
     OPENVINO_ASSERT(sampling_params_copy.max_length > prompt_len,
                     "'max_length' must be greater than the number of prompt tokens");
@@ -400,28 +560,54 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
                         "; increase max_num_batched_tokens to at least (num_assistant_tokens + 1) * num_return_sequences");
     }
 
+    OPENVINO_ASSERT(!request_inputs.position_ids || m_model_input_type == ModelInputType::EMBEDDINGS,
+                    "Request ",
+                    request_id,
+                    " got prefill position ids from the step hook, which only an embeddings pipeline takes");
     std::shared_ptr<SequenceGroup> sequence_group;
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
-        const auto [position_ids, rope_delta] = m_inputs_embedder->get_position_ids(input_ids.get_shape()[1], 0);
+        ov::Tensor position_ids;
+        std::optional<int64_t> rope_delta;
+        if (request_inputs.position_ids) {
+            const auto& hook_position_ids = *request_inputs.position_ids;
+            const auto rank = hook_position_ids.get_shape().size();
+            OPENVINO_ASSERT(hook_position_ids.get_element_type() == ov::element::i64 && (rank == 2 || rank == 3),
+                            "Prefill position ids of request ",
+                            request_id,
+                            " must be i64 [1, n] or [3, 1, n], got ",
+                            hook_position_ids.get_element_type(),
+                            " ",
+                            hook_position_ids.get_shape());
+            // The sequence keeps a one-token tensor as is, and the hook may reuse its buffer.
+            position_ids = ov::Tensor(ov::element::i64, hook_position_ids.get_shape());
+            hook_position_ids.copy_to(position_ids);
+            OPENVINO_ASSERT(position_ids.get_shape().back() == prompt_len,
+                            "Prefill position ids of request ",
+                            request_id,
+                            " cover ",
+                            position_ids.get_shape().back(),
+                            " tokens, but the prompt has ",
+                            prompt_len);
+            rope_delta = 0;
+        } else {
+            std::tie(position_ids, rope_delta) = m_inputs_embedder->get_position_ids(prompt_len, 0);
+        }
         sequence_group = std::make_shared<SequenceGroup>(request_id,
-                                                         input_ids,
+                                                         inputs,
                                                          sampling_params_copy,
                                                          lm_extra_inputs,
                                                          position_ids,
                                                          rope_delta,
-                                                         prompt_ids);
+                                                         request_inputs.prompt_ids);
     }
     else {
         sequence_group = std::make_shared<SequenceGroup>(request_id,
-                                                         input_ids,
+                                                         inputs,
                                                          sampling_params_copy);
     }
-
-    // Enable hidden state accumulation for speech output (Qwen3-Omni).
-    // Always collect when model outputs hidden states.
-    for (auto& seq : sequence_group->get_running_sequences()) {
-        seq->set_accumulate_hidden_states(true);
-    }
+    sequence_group->set_sampling_overrides(std::move(request_inputs.sampling_overrides));
+    // Until the queue push below, a throw destroys the state without after_remove_request().
+    sequence_group->set_step_state(std::move(step_state));
 
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
@@ -466,7 +652,8 @@ bool ContinuousBatchingPipeline::ContinuousBatchingImpl::has_non_finished_reques
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::discard_awaiting_request(uint64_t request_id) {
-    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    std::exception_ptr error;
+    std::unique_lock<std::mutex> lock{m_awaiting_requests_mutex};
     for (auto request = m_awaiting_requests.begin(); request != m_awaiting_requests.end(); ++request) {
         if ((*request)->get_request_id() != request_id) {
             continue;
@@ -474,8 +661,19 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::discard_awaiting_reques
         for (const auto& sequence : (*request)->get_sequences()) {
             m_scheduler->free_sequence(sequence->get_id());
         }
+        const SequenceGroup::Ptr discarded = *request;
         m_awaiting_requests.erase(request);
-        return;
+        try {
+            _end_step_state(discarded, GenerationStatus::FAILED);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        break;
+    }
+    // _fail_pipeline takes the lock itself. generate() discards requests in a loop, so the error must not escape.
+    lock.unlock();
+    if (error) {
+        _fail_pipeline(error);
     }
 }
 
@@ -513,7 +711,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reserve_linear_attenti
     for (const auto& sequence_group : m_requests) {
         const auto& params = sequence_group->get_sampling_parameters();
         num_live_sequences += sequence_group->num_running_seqs();
-        if (params.is_prompt_lookup() || params.is_assisting_generation()) {
+        if (m_speculation_hook) {
             max_num_assistant_tokens = std::max(max_num_assistant_tokens, params.num_assistant_tokens.value_or(0));
             num_verifying_sequences += sequence_group->num_running_seqs();
         }
@@ -747,7 +945,6 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::step() {
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     static ManualTimer step_timer("step()");
     step_timer.start();
-    m_validated_windows.clear();
 
     _pull_awaiting_requests();
     _validate_linear_verifier_constraints();
@@ -794,6 +991,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         return;
     }
 
+    std::vector<SequenceGroup::Ptr> step_requests;
+    if (m_step_hook) {
+        step_requests = _collect_step_requests();
+    }
+
     // Return borrowed rows if forward or sampling fails before commit.
     struct BorrowedLinearAttentionRowsGuard {
         ContinuousBatchingImpl& m_impl;
@@ -817,6 +1019,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         BorrowedLinearAttentionRowsGuard& operator=(const BorrowedLinearAttentionRowsGuard&) = delete;
     };
     BorrowedLinearAttentionRowsGuard borrowed_rows_guard{*this, scheduler_output};
+
+    if (m_speculation_hook) {
+        m_speculation_hook->before_forward();
+    }
 
     ov::Tensor logits;
 
@@ -872,13 +1078,23 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         const auto sample_start = std::chrono::steady_clock::now();
         const bool defer_sequence_group_updates =
             m_scheduler->has_linear_attention_cache() && m_is_validation_mode_enabled;
-        sampler_output = m_sampler->sample(
-            m_requests, logits, m_is_validation_mode_enabled, false, defer_sequence_group_updates);
+        sampler_output = m_sampler->sample(m_requests,
+                                           logits,
+                                           m_is_validation_mode_enabled,
+                                           false,
+                                           defer_sequence_group_updates);
         m_pipeline_metrics.sampling_duration =
             PerfMetrics::get_microsec(std::chrono::steady_clock::now() - sample_start);
         m_batch_size = sampler_output.num_generated_tokens;
-        m_validated_windows = sampler_output.validated_windows;
         timer.end();
+    }
+
+    // Requests a step hook failed stay in m_requests until the end of the step, which scheduler_output indexes.
+    std::vector<SequenceGroup::Ptr> failed_requests;
+    if (!step_requests.empty()) {
+        // Next inputs land before append_embeddings() below, which then skips them, and endings before notifications.
+        failed_requests =
+            _apply_request_outcomes(step_requests, m_step_hook->after_sampling(step_requests), sampler_output);
     }
 
     std::vector<std::pair<SequenceGroup::Ptr, SequenceGroup::PendingNotification>> deferred_notifications;
@@ -918,19 +1134,18 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         free_fork_timer.end();
     }
 
-    {
-        static ManualTimer candidates_timer("generate_candidates_for_prompt_lookup()");
-        candidates_timer.start();
-        generate_candidates_for_prompt_lookup();
-        candidates_timer.end();
+    if (m_speculation_hook) {
+        static ManualTimer speculation_timer("speculation hook");
+        speculation_timer.start();
+        _report_step_results(scheduler_output, sampler_output);
+        _append_proposed_candidates(scheduler_output);
+        speculation_timer.end();
     }
 
-    // Append embeddings for tokens produced in this step.
-    // Validation mode usually skips this because speculative validation reuses/rewinds
-    // candidate tokens instead of committing them here. prompt_lookup is the exception:
-    // it appends validation candidates after sampling and must keep embeddings in sync
-    // before the next scheduling/hash step.
-    if (m_model_input_type == ModelInputType::EMBEDDINGS && sync_embeddings_after_candidates()) {
+    // Validation mode commits no embeddings here unless a speculation hook appended candidates above. Without an
+    // inputs embedder the step hook has set every next input, and the requests it did not are ending.
+    const bool commits_embeddings = !m_is_validation_mode_enabled || m_speculation_hook != nullptr;
+    if (m_model_input_type == ModelInputType::EMBEDDINGS && m_inputs_embedder && commits_embeddings) {
         m_model_runner->append_embeddings(m_requests, scheduler_output);
     }
 
@@ -956,6 +1171,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         sequence_group->deliver_notification(std::move(notification));
     }
 
+    if (!failed_requests.empty()) {
+        _release_failed_requests(failed_requests);
+    }
+
     {
         static ManualTimer clean_up_requests_timer("free non running requests");
         clean_up_requests_timer.start();
@@ -966,134 +1185,312 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
     step_timer.end();
 }
 
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_step_hook(std::shared_ptr<IStepHook> hook) {
+    OPENVINO_ASSERT(hook, "A step hook must not be null");
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    _install_step_hook_locked(std::move(hook));
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_speculation_hook(std::shared_ptr<ISpeculationHook> hook) {
+    OPENVINO_ASSERT(hook, "A speculation hook must not be null");
+    OPENVINO_ASSERT(m_is_validation_mode_enabled,
+                    "A speculation hook needs a pipeline in validation mode, which validates the candidates it "
+                    "proposes");
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    OPENVINO_ASSERT(!m_speculation_hook, "A speculation hook is already installed");
+    OPENVINO_ASSERT(!m_step_hook, "A speculation hook cannot be installed on a pipeline with a step hook");
+    // A request already in the pipeline would never get on_request_added().
+    OPENVINO_ASSERT(m_awaiting_requests.empty() && m_requests.empty(),
+                    "A speculation hook can be installed only while the pipeline has no requests, running=",
+                    m_requests.size(),
+                    ", awaiting=",
+                    m_awaiting_requests.size());
+    const bool needs_hidden_states = hook->needs_hidden_states();
+    if (needs_hidden_states) {
+        OPENVINO_ASSERT(m_model_runner, "A speculation hook that needs hidden states needs a model runner");
+        m_model_runner->use_hidden_states_output();
+        _install_hidden_state_export_policy();
+    }
+    // Production pipelines always have a model runner here; tests install hooks on a pipeline without one.
+    if (m_model_runner) {
+        m_model_runner->enable_tree_verification();
+    }
+    m_speculation_hook = std::move(hook);
+    m_speculation_needs_hidden_states = needs_hidden_states;
+    GENAI_DEBUG("Installed a speculation hook, needs_hidden_states=%d", static_cast<int>(needs_hidden_states));
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_report_step_results(
+    const ContinuousBatchingScheduler::Output& scheduler_output,
+    const SamplerOutput& sampler_output) {
+    const auto& scheduled = scheduler_output.m_scheduled_sequence_groups_ids;
+    for (size_t forward_index = 0; forward_index < scheduled.size(); ++forward_index) {
+        const SequenceGroup::Ptr& request = m_requests.at(scheduled[forward_index]);
+        // A skipped request still ran in the forward, so it keeps its position.
+        if (request->handle_stopped() || request->handle_cancelled()) {
+            continue;
+        }
+        SpeculationStepResult result;
+        result.forward_index = forward_index;
+        const auto request_id = request->get_request_id();
+        const auto window = sampler_output.validated_windows.find(request_id);
+        if (window != sampler_output.validated_windows.end()) {
+            result.window = window->second;
+        }
+        const auto count = sampler_output.num_generated_tokens_per_request.find(request_id);
+        if (count != sampler_output.num_generated_tokens_per_request.end()) {
+            result.num_generated_tokens = count->second;
+        }
+        result.num_processed_tokens = request->get_num_processed_tokens();
+        for (const Sequence::Ptr& sequence : request->get_running_sequences()) {
+            SpeculationSequenceResult sequence_result;
+            sequence_result.sequence_id = sequence->get_grouped_id();
+            const ov::Tensor hidden_state = sequence->get_hidden_state();
+            if (m_speculation_needs_hidden_states && hidden_state) {
+                // The rows are a view of the infer request output, which the next forward overwrites.
+                sequence_result.hidden_states = ov::Tensor(hidden_state.get_element_type(), hidden_state.get_shape());
+                hidden_state.copy_to(sequence_result.hidden_states);
+                sequence_result.hidden_states_first_position = sequence->get_hidden_state_first_position();
+            }
+            // verify_draft_tree keeps the indices in the metadata until the next tree, so a step without a window
+            // would report stale ones.
+            if (result.window.num_candidates > 0 && request->get_sampling_parameters().is_tree_search()) {
+                sequence_result.validated_indices = sequence->get_tree_metadata().validated_indices;
+            }
+            result.sequences.push_back(std::move(sequence_result));
+        }
+        m_speculation_hook->on_step_result(request, result);
+    }
+}
+
+size_t ContinuousBatchingPipeline::ContinuousBatchingImpl::_max_candidates(const SequenceGroup& request,
+                                                                           size_t generated_len) const {
+    const GenerationConfig& params = request.get_sampling_parameters();
+    const size_t num_assistant_tokens = params.num_assistant_tokens.value_or(0);
+    // verify_draft_tree stops at max_new_tokens, and a tree's node count is not its depth.
+    if (params.is_tree_search()) {
+        return num_assistant_tokens;
+    }
+    // The window, base token included, runs in one forward of at most max_num_batched_tokens.
+    const size_t bound = num_assistant_tokens > 0 || params.assistant_confidence_threshold == 0.f
+                             ? num_assistant_tokens
+                             : m_scheduler->get_config().max_num_batched_tokens - 1;
+    const size_t max_new_tokens = request.get_max_new_tokens();
+    return std::min(bound, max_new_tokens > generated_len ? max_new_tokens - generated_len - 1 : 0);
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_append_proposed_candidates(
+    const ContinuousBatchingScheduler::Output& scheduler_output) {
+    std::vector<SequenceGroup::Ptr> requests;
+    // The hook got a fresh step result only for requests that ran in this step.
+    for (const auto request_index : scheduler_output.m_scheduled_sequence_groups_ids) {
+        const SequenceGroup::Ptr& request = m_requests.at(request_index);
+        // _free_non_running_requests() removes a stopped or cancelled request at the end of this step.
+        if (request->handle_stopped() || request->handle_cancelled()) {
+            continue;
+        }
+        if (request->get_num_tokens_to_validate() > 0) {
+            // The window of the previous candidates has not run yet.
+            continue;
+        }
+        requests.push_back(request);
+    }
+    m_speculation_hook->prepare_proposals(requests);
+    const bool pads_short_proposals = m_speculation_hook->pads_short_proposals();
+    for (const SequenceGroup::Ptr& request : requests) {
+        const bool is_tree_search = request->get_sampling_parameters().is_tree_search();
+        const size_t num_assistant_tokens = request->get_sampling_parameters().num_assistant_tokens.value_or(0);
+        size_t max_validation_len = 0;
+        for (const Sequence::Ptr& sequence : request->get_running_sequences()) {
+            const size_t generated_len = sequence->get_generated_len();
+            if (generated_len == 0) {
+                continue;
+            }
+            const size_t max_candidates = _max_candidates(*request, generated_len);
+            SpeculationProposal proposal;
+            if (max_candidates > 0) {
+                proposal = m_speculation_hook->propose_candidates(request, sequence, max_candidates);
+                OPENVINO_ASSERT(proposal.tokens.size() <= max_candidates,
+                                "The speculation hook proposed ",
+                                proposal.tokens.size(),
+                                " candidates for sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id(),
+                                ", more than the limit of ",
+                                max_candidates);
+                OPENVINO_ASSERT(proposal.log_probs.empty() || proposal.log_probs.size() == proposal.tokens.size(),
+                                "The speculation hook proposed ",
+                                proposal.log_probs.size(),
+                                " log-probs for ",
+                                proposal.tokens.size(),
+                                " candidates of sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id());
+                OPENVINO_ASSERT(
+                    proposal.draft_proposals.empty() || proposal.draft_proposals.size() == proposal.tokens.size(),
+                    "The speculation hook proposed ",
+                    proposal.draft_proposals.size(),
+                    " draft proposals for ",
+                    proposal.tokens.size(),
+                    " candidates of sequence ",
+                    sequence->get_id(),
+                    " of request ",
+                    request->get_request_id());
+            }
+            for (size_t i = 0; i < proposal.tokens.size(); ++i) {
+                sequence->append_token(proposal.tokens[i], proposal.log_probs.empty() ? 0.f : proposal.log_probs[i]);
+                const DraftProposalPtr draft_proposal =
+                    proposal.draft_proposals.empty() ? nullptr : proposal.draft_proposals[i];
+                if (draft_proposal && !draft_proposal->empty()) {
+                    detail::validate_draft_proposal(*draft_proposal);
+                    sequence->set_draft_proposal(sequence->get_generated_len() - 1, draft_proposal);
+                }
+            }
+            size_t window = proposal.tokens.size();
+            // Pads without truncating: a threshold-mode proposal has no num_assistant_tokens to resize to.
+            for (; pads_short_proposals && window < num_assistant_tokens; ++window) {
+                sequence->append_token(PADDING_TOKEN_ID, 0);
+            }
+            if (proposal.tree) {
+                OPENVINO_ASSERT(is_tree_search,
+                                "The speculation hook proposed a tree for sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id(),
+                                ", which does not use tree search");
+                OPENVINO_ASSERT(proposal.tree->tree_mask.size() == window + 1,
+                                "The tree mask proposed for sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id(),
+                                " has ",
+                                proposal.tree->tree_mask.size(),
+                                " rows, but the window has ",
+                                window + 1,
+                                " tokens");
+                OPENVINO_ASSERT(proposal.tree->tree_position_ids.size() == window + 1,
+                                "The tree proposed for sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id(),
+                                " has ",
+                                proposal.tree->tree_position_ids.size(),
+                                " position ids, but the window has ",
+                                window + 1,
+                                " tokens");
+                TreeMetaData tree = *proposal.tree;
+                // validated_indices describe the window that just ran, which the hook reads in the next step result.
+                tree.validated_indices = sequence->get_tree_metadata().validated_indices;
+                sequence->set_tree_metadata(std::move(tree));
+            } else {
+                OPENVINO_ASSERT(window == 0 || !is_tree_search,
+                                "The speculation hook proposed ",
+                                proposal.tokens.size(),
+                                " candidates without a tree for tree-search sequence ",
+                                sequence->get_id(),
+                                " of request ",
+                                request->get_request_id());
+            }
+            max_validation_len = std::max(max_validation_len, window);
+        }
+        request->set_num_validated_tokens(max_validation_len);
+    }
+}
+
+std::shared_ptr<IStepHook> ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_omni_streamer_hook() {
+    std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+    if (!m_step_hook) {
+        OPENVINO_ASSERT(m_model_runner->can_export(HiddenStateExport::Accumulate),
+                        "Streaming the thinker's output to a talker needs a language model with an "
+                        "intermediate_hidden_states output");
+        _install_step_hook_locked(std::make_shared<OmniStreamerStepHook>());
+    }
+    return m_step_hook;
+}
+
+// Installs happen in constructors or on the thread that drives step(), which reads m_step_hook without the lock.
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_step_hook_locked(std::shared_ptr<IStepHook> hook) {
+    // In-flight step states belong to the hook that created them, so a hook is never replaced.
+    OPENVINO_ASSERT(!m_step_hook, "A step hook is already installed");
+    OPENVINO_ASSERT(!m_speculation_hook, "A step hook cannot be installed on a pipeline with a speculation hook");
+    // The output switch below would mix in-flight rows, so the first omni streaming call on a busy pipeline fails.
+    OPENVINO_ASSERT(m_awaiting_requests.empty() && m_requests.empty(),
+                    "A step hook can be installed only while the pipeline has no requests");
+    m_model_runner->use_hidden_states_output();
+    _install_hidden_state_export_policy();
+    m_step_hook = std::move(hook);
+    GENAI_DEBUG("Installed a step hook");
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_install_hidden_state_export_policy() {
+    m_model_runner->set_hidden_state_export_policy([this](const SequenceGroup& request) {
+        return _hidden_state_export_of(request);
+    });
+}
+
+HiddenStateExport ContinuousBatchingPipeline::ContinuousBatchingImpl::_hidden_state_export_of(
+    const SequenceGroup& request) const {
+    // Omni outputs and the hidden-state prefix cache read every row, with or without a step hook. A model without
+    // intermediate_hidden_states, such as LFM3-Omni, has no rows, so its omni outputs are the full token ids only.
+    if (request.get_sampling_parameters().return_omni_outputs &&
+        m_model_runner->can_export(HiddenStateExport::Accumulate)) {
+        return HiddenStateExport::Accumulate;
+    }
+    const HiddenStateExport step_hook_export = m_step_hook && request.get_step_state()
+                                                   ? m_step_hook->hidden_state_export(request)
+                                                   : HiddenStateExport::None;
+    const HiddenStateExport speculation_export =
+        m_speculation_needs_hidden_states && request.get_sampling_parameters().is_assisting_generation()
+            ? HiddenStateExport::Window
+            : HiddenStateExport::None;
+    return std::max(step_hook_export, speculation_export);
+}
+
+EmbeddingsModel::Ptr ContinuousBatchingPipeline::ContinuousBatchingImpl::get_embedding_model() const {
+    return m_inputs_embedder ? m_inputs_embedder->get_embedding_model() : nullptr;
+}
+
+ov::Tensor ContinuousBatchingPipeline::ContinuousBatchingImpl::get_tensor_by_name(const std::string& name) {
+    OPENVINO_ASSERT(m_model_runner, "Cannot read tensor ", name, " of a pipeline without a model runner");
+    return m_model_runner->get_infer_request().get_tensor(name);
+}
+
+PagedKvView ContinuousBatchingPipeline::ContinuousBatchingImpl::get_paged_kv_view(uint64_t request_id,
+                                                                                  const std::vector<size_t>& layer_ids) {
+    const auto cache_orchestrator = m_cache_orchestrator.lock();
+    OPENVINO_ASSERT(cache_orchestrator && cache_orchestrator->has_kv_cache(),
+                    "Cannot view the paged K/V of request ", request_id, ": the pipeline has no KV cache");
+    const auto group_it = std::find_if(m_requests.begin(), m_requests.end(), [request_id](const SequenceGroup::Ptr& group) {
+        return group->get_request_id() == request_id;
+    });
+    OPENVINO_ASSERT(group_it != m_requests.end(), "Cannot view the paged K/V of request ", request_id, ": it is not running");
+    const SequenceGroup::Ptr& group = *group_it;
+    const auto running_sequences = group->get_running_sequences();
+    OPENVINO_ASSERT(running_sequences.size() == 1,
+                    "A paged K/V view needs one running sequence, request ", request_id, " has ", running_sequences.size(),
+                    " (0 when it is preempted)");
+    OPENVINO_ASSERT(!m_scheduler->get_config().use_cache_eviction,
+                    "A paged K/V view needs one block table shared by all layers, which cache eviction breaks; "
+                    "request ", request_id, " runs with use_cache_eviction=true");
+    const uint64_t seq_id = running_sequences[0]->get_id();
+    OPENVINO_ASSERT(cache_orchestrator->get_block_manager(CacheType::KV_CACHE).has_block_table(seq_id),
+                    "Sequence ", seq_id, " of request ", request_id, " holds no KV blocks; it has not been scheduled yet");
+    const auto& kv_cache_manager =
+        static_cast<const KVCacheManager&>(cache_orchestrator->get_cache_manager(CacheType::KV_CACHE));
+    OPENVINO_ASSERT(cache_orchestrator->get_block_size(CacheType::KV_CACHE) == kv_cache_manager.get_block_size(),
+                    "The KV block table uses blocks of ", cache_orchestrator->get_block_size(CacheType::KV_CACHE),
+                    " tokens, but the KV cache tensors hold ", kv_cache_manager.get_block_size());
+    const auto& block_table = cache_orchestrator->get_kv_block_tables(seq_id)[0];
+    return make_paged_kv_view(kv_cache_manager, block_table, group->get_num_processed_tokens(), layer_ids);
+}
+
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::set_adapters(const std::optional<AdapterConfig>& adapters) {
     if (m_adapter_controller) {
         m_adapter_controller->apply(m_model_runner->get_infer_request(), adapters);
     }
 }
-
-namespace {
-
-/// @brief Forwards the thinker's per-step output to a talker bridge while the decode loop is still
-/// running. No-op (and zero cost beyond a null check) when no bridge was passed.
-///
-/// The batch path hands the talker two co-indexed arrays: the full token ids (prompt ids followed
-/// by generated ids) and the intermediate hidden states. Both only ever grow, so this tracks a
-/// cursor into each and writes whatever tail is new. Concatenating every write reproduces both
-/// arrays exactly as the batch path would have built them.
-///
-/// The two cursors move independently on purpose: the arrays are the same length only in the
-/// middle of generation. A hidden state at position i is what *predicted* the token at position
-/// i + 1, so the very last generated token (typically EOS) is sampled from position n-1's state and
-/// never fed back — it never gets a hidden state of its own. Clamping tokens to the hidden-state
-/// count would silently drop it, and the talker would speak a sentence short of its ending.
-///
-/// Generated tokens follow the text streamer's buffering: one is written once
-/// SequenceGroup::prepare_notification() has released it to the generation stream, which holds back
-/// the tokens a stop string can still remove. The bridge therefore never carries text that is cut
-/// from the result.
-class OmniStepForwarder {
-public:
-    /// @param requests Exactly one request with one running sequence; checked by the caller before
-    ///                 the request was added, so a rejected call leaves no request behind.
-    OmniStepForwarder(std::shared_ptr<OmniStreamerBase> streamer,
-                      const std::vector<SequenceGroup::Ptr>& requests)
-        : m_streamer(std::move(streamer)) {
-        if (!m_streamer) {
-            return;
-        }
-        m_request = requests.front();
-        const auto& running_sequences = m_request->get_running_sequences();
-        OPENVINO_ASSERT(requests.size() == 1 && running_sequences.size() == 1,
-                        "Internal error: the omni_streamer constraints were supposed to be validated before add_request");
-        // Held by shared_ptr so it stays reachable after the group drops it from the running list.
-        m_sequence = running_sequences.front();
-        m_prompt_ids = m_request->get_prompt_ids();
-    }
-
-    OmniStepForwarder(const OmniStepForwarder&) = delete;
-    OmniStepForwarder& operator=(const OmniStepForwarder&) = delete;
-
-    /// @brief A bridge still open here was neither ended nor abandoned by the decode loop, so the
-    /// loop left through an exception the loop's own catch did not see (a throwing text streamer,
-    /// or the bridge's write()). Abandon it so the reader does not block forever.
-    ~OmniStepForwarder() noexcept {
-        abandon();
-    }
-
-    /// @brief Write whatever the last step released, if anything.
-    /// @return What the bridge asked the decode loop to do; RUNNING when there is no bridge.
-    StreamingStatus flush() {
-        if (!m_streamer) {
-            return StreamingStatus::RUNNING;
-        }
-        return write(std::min(m_request->get_num_streamed_tokens(), m_sequence->get_generated_ids().size()));
-    }
-
-    /// @brief Write the generated tokens that were still held back, then close the write end. A
-    /// finished sequence has released everything already; a stopped one keeps its held back tokens
-    /// in the result, so the talker gets them too. Idempotent.
-    void end() {
-        if (m_streamer) {
-            write(m_sequence->get_generated_ids().size());
-            // Released first, so an end() that throws is not followed by abandon() in the destructor.
-            std::exchange(m_streamer, nullptr)->end();
-        }
-    }
-
-    /// @brief Close the write end after the decode loop threw or the request was cancelled, so the
-    /// talker can tell the tokens it got are a prefix and stop instead of speaking a half sentence to
-    /// its end. @see end.
-    void abandon() {
-        if (m_streamer) {
-            auto streamer = std::exchange(m_streamer, nullptr);
-            try {
-                streamer->abandon();
-            } catch (...) {
-            }
-        }
-    }
-
-private:
-    /// @param num_generated How many of the sequence's generated tokens may be on the bridge after
-    ///                      this write.
-    StreamingStatus write(size_t num_generated) {
-        const auto& hidden_states = m_sequence->get_all_intermediate_hidden_states();
-        const auto& generated_ids = m_sequence->get_generated_ids();
-        const size_t total_tokens = m_prompt_ids.size() + num_generated;
-        const size_t new_tokens = total_tokens > m_forwarded_tokens ? total_tokens - m_forwarded_tokens : 0;
-        const size_t new_hidden_states = hidden_states.size() - m_forwarded_hidden_states;
-        if (new_tokens == 0 && new_hidden_states == 0) {
-            return StreamingStatus::RUNNING;
-        }
-
-        std::vector<int64_t> step_tokens;
-        step_tokens.reserve(new_tokens);
-        for (size_t pos = m_forwarded_tokens; pos < m_forwarded_tokens + new_tokens; ++pos) {
-            step_tokens.push_back(pos < m_prompt_ids.size() ? m_prompt_ids[pos]
-                                                            : generated_ids[pos - m_prompt_ids.size()]);
-        }
-        std::vector<ov::Tensor> step_hidden_states(hidden_states.begin() + m_forwarded_hidden_states,
-                                                   hidden_states.end());
-        m_forwarded_tokens += new_tokens;
-        m_forwarded_hidden_states = hidden_states.size();
-
-        return m_streamer->write({omni_stream::tokens(step_tokens),
-                                  omni_stream::hidden_states(step_hidden_states),
-                                  omni_stream::prompt_length(m_prompt_ids.size())});
-    }
-
-    std::shared_ptr<OmniStreamerBase> m_streamer;
-    SequenceGroup::Ptr m_request;
-    Sequence::Ptr m_sequence;
-    TokenIds m_prompt_ids;
-    /// How far into each stream the writes have gotten. Kept apart because the streams end at
-    /// different lengths — see the class comment.
-    size_t m_forwarded_tokens = 0;
-    size_t m_forwarded_hidden_states = 0;
-};
-
-}  // namespace
 
 std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatchingImpl::generate(
     const std::vector<ov::Tensor>& input_ids,
@@ -1118,7 +1515,8 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
     std::shared_ptr<OmniStreamerBase> omni_streamer,
     const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids_list,
     const std::optional<std::vector<ov::Tensor>>& prompt_ids,
-    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
+    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list,
+    const std::vector<std::shared_ptr<StepRequestPayload>>& step_payloads) {
     PendingOmniStreamerGuard bridge_guard{omni_streamer};
     _reset_cache_usage_statistics();
     ManualTimer generate_timer("generate()");
@@ -1128,6 +1526,9 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                     "Generate cannot be called while ContinuousBatchingPipeline is already in running state. Use "
                     "ContinuousBatchingPipeline::add_request");
     OPENVINO_ASSERT(input_ids.size() == sampling_params.size());
+    OPENVINO_ASSERT(step_payloads.empty() || step_payloads.size() == input_ids.size(),
+                    "Expected one step payload per request, got ", step_payloads.size(), " for ", input_ids.size(),
+                    " requests");
 
     if (position_ids_list.has_value()) {
         OPENVINO_ASSERT((*position_ids_list).size() == input_ids.size());
@@ -1148,32 +1549,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
     }
     set_adapters(sampling_params[0].adapters);
 
-    // RAII guard so the flag is restored on every exit path (including exceptions).
-    struct HiddenStateExportGuard {
-        std::shared_ptr<ModelRunner>& m_runner;
-        explicit HiddenStateExportGuard(std::shared_ptr<ModelRunner>& runner) : m_runner(runner) {
-            if (m_runner)
-                m_runner->enable_hidden_state_export(true);
-        }
-        ~HiddenStateExportGuard() {
-            if (m_runner)
-                m_runner->enable_hidden_state_export(false);
-        }
-        HiddenStateExportGuard(const HiddenStateExportGuard&) = delete;
-        HiddenStateExportGuard& operator=(const HiddenStateExportGuard&) = delete;
-    };
-
-    // Enable hidden state export only when a request opts in via GenerationConfig::return_omni_outputs
-    // (set by OmniPipeline on the audio path).
-    const bool collect_hidden_states = std::any_of(sampling_params.begin(), sampling_params.end(),
-                                                   [](const GenerationConfig& params) {
-                                                       return params.return_omni_outputs;
-                                                   });
-    std::optional<HiddenStateExportGuard> hidden_state_guard;
-    if (collect_hidden_states) {
-        hidden_state_guard.emplace(m_model_runner);
-    }
-
     const auto streamer_ptr = std::make_shared<ThreadedStreamerWrapper>(streamer, m_tokenizer);
 
     OPENVINO_ASSERT(
@@ -1190,6 +1565,17 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                         sampling_params[0].num_return_sequences == 1 && !sampling_params[0].is_beam_search(),
                     "Streaming the thinker's output to a talker requires a single sequence per request "
                     "(num_return_sequences == 1, no beam search)");
+    OPENVINO_ASSERT(!position_ids_list || m_inputs_embedder,
+                    "A pipeline without an inputs embedder takes prefill position ids from its step hook");
+
+    std::vector<std::shared_ptr<StepRequestPayload>> request_payloads = step_payloads;
+    if (omni_streamer) {
+        OPENVINO_ASSERT(step_payloads.empty(),
+                        "Streaming the thinker's output to a talker cannot be combined with step payloads");
+        OPENVINO_ASSERT(std::dynamic_pointer_cast<OmniStreamerStepHook>(_install_omni_streamer_hook()),
+                        "Streaming the thinker's output to a talker cannot be combined with this model's step work");
+        request_payloads = {std::make_shared<OmniStreamerPayload>(omni_streamer)};
+    }
 
     std::vector<GenerationHandle> generations;
     try {
@@ -1207,32 +1593,31 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
             const bool has_valid_lm_extra_inputs =
                 lm_extra_inputs_list.has_value() && request_id < lm_extra_inputs_list->size();
 
-            generations.push_back(add_request(
+            generations.push_back(_add_request(
                 request_id,
                 input_ids[request_id],
                 sampling_params[request_id],
                 has_valid_prompt_ids ? std::make_optional((*prompt_ids)[request_id]) : std::nullopt,
-                has_valid_lm_extra_inputs ? std::make_optional((*lm_extra_inputs_list)[request_id]) : std::nullopt));
+                has_valid_lm_extra_inputs ? std::make_optional((*lm_extra_inputs_list)[request_id]) : std::nullopt,
+                request_payloads.empty() ? nullptr : request_payloads[request_id]));
         }
+        // The request's hook state owns the bridge now and closes it when the request is removed.
+        omni_streamer.reset();
+        // A throwing start() must fail the added requests too, so their hook states close the omni bridge.
+        streamer_ptr->start();
     } catch (...) {
         for (size_t request_id = 0; request_id < generations.size(); ++request_id) {
             discard_awaiting_request(request_id);
         }
         throw;
     }
+    request_payloads.clear();
 
     auto all_requests =
         get_awaiting_requests();  // we need to store all requests to get results from them once generation has finished
 
     GenerationHandle& generation = generations.at(0);
 
-    // Build the bridge forwarder after add_request so the sequence it follows exists.
-    OmniStepForwarder omni_forwarder(omni_streamer, all_requests);
-    omni_streamer.reset();
-    // The last step finishes the request before the bridge sees its tokens, and cancel() cannot undo that.
-    bool cancelled_by_omni_streamer = false;
-
-    streamer_ptr->start();
     m_sampler->clear_structured_output_compile_times();
     while (has_non_finished_requests()) {
         try {
@@ -1252,21 +1637,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
             }
 
             stream_tokens(streamer_ptr, generation);
-
-            switch (omni_forwarder.flush()) {
-            case StreamingStatus::CANCEL:
-                generation->cancel();
-                cancelled_by_omni_streamer = true;
-                break;
-            case StreamingStatus::STOP:
-                generation->stop();
-                break;
-            case StreamingStatus::TOOL_CALL_STOP:
-                generation->stop(GenerationFinishReason::TOOL_CALL);
-                break;
-            default:
-                break;
-            }
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             bool pipeline_failed = false;
@@ -1280,8 +1650,6 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
                 } catch (...) {
                 }
             }
-            // Released before the text streamer is joined, so the talker never waits on user callbacks.
-            omni_forwarder.abandon();
             try {
                 streamer_ptr->end();
             } catch (...) {
@@ -1296,16 +1664,16 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         raw_perf_counters.m_grammar_compile_times.emplace_back(t);
     }
 
-    // Closed before the text streamer: joining that one waits on user callbacks, which must neither
-    // delay the talker's last read nor, by throwing, abandon a finished run. A cancelled response is
-    // dropped, so the talker must not voice it to its end.
-    if (cancelled_by_omni_streamer || generation->get_status() == GenerationStatus::CANCEL) {
-        omni_forwarder.abandon();
-    } else {
-        omni_forwarder.end();
-    }
     // waiting for completion of streaming
     streamer_ptr->end();
+
+    // A request that failed alone leaves the pipeline usable, but its caller still gets the error.
+    for (const GenerationHandle& handle : generations) {
+        if (handle->get_status() == GenerationStatus::FAILED) {
+            handle->read_all();
+            OPENVINO_THROW("Internal error: request failed without an error");
+        }
+    }
 
     OPENVINO_ASSERT(m_requests.empty(),
                     "Internal error: current request is supposed to be dropped within step() function as completed");
@@ -1328,7 +1696,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
         result.m_token_id_logprobs.resize(num_outputs);
         result.m_status = request->get_generation_stream()->get_status();
 
-        // Always collect intermediate hidden states when model outputs them.
+        // Rows exist only for requests that exported Accumulate (return_omni_outputs or the omni streamer hook).
         result.m_intermediate_hidden_states.resize(num_outputs);
         result.m_full_token_ids.resize(num_outputs);
         const auto& prompt_ids = request->get_prompt_ids();
@@ -1395,6 +1763,17 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
         const bool is_cancelled = request->handle_cancelled();
 
         if (is_finished || is_stopped || is_cancelled) {
+            const auto& sequences = request->get_sequences();
+            const bool is_out_of_memory =
+                std::any_of(sequences.begin(), sequences.end(), [](const Sequence::Ptr& sequence) {
+                    return sequence->out_of_memory();
+                });
+            const auto status = is_cancelled       ? GenerationStatus::CANCEL
+                                : is_stopped       ? GenerationStatus::STOP
+                                : is_out_of_memory ? GenerationStatus::IGNORED
+                                                   : GenerationStatus::FINISHED;
+            _end_speculation_request(request, status);
+            _end_step_state(request, status);
             if (!request->notified_terminal()) {
                 _commit_perf_metrics(request);
                 if (is_finished) {
@@ -1443,15 +1822,231 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reset_cache_usage_stat
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
+    std::exception_ptr first_error;
+    // A throwing after_remove_request must not skip clear_request_info, or a sampler context keeps a reference
+    // to the destroyed step state. The error fails the pipeline after cleanup instead.
+    const auto end_request = [this, &first_error](const SequenceGroup::Ptr& request) {
+        _end_failed_request(request, "dropped", first_error);
+        // Another caller may own the request, so its handle must end instead of waiting for a step.
+        request->fail_generation(std::make_exception_ptr(std::runtime_error(
+            "Request " + std::to_string(request->get_request_id()) + " was dropped because generation failed")));
+    };
     for (const std::shared_ptr<ov::genai::SequenceGroup> request : m_requests) {
-        for (const auto& sequence : request->get_sequences()) {
-            if (m_scheduler->has_block_table(sequence->get_id())) {
-                m_scheduler->free_sequence(sequence->get_id());
-            }
-        }
+        end_request(request);
         m_sampler->clear_request_info(request->get_request_id());
     }
     m_requests.clear();
+    {
+        // A dropped request still waiting to be pulled would otherwise run on the next step without its state.
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        for (const auto& request : m_awaiting_requests) {
+            // end_request also frees blocks that prefix caching restored when the request was added.
+            end_request(request);
+        }
+        m_awaiting_requests.clear();
+    }
+    // _fail_pipeline locks m_awaiting_requests_mutex, so it must run after the lock above is released.
+    if (first_error) {
+        _fail_pipeline(first_error);
+    }
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_step_state(const SequenceGroup::Ptr& request,
+                                                                         GenerationStatus status) {
+    const auto state = request->take_step_state();
+    if (!state) {
+        return;
+    }
+    OPENVINO_ASSERT(m_step_hook,
+                    "Request ", request->get_request_id(), " has step state but the pipeline has no step hook");
+    try {
+        m_step_hook->after_remove_request(*state, request, status);
+    } catch (...) {
+        if (status == GenerationStatus::FAILED) {
+            throw;
+        }
+        request->fail_generation(std::current_exception());
+        // A handle that already reported FINISHED or IGNORED cannot carry the error, so the step must fail instead.
+        if (request->get_generation_stream()->get_status() != GenerationStatus::FAILED) {
+            throw;
+        }
+        std::string message;
+        try {
+            throw;
+        } catch (const std::exception& error) {
+            message = error.what();
+        } catch (...) {
+            message = "unknown exception";
+        }
+        GENAI_WARN("Request %lu failed in the step hook's after_remove_request, status %d: %s",
+                   static_cast<unsigned long>(request->get_request_id()),
+                   static_cast<int>(status),
+                   message.c_str());
+    }
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_speculation_request(const SequenceGroup::Ptr& request,
+                                                                                  GenerationStatus status) {
+    if (m_speculation_requests.erase(request->get_request_id()) > 0) {
+        m_speculation_hook->on_request_removed(request->get_request_id(), status);
+    }
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_failed_request(const SequenceGroup::Ptr& request,
+                                                                             const char* action,
+                                                                             std::exception_ptr& first_error) {
+    const auto guarded = [&request, action, &first_error](const auto& stage) {
+        try {
+            stage();
+        } catch (...) {
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+            std::string message;
+            try {
+                throw;
+            } catch (const std::exception& error) {
+                message = error.what();
+            } catch (...) {
+                message = "unknown exception";
+            }
+            GENAI_WARN("Request %lu failed while being %s: %s",
+                       static_cast<unsigned long>(request->get_request_id()),
+                       action,
+                       message.c_str());
+        }
+    };
+    // Separate stages, so a failed free_sequence still frees later sequences and ends the request in both hooks.
+    for (const auto& sequence : request->get_sequences()) {
+        guarded([this, &sequence] {
+            if (m_scheduler->has_block_table(sequence->get_id())) {
+                m_scheduler->free_sequence(sequence->get_id());
+            }
+        });
+    }
+    guarded([this, &request] {
+        _end_speculation_request(request, GenerationStatus::FAILED);
+    });
+    guarded([this, &request] {
+        _end_step_state(request, GenerationStatus::FAILED);
+    });
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_release_failed_requests(
+    const std::vector<SequenceGroup::Ptr>& failed) {
+    std::exception_ptr first_error;
+    for (const auto& request : failed) {
+        // A throwing hook must not skip clear_request_info or the other requests; step() fails the pipeline after.
+        _end_failed_request(request, "released", first_error);
+        m_sampler->clear_request_info(request->get_request_id());
+        m_requests.erase(std::remove(m_requests.begin(), m_requests.end(), request), m_requests.end());
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+}
+
+std::vector<SequenceGroup::Ptr> ContinuousBatchingPipeline::ContinuousBatchingImpl::_collect_step_requests() const {
+    std::vector<SequenceGroup::Ptr> requests;
+    for (const SequenceGroup::Ptr& request : m_requests) {
+        if (!request->get_step_state() || !request->is_scheduled() || !request->requires_sampling() ||
+            request->handle_stopped() || request->handle_cancelled()) {
+            continue;
+        }
+        OPENVINO_ASSERT(request->num_total_seqs() == 1 && request->num_running_seqs() == 1,
+                        "A request with step state must have one sequence, and it must be running, request ",
+                        request->get_request_id(),
+                        " has ",
+                        request->num_total_seqs(),
+                        " sequences, ",
+                        request->num_running_seqs(),
+                        " running");
+        requests.push_back(request);
+    }
+    return requests;
+}
+
+std::vector<SequenceGroup::Ptr> ContinuousBatchingPipeline::ContinuousBatchingImpl::_apply_request_outcomes(
+    const std::vector<SequenceGroup::Ptr>& requests,
+    std::vector<IStepHook::RequestOutcome> outcomes,
+    SamplerOutput& sampler_output) {
+    OPENVINO_ASSERT(outcomes.size() == requests.size(),
+                    "A step hook must return one outcome per request, got ",
+                    outcomes.size(),
+                    " for ",
+                    requests.size());
+    std::vector<SequenceGroup::Ptr> failed;
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto& request = requests[i];
+        const auto& outcome = outcomes[i];
+        const auto request_id = request->get_request_id();
+        if (outcome.error) {
+            OPENVINO_ASSERT(!outcome.next_embedding && !outcome.position_ids && !outcome.ending,
+                            "A failed request must return nothing else, request ",
+                            request_id);
+            GENAI_DEBUG("A step hook failed request %lu", static_cast<unsigned long>(request_id));
+            request->fail_generation(outcome.error);
+            failed.push_back(request);
+            continue;
+        }
+        // The sampler may have finished the only sequence, so it is no longer among the running ones.
+        const auto& sequence = request->get_sequences().front();
+        OPENVINO_ASSERT(!(outcome.ending && outcome.next_embedding),
+                        "A request that ends must not return a next input, request ",
+                        request_id);
+        const bool goes_on = !outcome.ending && !sequence->has_finished();
+        if (m_model_input_type == ModelInputType::EMBEDDINGS && !m_inputs_embedder && goes_on &&
+            !(outcome.next_embedding && outcome.position_ids)) {
+            GENAI_DEBUG("A step hook gave no next input to request %lu", static_cast<unsigned long>(request_id));
+            request->fail_generation(missing_next_input_error(request_id));
+            failed.push_back(request);
+            continue;
+        }
+        OPENVINO_ASSERT(!outcome.position_ids || outcome.next_embedding,
+                        "Position ids need a next input, request ",
+                        request_id);
+        if (outcome.next_embedding) {
+            m_model_runner->append_generated_embedding(request,
+                                                       sequence,
+                                                       *outcome.next_embedding,
+                                                       outcome.position_ids);
+        }
+        if (outcome.ending) {
+            _apply_model_ending(request, *outcome.ending, sampler_output);
+        }
+    }
+    return failed;
+}
+
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::_apply_model_ending(const SequenceGroup::Ptr& request,
+                                                                             const IStepHook::Ending& ending,
+                                                                             SamplerOutput& sampler_output) {
+    OPENVINO_ASSERT(ending.status == GenerationStatus::FINISHED || ending.status == GenerationStatus::STOP ||
+                        ending.status == GenerationStatus::CANCEL,
+                    "A model can end a request only as FINISHED, STOP or CANCEL, got ",
+                    static_cast<int>(ending.status));
+    const bool sampler_finished = request->has_finished();
+    const auto stream = request->get_generation_stream();
+    if (ending.status == GenerationStatus::CANCEL) {
+        stream->cancel();
+        // Results read the sequence reason, which is NONE or the sampler's LENGTH here, not the model's.
+        set_finish_reason(request->get_sequences(), ending.reason);
+    } else if (ending.status == GenerationStatus::STOP) {
+        const auto reason = model_stop_reason(ending.reason);
+        stream->stop(reason);
+        if (sampler_finished) {
+            // A stop on the last allowed token: results read the sequence reason first, so LENGTH must not stay.
+            set_finish_reason(request->get_sequences(), reason);
+        }
+    } else if (sampler_finished) {
+        set_finish_reason(request->get_sequences(), ending.reason);
+    } else {
+        for (const auto& sequence : request->get_running_sequences()) {
+            sequence->set_status(SequenceStatus::FINISHED);
+            sequence->set_finish_reason(ending.reason);
+            sampler_output.m_dropped_sequences.push_back(sequence->get_id());
+        }
+    }
 }
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_throw_if_failed() const {
@@ -1466,6 +2061,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
         return;
     }
     m_failure = std::move(error);
+    if (m_speculation_hook) {
+        m_speculation_hook->on_pipeline_failed(m_failure);
+    }
 
     for (const SequenceGroup::Ptr& request : m_requests) {
         request->fail_generation(m_failure);
@@ -1489,6 +2087,13 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
             if (sequence_released) {
                 m_seq_group_id_to_cache_eviction_algo_map.erase(sequence->get_id());
             }
+        }
+        // Separate stages, so a failed hook teardown still drops the sampler callbacks bound to the ended state.
+        try {
+            _end_speculation_request(request, GenerationStatus::FAILED);
+            _end_step_state(request, GenerationStatus::FAILED);
+        } catch (...) {
+            released = false;
         }
         try {
             m_sampler->clear_request_info(request->get_request_id());

@@ -129,7 +129,7 @@ auto omni_pipeline_docstring = R"(
     For Qwen3-Omni, composes a VLM pipeline (text generation with hidden-state collection) with
     a Qwen3-Omni speech pipeline (Talker + CodePredictor + Code2Wav). LFM3-Omni has no separate
     talker: its language model emits text and speech frames in one stream, so speech is decoded
-    inside the VLM (SDPA backend) and get_talker() returns None. Each `generate` call takes two
+    inside the VLM, on the PA or SDPA backend, and get_talker() returns None. Each `generate` call takes two
     configs: a `GenerationConfig text_config` (thinker) and an `OmniTalkerSpeechConfig
     talker_speech_config` (talker + speech). Speech generation is gated per-call by
     `talker_speech_config.return_audio`.
@@ -137,9 +137,8 @@ auto omni_pipeline_docstring = R"(
     Two construction paths:
 
       - Path-based: OmniPipeline(models_path, device, **properties) loads VLM and speech
-        models from a single directory. For LFM3-Omni it selects ATTENTION_BACKEND=SDPA unless the
-        property is set, because speech output needs SDPA. With PA, generate() supports text output
-        only and raises if return_audio is True.
+        models from a single directory. For LFM3-Omni it loads only the VLM, which decodes the speech
+        itself.
 
       - DI: OmniPipeline(vlm_pipeline, talker) reuses an externally-loaded VLMPipeline
         and a TalkerBase subclass for independent device choices or custom backends.
@@ -436,7 +435,9 @@ void init_omni_pipeline(py::module_& m) {
                 Talker constructor.
                 model_dir (os.PathLike): Folder with Qwen3-Omni speech submodels + config.json.
                 device (str): Device to run inference on (e.g., CPU, GPU).
-                kwargs: Device properties.
+                kwargs: Device properties. ATTENTION_BACKEND="PA" or a scheduler_config runs the talker
+                    model on continuous batching (PagedAttention) instead of a stateful infer request;
+                    CPU only is validated.
              )")
         .def(py::init([](const ov::genai::ModelsMap& models_map,
                          const OmniTalkerSpeechConfig& config,
@@ -465,7 +466,8 @@ void init_omni_pipeline(py::module_& m) {
                 config_dir_path (os.PathLike): Folder with config.json and optional generation_config.json.
                 device_mapping (dict[str, str]): Submodel name -> device; entries absent from this map
                     fall back to CPU, while submodels absent from models_map stay unavailable.
-                kwargs: Device properties.
+                kwargs: Device properties. ATTENTION_BACKEND="PA" or a scheduler_config runs the talker
+                    model on continuous batching, as in the constructor above.
              )");
 
     talker_base.def("generate",

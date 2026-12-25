@@ -177,7 +177,7 @@
     python -m pip install --no-deps "git+https://github.com/huggingface/optimum-intel.git@c46fb912366bc9d25b8395621d885a457369228d#egg=optimum-intel"
     # TODO(CVS-198293): Drop manual dependencies and the commit pin when Qwen supports a Gradio release with Pillow 13.
     python -m pip install --no-deps qwen-tts==0.1.1 "gradio @ git+https://github.com/gradio-app/gradio.git@d6972ed9d1185634cea083e0263839543d5ceb8d"
-    python -m pytest -s -v tests/python_tests/test_qwen3_tts_pipeline.py --override-ini cache_dir=/mount/caches/pytest/
+    python -m pytest -s -v tests/python_tests/test_qwen3_tts_pipeline.py tests/python_tests/test_qwen3_tts_pa.py --override-ini cache_dir=/mount/caches/pytest/
   timeout: 90
   components:
     - speech_generation
@@ -208,12 +208,13 @@
 # - name: API tests
 #   cmd: |-
 #     # lfm2 conversion fails in CI: CVS-195736
-#     python -m pytest -v ./tests/python_tests/test_continuous_batching.py -k "not eagle3 and not qwen35_mtp and not transformers_lower_v5 and not lfm2" -m "not vlm and not real_models and not nightly" ./tests/python_tests/test_generation_config.py ./tests/python_tests/test_sampling.py ./tests/python_tests/test_logprobs.py ./tests/python_tests/test_text_streamer.py
+#     python -m pytest -v ./tests/python_tests/test_continuous_batching.py -k "not eagle3 and not qwen35_mtp and not transformers_lower_v5 and not lfm2" -m "not vlm and not real_models and not nightly" ./tests/python_tests/test_generation_config.py ./tests/python_tests/test_sampling.py ./tests/python_tests/test_logprobs.py ./tests/python_tests/test_text_streamer.py ./tests/python_tests/test_prompt_lookup.py
 #   timeout: 60
 #   components:
 #     - continuous_batching
 #     - sampling
 #     - text_streamer
+#     - prompt_lookup
 
 # Test timed out on Windows. Ticket: 198295
 # - name: Rag tests
@@ -315,7 +316,7 @@
   cmd: |-
     python -m pip install git+https://github.com/openvino-agent/optimum-intel.git@support_mtp
     python -m pip install transformers==5.8.0
-    python -m pytest -v ./tests/python_tests/test_stateful_speculative_decoding.py -k "gemma4_mtp"
+    python -m pytest -v ./tests/python_tests/test_stateful_speculative_decoding.py ./tests/python_tests/test_gemma4_mtp_cb.py -k "gemma4_mtp"
   timeout: 90
   components:
     - speculative_decoding

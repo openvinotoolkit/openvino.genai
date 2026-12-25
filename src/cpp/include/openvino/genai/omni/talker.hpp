@@ -148,6 +148,9 @@ public:
     /// `openvino_talker_model.xml`, `openvino_code_predictor_model.xml`,
     /// `openvino_code2wav_model.xml`, plus the talker text-embedding and projection
     /// submodels. The directory must contain `config.json` (used for talker config).
+    /// @param properties Passed to ov::Core::compile_model() for every submodel. `ATTENTION_BACKEND="PA"` or a
+    /// `scheduler_config` runs the talker model on continuous batching (PagedAttention) instead of a stateful
+    /// infer request; CPU only is validated.
     Talker(const std::filesystem::path& model_dir, const std::string& device, const ov::AnyMap& properties = {});
 
     /// @brief Construct from in-memory model IRs (blob deployment / per-submodel device placement).
@@ -158,7 +161,8 @@ public:
     /// `generation_config.json` (sampling defaults).
     /// @param device_mapping Submodel name -> device. Entries absent from this map fall back to
     /// "CPU"; submodels absent from `models_map` remain unavailable and fail the availability check.
-    /// @param properties Passed to ov::Core::compile_model() for every submodel.
+    /// @param properties Passed to ov::Core::compile_model() for every submodel. `ATTENTION_BACKEND="PA"` or a
+    /// `scheduler_config` runs the talker model on continuous batching, as in the constructor above.
     Talker(const ModelsMap& models_map,
            const OmniTalkerSpeechConfig& config,
            const std::filesystem::path& config_dir_path,

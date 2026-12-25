@@ -48,7 +48,9 @@ public:
      * Initializes text to speech pipelines from a folder with models and performs compilation after it
      * @param models_path A models path to read models and config files from
      * @param device A single device used for all models
-     * @param properties Properties to pass to 'compile_model' or other pipeline properties like LoRA adapters
+     * @param properties Properties to pass to 'compile_model' or other pipeline properties like LoRA adapters.
+     * For Qwen3-TTS, ATTENTION_BACKEND="PA" or a scheduler_config runs the talker with continuous batching
+     * (PagedAttention) and batches all texts of one generate() call. The stateful SDPA talker is the default.
      */
     Text2SpeechPipeline(const std::filesystem::path& models_path,
                         const std::string& device,
