@@ -97,7 +97,7 @@ def run_image_generation(image_param, num, image_id, pipe, args, iter_data_list,
             log.warning("Qwen-Image-2.1 does not support strength; ignoring it.")
         if "guidance_scale" in input_args:
             input_args["true_cfg_scale"] = input_args.pop("guidance_scale")
-            input_args["negative_prompt"] = [""] * args["batch_size"]
+            input_args["negative_prompt"] = ""
     else:
         tokenizer = pipe.tokenizer
     input_data = tokenizer(input_text, return_tensors="pt")
@@ -109,7 +109,7 @@ def run_image_generation(image_param, num, image_id, pipe, args, iter_data_list,
         for bs_idx, in_text in enumerate(input_text_list):
             llm_bench_utils.output_file.output_image_input_text(in_text, args, image_id, bs_idx, proc_id)
     start = time.perf_counter()
-    res = pipe(prompt=input_text_list, **input_args, num_images_per_prompt=args["batch_size"]).images
+    res = pipe(prompt=input_text, **input_args, num_images_per_prompt=args["batch_size"]).images
     end = time.perf_counter()
     generation_time = end - start
     memory_metrics = mem_consumption.iter_stop_and_collect_data(num)
