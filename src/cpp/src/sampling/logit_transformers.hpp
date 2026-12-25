@@ -189,6 +189,9 @@ protected:
 
 // Min-P sampling (Nguyen et al., arXiv 2407.01082, ICLR 2025): keep tokens whose probability is at least min_p * p_max,
 // where p_max is the probability of the most likely token after Temperature.
+// A re-analysis (Schaeffer et al., NeurIPS 2026 Reproducibility Track, https://openreview.net/forum?id=rCupWGkP6W)
+// found that min-p did not outperform baseline samplers such as top-p in quality, nor in diversity, nor in the tradeoff
+// between quality and diversity.
 //
 // This runs AFTER TemperatureLogitTransform (which normalises m_vector to probabilities)
 // and BEFORE TopPFilter (which applies nucleus truncation on the surviving set).
