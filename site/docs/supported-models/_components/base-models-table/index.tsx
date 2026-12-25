@@ -33,6 +33,8 @@ export const LinksCell = ({ links }: { links: string[] }) => (
   </td>
 );
 
-export const StatusCell = ({ value }: { value: boolean }) => (
-  <td style={{ textAlign: 'center' }}>{value ? '✅' : '❌'}</td>
+export const StatusCell = ({ value, rowSpan }: { value: boolean; rowSpan?: number }) => (
+  <td style={{ textAlign: 'center' }} rowSpan={rowSpan}>
+    {value ? '✅' : '❌'}
+  </td>
 );

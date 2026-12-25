@@ -487,7 +487,6 @@ EncodedResults StatefulGemma4MTPLLMPipeline::generate_tokens(const EncodedInputs
         });
     }
 
-    m_streaming_was_cancelled = streaming_status == StreamingStatus::CANCEL;
     if (streamer_ptr) {
         streamer_ptr->end();
     }
@@ -528,15 +527,8 @@ EncodedResults StatefulGemma4MTPLLMPipeline::generate_tokens(const EncodedInputs
     results.perf_metrics = m_sd_perf_metrics;
     results.extended_perf_metrics = std::make_shared<SDPerModelsPerfMetrics>(m_sd_perf_metrics);
 
-    if (!m_is_chat_active) {
-        m_target->reset_state();
-    }
-    return results;
-}
-
-void StatefulGemma4MTPLLMPipeline::finish_chat() {
-    StatefulSpeculativePipelineBase::finish_chat();
     m_target->reset_state();
+    return results;
 }
 
 SpeculativeDecodingMetrics StatefulGemma4MTPLLMPipeline::get_speculative_decoding_metrics() const {

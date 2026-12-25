@@ -15,6 +15,7 @@
 #include "openvino/core/any.hpp"
 #include "openvino/genai/automatic_speech_recognition/generation_config.hpp"
 #include "openvino/genai/automatic_speech_recognition/perf_metrics.hpp"
+#include "openvino/genai/automatic_speech_recognition/streaming_session.hpp"
 #include "openvino/genai/llm_pipeline.hpp"
 
 namespace ov::genai {
@@ -86,7 +87,8 @@ class ASRPipelineImplBase;
 class ASRForcedAligner;
 
 class OPENVINO_GENAI_EXPORTS ASRPipeline {
-    std::unique_ptr<ASRPipelineImplBase> m_impl;
+    std::shared_ptr<ASRPipelineImplBase> m_impl;
+    friend class ASRStreamingSession;
 
 public:
     ASRPipeline(const std::filesystem::path& models_path, const std::string& device, const ov::AnyMap& properties = {});
@@ -97,6 +99,9 @@ public:
         : ASRPipeline(models_path, device, ov::AnyMap{std::forward<Properties>(properties)...}) {}
 
     ~ASRPipeline();
+
+    ASRPipeline(const ASRPipeline&) = delete;
+    ASRPipeline& operator=(const ASRPipeline&) = delete;
 
     /**
      * @brief Transcribes a single audio input or a batch of audio inputs.
@@ -131,5 +136,29 @@ public:
  * timestamps are requested. Currently supported only for Qwen3-ASR.
  */
 static constexpr ov::Property<std::shared_ptr<ASRForcedAligner>> forced_aligner{"forced_aligner"};
+
+/**
+ * @brief Maximum length in seconds of an audio chunk processed by one model inference.
+ *
+ * Constructor-only property. Longer audio is split into chunks of at most this length, and the results are merged.
+ * Supported only for SenseVoiceSmall. If not set, CPU and GPU do not split audio and NPU uses 30 seconds.
+ */
+static constexpr ov::Property<size_t> chunk_length_s{"chunk_length_s"};
+
+/**
+ * @brief Whether the NPU model masks the padding of the audio.
+ *
+ * Constructor-only property, `true` by default. Supported only for SenseVoiceSmall on NPU.
+ * NPU runs a fixed input size, so shorter audio is padded and the padding is masked.
+ * Set to `false` to skip masking the padding. This lowers latency (for example, with a 5 s chunk the NPU inference
+ * latency is about 17% lower and the first token latency about 11% lower), but audio much shorter than
+ * `chunk_length_s` can be transcribed less accurately.
+ *
+ * Example, for speech segments of about 5 s:
+ * @code
+ * ov::genai::ASRPipeline pipe(models_path, "NPU", ov::genai::chunk_length_s(5), ov::genai::mask_padding(false));
+ * @endcode
+ */
+static constexpr ov::Property<bool> mask_padding{"mask_padding"};
 
 }  // namespace ov::genai

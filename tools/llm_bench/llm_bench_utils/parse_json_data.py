@@ -72,16 +72,17 @@ def parse_video_json_data(json_data_list):
     video_param_list = []
     for json_data in json_data_list:
         video_param = create_base_prompt(json_data)
-        for param in ["width", "height", "num_steps", "num_frames", "frame_rate"]:
+        for param in ["width", "height", "num_steps", "num_frames"]:
             if param in json_data:
                 video_param[param] = int(json_data[param])
 
-        for param in ["guidance_scale", "guidance_rescale"]:
+        for param in ["frame_rate", "guidance_scale", "guidance_rescale"]:
             if param in json_data:
                 video_param[param] = float(json_data[param])
 
-        if "media" in json_data:
-            video_param["media"] = json_data["media"]
+        for param in ["media", "negative_prompt"]:
+            if param in json_data:
+                video_param[param] = json_data[param]
 
         video_param_list.append(video_param)
     return video_param_list
