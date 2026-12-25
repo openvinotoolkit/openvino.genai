@@ -16,6 +16,7 @@
 #include "openvino/runtime/auto/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "sampling/sampler.hpp"
+#include "npu_paged_kernel.hpp"
 #include "utils.hpp"
 #include "speculative_decoding/dflash_model_transforms.hpp"
 #include "visual_language/continuous_batching_adapter.hpp"
@@ -443,6 +444,8 @@ public:
         utils::extract_extensions_to_core(properties_copy);
         auto language_model = utils::singleton_core().read_model(
             language_model_path, {}, utils::get_model_properties(properties_copy, "language_model"));
+        OPENVINO_ASSERT(device != "NPU" || !language_model->has_rt_info("npu_paged_kernel"),
+                        "This model has paged attention in its own NPU kernel, set NPU_USE_NPUW=NO");
         initialize_from_model_and_dir(language_model, models_dir, device, properties_copy);
     }
 

@@ -1,0 +1,106 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+
+#include "npu_paged_kernel.hpp"
+
+#include <algorithm>
+#include <set>
+
+#include "utils.hpp"
+
+namespace {
+
+// Increase it when what continuous batching binds or reads changes.
+constexpr int NPU_PAGED_KERNEL_VERSION = 1;
+
+bool is_filled_by_continuous_batching(const std::string& name) {
+    static const std::set<std::string> filled{"input_ids",
+                                              "inputs_embeds",
+                                              "per_layer_inputs",
+                                              "token_type_ids",
+                                              "position_ids",
+                                              "past_lens",
+                                              "subsequence_begins",
+                                              "block_indices",
+                                              "block_indices_begins",
+                                              "max_context_len",
+                                              "score_aggregation_window",
+                                              "sampled_tokens_indices"};
+    return filled.count(name) != 0 || name.rfind("key_cache.", 0) == 0 || name.rfind("value_cache.", 0) == 0;
+}
+
+void check_interface(const std::shared_ptr<ov::Model>& model) {
+    const int version = model->has_rt_info("npu_paged_kernel", "version")
+                            ? model->get_rt_info<int>({"npu_paged_kernel", "version"})
+                            : 0;
+    OPENVINO_ASSERT(version == NPU_PAGED_KERNEL_VERSION,
+                    "The NPU paged-kernel model has interface version ",
+                    version,
+                    " (0 means none), expected ",
+                    NPU_PAGED_KERNEL_VERSION,
+                    ": build the model again");
+    // an input that is not filled would be read as garbage
+    for (const auto& input : model->inputs()) {
+        const auto& names = input.get_names();
+        OPENVINO_ASSERT(std::any_of(names.begin(), names.end(), is_filled_by_continuous_batching),
+                        "Continuous batching does not fill the input ",
+                        input.get_any_name(),
+                        " of the NPU paged-kernel model");
+    }
+    model->input("sampled_tokens_indices");  // throws: without it the sampler expects the logits of every token
+
+    const ov::PartialShape position_ids = model->input("position_ids").get_partial_shape();
+    OPENVINO_ASSERT(position_ids.is_static() && position_ids.size() == 1,
+                    "position_ids of the NPU paged-kernel model must have a static shape [tokens], got ",
+                    position_ids);
+    const ov::PartialShape key_cache = model->input("key_cache.0").get_partial_shape();
+    OPENVINO_ASSERT(key_cache.is_static(), "key_cache.0 of the NPU paged-kernel model must be static, got ", key_cache);
+    const ov::PartialShape logits = model->output("logits").get_partial_shape();
+    OPENVINO_ASSERT(logits.is_static() && logits.size() == 3 && logits[0] == 1 && logits[1] == 1,
+                    "The NPU paged-kernel model must return logits of shape [1, 1, vocab_size], got ",
+                    logits);
+}
+
+}  // namespace
+
+namespace ov {
+namespace genai {
+namespace utils {
+
+bool use_npu_paged_kernel(const std::string& device,
+                          const std::shared_ptr<ov::Model>& model,
+                          const ov::AnyMap& properties) {
+    if (device != "NPU" || !model->has_rt_info("npu_paged_kernel")) {
+        return false;
+    }
+    OPENVINO_ASSERT(properties.count("NPU_USE_NPUW") != 0 && properties.at("NPU_USE_NPUW").as<std::string>() == "NO",
+                    "This model has paged attention in its own NPU kernel, set NPU_USE_NPUW=NO");
+    return true;
+}
+
+std::pair<ov::AnyMap, SchedulerConfig> npu_paged_kernel_config(const std::shared_ptr<ov::Model>& model,
+                                                               const ov::AnyMap& properties) {
+    check_interface(model);
+    // A model with recurrent or sliding-window state cannot rewind it
+    const bool can_rewind = model->get_rt_info<bool>({"npu_paged_kernel", "prefix_caching"});
+    auto [device_properties, scheduler_config] = extract_scheduler_config(properties);
+    if (properties.count(ov::genai::scheduler_config.name()) == 0) {
+        scheduler_config.enable_prefix_caching = can_rewind;
+    } else {
+        SchedulerConfig supported;
+        supported.enable_prefix_caching = scheduler_config.enable_prefix_caching;
+        OPENVINO_ASSERT(scheduler_config == supported,
+                        "The static shapes of this model set the KV cache and the batch: only enable_prefix_caching of "
+                        "scheduler_config can be changed");
+        OPENVINO_ASSERT(can_rewind || !scheduler_config.enable_prefix_caching,
+                        "This model keeps state that cannot be rewound, set enable_prefix_caching=False");
+    }
+    scheduler_config.num_kv_blocks = model->input("key_cache.0").get_shape().at(0);
+    scheduler_config.max_num_batched_tokens = model->input("position_ids").get_shape().at(0);
+    scheduler_config.max_num_seqs = 1;
+    return {device_properties, scheduler_config};
+}
+
+}  // namespace utils
+}  // namespace genai
+}  // namespace ov
