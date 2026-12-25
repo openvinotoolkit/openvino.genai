@@ -203,6 +203,9 @@ ov::genai::ImageGenerationPerfMetrics& unwrap<ov::genai::ImageGenerationPerfMetr
 
 ov::genai::ChatHistory unwrap_chat_history(const Napi::Env& env, const Napi::Value& value);
 
+/** @brief The history of a JS ChatHistory object (see ChatHistoryWrap::get_shared_value), nullptr for other values. */
+std::shared_ptr<ov::genai::ChatHistory> unwrap_shared_chat_history(const Napi::Env& env, const Napi::Value& value);
+
 /**
  * @brief  Template function to convert C++ data types into Javascript data types
  * @tparam TargetType Destinated Javascript data type.
