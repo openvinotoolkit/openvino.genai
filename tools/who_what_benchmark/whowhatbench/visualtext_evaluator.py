@@ -19,6 +19,7 @@ from .utils import (
     parquet_generate_tables,
     patched_parquet,
     prepare_default_data_image,
+    prepare_default_data_ocr,
     prepare_default_data_video,
     fix_phi3_v_eos_token_id,
 )
@@ -28,7 +29,7 @@ DEF_VIDEO_FRAMES_AMOUNT = 10
 DEF_VIDEO_FRAMES_AMOUNT_GEMMA4 = 32
 
 
-@register_evaluator("visual-text", "visual-video-text", "visual-text-only")
+@register_evaluator("visual-text", "visual-video-text", "visual-text-only", "visual-ocr")
 class VisualTextEvaluator(TextEvaluator):
     def __init__(
         self,
@@ -47,7 +48,7 @@ class VisualTextEvaluator(TextEvaluator):
         seqs_per_request=None,
         pruning_ratio=None,
         relevance_weight=None,
-        task_type: Literal["visual-text", "visual-video-text", "visual-text-only"] = "visual-text",
+        task_type: Literal["visual-text", "visual-video-text", "visual-text-only", "visual-ocr"] = "visual-text",
         frames_num: int | None = None,
         generation_config_extra=None,
         language="en",
@@ -56,6 +57,7 @@ class VisualTextEvaluator(TextEvaluator):
         self.processor = processor
         self.is_image_input = task_type == "visual-text"
         self.is_text_only = task_type == "visual-text-only"
+        self.is_ocr = task_type == "visual-ocr"
         self.frames_num = self._resolve_frames_num(frames_num, config)
         self.pruning_ratio = pruning_ratio
         self.relevance_weight = relevance_weight
@@ -215,6 +217,8 @@ class VisualTextEvaluator(TextEvaluator):
                     "images": [None] * len(prompts_list),
                     "videos": [None] * len(prompts_list),
                 }
+            elif self.is_ocr:
+                input_data = prepare_default_data_ocr(self.language, self.num_samples)
             elif self.is_image_input:
                 with patched_parquet(parquet_generate_tables):
                     input_data = list(prepare_default_data_image(self.num_samples))
