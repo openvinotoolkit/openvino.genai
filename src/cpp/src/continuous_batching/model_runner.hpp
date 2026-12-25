@@ -713,8 +713,13 @@ public:
             if (m_mtp_draft_positions) {
                 position_ids_shape = {total_num_tokens};
             } else {
-                auto position_ids_elem = sequence_groups[0]->get_running_sequences()[0]->get_position_ids_list();
-                position_ids_shape = position_ids_elem[0].get_shape();
+                const auto first_group_id = scheduler_output.m_scheduled_sequence_groups_ids.front();
+                const auto running_sequences = sequence_groups[first_group_id]->get_running_sequences();
+                OPENVINO_ASSERT(!running_sequences.empty(), "Expected a running sequence in the first scheduled group");
+                const auto& position_ids_list = running_sequences.front()->get_position_ids_list();
+                OPENVINO_ASSERT(!position_ids_list.empty() && position_ids_list.front(),
+                                "Expected position IDs for the first scheduled sequence");
+                position_ids_shape = position_ids_list.front().get_shape();
                 if (position_ids_shape.size() == 3) {
                     position_ids_shape[2] = total_num_tokens;
                 } else {
