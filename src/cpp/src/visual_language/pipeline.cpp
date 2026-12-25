@@ -9,6 +9,7 @@
 #include <random>
 
 #include "lm_encoding.hpp"
+#include "logger.hpp"
 #include "lora/helper.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/tokenizer.hpp"
@@ -591,6 +592,17 @@ public:
 
         auto [unified_prompt, image_sequence, video_sequence, audio_sequence] = m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
 
+        // A throw past this point leaves per-call embedder state, like visual token counts, set.
+        struct PromptCallRollback {
+            VLMPipelineImpl& pipe;
+            bool active = true;
+            ~PromptCallRollback() {
+                if (active) {
+                    pipe.recover_embedder_after_failed_call();
+                }
+            }
+        } prompt_call_rollback{*this};
+
         m_inputs_embedder->set_prompt_formatting(
             generation_config.apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
 
@@ -623,6 +635,7 @@ public:
         auto decode_end_time = std::chrono::steady_clock::now();
 
         m_inputs_embedder->get_cache_state().reset_state();
+        prompt_call_rollback.active = false;
 
         auto generate_end_time = std::chrono::steady_clock::now();
         decoded.perf_metrics = VLMPerfMetrics(encoded_result.perf_metrics);
@@ -771,6 +784,22 @@ public:
                 single_images.push_back(image);
             }
         }
+
+        // A failed call drops the KV cache. An empty token cache then makes the next call prefill
+        // the whole history, since the KV cache no longer holds any of it. Armed before process(),
+        // which truncates an edited history before it can throw.
+        struct ChatHistoryCallRollback {
+            VLMPipelineImpl& pipe;
+            VLMChatContext& chat_context;
+            bool active = true;
+            ~ChatHistoryCallRollback() {
+                if (active) {
+                    chat_context.rollback();
+                    pipe.drop_kv_cache();
+                }
+            }
+        } chat_history_call_rollback{*this, chat_context};
+
         auto processed_chat_data = chat_context.process(single_images, videos, videos_metadata, audios);
 
         perf_metrics.vlm_raw_metrics.vision_encoding_durations.emplace_back(processed_chat_data.vision_encoding_duration);
@@ -866,6 +895,7 @@ public:
         if (generation_finish_info.streaming_finish_status == ov::genai::GenerationStatus::CANCEL) {
             chat_context.rollback();
         }
+        chat_history_call_rollback.active = false;
 
         auto generate_end_time = std::chrono::steady_clock::now();
         decoded.perf_metrics = VLMPerfMetrics(encoded_result.perf_metrics);
@@ -976,6 +1006,28 @@ private:
         } else {
             m_language.reset_state();
         }
+    }
+
+    // Runs while a failed call unwinds, so it must not throw.
+    void recover_embedder_after_failed_call() noexcept {
+        try {
+            // Undoes model-specific embedder state the same way as a cancelled turn.
+            m_inputs_embedder->update_chat_history("", ov::genai::GenerationStatus::CANCEL);
+        } catch (const std::exception& error) {
+            GENAI_ERR("Failed to roll back the inputs embedder after a failed call: %s", error.what());
+        }
+        m_inputs_embedder->get_cache_state().reset_state();
+    }
+
+    // Runs while a failed call unwinds: throwing here would call std::terminate and hide the original error.
+    void drop_kv_cache() noexcept {
+        try {
+            reset_language_state();
+            m_language.get_tensor("attention_mask").set_shape({1, 0});
+        } catch (const std::exception& error) {
+            GENAI_ERR("Failed to reset the KV cache after a failed call: %s", error.what());
+        }
+        m_inputs_embedder->get_cache_state().reset_state();
     }
 
     void setup_generation_config(GenerationConfig& generation_config) {
