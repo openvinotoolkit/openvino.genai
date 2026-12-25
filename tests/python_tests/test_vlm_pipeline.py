@@ -3607,6 +3607,26 @@ def test_vlm_continuous_batching_echo_for_videochat(
             assert log_prob <= top.logprobs[0] <= 0.0
 
 
+def test_vlm_continuous_batching_beam_search_ngram_ban_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+):
+    max_new_tokens = 4
+    config = GenerationConfig(max_new_tokens=max_new_tokens, num_beams=2, no_repeat_ngram_size=1, echo=True)
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    for output in handle.read_all():
+        assert output.finish_reason == GenerationFinishReason.LENGTH
+        prompt, generated = output.generated_ids[:-max_new_tokens], output.generated_ids[-max_new_tokens:]
+        # The 1-gram ban meets the negative ids of the video embeddings in the prompt.
+        assert any(token < 0 for token in prompt)
+        assert len(set(generated)) == max_new_tokens
+        assert set(generated).isdisjoint(prompt)
+
+
 # The tokens tiny-random-qwen2vl generates for each prompt depend on the prompt tokens.
 PROMPT_DEPENDENT_GENERATION = [
     # A repetition penalty below 1 favours the prompt tokens.

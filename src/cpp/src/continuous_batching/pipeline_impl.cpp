@@ -1227,6 +1227,10 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
 
     auto all_requests =
         get_awaiting_requests();  // we need to store all requests to get results from them once generation has finished
+    // The results of the prompt tokens are read from the requests below, so the handles don't need a copy of them.
+    for (const SequenceGroup::Ptr& request : all_requests) {
+        request->skip_prompt_token_logprobs_in_handle_outputs();
+    }
 
     GenerationHandle& generation = generations.at(0);
 

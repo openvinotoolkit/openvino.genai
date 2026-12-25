@@ -559,6 +559,7 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     // Each is empty if not requested.
     std::vector<TokenLogprobs> m_prompt_top_logprobs;
     std::vector<std::vector<float>> m_prompt_token_id_logprobs;
+    bool m_skip_prompt_token_logprobs_in_handle_outputs = false;
     GenerationStream::Ptr m_generation_stream;
     size_t m_num_evicted_tokens = 0;
     bool m_has_echoed = false;
@@ -607,6 +608,9 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
 
     // Puts the top_logprobs and logprob_token_ids results of the prompt tokens [first, last) in front of the output's.
     void prepend_prompt_token_logprobs(GenerationOutput& output, size_t first, size_t last) const {
+        if (m_skip_prompt_token_logprobs_in_handle_outputs) {
+            return;
+        }
         if (!m_prompt_top_logprobs.empty()) {
             output.top_logprobs.insert(output.top_logprobs.begin(),
                                        m_prompt_top_logprobs.begin() + first,
@@ -1082,6 +1086,11 @@ public:
 
     const std::vector<std::vector<float>>& get_prompt_token_id_logprobs() const {
         return m_prompt_token_id_logprobs;
+    }
+
+    // For a caller that reads get_prompt_top_logprobs() and get_prompt_token_id_logprobs() instead of the handle.
+    void skip_prompt_token_logprobs_in_handle_outputs() {
+        m_skip_prompt_token_logprobs_in_handle_outputs = true;
     }
 
     SequenceGroupType get_sequence_group_type() const {
