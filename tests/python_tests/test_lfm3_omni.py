@@ -551,6 +551,26 @@ def test_seed_controls_speech(speech_pipe: ov_genai.OmniPipeline) -> None:
     assert not np.array_equal(speech(0), speech(1))
 
 
+def test_sampled_text_and_speech_follow_the_seed(speech_pipe: ov_genai.OmniPipeline) -> None:
+    # Runs on every platform, including Windows, where the sampled PA_MATCHES_SDPA_CASES entry is skipped.
+    def run(do_sample: bool) -> tuple[list[str], list[int], np.ndarray]:
+        text_config = _text_config(1000)
+        text_config.do_sample, text_config.temperature, text_config.top_p, text_config.rng_seed = do_sample, 0.7, 0.9, 5
+        speech_config = _speech_config(26, cp_temperature=0.5, cp_top_k=4, cp_repetition_penalty=2.0, rng_seed=7)
+        collector = TokenCollector()
+        result = speech_pipe.generate(
+            PROMPT, text_config=text_config, talker_speech_config=speech_config, streamer=collector
+        )
+        return result.texts, collector.tokens, _waveform(result)
+
+    texts, tokens, waveform = run(True)
+    again_texts, again_tokens, again_waveform = run(True)
+    assert again_texts == texts
+    assert again_tokens == tokens
+    np.testing.assert_array_equal(again_waveform, waveform)
+    assert run(False)[0] != texts
+
+
 def test_speech_only_mode(speech_pipe: ov_genai.OmniPipeline, frame_samples: int) -> None:
     collector = TokenCollector()
     result = speech_pipe.generate(
