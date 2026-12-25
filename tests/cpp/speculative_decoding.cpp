@@ -145,6 +145,26 @@ TEST(SDPerModelsPerfMetrics, DraftStepMetricsAreEvaluatedAndAccumulated) {
     }
 }
 
+TEST(SDPerModelsPerfMetrics, DraftTokenCountsAreAccumulated) {
+    ov::genai::SDPerModelsPerfMetrics first;
+    first.num_draft_tokens = 39;
+    first.num_accepted_tokens = 25;
+
+    ov::genai::SDPerModelsPerfMetrics second;
+    second.num_draft_tokens = 34;
+    second.num_accepted_tokens = 27;
+
+    auto sum = first + second;
+    EXPECT_EQ(sum.get_num_draft_tokens(), 73);
+    EXPECT_EQ(sum.get_num_accepted_tokens(), 52);
+    EXPECT_EQ(sum.get_num_rejected_tokens(), 21);
+    EXPECT_FLOAT_EQ(sum.get_draft_acceptance_rate(), 52.0f / 73.0f);
+
+    first += second;
+    EXPECT_EQ(first.get_num_draft_tokens(), 73);
+    EXPECT_FLOAT_EQ(first.get_draft_acceptance_rate(), 52.0f / 73.0f);
+}
+
 TEST(SDPerModelsPerfMetrics, DraftOverheadDiagnosticsReturnNanWithoutDenominator) {
     ov::genai::SDPerModelsPerfMetrics metrics;
 

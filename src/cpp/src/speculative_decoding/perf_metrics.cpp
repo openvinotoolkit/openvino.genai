@@ -243,6 +243,7 @@ ov::genai::SDPerModelsPerfMetrics ov::genai::SDPerModelsPerfMetrics::operator+(c
 
     // Keep aggregated accepted-token count even when token timestamps are unavailable after accumulation.
     result.num_accepted_tokens = num_accepted_tokens + right.num_accepted_tokens;
+    result.num_draft_tokens = num_draft_tokens + right.num_draft_tokens;
     result.raw_metrics.m_new_token_times.clear();
     result.main_model_metrics.raw_metrics.m_new_token_times.clear();
     result.draft_model_metrics.raw_metrics.m_new_token_times.clear();
