@@ -3,8 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include "gtest/gtest.h"
 
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
 #include "openvino/genai/speculative_decoding/perf_metrics.hpp"
 #include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
@@ -66,6 +70,27 @@ protected:
 
         bool can_publish_kv_only_completed_blocks() const {
             return _can_publish_kv_only_completed_blocks();
+        }
+
+        using ContinuousBatchingImpl::drop_requests;
+
+        void attach_dummy_model_runner() {
+            auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape::dynamic(1));
+            input->output(0).get_tensor().set_names({"input_ids"});
+            auto logits = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 8}, {0.0f});
+            logits->output(0).get_tensor().set_names({"logits"});
+            auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, ov::ParameterVector{input});
+            ov::Core core;
+            ov::InferRequest infer_request = core.compile_model(model, "CPU").create_infer_request();
+            m_model_runner = std::make_shared<ov::genai::ModelRunner>(std::move(infer_request), 4, 1);
+        }
+
+        ov::Tensor get_initial_hidden_state(uint64_t request_id) const {
+            return m_model_runner ? m_model_runner->get_initial_hidden_state(request_id) : ov::Tensor{};
+        }
+
+        void free_non_running_requests() {
+            _free_non_running_requests();
         }
 
     };
@@ -922,4 +947,174 @@ TEST_F(CBForSDTest, add_tokens__two_sequence) {
     ASSERT_NE(after.at(0).at(1).log_probs, before.at(0).at(1).log_probs);
     ASSERT_EQ(after.at(0).at(1).token_ids, tokens);
     ASSERT_EQ(after.at(0).at(1).log_probs, log_probs);
+}
+
+TEST_F(CBForSDTest, FinishRequestClearsInitialHiddenState) {
+    m_pipeline.attach_dummy_model_runner();
+    m_pipeline.enable_mtp_mode();
+
+    std::vector<int64_t> prompt{0, 1, 2, 3};
+    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 4}, prompt.data());
+    m_pipeline.add_request(0, input_tensor);
+    m_pipeline.add_request(1, input_tensor);
+
+    ov::Tensor hs0(ov::element::f32, ov::Shape{2, 1, 8});
+    std::fill_n(hs0.data<float>(), hs0.get_size(), 1.0f);
+    ov::Tensor hs1(ov::element::f32, ov::Shape{2, 1, 8});
+    std::fill_n(hs1.data<float>(), hs1.get_size(), 2.0f);
+
+    ov::genai::GeneratedSequence seq0({10}, {0.1f});
+    seq0.hidden_states = hs0;
+    ov::genai::GeneratedSequence seq1({20}, {0.2f});
+    seq1.hidden_states = hs1;
+
+    m_pipeline.update_request(0, {{0, seq0}}, true);
+    m_pipeline.update_request(1, {{0, seq1}}, true);
+
+    ASSERT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(0)));
+    ASSERT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(1)));
+
+    m_pipeline.finish_request(0);
+    EXPECT_FALSE(static_cast<bool>(m_pipeline.get_initial_hidden_state(0)));
+    EXPECT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(1)));
+
+    m_pipeline.finish_request();
+    EXPECT_FALSE(static_cast<bool>(m_pipeline.get_initial_hidden_state(1)));
+}
+
+TEST_F(CBForSDTest, FreeNonRunningAndDropRequestsClearInitialHiddenState) {
+    m_pipeline.attach_dummy_model_runner();
+    m_pipeline.enable_mtp_mode();
+
+    std::vector<int64_t> prompt{0, 1, 2, 3};
+    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 4}, prompt.data());
+    auto handle0 = m_pipeline.add_request(0, input_tensor);
+    auto handle1 = m_pipeline.add_request(1, input_tensor);
+    auto handle2 = m_pipeline.add_request(2, input_tensor);
+
+    ov::Tensor hs(ov::element::f32, ov::Shape{2, 1, 8});
+    std::fill_n(hs.data<float>(), hs.get_size(), 1.0f);
+
+    ov::genai::GeneratedSequence seq({10}, {0.1f});
+    seq.hidden_states = hs;
+
+    m_pipeline.update_request(0, {{0, seq}}, true);
+    m_pipeline.update_request(1, {{0, seq}}, true);
+    m_pipeline.update_request(2, {{0, seq}}, true);
+    ASSERT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(0)));
+    ASSERT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(1)));
+    ASSERT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(2)));
+
+    handle0->cancel();
+    m_pipeline.free_non_running_requests();
+    EXPECT_FALSE(static_cast<bool>(m_pipeline.get_initial_hidden_state(0)));
+    EXPECT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(1)));
+    EXPECT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(2)));
+
+    handle1->stop();
+    m_pipeline.free_non_running_requests();
+    EXPECT_FALSE(static_cast<bool>(m_pipeline.get_initial_hidden_state(1)));
+    EXPECT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(2)));
+
+    m_pipeline.drop_requests();
+    EXPECT_FALSE(static_cast<bool>(m_pipeline.get_initial_hidden_state(2)));
+}
+
+TEST_F(CBForSDTest, FailPipelineClearsInitialHiddenState) {
+    m_pipeline.attach_dummy_model_runner();
+    m_pipeline.enable_mtp_mode();
+
+    std::vector<int64_t> prompt{0, 1, 2, 3};
+    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 4}, prompt.data());
+    m_pipeline.add_request(0, input_tensor);
+
+    ov::Tensor hs(ov::element::f32, ov::Shape{2, 1, 8});
+    std::fill_n(hs.data<float>(), hs.get_size(), 1.0f);
+    ov::genai::GeneratedSequence seq({10}, {0.1f});
+    seq.hidden_states = hs;
+    m_pipeline.update_request(0, {{0, seq}}, true);
+    ASSERT_TRUE(static_cast<bool>(m_pipeline.get_initial_hidden_state(0)));
+
+    m_pipeline.fail_pipeline(std::make_exception_ptr(std::runtime_error("test failure")));
+    EXPECT_FALSE(static_cast<bool>(m_pipeline.get_initial_hidden_state(0)));
+}
+
+TEST_F(CBForSDTest, MtpHiddenStateSelectionCopiesInsteadOfAliasingBackingTensor) {
+    m_pipeline.attach_dummy_model_runner();
+    m_pipeline.enable_mtp_mode();
+
+    std::vector<int64_t> prompt{0, 1, 2, 3};
+    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 4}, prompt.data());
+    m_pipeline.add_request(0, input_tensor);
+
+    ov::Tensor init_hs(ov::element::f32, ov::Shape{3, 1, 8});
+    std::fill_n(init_hs.data<float>(), init_hs.get_size(), 0.5f);
+    ov::genai::GeneratedSequence init_seq({10, 11, 12}, {0.1f, 0.2f, 0.3f});
+    init_seq.hidden_states = init_hs;
+    m_pipeline.update_request(0, {{0, init_seq}}, true);
+
+    // Multi-row offset contiguous slice [2..4) from a nested ROI view
+    ov::Tensor full_buffer(ov::element::f32, ov::Shape{6, 1, 8});
+    for (size_t row = 0; row < 6; ++row) {
+        std::fill_n(full_buffer.data<float>() + row * 8, 8, static_cast<float>(row + 1));
+    }
+    auto [roi_begin, roi_end] = ov::genai::utils::make_roi(full_buffer.get_shape(), 0, 1, 5);
+    ov::Tensor roi_view(full_buffer, roi_begin, roi_end);
+    ov::genai::GeneratedSequence step1_seq({10, 11, 12, 13, 14}, {0.1f, 0.2f, 0.3f, 0.4f, 0.5f});
+    step1_seq.hidden_states = roi_view;
+    auto res1 = m_pipeline.update_request(0, {{0, step1_seq}}, true);
+    ASSERT_EQ(res1.removed_tokens_cnt, 0u);
+    ASSERT_EQ(res1.inserted_tokens_cnt, 2u);
+
+    ov::Tensor stored1 = m_pipeline.get_initial_hidden_state(0);
+    ASSERT_TRUE(static_cast<bool>(stored1));
+    ASSERT_EQ(stored1.get_shape(), (ov::Shape{2, 1, 8}));
+    EXPECT_NE(stored1.data<const float>(), roi_view.data<const float>() + 16);
+    std::fill_n(full_buffer.data<float>(), full_buffer.get_size(), -999.0f);
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_FLOAT_EQ(stored1.data<const float>()[i], 4.0f);
+        EXPECT_FLOAT_EQ(stored1.data<const float>()[8 + i], 5.0f);
+    }
+
+    // Zero-based single-row contiguous slice [0..1) smaller than backing tensor
+    ov::Tensor backing_zero(ov::element::f32, ov::Shape{2, 1, 8});
+    std::fill_n(backing_zero.data<float>(), 8, 10.0f);
+    std::fill_n(backing_zero.data<float>() + 8, 8, 20.0f);
+    ov::genai::GeneratedSequence step2_seq({10, 11, 12, 13, 99}, {0.1f, 0.2f, 0.3f, 0.4f, 0.6f});
+    step2_seq.hidden_states = backing_zero;
+    auto res2 = m_pipeline.update_request(0, {{0, step2_seq}}, true);
+    ASSERT_EQ(res2.removed_tokens_cnt, 1u);
+    ASSERT_EQ(res2.inserted_tokens_cnt, 1u);
+
+    ov::Tensor stored2 = m_pipeline.get_initial_hidden_state(0);
+    ASSERT_TRUE(static_cast<bool>(stored2));
+    ASSERT_EQ(stored2.get_shape(), (ov::Shape{1, 1, 8}));
+    EXPECT_NE(stored2.data<const float>(), backing_zero.data<const float>());
+    std::fill_n(backing_zero.data<float>(), backing_zero.get_size(), -888.0f);
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_FLOAT_EQ(stored2.data<const float>()[i], 10.0f);
+    }
+
+    // Zero-based multi-row contiguous slice [0..2)
+    ov::Tensor backing_full(ov::element::f32, ov::Shape{2, 1, 8});
+    std::fill_n(backing_full.data<float>(), 8, 30.0f);
+    std::fill_n(backing_full.data<float>() + 8, 8, 40.0f);
+    ov::genai::GeneratedSequence step3_seq({10, 11, 12, 13, 99, 100}, {0.1f, 0.2f, 0.3f, 0.4f, 0.6f, 0.7f});
+    step3_seq.hidden_states = backing_full;
+    auto res3 = m_pipeline.update_request(0, {{0, step3_seq}}, true);
+    ASSERT_EQ(res3.removed_tokens_cnt, 0u);
+    ASSERT_EQ(res3.inserted_tokens_cnt, 1u);
+
+    ov::Tensor stored3 = m_pipeline.get_initial_hidden_state(0);
+    ASSERT_TRUE(static_cast<bool>(stored3));
+    ASSERT_EQ(stored3.get_shape(), (ov::Shape{2, 1, 8}));
+    EXPECT_NE(stored3.data<const float>(), backing_full.data<const float>());
+    std::fill_n(backing_full.data<float>(), backing_full.get_size(), -777.0f);
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_FLOAT_EQ(stored3.data<const float>()[i], 30.0f);
+        EXPECT_FLOAT_EQ(stored3.data<const float>()[8 + i], 40.0f);
+    }
+
+    m_pipeline.finish_request(0);
+    EXPECT_FALSE(static_cast<bool>(m_pipeline.get_initial_hidden_state(0)));
 }

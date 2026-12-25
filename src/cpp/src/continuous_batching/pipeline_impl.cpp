@@ -1404,12 +1404,21 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
                 }
             }
 
+            const uint64_t request_id = request->get_request_id();
             for (const auto& sequence : request->get_sequences()) {
-                if (m_scheduler->has_block_table(sequence->get_id())) {
+                if (m_scheduler && m_scheduler->has_block_table(sequence->get_id())) {
                     m_scheduler->free_sequence(sequence->get_id());
                 }
             }
-            m_sampler->clear_request_info(request->get_request_id());
+            if (m_scheduler) {
+                m_scheduler->clear_expected_num_scheduled_tokens(request_id);
+            }
+            if (m_model_runner) {
+                m_model_runner->set_initial_hidden_state(request_id, ov::Tensor{});
+            }
+            if (m_sampler) {
+                m_sampler->clear_request_info(request_id);
+            }
             requests_iterator = m_requests.erase(requests_iterator);
         } else {
             requests_iterator++;
@@ -1444,12 +1453,21 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reset_cache_usage_stat
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
     for (const std::shared_ptr<ov::genai::SequenceGroup> request : m_requests) {
+        const uint64_t request_id = request->get_request_id();
         for (const auto& sequence : request->get_sequences()) {
-            if (m_scheduler->has_block_table(sequence->get_id())) {
+            if (m_scheduler && m_scheduler->has_block_table(sequence->get_id())) {
                 m_scheduler->free_sequence(sequence->get_id());
             }
         }
-        m_sampler->clear_request_info(request->get_request_id());
+        if (m_scheduler) {
+            m_scheduler->clear_expected_num_scheduled_tokens(request_id);
+        }
+        if (m_model_runner) {
+            m_model_runner->set_initial_hidden_state(request_id, ov::Tensor{});
+        }
+        if (m_sampler) {
+            m_sampler->clear_request_info(request_id);
+        }
     }
     m_requests.clear();
 }
@@ -1476,10 +1494,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
 
     const auto release_request = [this](const SequenceGroup::Ptr& request) noexcept {
         bool released = true;
+        const uint64_t request_id = request->get_request_id();
         for (const auto& sequence : request->get_sequences()) {
             bool sequence_released = true;
             try {
-                if (m_scheduler->has_block_table(sequence->get_id())) {
+                if (m_scheduler && m_scheduler->has_block_table(sequence->get_id())) {
                     m_scheduler->free_sequence(sequence->get_id());
                 }
             } catch (...) {
@@ -1491,7 +1510,23 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_fail_pipeline(std::exc
             }
         }
         try {
-            m_sampler->clear_request_info(request->get_request_id());
+            if (m_scheduler) {
+                m_scheduler->clear_expected_num_scheduled_tokens(request_id);
+            }
+        } catch (...) {
+            released = false;
+        }
+        try {
+            if (m_model_runner) {
+                m_model_runner->set_initial_hidden_state(request_id, ov::Tensor{});
+            }
+        } catch (...) {
+            released = false;
+        }
+        try {
+            if (m_sampler) {
+                m_sampler->clear_request_info(request_id);
+            }
         } catch (...) {
             released = false;
         }
