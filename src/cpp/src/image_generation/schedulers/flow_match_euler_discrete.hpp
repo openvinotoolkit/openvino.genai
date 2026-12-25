@@ -22,7 +22,7 @@ public:
         float base_shift = 0.5f, max_shift = 1.15f;
         int32_t base_image_seq_len = 256, max_image_seq_len = 4096;
         std::optional<float> shift_terminal;  /// Stretches and shifts the timestep schedule to ensure it terminates at shift_terminal. Used by Lightricks/LTX-Video
-        std::string time_shift_type = "linear";  /// "linear" or "exponential"
+        std::string time_shift_type = "exponential";  /// "linear" or "exponential"
 
         Config() = default;
         explicit Config(const std::filesystem::path& scheduler_config_path);
@@ -67,7 +67,6 @@ private:
     void init_step_index();
     double sigma_to_t(double sigma);
     size_t _index_for_timestep(float timestep);
-    double compute_empirical_mu(const size_t image_seq_len, const size_t num_inference_steps);
 };
 
 } // namespace genai
