@@ -22,6 +22,7 @@ from genai_cli.utils import EXPORTS, TASK_PIPELINES, download, export
 
 PROMPT = "What is shown in this image?"
 MAX_NEW_TOKENS = 20
+IMAGE_HEIGHT, IMAGE_WIDTH = 308, 392
 # Tolerance of the sum of the log-probabilities of the generated tokens.
 LOG_PROB_ATOL = 1e-2
 # Like F32_CONFIG of optimum-intel tests, keeps the CPU plugin from lowering the precision of the computations.
@@ -78,7 +79,11 @@ def compared_export(request, tmp_path_factory) -> tuple[str, Path, Path, dict]:
     export(model_dir, output, model_type, ["--task", task])
 
     image = tmp_path / "image.png"
-    Image.fromarray(np.random.default_rng(0).integers(0, 256, (300, 400, 3), dtype=np.uint8)).save(image)
+    # The sides are multiples of 28 (patch size 14 * merge size 2), so the Qwen2-VL preprocessing keeps the image size:
+    # the bicubic resizes of the GenAI pipeline and of transformers differ, which changes the tokens of tiny models.
+    Image.fromarray(np.random.default_rng(0).integers(0, 256, (IMAGE_HEIGHT, IMAGE_WIDTH, 3), dtype=np.uint8)).save(
+        image
+    )
 
     # The reference runs with the transformers version the model is exported with.
     python, env = _python_with_transformers(get_native_exporter(model_type, None).TRANSFORMERS_VERSION)
