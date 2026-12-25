@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <iomanip>
 #include <limits>
 #include <list>
 #include <map>
@@ -12,6 +13,8 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <sstream>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1151,6 +1154,21 @@ private:
         return cache_interval;
     }
 
+    static std::string format_memory_size(size_t bytes) {
+        constexpr double BYTES_PER_MIB = 1024.0 * 1024.0;
+        constexpr double BYTES_PER_GIB = BYTES_PER_MIB * 1024.0;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2);
+        if (bytes >= static_cast<size_t>(BYTES_PER_GIB)) {
+            oss << (static_cast<double>(bytes) / BYTES_PER_GIB) << " GiB";
+        } else if (bytes >= static_cast<size_t>(BYTES_PER_MIB)) {
+            oss << (static_cast<double>(bytes) / BYTES_PER_MIB) << " MiB";
+        } else {
+            oss << bytes << " bytes";
+        }
+        return oss.str();
+    }
+
     /**
      * @brief Compute the number of KV and LA blocks to allocate, honouring the memory budget
      *        expressed either as cache_size (GiB) or explicit block counts in config.
@@ -1196,12 +1214,17 @@ private:
         if (config.cache_size > 0 && normalized_num_kv_blocks == 0) {
             const size_t budget_in_bytes = config.cache_size * 1024ULL * 1024ULL * 1024ULL;
             OPENVINO_ASSERT(budget_in_bytes <= total_available_memory,
-                            "Requested cache size is larger than available memory size on the system.");
+                            "Requested cache size is larger than available memory size on the system "
+                            "(requested ", format_memory_size(budget_in_bytes),
+                            ", available ", format_memory_size(total_available_memory),
+                            "). Lower cache_size or set cache_size = 0 to allocate cache blocks dynamically.");
 
             if (la_manager && (!config.enable_prefix_caching || config.num_linear_attention_blocks > 0)) {
                 const size_t reserved_la_bytes = normalized_num_la_blocks * la_block_size_in_bytes;
                 OPENVINO_ASSERT(reserved_la_bytes <= budget_in_bytes,
-                                "Requested linear attention cache allocation exceeds the configured cache size.");
+                                "Requested linear attention cache allocation exceeds the configured cache size "
+                                "(required ", format_memory_size(reserved_la_bytes),
+                                ", configured ", format_memory_size(budget_in_bytes), ").");
                 if (kv_manager) {
                     normalized_num_kv_blocks = (budget_in_bytes - reserved_la_bytes) / kv_block_budget_bytes;
                 }
@@ -1244,7 +1267,9 @@ private:
                 total_requested_bytes += normalized_num_la_blocks * la_block_size_in_bytes;
             }
             OPENVINO_ASSERT(total_requested_bytes <= total_available_memory,
-                            "Requested cache blocks require more memory than available on the system.");
+                            "Requested cache blocks require more memory than available on the system "
+                            "(requested ", format_memory_size(total_requested_bytes),
+                            ", available ", format_memory_size(total_available_memory), ").");
         }
 
         return {normalized_num_kv_blocks, normalized_num_la_blocks};
