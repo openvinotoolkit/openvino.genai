@@ -74,6 +74,9 @@ struct Qwen3OmniSpeechConfig {
     static Qwen3OmniSpeechConfig from_vlm_config(const VLMConfig& config);
 };
 
+/// @brief Continuous batching core of the talker; defined in the .cpp.
+class Qwen3OmniTalkerContinuousBatching;
+
 /// @brief Whether code2wav runs at bucketed frame counts (code2wav_bucket_frames()) on @p execution_devices.
 /// On GPU, code2wav's convolutions run on oneDNN primitives that are created for each input shape, which
 /// takes seconds per new frame count, and streaming with the default settings gives code2wav a new frame
@@ -93,9 +96,6 @@ void pad_code2wav_codes(const ov::Tensor& codes, size_t bucket, ov::Tensor& padd
 
 /// @brief Copy of the code2wav @p waveform without its last @p padded_samples samples.
 ov::Tensor trim_code2wav_waveform(const ov::Tensor& waveform, size_t padded_samples);
-
-/// @brief Continuous batching core of the talker; defined in the .cpp.
-class Qwen3OmniTalkerContinuousBatching;
 
 /// @brief Speech generation pipeline for Qwen3-Omni.
 /// Runs Talker + CodePredictor + Code2Wav after the Thinker completes text generation.

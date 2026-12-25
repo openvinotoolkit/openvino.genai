@@ -102,7 +102,9 @@ std::unique_ptr<StepRequestState> Qwen3OmniTalkerStepHook::before_add_request(
     return std::make_unique<RequestState>(std::move(talker_payload));
 }
 
-void Qwen3OmniTalkerStepHook::after_remove_request(StepRequestState& state, GenerationStatus status) {
+void Qwen3OmniTalkerStepHook::after_remove_request(StepRequestState& state,
+                                                   const SequenceGroup::Ptr&,
+                                                   GenerationStatus status) {
     // Only before_add_request() of the hook installed on a pipeline creates the step states of its requests.
     auto& payload = *static_cast<RequestState&>(state).payload;
     payload.truncated = status != GenerationStatus::FINISHED && status != GenerationStatus::STOP;

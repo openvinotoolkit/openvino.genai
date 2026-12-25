@@ -26,7 +26,7 @@ public:
                                                          const std::shared_ptr<StepRequestPayload>&) override {
         return nullptr;
     }
-    void after_remove_request(StepRequestState&, GenerationStatus) override {}
+    void after_remove_request(StepRequestState&, const SequenceGroup::Ptr&, GenerationStatus) override {}
     std::vector<RequestOutcome> after_sampling(const std::vector<SequenceGroup::Ptr>& requests) override {
         return std::vector<RequestOutcome>(requests.size());
     }
