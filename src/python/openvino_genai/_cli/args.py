@@ -5,7 +5,8 @@
 
 The options mirror ``optimum-cli export openvino`` one to one, so that a command line written for
 optimum-intel works with genai-cli unchanged (and is forwarded verbatim when genai-cli falls back
-to optimum-intel).
+to optimum-intel). The few genai-cli specific options (e.g. --tokenizer) are only accepted for models
+converted by a native exporter.
 """
 
 import json
@@ -271,6 +272,19 @@ def add_export_openvino_args(parser: ArgumentParser) -> None:
         "--model-kwargs",
         type=json.loads,
         help="Any kwargs passed to the model forward, or used to customize the export for a given model.",
+    )
+
+    # Options of genai-cli that optimum-cli does not have: only the native exporters implement them.
+    genai_group = parser.add_argument_group("genai-cli options (native exporters only)")
+    genai_group.add_argument(
+        "--tokenizer",
+        type=str,
+        default=None,
+        help=(
+            "Model ID on huggingface.co or path on disk of the tokenizer to convert instead of the model's one. "
+            "Checkpoints without tokenizer files (e.g. state-spaces/mamba3-siso-1.5b) default to the tokenizer "
+            "named by their model card (meta-llama/Llama-3.1-8B)."
+        ),
     )
 
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { BaseModelsTable, LinksCell } from '../base-models-table';
+import { BaseModelsTable, LinksCell, ModelNameCell } from '../base-models-table';
 import { LLM_MODELS } from './models';
 
 export default function LLMModelsTable(): React.JSX.Element {
@@ -11,13 +11,13 @@ export default function LLMModelsTable(): React.JSX.Element {
         <td rowSpan={models.length}>
           <code>{architecture}</code>
         </td>
-        <td>{models[0].name}</td>
+        <ModelNameCell {...models[0]} />
         <LinksCell links={models[0].links} />
       </tr>
-      {models.slice(1).map(({ name, links }) => (
-        <tr key={name}>
-          <td>{name}</td>
-          <LinksCell links={links} />
+      {models.slice(1).map((model) => (
+        <tr key={model.name}>
+          <ModelNameCell {...model} />
+          <LinksCell links={model.links} />
         </tr>
       ))}
     </>
