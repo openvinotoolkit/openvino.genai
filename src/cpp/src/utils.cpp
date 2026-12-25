@@ -1083,6 +1083,36 @@ std::pair<ov::AnyMap, SchedulerConfig> extract_scheduler_config(const ov::AnyMap
     return {plugin_config, scheduler_config};
 };
 
+bool use_npu_paged_kernel(const std::string& device,
+                          const std::shared_ptr<ov::Model>& model,
+                          const ov::AnyMap& properties) {
+    return device == "NPU" && model->has_rt_info("npu_paged_kernel") && properties.count("NPU_USE_NPUW") != 0 &&
+           properties.at("NPU_USE_NPUW").as<std::string>() == "NO";
+}
+
+std::pair<ov::AnyMap, SchedulerConfig> npu_paged_kernel_config(const std::shared_ptr<ov::Model>& model,
+                                                               const ov::AnyMap& properties) {
+    // A model with recurrent or sliding-window state cannot rewind it
+    const bool can_rewind = model->get_rt_info<bool>({"npu_paged_kernel", "prefix_caching"});
+    auto [device_properties, scheduler_config] = extract_scheduler_config(properties);
+    if (properties.count(ov::genai::scheduler_config.name()) == 0) {
+        scheduler_config.enable_prefix_caching = can_rewind;
+    } else {
+        SchedulerConfig supported;
+        supported.enable_prefix_caching = scheduler_config.enable_prefix_caching;
+        OPENVINO_ASSERT(scheduler_config == supported,
+                        "The static shapes of this model set the KV cache and the batch: only enable_prefix_caching of "
+                        "scheduler_config can be changed");
+        OPENVINO_ASSERT(can_rewind || !scheduler_config.enable_prefix_caching,
+                        "This model keeps state that cannot be rewound, set enable_prefix_caching=False");
+    }
+    model->input("sampled_tokens_indices");  // throws: without it the sampler expects the logits of every token
+    scheduler_config.num_kv_blocks = model->input("key_cache.0").get_shape().at(0);
+    scheduler_config.max_num_batched_tokens = model->input("position_ids").get_shape().at(0);
+    scheduler_config.max_num_seqs = 1;
+    return {device_properties, scheduler_config};
+}
+
 SchedulerConfig get_latency_oriented_scheduler_config() {
     SchedulerConfig default_config;
     default_config.max_num_batched_tokens = std::numeric_limits<size_t>::max(); // don't limit total batch size

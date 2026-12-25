@@ -1225,7 +1225,28 @@ VLMPipeline::VLMPipeline(
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
     utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
-    if (device == "NPU") {
+    std::shared_ptr<ov::Model> npu_kernel_model;
+    auto npu_properties = properties;
+    if (device == "NPU" && properties.count("NPU_USE_NPUW") != 0 &&
+        properties.at("NPU_USE_NPUW").as<std::string>() == "NO") {
+        utils::extract_extensions_to_core(npu_properties);
+        npu_kernel_model = utils::singleton_core().read_model(models_dir / "openvino_language_model.xml");
+    }
+    if (npu_kernel_model && utils::use_npu_paged_kernel(device, npu_kernel_model, npu_properties)) {
+        auto [device_properties, scheduler_config] = utils::npu_paged_kernel_config(npu_kernel_model, npu_properties);
+        const Tokenizer tokenizer(models_dir);
+        // The kernel is the language model only: vision and text embeddings stay on the CPU
+        auto embedder = std::make_shared<InputsEmbedder>(models_dir, tokenizer, "CPU", ov::AnyMap{});
+        m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(
+            npu_kernel_model,
+            embedder,
+            tokenizer,
+            utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json"),
+            scheduler_config,
+            device,
+            device_properties,
+            utils::from_config_json_if_exists(models_dir));
+    } else if (device == "NPU") {
         auto it = properties.find("scheduler_config");
         OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
         m_pimpl = std::make_shared<VLMPipelineImpl>(models_dir, device, properties);

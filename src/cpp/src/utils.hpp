@@ -427,6 +427,17 @@ void validate_vlm_model_properties(const ov::AnyMap& properties);
 
 std::pair<ov::AnyMap, SchedulerConfig> extract_scheduler_config(const ov::AnyMap& properties, std::optional<SchedulerConfig> default_config = std::nullopt);
 
+/// @brief Whether the model implements paged attention in its own NPU kernel: it declares rt_info "npu_paged_kernel" and
+/// is compiled without NPUW on the NPU.
+bool use_npu_paged_kernel(const std::string& device,
+                          const std::shared_ptr<ov::Model>& model,
+                          const ov::AnyMap& properties);
+
+/// @brief Plugin properties and scheduler config of such a model: its static shapes set the KV blocks and the longest
+/// prefill step.
+std::pair<ov::AnyMap, SchedulerConfig> npu_paged_kernel_config(const std::shared_ptr<ov::Model>& model,
+                                                               const ov::AnyMap& properties);
+
 SchedulerConfig get_latency_oriented_scheduler_config();
 
 bool explicitly_requires_paged_attention(const ov::AnyMap& properties, bool is_npu_requested = false);
