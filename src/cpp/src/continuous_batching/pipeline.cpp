@@ -82,7 +82,9 @@ GGUFMtpParts load_gguf_mtp_parts(const std::filesystem::path& models_path,
     auto [properties, attention_backend] = utils::extract_attention_backend(input_properties, false);
     OPENVINO_ASSERT(attention_backend == PA_BACKEND,
                     "GGUF MTP requires the paged attention backend (ATTENTION_BACKEND=\"PA\").");
+    OPENVINO_ASSERT(!utils::is_npu_requested(device, properties), "GGUF MTP is not supported on NPU.");
     strip_gguf_mtp_request(models_path, properties);
+    utils::validate_vlm_model_properties(properties);
     const auto frontend_extensions = utils::extract_extensions_to_core(properties, true);
     const auto gguf_properties = gguf_utils::extract_gguf_properties(properties);
     OPENVINO_ASSERT(!gguf_properties.legacy_reader.value_or(false), "GGUF MTP requires GGUF_READER=\"FRONTEND\".");
