@@ -61,11 +61,7 @@ def _host():
 def _user_options(parser: ArgumentParser, args: Namespace) -> dict:
     """The export options the user set (different from the default), by long name with '_'."""
     defaults = vars(parser.parse_args(["export", "-m", "_", "_"]))
-    return {
-        key: value
-        for key, value in vars(args).items()
-        if key not in _NOT_OPTIONS and value != defaults.get(key)
-    }
+    return {key: value for key, value in vars(args).items() if key not in _NOT_OPTIONS and value != defaults.get(key)}
 
 
 def _message(error: Exception) -> str:
@@ -103,7 +99,7 @@ def _require_compression_dependencies(report: dict, parser: ArgumentParser) -> N
         return
     if importlib.util.find_spec("nncf") is None:
         parser.error(
-            "the extension asked for weight compression, which needs nncf: pip install \"openvino-genai[export]\" "
+            'the extension asked for weight compression, which needs nncf: pip install "openvino-genai[export]" '
             "(or export with --weight-format fp16 / fp32)"
         )
 
@@ -193,7 +189,9 @@ def export_with_extensions(parser: ArgumentParser, args: Namespace, config: dict
             parser.error(f"the output directory `{output}` exists and is not empty.")
     except Exception as error:
         _remove_staging(staging)
-        parser.error(f"`{model_type}` models are converted by an extension, which rejects this export: {_message(error)}")
+        parser.error(
+            f"`{model_type}` models are converted by an extension, which rejects this export: {_message(error)}"
+        )
     except BaseException:
         _remove_staging(staging)
         raise

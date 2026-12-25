@@ -3,27 +3,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checks the purity rules of the GenAI extension design v4 (G1-G5, G6/G8/G10, G17).
 
-  check_purity.py --genai-tree [--base master]
-      G1/G3: every change outside the own directories must be on the whitelist and must only add lines to existing
-      files; the top level public headers and existing src/cpp/src files have zero changes (except
-      EDITABLE_WHITELIST: utils.cpp, extract_extensions_to_core); nothing outside
-      extension_host/ may include it.
-      The changes are read from git (`diff` against BASE and the tracked files only): an untracked workspace file is
-      not part of the change and is not reported. Outside a git checkout (installed tree, tarball) the check reports
-      that it was skipped instead of failing: there is no baseline to compare against there.
-  check_purity.py --symbols LIB --baseline FILE
-      G2: exports of LIB minus the baseline must be ov::genai::dev:: symbols, or weak ov::Any::Impl<...> template
-      artifacts. `FILE` is `nm -D --defined-only -C <master lib>` with the address and type columns removed, sorted.
-      Use --write-baseline to create it.
-  check_purity.py --extension-sources
-      G4/G6/G8/G10/G15: source level rules inside src/extension/src, plus the yaml-cpp isolation rule of G-GA-1:
-      only the legacy YAML front-end (entry/legacy_yaml_loader.{hpp,cpp}) may reference YAML:: or yaml-cpp.
+check_purity.py --genai-tree [--base master]
+    G1/G3: every change outside the own directories must be on the whitelist and must only add lines to existing
+    files; the top level public headers and existing src/cpp/src files have zero changes (except
+    EDITABLE_WHITELIST: utils.cpp, extract_extensions_to_core); nothing outside
+    extension_host/ may include it.
+    The changes are read from git (`diff` against BASE and the tracked files only): an untracked workspace file is
+    not part of the change and is not reported. Outside a git checkout (installed tree, tarball) the check reports
+    that it was skipped instead of failing: there is no baseline to compare against there.
+check_purity.py --symbols LIB --baseline FILE
+    G2: exports of LIB minus the baseline must be ov::genai::dev:: symbols, or weak ov::Any::Impl<...> template
+    artifacts. `FILE` is `nm -D --defined-only -C <master lib>` with the address and type columns removed, sorted.
+    Use --write-baseline to create it.
+check_purity.py --extension-sources
+    G4/G6/G8/G10/G15: source level rules inside src/extension/src, plus the yaml-cpp isolation rule of G-GA-1:
+    only the legacy YAML front-end (entry/legacy_yaml_loader.{hpp,cpp}) may reference YAML:: or yaml-cpp.
 """
 
 import argparse
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 from pathlib import Path
 
@@ -81,8 +81,9 @@ def git_available():
     """True when REPO is the top level of a git checkout: the baseline of check_tree only exists there."""
     if shutil.which("git") is None or not (REPO / ".git").exists():
         return False
-    probe = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--is-inside-work-tree"],
-                           capture_output=True, text=True)
+    probe = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True
+    )
     return probe.returncode == 0 and probe.stdout.strip() == "true"
 
 
@@ -129,9 +130,7 @@ def check_tree(base):
     for path in (REPO / "src/cpp/src/extension_host").glob("*.[ch]pp"):
         for i, text in enumerate(path.read_text().splitlines(), 1):
             m = re.match(r'#\s*include\s+"([^"]+)"', text)
-            if m and not re.match(
-                r"(extension_host/|openvino/|utils\.hpp$)", m.group(1)
-            ):
+            if m and not re.match(r"(extension_host/|openvino/|utils\.hpp$)", m.group(1)):
                 errors.append(f"G3: {path.name}:{i} includes disallowed header {m.group(1)}")
             if m and re.match(r"openvino/(extension/dev/|core/extension_abi\.h)", m.group(1)):
                 errors.append(f"G3: {path.name}:{i} includes OpenVINO extension developer header {m.group(1)}")
@@ -191,9 +190,15 @@ def check_extension_sources():
             continue
         rel = path.relative_to(root).as_posix()
         text = path.read_text(errors="ignore")
-        if re.search(r"\bcore(\(\))?\s*(\.|->)\s*set_property\s*\(|\bm_core->set_property|\bget_core\(\)->set_property", text):
+        if re.search(
+            r"\bcore(\(\))?\s*(\.|->)\s*set_property\s*\(|\bm_core->set_property|\bget_core\(\)->set_property", text
+        ):
             errors.append(f"G10: set_property on a shared ov::Core in {rel}")
-        if re.search(r'^\s*#\s*include\s+"openvino/genai/(?!extension_sdk/|dev/generic_streamer\.hpp|streamer_base\.hpp|version\.hpp)', text, re.M):
+        if re.search(
+            r'^\s*#\s*include\s+"openvino/genai/(?!extension_sdk/|dev/generic_streamer\.hpp|streamer_base\.hpp|version\.hpp)',
+            text,
+            re.M,
+        ):
             errors.append(f"G4: {rel} includes a genai header that implies linking the host")
         owner = re.match(r"families/([^/]+)/", rel)
         for m in re.finditer(r'#\s*include\s+"families/([^/"]+)/', text):

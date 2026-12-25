@@ -73,11 +73,23 @@ class GenericPipelineTest(unittest.TestCase):
         contiguous = np.arange(4, dtype=np.float32) + 100.0
         nested_strided = np.arange(8, dtype=np.float32)[::2]
         nested_contiguous = np.arange(3, dtype=np.float32) + 200.0
-        original = {name: arr.copy() for name, arr in
-                    [("weights", strided), ("scale", contiguous),
-                     ("cfg.w", nested_strided), ("cfg.c", nested_contiguous)]}
-        pipe = ov_genai.dev.GenericPipeline(model_dir("np_props"), "CPU", weights=strided, scale=contiguous,
-                                            cfg={"w": nested_strided, "c": nested_contiguous}, depth=2)
+        original = {
+            name: arr.copy()
+            for name, arr in [
+                ("weights", strided),
+                ("scale", contiguous),
+                ("cfg.w", nested_strided),
+                ("cfg.c", nested_contiguous),
+            ]
+        }
+        pipe = ov_genai.dev.GenericPipeline(
+            model_dir("np_props"),
+            "CPU",
+            weights=strided,
+            scale=contiguous,
+            cfg={"w": nested_strided, "c": nested_contiguous},
+            depth=2,
+        )
         self.assertEqual(pipe.task_type(), "ext_echo")
         self.assertEqual(pipe.generate()["prop_keys"], ["cfg", "depth", "scale", "weights"])
 
@@ -102,8 +114,18 @@ class GenericPipelineTest(unittest.TestCase):
     def test_scalar_and_container_conversion(self):
         pipe = ov_genai.dev.GenericPipeline(model_dir("conv"), "CPU")
         out = pipe.generate(
-            {"i": 7, "f": 1.5, "b": True, "s": "txt", "np_i": np.int32(5), "vi": [1, 2], "vd": [1, 2.5],
-             "vs": ["a"], "m": {"inner": 3}, "vm": [{"k": 1}]},
+            {
+                "i": 7,
+                "f": 1.5,
+                "b": True,
+                "s": "txt",
+                "np_i": np.int32(5),
+                "vi": [1, 2],
+                "vd": [1, 2.5],
+                "vs": ["a"],
+                "m": {"inner": 3},
+                "vm": [{"k": 1}],
+            },
         )
         self.assertEqual(out["type_of_i"], "int64")
         self.assertEqual(out["type_of_f"], "double")
@@ -215,15 +237,25 @@ class GenericPipelineTest(unittest.TestCase):
         tensor = np.arange(4, dtype=np.float32).reshape(2, 2)
         out = pipe.generate(
             video_streamer=cb,
-            chunk={"i": 7, "u": 2**63 + 1, "f": 1.5, "b": True, "s": "txt", "t": tensor,
-                   "nested": {"deep": {"d": 2.5}}, "vm": [{"k": 1}]},
+            chunk={
+                "i": 7,
+                "u": 2**63 + 1,
+                "f": 1.5,
+                "b": True,
+                "s": "txt",
+                "t": tensor,
+                "nested": {"deep": {"d": 2.5}},
+                "vm": [{"k": 1}],
+            },
         )
         self.assertEqual(len(seen), 1)
         chunk = seen[0]
         self.assertNotIn("chunk", out)  # the template is not echoed back either
         self.assertNotIn("video_streamer", out)  # the callback itself is never echoed back
-        self.assertEqual({k: type(v) for k, v in chunk.items() if k != "t"},
-                         {"i": int, "u": int, "f": float, "b": bool, "s": str, "nested": dict, "vm": list})
+        self.assertEqual(
+            {k: type(v) for k, v in chunk.items() if k != "t"},
+            {"i": int, "u": int, "f": float, "b": bool, "s": str, "nested": dict, "vm": list},
+        )
         self.assertEqual(chunk["i"], 7)
         self.assertEqual(chunk["u"], 2**63 + 1)  # beyond int64: the canonical uint64_t slot survives the conversion
         self.assertEqual(chunk["f"], 1.5)
@@ -297,8 +329,9 @@ class GenericPipelineTest(unittest.TestCase):
     def test_numpy_scalar_in_a_list_is_normalized_not_a_tensor(self):
         """np.int64 inside a list is the Python spelling of an int: the list stays a vector, not a vector<Tensor>."""
         pipe = ov_genai.dev.GenericPipeline(model_dir("nplist"), "CPU")
-        out = pipe.generate(vi=[np.int64(1), np.int64(2)], vu=[np.uint64(3), np.uint64(4)],
-                            vf=[np.float32(1.5), np.float32(2.5)])
+        out = pipe.generate(
+            vi=[np.int64(1), np.int64(2)], vu=[np.uint64(3), np.uint64(4)], vf=[np.float32(1.5), np.float32(2.5)]
+        )
         self.assertEqual(out["type_of_vi"], "vec_int64")
         self.assertEqual(out["vi"], [1, 2])
         # An all unsigned list keeps the full uint64 range, exactly like a single np.uint64 scalar (see u above); a signed
