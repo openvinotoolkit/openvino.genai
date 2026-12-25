@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import shutil
 
 import pytest
 import numpy as np
@@ -643,6 +644,47 @@ class TestImageGeneration:
                 height=64,
                 num_inference_steps=2,
             )
+
+
+class TestFluxDynamicShifting:
+    # None checks the default for configs without time_shift_type
+    @pytest.mark.parametrize("image_generation_model", [FLUX_MODEL_ID], indirect=True)
+    @pytest.mark.parametrize("time_shift_type", ["exponential", "linear", None])
+    def test_text2image_matches_optimum(self, image_generation_model, time_shift_type, tmp_path):
+        import torch
+        from optimum.intel import OVDiffusionPipeline
+
+        model_path = tmp_path / "model"
+        shutil.copytree(image_generation_model, model_path)
+        config_path = model_path / "scheduler" / "scheduler_config.json"
+        config = json.loads(config_path.read_text())
+        config["use_dynamic_shifting"] = True
+        config.pop("time_shift_type", None)
+        if time_shift_type is not None:
+            config["time_shift_type"] = time_shift_type
+        config_path.write_text(json.dumps(config))
+
+        properties = {"INFERENCE_PRECISION_HINT": "f32"}
+        kwargs = {"prompt": "test prompt", "height": 64, "width": 64, "num_inference_steps": 4}
+
+        genai_pipe = ov_genai.Text2ImagePipeline(model_path, "CPU", **properties)
+        generation_config = genai_pipe.get_generation_config()
+        generation_config.taylorseer_config = None
+        genai_pipe.set_generation_config(generation_config)
+        latents = []
+
+        def callback(step, num_steps, latent):
+            latents.append(np.array(latent.data, copy=True))
+            return False
+
+        genai_pipe.generate(generator=ov_genai.TorchGenerator(42), callback=callback, **kwargs)
+
+        optimum_pipe = OVDiffusionPipeline.from_pretrained(model_path, ov_config=properties)
+        generator = torch.Generator().manual_seed(42)
+        reference = np.asarray(optimum_pipe(output_type="latent", generator=generator, **kwargs).images)
+
+        assert latents[-1].shape == reference.shape
+        np.testing.assert_allclose(latents[-1], reference, rtol=0, atol=1e-4)
 
 
 # The transformer keeps the text and condition-image keys/values in its state: the first step runs the whole joint

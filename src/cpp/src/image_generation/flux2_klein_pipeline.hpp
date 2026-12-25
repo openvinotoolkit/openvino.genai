@@ -99,6 +99,25 @@ inline void flux2_apply_npuw_defaults(ov::AnyMap& config) {
     ov::genai::utils::set_config_default(config, "NPUW_FLUX2", std::string("YES"));
 }
 
+// Reference: https://github.com/huggingface/diffusers/blob/a3608b512ed7248499a44c61d954965ed9bdae4d/src/diffusers/pipelines/flux2/pipeline_flux2_klein.py#L63
+inline double flux2_compute_empirical_mu(const size_t image_seq_len, const size_t num_inference_steps) {
+    constexpr double a1 = 8.73809524e-05, b1 = 1.89833333;
+    constexpr double a2 = 0.00016927, b2 = 0.45666666;
+
+    const double seq_len = static_cast<double>(image_seq_len);
+
+    if (seq_len > 4300.0) {
+        return a2 * seq_len + b2;
+    }
+
+    const double m_200 = a2 * seq_len + b2;
+    const double m_10 = a1 * seq_len + b1;
+
+    const double a = (m_200 - m_10) / 190.0;
+    const double b = m_200 - 200.0 * a;
+    return a * static_cast<double>(num_inference_steps) + b;
+}
+
 }  // anonymous namespace
 
 namespace ov {
@@ -508,7 +527,8 @@ public:
         // - Image2Image: uses reference conditioning (image latents as extra tokens),
         //   not noise blending, so partial denoising is not applicable
         // Aligned with diffusers FluxPipeline which does not accept 'strength':
-        m_scheduler->set_timesteps(image_seq_len, m_custom_generation_config.num_inference_steps, 1.0f);
+        const double mu = flux2_compute_empirical_mu(image_seq_len, m_custom_generation_config.num_inference_steps);
+        m_scheduler->set_timesteps_with_mu(mu, m_custom_generation_config.num_inference_steps, 1.0f);
 
         // Prepare timesteps
         std::vector<float> timesteps = m_scheduler->get_float_timesteps();
