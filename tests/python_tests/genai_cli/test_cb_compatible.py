@@ -18,6 +18,7 @@ from genai_cli.utils import EXPORTS, SUPPORTED_ARCHITECTURES, download, export
 # transformation converts. Submodels without a key/value cache have no state to page, the transformation rejects them.
 CB_COMPATIBLE_SUBMODELS = {
     "molmo2": ("openvino_language_model.xml",),
+    "internvl_chat": ("openvino_language_model.xml",),
 }
 
 # The inputs through which a PagedAttention graph receives the paged cache and its layout.

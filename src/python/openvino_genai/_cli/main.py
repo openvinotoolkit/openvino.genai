@@ -90,7 +90,11 @@ def _native_exporter_for_config(config: dict | None, library: str | None):
     from openvino_genai._cli.exporters import get_native_exporter
 
     model_type = config.get("model_type") if config else None
-    return model_type, get_native_exporter(model_type, library)
+    exporter = get_native_exporter(model_type, library)
+    if exporter is not None and not exporter.supports_config(config):
+        logger.info(f"The native `{model_type}` exporter does not support this checkpoint, using optimum-intel")
+        exporter = None
+    return model_type, exporter
 
 
 def _export_openvino(parser: ArgumentParser, args, argv: list[str], export_argv: list[str]) -> int:
