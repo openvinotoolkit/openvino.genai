@@ -5,6 +5,7 @@
 #include "generation_stream.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "visual_language/chat_history_state.hpp"
@@ -34,6 +35,13 @@ ov::genai::GenerationStatus status_from_vlm_finish_reasons(
         return ov::genai::GenerationStatus::FINISHED;
     }
     return ov::genai::GenerationStatus::RUNNING;
+}
+
+// _fill_prompt_log_probs() reads the prompt token ids for echo, the sampler for the repetition penalty and n-gram ban.
+bool reads_prompt_ids(const ov::genai::GenerationConfig& config) {
+    const bool bans_ngrams =
+        config.no_repeat_ngram_size > 0 && config.no_repeat_ngram_size != std::numeric_limits<size_t>::max();
+    return config.echo || config.repetition_penalty != 1.0f || bans_ngrams;
 }
 
 }  // namespace
@@ -584,7 +592,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     const bool capture_prompt_ids =
         omni_streamer ||
         std::any_of(sampling_params.begin(), sampling_params.end(), [this](const GenerationConfig& params) {
-            return params.return_omni_outputs || params.is_assisting_generation() ||
+            return params.return_omni_outputs || params.is_assisting_generation() || reads_prompt_ids(params) ||
                    requires_prompt_ids_for_generation();
         });
 
@@ -803,7 +811,7 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
             m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
         const bool capture_prompt_ids = sampling_params.is_prompt_lookup() ||
                                         sampling_params.is_assisting_generation() ||
-                                        requires_prompt_ids_for_generation();
+                                        reads_prompt_ids(sampling_params) || requires_prompt_ids_for_generation();
         const size_t cache_size_before =
             capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
 
