@@ -247,6 +247,32 @@ describe("General LLM test", () => {
   });
 });
 
+describe("LLMPipeline stream() error handling", () => {
+  it("rejects next() with a generation error that arrives while the consumer is busy", async () => {
+    const pipe = new LLM(LLM_PATH, "CPU", {});
+    // Mock the native pipeline: two chunks arrive, then a generation error.
+    pipe.pipeline = {
+      generate(_inputs, _config, streamer, callback) {
+        streamer("a");
+        streamer("b");
+        setTimeout(() => callback(new Error("generation failed")), 0);
+      },
+    };
+
+    const stream = pipe.stream("prompt");
+    // Let both chunks and the error arrive before the first next() call.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const chunks = [];
+    await assert.rejects(async () => {
+      for await (const chunk of stream) {
+        chunks.push(chunk);
+      }
+    }, /generation failed/);
+    assert.deepStrictEqual(chunks, ["a", "b"]);
+  });
+});
+
 describe("LLMPipeline in chat mode", () => {
   let pipeline = null;
   // We need to keep previous messages between tests to avoid error for SDPA backend (macOS in CI)

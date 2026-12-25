@@ -11,12 +11,39 @@ import {
   VLMDecodedResults,
   ChatHistory,
 } from "../dist/index.js";
+import { VLMPipeline as VLM } from "../dist/pipelines/vlmPipeline.js";
 
 const { VLM_PATH } = process.env;
 
 if (!VLM_PATH) {
   throw new Error("Please set VLM_PATH environment variable to run the tests.");
 }
+
+describe("VLMPipeline stream() error handling", () => {
+  it("rejects next() with a generation error that arrives while the consumer is busy", async () => {
+    const pipe = new VLM(VLM_PATH, "CPU", {});
+    // Mock the native pipeline: two chunks arrive, then a generation error.
+    pipe.pipeline = {
+      generate(_inputs, _images, _videos, streamer, _config, callback) {
+        streamer("a");
+        streamer("b");
+        setTimeout(() => callback(new Error("generation failed")), 0);
+      },
+    };
+
+    const stream = pipe.stream("prompt");
+    // Let both chunks and the error arrive before the first next() call.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const chunks = [];
+    await assert.rejects(async () => {
+      for await (const chunk of stream) {
+        chunks.push(chunk);
+      }
+    }, /generation failed/);
+    assert.deepStrictEqual(chunks, ["a", "b"]);
+  });
+});
 
 // Skip tests on macOS due to insufficient memory
 describe("VLMPipeline", { skip: process.platform === "darwin" }, () => {
