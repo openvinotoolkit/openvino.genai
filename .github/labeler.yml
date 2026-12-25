@@ -245,7 +245,7 @@
 
 'category: GGUF':
 - 'src/cpp/src/gguf_utils/**'
-- 'tests/cpp/test_gguf_*.cpp'
+- 'tests/cpp/gguf/**'
 - 'tests/python_tests/**'
 
 'category: Structured Output samples':
@@ -258,7 +258,7 @@
 - 'cmake/**/*'
 - any:
   - '**/CMakeLists.txt'
-  - '!tests/python_tests/gguf_reference/CMakeLists.txt'
+  - '!tests/python_tests/gguf_tests/gguf_reference/CMakeLists.txt'
 - '**/*.cmake'
 - 'pyproject.toml'
 - 'requirements-build.txt'

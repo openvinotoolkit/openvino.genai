@@ -84,7 +84,7 @@ jobs:
         env:
           AFFECTED_COMPONENTS: ${{ steps.smart_ci.outputs.affected_components }}
         run: |
-          gguf_only=$(jq -r 'keys | (index("GGUF") != null) and ((. - ["GGUF", "GH_Pages_Docs"]) == [])' <<< "${AFFECTED_COMPONENTS}")
+          gguf_only=$(jq -r 'keys | (index("GGUF") != null) and ((. - ["GGUF", "GH_Pages_Docs", "category: CPP API", "category: Python API"]) == [])' <<< "${AFFECTED_COMPONENTS}")
           echo "gguf_only=${gguf_only}" >> "$GITHUB_OUTPUT"
         shell: bash
 
@@ -923,7 +923,9 @@ jobs:
         run: |
           source ${{ env.INSTALL_DIR }}/setupvars.sh
           chmod +x ${{ env.INSTALL_DIR }}/tests/tests_continuous_batching
-          ${{ env.INSTALL_DIR }}/tests/tests_continuous_batching --gtest_filter="*GGUF*"
+          ${{ env.INSTALL_DIR }}/tests/tests_continuous_batching --gtest_filter="*GGUF*:VLMModelSource.*"
+        env:
+          OPENVINO_TOKENIZERS_PATH_GENAI: "${{ env.INSTALL_DIR }}/runtime/lib/intel64/libopenvino_tokenizers.so"
 
       - name: Test Continuous Batching Tools
         if: ${{ fromJSON(needs.smart_ci.outputs.affected_components).continuous_batching }}

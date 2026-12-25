@@ -90,8 +90,8 @@ def test_filter_matrix_excludes_when_no_component_affected():
 @pytest.mark.parametrize(
     "files,expected",
     [
-        (["tests/python_tests/gguf_reference/CMakeLists.txt"], False),
-        (["tests/python_tests/gguf_reference/generate.cpp"], False),
+        (["tests/python_tests/gguf_tests/gguf_reference/CMakeLists.txt"], False),
+        (["tests/python_tests/gguf_tests/gguf_reference/generate.cpp"], False),
         (["CMakeLists.txt"], True),
         (["src/cpp/CMakeLists.txt"], True),
         (["tests/cpp/CMakeLists.txt"], True),
@@ -99,7 +99,7 @@ def test_filter_matrix_excludes_when_no_component_affected():
         (["src/python/compare_pyi.cmake"], True),
         (["requirements-build.txt"], True),
         (["pyproject.toml"], True),
-        (["tests/python_tests/gguf_reference/CMakeLists.txt", "src/cpp/CMakeLists.txt"], True),
+        (["tests/python_tests/gguf_tests/gguf_reference/CMakeLists.txt", "src/cpp/CMakeLists.txt"], True),
     ],
 )
 def test_gguf_reference_build_does_not_trigger_global_build(files, expected):
@@ -133,15 +133,25 @@ def test_gguf_only_selects_existing_gguf_jobs(monkeypatch, tmp_path, platform):
     assert outputs.get("samples_tests", []) == []
 
 
-def test_gguf_gtest_filter_covers_gguf_test_files():
-    gguf_gtest_filter = "*GGUF*"
+@pytest.mark.parametrize("workflow", ["linux.yml", "windows.yml"])
+def test_gguf_gtest_filter_covers_gguf_test_files(workflow):
+    steps = [
+        step
+        for job in yaml.safe_load((SCRIPTS_DIR.parent / "workflows" / workflow).read_text(encoding="utf-8"))[
+            "jobs"
+        ].values()
+        for step in job.get("steps", [])
+        if step.get("name") == "GGUF gtests"
+    ]
+    assert len(steps) == 1
+    patterns = re.search(r'--gtest_filter="([^"]+)"', steps[0]["run"]).group(1).split(":")
     suites = set()
-    for path in (SCRIPTS_DIR.parents[1] / "tests" / "cpp").glob("test_gguf_*.cpp"):
+    for path in (SCRIPTS_DIR.parents[1] / "tests" / "cpp" / "gguf").glob("*.cpp"):
         text = path.read_text(encoding="utf-8")
         suites.update(re.findall(r"^TEST(?:_F|_P)?\((\w+),", text, re.MULTILINE))
         suites.update(re.findall(r"^INSTANTIATE_TEST_SUITE_P\((\w+),", text, re.MULTILINE))
     assert suites
-    assert all(fnmatchcase(suite, gguf_gtest_filter) for suite in suites)
+    assert all(any(fnmatchcase(f"{suite}.Test", pattern) for pattern in patterns) for suite in suites)
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)

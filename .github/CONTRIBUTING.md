@@ -27,15 +27,16 @@ pre-commit run --from-ref origin/master --to-ref HEAD
 # GGUF CI selection
 
 The platform workflows use Smart CI labels to select test matrices. The standalone
-`tests/python_tests/gguf_reference/CMakeLists.txt` builds only the GGUF test generator
+`tests/python_tests/gguf_tests/gguf_reference/CMakeLists.txt` builds only the GGUF test generator
 and oracle, so it belongs to `category: GGUF`, not the product-wide CMake/build
 category. Changes to this reference project retain the existing GGUF Reader jobs
 on all platforms and the GGUF Frontend tiny-model jobs on Linux and Manylinux.
 
-Changes to `src/cpp/src/gguf_utils/**` and `tests/cpp/test_gguf_*.cpp` are labeled
+Changes to `src/cpp/src/gguf_utils/**` and `tests/cpp/gguf/**` are labeled
 `category: GGUF` only. They run the GGUF matrix jobs and the GGUF gtests
-(`--gtest_filter="*GGUF*"`) in the Linux and Windows tools jobs. Keep new GGUF
-gtest suite names containing `GGUF`. The Linux `ENABLE_XGRAMMAR=OFF` job is skipped
+(`--gtest_filter="*GGUF*:VLMModelSource.*"`) in the Linux and Windows tools jobs. Keep new
+suite names in `tests/cpp/gguf/` containing `GGUF`; `.github/scripts/tests` checks that the
+filter covers every suite there. The Linux `ENABLE_XGRAMMAR=OFF` job is skipped
 when GGUF is the only affected component.
 
 Production build files, shared code, unmatched files, and other component labels
