@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 #include <cstdlib>
+#include <optional>
 #include <set>
 
 #include <openvino/runtime/infer_request.hpp>
@@ -15,6 +16,7 @@
 #include "sequence_group.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "continuous_batching/timer.hpp"
+#include "continuous_batching/hidden_state_export.hpp"
 
 #include "continuous_batching/attention_output.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
@@ -415,6 +417,7 @@ class ModelRunner {
     // Output shape: [1, conversation length, hidden_size].
     EmbeddingsModel::Ptr m_embedding;
     uint8_t m_hidden_state_flags = HS_NONE;
+    HiddenStateExportPolicy m_hidden_state_export_policy;
     // Speculative decoding reads the hidden state of a sequence after a forward that did not run it.
     bool m_preserve_unscheduled_hidden_states = false;
     bool m_mtp_draft_positions = false;
@@ -499,15 +502,13 @@ public:
         }
 
         // Detect model output names for hidden state handling (Qwen3-Omni)
+        // An output may carry aliases, so get_any_name() could hide the one looked for.
         for (const auto& output : compiled_model.outputs()) {
-            const auto& name = output.get_any_name();
-            if (name == "hidden_states") {
-                m_has_hidden_states_output = true;
-            } else if (name == "intermediate_hidden_states") {
-                m_has_intermediate_hidden_states_output = true;
-            } else if (name == "next_hidden_states") {
-                m_has_next_hidden_states_output = true;
-            }
+            const auto& names = output.get_names();
+            m_has_hidden_states_output |= names.count("hidden_states") > 0;
+            m_has_last_hidden_state_output |= names.count("last_hidden_state") > 0;
+            m_has_intermediate_hidden_states_output |= names.count("intermediate_hidden_states") > 0;
+            m_has_next_hidden_states_output |= names.count("next_hidden_states") > 0;
         }
 
         // The hidden state input may be wider than the token embeddings (Qwen4Exp MTP: hyper-connection streams).
@@ -530,10 +531,32 @@ public:
         return m_request;
     }
 
+    /// @brief Exports the "hidden_states" output, as the SDPA pipelines read it, whatever else the model outputs.
+    /// A model without it exports "last_hidden_state", which forward() reads by default.
+    void use_hidden_states_output() {
+        OPENVINO_ASSERT(m_has_hidden_states_output || m_has_last_hidden_state_output,
+                        "The language model has neither a hidden_states nor a last_hidden_state output to export");
+        m_use_hidden_states_output = m_has_hidden_states_output;
+    }
+
     void enable_hidden_state_export(bool on)   { on ? m_hidden_state_flags |= HS_EXPORT   : m_hidden_state_flags &= ~HS_EXPORT; }
     void enable_hidden_state_import(bool on)   { on ? m_hidden_state_flags |= HS_IMPORT   : m_hidden_state_flags &= ~HS_IMPORT; }
     void enable_hidden_state_internal(bool on) { on ? m_hidden_state_flags |= HS_INTERNAL : m_hidden_state_flags &= ~HS_INTERNAL; }
     void enable_unscheduled_hidden_state_preservation(bool on) { m_preserve_unscheduled_hidden_states = on; }
+    /// @brief Picks per scheduled request what forward() exports; speculative pipelines' HS_EXPORT adds Window for all.
+    void set_hidden_state_export_policy(HiddenStateExportPolicy policy) {
+        m_hidden_state_export_policy = std::move(policy);
+    }
+
+    /// @brief Whether the model has the outputs forward() reads for export_kind; Accumulate also needs
+    /// "intermediate_hidden_states".
+    bool can_export(HiddenStateExport export_kind) const {
+        if (export_kind == HiddenStateExport::None) {
+            return true;
+        }
+        return _hidden_states_output_name() != nullptr &&
+               (export_kind == HiddenStateExport::Window || m_has_intermediate_hidden_states_output);
+    }
 
     // MTP draft uses rank-1 sequential positions instead of VLM M-RoPE positions.
     void enable_mtp_draft_positions(bool on) { m_mtp_draft_positions = on && !m_has_mrope_position_ids; }
@@ -639,9 +662,21 @@ public:
 
 
         // compute aggregated values
+        std::vector<HiddenStateExport> hidden_state_exports(num_sequence_groups, HiddenStateExport::None);
+        bool any_hidden_state_export = false;
         for (size_t i = 0; i < num_sequence_groups; ++i) {
             size_t seq_group_id = scheduler_output.m_scheduled_sequence_groups_ids[i];
             SequenceGroup::CPtr sequence_group = sequence_groups[seq_group_id];
+            hidden_state_exports[i] = _hidden_state_export_of(*sequence_group);
+            // Checked before any input is bound, so a request the model cannot serve wastes no inference.
+            OPENVINO_ASSERT(can_export(hidden_state_exports[i]),
+                            "Request ",
+                            sequence_group->get_request_id(),
+                            " asks for hidden states, but the language model has no output to export them from",
+                            hidden_state_exports[i] == HiddenStateExport::Accumulate
+                                ? " (accumulating them needs an intermediate_hidden_states output)"
+                                : "");
+            any_hidden_state_export |= hidden_state_exports[i] != HiddenStateExport::None;
             size_t num_sequences = sequence_group->num_running_seqs();
             batch_size_in_sequences += num_sequences;
             total_num_tokens += sequence_group->get_num_scheduled_tokens() * num_sequences;
@@ -844,12 +879,15 @@ public:
                     }
                 }
 
-                if (_is_hs_export()) {
+                if (hidden_state_exports[i] != HiddenStateExport::None) {
                     size_t start_token_idx = current_token_idx;
                     size_t sequence_length = num_scheduled_tokens;
 
                     SequenceKey key{sequence_group->get_request_id(), sequence->get_grouped_id()};
                     m_sequence_hidden_state_mapping[key] = HiddenStateRange{start_token_idx, sequence_length};
+                } else if (running_sequences[seq_idx]->get_hidden_state()) {
+                    // A view of an earlier forward's output would show rows the next inference overwrites.
+                    running_sequences[seq_idx]->update_hidden_state(ov::Tensor());
                 }
                 if (_is_hs_import()) {
                     auto it = m_initial_hidden_states.find(sequence_group->get_request_id());
@@ -1157,15 +1195,8 @@ public:
 
         _reset_cache_rotation_coefficients();
 
-        if (_is_hs_export()) {
-            // Use "hidden_states" output only when the model also exports "intermediate_hidden_states"
-            // (Qwen3-Omni pattern). Otherwise prefer "last_hidden_state" to preserve existing behavior
-            // for speculative decoding and other models.
-            // Use "next_hidden_states" for model which has it, e.g., Qwen4Exp MTP draft use it between draft model iterations.
-            m_hidden_states = (m_has_hidden_states_output && m_has_intermediate_hidden_states_output)
-                ? m_request.get_tensor("hidden_states")
-                : m_has_next_hidden_states_output ? m_request.get_tensor("next_hidden_states")
-                                                  : m_request.get_tensor("last_hidden_state");
+        if (any_hidden_state_export) {
+            m_hidden_states = m_request.get_tensor(_hidden_states_output_name());
 
             // Capture intermediate hidden states if available (Qwen3-Omni talker support)
             if (m_has_intermediate_hidden_states_output) {
@@ -1173,6 +1204,9 @@ public:
             }
 
             for (size_t i = 0; i < num_sequence_groups; ++i) {
+                if (hidden_state_exports[i] == HiddenStateExport::None) {
+                    continue;
+                }
                 size_t seq_group_id = scheduler_output.m_scheduled_sequence_groups_ids[i];
                 SequenceGroup::Ptr sequence_group = sequence_groups[seq_group_id];
                 std::vector<Sequence::Ptr> running_sequences = sequence_group->get_running_sequences();
@@ -1181,7 +1215,7 @@ public:
                     sequence->update_hidden_state(
                         _get_hidden_state(sequence_group->get_request_id(), sequence->get_grouped_id()),
                         sequence_group->get_num_processed_tokens());
-                    if (m_has_intermediate_hidden_states_output) {
+                    if (hidden_state_exports[i] == HiddenStateExport::Accumulate) {
                         auto ihs = _get_intermediate_hidden_state(sequence_group->get_request_id(), sequence->get_grouped_id());
                         if (ihs.get_size() == 0) {
                             continue;
@@ -1198,6 +1232,10 @@ public:
                                 const auto [start_coord, end_coord] = ov::genai::utils::make_roi(ihs_shape, 0, t, t + 1);
                                 ov::Tensor token_hs(ihs, start_coord, end_coord);
                                 sequence->set_intermediate_hidden_state(first_position + t, token_hs);
+                                // A dropped row (cap or gap) drops every later position too.
+                                if (sequence->get_all_intermediate_hidden_states().size() <= first_position + t) {
+                                    break;
+                                }
                             }
                         } else {
                             sequence->set_intermediate_hidden_state(first_position, ihs);
@@ -1208,6 +1246,42 @@ public:
         }
         // return logits
         return m_request.get_tensor("logits");
+    }
+
+    /**
+     * @brief Stores a ready-made input embedding [1, 1, hidden_size] for the last generated token of sequence, so
+     * append_embeddings() does not embed that token id. Used when the next input is not the embedding of a token,
+     * e.g. an LFM3-Omni speech frame.
+     * @param position_ids Optional position ids of the token, copied; computed by the inputs embedder when absent.
+     */
+    void append_generated_embedding(const SequenceGroup::Ptr& sequence_group,
+                                    const Sequence::Ptr& sequence,
+                                    const ov::Tensor& embedding,
+                                    const std::optional<ov::Tensor>& position_ids = std::nullopt) {
+        const size_t token_idx = sequence->get_generated_ids_embeds().size();
+        OPENVINO_ASSERT(token_idx + 1 == sequence->get_generated_len(),
+                        "A generated embedding can only be set for the last generated token");
+        OPENVINO_ASSERT(embedding.get_size() == sequence_group->get_hidden_size(),
+                        "A generated embedding must have the hidden size of the prompt embeddings");
+        if (position_ids) {
+            const auto shape = position_ids->get_shape();
+            OPENVINO_ASSERT(shape.size() == 2 || shape.size() == 3,
+                            "Position ids of a generated embedding must be [1, 1] or [3, 1, 1], got rank ",
+                            shape.size());
+            // The last dimension is the token dimension that append_position_ids() splits on.
+            OPENVINO_ASSERT(shape.back() == 1,
+                            "Position ids of a generated embedding must cover one token, got ",
+                            shape.back());
+            // The caller may reuse its tensor for the next step, while the sequence replays these ids after preemption.
+            ov::Tensor position_ids_copy(position_ids->get_element_type(), shape);
+            position_ids->copy_to(position_ids_copy);
+            sequence->append_position_ids(position_ids_copy);
+        } else {
+            const size_t position_id = token_idx + sequence_group->get_prompt_len();
+            sequence->append_position_ids(
+                m_inputs_embedder->get_generation_phase_position_ids(1, position_id, sequence->get_rope_delta()).first);
+        }
+        sequence->append_generated_ids_embeds(embedding);
     }
 
     bool _has_missing_generated_embeddings(const std::vector<SequenceGroup::Ptr>& sequence_groups,
@@ -1289,6 +1363,9 @@ private:
     ov::Tensor m_intermediate_hidden_states;
     // Whether model has "hidden_states" vs "last_hidden_state" output name
     bool m_has_hidden_states_output = false;
+    bool m_has_last_hidden_state_output = false;
+    // Export "hidden_states" even without "intermediate_hidden_states" (set by a step hook).
+    bool m_use_hidden_states_output = false;
     // Whether model has intermediate_hidden_states output (e.g., Qwen3-Omni)
     bool m_has_intermediate_hidden_states_output = false;
     // Whether model has next_hidden_states output (e.g., Qwen4Exp MTP draft)
@@ -1298,8 +1375,8 @@ private:
     // Whether position_ids input takes M-RoPE positions [N, total_num_tokens]
     bool m_has_mrope_position_ids = false;
     // Whether model has the Eagle3 "qq_bias_begins" input (tree-decoding query-to-query bias).
-    // Guards _set_query_to_query_tensors so the HS_EXPORT flag, which Qwen3-Omni also reuses to
-    // collect thinker hidden states, does not trigger an Eagle3-only tensor bind on Omni models.
+    // Guards _set_query_to_query_tensors so the HS_EXPORT flag does not bind an Eagle3-only tensor
+    // on models without qq_bias_begins.
     bool m_has_qq_bias_input = false;
 
     bool m_dflash_draft = false;
@@ -1337,6 +1414,24 @@ private:
     bool _is_hs_internal() const { return m_hidden_state_flags & HS_INTERNAL; }
     bool _is_hs_export_only() const {
         return (m_hidden_state_flags & (HS_EXPORT | HS_IMPORT | HS_INTERNAL)) == HS_EXPORT;
+    }
+    // "hidden_states" only with "intermediate_hidden_states" (Qwen3-Omni) or when a step hook asked for it, then
+    // "next_hidden_states" (Qwen4Exp MTP draft), then "last_hidden_state"; nullptr when the model has none of them.
+    const char* _hidden_states_output_name() const {
+        if (m_has_hidden_states_output && (m_has_intermediate_hidden_states_output || m_use_hidden_states_output)) {
+            return "hidden_states";
+        }
+        if (m_has_next_hidden_states_output) {
+            return "next_hidden_states";
+        }
+        return m_has_last_hidden_state_output ? "last_hidden_state" : nullptr;
+    }
+
+    // Assumes only speculative pipelines set HS_EXPORT. Their runners get the policy too, so std::max still lets
+    // a return_omni_outputs request Accumulate there.
+    HiddenStateExport _hidden_state_export_of(const SequenceGroup& sequence_group) const {
+        const HiddenStateExport by_flag = _is_hs_export() ? HiddenStateExport::Window : HiddenStateExport::None;
+        return m_hidden_state_export_policy ? std::max(by_flag, m_hidden_state_export_policy(sequence_group)) : by_flag;
     }
 
     /**

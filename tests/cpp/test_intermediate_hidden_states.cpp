@@ -37,7 +37,6 @@ ov::genai::Sequence::Ptr make_accumulating_sequence() {
     const auto group =
         std::make_shared<ov::genai::SequenceGroup>(0, ov::genai::TokenIds{1, 2, 3}, ov::genai::GenerationConfig{});
     ov::genai::Sequence::Ptr sequence = (*group)[0];
-    sequence->set_accumulate_hidden_states(true);
     return sequence;
 }
 
