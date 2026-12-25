@@ -170,6 +170,9 @@ TEST(ModelPathSecurity, BundleCacheDirMustStayInsideTheModelDir) {
     fs::create_directory_symlink(dir.path().parent_path(), link, ec);
     if (!ec) {
         EXPECT_THROW(check_bundle_cache_dir(dir.path(), "linked/cache"), PipelineException);
+        // Also when the directory in front of the link does not exist: its weakly_canonical() resolution still follows
+        // the link, and the ".." only cancels the part that is not there.
+        EXPECT_THROW(check_bundle_cache_dir(dir.path(), "nonexist/../linked/cache"), PipelineException);
     }
 }
 

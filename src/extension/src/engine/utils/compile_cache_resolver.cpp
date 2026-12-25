@@ -39,7 +39,11 @@ void check_bundle_cache_dir(const std::filesystem::path& bundle_dir, const std::
         if (!root.has_filename()) {
             root = root.parent_path();  // "<dir>/" keeps an empty last element, which would fail the prefix comparison
         }
-        const fs::path target = fs::weakly_canonical(fs::absolute(bundle_dir) / dir);
+        // lexically_normal() first: in "nonexist/../linked/cache" the ".." only cancels the part of the path that does not
+        // exist, so a weakly_canonical() of the whole path never reaches the symbolic link `linked` -- and the directory
+        // it points to, outside the bundle, would pass for the link itself.
+        const fs::path normalized = (fs::absolute(bundle_dir) / dir).lexically_normal();
+        const fs::path target = fs::weakly_canonical(normalized);
         inside = std::mismatch(root.begin(), root.end(), target.begin(), target.end()).first == root.end();
     }
     if (!inside) {
