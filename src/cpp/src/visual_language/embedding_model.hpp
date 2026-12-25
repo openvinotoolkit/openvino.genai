@@ -37,6 +37,12 @@ public:
                     const std::string& device,
                     const ov::AnyMap& properties);
 
+    /// From a text embeddings model already in memory (e.g. the GGUF frontend's extracted token lookup).
+    EmbeddingsModel(const std::shared_ptr<ov::Model>& model,
+                    const float scale_emb,
+                    const std::string& device,
+                    const ov::AnyMap& properties);
+
     EmbeddingsModel() = default;
 
     static Ptr create(const VLMModelSource& source,
