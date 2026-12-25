@@ -78,9 +78,10 @@ xgrammar::Grammar XGrammarStructuredOutput::create_grammar(const std::optional<S
         const auto& json_schema = structured_output_config.value().json_schema.value();
         if (m_byte_fallback_compiler) {
             // Spaces and newlines are reachable tokens here, and small models can repeat them until
-            // max_new_tokens, so don't allow whitespace between JSON tokens. Parts with no schema,
-            // like {"type": "array"}, still get ", " from xgrammar.
-            return xgrammar::Grammar::FromJSONSchema(json_schema, false, std::nullopt, std::make_pair(",", ":"));
+            // max_new_tokens, so allow at most one between JSON tokens. Banning them completely makes
+            // some models start strings with punctuation. In xgrammar 0.1.31 parts with no schema,
+            // like {"type": "array"}, don't get this limit.
+            return xgrammar::Grammar::FromJSONSchema(json_schema, true, std::nullopt, std::nullopt, true, 1);
         }
         return xgrammar::Grammar::FromJSONSchema(json_schema);
     } else if (structured_output_config.value().regex.has_value()) {
