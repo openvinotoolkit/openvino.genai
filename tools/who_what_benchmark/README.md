@@ -71,7 +71,7 @@ wwb --target-model phi-3-openvino --gt-data gt.csv --model-type text --genai
 ```
 
 > **NOTE**: use --verbose option for debug to see the outputs with the largest difference.<br>
-> **NOTE**: use `--model-type text-chat` option to run evaluation in chat mode<br>
+> **NOTE**: use `--model-type text-chat` option to run evaluation in chat mode. Custom `--dataset` accepts Hugging Face datasets, local `.json`/`.jsonl` conversation lists or `messages` records, and `.csv` files (with optional `conversation_id`/`chat_id`).<br>
 > **NOTE**: for llama.cpp in `--model-type text`, use `--llamacpp-chat` to force chat-completions formatting.<br>
 > **NOTE**: for llama.cpp in `--model-type text`, use `--llamacpp-n-ctx` to set context window size; if omitted, WWB uses 8192.<br>
 > **NOTE**: for Mixture-of-Experts models with MoE offloading on GPU, use `--les-predictor predictor.safetensors` (with `--genai`) to enable lookahead expert scheduling, e.g. `--ov-config '{"OFFLOAD_RATIO": 50}'`. It speeds up decoding without changing the outputs.<br>
@@ -152,7 +152,7 @@ wwb --base-model llava-hf/llava-v1.6-mistral-7b-hf --gt-data llava_test/gt.csv -
 wwb --target-model llava-int8 --gt-data llava_test/gt.csv --model-type visual-text --genai
 ```
 
-> **NOTE**: use `--model-type visual-text-chat` option to run evaluation in chat mode
+> **NOTE**: use `--model-type visual-text-chat` option to run evaluation in chat mode. Custom `--dataset` accepts Hugging Face datasets, local `.json`/`.jsonl` conversation files, and `.csv` files (with optional `conversation_id`/`chat_id` and `images`).
 
 ### Compare Visual Language Models with video inputs (VLMs)
 ```sh
