@@ -20,6 +20,16 @@ ov::AnyMap load_extensions_property(const ov::AnyMap& properties) {
     return rest;
 }
 
+detail::ExtensionGenericAdapter make_adapter(const std::string& task,
+                                             const std::filesystem::path& models_path,
+                                             const std::string& device,
+                                             const ov::AnyMap& properties) {
+    // Order matters: the extensions of the property must be registered before the task is resolved.
+    const ov::AnyMap rest = load_extensions_property(properties);
+    const auto route = detail::ExtensionRegistry::instance().resolve(task, models_path);
+    return {route, models_path, device, rest};
+}
+
 }  // namespace
 
 class GenericPipeline::Impl {
@@ -28,10 +38,7 @@ public:
          const std::filesystem::path& models_path,
          const std::string& device,
          const ov::AnyMap& properties)
-        : m_adapter(detail::ExtensionRegistry::instance().resolve(task, models_path),
-                    models_path,
-                    device,
-                    load_extensions_property(properties)) {}
+        : m_adapter(make_adapter(task, models_path, device, properties)) {}
 
     // The runner the adapter creates owns the properties it needs: the pipeline itself keeps no copy of them.
     detail::ExtensionGenericAdapter m_adapter;

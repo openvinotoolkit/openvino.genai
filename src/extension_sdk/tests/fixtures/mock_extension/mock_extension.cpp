@@ -11,6 +11,7 @@
 //   MOCK_OV_FAIL           also exports `ov_create_runtime_extensions` that fails the OpenVINO handshake
 //   MOCK_OV_QUERY_ONLY     also exports `ov_query_runtime_extension` (fails the OpenVINO handshake)
 //   MOCK_NO_PROVIDER       does not offer the GenericPipelineProvider capability
+//   MOCK_NO_TASKS          offers a GenericPipelineProvider that declares no task
 //   MOCK_EXPORT_TYPE       also offers the ModelExporter capability for this model type
 //   MOCK_DEP_SONAME        declares this library as a Runtime extension dependency in the manifest
 //   MOCK_DEP_LINKED        also references a symbol of that library, so it is a DT_NEEDED of this one
@@ -254,7 +255,11 @@ private:
 class EchoProvider final : public IGenericPipelineProvider {
 public:
     std::vector<std::string> declared_tasks() const override {
+#ifdef MOCK_NO_TASKS
+        return {};
+#else
         return {MOCK_TASK};
+#endif
     }
 
     std::unique_ptr<IGenericRunner> create_runner(const std::string& task,

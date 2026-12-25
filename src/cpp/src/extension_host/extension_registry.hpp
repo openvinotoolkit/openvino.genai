@@ -83,7 +83,7 @@ private:
     std::mutex m_mutex;
     std::set<std::filesystem::path> m_paths;
     std::vector<std::filesystem::path> m_ov_extension_paths;  // libraries registered with the OpenVINO Core
-    std::map<std::string, std::filesystem::path> m_ov_stems;  // library name without version -> registered path
+    std::set<std::filesystem::path> m_dependency_paths;  // registered because a GenAI extension declares them
     std::vector<std::shared_ptr<LoadedExtension>> m_extensions;
 };
 

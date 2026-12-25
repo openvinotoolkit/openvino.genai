@@ -90,13 +90,26 @@ TEST(HostExtensionConflict, SecondCopyOfARegisteredRuntimeExtensionIsRejected) {
     ov::genai::dev::add_extension(mock_path("mock_dep_ok"));
     const auto copy_dir = std::filesystem::temp_directory_path() / ("genai_ext_copy_" + std::to_string(current_process_id()));
     std::filesystem::create_directories(copy_dir);
-    const auto copy = copy_dir / "libmock_rt_ext.so";
+    const auto copy = copy_dir / (std::string("libmock_rt_ext") + MOCK_EXT_SUFFIX);
     std::filesystem::copy_file(mock_path("libmock_rt_ext"), copy, std::filesystem::copy_options::overwrite_existing);
     const auto msg = error_of([&] {
         ov::genai::dev::add_extension(copy);
     });
     EXPECT_NE(msg.find("second copy"), std::string::npos) << msg;
     std::filesystem::remove_all(copy_dir);
+}
+
+// Two unrelated OpenVINO extensions that only share a file name are independent libraries, as they are for ov::Core: the
+// one copy per process rule is about the Runtime extension a GenAI extension depends on (the case above).
+TEST(HostExtensionConflict, SameNamedUnrelatedOpenVinoLibrariesBothLoad) {
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("genai_ext_same_name_" + std::to_string(current_process_id()));
+    for (const char* sub : {"model_a", "model_b"}) {
+        std::filesystem::create_directories(root / sub);
+        const auto lib = root / sub / (std::string("libuser_ov_extensions") + MOCK_EXT_SUFFIX);
+        std::filesystem::copy_file(mock_path("mock_ov_only"), lib, std::filesystem::copy_options::overwrite_existing);
+        EXPECT_NO_THROW(ov::genai::dev::add_extension(lib)) << lib;
+    }
 }
 
 // GA-4/GA-5: dlsym(handle, name) searches the DT_NEEDED closure, so loading mock_dep_ok -- a GenAI extension that links
@@ -131,6 +144,12 @@ TEST(HostExtensionConflict, DuplicateManifestNameIsRejectedAndLeavesNoState) {
     });
     EXPECT_NE(msg2.find("no registered extension declares task 'ext_dup_name'"), std::string::npos) << msg2;
     std::filesystem::remove_all(dir);
+}
+
+// Nothing is served through a GenericPipelineProvider, but the manifest declares a Runtime extension, which is a
+// capability of its own.
+TEST(HostExtensionConflict, ExtensionWithOnlyARuntimeDependencyIsAccepted) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_no_tasks_dep")));
 }
 
 // A distinct name or no name at all is not a conflict: only two declared, equal names are.
