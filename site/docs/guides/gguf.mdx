@@ -91,10 +91,9 @@ Chat requires a suitable template in the GGUF metadata. See [Tokenization](./tok
 ## Multi-token prediction (MTP)
 
 Some GGUF checkpoints store NextN draft blocks after the target layers
-(`<arch>.nextn_predict_layers`), for example PrismML's `Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf` and
-`Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf`. Load such a file as usual and set `speculative_type="mtp"` to
-draft with its NextN block, as `--spec-type draft-mtp` does in llama.cpp. The OpenVINO GGUF frontend
-converts the target and the draft once, and they share weights.
+(`<arch>.nextn_predict_layers`). Load such a file as usual and set `speculative_type="mtp"` to draft with
+its NextN block, as `--spec-type draft-mtp` does in llama.cpp. The OpenVINO GGUF frontend converts the
+target and the draft once, and they share weights.
 
 <LanguageTabs>
     <TabItemPython>
@@ -125,8 +124,10 @@ converts the target and the draft once, and they share weights.
 
 `ContinuousBatchingPipeline` accepts the same property. Passing the same GGUF file as `draft_model_path`
 is equivalent; a draft from another file, or a GGUF draft with an OpenVINO IR target, is not supported.
-The GGUF frontend currently builds drafts for `qwen35` checkpoints with one NextN block that shares the
-target token embeddings. A GGUF file without NextN weights raises an error.
+The GGUF frontend builds drafts for `qwen35` checkpoints with one NextN block that shares the target
+token embeddings, such as Qwen3.8-27B files exported with their NextN layers and the Ternary-Bonsai-2 and
+Ternary-Bonsai-2.5 MTP files. Other architectures with NextN blocks, such as Qwen4 (`qwen4exp`) and
+`qwen35moe`, are not supported yet. A GGUF file without NextN weights raises an error.
 
 GGUF MTP runs on the paged attention backend and supports greedy or multinomial decoding, one returned
 sequence and a fixed positive `num_assistant_tokens`; an unset value means 3. Confidence-based drafting
