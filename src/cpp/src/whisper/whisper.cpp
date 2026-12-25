@@ -414,15 +414,16 @@ void finalize_audio_window(const GenerationContext& ctx,
     const size_t window_offset = state.chunk_offset;
     const float window_time_offset = window_offset * ctx.frame_length_in_seconds;
 
+    ov::genai::ExtractedSegments extracted;
     if (!state.return_timestamps) {
         state.output_tokens.insert(state.output_tokens.end(), tokens.begin(), tokens.end());
         state.chunk_offset = state.features.n_frames;
     } else {
-        auto extracted = ov::genai::extract_segments(tokens,
-                                                     config,
-                                                     feature_extractor.nb_max_frames,
-                                                     ctx.time_precision,
-                                                     window_time_offset);
+        extracted = ov::genai::extract_segments(tokens,
+                                                config,
+                                                feature_extractor.nb_max_frames,
+                                                ctx.time_precision,
+                                                window_time_offset);
         state.segments.insert(state.segments.end(), extracted.segments.begin(), extracted.segments.end());
         state.output_tokens.insert(state.output_tokens.end(),
                                    extracted.non_timestamp_tokens.begin(),
@@ -444,9 +445,11 @@ void finalize_audio_window(const GenerationContext& ctx,
     if (config.word_timestamps) {
         const auto n_active_frames =
             std::min(feature_extractor.nb_max_frames, state.features.n_active_frames - window_offset);
+        const auto& retained_tokens = state.return_timestamps ? extracted.non_timestamp_tokens : tokens;
         const auto word_timestamps_processing_start = std::chrono::steady_clock::now();
         const auto word_timestamps = ov::genai::add_word_level_timestamps(*state.sot,
                                                                           tokens,
+                                                                          retained_tokens,
                                                                           ctx.tokenizer,
                                                                           ctx.decoder,
                                                                           encoder_hidden_state,
