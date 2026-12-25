@@ -108,6 +108,13 @@ class Text2VideoEvaluator(BaseEvaluator):
     DEF_GUIDANCE_RESCALE = 0
     # Same default as whowhatbench/prompts/text_to_video_prompts.json.
     DEF_NEGATIVE_PROMPT = "worst quality, inconsistent motion, blurry, jittery, distorted"
+    DEF_DECODE_TIMESTEP = None
+    DEF_DECODE_NOISE_SCALE = None
+
+    @staticmethod
+    def _get_optional_data_value(row, key, default):
+        value = row.get(key, default)
+        return default if pd.isna(value) else value
 
     def __init__(
         self,
@@ -124,6 +131,8 @@ class Text2VideoEvaluator(BaseEvaluator):
         is_genai=False,
         empty_adapters=False,
         resolution=None,
+        decode_timestep=DEF_DECODE_TIMESTEP,
+        decode_noise_scale=DEF_DECODE_NOISE_SCALE,
     ) -> None:
         """
         :param resolution: (height, width) of every generated video, in the same order as the image evaluators.
@@ -148,6 +157,8 @@ class Text2VideoEvaluator(BaseEvaluator):
         self.num_frames = num_frames or self.DEF_NUM_FRAMES
         self.frame_rate = self.DEF_FRAME_RATE
         self.resolution = resolution
+        self.decode_timestep = decode_timestep
+        self.decode_noise_scale = decode_noise_scale
 
         if base_model:
             self.gt_data = self._generate_data(base_model, gen_video_fn, os.path.join(self.gt_dir, "reference"))
@@ -200,7 +211,7 @@ class Text2VideoEvaluator(BaseEvaluator):
         from importlib.resources import files
 
         data_path = files("whowhatbench.prompts").joinpath("text_to_video_prompts.json")
-        with open(data_path) as input_file:
+        with open(data_path, encoding="utf-8") as input_file:
             data = json.load(input_file)
 
         return data
@@ -217,10 +228,16 @@ class Text2VideoEvaluator(BaseEvaluator):
             frame_rate=self.DEF_FRAME_RATE,
             guidance_scale=self.DEF_GUIDANCE_SCALE,
             guidance_rescale=self.DEF_GUIDANCE_RESCALE,
+            decode_timestep=None,
+            decode_noise_scale=None,
             generator=None,
             empty_adapters=False,
         ):
             kwargs = {"negative_prompt": negative_prompt} if guidance_scale > 1 else {}
+            if decode_timestep is not None:
+                kwargs["decode_timestep"] = decode_timestep
+            if decode_noise_scale is not None:
+                kwargs["decode_noise_scale"] = decode_noise_scale
             with torch.no_grad():
                 output = model(
                     prompt=prompt,
@@ -248,6 +265,8 @@ class Text2VideoEvaluator(BaseEvaluator):
             data = data.iloc[: self.num_samples]
 
         res_data = {key: [] for key in ("prompt", "negative_prompt", "width", "height", "guidance_scale")}
+        decode_timesteps = []
+        decode_noise_scales = []
         videos = []
 
         rng = torch.Generator(device="cpu")
@@ -279,6 +298,13 @@ class Text2VideoEvaluator(BaseEvaluator):
                 guidance_scale = self.DEF_GUIDANCE_SCALE
             if guidance_rescale is None:
                 guidance_rescale = self.DEF_GUIDANCE_RESCALE
+            decode_timestep = self._get_optional_data_value(row, "decode_timestep", self.decode_timestep)
+            decode_noise_scale = self._get_optional_data_value(row, "decode_noise_scale", self.decode_noise_scale)
+            decode_kwargs = {}
+            if decode_timestep is not None:
+                decode_kwargs["decode_timestep"] = decode_timestep
+            if decode_noise_scale is not None:
+                decode_kwargs["decode_noise_scale"] = decode_noise_scale
             frames = generation_fn(
                 model,
                 prompt=prompt,
@@ -292,16 +318,23 @@ class Text2VideoEvaluator(BaseEvaluator):
                 guidance_rescale=guidance_rescale,
                 generator=openvino_genai.TorchGenerator(self.seed) if self.is_genai else rng,
                 empty_adapters=self.empty_adapters,
+                **decode_kwargs,
             )
             res_data["prompt"].append(prompt)
             res_data["negative_prompt"].append(negative_prompt)
             res_data["width"].append(width)
             res_data["height"].append(height)
             res_data["guidance_scale"].append(guidance_scale)
+            decode_timesteps.append(decode_timestep)
+            decode_noise_scales.append(decode_noise_scale)
             video_path = os.path.join(videos_dir, f"video_{i}.mp4")
             export_to_video(frames, video_path, self.frame_rate)
             videos.append(video_path)
 
+        if any(value is not None for value in decode_timesteps):
+            res_data["decode_timestep"] = decode_timesteps
+        if any(value is not None for value in decode_noise_scales):
+            res_data["decode_noise_scale"] = decode_noise_scales
         res_data["videos"] = videos
         df = pd.DataFrame(res_data)
 

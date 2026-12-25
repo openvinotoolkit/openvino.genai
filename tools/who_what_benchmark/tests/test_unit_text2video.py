@@ -30,6 +30,8 @@ def _evaluator(test_data, num_samples=None, resolution=None):
     evaluator.is_genai = False
     evaluator.empty_adapters = False
     evaluator.resolution = resolution
+    evaluator.decode_timestep = None
+    evaluator.decode_noise_scale = None
     return evaluator
 
 

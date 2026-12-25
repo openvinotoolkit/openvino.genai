@@ -160,7 +160,7 @@ def test_vivit_views_cover_all_frames_and_the_whole_frame(tmp_path, frames, heig
     assert torch.equal(views[-1], full[-32:, :, -224:, -224:])
 
 
-def test_temporal_lpips_normalizes_by_the_largest_difference_of_each_video():
+def test_temporal_lpips_scales_frame_differences_by_the_pixel_range():
     similarity = VideoSimilarity.__new__(VideoSimilarity)
     pairs = []
     similarity.lpips_model = lambda gold, prediction: pairs.append((gold, prediction)) or torch.tensor(0.5)
@@ -174,9 +174,7 @@ def test_temporal_lpips_normalizes_by_the_largest_difference_of_each_video():
     assert np.isnan(similarity.get_temporal_lpips(gold[:1], prediction[:1]))
 
     def expected(video):
-        diffs = torch.from_numpy(np.diff(video.astype(np.float32), axis=0)).permute(0, 3, 1, 2)
-        max_diff = diffs.abs().max()
-        return diffs / max_diff if max_diff else diffs
+        return torch.from_numpy(np.diff(video.astype(np.float32), axis=0)).permute(0, 3, 1, 2) / 255.0
 
     assert len(pairs) == 8
     for i, (gold_diff, prediction_diff) in enumerate(pairs[:4]):
