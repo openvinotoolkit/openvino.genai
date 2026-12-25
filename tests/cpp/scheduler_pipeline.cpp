@@ -206,7 +206,16 @@ protected:
             return m_candidate_failure;
         }
 
+        // Owners of the observed request other than this fixture at each idle release.
+        const std::vector<long>& other_owners_at_idle_release() const {
+            return m_other_owners_at_idle_release;
+        }
+
     protected:
+        void _release_idle_memory() override {
+            m_other_owners_at_idle_release.push_back(m_observed_request.use_count() - 1);
+        }
+
         void generate_candidates_for_prompt_lookup() override {
             m_output_was_visible_at_candidate_commit = m_observed_request->get_generation_stream()->can_read();
             m_processed_tokens_at_candidate_commit = m_observed_request->get_num_processed_tokens();
@@ -224,6 +233,7 @@ protected:
         std::exception_ptr m_candidate_failure;
         bool m_output_was_visible_at_candidate_commit = false;
         size_t m_processed_tokens_at_candidate_commit = 0;
+        std::vector<long> m_other_owners_at_idle_release;
     };
 };
 
@@ -488,6 +498,22 @@ TEST_F(CBNotificationOrderingTest, SuccessfulStepPublishesGeneratedAndTerminalOu
     ASSERT_TRUE(terminal_handle->can_read());
     EXPECT_EQ(terminal_handle->read().at(0).generated_ids, TokenIds({7}));
     EXPECT_EQ(terminal_handle->get_status(), GenerationStatus::FINISHED);
+}
+
+TEST_F(CBNotificationOrderingTest, IdleReleaseRunsAfterStepDropsFinishedRequests) {
+    for (const size_t max_new_tokens : {0, 1}) {
+        SCOPED_TRACE(max_new_tokens);
+        PipelineTestInstance pipeline;
+        GenerationConfig config = utils::get_greedy_config();
+        config.max_new_tokens = max_new_tokens;
+        config.echo = max_new_tokens == 0;
+        GenerationHandle handle = pipeline.add_test_request(0, {1}, config);
+
+        pipeline.step();
+
+        EXPECT_EQ(handle->get_status(), GenerationStatus::FINISHED);
+        EXPECT_EQ(pipeline.other_owners_at_idle_release(), std::vector<long>({0}));
+    }
 }
 
 TEST_F(CBNotificationOrderingTest, ChunkedEchoUsesRangeCapturedBeforeProcessedCounterUpdate) {
