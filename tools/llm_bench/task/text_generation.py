@@ -780,74 +780,48 @@ def run_text_generation_benchmark(model_path, framework, device, tokens_len, str
     proc_id = os.getpid()
     mem_consumption.activate_cooldown("after model compilation")
     iter_timestamp = model_utils.init_timestamp(num_iters, text_list, prompt_idx_list)
+    def run_step(num, p_idx, input_text):
+        # Set the logger prefix for current iteration and prompt index
+        prefix = f"[warm-up][P{p_idx}]" if num == 0 else f"[{num}][P{p_idx}]"
+        mem_consumption.update_marker(f"step-{num}-{p_idx}")
+        if num == 0:
+            metrics_print.print_unicode(
+                f"{prefix} Input text: {input_text}",
+                f"{prefix} Unable print input text",
+                max_output=metrics_print.MAX_INPUT_TXT_IN_LOG,
+            )
+        iter_timestamp[num][p_idx]["start"] = datetime.datetime.now().isoformat()
+        text_gen_fn(
+            input_text,
+            num,
+            model,
+            tokenizer,
+            args,
+            iter_data_list,
+            md5_list,
+            p_idx,
+            bench_hook,
+            tokens_len,
+            streaming,
+            model_precision,
+            proc_id,
+            mem_consumption,
+            prefix,
+        )
+        iter_timestamp[num][p_idx]["end"] = datetime.datetime.now().isoformat()
+        log.info(
+            f"{prefix} start: {iter_timestamp[num][p_idx]['start']}, end: {iter_timestamp[num][p_idx]['end']}"
+        )
+
     if args['subsequent'] is False:
         for num in range(num_iters + 1):
             for idx, input_text in enumerate(text_list):
-                p_idx = prompt_idx_list[idx]
-                # Set the logger prefix for current iteration and prompt index
-                prefix = f"[warm-up][P{p_idx}]" if num == 0 else f"[{num}][P{p_idx}]"
-                mem_consumption.update_marker(f"step-{num}-{p_idx}")
-                if num == 0:
-                    metrics_print.print_unicode(
-                        f"{prefix} Input text: {input_text}",
-                        f"{prefix} Unable print input text",
-                        max_output=metrics_print.MAX_INPUT_TXT_IN_LOG,
-                    )
-                iter_timestamp[num][p_idx]["start"] = datetime.datetime.now().isoformat()
-                text_gen_fn(
-                    input_text,
-                    num,
-                    model,
-                    tokenizer,
-                    args,
-                    iter_data_list,
-                    md5_list,
-                    p_idx,
-                    bench_hook,
-                    tokens_len,
-                    streaming,
-                    model_precision,
-                    proc_id,
-                    mem_consumption,
-                    prefix,
-                )
-                iter_timestamp[num][p_idx]["end"] = datetime.datetime.now().isoformat()
-                log.info(
-                    f"{prefix} start: {iter_timestamp[num][p_idx]['start']}, end: {iter_timestamp[num][p_idx]['end']}"
-                )
+                run_step(num, prompt_idx_list[idx], input_text)
     else:
         for idx, input_text in enumerate(text_list):
             p_idx = prompt_idx_list[idx]
             for num in range(num_iters + 1):
-                mem_consumption.update_marker(f"step-{num}-{p_idx}")
-                # Set the logger prefix for current iteration and prompt index
-                prefix = f"[warm-up][P{p_idx}]" if num == 0 else f"[{num}][P{p_idx}]"
-                if num == 0:
-                    metrics_print.print_unicode(
-                        f"{prefix} Input text: {input_text}",
-                        f"{prefix} Unable print input text",
-                        max_output=metrics_print.MAX_INPUT_TXT_IN_LOG,
-                    )
-                iter_timestamp[num][p_idx]["start"] = datetime.datetime.now().isoformat()
-                text_gen_fn(
-                    input_text,
-                    num,
-                    model,
-                    tokenizer,
-                    args,
-                    iter_data_list,
-                    md5_list,
-                    prompt_idx_list[idx],
-                    bench_hook,
-                    model_precision,
-                    proc_id,
-                    mem_consumption,
-                    prefix,
-                )
-                iter_timestamp[num][p_idx]["end"] = datetime.datetime.now().isoformat()
-                log.info(
-                    f"{prefix} start: {iter_timestamp[num][p_idx]['start']}, end: {iter_timestamp[num][p_idx]['end']}"
-                )
+                run_step(num, p_idx, input_text)
 
     metrics_print.print_average(iter_data_list, prompt_idx_list, args['batch_size'], True)
     return iter_data_list, pretrain_time, iter_timestamp
