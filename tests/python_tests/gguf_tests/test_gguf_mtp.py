@@ -272,7 +272,8 @@ def test_gguf_mtp_llm_pipeline_samples_with_default_prefix_caching(mtp_gguf):
     config.max_new_tokens = 4
     config.apply_chat_template = False
     pipe.set_generation_config(config)
-    assert pipe.generate("a b c") is not None
+    result = pipe.generate(["a b c"])
+    assert result.extended_perf_metrics.get_num_draft_tokens() > 0
 
 
 @requires_cpu_pa
