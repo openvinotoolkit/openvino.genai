@@ -176,7 +176,9 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
     try {
         // The speculative draft path only uses language-model inputs. Multimodal auxiliary inputs such as
         // deepstack/visual tensors are consumed only by the main model, so lm_extra_inputs are not forwarded here.
-        m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, input_ids, draft_sampling_params, prompt_ids)});
+        m_awaiting_draft_generations.insert_or_assign(
+            request_id,
+            m_draft_pipeline->add_request(request_id, input_ids, draft_sampling_params, prompt_ids));
         return m_main_pipeline->add_request(request_id,
                                             input_ids,
                                             sampling_params,
@@ -195,7 +197,9 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
     try {
-        m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, prompt, draft_sampling_params)});
+        m_awaiting_draft_generations.insert_or_assign(
+            request_id,
+            m_draft_pipeline->add_request(request_id, prompt, draft_sampling_params));
         return m_main_pipeline->add_request(request_id, prompt, sampling_params);
     } catch (...) {
         discard_awaiting_request(request_id);
@@ -221,24 +225,31 @@ void print_generated_request(const ov::genai::GeneratedRequests& requests) {
 }
 
 void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
-    // this blocks adding new requests during step as it may break coherence between main and draft models
-    std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
-
     try {
         auto& raw_perf_counters = m_perf_metrics.raw_metrics;
         auto& main_raw_perf_counters = m_perf_metrics.main_model_metrics.raw_metrics;
 
         const auto step_start = std::chrono::steady_clock::now();
 
-        m_draft_pipeline->pull_awaiting_requests(true);
-        m_main_pipeline->pull_awaiting_requests();
+        {
+            // Hold m_draft_generations_mutex only while pulling awaiting requests so both pipelines observe
+            // the same paired set of newly admitted requests without blocking concurrent add_request() calls
+            // during draft/main inference.
+            std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
+            for (auto& [request_id, draft_handle] : m_awaiting_draft_generations) {
+                m_draft_generations.insert_or_assign(request_id, std::move(draft_handle));
+            }
+            m_awaiting_draft_generations.clear();
+            m_draft_pipeline->pull_awaiting_requests(true);
+            m_main_pipeline->pull_awaiting_requests();
+        }
 
         // generate candidates by draft model
         const auto draft_start = std::chrono::steady_clock::now();
         const size_t num_recorded_draft_steps = m_draft_pipeline->raw_perf_metrics.m_durations.size();
         m_draft_pipeline->multistep();
         const auto draft_end = std::chrono::steady_clock::now();
-        m_sd_metrics.draft_duration += PerfMetrics::get_microsec(draft_end - draft_start) / 1e6;
+        const double draft_duration_sec = PerfMetrics::get_microsec(draft_end - draft_start) / 1e6;
         m_pipeline_metrics = m_main_pipeline->get_metrics();
 
         // to generate num_matches statistic
@@ -271,7 +282,7 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
         m_main_pipeline->step();
         const auto main_end = std::chrono::steady_clock::now();
         const auto main_duration = PerfMetrics::get_microsec(main_end - main_start);
-        m_sd_metrics.main_duration += main_duration / 1e6;
+        const double main_duration_sec = main_duration / 1e6;
         m_pipeline_metrics = m_main_pipeline->get_metrics();
 
         auto main_generated_requests = m_main_pipeline->get_generated_requests();
@@ -280,67 +291,73 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
         }
         m_draft_pipeline->sync_generated_embeddings();
 
-        // The main request continues alone when its draft request ended: the draft pipeline ran out of KV cache
-        // (IGNORED, logged here) or stopped the request itself (STOP, logged where it stopped; only a DFlash window
-        // that could not run). A handle is dropped only after its request ended, since dropping it stops the request.
-        // An ended draft request is no longer among the draft's generated requests, so it is dropped here even when
-        // the main request finished in this step.
-        for (auto draft_it = m_draft_generations.begin(); draft_it != m_draft_generations.end();) {
-            const uint64_t request_id = draft_it->first;
-            const GenerationStatus draft_status = draft_it->second->get_status();
-            if (draft_status != GenerationStatus::IGNORED && draft_status != GenerationStatus::STOP) {
-                ++draft_it;
-                continue;
-            }
-            if (draft_status == GenerationStatus::IGNORED && main_generated_requests.count(request_id)) {
-                GENAI_WARN("Request %llu: the draft model ran out of KV cache; continuing without speculative decoding.",
-                           static_cast<unsigned long long>(request_id));
-            }
-            m_draft_pipeline->finish_request(request_id);
-            draft_it = m_draft_generations.erase(draft_it);
-        }
-
-        // finish draft request if the generation was completed
-        for (const auto& draft_request : draft_generated_requests) {
-            auto request_id = draft_request.first;
-            if (!main_generated_requests.count(request_id)) {
-                m_draft_pipeline->finish_request(request_id);
-                // remove draft_generation_handle from queue
-                m_draft_generations.erase(request_id);
-            }
-            auto updated_seq_info = update_sequence_info[request_id];
-            m_sd_metrics.update_draft_generated_len(request_id, updated_seq_info.inserted_tokens_cnt);
-        }
-        // A validation window runs in one forward, so the main model's step validated each of its windows in full.
-        for (const auto& [request_id, window] : m_main_pipeline->get_validated_windows()) {
-            m_perf_metrics.num_draft_tokens += window.num_candidates;
-            m_perf_metrics.num_accepted_tokens += window.num_accepted;
-            m_sd_metrics.update_acceptance_rate(request_id,
-                                                100.f * static_cast<float>(window.num_accepted) / window.num_candidates);
-            m_sd_metrics.update_draft_accepted_tokens(request_id, window.num_accepted);
-        }
-
         const auto step_end = std::chrono::steady_clock::now();
         const auto step_microsec_duration = PerfMetrics::get_microsec(step_end - step_start);
-
-        // update perf metrics
         const auto num_generated_tokens = m_main_pipeline->get_processed_tokens_per_iteration();
-        if (num_generated_tokens > 0) {
-            raw_perf_counters.m_token_infer_durations.emplace_back(step_microsec_duration);
-            raw_perf_counters.m_inference_durations[0] += MicroSeconds(step_microsec_duration);
-            raw_perf_counters.m_new_token_times.emplace_back(main_end);
-            raw_perf_counters.m_batch_sizes.emplace_back(num_generated_tokens);
 
-            auto m_main_pipeline_metrics = m_main_pipeline->get_metrics();
-            main_raw_perf_counters.m_durations.push_back(MicroSeconds(main_duration));
-            main_raw_perf_counters.m_inference_durations[0] += MicroSeconds(m_main_pipeline_metrics.inference_duration);
-            main_raw_perf_counters.m_batch_sizes.push_back(num_generated_tokens);  // or should be processed + generated
-            m_sd_metrics.update_generated_len(num_generated_tokens);
-        }
+        {
+            std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
+            m_sd_metrics.draft_duration += draft_duration_sec;
+            m_sd_metrics.main_duration += main_duration_sec;
 
-        if (main_generated_requests.empty() && utils::env_setup_for_print_debug_info()) {
-            m_sd_metrics.print(true);
-            m_sd_metrics.clean_up();
+            // The main request continues alone when its draft request ended: the draft pipeline ran out of KV cache
+            // (IGNORED, logged here) or stopped the request itself (STOP, logged where it stopped; only a DFlash window
+            // that could not run). A handle is dropped only after its request ended, since dropping it stops the request.
+            // An ended draft request is no longer among the draft's generated requests, so it is dropped here even when
+            // the main request finished in this step.
+            for (auto draft_it = m_draft_generations.begin(); draft_it != m_draft_generations.end();) {
+                const uint64_t request_id = draft_it->first;
+                const GenerationStatus draft_status = draft_it->second->get_status();
+                if (draft_status != GenerationStatus::IGNORED && draft_status != GenerationStatus::STOP) {
+                    ++draft_it;
+                    continue;
+                }
+                if (draft_status == GenerationStatus::IGNORED && main_generated_requests.count(request_id)) {
+                    GENAI_WARN("Request %llu: the draft model ran out of KV cache; continuing without speculative decoding.",
+                               static_cast<unsigned long long>(request_id));
+                }
+                m_draft_pipeline->finish_request(request_id);
+                draft_it = m_draft_generations.erase(draft_it);
+            }
+
+            // finish draft request if the generation was completed
+            for (const auto& draft_request : draft_generated_requests) {
+                auto request_id = draft_request.first;
+                if (!main_generated_requests.count(request_id)) {
+                    m_draft_pipeline->finish_request(request_id);
+                    // remove draft_generation_handle from queue
+                    m_draft_generations.erase(request_id);
+                }
+                auto updated_seq_info = update_sequence_info[request_id];
+                m_sd_metrics.update_draft_generated_len(request_id, updated_seq_info.inserted_tokens_cnt);
+            }
+            // A validation window runs in one forward, so the main model's step validated each of its windows in full.
+            for (const auto& [request_id, window] : m_main_pipeline->get_validated_windows()) {
+                m_perf_metrics.num_draft_tokens += window.num_candidates;
+                m_perf_metrics.num_accepted_tokens += window.num_accepted;
+                m_sd_metrics.update_acceptance_rate(request_id,
+                                                    100.f * static_cast<float>(window.num_accepted) / window.num_candidates);
+                m_sd_metrics.update_draft_accepted_tokens(request_id, window.num_accepted);
+            }
+
+            // update perf metrics
+            if (num_generated_tokens > 0) {
+                raw_perf_counters.m_token_infer_durations.emplace_back(step_microsec_duration);
+                raw_perf_counters.m_inference_durations[0] += MicroSeconds(step_microsec_duration);
+                raw_perf_counters.m_new_token_times.emplace_back(main_end);
+                raw_perf_counters.m_batch_sizes.emplace_back(num_generated_tokens);
+
+                auto m_main_pipeline_metrics = m_main_pipeline->get_metrics();
+                main_raw_perf_counters.m_durations.push_back(MicroSeconds(main_duration));
+                main_raw_perf_counters.m_inference_durations[0] += MicroSeconds(m_main_pipeline_metrics.inference_duration);
+                main_raw_perf_counters.m_batch_sizes.push_back(num_generated_tokens);  // or should be processed + generated
+                m_sd_metrics.update_generated_len(num_generated_tokens);
+            }
+
+            if (main_generated_requests.empty() && utils::env_setup_for_print_debug_info()) {
+                m_sd_metrics.print(true);
+                m_sd_metrics.clean_up();
+            }
         }
     } catch (...) {
         const std::exception_ptr error = std::current_exception();
@@ -351,9 +368,11 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
                 // Preserve the failure that entered this cleanup path.
             }
         }
+        std::lock_guard<std::mutex> lock{m_draft_generations_mutex};
         m_main_pipeline->fail_pipeline(error);
         m_draft_pipeline->fail_pipeline(error);
         m_draft_generations.clear();
+        m_awaiting_draft_generations.clear();
         std::rethrow_exception(error);
     }
 }
@@ -407,7 +426,7 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::drop_requests() {
 void ContinuousBatchingPipeline::SpeculativeDecodingImpl::discard_awaiting_request(uint64_t request_id) {
     m_main_pipeline->discard_awaiting_request(request_id);
     m_draft_pipeline->discard_awaiting_request(request_id);
-    m_draft_generations.erase(request_id);
+    m_awaiting_draft_generations.erase(request_id);
 }
 
 
