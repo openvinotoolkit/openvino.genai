@@ -72,7 +72,7 @@ MOE_ARCHITECTURES = {
 # The pinned llama.cpp saver cannot export these architectures. Use the OpenVINO GGUF frontend's
 # accuracy fixtures instead: two- to four-layer F32 GGUFs with a 32-token vocabulary, pinned by
 # OpenVINO revision and SHA-256. The pinned llama.cpp produces their references.
-OPENVINO_FIXTURE_REVISION = "0a3e3fb5e92b7c8bec70dece0bcaafe09703a1f6"
+OPENVINO_FIXTURE_REVISION = "85387fa68fcdb02783783ed1c460648633f4d60b"
 OPENVINO_FIXTURE_URL = (
     "https://raw.githubusercontent.com/openvinotoolkit/openvino/{revision}"
     "/src/frontends/gguf/tests/test_data/arch_accuracy/{name}.npz"
@@ -89,6 +89,7 @@ OPENVINO_FIXTURES = {
     "mellum": ("mellum", "70c5df72cd62ecb42c3cbfc96cf1c468e6d74dcfe0b19e3e3e9fb1aa0ea4dc4b"),
     "muse-glimmer": ("muse-glimmer", "9fb2126e4f32c7d7d31f8e8cd6ef3d5395df71107185e438ccb1d07a327b29af"),
     "plamo3": ("plamo3", "12aa3e2f509109cdf69ed5959dfcdaeb89e239a16f0442da09dcdcca10390533"),
+    "qwen4exp": ("qwen4exp", "4603e97df6bc0886deaf3a87056f94193e8a82b7f2603b4e0db3d7b20a93a505"),
 }
 MODEL_CASES = (
     [pytest.param((arch, arch, "moe" if arch in MOE_ARCHITECTURES else "dense"), id=arch) for arch in ARCHITECTURES]
@@ -223,6 +224,12 @@ BACKEND_LIMITATIONS = [
         RuntimeError,
         "Soft-capped Gemma2 attention has no SDPA node for explicit PA conversion",
     ),
+    (
+        lambda arch, variant, backend: arch == "qwen4exp" and backend == "PA",
+        RuntimeError,
+        "Only the stateful pipeline feeds the split GGUF n-gram lookup; PA support: "
+        "https://github.com/openvinotoolkit/openvino.genai/pull/5167",
+    ),
 ]
 
 
@@ -347,7 +354,7 @@ def test_generated_gguf_continuous_batching(request, generated_model, numeric_to
 
 def test_generated_gguf_recurrent_chat_cancel(generated_model, numeric_tokenizer):
     arch, variant, model, references = generated_model
-    if arch not in {"mamba2", "nemotron_h"}:
+    if arch not in {"mamba2", "nemotron_h", "qwen4exp"}:
         pytest.skip("Recurrent GGUF chat regression")
     config = {**properties(), "ATTENTION_BACKEND": "SDPA"}
     pipeline = genai.LLMPipeline(model, numeric_tokenizer, "CPU", **config)
@@ -364,3 +371,16 @@ def test_generated_gguf_recurrent_chat_cancel(generated_model, numeric_tokenizer
     reference = genai.LLMPipeline(model, numeric_tokenizer, "CPU", **config)
     expected = reference.generate(inputs(prompt + first + [6, 7]), generation_config()).tokens
     assert actual == expected
+
+
+def test_generated_gguf_ngram_masked_prompt(generated_model, numeric_tokenizer):
+    arch, variant, model, references = generated_model
+    if arch != "qwen4exp":
+        pytest.skip("Split GGUF n-gram lookup regression")
+    pipeline = genai.LLMPipeline(model, numeric_tokenizer, "CPU", **properties())
+    reference = references[1]
+    input_ids = np.array([[0, 0] + reference["input_ids"]], dtype=np.int64)
+    attention_mask = np.array([[0, 0] + [1] * len(reference["input_ids"])], dtype=np.int64)
+    inputs = genai.TokenizedInputs(ov.Tensor(input_ids), ov.Tensor(attention_mask))
+    actual = pipeline.generate(inputs, generation_config(len(reference["generated_ids"]))).tokens
+    assert actual == [reference["generated_ids"]]

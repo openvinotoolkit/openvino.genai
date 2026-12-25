@@ -39,6 +39,10 @@ std::shared_ptr<ov::Model> get_gguf_language_model(const ov::frontend::gguf::Mod
 ///                              frontend (ov::genai::gguf_reader property). Temporary fallback;
 ///                              its output model lacks the frontend's tokenizer rt_info, so
 ///                              callers must build the tokenizer from the .gguf path instead.
+///
+/// A hashed n-gram lookup (Qwen4) is split from the language model, which then takes
+/// ngram_embeddings, and travels with it in rt_info; see gguf_utils::take_gguf_ngram_embeddings_model.
+/// It stays in the language model when enable_save_ov_model is set.
 std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
                                             bool enable_save_ov_model,
                                             bool use_legacy_reader,

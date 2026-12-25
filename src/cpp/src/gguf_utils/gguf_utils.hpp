@@ -46,5 +46,17 @@ GGUFMtpModels read_gguf_mtp_models(const std::filesystem::path& model_path,
                                    const GGUFProperties& properties,
                                    const ov::genai::ExtensionList& frontend_extensions);
 
+/// rt_info key of the hashed n-gram lookup (Qwen4) that create_from_gguf splits from the language model.
+inline constexpr char NGRAM_EMBEDDINGS_MODEL_RT_KEY[] = "genai_gguf_ngram_embeddings_model";
+
+/// \brief Whether a model from create_from_gguf carries a split n-gram lookup model.
+bool has_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model);
+
+/// \brief Remove and return the n-gram lookup model carried by a model from create_from_gguf, or null.
+///
+/// The lookup maps input_ids [B,T] and ngram_history [B,n-1] to ngram_embeddings [B,T,1,W] and
+/// new_ngram_history; its "ngram_padding_token_id" rt_info fills the history of a new sequence.
+std::shared_ptr<ov::Model> take_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model);
+
 }  // namespace gguf_utils
 }  // namespace ov::genai
