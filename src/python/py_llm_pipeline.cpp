@@ -245,6 +245,8 @@ void init_llm_pipeline(py::module_& m) {
         )
 
         .def("get_tokenizer", &LLMPipeline::get_tokenizer)
+        .def("get_max_request_tokens", &LLMPipeline::get_max_request_tokens,
+             R"(Returns the maximum token capacity that a single request can consume under the current cache configuration, or None if dynamically allocated or not configured.)")
         .def("get_generation_config", &LLMPipeline::get_generation_config, py::return_value_policy::copy)
         .def("set_generation_config", &LLMPipeline::set_generation_config, py::arg("config"));
 

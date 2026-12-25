@@ -171,6 +171,11 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
                                                                  const ov::genai::GenerationConfig& sampling_params,
                                                                  std::optional<ov::Tensor> prompt_ids,
                                                                  std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
+    const size_t prompt_len = input_ids.get_shape().size() > 1 ? input_ids.get_shape()[1] : input_ids.get_size();
+    OPENVINO_ASSERT(sampling_params.max_length > prompt_len,
+                    "'max_length' must be greater than the number of prompt tokens");
+    detail::validate_request_cache_capacity(prompt_len, sampling_params, get_max_request_tokens());
+
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
     try {
@@ -192,6 +197,12 @@ GenerationHandle
 ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t request_id,
                                                                  const std::string& prompt,
                                                                  const ov::genai::GenerationConfig& sampling_params) {
+    const auto max_tokens = get_max_request_tokens();
+    if (max_tokens.has_value()) {
+        const size_t prompt_len = m_tokenizer.encode(prompt).input_ids.get_size();
+        detail::validate_request_cache_capacity(prompt_len, sampling_params, max_tokens);
+    }
+
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
     try {
