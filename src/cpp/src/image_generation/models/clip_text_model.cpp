@@ -147,7 +147,8 @@ ov::Tensor CLIPTextModel::infer(const std::string& pos_prompt, const std::string
     const size_t text_embedding_batch_size = do_classifier_free_guidance ? 2 : 1;
 
     auto perform_tokenization = [&](const std::string& prompt, ov::Tensor input_ids) {
-        ov::Tensor input_ids_token = m_clip_tokenizer.encode(prompt).input_ids;
+        const TokenizedInputs tokenized = m_clip_tokenizer.encode(prompt);
+        ov::Tensor input_ids_token = tokenized.input_ids;
 
         if (input_ids.get_element_type() == ov::element::i32) {
             std::fill_n(input_ids.data<int32_t>(), input_ids.get_size(), pad_token_id);
@@ -155,6 +156,18 @@ ov::Tensor CLIPTextModel::infer(const std::string& pos_prompt, const std::string
         } else {
             std::fill_n(input_ids.data<int64_t>(), input_ids.get_size(), pad_token_id);
             std::copy_n(input_ids_token.data<int64_t>(), std::min(input_ids_token.get_size(), input_ids.get_size()), input_ids.data<int64_t>());
+        }
+
+        // A too long prompt keeps the end token in the last position, the pooled output is taken from that token.
+        // Padding added by a tokenizer is excluded by the attention mask.
+        const ov::Tensor& mask = tokenized.attention_mask;
+        const size_t token_count = mask.get_element_type() == ov::element::i32
+                                       ? std::count(mask.data<int32_t>(), mask.data<int32_t>() + mask.get_size(), 1)
+                                       : std::count(mask.data<int64_t>(), mask.data<int64_t>() + mask.get_size(), 1);
+        const size_t max_length = input_ids.get_size();
+        if (token_count > max_length) {
+            ov::Tensor(input_ids_token, {0, token_count - 1}, {1, token_count})
+                .copy_to(ov::Tensor(input_ids, {0, max_length - 1}, {1, max_length}));
         }
     };
 
