@@ -780,16 +780,16 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         }
     }
 
-    // if no tokens were scheduled, we are out of memory => free all requests and return
+    // finish only the requests which cannot continue with this cache size, the rest keeps running
+    for (const auto request_index : scheduler_output.m_out_of_memory_sequence_groups_ids) {
+        const SequenceGroup::Ptr& sequence_group = m_requests.at(request_index);
+        _commit_perf_metrics(sequence_group);
+        sequence_group->set_out_of_memory();
+        sequence_group->notify_handle_oom();
+    }
+
+    // if no tokens were scheduled, there is nothing to infer => free the finished requests and return
     if (scheduler_output.m_total_num_scheduled_tokens == 0) {
-        for (size_t i = 0; i < m_requests.size(); ++i) {
-            SequenceGroup::Ptr sequence_group = m_requests[i];
-            if (!sequence_group->is_waiting()) {
-                _commit_perf_metrics(sequence_group);
-                sequence_group->set_out_of_memory();
-                sequence_group->notify_handle_oom();
-            }
-        }
         _free_non_running_requests();
         return;
     }
