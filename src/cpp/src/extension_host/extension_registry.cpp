@@ -107,8 +107,8 @@ std::filesystem::path module_path(void* library) {
     return std::filesystem::path(buffer);
 }
 #else
-// RTLD_FIRST (Apple): dlsym(handle) searches this image only, never its dependencies. A Linux handle needs no such flag:
-// find_own_symbol() below checks the owner of every symbol it finds.
+// RTLD_FIRST (Apple): dlsym(handle) searches this image only, never its dependencies, which is the ownership check
+// find_own_symbol() needs there. A Linux handle needs no such flag: the glibc branch below compares the load biases.
 #    if defined(__APPLE__)
 constexpr int kDlFlags = RTLD_NOW | RTLD_LOCAL | RTLD_FIRST;
 #    else
@@ -128,22 +128,12 @@ void* find_symbol(void* library, const char* name) {
     return dlsym(library, name);
 }
 
-// Whether the assembly at `library` defines `symbol`: dladdr() reports the object that defines it and the object behind
-// the handle answers dlinfo. RTLD_NOLOAD keeps the probe from loading anything. Neither the address of a definition nor
-// the identity of a handle is portable across POSIX systems; these two are.
-bool is_defined_in(void* library, void* symbol) {
-    Dl_info info{};
-    if (symbol == nullptr || dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
-        return false;
-    }
-    void* owner = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD);
-    if (owner == nullptr) {
-        return false;
-    }
-    dlclose(owner);  // drops only the reference taken above
-    return owner == library;
+#    if defined(__APPLE__)
+// RTLD_FIRST already limits dlsym() to the image the handle was opened for: no ownership check is needed.
+void* find_own_symbol(void* library, const char* name) {
+    return dlsym(library, name);
 }
-
+#    elif defined(__GLIBC__) && !defined(__ANDROID__)
 // The link map of `library` itself. RTLD_DI_LINKMAP (glibc) reports the object dlopen() returned a handle for -- never
 // one of its DT_NEEDED dependencies -- which is what module_path() below and the symbol ownership check need.
 //
@@ -153,7 +143,6 @@ bool is_defined_in(void* library, void* symbol) {
 // RTLD_DI_LINKMAP, so both spellings name the one type the C library fills in; the two leading members are the ones
 // glibc documents for it (public since 2.3.3, unchanged through 2.39) and neither file is available on other POSIX
 // systems, where RTLD_DI_LINKMAP itself is absent.
-#    if defined(__linux__) || defined(__GLIBC__)
 struct link_map {
     // Declared as in glibc's <link.h>: it is a pointer, not an integer, because some architectures pack flags into the low
     // bits of the bias there.
@@ -166,12 +155,8 @@ link_map* own_link_map(void* library) {
     if (dlinfo(library, RTLD_DI_LINKMAP, &map) != 0 || map == nullptr) {
         return nullptr;
     }
+    return map;
 }
-#    else
-link_map* own_link_map(void*) {
-    return nullptr;  // no RTLD_DI_LINKMAP: module_path() identifies the file through dladdr() instead
-}
-#    endif
 
 // Base address of `library` itself (its ELF load bias): a symbol defined by this shared object -- and not by one of its
 // DT_NEEDED dependencies -- maps into [l_addr, ...) and therefore carries exactly this dli_fbase.
@@ -185,11 +170,46 @@ void* own_base_address(void* library) {
 // libopenvino_runtime_extension.so and was then reported as having its own OpenVINO entry point.
 void* find_own_symbol(void* library, const char* name) {
     void* symbol = dlsym(library, name);
-    if (symbol == nullptr || !is_defined_in(library, symbol)) {
+    const void* base = own_base_address(library);
+    if (symbol == nullptr || base == nullptr) {
         return nullptr;
+    }
+    Dl_info info{};
+    if (dladdr(symbol, &info) == 0 || info.dli_fbase != base) {
+        return nullptr;  // defined by a DT_NEEDED dependency of this library
     }
     return symbol;
 }
+#    else
+// No RTLD_FIRST (Apple only) and no RTLD_DI_LINKMAP (glibc only): the owner of a definition is the object RTLD_NOLOAD
+// returns for the file dladdr() reports, which loads nothing.
+void* find_own_symbol(void* library, const char* name) {
+    void* symbol = dlsym(library, name);
+    Dl_info info{};
+    if (symbol == nullptr || dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
+        return nullptr;
+    }
+    void* owner = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+    if (owner != nullptr) {
+        dlclose(owner);  // drops only the reference taken above
+    }
+    return owner == library ? symbol : nullptr;
+}
+#    endif
+
+#    if defined(__APPLE__)
+// Path of an already loaded library given by its file name; empty if it is not loaded. Never loads anything: dlopen() by
+// a leaf name is not reliable on dyld, so the loaded images are walked instead.
+std::filesystem::path loaded_library_path(const std::string& name) {
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const char* image = _dyld_get_image_name(i);
+        if (image != nullptr && std::filesystem::path(image).filename() == name) {
+            return image;
+        }
+    }
+    return {};
+}
+#    else
 // Path of an already loaded library given by its soname; empty if it is not loaded. Never loads anything.
 std::filesystem::path loaded_library_path(const std::string& soname) {
     void* handle = dlopen(soname.c_str(), RTLD_NOW | RTLD_NOLOAD);
@@ -211,15 +231,18 @@ std::filesystem::path loaded_library_path(const std::string& soname) {
     dlclose(handle);  // only drops the reference taken by dlopen above
     return result;
 }
+#    endif
 
-// Canonical path of the file `library` was loaded from. The link map names the file directly; when the loader reports no
-// name (a handle opened by a relative name glibc kept verbatim, or a system without RTLD_DI_LINKMAP) the address of a
+// Canonical path of the file `library` was loaded from: the glibc link map names it directly, which is the file the
+// handle was opened for. Elsewhere -- and on glibc for a handle opened by a name it kept verbatim -- the address of a
 // symbol this library itself defines maps to that file through dladdr instead.
 std::filesystem::path module_path(void* library) {
+#    if defined(__GLIBC__) && !defined(__ANDROID__)
     if (const link_map* map = own_link_map(library); map != nullptr && map->l_name != nullptr &&
         map->l_name[0] != '\0') {
         return std::filesystem::path(map->l_name);
     }
+#    endif
     void* symbol = nullptr;
     for (const char* name : {OV_GENAI_EXTENSION_ENTRY_NAME, kOvQueryEntryName, kOvEntryName, kOvLegacyEntryName}) {
         symbol = find_own_symbol(library, name);
@@ -228,8 +251,8 @@ std::filesystem::path module_path(void* library) {
         }
     }
     if (symbol == nullptr) {
-        // No entry point at all: dlopen() returned a link_map* (not a code address inside the library), which dladdr()
-        // cannot resolve, so the path stays the one the caller gave.
+        // No entry point at all: the handle is not a code address inside the library (on glibc it is the link_map*), so
+        // dladdr() cannot resolve it and the path stays the one the caller gave.
         symbol = library;
     }
     Dl_info info{};
