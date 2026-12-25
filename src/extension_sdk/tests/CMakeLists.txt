@@ -229,6 +229,14 @@ if(UNIX AND NOT APPLE AND NOT CMAKE_CROSSCOMPILING)
         LABELS "OV_EXT")
 endif()
 
+# GA-10: the compile-time ABI tag. No extension library is loaded: the expected string is the one the host compares.
+add_executable(ov_genai_host_abi_tag_tests host/host_abi_tag_tests.cpp)
+target_link_libraries(ov_genai_host_abi_tag_tests PRIVATE openvino_genai_extension_sdk gtest_main)
+set_target_properties(ov_genai_host_abi_tag_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+add_test(NAME ov_genai_host_abi_tag_tests COMMAND ov_genai_host_abi_tag_tests)
+set_tests_properties(ov_genai_host_abi_tag_tests PROPERTIES LABELS "OV_EXT")
+
 add_host_test(ov_genai_host_ext_conflict_tests host/host_ext_conflict_tests.cpp)
 target_compile_definitions(ov_genai_host_ext_conflict_tests PRIVATE MOCK_HOST_OV_VERSION="${MOCK_DEFINED_TARGET_VERSION}")
 
