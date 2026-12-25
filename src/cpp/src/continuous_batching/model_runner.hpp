@@ -655,9 +655,10 @@ public:
                 deepstack_context.aggregate_deepstack_data(sequence_group, num_sequence_groups);
             }
         }
-        OPENVINO_ASSERT(!m_returns_last_logits_only || batch_size_in_sequences == 1,
-                        "The model returns the logits of one sequence only: beam search, several sequences per prompt and "
-                        "batches are not supported");
+        OPENVINO_ASSERT(
+            !m_returns_last_logits_only || batch_size_in_sequences == 1,
+            "The model returns the logits of one sequence only: beam search, several sequences per prompt and "
+            "batches are not supported");
 
         // Use cached pre-allocated tensors instead of creating new ones
         ov::Tensor input_ids = _get_or_resize_tensor(m_cached_input_ids, "input_ids", {total_num_tokens}, ov::element::i64);

@@ -189,8 +189,9 @@ public:
         m_num_layers = m_value_precisions.size();
         OPENVINO_ASSERT(m_num_layers == m_key_precisions.size(), "Invalid case: a different number of K and V caches in a LLM model");
 
-        // Static cache inputs on the NPU: a model with paged attention in its own kernel, [blocks, heads, block size, head size].
-        // The cache lives in NPU host memory, so the kernel writes into the tensors that are bound, without copies.
+        // Static cache inputs on the NPU: a model with paged attention in its own kernel, [blocks, heads, block size,
+        // head size]. The cache lives in NPU host memory, so the kernel writes into the tensors that are bound, without
+        // copies.
         if (m_device.find("NPU") == 0 && m_num_layers > 0 && m_key_shapes[0].is_static()) {
             m_block_size = m_key_shapes[0][2].get_length();
             m_static_num_blocks = m_key_shapes[0][0].get_length();
@@ -258,8 +259,12 @@ public:
 
     void allocate_cache_if_needed(size_t num_kv_blocks) override {
         if (m_static_num_blocks != 0) {
-            OPENVINO_ASSERT(num_kv_blocks <= m_static_num_blocks, "The model's KV cache holds ", m_static_num_blocks,
-                            " blocks, ", num_kv_blocks, " are needed");
+            OPENVINO_ASSERT(num_kv_blocks <= m_static_num_blocks,
+                            "The model's KV cache holds ",
+                            m_static_num_blocks,
+                            " blocks, ",
+                            num_kv_blocks,
+                            " are needed");
             num_kv_blocks = m_static_num_blocks;
         }
         if (m_num_allocated_kv_blocks >= num_kv_blocks) {

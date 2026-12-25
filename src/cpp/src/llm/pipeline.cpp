@@ -28,7 +28,9 @@ namespace {
 // A model that implements paged attention in its own NPU kernel: it has the key_cache.<l> / value_cache.<l> inputs,
 // declares rt_info "npu_paged_kernel" and is compiled without NPUW. Its static shapes set the number of KV blocks and
 // the longest prefill step.
-bool use_npu_paged_kernel(const std::string& device, const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties) {
+bool use_npu_paged_kernel(const std::string& device,
+                          const std::shared_ptr<ov::Model>& model,
+                          const ov::AnyMap& properties) {
     return device == "NPU" && model->has_rt_info("npu_paged_kernel") && properties.count("NPU_USE_NPUW") != 0 &&
            properties.at("NPU_USE_NPUW").as<std::string>() == "NO";
 }
@@ -331,7 +333,13 @@ ov::genai::LLMPipeline::LLMPipeline(
     const auto generation_config = utils::from_config_json_if_exists(models_path);
     if (use_npu_paged_kernel(device, model, properties)) {
         auto [device_properties, scheduler_config] = npu_paged_kernel_config(model, properties);
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config, models_path);
+        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model,
+                                                              tokenizer,
+                                                              scheduler_config,
+                                                              device,
+                                                              device_properties,
+                                                              generation_config,
+                                                              models_path);
     } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
@@ -409,7 +417,13 @@ ov::genai::LLMPipeline::LLMPipeline(
     const auto generation_config = utils::from_config_json_if_exists(models_path);
     if (use_npu_paged_kernel(device, model, properties)) {
         auto [device_properties, scheduler_config] = npu_paged_kernel_config(model, properties);
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config, models_path);
+        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model,
+                                                              tokenizer,
+                                                              scheduler_config,
+                                                              device,
+                                                              device_properties,
+                                                              generation_config,
+                                                              models_path);
     } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
@@ -473,7 +487,12 @@ ov::genai::LLMPipeline::LLMPipeline(
 
     if (use_npu_paged_kernel(device, model, properties)) {
         auto [device_properties, scheduler_config] = npu_paged_kernel_config(model, properties);
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config);
+        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model,
+                                                              tokenizer,
+                                                              scheduler_config,
+                                                              device,
+                                                              device_properties,
+                                                              generation_config);
     } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
