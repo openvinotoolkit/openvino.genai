@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -94,7 +95,11 @@ private:
 
     size_t m_snapkv_window_size = 1;
     bool m_is_validation_mode_enabled = true;
-    std::map<uint64_t, size_t> m_expected_num_scheduled_tokens;
+    struct ExpectedTokens {
+        size_t count;
+        bool exact;
+    };
+    std::map<uint64_t, ExpectedTokens> m_expected_num_scheduled_tokens;
 
     class LinearAttentionReservationTransaction {
     public:
@@ -363,9 +368,17 @@ public:
             // generation phase is always scheduled first
             _schedule_generate_phase_dynamic_split_fuse(
                 sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
+            auto& scheduled = scheduler_output.m_scheduled_sequence_groups_ids;
+            const size_t num_decode_groups = scheduled.size();
             // some tokens from generation prompt are also scheduled
             _schedule_prompt_phase_dynamic_split_fuse(
                 sequence_groups, scheduler_output, typed_block_copy_map, linear_attention_reservations);
+            // Decode has priority for the budget, but the sampler consumes packed logits in request order.
+            // Each phase already visits requests in order; merge only if a later request decoded first.
+            if (num_decode_groups && num_decode_groups < scheduled.size() &&
+                scheduled[num_decode_groups - 1] > scheduled[num_decode_groups]) {
+                std::inplace_merge(scheduled.begin(), scheduled.begin() + num_decode_groups, scheduled.end());
+            }
         } else {
             // vLLM case
             // schedule prompt phase using whole prompt's input_ids
@@ -517,14 +530,14 @@ public:
         m_cache_orchestrator->clear();
     }
 
-    void set_expected_num_scheduled_tokens(uint64_t request_id, size_t num_tokens) {
-        m_expected_num_scheduled_tokens[request_id] = num_tokens;
+    void set_expected_num_scheduled_tokens(uint64_t request_id, size_t num_tokens, bool exact = false) {
+        m_expected_num_scheduled_tokens[request_id] = {num_tokens, exact};
     }
 
     size_t get_expected_num_scheduled_tokens(uint64_t request_id) const {
         auto it = m_expected_num_scheduled_tokens.find(request_id);
         if (it != m_expected_num_scheduled_tokens.end()) {
-            return it->second;
+            return it->second.count;
         }
         return 0;
     }
@@ -630,10 +643,16 @@ private:
                                   size_t num_available_tokens,
                                   size_t num_scheduled_tokens) const {
         const size_t num_candidates = sequence_group->get_num_tokens_to_validate();
-        if (!m_is_validation_mode_enabled || num_candidates == 0 || num_scheduled_tokens >= num_available_tokens) {
+        if (!m_is_validation_mode_enabled || num_candidates == 0) {
             return num_scheduled_tokens;
         }
         const size_t validation_window = num_candidates + 1;
+        // Tree positions and the attention mask describe just the validation window. Replay the prefix
+        // separately even if the entire sequence fits in this forward.
+        if (num_scheduled_tokens >= num_available_tokens &&
+            (!sequence_group->get_sampling_parameters().is_tree_search() || num_available_tokens == validation_window)) {
+            return num_scheduled_tokens;
+        }
         const size_t num_running_seqs = sequence_group->num_running_seqs();
         OPENVINO_ASSERT(m_config.max_num_batched_tokens >= validation_window * num_running_seqs,
                         "max_num_batched_tokens (", m_config.max_num_batched_tokens,
@@ -679,7 +698,7 @@ private:
                 auto it_expected_scheduled_tokens =
                     m_expected_num_scheduled_tokens.find(sequence_group->get_request_id());
                 if (it_expected_scheduled_tokens != m_expected_num_scheduled_tokens.end()) {
-                    const size_t expected_num_scheduled_tokens = it_expected_scheduled_tokens->second;
+                    const size_t expected_num_scheduled_tokens = it_expected_scheduled_tokens->second.count;
                     if (expected_num_scheduled_tokens > 0 && expected_num_scheduled_tokens < num_scheduled_tokens) {
                         num_scheduled_tokens = expected_num_scheduled_tokens;
                     }
@@ -693,6 +712,12 @@ private:
                 }
                 num_scheduled_tokens = std::min(num_scheduled_tokens, m_cache_orchestrator->available_token_slots(sequence_group));
                 num_scheduled_tokens = _fit_validation_window(sequence_group, num_available_tokens, num_scheduled_tokens);
+                // A paired draft imports one target row per token and cannot replay a truncated input.
+                if (it_expected_scheduled_tokens != m_expected_num_scheduled_tokens.end() &&
+                    it_expected_scheduled_tokens->second.exact &&
+                    num_scheduled_tokens != it_expected_scheduled_tokens->second.count) {
+                    continue;
+                }
 
                 if (num_scheduled_tokens > 0) {
                     // allocate KV blocks if required
@@ -888,6 +913,7 @@ private:
                     OPENVINO_ASSERT(sequence_group->get_context_len() == 0);
                 size_t num_available_tokens_in_megabatch = m_config.max_num_batched_tokens - scheduler_output.m_total_num_scheduled_tokens;
                 size_t sequence_len = sequence_group->get_num_available_tokens_for_batching();
+                sequence_len = _fit_validation_window(sequence_group, sequence_len, sequence_len);
 
                 // TODO: better handling
                 // e.g. return status that sequence is ignored and cannot be processed by current scheduling algorithm

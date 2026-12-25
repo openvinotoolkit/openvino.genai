@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstring>
+#include <optional>
 #include <vector>
 #include <cstdlib>
 #include <set>
@@ -88,10 +89,12 @@ struct SequenceKey {
  * Members:
  *   - start_token_idx: The starting index of the token range.
  *   - length: The number of tokens in the range.
+ *   - group_index: The sequence group's position in the packed forward.
  */
 struct HiddenStateRange {
     size_t start_token_idx{};
     size_t length{};
+    size_t group_index{};
 };
 
 
@@ -569,6 +572,15 @@ public:
         return m_last_block_diversities;
     }
 
+    // Preserved rows of unscheduled sequences are not part of the last forward.
+    std::optional<size_t> get_hidden_state_group_index(uint64_t request_id) const {
+        const auto it = m_sequence_hidden_state_mapping.lower_bound({request_id, 0});
+        if (it == m_sequence_hidden_state_mapping.end() || it->first.request_id != request_id) {
+            return std::nullopt;
+        }
+        return it->second.group_index;
+    }
+
     void set_cache_rotation_trig_lut(ov::Tensor&& rotation_trig_lut) {
         m_cache_rotation_trig_lut = std::move(rotation_trig_lut);
     }
@@ -849,7 +861,7 @@ public:
                     size_t sequence_length = num_scheduled_tokens;
 
                     SequenceKey key{sequence_group->get_request_id(), sequence->get_grouped_id()};
-                    m_sequence_hidden_state_mapping[key] = HiddenStateRange{start_token_idx, sequence_length};
+                    m_sequence_hidden_state_mapping[key] = HiddenStateRange{start_token_idx, sequence_length, i};
                 }
                 if (_is_hs_import()) {
                     auto it = m_initial_hidden_states.find(sequence_group->get_request_id());
@@ -919,7 +931,7 @@ public:
                         //   - tokens[3-6] are grandchildren at tree layer 2 (branching from layer 1 nodes)
                         // These IDs compute relative position offsets for parallel evaluation in tree-based speculative decoding (e.g., EAGLE).
                         const auto& tree_pos_ids = sequence->get_tree_metadata().tree_position_ids;
-                        if (_is_hs_export_only() && !tree_pos_ids.empty()) {
+                        if (_is_hs_export_only() && sampling_is_required && !tree_pos_ids.empty()) {
                             OPENVINO_ASSERT(num_scheduled_tokens <= tree_pos_ids.size(),
                                            "num_scheduled_tokens (", num_scheduled_tokens,
                                            ") exceeds tree_position_ids.size() (", tree_pos_ids.size(),
@@ -944,7 +956,7 @@ public:
                             const auto& tree_pos_ids = sequence->get_tree_metadata().tree_position_ids;
                             const auto& position_ids_list = sequence->get_position_ids_list();
                             size_t effective_position_id = position_id;
-                            if (_is_hs_export_only() && !tree_pos_ids.empty()) {
+                            if (_is_hs_export_only() && sampling_is_required && !tree_pos_ids.empty()) {
                                 OPENVINO_ASSERT(num_scheduled_tokens <= tree_pos_ids.size(),
                                                "num_scheduled_tokens (", num_scheduled_tokens,
                                                ") exceeds tree_position_ids.size() (", tree_pos_ids.size(),
@@ -1369,11 +1381,9 @@ private:
             SequenceGroup::CPtr sequence_group = sequence_groups[seq_group_id];
             OPENVINO_ASSERT(sequence_group->num_running_seqs() == 1, "only support 1 running sequence in eagle3 mode");
 
-            // only count speculated tokens after the prompt for qq bias
-            const size_t num_processed_tokens = sequence_group->get_num_processed_tokens();
+            // A replay before a pending tree uses ordinary causal attention.
             const auto& tree_mask = sequence_group->get_running_sequences()[0]->get_tree_metadata().tree_mask;
-            const bool is_tree_decoding = !tree_mask.empty();
-            if (is_tree_decoding && num_processed_tokens >= sequence_group->get_prompt_len()) {
+            if (!tree_mask.empty() && sequence_group->requires_sampling()) {
                 const size_t scheduled_tokens = sequence_group->get_num_scheduled_tokens();
                 const size_t tree_mask_size = tree_mask.size();
                 OPENVINO_ASSERT(scheduled_tokens == tree_mask_size,
@@ -1401,8 +1411,7 @@ private:
             SequenceGroup::CPtr sequence_group = sequence_groups[seq_group_id];
             Sequence::CPtr sequence = sequence_group->get_running_sequences()[0];
             const auto& tree_mask = sequence->get_tree_metadata().tree_mask;
-            const bool is_after_prompt = sequence_group->get_num_processed_tokens() >= sequence_group->get_prompt_len();
-            if (tree_mask.empty() || !is_after_prompt) {
+            if (tree_mask.empty() || !sequence_group->requires_sampling()) {
                 continue;
             }
 
@@ -1480,10 +1489,14 @@ private:
                 continue;
             }
             const SequenceGroup::Ptr& sequence_group = sequence_groups[seq_group_id];
+            // A tree can fork after the forward. Its children share the parent's output view but
+            // have new grouped IDs, so check participation at group granularity.
+            if (!get_hidden_state_group_index(sequence_group->get_request_id())) {
+                continue;
+            }
             for (const auto& sequence : sequence_group->get_running_sequences()) {
-                const SequenceKey key{sequence_group->get_request_id(), sequence->get_grouped_id()};
                 const ov::Tensor view = sequence->get_hidden_state();
-                if (!m_sequence_hidden_state_mapping.count(key) || !view) {
+                if (!view) {
                     continue;
                 }
                 ov::Tensor rows(view.get_element_type(), view.get_shape());
