@@ -180,11 +180,11 @@ void VisionEncoderLFM3VL::compile_vision_encoder(const std::shared_ptr<ov::Model
                                               device,
                                               utils::get_model_properties(properties, "vision_embeddings", device));
     ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM vision embeddings model");
-    m_ireq_queue_vision_encoder = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+    set_vision_encoder_queue(std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         compiled_model.get_property(ov::optimal_number_of_infer_requests),
         [&compiled_model]() -> ov::InferRequest {
             return compiled_model.create_infer_request();
-        });
+        }));
 }
 
 EncodedImage VisionEncoderLFM3VL::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
@@ -265,7 +265,7 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
         // Must outlive infer(): the input of a resized image points into it.
         clip_image_u8 resized;
         ov::Tensor group_input;
-        CircularBufferQueueElementGuard<ov::InferRequest> guard(m_ireq_queue_vision_encoder.get());
+        CircularBufferQueueElementGuard<ov::InferRequest> guard(get_vision_encoder_queue());
         ov::InferRequest& encoder = guard.get();
         for (size_t group = 0; group < num_groups; ++group) {
             ov::Tensor input;
@@ -349,7 +349,7 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
             }
         }
     }
-    CircularBufferQueueElementGuard<ov::InferRequest> guard(m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> guard(get_vision_encoder_queue());
     ov::InferRequest& encoder = guard.get();
     encoder.set_tensor("pixel_values", pixel_values);
     encoder.infer();

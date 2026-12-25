@@ -20,7 +20,7 @@ if(NOT TARGET gtest)
   endforeach()
 endif()
 
-file(GLOB tests_src "*.cpp")
+file(GLOB tests_src CONFIGURE_DEPENDS "*.cpp")
 if(ENABLE_GGUF)
     file(GLOB gguf_tests_src "gguf/*.cpp")
     list(APPEND tests_src ${gguf_tests_src})
