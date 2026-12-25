@@ -38,6 +38,24 @@ EXPECTED_TRANSFORMATIONS = {
             "Tokenization",
         ],
     },
+    "internvl_chat": {
+        "convert": [
+            "SDPAFusion",
+            "MakeStateful",
+        ],
+        "compile": [
+            "RMSFusion",
+            "RoPEFusion",
+            "RoPEFusionGPTNEOX",
+            "SDPASubgraphFusion",
+            "CausalMaskPreprocessFusion",
+            "ConvertMatMulToFC",
+            "FullyConnectedBiasFusion",
+            "ConvertToSwishCPU",
+            "Snippets",
+            "Tokenization",
+        ],
+    },
 }
 
 # Transformations that adapt the stateful language model to the attention backend of GenAI pipelines.
