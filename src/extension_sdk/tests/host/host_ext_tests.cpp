@@ -208,11 +208,14 @@ TEST_F(HostExtensionTest, BareLibraryNameThatTheLoaderCanNotFindIsReported) {
     EXPECT_NE(msg.find("libnothing_is_here.so"), std::string::npos) << msg;
 }
 
-TEST_F(HostExtensionTest, LibraryWithoutEntryIsRejected) {
+TEST_F(HostExtensionTest, LibraryWithoutAnyEntryIsHandedToTheCore) {
+    // D5: the OpenVINO loader accepts `create_extensions` that a library only re-exports, and a library with no entry of
+    // its own cannot be told apart from one here. It goes to the Core, whose loader refuses it.
     auto msg = error_of([] {
         ov::genai::dev::add_extension(mock_path("mock_no_entry"));
     });
-    EXPECT_NE(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
+    EXPECT_FALSE(msg.empty());
+    EXPECT_EQ(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
 }
 
 TEST_F(HostExtensionTest, MissingFileIsRejected) {
@@ -434,6 +437,18 @@ TEST_F(HostExtensionTest, OpenVinoQueryEntryAloneIsRecognizedAsAnExtension) {
     });
     EXPECT_FALSE(msg.empty());
     EXPECT_EQ(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, LibraryForwardingCreateExtensionsFromItsDependencyIsHandedToTheCore) {
+    // D5: a library with no GenAI entry and no OpenVINO entry of its own is a library for ov::Core to accept or reject --
+    // here it exports `create_extensions` only through the Runtime extension it links, which is what the OpenVINO loader
+    // has always accepted, so the host must not refuse it for having neither entry point.
+    const auto msg = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_ov_forwarder"));
+    });
+    EXPECT_EQ(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
+    // Accepted or rejected by the Core: here accepted, and registered once.
+    EXPECT_EQ(error_of([] { ov::genai::dev::add_extension(mock_path("mock_ov_forwarder")); }), "");
 }
 
 TEST_F(HostExtensionTest, NonCanonicalPropertyIsRejectedWithPath) {

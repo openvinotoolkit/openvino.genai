@@ -583,14 +583,12 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
     if (m_paths.count(path)) {
         return;  // the same file was registered under its canonical path already
     }
+    // D5: a library is a GenAI extension when it exports the GenAI entry, an OpenVINO extension when it exports one of
+    // its own; a library with neither may still be an OpenVINO extension that forwards `create_extensions` out of a
+    // dependency, which the OpenVINO loader has always accepted. It is handed to the Core, which accepts or rejects it,
+    // unless it also exports the GenAI entry and fails that handshake.
     void* genai_entry = find_own_symbol(library, OV_GENAI_EXTENSION_ENTRY_NAME);
     const bool ov_entry = has_ov_entry(library);
-    OPENVINO_ASSERT(genai_entry != nullptr || ov_entry,
-                    "not an OpenVINO / GenAI extension: '",
-                    path.string(),
-                    "' exports neither '",
-                    OV_GENAI_EXTENSION_ENTRY_NAME,
-                    "' nor an OpenVINO extension entry point");
 
     // Everything that can be rejected is checked before the first registration with the OpenVINO Core.
     std::shared_ptr<LoadedExtension> loaded;
@@ -651,6 +649,9 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
     }
     if (ov_entry) {
         ov_paths.push_back(path);
+    }
+    if (genai_entry == nullptr && !ov_entry) {
+        ov_paths.push_back(path);  // possibly a library forwarding the OpenVINO entry from its dependency (D5)
     }
 
     // One copy per process of a Runtime extension a GenAI extension depends on. Unrelated OpenVINO extensions that only

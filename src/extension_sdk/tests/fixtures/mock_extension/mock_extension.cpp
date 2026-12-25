@@ -71,6 +71,15 @@
 #endif
 #ifdef MOCK_DEP_LINKED
 extern "C" MOCK_IMPORTED_SYMBOL int mock_unrelated_symbol();
+#    ifdef MOCK_FORWARD_OV_ENTRY
+#        if defined(_WIN32)  // the definition of the dependency is reached through its import library
+extern "C" __declspec(dllimport) void create_extensions(std::vector<ov::Extension::Ptr>& ext);
+#        else
+// The reference below is the only thing that keeps the dependency in the dynamic section: this library has no GenAI
+// entry, so the mock never calls it.
+extern "C" __attribute__((visibility("default"))) void create_extensions(std::vector<ov::Extension::Ptr>& ext);
+#        endif
+#    endif
 #endif
 #ifdef MOCK_UNDEFINED_SYMBOL
 extern "C" MOCK_IMPORTED_SYMBOL int mock_function_nobody_provides();
@@ -424,6 +433,14 @@ extern "C" OV_GENAI_EXTENSION_EXPORT int mock_unrelated_symbol() {
 extern "C" OPENVINO_EXTENSION_C_API void create_extensions(std::vector<ov::Extension::Ptr>& ext) {
     ext.clear();
 }
+#endif
+
+#ifdef MOCK_FORWARD_OV_ENTRY
+// D5: the legacy entry point this library only forwards. It is not defined by a body here: a POSIX build references the
+// definition of libmock_rt_ext, a Windows build reaches it through that library's import library.
+namespace {
+void (*volatile keeps_the_forwarded_symbol)(std::vector<ov::Extension::Ptr>&) = &create_extensions;
+}  // namespace
 #endif
 
 #ifdef MOCK_OV_FAIL

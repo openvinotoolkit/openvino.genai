@@ -147,6 +147,13 @@ add_mock_extension(mock_no_tasks_dep DEFINITIONS MOCK_NO_TASKS MOCK_DEP_SONAME="
 # Declares libmock_rt_ext.so in the manifest and links it (DT_NEEDED).
 add_mock_extension(mock_dep_ok DEFINITIONS MOCK_TASK="ext_dep_ok" MOCK_DEP_SONAME="$<TARGET_FILE_NAME:mock_rt_ext>"
                    MOCK_DEP_LINKED LINK mock_rt_ext)
+# D5: a library that only forwards `create_extensions` from its dependency. It exports neither entry point itself: the
+# definition it forwards lives in libmock_rt_ext, which it links. Without the OpenVINO developer API the dependency has no
+# entry point to forward and the case cannot be expressed.
+if(MOCK_OV_DEV_API_TARGET)
+    add_mock_extension(mock_ov_forwarder DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_FORWARD_OV_ENTRY
+                       MOCK_DEP_SONAME="$<TARGET_FILE_NAME:mock_rt_ext>" LINK mock_rt_ext)
+endif()
 # Declares a library that is not loaded.
 add_mock_extension(mock_dep_missing DEFINITIONS MOCK_TASK="ext_dep_missing" MOCK_DEP_SONAME="libmock_not_loaded.so")
 # Needs a symbol nothing provides: RTLD_NOW must reject it at load time. Unix only: Windows LoadLibrary()+GetProcAddress
@@ -168,6 +175,9 @@ set(MOCK_TARGETS mock_ok mock_ok2 mock_ok3 mock_bad_spi mock_bad_abi mock_dup_ta
                  mock_no_tasks_exporter mock_no_tasks_dep
                  mock_ok_dup_name mock_ok_named mock_ok_unnamed mock_target_ok mock_target_major mock_target_future
                  mock_target_garbage mock_legacy_manifest)
+if(MOCK_OV_DEV_API_TARGET)
+    list(APPEND MOCK_TARGETS mock_ov_forwarder)
+endif()
 
 if(WIN32)
     # A library and its dependency in a directory that is on no search path: loading the first one must also find the

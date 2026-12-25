@@ -51,7 +51,8 @@ class GenericPipelineTest(unittest.TestCase):
         ov_genai.dev.add_extension(mock_path("mock_ok"))
 
     def test_add_extension_rejects_bad_library(self):
-        with self.assertRaisesRegex(RuntimeError, "not an OpenVINO / GenAI extension"):
+        # A library with no entry of its own goes to the OpenVINO Core (D5), whose loader refuses it.
+        with self.assertRaises(RuntimeError):
             ov_genai.dev.add_extension(mock_path("mock_no_entry"))
         with self.assertRaisesRegex(RuntimeError, "SPI version mismatch"):
             ov_genai.dev.add_extension(mock_path("mock_bad_spi"))
