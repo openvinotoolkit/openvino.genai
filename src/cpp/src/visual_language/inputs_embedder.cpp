@@ -1,6 +1,8 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+
 #include "openvino/genai/visual_language/perf_metrics.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
@@ -259,7 +261,27 @@ ov::Tensor InputsEmbedder::IInputsEmbedder::get_text_embedding(
     ov::genai::VLMPerfMetrics& metrics
 ) {
     const auto text_embedding_start = std::chrono::steady_clock::now();
-    ov::Tensor result = m_embedding->infer(req, input_ids);
+    ov::Tensor result;
+    const auto& shape = input_ids.get_shape();
+    constexpr size_t tile = 16384;
+    if (tile_long_prompts && shape.size() == 2 && shape[0] == 1 && shape[1] > tile) {
+        // The complete result is kept on the host. Only the row-wise token lookup is chunked.
+        for (size_t start = 0; start < shape[1]; start += tile) {
+            const size_t end = std::min(shape[1], start + tile);
+            ov::Tensor ids(input_ids, {0, start}, {1, end});
+            const auto part = m_embedding->infer(req, ids, false);
+            const auto& dims = part.get_shape();
+            OPENVINO_ASSERT(dims.size() == 3 && dims[0] == 1 && dims[1] == end - start &&
+                                part.get_element_type() == ov::element::f32, "Invalid token embedding tile");
+            if (!result)
+                result = ov::Tensor(part.get_element_type(), {1, shape[1], dims[2]});
+            OPENVINO_ASSERT(result.get_shape()[2] == dims[2], "Token embedding width changed");
+            ov::Tensor rows(result, {0, start, 0}, {1, end, dims[2]});
+            part.copy_to(rows);
+        }
+    } else {
+        result = m_embedding->infer(req, input_ids);
+    }
     PerfMetrics::emplace_duration(metrics.vlm_raw_metrics.text_embedding_durations, text_embedding_start);
     return result;
 }
