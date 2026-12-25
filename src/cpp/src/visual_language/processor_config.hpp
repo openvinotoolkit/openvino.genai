@@ -98,6 +98,9 @@ public:
     /// @brief Whether video frames are wrapped in frame start / end tokens instead of image start / end tokens.
     bool use_frame_special_tokens = true;
 
+    /// @brief Processor class name saved by the processor
+    std::string processor_class;
+
     /// @brief Default constructor
     ProcessorConfig() = default;
 

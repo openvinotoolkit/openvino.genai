@@ -66,6 +66,7 @@ void ASRGenerationConfig::update_generation_config(const ov::AnyMap& config_map)
     read_anymap_param(config_map, "max_initial_timestamp_index", max_initial_timestamp_index);
     read_anymap_param(config_map, "word_timestamps", word_timestamps);
     read_anymap_param(config_map, "return_avg_logprob", return_avg_logprob);
+    read_anymap_param(config_map, "return_no_speech_prob", return_no_speech_prob);
     read_anymap_param(config_map, "alignment_heads", alignment_heads);
     read_anymap_param(config_map, "initial_prompt", initial_prompt);
     read_anymap_param(config_map, "hotwords", hotwords);
@@ -84,6 +85,9 @@ void ASRGenerationConfig::validate() const {
                     ".");
 
     OPENVINO_ASSERT(!is_assisting_generation(), "Assisted generation is not supported.");
+
+    OPENVINO_ASSERT(top_logprobs == 0 && logprob_token_ids.empty(),
+                    "'top_logprobs' and 'logprob_token_ids' are not supported.");
 }
 
 std::pair<std::string, ov::Any> generation_config(const ASRGenerationConfig& config) {

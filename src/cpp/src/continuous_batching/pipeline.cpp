@@ -746,12 +746,3 @@ std::vector<VLMDecodedResults> ContinuousBatchingPipeline::generate(
         properties.streamer
     );
 }
-
-void ContinuousBatchingPipeline::start_chat(const std::string& system_message) {
-    m_impl->finish_chat();
-    m_impl->start_chat(system_message);
-}
-
-void ContinuousBatchingPipeline::finish_chat() {
-    m_impl->finish_chat();
-}

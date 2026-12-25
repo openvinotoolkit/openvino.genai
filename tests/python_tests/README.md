@@ -48,7 +48,7 @@ the regular Optimum export path:
 
 ```sh
 python -m pip install transformers==5.0.0
-python -m pytest tests/python_tests/test_gguf_frontend.py -v
+python -m pytest tests/python_tests/gguf_tests/test_gguf_frontend.py -v
 ```
 
 It downloads pinned Llama, Qwen3, Phi-3 and Gemma-3 GGUFs (about 79 MB total), plus
@@ -62,6 +62,16 @@ pipeline built directly from each GGUF serves greedy and beam-search requests wi
 together; it checks GGUF tokenizer IDs, generated token IDs and beam scores. The Optimum
 Gemma-3 reference requires Transformers 5.0, matching the regular LLM job. The existing reader
 suite separately retains its model/quantization and native-tokenizer coverage.
+
+The VLM cases convert pinned tiny Gemma-3, Gemma-4, unified Gemma-4, Qwen3.5,
+Qwen3.5 MoE and Muse Glimmer checkpoints into language/projector GGUF pairs under
+`OV_CACHE` (`converted_models/gguf_vlm/`, keyed by checkpoint and converter revisions).
+They cover CPU image, video and Gemma-4 audio generation with SDPA and PA. Image/streaming
+checks reuse `test_vlm_pipeline.py` helpers; these VLM checks cover integration and backend agreement, not Optimum output parity.
+A Gemma-3 regression covers truncated image slots, chat-cache resets and cancellation;
+adapter tests cover language-model overrides in SDPA and prompt-lookup pipelines.
+A non-strict xfail tracks pending Muse Glimmer image/video handling in
+`test_vlm_pipeline.py` (`CVS-192673`).
 
 This suite validates GenAI integration rather than standalone frontend translation.
 OpenVINO frontend tests should check graph conversion, operators and metadata handling
@@ -87,7 +97,7 @@ The same precommit jobs also run generated-model architecture tests:
 
 ```sh
 python -m pip install cmake==3.26.4
-python -m pytest tests/python_tests/test_gguf_generated.py -v
+python -m pytest tests/python_tests/gguf_tests/test_gguf_generated.py -v
 ```
 
 These tests fetch a SHA-256-verified source archive of llama.cpp at

@@ -96,6 +96,9 @@ InputsEmbedderQwen3ASR::InputsEmbedderQwen3ASR(const VLMConfig& config,
 }
 
 std::vector<EncodedAudio> InputsEmbedderQwen3ASR::encode_audios(const std::vector<ov::Tensor>& audios) {
+    // Runs at the start of every request, before its prompt ids are read from the token history. Qwen3-ASR has no chat
+    // mode, so earlier requests' history is not needed; clearing it keeps the history from growing without bound.
+    m_cache_state.reset_state();
     return m_audio_encoder.encode(audios);
 }
 
@@ -251,7 +254,7 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen3ASR::get_positi
     return {position_ids, 0};
 }
 
-void InputsEmbedderQwen3ASR::start_chat(const std::string& system_message) {
+void InputsEmbedderQwen3ASR::start_chat() {
     OPENVINO_THROW("Qwen3-ASR does not support chat mode");
 }
 
