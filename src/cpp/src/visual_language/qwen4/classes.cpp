@@ -97,6 +97,35 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen4::get_ngram_embeddings(
 
     ov::InferRequest& ngram_embeddings_ireq = guard.get();
 
+    constexpr size_t tile = 4096;
+    const auto& shape = input_ids.get_shape();
+    if (tile_long_prompts && shape.size() == 2 && shape[0] == 1 && shape[1] > tile) {
+        // Carry the exact history across tile boundaries. Each infer overwrites its outputs.
+        OPENVINO_ASSERT(input_ids.get_element_type() == ov::element::i64 && input_ids.is_continuous());
+        ov::Tensor result, history = ngram_history;
+        for (size_t start = 0; start < shape[1]; start += tile) {
+            const size_t rows = std::min(tile, shape[1] - start);
+            ov::Tensor ids(ov::element::i64, {1, rows});
+            std::copy_n(input_ids.data<const int64_t>() + start, rows, ids.data<int64_t>());
+            ngram_embeddings_ireq.set_tensor("input_ids", ids);
+            ngram_embeddings_ireq.set_tensor("ngram_history", history);
+            ngram_embeddings_ireq.infer();
+            const auto part = ngram_embeddings_ireq.get_tensor("ngram_embeddings");
+            const auto& dims = part.get_shape();
+            OPENVINO_ASSERT(dims.size() == 4 && dims[0] == 1 && dims[1] == rows &&
+                                part.get_element_type() == ov::element::f32, "Invalid N-gram embedding tile");
+            if (!result)
+                result = ov::Tensor(part.get_element_type(), {1, shape[1], dims[2], dims[3]});
+            OPENVINO_ASSERT(result.get_shape()[2] == dims[2] && result.get_shape()[3] == dims[3]);
+            ov::Tensor dst(result, {0, start, 0, 0}, {1, start + rows, dims[2], dims[3]});
+            part.copy_to(dst);
+            const auto next = ngram_embeddings_ireq.get_tensor("new_ngram_history");
+            history = ov::Tensor(next.get_element_type(), next.get_shape());
+            next.copy_to(history);
+        }
+        return {std::move(result), std::move(history)};
+    }
+
     ngram_embeddings_ireq.set_tensor("input_ids", input_ids);
     ngram_embeddings_ireq.set_tensor("ngram_history", ngram_history);
     ngram_embeddings_ireq.infer();

@@ -14,10 +14,17 @@
 namespace {
 
 std::unordered_map<std::string, ov::Tensor> deep_copy_tensors_map(
-    const std::unordered_map<std::string, ov::Tensor>& src) {
+    const std::unordered_map<std::string, ov::Tensor>& src,
+    bool share_owned_ngram = false) {
     std::unordered_map<std::string, ov::Tensor> dst;
     dst.reserve(src.size());
     for (const auto& [name, tensor] : src) {
+        if (share_owned_ngram && name == "ngram_embeddings") {
+            // The embedder detached this payload from the CPU infer request. SequenceGroup
+            // still takes its own copy. Avoid another prompt-sized intermediate here.
+            dst.emplace(name, tensor);
+            continue;
+        }
         ov::Tensor tensor_copy(tensor.get_element_type(), tensor.get_shape());
         tensor.copy_to(tensor_copy);
         dst.emplace(name, std::move(tensor_copy));
@@ -400,8 +407,10 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
 
         position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[i].get_shape()[1], 0));
 
+        const bool share_ngram = m_inputs_embedder->uses_tiled_embeddings() && prompts.size() == 1 &&
+                                 encoded_images.empty() && encoded_videos.empty() && encoded_audios.empty();
         lm_extra_inputs_list.push_back(
-            prepare_lm_extra_inputs(deep_copy_tensors_map(m_inputs_embedder->get_lm_extra_inputs())));
+            prepare_lm_extra_inputs(deep_copy_tensors_map(m_inputs_embedder->get_lm_extra_inputs(), share_ngram)));
 
         PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
     }
