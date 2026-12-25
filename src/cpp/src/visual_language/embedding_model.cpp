@@ -45,18 +45,41 @@ EmbeddingsModel::EmbeddingsModel(const VLMModelSource& source,
                                  const std::string& device,
                                  const ov::AnyMap& properties) {
     ov::Core core = utils::singleton_core();
-    const auto text_embeddings_props = utils::get_model_properties(properties, "text_embeddings", device);
+    // GPU pipelines run the embedding table on CPU.
+    const auto [text_embeddings_device, text_embeddings_props] =
+        utils::get_offloaded_embeddings_device_and_properties(properties, "text_embeddings", device);
     std::shared_ptr<ov::Model> m_model = source.read_model("text_embeddings", text_embeddings_props);
     // apply embedding postprocessing step by merging them into the model
     merge_postprocess(m_model, scale_emb);
 
-    ov::CompiledModel compiled_model = core.compile_model(m_model, device, text_embeddings_props);
+    ov::CompiledModel compiled_model = core.compile_model(m_model, text_embeddings_device, text_embeddings_props);
     ov::genai::utils::print_compiled_model_properties(compiled_model, "text embeddings model");
+    try {
+        // A multi-device model (e.g. MULTI:GPU,CPU) may run a request on a device that cannot write to the
+        // remote tensor of its context, so a remote context is used only for a single execution device.
+        if (compiled_model.get_property(ov::execution_devices).size() == 1) {
+            m_remote_context = compiled_model.get_context();
+        }
+    } catch (const ov::Exception&) {
+        // No remote context (e.g. CPU): only host tensors are produced.
+    }
     m_embeddings_requests_queue = init(compiled_model);
 }
 
 std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>>& EmbeddingsModel::get_request_queue() {
     return this->m_embeddings_requests_queue;
+}
+
+bool EmbeddingsModel::is_remote_context_compatible(const ov::CompiledModel& other_compiled_model) const {
+    if (!m_remote_context.has_value()) {
+        return false;
+    }
+    try {
+        const auto other_context = other_compiled_model.get_context();
+        return m_remote_context->get_device_name() == other_context.get_device_name();
+    } catch (const ov::Exception&) {
+        return false;
+    }
 }
 
 ov::Tensor EmbeddingsModel::infer(EmbeddingsRequest& req, const ov::Tensor& input_idx, bool return_remote_tensor) {

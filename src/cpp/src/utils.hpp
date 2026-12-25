@@ -215,6 +215,37 @@ extern const std::string FORWARDED_ADAPTERS_PROPERTY;
 ///         untouched so callers may continue using the meta keys.
 ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string& model_role, const std::string& device = "");
 
+/// @brief Returns true for embedding sub-model roles resolved by get_offloaded_embeddings_device_and_properties().
+///        For these roles get_model_properties() consumes the `device` / `DEVICE` key of
+///        PER_MODEL_PROPERTIES[role] instead of forwarding it to a plugin.
+bool is_offloaded_embeddings_role(const std::string& model_role);
+
+/// @brief Resolve target device and compile properties for an embedding lookup sub-model
+///        (a role accepted by is_offloaded_embeddings_role(), e.g. "text_embeddings").
+///        When @p default_device is a GPU device, returns `"CPU"`, so the embedding table
+///        stays memory-mapped (`mmap`) in OS file cache instead of being copied into GPU memory.
+///        Other default devices are returned unchanged.
+///        `MODEL_PROPERTIES[role]["device"]` overrides the device and is passed to ov::Core as is.
+///        Global properties configure the pipeline device. They apply to any device of the same plugin
+///        (e.g. `GPU` and `GPU.0`), except a global `DEVICE_ID` when the device names differ.
+///        A device of another plugin gets only filter_cross_device_properties() of them.
+///        `DEVICE_PROPERTIES[resolved device]` and `MODEL_PROPERTIES[role]` apply in both cases.
+///        For AUTO and other meta devices, `DEVICE_PROPERTIES` of child devices is not applied;
+///        put per-device settings in `MODEL_PROPERTIES[role]`.
+/// @param properties The main properties map. Not modified.
+/// @param model_role Sub-model role. Must be accepted by is_offloaded_embeddings_role().
+/// @param default_device Pipeline device used for the sub-model when no override applies.
+/// @return Resolved device and compile properties.
+std::pair<std::string, ov::AnyMap> get_offloaded_embeddings_device_and_properties(const ov::AnyMap& properties,
+                                                                                  const std::string& model_role,
+                                                                                  const std::string& default_device);
+
+/// @brief Keep the global properties that apply to a sub-model on a device other than the pipeline device:
+///        properties consumed by ov::Core (e.g. CACHE_DIR, ENABLE_MMAP), cache settings,
+///        `MODEL_PROPERTIES` and `DEVICE_PROPERTIES`. Device properties such as INFERENCE_PRECISION_HINT,
+///        KV_CACHE_PRECISION or ENABLE_CPU_RESERVATION configure the pipeline device and are dropped.
+ov::AnyMap filter_cross_device_properties(const ov::AnyMap& properties);
+
 std::pair<ov::AnyMap, bool> extract_paired_input_props(const ov::AnyMap& external_properties);
 
 std::shared_ptr<ov::Model> read_model(const std::filesystem::path& model_dir,
