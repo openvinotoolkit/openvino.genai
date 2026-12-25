@@ -258,6 +258,12 @@ public:
     Sampler(size_t num_threads = 1): m_thread_pool(num_threads) {};
     explicit Sampler(const Tokenizer & tokenizer, size_t num_threads = 1) : m_tokenizer(tokenizer), m_thread_pool(num_threads) {};
 
+    static bool uses_explicit_acceptance(const SequenceGroup& group) {
+        const auto& params = group.get_sampling_parameters();
+        return (params.is_greedy_decoding() || params.is_multinomial()) &&
+               params.num_return_sequences == 1 && group.num_total_seqs() == 1;
+    }
+
     SamplerOutput sample(const std::vector<SequenceGroup::Ptr>& sequence_groups,
                          ov::Tensor logits,
                          bool is_validation_mode_enabled = false,

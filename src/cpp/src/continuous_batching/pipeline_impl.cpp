@@ -491,9 +491,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_validate_linear_verifi
 
         const auto& sampling_params = sequence_group->get_sampling_parameters();
         OPENVINO_ASSERT(!m_scheduler->get_config().enable_prefix_caching ||
-                            ((m_model_input_type == ModelInputType::TOKENS || supports_embedding_prefix_verification()) &&
-                             sampling_params.is_greedy_decoding()),
-                        "Prefix linear-attention verification requires greedy decoding and a supported strategy for embedding input");
+                            m_model_input_type == ModelInputType::TOKENS || supports_embedding_prefix_verification(),
+                        "Prefix linear-attention verification requires a supported strategy for embedding input");
         OPENVINO_ASSERT(sampling_params.assistant_confidence_threshold == 0.f,
                         "Linear-attention verifier speculative decoding supports a static candidate count only; assistant_confidence_threshold>0 (dynamic candidate count) is not yet supported.");
         OPENVINO_ASSERT(sampling_params.num_return_sequences == 1,
@@ -659,23 +658,20 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_commit_linear_attentio
                 continue;
             }
 
-            const bool uses_explicit_greedy_acceptance =
-                sequence_group->get_sampling_parameters().is_greedy_decoding() &&
-                sequence_group->num_total_seqs() == 1;
             size_t checkpoint_slot = 0;
-            if (uses_explicit_greedy_acceptance) {
+            if (Sampler::uses_explicit_acceptance(*sequence_group)) {
                 const auto acceptance_it = sampler_output.acceptance_by_sequence.find(seq_id);
                 OPENVINO_ASSERT(acceptance_it != sampler_output.acceptance_by_sequence.end(),
-                                "Missing explicit linear-attention acceptance result for greedy sequence ", seq_id);
+                                "Missing explicit linear-attention acceptance result for sequence ", seq_id);
                 checkpoint_slot = acceptance_it->second.accepted_depth;
                 const auto kv_data_it = scheduler_output.m_kv_paged_attention_data.find(seq_id);
                 OPENVINO_ASSERT(kv_data_it != scheduler_output.m_kv_paged_attention_data.end(),
-                                "Missing KV transition plan for greedy sequence ", seq_id);
+                                "Missing KV transition plan for sequence ", seq_id);
                 OPENVINO_ASSERT(kv_data_it->second.num_processed_tokens_before ==
                                     paging_data.num_processed_tokens_before,
-                                "KV and linear-attention transition plans disagree for greedy sequence ", seq_id);
+                                "KV and linear-attention transition plans disagree for sequence ", seq_id);
                 OPENVINO_ASSERT(sequence_group->get_num_processed_tokens() == paging_data.num_processed_tokens_before,
-                                "Greedy verifier counter changed before cache transition preparation for sequence ", seq_id);
+                                "Verifier counter changed before cache transition preparation for sequence ", seq_id);
                 OPENVINO_ASSERT(acceptance_it->second.processed_tokens_after ==
                                     paging_data.num_processed_tokens_before + checkpoint_slot,
                                 "Accepted processed-token endpoint disagrees with the scheduled transition for sequence ",
