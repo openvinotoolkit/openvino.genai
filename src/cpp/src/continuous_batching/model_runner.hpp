@@ -424,6 +424,9 @@ class ModelRunner {
 
     std::shared_ptr<InputsEmbedder> m_inputs_embedder;
 
+    std::set<std::string> m_static_inputs;
+    bool m_returns_last_logits_only = false;  // a static one-row logits output
+
     // Cached pre-allocated tensors to avoid CPU->GPU copy
     ov::Tensor m_cached_input_ids;
     ov::Tensor m_cached_inputs_embeds;
@@ -477,6 +480,7 @@ public:
           m_is_use_adaptive_rkv(m_is_use_adaptive_rkv_inputs) {
         OPENVINO_ASSERT(m_num_decoder_layers != 0, "num_decoder_layers must be non-zero");
         _reset_cache_rotation_coefficients();
+        _discover_static_shapes();
 
         // Discover linear attention paging groups from model inputs.
         // Each group has {prefix}block_indices, {prefix}block_indices_begins,
@@ -651,6 +655,9 @@ public:
                 deepstack_context.aggregate_deepstack_data(sequence_group, num_sequence_groups);
             }
         }
+        OPENVINO_ASSERT(!m_returns_last_logits_only || batch_size_in_sequences == 1,
+                        "The model returns the logits of one sequence only: beam search, several sequences per prompt and "
+                        "batches are not supported");
 
         // Use cached pre-allocated tensors instead of creating new ones
         ov::Tensor input_ids = _get_or_resize_tensor(m_cached_input_ids, "input_ids", {total_num_tokens}, ov::element::i64);
@@ -798,6 +805,9 @@ public:
             const bool echo_output = sequence_group->get_sampling_parameters().echo;
             const bool sampling_is_required = sequence_group->requires_sampling();
             size_t tokens_to_sample_per_sequence = 1 + sequence_group->get_num_tokens_to_validate();
+            OPENVINO_ASSERT(!m_returns_last_logits_only || (!echo_output && tokens_to_sample_per_sequence == 1),
+                            "The model returns the logits of the last token only: echo and token validation are not "
+                            "supported");
 
             if (sequence_group_type == SequenceGroupType::EMBEDDINGS 
                 && deepstack_context.have_deepstack_visual_inputs
@@ -1041,7 +1051,9 @@ public:
                 block_indices_begins_data += 1;
                 score_aggregation_window_data += 1;
             }
-            sequence_group->set_output_seq_len(matmul_gathering_is_available ? output_seq_len : num_scheduled_tokens);
+            sequence_group->set_output_seq_len(matmul_gathering_is_available ? output_seq_len
+                                               : m_returns_last_logits_only  ? 1
+                                                                             : num_scheduled_tokens);
         }
         
         // Note: A ireq will pre-allocate a USM for each model's input. For tensor optimization, we cache pre-allocated USM gotten from a ireq for these tensors.
@@ -1583,6 +1595,17 @@ private:
                 return ov::Tensor(element_type, required_shape);
             }
        }
+       // A static input (an NPU paged-attention model) keeps its shape: the data fills the front, the model reads the
+       // counts from the other inputs.
+       if (cached_tensor.get_shape() != required_shape && _is_static_input(tensor_name)) {
+           OPENVINO_ASSERT(ov::shape_size(required_shape) <= cached_tensor.get_size(),
+                           tensor_name,
+                           " of shape ",
+                           required_shape,
+                           " does not fit the model's static ",
+                           cached_tensor.get_shape());
+           return cached_tensor;
+       }
        if (cached_tensor.get_shape() != required_shape) {
             try {
                 cached_tensor.set_shape(required_shape);
@@ -1591,6 +1614,25 @@ private:
             }
         }
         return cached_tensor;
+    }
+
+    void _discover_static_shapes() {
+        const ov::CompiledModel compiled_model = m_request.get_compiled_model();
+        for (const auto& input : compiled_model.inputs()) {
+            if (input.get_partial_shape().is_static()) {
+                m_static_inputs.insert(input.get_names().begin(), input.get_names().end());
+            }
+        }
+        for (const auto& output : compiled_model.outputs()) {
+            if (output.get_names().count("logits")) {
+                const auto shape = output.get_partial_shape();
+                m_returns_last_logits_only = shape.is_static() && shape[1] == 1;
+            }
+        }
+    }
+
+    bool _is_static_input(const std::string& tensor_name) const {
+        return m_static_inputs.count(tensor_name) != 0;
     }
 
     // Fills indices for sequences in the order defined by scheduler_output
@@ -1656,6 +1698,16 @@ private:
             const auto& target_tensor_name = dst_tensor_names[layer_idx];
             size_t tensor_size = m_request.get_tensor(target_tensor_name).get_size();
             size_t last_filled_element_idx = filled_blocks_per_layer[layer_idx];
+            if (_is_static_input(target_tensor_name)) {  // filled from the front; the begins give the count
+                OPENVINO_ASSERT(last_filled_element_idx <= tensor_size,
+                                target_tensor_name,
+                                " holds ",
+                                tensor_size,
+                                " blocks, ",
+                                last_filled_element_idx,
+                                " are used");
+                continue;
+            }
             OPENVINO_ASSERT(tensor_size == last_filled_element_idx, "did not fill tensor ", target_tensor_name, " completely, tensor size in elements ", tensor_size, ", last filled idx ", last_filled_element_idx);
         }
     }
@@ -1755,7 +1807,9 @@ private:
         }
 
         for (size_t i = 0; i < num_layers; i++) {
-            m_request.get_tensor(tensor_names[i]).set_shape({num_blocks_per_layer[i]});
+            if (!_is_static_input(tensor_names[i])) {
+                m_request.get_tensor(tensor_names[i]).set_shape({num_blocks_per_layer[i]});
+            }
         }
 
         _fill_indices_from_block_tables(tensor_names, sequence_groups, scheduler_output, seq_id_to_select_logical_idx_map);

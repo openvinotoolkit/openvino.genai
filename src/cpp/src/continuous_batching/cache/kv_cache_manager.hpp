@@ -21,6 +21,8 @@ class KVCacheManager : public ICacheManager {
     size_t m_num_allocated_kv_blocks = 0, m_block_size_in_bytes = 0;
     ov::InferRequest m_request;
     ov::RemoteContext m_context;
+    ov::RemoteContext m_host_context;  // NPU: the caches are host tensors of this context
+    size_t m_static_num_blocks = 0;    // NPU: the block count of the model's static cache inputs
 
     struct QSAIndexCache {
         std::string name;
@@ -78,6 +80,15 @@ class KVCacheManager : public ICacheManager {
     static ov::Shape set_kv_blocks(ov::PartialShape pshape, size_t num_kv_blocks) {
         pshape[0] = num_kv_blocks;
         return pshape.get_shape();
+    }
+
+    ov::Tensor create_host_cache(ov::element::Type precision, const ov::Shape& shape) {
+        if (!m_host_context) {
+            return ov::Tensor(precision, shape);
+        }
+        ov::Tensor tensor = m_host_context.create_host_tensor(precision, shape);
+        std::memset(tensor.data(), 0, tensor.get_byte_size());  // masked positions of the NPU kernel must be finite
+        return tensor;
     }
 
     void update_request_tensor(size_t decoder_layer_id) {
@@ -178,6 +189,14 @@ public:
         m_num_layers = m_value_precisions.size();
         OPENVINO_ASSERT(m_num_layers == m_key_precisions.size(), "Invalid case: a different number of K and V caches in a LLM model");
 
+        // Static cache inputs on the NPU: a model with paged attention in its own kernel, [blocks, heads, block size, head size].
+        // The cache lives in NPU host memory, so the kernel writes into the tensors that are bound, without copies.
+        if (m_device.find("NPU") == 0 && m_num_layers > 0 && m_key_shapes[0].is_static()) {
+            m_block_size = m_key_shapes[0][2].get_length();
+            m_static_num_blocks = m_key_shapes[0][0].get_length();
+            m_host_context = compiled_model.get_context();
+        }
+
         // Validate QSA index caches
         for (const auto& qsa_index_cache : m_qsa_index_caches) {
             if (qsa_index_cache.name.find("index_key_cache.") == 0) {
@@ -238,6 +257,11 @@ public:
     }
 
     void allocate_cache_if_needed(size_t num_kv_blocks) override {
+        if (m_static_num_blocks != 0) {
+            OPENVINO_ASSERT(num_kv_blocks <= m_static_num_blocks, "The model's KV cache holds ", m_static_num_blocks,
+                            " blocks, ", num_kv_blocks, " are needed");
+            num_kv_blocks = m_static_num_blocks;
+        }
         if (m_num_allocated_kv_blocks >= num_kv_blocks) {
             return;
         }
@@ -285,8 +309,8 @@ public:
                     ov::element::Type key_precision = get_key_cache_precision(decoder_layer_id);
                     ov::element::Type value_precision = get_value_cache_precision(decoder_layer_id);
 
-                    ov::Tensor key_cache(key_precision, key_cache_shape);
-                    ov::Tensor value_cache(value_precision, value_cache_shape);
+                    ov::Tensor key_cache = create_host_cache(key_precision, key_cache_shape);
+                    ov::Tensor value_cache = create_host_cache(value_precision, value_cache_shape);
 
                     auto key_cache_roi_end = static_cast<unsigned char*>(key_cache.data());
                     auto value_cache_roi_end = static_cast<unsigned char*>(value_cache.data());

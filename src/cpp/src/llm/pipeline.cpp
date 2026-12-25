@@ -25,6 +25,36 @@
 
 namespace {
 
+// A model that implements paged attention in its own NPU kernel: it has the key_cache.<l> / value_cache.<l> inputs,
+// declares rt_info "npu_paged_kernel" and is compiled without NPUW. Its static shapes set the number of KV blocks and
+// the longest prefill step.
+bool use_npu_paged_kernel(const std::string& device, const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties) {
+    return device == "NPU" && model->has_rt_info("npu_paged_kernel") && properties.count("NPU_USE_NPUW") != 0 &&
+           properties.at("NPU_USE_NPUW").as<std::string>() == "NO";
+}
+
+std::pair<ov::AnyMap, ov::genai::SchedulerConfig> npu_paged_kernel_config(const std::shared_ptr<ov::Model>& model,
+                                                                          const ov::AnyMap& properties) {
+    // A model with recurrent or sliding-window state cannot rewind it
+    const bool can_rewind = model->get_rt_info<bool>({"npu_paged_kernel", "prefix_caching"});
+    auto [device_properties, scheduler_config] = ov::genai::utils::extract_scheduler_config(properties);
+    if (properties.count(ov::genai::scheduler_config.name()) == 0) {
+        scheduler_config.enable_prefix_caching = can_rewind;
+    } else {
+        ov::genai::SchedulerConfig supported;
+        supported.enable_prefix_caching = scheduler_config.enable_prefix_caching;
+        OPENVINO_ASSERT(scheduler_config == supported,
+                        "The static shapes of this model set the KV cache and the batch: only enable_prefix_caching of "
+                        "scheduler_config can be changed");
+        OPENVINO_ASSERT(can_rewind || !scheduler_config.enable_prefix_caching,
+                        "This model keeps state that cannot be rewound, set enable_prefix_caching=False");
+    }
+    scheduler_config.num_kv_blocks = model->input("key_cache.0").get_shape().at(0);
+    scheduler_config.max_num_batched_tokens = model->input("input_ids").get_shape().at(0);
+    scheduler_config.max_num_seqs = 1;
+    return {device_properties, scheduler_config};
+}
+
 std::shared_ptr<ov::Model> peek_draft_model(const ov::AnyMap& properties) {
     auto it = properties.find(ov::genai::utils::DRAFT_MODEL_ARG_NAME);
     if (it == properties.end()) {
@@ -299,7 +329,10 @@ ov::genai::LLMPipeline::LLMPipeline(
     std::shared_ptr<ov::Model> model = utils::read_model(models_path, properties, frontend_extensions);
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
-    if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
+    if (use_npu_paged_kernel(device, model, properties)) {
+        auto [device_properties, scheduler_config] = npu_paged_kernel_config(model, properties);
+        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config, models_path);
+    } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
             utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
@@ -374,7 +407,10 @@ ov::genai::LLMPipeline::LLMPipeline(
     erase_gguf_tokenizer_metadata(model);
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
-    if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
+    if (use_npu_paged_kernel(device, model, properties)) {
+        auto [device_properties, scheduler_config] = npu_paged_kernel_config(model, properties);
+        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config, models_path);
+    } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
             utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
@@ -435,7 +471,10 @@ ov::genai::LLMPipeline::LLMPipeline(
 
     std::shared_ptr<ov::Model> model = utils::singleton_core().read_model(model_str, weights_tensor);
 
-    if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
+    if (use_npu_paged_kernel(device, model, properties)) {
+        auto [device_properties, scheduler_config] = npu_paged_kernel_config(model, properties);
+        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config);
+    } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
             utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
