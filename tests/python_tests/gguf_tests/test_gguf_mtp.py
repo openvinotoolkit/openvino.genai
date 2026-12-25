@@ -46,7 +46,7 @@ def write_qwen35_gguf(path, mtp=True):
         "attention.head_count_kv": 2,
         "rope.dimension_count": 4,
         "nextn_predict_layers": int(mtp),
-        "full_attention_interval": 1,
+        "full_attention_interval": 2,
         "ssm.conv_kernel": 4,
         "ssm.state_size": 4,
         "ssm.group_count": 1,
@@ -75,13 +75,29 @@ def write_qwen35_gguf(path, mtp=True):
         prefix = f"blk.{layer}."
         for name in ("attn_norm", "ffn_norm"):
             weight(prefix + name + ".weight", (16,), True)
-        for name in ("attn_q_norm", "attn_k_norm"):
-            weight(prefix + name + ".weight", (4,), True)
+        # Every second target layer is full attention; the NextN block is always attention.
+        if (layer + 1) % 2 and not (mtp and layer == 2):
+            # Gated delta net: conv channels are q, k (group_count * state_size each) and v (inner_size).
+            weight(prefix + "attn_qkv.weight", (16, 16))
+            weight(prefix + "attn_gate.weight", (8, 16))
+            weight(prefix + "ssm_conv1d.weight", (16, 4))
+            weight(prefix + "ssm_dt.bias", (2,))
+            writer.add_tensor(prefix + "ssm_a", -rng.uniform(0.5, 1.5, 2).astype(np.float32))
+            weight(prefix + "ssm_beta.weight", (2, 16))
+            weight(prefix + "ssm_alpha.weight", (2, 16))
+            weight(prefix + "ssm_norm.weight", (4,), True)
+            weight(prefix + "ssm_out.weight", (16, 8))
+        else:
+            for name in ("attn_q_norm", "attn_k_norm"):
+                weight(prefix + name + ".weight", (4,), True)
+            for name, shape in {
+                "attn_q": (32, 16),
+                "attn_k": (8, 16),
+                "attn_v": (8, 16),
+                "attn_output": (16, 16),
+            }.items():
+                weight(prefix + name + ".weight", shape)
         for name, shape in {
-            "attn_q": (32, 16),
-            "attn_k": (8, 16),
-            "attn_v": (8, 16),
-            "attn_output": (16, 16),
             "ffn_gate": (32, 16),
             "ffn_up": (32, 16),
             "ffn_down": (16, 32),
@@ -270,13 +286,24 @@ def test_gguf_mtp_checkpoint_loads_as_regular_target(mtp_gguf):
     "properties, message",
     [
         (dict(speculative_type="eagle3"), "Unsupported speculative_type"),
-        (dict(speculative_type="mtp", prompt_lookup=True), "mutually exclusive"),
+        pytest.param(dict(speculative_type="mtp", prompt_lookup=True), "mutually exclusive", marks=requires_cpu_pa),
         (dict(speculative_type="mtp", ATTENTION_BACKEND="SDPA"), "paged attention backend"),
     ],
 )
 def test_gguf_speculative_type_rejects_invalid_requests(mtp_gguf, properties, message):
     with pytest.raises(RuntimeError, match=message):
         genai.LLMPipeline(mtp_gguf, "CPU", **properties)
+
+
+def test_gguf_mtp_continuous_batching_rejects_npu(mtp_gguf):
+    with pytest.raises(RuntimeError, match="not supported on NPU"):
+        genai.ContinuousBatchingPipeline(mtp_gguf, make_scheduler(), "NPU", mtp_properties())
+
+
+def test_gguf_mtp_validates_model_properties_roles(mtp_gguf):
+    properties = mtp_properties(MODEL_PROPERTIES={"text_embeddigns": {"INFERENCE_NUM_THREADS": 1}})
+    with pytest.raises(RuntimeError, match="Unknown sub-model role 'text_embeddigns'"):
+        genai.ContinuousBatchingPipeline(mtp_gguf, make_scheduler(), "CPU", properties)
 
 
 def test_gguf_mtp_draft_runs_only_with_its_target(mtp_gguf):
