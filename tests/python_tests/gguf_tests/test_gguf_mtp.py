@@ -151,7 +151,7 @@ def test_gguf_mtp_checkpoint_loads_as_regular_target(mtp_gguf):
     "properties, message",
     [
         (dict(speculative_type="eagle3"), "Unsupported speculative_type"),
-        (dict(speculative_type="mtp", prompt_lookup=True), "mutually exclusive"),
+        pytest.param(dict(speculative_type="mtp", prompt_lookup=True), "mutually exclusive", marks=requires_cpu_pa),
         (dict(speculative_type="mtp", ATTENTION_BACKEND="SDPA"), "paged attention backend"),
     ],
 )
