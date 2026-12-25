@@ -54,6 +54,9 @@ auto regex_docstring = R"(
 auto jsonschema_docstring = R"(
     JSONSchema structural tag constrains output to a JSON document that
     must conform to the provided JSON Schema string.
+
+    max_whitespace_count: maximum number of consecutive whitespace characters allowed
+                          between JSON tokens. None means unlimited.
 )";
 
 auto ebnf_docstring = R"(
@@ -74,6 +77,9 @@ auto qwenxml_docstring = R"(
     QwenXMLParametersFormat instructs the generator to output an XML
     parameters block derived from the provided JSON schema. This is a
     specialized helper for Qwen-style XML parameter formatting.
+
+    max_whitespace_count: maximum whitespace at grammar-generated whitespace positions.
+                          Does not constrain string values. None means unlimited.
 )";
 
 auto concat_docstring = R"(
@@ -297,8 +303,9 @@ void init_generation_config(py::module_& m) {
     add_grammar_operators(regex);
 
     auto json_schema = py::class_<StructuredOutputConfig::JSONSchema>(structured_output_config, "JSONSchema", jsonschema_docstring)
-        .def(py::init<const std::string&>())
+        .def(py::init<const std::string&, std::optional<int>>(), py::arg("value"), py::arg("max_whitespace_count") = py::none())
         .def_readwrite("value", &StructuredOutputConfig::JSONSchema::value)
+        .def_readwrite("max_whitespace_count", &StructuredOutputConfig::JSONSchema::max_whitespace_count)
         .def("__repr__", [](const StructuredOutputConfig::JSONSchema& self) { return self.to_string(); });
     add_grammar_operators(json_schema);
 
@@ -320,8 +327,9 @@ void init_generation_config(py::module_& m) {
     add_grammar_operators(any_text);
 
     auto qwen_xml = py::class_<StructuredOutputConfig::QwenXMLParametersFormat>(structured_output_config, "QwenXMLParametersFormat", qwenxml_docstring)
-        .def(py::init<const std::string&>())
+        .def(py::init<const std::string&, std::optional<int>>(), py::arg("json_schema"), py::arg("max_whitespace_count") = py::none())
         .def_readwrite("json_schema", &StructuredOutputConfig::QwenXMLParametersFormat::json_schema)
+        .def_readwrite("max_whitespace_count", &StructuredOutputConfig::QwenXMLParametersFormat::max_whitespace_count)
         .def("__repr__", [](const StructuredOutputConfig::QwenXMLParametersFormat& self) { return self.to_string(); });
     add_grammar_operators(qwen_xml);
 
