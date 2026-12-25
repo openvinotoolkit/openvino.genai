@@ -226,12 +226,12 @@ For more information on how performance metrics are calculated, please follow th
 - **Main Feature:** Benchmark model via GenAI
 - **Run Command:**
   ```bash
-  python benchmark_genai.py [-m MODEL] [-p PROMPT] [-N NUM_WARMUP] [-n NUM_ITER] [-M MAX_NEW_TOKENS] [-d DEVICE]
+  python benchmark_genai.py -m MODEL [-p PROMPT | -F PROMPT_FILE] [-N NUM_WARMUP] [-n NUM_ITER] [-M MAX_NEW_TOKENS] [-d DEVICE]
   ```
   #### Options
-- `-m, --model`: Path to the model and tokenizers base directory.
+- `-m, --model` (required): Path to the model and tokenizers base directory.
 - `-p, --prompt` (default: `None`): The prompt to generate text. If without `-p` and `-F`, the default prompt is `"The Sky is blue because"`
-- `-F, --prompt_file` Read prompt from file.
+- `-F, --prompt_file`: Read prompt from file. Cannot be used together with `-p`.
 - `-N, --num_warmup` (default: `1`): Number of warmup iterations.
 - `-M, --max_new_tokens` (default: `20`): Maximal number of new tokens.
 - `-n, --num_iter` (default: `3`): Number of iterations.
