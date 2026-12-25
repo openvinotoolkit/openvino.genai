@@ -22,19 +22,27 @@ void check_arguments(const ov::AnyMap& parameters, std::set<std::string> allowed
     }
 }
 
+std::filesystem::path resolve_ov_tokenizers_path() {
+#ifdef _WIN32
+    if (const wchar_t* env_path = _wgetenv(ScopedVar::ENVIRONMENT_VARIABLE_NAME_W); env_path != nullptr && *env_path != L'\0') {
+        return std::filesystem::path(env_path);
+    }
+#else
+    if (const char* env_path = getenv(ScopedVar::ENVIRONMENT_VARIABLE_NAME); env_path != nullptr && *env_path != '\0') {
+        return std::filesystem::path(env_path);
+    }
+#endif
+    std::filesystem::path relative_path = tokenizers_relative_to_genai();
+    OPENVINO_ASSERT(std::filesystem::exists(relative_path),
+                    ScopedVar::ENVIRONMENT_VARIABLE_NAME,
+                    " is not set and openvino_tokenizers was not found at ",
+                    relative_path.string());
+    return relative_path;
+}
+
 ov::Core core_with_extension() {
     ov::Core core;
-
-#ifdef _WIN32
-    const wchar_t* ov_tokenizer_path_w = _wgetenv(ScopedVar::ENVIRONMENT_VARIABLE_NAME_W);
-    OPENVINO_ASSERT(ov_tokenizer_path_w, "openvino_tokenizers path is not set");
-    core.add_extension(std::wstring(ov_tokenizer_path_w));
-#else
-    const char* ov_tokenizer_path = getenv(ScopedVar::ENVIRONMENT_VARIABLE_NAME);
-    OPENVINO_ASSERT(ov_tokenizer_path, "openvino_tokenizers path is not set");
-    core.add_extension(ov_tokenizer_path);
-#endif
-    
+    core.add_extension(resolve_ov_tokenizers_path());
     return core;
 }
 
@@ -284,17 +292,7 @@ void Tokenizer::TokenizerImpl::setup_tokenizer(const std::filesystem::path& mode
 
     OPENVINO_ASSERT(models_path.extension() != ".xml", "'models_path' parameter should be a path to a dir not a xml file");
 
-    std::filesystem::path ov_tokenizer_filesystem_path;
-#ifdef _WIN32
-    const wchar_t* ov_tokenizer_path_w = _wgetenv(ScopedVar::ENVIRONMENT_VARIABLE_NAME_W);
-    OPENVINO_ASSERT(ov_tokenizer_path_w != nullptr, "Environment variable for tokenizer path is not set");
-    ov_tokenizer_filesystem_path = std::filesystem::path(std::wstring(ov_tokenizer_path_w));
-#else
-    const char* ov_tokenizer_path = getenv(ScopedVar::ENVIRONMENT_VARIABLE_NAME);
-    OPENVINO_ASSERT(ov_tokenizer_path != nullptr, "Environment variable for tokenizer path is not set");
-    ov_tokenizer_filesystem_path = std::filesystem::path(ov_tokenizer_path);
-#endif
-    m_shared_object_ov_tokenizers = load_shared_object(ov_tokenizer_filesystem_path);
+    m_shared_object_ov_tokenizers = load_shared_object(resolve_ov_tokenizers_path());
 
     std::shared_ptr<ov::Model> ov_tokenizer = nullptr;
     std::shared_ptr<ov::Model> ov_detokenizer = nullptr;
