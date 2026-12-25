@@ -5,7 +5,9 @@
 #include "engine/utils/compile_cache_resolver.hpp"
 
 #include "openvino/runtime/properties.hpp"
+#include "pipeline/engine/core/exceptions.hpp"
 
+#include <algorithm>
 #include <filesystem>
 
 namespace ov {
@@ -23,6 +25,27 @@ ov::AnyMap with_cache_dir_property(const IBaseModuleDesc& desc, ov::AnyMap prope
     }
     properties[ov::cache_dir.name()] = dir.string();
     return properties;
+}
+
+void check_bundle_cache_dir(const std::filesystem::path& bundle_dir, const std::string& value) {
+    namespace fs = std::filesystem;
+    if (value.empty()) {
+        return;
+    }
+    const fs::path dir(value);
+    bool inside = !dir.has_root_name() && !dir.has_root_directory();
+    if (inside) {
+        fs::path root = fs::weakly_canonical(fs::absolute(bundle_dir));
+        if (!root.has_filename()) {
+            root = root.parent_path();  // "<dir>/" keeps an empty last element, which would fail the prefix comparison
+        }
+        const fs::path target = fs::weakly_canonical(fs::absolute(bundle_dir) / dir);
+        inside = std::mismatch(root.begin(), root.end(), target.begin(), target.end()).first == root.end();
+    }
+    if (!inside) {
+        throw PipelineException("'cache_dir' = '" + value + "' leaves the model directory '" + bundle_dir.string() +
+                                "' and was rejected");
+    }
 }
 
 }  // namespace utils

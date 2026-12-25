@@ -14,6 +14,7 @@
 #include <sstream>
 
 #include "engine/environment/pipeline_environment.hpp"
+#include "engine/utils/compile_cache_resolver.hpp"
 #include "engine/utils/streamer_utils.hpp"
 #include "openvino/genai/dev/generic_streamer.hpp"
 #include "engine/utils/json_config_utils.hpp"
@@ -106,6 +107,39 @@ void apply_properties(nlohmann::ordered_json& root, const ov::AnyMap& properties
             auto params = module.find("params");
             if (params != module.end() && params->is_object() && params->contains(kCacheDirProperty)) {
                 (*params)[kCacheDirProperty] = (std::filesystem::path(cache_dir) / module_name).string();
+            }
+        }
+    }
+}
+
+// A `cache_dir` of the pipeline config names a directory inside the model; the application may override it with the
+// `cache_dir` property, which is applied afterwards and is not restricted. Must run before apply_properties(): once
+// there, a bundle value and an application value are the same string.
+void check_bundle_cache_dirs(const nlohmann::ordered_json& root, const std::filesystem::path& bundle_dir) {
+    const auto check = [&](const nlohmann::ordered_json& module) {
+        if (!module.is_object()) {
+            return;
+        }
+        const auto params = module.find("params");
+        if (params == module.end() || !params->is_object()) {
+            return;
+        }
+        const auto cache_dir = params->find(kCacheDirProperty);
+        if (cache_dir != params->end() && cache_dir->is_string()) {
+            ov::pipeline::utils::check_bundle_cache_dir(bundle_dir, cache_dir->get<std::string>());
+        }
+    };
+    if (const auto it = root.find("pipeline_modules"); it != root.end() && it->is_object()) {
+        for (const auto& module : it->items()) {
+            check(module.value());
+        }
+    }
+    if (const auto it = root.find("sub_modules"); it != root.end() && it->is_array()) {
+        for (const auto& block : *it) {
+            if (block.is_object()) {
+                for (const auto& entry : block.items()) {
+                    check(entry.value());
+                }
             }
         }
     }
@@ -255,6 +289,7 @@ PipelineRunner::PipelineRunner(const std::filesystem::path& models_path,
     // G14 ('model_provider_paths' / 'plugin' are rejected) is enforced once, by load_config_from_node() ->
     // validate_config_schema() below, which covers the top level, 'global_context' and every module.
     nlohmann::ordered_json root = parse_config(text, config_name);
+    check_bundle_cache_dirs(root, models_path);
     apply_properties(root, properties);
     substitute_device(root, device);
     // GA-14: an explicitly selected config file must agree with the task the host routed the request on. The top level

@@ -151,6 +151,44 @@ TEST_F(DemoScaleAddTest, CacheDirShorthandIsAccepted) {
     EXPECT_NO_THROW(ov::genai::dev::GenericPipeline(make_model_dir("cachedir"), "CPU", {{"cache_dir", "./c"}}));
 }
 
+// cache_dir read from the model directory must stay inside it; the application's own cache_dir is unrestricted (the
+// case above) and is applied after this check.
+TEST_F(DemoScaleAddTest, CacheDirOfTheBundleMustNotEscape) {
+    for (const std::string bad : {"../escaped", "/tmp/escaped"}) {
+        SCOPED_TRACE(bad);
+        const std::string json = R"({
+          "task": "demo_scale_add",
+          "global_context": {"model_type": "demo"},
+          "pipeline_modules": {
+            "pipeline_params": {"type": "ParameterModule", "outputs": [{"name": "x", "type": "OVTensor"}]},
+            "scale_add": {"type": "ScaleAddModule", "device": "${device}",
+              "inputs": [{"name": "x", "type": "OVTensor", "source": "pipeline_params.x"}],
+              "outputs": [{"name": "y", "type": "OVTensor"}],
+              "params": {"scale": 2.0, "bias": 1.0, "cache_dir": ")" + bad + R"("}},
+            "pipeline_result": {"type": "ResultModule",
+              "inputs": [{"name": "y", "type": "OVTensor", "source": "scale_add.y"}]}
+          }
+        })";
+        auto dir = make_model_dir("bad_cache");
+        std::ofstream(dir / "openvino_genai_pipeline.cache.json") << json;
+        const auto msg = error_of([&] {
+            ov::genai::dev::GenericPipeline(dir,
+                                            "CPU",
+                                            {{"pipeline_config", "openvino_genai_pipeline.cache.json"}});
+        });
+        EXPECT_NE(msg.find("leaves the model directory"), std::string::npos) << msg;
+        // The application's own cache_dir overrides the module's, but only after the bundle value was checked: it does
+        // not whitelist a bundle value that escapes.
+        const auto msg2 = error_of([&] {
+            ov::genai::dev::GenericPipeline(dir,
+                                            "CPU",
+                                            {{"pipeline_config", "openvino_genai_pipeline.cache.json"},
+                                             {"cache_dir", "./c"}});
+        });
+        EXPECT_NE(msg2.find("leaves the model directory"), std::string::npos) << msg2;
+    }
+}
+
 // A selected config that names another task is rejected instead of run under this task's contract.
 TEST_F(DemoScaleAddTest, ConfigVariantDeclaringAnotherTaskIsRejected) {
     const std::string json = R"({

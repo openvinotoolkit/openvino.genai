@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <string>
+
 #include "pipeline/engine/schema/module_desc.hpp"
 
 #include "openvino/core/any.hpp"
@@ -18,6 +20,11 @@ namespace utils {
 /// leaves `properties` unchanged. A relative value is resolved against the pipeline.yaml directory (the model bundle),
 /// not the process working directory.
 ov::AnyMap with_cache_dir_property(const IBaseModuleDesc& desc, ov::AnyMap properties = {});
+
+/// Rejects a `cache_dir` written in a pipeline config of the bundle `bundle_dir` unless it resolves inside that bundle
+/// (symbolic links resolved): a pipeline config is model data, and a directory it names must not reach outside the
+/// model. Only for values read from the bundle: a directory the application sets is not restricted.
+void check_bundle_cache_dir(const std::filesystem::path& bundle_dir, const std::string& value);
 
 }  // namespace utils
 }  // namespace pipeline

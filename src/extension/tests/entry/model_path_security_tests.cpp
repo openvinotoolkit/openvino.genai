@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/utils/compile_cache_resolver.hpp"
 #include "engine/utils/model_path_resolver.hpp"
 #include "pipeline/engine/core/exceptions.hpp"
 
@@ -145,6 +146,31 @@ TEST(ModelPathSecurity, TrailingSlashInModelDirectoryStillRejectsTraversal) {
                  PipelineException);
     EXPECT_THROW(ov::pipeline::utils::resolve_model_path(Desc(model_dir, "model_path", "/etc/passwd"), "model_path"),
                  PipelineException);
+}
+
+// --- the caching directory of a module ------------------------------------------------------------------------------
+
+TEST(ModelPathSecurity, BundleCacheDirMustStayInsideTheModelDir) {
+    // A pipeline config is model data, not an instruction: a cache_dir in it names a directory inside the bundle only.
+    // A directory the application sets is not restricted, so this check must not sit in with_cache_dir_property().
+    ModelDir dir({"dit.xml", "sub/model.xml"});
+    write_sibling(dir.path(), "secret");
+    using ov::pipeline::utils::check_bundle_cache_dir;
+    EXPECT_NO_THROW(check_bundle_cache_dir(dir.path(), ""));
+    EXPECT_NO_THROW(check_bundle_cache_dir(dir.path(), "./ov_cache/vae_decoder"));
+    EXPECT_NO_THROW(check_bundle_cache_dir(dir.path(), "sub/../ov_cache"));
+    EXPECT_NO_THROW(check_bundle_cache_dir(dir.path().string() + "/", "./ov_cache"));
+    for (const std::string bad : {"/tmp/evil", "../evil", "a/../../evil", "../secret"}) {
+        SCOPED_TRACE(bad);
+        EXPECT_THROW(check_bundle_cache_dir(dir.path(), bad), PipelineException);
+    }
+    // A symbolic link inside the bundle that points outside it is an escape as well.
+    const fs::path link = dir.path() / "linked";
+    std::error_code ec;
+    fs::create_directory_symlink(dir.path().parent_path(), link, ec);
+    if (!ec) {
+        EXPECT_THROW(check_bundle_cache_dir(dir.path(), "linked/cache"), PipelineException);
+    }
 }
 
 // --- rejected values ------------------------------------------------------------------------------------------------
