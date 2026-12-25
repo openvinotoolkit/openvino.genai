@@ -321,10 +321,13 @@ def test_incremental_phi4_reason_integer_token_ids(hf_ov_genai_models):
 def test_incremental_integer_token_ids(hf_ov_genai_models):
     hf_tokenizer, genai_tokenizer = hf_ov_genai_models
 
+    received_tokens = []
+
     class CustomIncrementalParser(IncrementalParser):
         started_reasoning: bool = False
 
         def parse(self, delta_message: dict, delta_text: str, delta_tokens=None) -> str:
+            received_tokens.extend(delta_tokens)
             if 1 in delta_tokens and not self.started_reasoning:
                 self.started_reasoning = True
                 delta_message["reasoning_content"] = delta_text
@@ -358,6 +361,7 @@ def test_incremental_integer_token_ids(hf_ov_genai_models):
         streamer._write([token])
     streamer.end()
 
+    assert received_tokens == encoded_tokens
     assert accumulated_message["reasoning_content"] == "\nOkay, the user is asking for the answer to 2 + 1"
     assert accumulated_message["content"] == " The answer to 2 + 1 is 3."
 
