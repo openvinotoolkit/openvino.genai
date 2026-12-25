@@ -69,6 +69,16 @@ pip install diffusers==0.41.0 transformers==5.15.1
 ```
 
 `diffusers==0.41.0` imports the LTX2 pipeline, which requires `Gemma4UnifiedForConditionalGeneration` from `transformers`.
+
+#### BAGEL {#bagel-image-notes}
+
+The BAGEL model exported for [`VLMPipeline`](#bagel-notes) also runs with `Text2ImagePipeline` (text-to-image) and
+`Image2ImagePipeline` (image editing, with one image or several). `Image2ImagePipeline` predicts the next frames of a
+video when `num_frames` is passed to `generate()` with the input frames as images. `cfg_img_scale`, `cfg_interval`,
+`timestep_shift`, `cfg_renorm_min`, `cfg_renorm_type`, `vae_min_size`, `vae_max_size` and `frame_labels` are the
+BAGEL-specific `generate()` arguments. Edits keep the VAE size of the last input image and use `strength` 1.0. The
+VAE size follows `vae_min_size` and `vae_max_size` of `preprocessor_config.json` (512 and 1024), so an image smaller
+than 512 is enlarged to it: pass both arguments to `generate()` for another size, for example 448 for both.
 :::
 
 ## Video Generation Models
@@ -96,6 +106,18 @@ LoRA adapters targeting other multimodal components are not supported.
 <VLMModelsTable />
 
 :::warning VLM Models Notes
+#### BAGEL {#bagel-notes}
+
+`VLMPipeline` runs BAGEL visual question answering. The same exported model runs text-to-image generation and image
+editing with [`Text2ImagePipeline` and `Image2ImagePipeline`](#bagel-image-notes). See the
+[BAGEL samples](https://github.com/openvinotoolkit/openvino.genai/tree/master/samples/python/bagel) for the export with
+`optimum-cli`, which requires transformers and optimum-intel versions with BAGEL support, or with
+[`genai-cli`](../guides/model-preparation/convert-to-openvino.mdx#genai-cli), which converts BAGEL natively.
+
+`VLMPipeline` runs BAGEL with the SDPA attention backend: the PagedAttention kernel recognises only one bidirectional
+image block, so the second and later images of a prompt would get causal attention. An explicit PagedAttention request
+(`scheduler_config` or `ATTENTION_BACKEND=PA`) is rejected.
+
 #### InternVL2 {#internvl2-notes}
 
 To convert InternVL2 models, `timm` and `einops` are required:

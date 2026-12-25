@@ -8,10 +8,10 @@ import pandas as pd
 from tqdm import tqdm
 from transformers import set_seed
 import torch
-import openvino_genai
 
 from .registry import register_evaluator, BaseEvaluator
 
+from .utils import genai_generator
 from .whowhat_metrics import ImageSimilarity
 
 default_data = {
@@ -171,7 +171,7 @@ class Text2ImageEvaluator(BaseEvaluator):
                 model,
                 prompt,
                 self.num_inference_steps,
-                generator=openvino_genai.TorchGenerator(self.seed) if self.is_genai else rng,
+                generator=genai_generator(model, self.seed) if self.is_genai else rng,
                 empty_adapters=self.empty_adapters,
             )
             image_path = os.path.join(image_dir, f"{i}.png")
