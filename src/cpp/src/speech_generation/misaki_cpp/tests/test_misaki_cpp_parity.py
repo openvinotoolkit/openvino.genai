@@ -302,11 +302,28 @@ CURRENCY_CASES = [
 ]
 
 
+LARGE_NUMBER_CASES = [
+    "999999999999",
+    "1000000000000",
+    "1500000000000",
+    "Number 2000000000000.",
+    "Number 9780306406157.",
+    "-2000000000000",
+    "2,000,000,000,000",
+    "$2,500,000,000,000",
+    "2000000000000.5",
+    "2000000000000th",
+    "3000000000000000",
+    "9000000000000000000",
+    "9223372036854775807",
+]
+
+
 @pytest.mark.skipif(not HAS_MISAKI_PYTHON, reason="misaki Python module not available")
 @pytest.mark.parametrize("language", ["en-us", "en-gb"])
-@pytest.mark.parametrize("text", CURRENCY_CASES)
-def test_misaki_cpp_vs_python_currency(text: str, language: str) -> None:
-    """Compare currency amounts, including amounts followed by a scale word (e.g. "$2.3 billion")."""
+@pytest.mark.parametrize("text", CURRENCY_CASES + LARGE_NUMBER_CASES)
+def test_misaki_cpp_vs_python_numbers(text: str, language: str) -> None:
+    """Compare currency amounts, including ones followed by a scale word (e.g. "$2.3 billion"), and large numbers."""
     cpp_result = _build_cpp_engine(language).phonemize_with_tokens(text)
     py_phonemes, py_tokens = _python_phonemize_with_tokens(language, text)
 
@@ -317,3 +334,12 @@ def test_misaki_cpp_vs_python_currency(text: str, language: str) -> None:
         _normalize_phonemes_for_parity((token.phonemes or "") if token is not None else "") for token in py_tokens
     ]
     assert cpp_token_phonemes == py_token_phonemes
+
+
+@pytest.mark.parametrize("language", ["en-us", "en-gb"])
+@pytest.mark.parametrize("number", ["1000000000000000", "1000000000000000000"], ids=["quadrillionth", "quintillionth"])
+def test_misaki_cpp_large_ordinals(number: str, language: str) -> None:
+    """Python misaki fails on ordinals missing from its lexicon, so compare with the cardinal instead."""
+    engine = _build_cpp_engine(language)
+
+    assert engine.phonemize(f"{number}th") == engine.phonemize(number) + "θ"
