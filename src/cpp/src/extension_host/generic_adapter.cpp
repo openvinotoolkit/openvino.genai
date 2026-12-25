@@ -19,11 +19,15 @@ namespace {
 void detach_callbacks(ov::AnyMap& map, const ByteRanges& borrowed) {
     // By key: assigning through the `value` reference may reallocate the map, which invalidates the iterators it came from.
     std::vector<std::string> callback_keys;
+    // A callback inside a list of maps cannot be reached by key: the list is rebuilt with every element wrapped.
+    std::vector<std::string> map_list_keys;
     for (auto& [key, value] : map) {
         if (value.is<dev::GenericStreamerCallback>()) {
             callback_keys.push_back(key);
         } else if (value.is<ov::AnyMap>()) {
             detach_callbacks(value.as<ov::AnyMap>(), borrowed);
+        } else if (value.is<std::vector<ov::AnyMap>>()) {
+            map_list_keys.push_back(key);
         }
     }
     for (const auto& key : callback_keys) {
@@ -33,6 +37,13 @@ void detach_callbacks(ov::AnyMap& map, const ByteRanges& borrowed) {
             detach_borrowed(detached, borrowed);
             return user(detached);
         });
+    }
+    for (const auto& key : map_list_keys) {
+        auto maps = map.at(key).as<std::vector<ov::AnyMap>>();
+        for (auto& element : maps) {
+            detach_callbacks(element, borrowed);
+        }
+        map[key] = std::move(maps);
     }
 }
 

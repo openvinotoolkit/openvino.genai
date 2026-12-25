@@ -659,6 +659,43 @@ TEST_F(HostExtensionTest, NestedStreamedChunksDoNotBorrowInputMemory) {
     EXPECT_FLOAT_EQ(vm.data<float>()[1], 2.f);
 }
 
+TEST_F(HostExtensionTest, NestedCallbackChunksDoNotBorrowInputMemory) {
+    // A callback held by a map, or by an element of a list of maps, is handed to the runner like any other input value
+    // and sees the chunk the extension sends through it: those chunks follow the same rule as a top level callback.
+    ov::genai::dev::add_extension(mock_path("mock_nested_cb"));  // owns its task: no other test loads it
+    auto dir = make_model_dir("nested_callback", "nestedcb.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f};
+    const ov::Tensor input(ov::element::f32, ov::Shape{2}, buffer.data());
+    // A status is a small integer: RUNNING (0) for a chunk detached or not, so each callback answers RUNNING only when the
+    // tensor it saw no longer borrows the input, STOP otherwise; the task reports the statuses it got back.
+    ov::Tensor nested_seen;
+    ov::Tensor listed_seen;
+    ov::genai::dev::GenericStreamerCallback nested_cb = [&](const ov::AnyMap& chunk) {
+        nested_seen = chunk.at("t").as<ov::Tensor>();
+        return nested_seen.data<float>() == buffer.data() ? ov::genai::StreamingStatus::STOP
+                                                          : ov::genai::StreamingStatus::RUNNING;
+    };
+    ov::genai::dev::GenericStreamerCallback listed_cb = [&](const ov::AnyMap& chunk) {
+        listed_seen = chunk.at("t").as<ov::Tensor>();
+        return listed_seen.data<float>() == buffer.data() ? ov::genai::StreamingStatus::STOP
+                                                          : ov::genai::StreamingStatus::RUNNING;
+    };
+    auto out = pipe.generate(ov::AnyMap{{"nested_callbacks", true},
+                                        {"chunk", ov::AnyMap{{"t", input}}},
+                                        {"nested_map", ov::AnyMap{{"video_streamer", nested_cb}}},
+                                        {"listed_map", std::vector<ov::AnyMap>{{{"video_streamer", listed_cb}}}}});
+    ASSERT_TRUE(nested_seen) << "the callback inside a map was never called";
+    ASSERT_TRUE(listed_seen) << "the callback inside a list of maps was never called";
+    EXPECT_EQ(out.at("nested_status").as<int64_t>(), 0) << "a chunk of a nested callback borrows the input";
+    EXPECT_EQ(out.at("listed_status").as<int64_t>(), 0) << "a chunk of a listed callback borrows the input";
+    buffer.assign(2, -1.f);
+    EXPECT_NE(nested_seen.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(nested_seen.data<float>()[1], 2.f);
+    EXPECT_NE(listed_seen.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(listed_seen.data<float>()[1], 2.f);
+}
+
 TEST_F(HostExtensionTest, ExtensionExceptionIsTranslated) {
     auto dir = make_model_dir("throws", "echo.marker");
     ov::genai::dev::GenericPipeline pipe(dir, "CPU");
