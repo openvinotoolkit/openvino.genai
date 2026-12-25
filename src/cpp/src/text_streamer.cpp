@@ -36,9 +36,11 @@ StreamingStatus TextStreamer::write(int64_t token) {
         res << std::string_view{text.data() + m_printed_len, text.size() - m_printed_len};
 
         auto res_status = run_callback_if_needed(res.str());
-        m_tokens_cache.clear();
-        m_decoded_lengths.clear();
-        m_printed_len = 0;
+        // Keep the last token: some tokenizers drop a leading space from the first token they decode, so without it
+        // every line would lose one space of its indentation.
+        m_tokens_cache = {token};
+        m_printed_len = m_tokenizer.decode(m_tokens_cache, m_additional_detokenization_params).size();
+        m_decoded_lengths = {static_cast<int64_t>(m_printed_len)};
         return res_status;
     }
 
@@ -121,14 +123,15 @@ StreamingStatus TextStreamer::run_callback_if_needed(const std::string& text) {
 void TextStreamer::end() {
     std::stringstream res;
     std::string text = m_tokenizer.decode(m_tokens_cache, m_additional_detokenization_params);
-    if (text.size() <= m_printed_len)
-        return;
-    res << std::string_view{text.data() + m_printed_len, text.size() - m_printed_len} << std::flush;
+    if (text.size() > m_printed_len) {
+        res << std::string_view{text.data() + m_printed_len, text.size() - m_printed_len} << std::flush;
+    }
     m_tokens_cache.clear();
     m_decoded_lengths.clear();
     m_printed_len = 0;
-    m_subword_callback(res.str());
-    return;
+    if (!res.str().empty()) {
+        m_subword_callback(res.str());
+    }
 }
 
 StreamerBase::~StreamerBase() = default;

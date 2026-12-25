@@ -73,9 +73,6 @@ unicode_prompts = [*map(lambda x: str.encode(x, 'unicode_escape'), [
 def test_text_prompts(tmp_path, prompt, model_id):
     prompt = prompt.decode('unicode_escape') if isinstance(prompt, bytes) else prompt
 
-    if prompt == str_with_apostrophe and model_id == "TinyLlama/TinyLlama-1.1B-Chat-v1.0":
-        pytest.skip(reason="This test is skipped because of the specific behaviour of TinyLlama CVS-162362. It's not a bug HF behaves the same.")
-    
     model_id, hf_tok_load_params = (model_id[0], model_id[1]) if isinstance(model_id, tuple) else (model_id, {})
 
     model_cached = snapshot_download(model_id)  # required to avoid HF rate limits
@@ -141,3 +138,25 @@ def test_encoded_prompts(tmp_path, encoded_prompt, model_id):
             streamer.write(token_chunk)
         streamer.end()
         assert ''.join(accumulated) == ov_tokenizer.decode(encoded_prompt)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 3])
+def test_indentation_is_kept_after_new_line(tmp_path, chunk_size):
+    # The decoder of this tokenizer drops a leading space from the first token.
+    model_id = "optimum-intel-internal-testing/tiny-random-Phi3ForCausalLM"
+    model_cached = snapshot_download(model_id)  # required to avoid HF rate limits
+    hf_tokenizer = retry_request(lambda: AutoTokenizer.from_pretrained(model_cached))
+    convert_and_save_tokenizer(hf_tokenizer, tmp_path)
+    ov_tokenizer = Tokenizer(tmp_path)
+
+    text = "def f(x):\n    if x:\n        return x\n\n - item\n"
+    tokens = ov_tokenizer.encode(text, add_special_tokens=False).input_ids.data[0].tolist()
+    accumulated = []
+    streamer = TextStreamer(ov_tokenizer, lambda x: accumulated.append(x))
+    # The second pass checks that no state is left after a text that ends with a new line.
+    for _ in range(2):
+        accumulated.clear()
+        for token_chunk in chunks(tokens, chunk_size):
+            streamer.write(token_chunk)
+        streamer.end()
+        assert "".join(accumulated) == text
