@@ -153,7 +153,10 @@ ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(const ov::genai::Mo
                                                                              draft_properties,
                                                                              false);
 
-    m_generation_config = main_model_desc.generation_config;
+    // The main pipeline resolves EOS and stop tokens from the tokenizer; keep the user's assistant settings.
+    m_generation_config = m_main_pipeline->get_config();
+    m_generation_config.num_assistant_tokens = main_model_desc.generation_config.num_assistant_tokens;
+    m_generation_config.assistant_confidence_threshold = main_model_desc.generation_config.assistant_confidence_threshold;
 
     m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
     m_perf_metrics.raw_metrics.m_inference_durations = {{MicroSeconds(0.0f)}};
@@ -211,13 +214,12 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
                      prompt_ids->get_size() == input_shape[1]) || !m_main_pipeline->is_prefix_caching_enabled(),
                     "MTP prefix caching requires built-in prompt preparation with one token ID per embedding");
     if (input_shape[1] == 1) {
+        // No draft context: run the target alone, without reserving verification windows.
         m_draft_generations.erase(request_id);
-        return m_main_pipeline->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
+        auto target_only_params = sampling_params;
+        target_only_params.num_assistant_tokens = 0;
+        return m_main_pipeline->add_request(request_id, input_ids, target_only_params, prompt_ids, lm_extra_inputs);
     }
-    OPENVINO_ASSERT(sampling_params.is_greedy_decoding() || !m_main_pipeline->is_prefix_caching_enabled() ||
-                        !m_main_pipeline->has_linear_attention_cache(),
-                    "MTP speculative decoding of models with linear-attention state supports greedy decoding only "
-                    "when prefix caching is enabled; set enable_prefix_caching to false to use multinomial sampling.");
     const auto draft_sampling_params = make_draft_generation_config(sampling_params);
     const auto draft_input_embeds = create_draft_input_embeds(input_ids);
     // Use insert_or_assign, not insert: a finished prior request may leave a stale (stopped) handle

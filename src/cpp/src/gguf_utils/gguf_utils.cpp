@@ -10,6 +10,7 @@
 
 #ifdef ENABLE_GGUF
 #include "gguf_modeling.hpp"
+#include "openvino/frontend/manager.hpp"
 #endif
 
 namespace ov::genai {
@@ -73,7 +74,14 @@ GGUFMtpModels read_gguf_mtp_models(const std::filesystem::path& model_path,
 #ifdef ENABLE_GGUF
     OPENVINO_ASSERT(!properties.legacy_reader.value_or(false), "GGUF MTP drafts require GGUF_READER=\"FRONTEND\".");
     OPENVINO_ASSERT(!properties.enable_save_ov_model, "Saving a GGUF MTP draft is not supported.");
-    const auto models = convert_gguf_with_frontend(model_path.string(), frontend_extensions, true);
+    ov::frontend::FrontEndManager manager;
+    auto frontend = load_gguf_frontend(manager, frontend_extensions);
+    ov::frontend::gguf::GenAIAdaptOptions adapt_options;
+    adapt_options.input = ov::frontend::gguf::pass::AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS_TEXT;
+    const auto models = convert_gguf_with_frontend(*frontend,
+                                                   model_path.string(),
+                                                   adapt_options,
+                                                   ov::frontend::gguf::LoadOptions{true});
     for (const auto& [name, model] : models) {
         OPENVINO_ASSERT(name == "language" || name == "text_embeddings" || name == "mtp_draft",
                         "GGUF MTP does not support the '",

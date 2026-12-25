@@ -6,17 +6,30 @@
 #include <cstring>
 
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
+#include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/genai/extensions.hpp"
 
-/// \brief Load a .gguf file with the OpenVINO GGUF frontend and adapt it to GenAI.
+namespace ov::frontend {
+class FrontEnd;
+class FrontEndManager;
+}
+
+/// \brief Load the GGUF frontend from \p manager and register the GGUF frontend extensions on it.
+std::shared_ptr<ov::frontend::FrontEnd> load_gguf_frontend(ov::frontend::FrontEndManager& manager,
+                                                           const ov::genai::ExtensionList& extensions);
+
+/// \brief Load a .gguf file with the given GGUF frontend and adapt it to GenAI.
 ///
 /// Returns the named models from ov::frontend::gguf::adapt_to_genai for a decoder GGUF.
-/// Extensions are registered with this frontend instance before loading the model.
-/// With include_mtp_draft, the result also holds "mtp_draft" and text-only embedding inputs.
-ov::frontend::gguf::ModelMap convert_gguf_with_frontend(const std::string& model_path,
-                                                        const ov::genai::ExtensionList& frontend_extensions,
-                                                        bool include_mtp_draft = false);
+/// With load_options.include_mtp_draft, the result also holds "mtp_draft" for a file with NextN layers.
+ov::frontend::gguf::ModelMap convert_gguf_with_frontend(ov::frontend::FrontEnd& frontend,
+                                                        const std::string& model_path,
+                                                        const ov::frontend::gguf::GenAIAdaptOptions& options = {},
+                                                        const ov::frontend::gguf::LoadOptions& load_options = {});
+
+std::shared_ptr<ov::Model> get_gguf_language_model(const ov::frontend::gguf::ModelMap& models,
+                                                   const std::string& model_path);
 
 /// \brief Convert a .gguf file into an ov::Model.
 ///

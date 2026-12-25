@@ -17,8 +17,9 @@ from openvino_genai import (
 )
 from optimum.intel.utils.import_utils import is_transformers_version
 
-from utils.ov_genai_pipelines import generate_and_compare, run_ov_pipeline, MAIN_PIPELINE_TYPES
+from utils.ov_genai_pipelines import generate_and_compare, run_ov_pipeline, MAIN_PIPELINE_TYPES, PipelineType
 from utils.hugging_face import OVConvertedModelSchema, download_and_convert_model
+from utils.constants import get_default_llm_properties
 
 
 
@@ -61,6 +62,37 @@ def test_basic_stop_criteria(
     model_tiny_random_phi3: OVConvertedModelSchema, generation_config: GenerationConfig, prompt
 ):
     generate_and_compare(model_tiny_random_phi3, [prompt], generation_config)
+
+
+@pytest.mark.parametrize("no_repeat_ngram_size", [1, 2, 3])
+@pytest.mark.parametrize("pipeline_type", MAIN_PIPELINE_TYPES)
+def test_no_repeat_ngram_size(
+    model_tiny_random_phi3: OVConvertedModelSchema, no_repeat_ngram_size: int, pipeline_type: PipelineType
+):
+    # Greedy decoding of these prompts repeats n-grams without the ban.
+    generation_config = {"max_new_tokens": 30, "no_repeat_ngram_size": no_repeat_ngram_size}
+    for prompt in ["table is made of", "Once upon a time there was a"]:
+        generate_and_compare(model_tiny_random_phi3, [prompt], generation_config, pipeline_type)
+
+
+def test_no_repeat_ngram_size_multinomial(model_tiny_random_phi3: OVConvertedModelSchema):
+    # A low temperature makes the sequences repeat tokens without the ban. Each of them bans the tokens of its own history.
+    pipe = LLMPipeline(model_tiny_random_phi3.models_path, "CPU", **get_default_llm_properties())
+    config = GenerationConfig(
+        max_new_tokens=30,
+        do_sample=True,
+        temperature=0.01,
+        num_return_sequences=3,
+        rng_seed=1,
+        no_repeat_ngram_size=1,
+    )
+    prompt_ids = pipe.get_tokenizer().encode("table is made of").input_ids
+    results = pipe.generate(prompt_ids, config)
+    assert len(results.tokens) == 3
+    prompt_tokens = set(prompt_ids.data[0].tolist())
+    for tokens in results.tokens:
+        assert len(set(tokens)) == len(tokens)
+        assert not prompt_tokens.intersection(tokens)
 
 
 @pytest.mark.parametrize(

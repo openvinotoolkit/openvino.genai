@@ -43,12 +43,8 @@ std::unique_ptr<ov::genai::LLMPipelineImplBase> create_gguf_mtp_pipeline(
     auto [properties, attention_backend] = ov::genai::utils::extract_attention_backend(user_properties, false);
     OPENVINO_ASSERT(attention_backend == ov::genai::PA_BACKEND,
                     "GGUF MTP requires the paged attention backend (ATTENTION_BACKEND=\"PA\").");
-    // GGUF MTP models keep linear-attention state, for which MTP samples only without prefix caching.
-    // Keep the model's recommended sampling usable unless the caller passes a scheduler config.
-    auto default_scheduler_config = ov::genai::utils::get_latency_oriented_scheduler_config();
-    default_scheduler_config.enable_prefix_caching = false;
     auto [device_properties, scheduler_config] =
-        ov::genai::utils::extract_scheduler_config(properties, default_scheduler_config);
+        ov::genai::utils::extract_scheduler_config(properties, ov::genai::utils::get_latency_oriented_scheduler_config());
     device_properties["sampler_num_threads"] = 1;
     std::unique_ptr<ov::genai::ContinuousBatchingPipeline> pipeline;
     if (tokenizer) {
@@ -597,14 +593,6 @@ ov::genai::GenerationConfig ov::genai::LLMPipeline::get_generation_config() cons
 
 ov::genai::Tokenizer ov::genai::LLMPipeline::get_tokenizer() {
     return m_pimpl->get_tokenizer();
-}
-
-void ov::genai::LLMPipeline::start_chat(const std::string& system_message) {
-    m_pimpl->start_chat(system_message);
-}
-
-void ov::genai::LLMPipeline::finish_chat() {
-    m_pimpl->finish_chat();
 }
 
 void ov::genai::LLMPipeline::set_generation_config(const GenerationConfig& config) {

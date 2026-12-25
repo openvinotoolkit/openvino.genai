@@ -79,7 +79,9 @@ GGUFMtpParts load_gguf_mtp_parts(const std::filesystem::path& models_path,
                                  const ov::AnyMap& input_properties,
                                  const std::optional<Tokenizer>& tokenizer,
                                  const ov::AnyMap& tokenizer_properties) {
-    auto properties = input_properties;
+    auto [properties, attention_backend] = utils::extract_attention_backend(input_properties, false);
+    OPENVINO_ASSERT(attention_backend == PA_BACKEND,
+                    "GGUF MTP requires the paged attention backend (ATTENTION_BACKEND=\"PA\").");
     strip_gguf_mtp_request(models_path, properties);
     const auto frontend_extensions = utils::extract_extensions_to_core(properties, true);
     const auto gguf_properties = gguf_utils::extract_gguf_properties(properties);
@@ -802,13 +804,4 @@ std::vector<VLMDecodedResults> ContinuousBatchingPipeline::generate(
         properties.generation_config_batches.value(),
         properties.streamer
     );
-}
-
-void ContinuousBatchingPipeline::start_chat(const std::string& system_message) {
-    m_impl->finish_chat();
-    m_impl->start_chat(system_message);
-}
-
-void ContinuousBatchingPipeline::finish_chat() {
-    m_impl->finish_chat();
 }

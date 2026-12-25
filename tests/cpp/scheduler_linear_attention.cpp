@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <numeric>
 #include <set>
+#include <tuple>
 #include "openvino/runtime/core.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
@@ -258,17 +259,24 @@ TEST(TestScheduler, hybrid_non_prefix_linear_attention_borrowed_speculative_emit
     }
 }
 
-TEST_F(CBPublicationTest, real_sampler_acceptance_promotes_linear_attention_checkpoint_before_terminal_free) {
+class VerifierCheckpointTest : public CBPublicationTest, public testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+TEST_P(VerifierCheckpointTest, real_sampler_acceptance_promotes_linear_attention_checkpoint_before_terminal_free) {
+    const auto [do_sample, prefix_caching] = GetParam();
     struct AcceptanceCase {
         std::vector<int64_t> candidates;
         size_t expected_depth;
-        bool stop_on_second_token;
+        int64_t stop_token;
+        bool trim_stop_string = false;
     };
     const std::vector<AcceptanceCase> cases{
-        {{4, 2, 3}, 1, false},
-        {{1, 4, 3}, 2, false},
-        {{1, 2, 3}, 4, false},
-        {{1, 2, 3}, 2, true},
+        {{4, 2, 3}, 1, -1},
+        {{1, 4, 3}, 2, -1},
+        {{1, 2, 3}, 4, -1},
+        {{1, 2, 3}, 4, -1, true},
+        {{1, 2, 3}, 2, 2},
+        // No trailing candidates to roll back, but the bonus row was not sampled.
+        {{1, 2, 3}, 3, 3},
     };
     const std::vector<float> logits{
         0, 1.f, 0, 0, 0,
@@ -280,6 +288,8 @@ TEST_F(CBPublicationTest, real_sampler_acceptance_promotes_linear_attention_chec
     for (const AcceptanceCase& acceptance_case : cases) {
         SCOPED_TRACE(acceptance_case.expected_depth);
         SchedulerConfig scheduler_config = make_speculative_linear_attention_scheduler_config();
+        scheduler_config.enable_prefix_caching = prefix_caching;
+        scheduler_config.cache_interval_multiplier = 1;
         auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config,
                                                            TEST_BLOCK_SIZE,
                                                            /*kv_num_layers=*/1,
@@ -288,8 +298,13 @@ TEST_F(CBPublicationTest, real_sampler_acceptance_promotes_linear_attention_chec
         scheduler->ensure_linear_attention_pool_blocks(5);
 
         GenerationConfig generation_config = utils::get_greedy_config();
-        if (acceptance_case.stop_on_second_token) {
-            generation_config.stop_token_ids = {2};
+        if (do_sample) {
+            // Point-mass targets and proposals make both acceptance and rejection deterministic.
+            generation_config.do_sample = true;
+            generation_config.top_k = 1;
+        }
+        if (acceptance_case.stop_token >= 0) {
+            generation_config.stop_token_ids = {acceptance_case.stop_token};
         }
         const std::vector<int64_t> prompt{0, 1, 2, 3};
         auto sequence_group = std::make_shared<SequenceGroup>(0, prompt, generation_config);
@@ -303,6 +318,9 @@ TEST_F(CBPublicationTest, real_sampler_acceptance_promotes_linear_attention_chec
         sequence_group->update_processed_tokens_num(prompt.size());
         for (const int64_t token_id : acceptance_case.candidates) {
             sequence->append_token(token_id, 1.f);
+            if (do_sample) {
+                sequence->set_draft_proposal(sequence->get_generated_len() - 1, DraftProposal{{token_id}, {1.f}});
+            }
         }
         sequence_group->set_num_validated_tokens(acceptance_case.candidates.size());
 
@@ -316,8 +334,15 @@ TEST_F(CBPublicationTest, real_sampler_acceptance_promotes_linear_attention_chec
         const SamplerOutput sampler_output = sampler.sample(requests, validation_logits, true, false, true);
 
         ASSERT_EQ(sampler_output.acceptance_by_sequence.count(sequence_id), 1u);
-        ASSERT_EQ(sampler_output.acceptance_by_sequence.at(sequence_id).accepted_depth,
+        EXPECT_EQ(sampler_output.acceptance_by_sequence.at(sequence_id).accepted_depth,
                   acceptance_case.expected_depth);
+        if (acceptance_case.trim_stop_string) {
+            // Model a stop-string match after verification: remove the last candidate and the bonus token.
+            sequence->remove_last_tokens(2);
+            sequence->set_status(SequenceStatus::FINISHED);
+            sequence->set_finish_reason(GenerationFinishReason::STOP);
+            ASSERT_EQ(sequence->get_prefix_identity_length(), 7u);
+        }
         EXPECT_EQ(sequence_group->get_num_processed_tokens(), prompt.size());
         auto& kv_block_manager = orchestrator->get_block_manager(CacheType::KV_CACHE);
         const size_t allocated_kv_blocks = kv_block_manager.get_block_tables(sequence_id).front().size();
@@ -335,16 +360,21 @@ TEST_F(CBPublicationTest, real_sampler_acceptance_promotes_linear_attention_chec
         EXPECT_FALSE(la_block_manager.has_temporary_blocks(sequence_id));
         const auto& kv_block_tables = orchestrator->get_kv_block_tables(sequence_id);
         ASSERT_FALSE(kv_block_tables.empty());
-        EXPECT_EQ(kv_block_tables.front().size(), expected_kv_blocks);
+        ASSERT_EQ(kv_block_tables.front().size(), expected_kv_blocks);
+        if (prefix_caching && accepted_endpoint % TEST_BLOCK_SIZE == 0) {
+            EXPECT_EQ(kv_block_tables.front().back()->has_published_hash(), !acceptance_case.trim_stop_string);
+        }
         EXPECT_EQ(kv_block_manager.num_free_blocks(),
               free_kv_blocks_before + allocated_kv_blocks - expected_kv_blocks);
-        EXPECT_EQ(sequence->has_finished(), acceptance_case.stop_on_second_token);
-        if (acceptance_case.stop_on_second_token) {
+        EXPECT_EQ(sequence->has_finished(), acceptance_case.stop_token >= 0 || acceptance_case.trim_stop_string);
+        if (acceptance_case.stop_token >= 0) {
             EXPECT_EQ(sequence->get_finish_reason(), GenerationFinishReason::STOP);
         }
         scheduler->free_sequence(sequence_id);
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(DecodingModes, VerifierCheckpointTest, testing::Combine(testing::Bool(), testing::Bool()));
 
 TEST_F(CBPublicationTest, invalid_second_kv_tail_target_leaves_all_tables_and_free_rows_unchanged) {
     SchedulerConfig scheduler_config = make_speculative_linear_attention_scheduler_config();
@@ -387,8 +417,10 @@ TEST_F(CBPublicationTest, missing_second_acceptance_does_not_promote_first_linea
     scheduler->ensure_linear_attention_pool_blocks(6);
     auto first_group = std::make_shared<SequenceGroup>(
         0, std::vector<int64_t>{0, 1, 2, 3}, utils::get_greedy_config());
+    auto sampled_config = utils::get_greedy_config();
+    sampled_config.do_sample = true;
     auto second_group = std::make_shared<SequenceGroup>(
-        1, std::vector<int64_t>{4, 5, 6, 7}, utils::get_greedy_config());
+        1, std::vector<int64_t>{4, 5, 6, 7}, sampled_config);
     std::vector<SequenceGroup::Ptr> requests{first_group, second_group};
     std::ignore = scheduler->schedule(requests);
     first_group->finish_iteration();
@@ -615,7 +647,7 @@ TEST_F(CBPublicationTest, prefix_prefill_append_updates_live_endpoint_and_row) {
     scheduler->free_sequence(sequence_id);
 }
 
-TEST_F(CBPublicationTest, multinomial_speculative_commit_preserves_processed_depth_fallback) {
+TEST_F(CBPublicationTest, parallel_sampling_preserves_processed_depth_fallback) {
     constexpr size_t accepted_depth = 2;
     SchedulerConfig scheduler_config = make_speculative_linear_attention_scheduler_config();
     auto orchestrator = init_hybrid_cache_orchestrator(scheduler_config);

@@ -3,6 +3,8 @@
 
 """Exercise GGUF MTP conversion and pipeline constraints without downloading weights."""
 
+import sys
+
 import numpy as np
 import pytest
 from gguf import GGUFWriter
@@ -98,6 +100,11 @@ def plain_gguf(tmp_path_factory):
     return write_qwen35_gguf(tmp_path_factory.mktemp("gguf_plain") / "model.gguf", mtp=False)
 
 
+requires_cpu_pa = pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon",
+)
+
 DEVICE_PROPERTIES = dict(INFERENCE_PRECISION_HINT="f32", DYNAMIC_QUANTIZATION_GROUP_SIZE=0, INFERENCE_NUM_THREADS=2)
 
 
@@ -119,6 +126,7 @@ def test_gguf_mtp_rejects_legacy_reader(mtp_gguf):
         genai.ContinuousBatchingPipeline(mtp_gguf, make_scheduler(), "CPU", mtp_properties(GGUF_READER="LEGACY"))
 
 
+@requires_cpu_pa
 def test_gguf_mtp_checkpoint_loads_as_regular_target(mtp_gguf):
     assert genai.LLMPipeline(mtp_gguf, "CPU", GGUF_READER="FRONTEND", **DEVICE_PROPERTIES) is not None
 
@@ -176,6 +184,7 @@ def paired_pipelines(mtp_gguf):
     return target, mtp
 
 
+@requires_cpu_pa
 @pytest.mark.parametrize(("prompt", "drafts"), [("a b c", True), ("a", False)])
 def test_gguf_mtp_greedy_parity(paired_pipelines, prompt, drafts):
     target, mtp = paired_pipelines
@@ -196,6 +205,7 @@ def test_gguf_mtp_greedy_parity(paired_pipelines, prompt, drafts):
     assert (result.extended_perf_metrics.get_num_draft_tokens() > 0) == drafts
 
 
+@requires_cpu_pa
 @pytest.mark.parametrize("property_name", ["speculative_type", "draft_model_path"])
 def test_gguf_mtp_llm_pipeline_greedy_parity(mtp_gguf, property_name):
     config = genai.GenerationConfig(max_new_tokens=8, ignore_eos=True, apply_chat_template=False)
@@ -205,6 +215,7 @@ def test_gguf_mtp_llm_pipeline_greedy_parity(mtp_gguf, property_name):
     assert mtp.generate("a b c", config) == reference.generate("a b c", config)
 
 
+@requires_cpu_pa
 def test_gguf_mtp_chat_history_with_prefix_caching(mtp_gguf):
     scheduler = make_scheduler()
     scheduler.enable_prefix_caching = True
@@ -221,6 +232,7 @@ def test_gguf_mtp_chat_history_with_prefix_caching(mtp_gguf):
     assert result.extended_perf_metrics.get_num_draft_tokens() > 0
 
 
+@requires_cpu_pa
 def test_gguf_mtp_rejects_images(paired_pipelines):
     _, mtp = paired_pipelines
     config = genai.GenerationConfig(max_new_tokens=2, apply_chat_template=False)
@@ -229,12 +241,14 @@ def test_gguf_mtp_rejects_images(paired_pipelines):
         mtp.add_request(0, "a", [image], config)
 
 
+@requires_cpu_pa
 def test_gguf_mtp_accepts_disabled_prompt_lookup(mtp_gguf):
     pipe = genai.LLMPipeline(mtp_gguf, "CPU", prompt_lookup=False, **mtp_properties())
     config = genai.GenerationConfig(max_new_tokens=2, ignore_eos=True, apply_chat_template=False)
     assert pipe.generate("a b c", config)
 
 
+@requires_cpu_pa
 def test_gguf_recommended_sampling_is_the_default_config(mtp_gguf, plain_gguf):
     reader = dict(GGUF_READER="FRONTEND", **DEVICE_PROPERTIES)
     configs = [
@@ -246,4 +260,35 @@ def test_gguf_recommended_sampling_is_the_default_config(mtp_gguf, plain_gguf):
         assert config.do_sample
         assert (config.top_k, config.top_p, config.temperature) == (20, pytest.approx(0.95), pytest.approx(0.6))
     assert configs[2].num_assistant_tokens is None
+    assert configs[2].eos_token_id == 2
     assert not genai.LLMPipeline(plain_gguf, "CPU", **reader).get_generation_config().do_sample
+
+
+@requires_cpu_pa
+def test_gguf_mtp_llm_pipeline_samples_with_default_prefix_caching(mtp_gguf):
+    pipe = genai.LLMPipeline(mtp_gguf, "CPU", **mtp_properties())
+    config = pipe.get_generation_config()
+    assert config.do_sample
+    config.max_new_tokens = 4
+    config.apply_chat_template = False
+    pipe.set_generation_config(config)
+    assert pipe.generate("a b c") is not None
+
+
+@requires_cpu_pa
+def test_gguf_mtp_one_token_prompt_needs_no_verification_budget(mtp_gguf):
+    scheduler = make_scheduler()
+    scheduler.max_num_batched_tokens = 2
+    pipe = genai.ContinuousBatchingPipeline(mtp_gguf, scheduler, "CPU", mtp_properties())
+    config = genai.GenerationConfig(
+        max_new_tokens=4, ignore_eos=True, apply_chat_template=False, num_assistant_tokens=3
+    )
+    result = pipe.generate(["a"], [config])[0]
+    assert len(result.m_generation_ids[0]) > 0
+
+
+@requires_cpu_pa
+def test_gguf_mtp_continuous_batching_attention_backend(mtp_gguf):
+    assert genai.ContinuousBatchingPipeline(mtp_gguf, make_scheduler(), "CPU", mtp_properties(ATTENTION_BACKEND="PA"))
+    with pytest.raises(RuntimeError, match="paged attention backend"):
+        genai.ContinuousBatchingPipeline(mtp_gguf, make_scheduler(), "CPU", mtp_properties(ATTENTION_BACKEND="SDPA"))

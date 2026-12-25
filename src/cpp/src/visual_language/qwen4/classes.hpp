@@ -13,14 +13,14 @@
 
 namespace ov::genai {
 
-class VisionEncoderQwen4_Exp : public VisionEncoderQwen3VL {
+class VisionEncoderQwen4 : public VisionEncoderQwen3VL {
 public:
     using VisionEncoderQwen3VL::VisionEncoderQwen3VL;
 };
 
-class InputsEmbedderQwen4_Exp : public InputsEmbedderQwen3_5 {
+class InputsEmbedderQwen4 : public InputsEmbedderQwen3_5 {
 public:
-    InputsEmbedderQwen4_Exp(const VLMConfig& vlm_config,
+    InputsEmbedderQwen4(const VLMConfig& vlm_config,
                             const VLMModelSource& source,
                             const Tokenizer& tokenizer,
                             const std::string& device,
@@ -49,7 +49,7 @@ public:
         size_t history_size
     ) override;
 
-    void start_chat(const std::string& system_message) override;
+    void start_chat() override;
 
     void finish_chat() override;
 
@@ -71,6 +71,8 @@ protected:
         const int64_t vision_start_token_id,
         const std::vector<std::pair<std::size_t, std::size_t>>& history_vision_count
     ) override;
+
+    std::string get_expanded_video_tag(const EncodedVideo& encoded_video) const override;
 
 private:
     // Extra inputs to pass to the language model
