@@ -1818,9 +1818,7 @@ def test_eagle3_split_windows_match_main_only(
 @pytest.mark.parametrize("length", [9, 3], ids=["partial_prompt", "pending_tree"])
 def test_eagle3_replays_preempted_target(tiny_eagle3_pipelines, length):
     main_only, make_pipeline = tiny_eagle3_pipelines
-    scheduler = dict_to_scheduler_config(
-        {"dynamic_split_fuse": True, "max_num_batched_tokens": 7, "num_kv_blocks": 2}
-    )
+    scheduler = dict_to_scheduler_config({"dynamic_split_fuse": True, "max_num_batched_tokens": 7, "num_kv_blocks": 2})
     pipe = make_pipeline(scheduler)
     # The first request fills one CPU block. Its last decode takes the second request's block
     # after three prompt rows, either partway through prefill or just before tree validation.
