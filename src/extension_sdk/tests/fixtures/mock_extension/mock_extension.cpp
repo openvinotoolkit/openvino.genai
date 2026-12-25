@@ -138,6 +138,16 @@ public:
                 // Template of the streamed chunk: each chunk the callback receives starts with a copy of it (keys of
                 // `chunk` are not echoed in `out` either). Without `stream` no chunk is sent, see stream_chunk().
                 continue;
+            } else if (key == "nested_tensor") {
+                // The tensor stored under "y" of the map the caller passed as `nested_map`, echoed as a top level
+                // output: a caller that cannot hand the extension a top level input tensor (Python) sees a top level
+                // output that borrows an input all the same.
+                const auto map_it = in.find("nested_map");
+                const auto& map = map_it->second.as<ov::AnyMap>();
+                const auto tensor_it = map.find("y");
+                if (tensor_it != map.end() && tensor_it->second.is<ov::Tensor>()) {
+                    out["tensor"] = tensor_it->second;
+                }
             } else if (key == "echo_prop" || key == "echo_nested_prop") {
                 // Reads a property the pipeline was constructed with back out of m_props, as the value the runner stored
                 // (for a tensor, the bytes it received at construction), so the caller sees whether those bytes still
@@ -152,7 +162,7 @@ public:
         }
         const auto chunk_it = in.find("chunk");
         if (chunk_it != in.end()) {
-            stream_chunk_owning_memory(in, chunk_it->second.as<ov::AnyMap>(), out);
+            stream_chunk(in, chunk_it->second.as<ov::AnyMap>(), out);
         }
         return out;
     }
@@ -242,8 +252,9 @@ private:
         out["status"] = status;
     }
 
-    // Streams the `chunk` template once as is when the caller asked for a streamer without `stream` (one chunk, no end
-    // marker): the C++ -> Python conversion of a chunk is testable without the streaming contract. No streamer, nothing.
+    // Streams the `chunk` template once, as it is, when the caller asked for a streamer without `stream` (one chunk, no
+    // end marker): the C++ -> Python conversion of a chunk is testable without the streaming contract, and a chunk
+    // tensor still borrows the input of the template -- the host detaches it, not this runner. No streamer, nothing.
     static void stream_chunk(const ov::AnyMap& in, const ov::AnyMap& chunk, ov::AnyMap& /*out*/) {
         auto it = in.find("video_streamer");
         if (it == in.end() || !it->second.is<Callback>()) {
@@ -253,38 +264,6 @@ private:
             return;  // stream() already sent the chunks, this one is its last one
         }
         it->second.as<Callback>()(chunk);
-    }
-
-    // The chunk keeps the input's layout, but owns its memory: the host copies a chunk tensor that borrows an input
-    // before the callback sees it, so the chunk object itself would otherwise share that buffer.
-    static void stream_chunk_owning_memory(const ov::AnyMap& in, const ov::AnyMap& chunk, ov::AnyMap& /*out*/) {
-        auto it = in.find("video_streamer");
-        if (it == in.end() || !it->second.is<Callback>()) {
-            return;
-        }
-        if (in.count("stream")) {
-            return;
-        }
-        ov::AnyMap payload;
-        for (const auto& [key, value] : chunk) {
-            if (value.is<ov::Tensor>()) {
-                const auto& tensor = value.as<ov::Tensor>();
-                ov::Tensor copy(tensor.get_element_type(), tensor.get_shape());
-                tensor.copy_to(copy);
-                payload.emplace(key, copy);
-            } else if (value.is<std::vector<ov::Tensor>>()) {
-                std::vector<ov::Tensor> copies;
-                for (const auto& tensor : value.as<std::vector<ov::Tensor>>()) {
-                    ov::Tensor copy(tensor.get_element_type(), tensor.get_shape());
-                    tensor.copy_to(copy);
-                    copies.push_back(copy);
-                }
-                payload.emplace(key, std::move(copies));
-            } else {
-                payload.emplace(key, value);
-            }
-        }
-        it->second.as<Callback>()(payload);
     }
 
     std::string m_device;

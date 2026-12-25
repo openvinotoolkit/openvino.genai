@@ -572,6 +572,20 @@ TEST_F(HostExtensionTest, NestedPassthroughOutputsDoNotBorrowInputMemory) {
     EXPECT_FLOAT_EQ(vm.data<float>()[3], 4.f);
 }
 
+TEST_F(HostExtensionTest, NestedInputEchoedToTopLevelOutputDoesNotBorrowInputMemory) {
+    // The echo runner answers `nested_tensor` with the tensor of the nested input map: a top level output that borrows
+    // an input found one level down.
+    auto dir = make_model_dir("nested_input_echo", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f, 3.f, 4.f};
+    const ov::Tensor input(ov::element::f32, ov::Shape{4}, buffer.data());
+    auto out = pipe.generate(ov::AnyMap{{"nested_map", ov::AnyMap{{"y", input}}}, {"nested_tensor", true}});
+    const auto nested = out.at("tensor").as<ov::Tensor>();
+    buffer.assign(4, -1.f);
+    EXPECT_NE(nested.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(nested.data<float>()[3], 4.f);
+}
+
 // A chunk is handed to the caller's callback, which may keep it: it must not borrow the input either.
 // A chunk is handed to the caller's callback, which may keep it: it must not borrow the input either.
 TEST_F(HostExtensionTest, StreamedChunksDoNotBorrowInputMemory) {
@@ -579,9 +593,9 @@ TEST_F(HostExtensionTest, StreamedChunksDoNotBorrowInputMemory) {
     ov::genai::dev::GenericPipeline pipe(dir, "CPU");
     std::vector<float> buffer{1.f, 2.f};
     ov::Tensor seen;
-    // The mock streams its chunk owning its memory (as the streaming contract requires); the only buffer left to borrow
-    // is the input's. A tensor of the chunk is taken by value: a reference would be a view of the chunk object, not of
-    // its (copied) buffer.
+    // The mock streams the `chunk` template as it is, so the chunk tensor is the input tensor: the host is the only one
+    // that can detach it. A tensor of the chunk is taken by value: a reference would be a view of the chunk object, not
+    // of its buffer.
     ov::genai::dev::GenericStreamerCallback cb = [&](const ov::AnyMap& chunk) {
         seen = chunk.at("t").as<ov::Tensor>();
         return ov::genai::StreamingStatus::RUNNING;
@@ -592,6 +606,35 @@ TEST_F(HostExtensionTest, StreamedChunksDoNotBorrowInputMemory) {
     buffer.assign(2, -1.f);
     EXPECT_NE(seen.data<float>(), buffer.data());
     EXPECT_FLOAT_EQ(seen.data<float>()[1], 2.f);
+}
+
+TEST_F(HostExtensionTest, NestedStreamedChunksDoNotBorrowInputMemory) {
+    // The same for a chunk tensor inside a map, a list of tensors or a list of maps: the callback may keep all of them.
+    auto dir = make_model_dir("nested_chunk_passthrough", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f};
+    ov::AnyMap seen;
+    const ov::Tensor input(ov::element::f32, ov::Shape{2}, buffer.data());
+    ov::genai::dev::GenericStreamerCallback cb = [&](const ov::AnyMap& chunk) {
+        seen = chunk;
+        return ov::genai::StreamingStatus::RUNNING;
+    };
+    pipe.generate(ov::AnyMap{{"chunk",
+                              ov::AnyMap{{"m", ov::AnyMap{{"y", input}}},
+                                         {"v", std::vector<ov::Tensor>{input}},
+                                         {"vm", std::vector<ov::AnyMap>{{{"y", input}}}}}},
+                             {"video_streamer", cb}});
+    ASSERT_FALSE(seen.empty());
+    const auto m = seen.at("m").as<ov::AnyMap>().at("y").as<ov::Tensor>();
+    const auto v = seen.at("v").as<std::vector<ov::Tensor>>().at(0);
+    const auto vm = seen.at("vm").as<std::vector<ov::AnyMap>>().at(0).at("y").as<ov::Tensor>();
+    buffer.assign(2, -1.f);
+    EXPECT_NE(m.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(m.data<float>()[0], 1.f);
+    EXPECT_NE(v.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(v.data<float>()[1], 2.f);
+    EXPECT_NE(vm.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(vm.data<float>()[1], 2.f);
 }
 
 TEST_F(HostExtensionTest, ExtensionExceptionIsTranslated) {

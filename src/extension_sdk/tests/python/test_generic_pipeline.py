@@ -181,6 +181,31 @@ class GenericPipelineTest(unittest.TestCase):
         self.assertFalse(np.shares_memory(out["m"]["y"], arr))
         self.assertFalse(np.shares_memory(out["vm"][0]["y"], arr))
 
+    def test_nested_input_echoed_to_top_level_output_does_not_borrow(self):
+        """The echo runner answers `nested_tensor` with the tensor of the map it was given: the ranges of an input one
+        level down are borrowed as well."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("nested_input_echo"), "CPU")
+        arr = np.arange(8, dtype=np.float32)
+        out = pipe.generate(nested_map={"y": arr}, nested_tensor=True)
+        self.assertFalse(np.shares_memory(out["tensor"], arr))
+        np.testing.assert_array_equal(out["tensor"], arr)
+
+    def test_chunk_does_not_borrow_input(self):
+        """The mock streams the `chunk` template as it is, so its tensor is the input tensor: the chunk the callback
+        keeps must hold a copy of the memory instead."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("chunk_passthrough"), "CPU")
+        chunks = []
+
+        def cb(chunk):
+            chunks.append(chunk)
+            return True
+
+        arr = np.arange(4, dtype=np.float32)
+        pipe.generate(chunk={"t": arr}, video_streamer=cb)
+        self.assertEqual(len(chunks), 1)
+        arr[...] = -1
+        np.testing.assert_array_equal(chunks[0]["t"], [0, 1, 2, 3])
+
     def test_extensions_property(self):
         """`extensions` keeps the conversion every other pipeline uses for that property: a list of paths or pathlib
         paths, not a canonical value."""
