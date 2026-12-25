@@ -54,7 +54,11 @@ def get_latency_samples(values):
 
 
 def get_end_to_end_token_throughput(iter_data_list):
-    measured = [data for data in iter_data_list if data["iteration"] != 0 and "end_to_end_token_throughput" in data]
+    measured = [
+        data
+        for data in iter_data_list
+        if data["iteration"] != 0 and data.get("end_to_end_token_throughput") is not None
+    ]
     total_time = sum(data["generation_time"] for data in measured)
     if total_time > 0:
         return sum(data["throughput_token_count"] for data in measured) / total_time
