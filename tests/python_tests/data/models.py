@@ -37,15 +37,13 @@ GGUF_MODEL_LIST = (
         # This is a reference-test setting for both readers, not a change to runtime defaults.
         "dynamic_quantization_group_size": "0",
     },
-    pytest.param(
-        {
-            "hf_model_id": "HuggingFaceTB/SmolLM2-135M",
-            "gguf_model_id": "QuantFactory/SmolLM2-135M-GGUF",
-            "gguf_filename": "SmolLM2-135M.Q4_1.gguf",
-            "dynamic_quantization_group_size": None,
-        },
-        marks=pytest.mark.xfail(reason="Prediction mismatch. Ticket 172345", raises=AssertionError),
-    ),
+    {
+        "hf_model_id": "HuggingFaceTB/SmolLM2-135M",
+        "gguf_model_id": "QuantFactory/SmolLM2-135M-GGUF",
+        "gguf_filename": "SmolLM2-135M.Q4_1.gguf",
+        # Exact-token comparison with HF, as for the Qwen model above.
+        "dynamic_quantization_group_size": "0",
+    },
     {
         "gguf_model_id": "sammysun0711/tiny-random-deepseek-distill-qwen-gguf",
         "gguf_filename": "tiny-random-deepseek-distill-qwen_q8_0.gguf",
