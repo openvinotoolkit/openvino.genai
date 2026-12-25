@@ -242,6 +242,7 @@ public:
                 return input_ids;
             },
             [](const TokenizedInputs& inp) {
+                utils::validate_tokenized_inputs(inp);
                 size_t batch_size = inp.input_ids.get_shape().at(0);
                 std::vector<ov::Tensor> input_ids;
                 input_ids.reserve(batch_size);
