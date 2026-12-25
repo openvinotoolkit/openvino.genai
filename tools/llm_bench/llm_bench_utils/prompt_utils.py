@@ -230,20 +230,21 @@ def extract_prompt_data(inputs, required_frames, genai_flag):
     return prompts, images, videos, audios
 
 
+def _resolve_media_paths(item, source, keys=("media", "video", "audio")):
+    for key in keys:
+        if key not in item:
+            continue
+        value = item[key]
+        if isinstance(value, list):
+            item[key] = [resolve_media_file_path(path, source) for path in value]
+        elif value is not None:
+            item[key] = resolve_media_file_path(value, source)
+
+
 def get_vlm_prompt(args):
     if args.get("dataset"):
         return get_dataset_samples(args)
     vlm_file_list = []
-
-    def _resolve_media_path(vlm_input_item, prompt_file_path):
-        for media_key in ["media", "video", "audio"]:
-            if media_key in vlm_input_item and vlm_input_item[media_key] is not None:
-                if isinstance(vlm_input_item[media_key], list):
-                    vlm_input_item[media_key] = [
-                        resolve_media_file_path(item, prompt_file_path) for item in vlm_input_item[media_key]
-                    ]
-                elif vlm_input_item[media_key] is not None:
-                    vlm_input_item[media_key] = resolve_media_file_path(vlm_input_item[media_key], prompt_file_path)
 
     output_data_list, is_json_data, sources = get_param_from_file(args, ["video", "media", "prompt"])
     if is_json_data:
@@ -253,9 +254,9 @@ def get_vlm_prompt(args):
             for vlm_file, source in with_prompt_files(vlm_param_list, sources):
                 if isinstance(vlm_file, list):
                     for chat_iter in vlm_file:
-                        _resolve_media_path(chat_iter, source)
+                        _resolve_media_paths(chat_iter, source)
                 else:
-                    _resolve_media_path(vlm_file, source)
+                    _resolve_media_paths(vlm_file, source)
                 vlm_file_list.append(vlm_file)
     else:
         vlm_file_list.append(output_data_list)
@@ -269,10 +270,8 @@ def get_text_embed_prompt(args):
 
     result = []
     for vlm_file, source in with_prompt_files(parse_vlm_json_data(output_data_list, optional_prompt=True), sources):
-        if source and "media" in vlm_file:
-            vlm_file["media"] = resolve_media_file_path(vlm_file.get("media"), source)
-        if source and "video" in vlm_file:
-            vlm_file["video"] = resolve_media_file_path(vlm_file.get("video"), source)
+        if source:
+            _resolve_media_paths(vlm_file, source, keys=("media", "video"))
         result.append(vlm_file)
     return result
 
