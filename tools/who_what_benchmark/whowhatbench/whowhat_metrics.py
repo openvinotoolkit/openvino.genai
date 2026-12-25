@@ -131,13 +131,16 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
             fdt_norms.append(0.0)
         else:
             # autojunk is off: for answers of 200+ tokens it skips frequent tokens such as
-            # punctuation when matching, which inflates SDT and can shorten FDT.
+            # punctuation when matching, which inflates SDT.
             matcher = SequenceMatcher(None, a_indexes, b_indexes, autojunk=False)
             blocks = matcher.get_matching_blocks()
-            a, b, size = blocks[0]
+            # Not blocks[0]: the matcher looks for the longest match first, so with repeated text
+            # the common prefix can be missing from the blocks or cut short.
             fdt = 0
-            if a == 0 and b == 0:
-                fdt = blocks[0].size
+            for a_index, b_index in zip(a_indexes, b_indexes):
+                if a_index != b_index:
+                    break
+                fdt += 1
             fdt_list.append(fdt)
             fdt_norms.append(fdt / len(a_indexes))
 
