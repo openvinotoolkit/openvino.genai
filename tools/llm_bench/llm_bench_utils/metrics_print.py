@@ -287,11 +287,13 @@ def print_unicode(text, on_error="Unable print", loglevel="info", max_output=sys
 
 
 def print_stable_diffusion_infer_latency(iter_str, iter_data, stable_diffusion=None, prompt_idx=-1):
-    if (len(stable_diffusion.raw_metrics.unet_inference_durations) != 0):
+    if len(stable_diffusion.raw_metrics.unet_inference_durations) != 0:
         main_model_name = "unet"
+        step_count = len(stable_diffusion.raw_metrics.unet_inference_durations)
         first_token_latency, other_tokens_latency = stable_diffusion.get_first_and_other_unet_infer_duration()
     else:
         main_model_name = "transformer"
+        step_count = len(stable_diffusion.raw_metrics.transformer_inference_durations)
         first_token_latency, other_tokens_latency = stable_diffusion.get_first_and_other_trans_infer_duration()
     iter_data['first_token_latency'] = first_token_latency
     iter_data['other_tokens_avg_latency'] = other_tokens_latency
@@ -299,9 +301,11 @@ def print_stable_diffusion_infer_latency(iter_str, iter_data, stable_diffusion=N
     iter_data['other_tokens_infer_avg_latency'] = iter_data['other_tokens_avg_latency']
 
     prefix = f'[{iter_str}][P{prompt_idx}]'
-    log.info(f"{prefix} First step of {main_model_name} latency: {iter_data['first_token_latency']:.2f} ms, "
-             f"other steps of {main_model_name} latency: {iter_data['other_tokens_avg_latency']:.2f} ms/step, "
-             f"{main_model_name} step count: {len(stable_diffusion.raw_metrics.unet_inference_durations)}")
+    log.info(
+        f"{prefix} First step of {main_model_name} latency: {first_token_latency:.2f} ms, "
+        f"other steps of {main_model_name} latency: {other_tokens_latency:.2f} ms/step, "
+        f"{main_model_name} step count: {step_count}"
+    )
 
     log_str = f"{prefix} "
     if (len(stable_diffusion.get_text_encoder_infer_duration().keys())):
