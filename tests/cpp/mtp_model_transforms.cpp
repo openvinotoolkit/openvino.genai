@@ -3,13 +3,31 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "openvino/op/add.hpp"
+#include "openvino/op/assign.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/read_value.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/tanh.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/util/variable.hpp"
+#include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/runtime/core.hpp"
 
+#include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
 #include "speculative_decoding/mtp_model_transforms.hpp"
 
 namespace {
@@ -18,6 +36,7 @@ using ov::genai::utils::mtp::apply_mtp_rt_info;
 using ov::genai::utils::mtp::expose_last_hidden_state;
 using ov::genai::utils::mtp::extract_mtp_info_from_config;
 using ov::genai::utils::mtp::extract_tied_lm_head_weight;
+using ov::genai::utils::mtp::expose_last_hidden_state;
 using ov::genai::utils::mtp::graft_lm_head_on_mtp;
 
 constexpr size_t HIDDEN = 8;
@@ -240,6 +259,19 @@ TEST(MtpModelTransforms, Qwen38GraftLmHeadOnHyperConnectionMtp) {
     EXPECT_EQ(next_hidden_result->get_input_partial_shape(0), (ov::PartialShape{1, -1, HC_COUNT * HIDDEN}));
 }
 
+TEST(MtpModelTransforms, ExposeHiddenStateThroughGemma4LogitsSoftcap) {
+    auto model = make_main_model(std::vector<float>(VOCAB * HIDDEN, 0.1f));
+    const auto matmul = model->get_results().front()->input_value(0);
+    const auto tanh = std::make_shared<ov::op::v0::Tanh>(matmul);
+    const auto scale = std::make_shared<ov::op::v1::Multiply>(
+        tanh, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, std::vector<float>{2.f}));
+    model->get_results().front()->input(0).replace_source_output(scale);
+    model->remove_result(model->get_results().back());
+    expose_last_hidden_state(model);
+    ASSERT_EQ(model->get_results().size(), 2u);
+    EXPECT_EQ(model->get_results().back()->input_value(0), matmul.get_node()->input_value(0));
+}
+
 TEST(MtpModelTransforms, FindsOutputsByResultTensorName) {
     std::vector<float> weights_data(VOCAB * HIDDEN, 0.1f);
     auto main_model = make_main_model(weights_data, false);
@@ -276,6 +308,7 @@ TEST(MtpModelTransforms, GraftedLogitsMatchTiedWeightMatmul) {
     for (size_t i = 0; i < weights_data.size(); ++i) {
         weights_data[i] = static_cast<float>((i * 7) % 11) * 0.05f - 0.2f;
     }
+
     auto main_model = make_main_model(weights_data);
     auto mtp_model = make_mtp_model();
     graft_lm_head_on_mtp(mtp_model, main_model);
@@ -307,4 +340,99 @@ TEST(MtpModelTransforms, GraftedLogitsMatchTiedWeightMatmul) {
                 << "Mismatch at token " << t << ", vocab " << v;
         }
     }
+
+}
+
+namespace {
+
+struct KvCacheLayout {
+    size_t num_kv_heads;
+    size_t head_size;
+};
+
+// Builds a stateful decoder with one SDPA layer per layout and converts it to PagedAttention, so layer i gets
+// key_cache.i and value_cache.i.
+std::shared_ptr<ov::Model> make_paged_attention_model(const std::vector<KvCacheLayout>& layers) {
+    constexpr size_t hidden_size = 4;
+    constexpr size_t seq_len = 2;
+    auto input_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, seq_len});
+    input_ids->output(0).set_names({"input_ids"});
+    auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1});
+    beam_idx->output(0).set_names({"beam_idx"});
+    auto embedding_weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{16, hidden_size}, {0.1f});
+    auto zero = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto transpose_order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3});
+    ov::Output<ov::Node> hidden = std::make_shared<ov::op::v8::Gather>(embedding_weights, input_ids, zero);
+
+    ov::SinkVector sinks;
+    for (size_t layer = 0; layer < layers.size(); ++layer) {
+        const auto [num_kv_heads, head_size] = layers[layer];
+        const size_t width = num_kv_heads * head_size;
+        // [batch, seq_len, hidden_size] -> [batch, seq_len, num_kv_heads, head_size]
+        auto split_heads = [&]() {
+            auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{hidden_size, width}, {0.1f});
+            auto pattern = ov::op::v0::Constant::create(
+                ov::element::i64, ov::Shape{4},
+                {int64_t{0}, int64_t{0}, static_cast<int64_t>(num_kv_heads), static_cast<int64_t>(head_size)});
+            return std::make_shared<ov::op::v1::Reshape>(std::make_shared<ov::op::v0::MatMul>(hidden, weights),
+                                                         pattern, true);
+        };
+        auto cache = [&](const std::string& name) {
+            auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{
+                ov::PartialShape::dynamic(4), ov::element::f32, name + "." + std::to_string(layer)});
+            auto initial = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, num_kv_heads, head_size},
+                                                        {0.0f});
+            auto read = std::make_shared<ov::op::v6::ReadValue>(initial, variable);
+            auto past = std::make_shared<ov::op::v8::Gather>(read, beam_idx, zero);
+            auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{past, split_heads()}, 1);
+            sinks.push_back(std::make_shared<ov::op::v6::Assign>(concat, variable));
+            return std::make_shared<ov::op::v1::Transpose>(concat, transpose_order);
+        };
+        auto query = std::make_shared<ov::op::v1::Transpose>(split_heads(), transpose_order);
+        auto mask = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, seq_len, seq_len + 1}, {0.0f});
+        auto attention = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, cache("key"),
+                                                                                cache("value"), mask, false);
+        auto merged = std::make_shared<ov::op::v1::Reshape>(
+            std::make_shared<ov::op::v1::Transpose>(attention, transpose_order),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 0, -1}), true);
+        auto output_weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{width, hidden_size}, {0.1f});
+        hidden = std::make_shared<ov::op::v1::Add>(hidden, std::make_shared<ov::op::v0::MatMul>(merged, output_weights));
+    }
+
+    auto result = std::make_shared<ov::op::v0::Result>(hidden);
+    result->output(0).set_names({"logits"});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, sinks, ov::ParameterVector{input_ids, beam_idx});
+    ov::pass::SDPAToPagedAttention(/*use_per_layer_block_indices_inputs=*/false,
+                                   /*use_score_outputs=*/false,
+                                   /*allow_score_aggregation=*/true,
+                                   /*allow_cache_rotation=*/false)
+        .run_on_model(model);
+    return model;
+}
+
+// Gemma4 full attention layers use global_head_dim, so their KV cache is wider than the sliding window layers' one.
+constexpr KvCacheLayout sliding_layer{1, 8};
+constexpr KvCacheLayout full_layer{1, 16};
+
+}  // namespace
+
+TEST(Gemma4MtpPaCacheLayers, FindsLastLayerOfEachWidth) {
+    const auto model =
+        make_paged_attention_model({sliding_layer, sliding_layer, full_layer, sliding_layer, full_layer, sliding_layer});
+
+    EXPECT_EQ(ov::genai::detail::find_gemma4_pa_cache_layers(model, {16, 8}), (std::array<size_t, 2>{4, 5}));
+    EXPECT_EQ(ov::genai::detail::find_gemma4_pa_cache_layers(model, {8, 16}), (std::array<size_t, 2>{5, 4}));
+}
+
+TEST(Gemma4MtpPaCacheLayers, RejectsWidthsTheModelDoesNotHave) {
+    const auto model = make_paged_attention_model({sliding_layer, full_layer});
+
+    EXPECT_THROW(ov::genai::detail::find_gemma4_pa_cache_layers(model, {32, 8}), ov::Exception);
+    EXPECT_THROW(ov::genai::detail::find_gemma4_pa_cache_layers(model, {8, 8}), ov::Exception);
+}
+
+TEST(Gemma4MtpPaCacheLayers, RejectsLayersOfAThirdWidth) {
+    const auto model = make_paged_attention_model({sliding_layer, full_layer, KvCacheLayout{1, 4}});
+
+    EXPECT_THROW(ov::genai::detail::find_gemma4_pa_cache_layers(model, {16, 8}), ov::Exception);
 }

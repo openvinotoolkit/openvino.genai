@@ -66,6 +66,14 @@ void assert_supported_add_request_lora_modes(const std::optional<AdapterConfig>&
     assert_supported_add_request_lora_mode(sampling_params.adapters);
 }
 
+// sampler_num_threads configures the Sampler of the language model; the plugins compiling the embedder models reject it.
+ov::AnyMap get_embedder_properties(const ov::AnyMap& properties,
+                                   const std::optional<AdapterConfig>& adapters = std::nullopt) {
+    ov::AnyMap result = forward_adapters_to_submodels(properties, adapters);
+    result.erase("sampler_num_threads");
+    return result;
+}
+
 } // namespace
 
 ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::path& models_path,
@@ -106,7 +114,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model));
+                                                    get_embedder_properties(properties_without_draft_model));
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -121,7 +129,11 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
     } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
         OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        if (utils::has_input(draft_model_descr.model, "full_attention_key")) {
+            m_impl = std::make_shared<Gemma4MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        } else {
+            m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        }
     } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
         ov::genai::ModelDesc main_model_descr;
         if (embedder) {
@@ -174,7 +186,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov:
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model));
+                                                    get_embedder_properties(properties_without_draft_model));
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -189,7 +201,11 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov:
     } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
         OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        if (utils::has_input(draft_model_descr.model, "full_attention_key")) {
+            m_impl = std::make_shared<Gemma4MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        } else {
+            m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        }
     } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
         ov::genai::ModelDesc main_model_descr;
         if (embedder) {
@@ -245,7 +261,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model_without_gguf));
+                                                    get_embedder_properties(properties_without_draft_model_without_gguf));
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -257,7 +273,11 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
         OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        if (utils::has_input(draft_model_descr.model, "full_attention_key")) {
+            m_impl = std::make_shared<Gemma4MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        } else {
+            m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        }
     } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
         ov::genai::ModelDesc main_model_descr;
         if (embedder) {
@@ -307,7 +327,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     std::shared_ptr<InputsEmbedder> embedder;
     if (!model_config_dir_path.empty() && std::filesystem::exists(model_config_dir_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(model_config_dir_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                    get_embedder_properties(properties_without_draft_model, generation_config.adapters));
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -318,7 +338,11 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
         OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
         auto main_model_descr = ov::genai::ModelDesc(language_model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        if (utils::has_input(draft_model_descr.model, "full_attention_key")) {
+            m_impl = std::make_shared<Gemma4MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        } else {
+            m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        }
     } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
         auto main_model_descr = ov::genai::ModelDesc(language_model, tokenizer, device, properties_without_draft_model_without_gguf, scheduler_config, generation_config);
         if (dflash_rt_info.dflash_mode) {
@@ -366,7 +390,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
             embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                        get_embedder_properties(properties_without_draft_model, generation_config.adapters));
         }
     }
 
@@ -379,7 +403,11 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
         OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        if (utils::has_input(draft_model_descr.model, "full_attention_key")) {
+            m_impl = std::make_shared<Gemma4MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        } else {
+            m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        }
     } else if (draft_model_descr.model != nullptr && (dflash_rt_info.dflash_mode || eagle_rt_info.eagle3_mode)) {
         ov::genai::ModelDesc main_model_descr;
         if (embedder) {
@@ -434,14 +462,14 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         auto path = *embedder_config_dir_path;
         embedder =
             std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
-                                            forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                            get_embedder_properties(properties_without_draft_model, generation_config.adapters));
     }
     else if (rt_info.find("__weights_path") != rt_info.end()) {
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
             embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                        get_embedder_properties(properties_without_draft_model, generation_config.adapters));
         }
     }
 
@@ -462,7 +490,11 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
         OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        if (utils::has_input(draft_model_descr.model, "full_attention_key")) {
+            m_impl = std::make_shared<Gemma4MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        } else {
+            m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        }
     } else if (draft_model_descr.model != nullptr) {
         OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
@@ -503,14 +535,14 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     if (embedder_config_dir_path.has_value()) {
         auto path = *embedder_config_dir_path;
         embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                    get_embedder_properties(properties_without_draft_model, generation_config.adapters));
     }
     else if (rt_info.find("__weights_path") != rt_info.end()) {
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
             embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                        get_embedder_properties(properties_without_draft_model, generation_config.adapters));
         }
     }
 
@@ -531,7 +563,11 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     } else if (draft_model_descr.model != nullptr && mtp_rt_info.mtp_mode) {
         OPENVINO_ASSERT(embedder != nullptr, "MTP speculative decoding requires a decomposed model with a text embeddings model");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);
-        m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        if (utils::has_input(draft_model_descr.model, "full_attention_key")) {
+            m_impl = std::make_shared<Gemma4MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        } else {
+            m_impl = std::make_shared<MtpDecodingImpl>(main_model_descr, draft_model_descr, embedder);
+        }
     } else if (draft_model_descr.model != nullptr) {
         OPENVINO_ASSERT(embedder == nullptr, "Speculative decoding is not supported for models with embeddings");
         auto main_model_descr = ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, scheduler_config, generation_config);

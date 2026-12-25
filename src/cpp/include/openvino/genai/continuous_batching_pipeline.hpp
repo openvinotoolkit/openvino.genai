@@ -146,6 +146,7 @@ protected:
     class Eagle3DecodingImpl;
     class DFlashDecodingImpl;
     class MtpDecodingImpl;
+    class Gemma4MtpDecodingImpl;
     class PromptLookupImpl;
 
     friend class ContinuousBatchingForSpeculativeDecodingImpl;
@@ -158,6 +159,7 @@ protected:
     friend class Eagle3DecodingImpl;
     friend class DFlashDecodingImpl;
     friend class MtpDecodingImpl;
+    friend class Gemma4MtpDecodingImpl;
     friend class PromptLookupImpl;
     friend class VLMPipeline;
     friend class ContinuousBatchingAdapter;
