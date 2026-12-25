@@ -217,6 +217,13 @@ def get_argparser():
         "-bs", "--batch_size", type=greater_than_zero, default=1, required=False, help="Batch size value"
     )
     parser.add_argument(
+        "--num_videos_per_prompt",
+        type=greater_than_zero,
+        default=1,
+        required=False,
+        help="Number of videos generated per prompt for video generation; multiplies the number of outputs.",
+    )
+    parser.add_argument(
         "--num_beams",
         type=int,
         default=1,

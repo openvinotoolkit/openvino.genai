@@ -85,6 +85,7 @@ class TextToVideoOptimum(CommonPipeline):
         self.frame_rate = args.get("frame_rate") or DEFAULT_FRAME_RATE
         self.height = args.get("height") or DEFAULT_HEIGHT
         self.width = args.get("width") or DEFAULT_WIDTH
+        self.num_videos_per_prompt = args.get("num_videos_per_prompt") or 1
 
         self.time_collection_hook = time_collection_hook
 
@@ -164,10 +165,14 @@ class TextToVideoOptimum(CommonPipeline):
         bench_hook: object | None,
     ):
         result_md5_list = []
-        for bs_idx in range(self.batch_size):
+        for bs_idx in range(self.batch_size * self.num_videos_per_prompt):
             llm_bench_utils.output_file.output_gen_video(
                 generation_result[bs_idx],
-                {"batch_size": self.batch_size, "model_name": self.model_name, "output_dir": self.output_dir},
+                {
+                    "batch_size": self.batch_size * self.num_videos_per_prompt,
+                    "model_name": self.model_name,
+                    "output_dir": self.output_dir,
+                },
                 prompt_index,
                 iter_num,
                 bs_idx,
@@ -213,6 +218,7 @@ class TextToVideoOptimum(CommonPipeline):
             self.frame_rate,
             image_as_ov_tensor=self.genai,
         )
+        input_args["num_videos_per_prompt"] = self.num_videos_per_prompt
         input_token_size = self.get_input_tokens_num(input_param["prompt"])
         if input_param.get("negative_prompt"):
             input_token_size += self.get_input_tokens_num(input_param["negative_prompt"])
@@ -224,7 +230,7 @@ class TextToVideoOptimum(CommonPipeline):
 
         self.mem_consumption_meter.start(iter_num)
         generation_result, generation_time = self.generate(
-            input_param["prompt"], generator=self.rng.manual_seed(self.seed), **input_args
+            [input_param["prompt"]] * self.batch_size, generator=self.rng.manual_seed(self.seed), **input_args
         )
         memory_metrics = self.mem_consumption_meter.iter_stop_and_collect_data(iter_num, dict_format=False)
 
@@ -266,6 +272,7 @@ class TextToVideoGenAI(CommonPipeline):
         self.frame_rate = args.get("frame_rate") or DEFAULT_FRAME_RATE
         self.height = args.get("height") or DEFAULT_HEIGHT
         self.width = args.get("width") or DEFAULT_WIDTH
+        self.num_videos_per_prompt = args.get("num_videos_per_prompt") or 1
 
     def generate(self, input_data: Any, **kwargs):
         return self.model.generate(prompt=input_data, **kwargs)
@@ -328,11 +335,15 @@ class TextToVideoGenAI(CommonPipeline):
     ):
         result_md5_list = []
         video_data = generation_result.video.data
-        for bs_idx in range(self.batch_size):
+        for bs_idx in range(self.num_videos_per_prompt):
             frames = [Image.fromarray(frame) for frame in video_data[bs_idx]]
             llm_bench_utils.output_file.output_gen_video(
                 frames,
-                {"batch_size": self.batch_size, "model_name": self.model_name, "output_dir": self.output_dir},
+                {
+                    "batch_size": self.num_videos_per_prompt,
+                    "model_name": self.model_name,
+                    "output_dir": self.output_dir,
+                },
                 prompt_index,
                 iter_num,
                 bs_idx,
@@ -380,6 +391,7 @@ class TextToVideoGenAI(CommonPipeline):
             self.frame_rate,
             image_as_ov_tensor=self.genai,
         )
+        input_args["num_videos_per_prompt"] = self.num_videos_per_prompt
         input_token_size = self.get_input_tokens_num(input_param["prompt"])
         if input_param.get("negative_prompt"):
             input_token_size += self.get_input_tokens_num(input_param["negative_prompt"])
