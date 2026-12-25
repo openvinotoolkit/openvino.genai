@@ -6,7 +6,7 @@
 import openvino as ov
 import pytest
 
-from genai_cli.utils import TASK_SUBMODELS, download, export, generates_text, num_compressed_weight_nodes
+from genai_cli.utils import download, export, generates_text, num_compressed_weight_nodes, submodels
 
 # Submodel that gets the compression requested with --weight-format.
 TASK_COMPRESSED_SUBMODEL = {
@@ -17,6 +17,11 @@ INT8_SYM_SUBMODELS_WEIGHT_NODES = {
     "molmo2": {
         "openvino_text_embeddings_model.xml": {"int8": 1},
         "openvino_vision_embeddings_model.xml": {"int8": 26},
+    },
+    "qwen2_vl": {
+        "openvino_text_embeddings_model.xml": {"int8": 1},
+        "openvino_vision_embeddings_model.xml": {"int8": 1},
+        "openvino_vision_embeddings_merger_model.xml": {"int8": 10},
     },
 }
 
@@ -81,6 +86,43 @@ WEIGHT_COMPRESSION_CONFIGURATIONS = [
         {"mode": "mxfp4"},
     ),
     (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int8"],
+        {"int8": 30},
+        {"mode": "int8_asym"},
+    ),
+    # Most layers of the tiny model have fewer input channels than the default group size 128: the "ignore" fallback
+    # leaves them uncompressed.
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int4"],
+        {"int8": 2, "int4": 4},
+        {"mode": "int4_asym", "ratio": "1.0", "group_size": "128"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int4", "--group-size", "16", "--all-layers"],
+        {"int4": 30},
+        {"mode": "int4_asym", "group_size": "16", "all_layers": "True"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "int4", "--sym", "--group-size", "48", "--group-size-fallback", "adjust"],
+        {"int8": 2, "int4": 14},
+        {"mode": "int4_sym", "group_size": "48"},
+    ),
+    (
+        "qwen2_vl",
+        "image-text-to-text",
+        ["--weight-format", "nf4", "--group-size", "16"],
+        {"int8": 2, "nf4": 14},
+        {"mode": "nf4", "group_size": "16"},
+    ),
+    (
         "molmo2",
         "image-text-to-text",
         ["--weight-format", "nf4"],
@@ -106,7 +148,7 @@ def test_weight_compression(tmp_path, model_type, task, options, expected_num_we
     export(download(model_type), tmp_path, model_type, ["--task", task, *options])
     num_weight_nodes = {
         submodel: num_compressed_weight_nodes(ov.Core().read_model(tmp_path / submodel))
-        for submodel in TASK_SUBMODELS[task]
+        for submodel in submodels(model_type, task)
     }
     compressed_submodel = TASK_COMPRESSED_SUBMODEL[task]
     assert num_weight_nodes == {
