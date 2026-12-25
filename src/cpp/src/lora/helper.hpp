@@ -5,11 +5,15 @@
 
 #include <optional>
 
+#include "openvino/genai/generation_config.hpp"
 #include "openvino/genai/lora_adapter.hpp"
 #include "utils.hpp"
 
 namespace ov {
 namespace genai {
+
+// Uses GenerationConfig adapters as a fallback without overriding an explicit adapters property.
+ov::AnyMap get_embedder_properties(const ov::AnyMap& properties, const GenerationConfig& generation_config);
 
 // Search for `adapters` property in `properties` map. If it is found and `adapter_config` is not nullptr,
 // set `adapter_config` with found value, and return a copy of `properties` with the `adapters` property removed.
@@ -20,10 +24,8 @@ utils::SharedOptional<const AnyMap> extract_adapters_from_properties (const AnyM
 // If `adapters` property is not found, do nothing and return false.
 bool update_adapters_from_properties (const AnyMap& properties, std::optional<AdapterConfig>& adapter_config);
 
-// Move the `adapters` property to utils::FORWARDED_ADAPTERS_PROPERTY so that sub-model constructors
-// can read the adapters while get_model_properties() keeps them away from the plugins.
-AnyMap forward_adapters_to_submodels (const AnyMap& properties,
-                                     const std::optional<AdapterConfig>& default_adapters = std::nullopt);
+// Throws if `adapters` is nested in MODEL_PROPERTIES or DEVICE_PROPERTIES instead of set for the whole pipeline.
+void validate_no_nested_adapters(const AnyMap& properties);
 
 using AdapterConfigAction = std::function<std::optional<AdapterConfig>(const AdapterConfig&)>;
 using AdapterAction = std::function<Adapter(const Adapter&)>;
@@ -42,6 +44,11 @@ std::optional<AdapterConfig> derived_adapters(const AdapterConfig& adapters, con
 // Sets the GenAI-internal part of AdapterConfig: the prefix of the tensors that are nested under tensor_name_prefix
 // but are applied by another AdapterController of the same pipeline.
 void set_foreign_tensor_name_prefix(AdapterConfig& config, const std::optional<std::string>& prefix);
+
+// Returns the first LoRA or replacement-constant tensor name that matches the configured prefix and belongs to one of
+// `modules`: equals the module path or is nested under it.
+std::optional<std::string> find_lora_tensor_in_modules(const AdapterConfig& adapters,
+                                                       const std::vector<std::string>& modules);
 
 }
 }

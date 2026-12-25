@@ -7,6 +7,14 @@ namespace ov {
 namespace genai {
 
 
+ov::AnyMap get_embedder_properties(const ov::AnyMap& properties, const GenerationConfig& generation_config) {
+    ov::AnyMap embedder_properties = properties;
+    if (generation_config.adapters) {
+        embedder_properties.emplace(AdaptersProperty::name(), *generation_config.adapters);
+    }
+    return embedder_properties;
+}
+
 utils::SharedOptional<const AnyMap> extract_adapters_from_properties (const AnyMap& properties, std::optional<AdapterConfig>* adapter_config) {
     auto adapters_iter = properties.find(AdaptersProperty::name());
     utils::SharedOptional<const AnyMap> filtered_properties(&properties);
@@ -28,16 +36,23 @@ bool update_adapters_from_properties (const AnyMap& properties, std::optional<Ad
     return false;
 }
 
-AnyMap forward_adapters_to_submodels (const AnyMap& properties,
-                                     const std::optional<AdapterConfig>& default_adapters) {
-    auto adapters = default_adapters;
-    AnyMap result = *extract_adapters_from_properties(properties, &adapters);
-    if (adapters) {
-        result[utils::FORWARDED_ADAPTERS_PROPERTY] = *adapters;
+void validate_no_nested_adapters(const AnyMap& properties) {
+    for (const std::string& property_name : {utils::PER_MODEL_PROPERTIES, std::string{ov::device::properties.name()}}) {
+        const auto nested_properties = properties.find(property_name);
+        if (nested_properties == properties.end()) {
+            continue;
+        }
+        for (const auto& [target, target_properties] : nested_properties->second.as<AnyMap>()) {
+            const auto& config = target_properties.as<AnyMap>();
+            OPENVINO_ASSERT(config.count(AdaptersProperty::name()) == 0,
+                            "LoRA adapters can't be set for a single ",
+                            property_name == utils::PER_MODEL_PROPERTIES ? "model role" : "device",
+                            " ('", target, "') in ", property_name, ". Pass them as the top-level '",
+                            AdaptersProperty::name(), "' property.");
+            validate_no_nested_adapters(config);
+        }
     }
-    return result;
 }
-
 
 void update_adapters_in_properties(utils::SharedOptional<const AnyMap>& properties, const AdapterConfigAction& action) {
     std::optional<AdapterConfig> adapter_config;
