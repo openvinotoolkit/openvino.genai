@@ -1203,12 +1203,16 @@ jobs:
       - name: Install PyYAML (legacy YAML AST oracle)
         run: python3 -m pip install --disable-pip-version-check pyyaml
 
+      # The Python OV_EXT tests (GenericPipeline, genai-cli export) need numpy next to the built bindings.
+      - name: Install numpy (Python extension tests)
+        run: python3 -m pip install --disable-pip-version-check numpy
+
       # No GENAI_EXT_OV_SOURCE_DIR: host tests and mocks must build against the OpenVINO package alone.
       - name: CMake Build (ENABLE_GENAI_EXTENSION=ON, GENAI_EXT_WITH_LEGACY_YAML=${{ matrix.legacy-yaml }})
         run: |
           source ${{ env.INSTALL_DIR }}/setupvars.sh
           cmake -DOpenVINODeveloperPackage_DIR=${{ env.INSTALL_DIR }}/developer_package/cmake \
-                -DENABLE_PYTHON=OFF \
+                -DENABLE_PYTHON=ON \
                 -DENABLE_TESTS=ON \
                 -DENABLE_GENAI_EXTENSION=ON \
                 -DGENAI_EXT_WITH_DEMO_FAMILY=ON \
@@ -1224,7 +1228,7 @@ jobs:
         working-directory: ${{ env.BUILD_DIR }}
         run: |
           source ${{ env.INSTALL_DIR }}/setupvars.sh
-          ctest -L OV_EXT --output-on-failure -C Release
+          ctest -L OV_EXT --no-tests=error --output-on-failure -C Release
 
   # Installs WWB alone, the way a user does, so that its requirements resolve without the pins from tests/python_tests/requirements.txt (CVS-199281).
   genai_wwb_standalone_install:

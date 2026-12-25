@@ -1132,13 +1132,11 @@ jobs:
         working-directory: ${{ env.SRC_DIR }}/src/js
         run: npm test
 
-  # Windows compile-only gate of the GenAI extension SDK and its host tests (GA-17): the host tests are registered
-  # whenever ENABLE_TESTS=ON, so this also covers the ENABLE_GENAI_EXTENSION=OFF default configuration.
-  # continue-on-error until the job has been verified on a real Windows runner: it is a compile gate for a
-  # platform-specific code path, so a red result must be investigated, not silently trusted.
+  # Windows gate of the GenAI extension: builds the host tests, the mock extensions and the extension library, then runs
+  # the OV_EXT tests (GA-17). The host tests are registered whenever ENABLE_TESTS=ON, so this also covers the
+  # ENABLE_GENAI_EXTENSION=OFF default configuration.
   genai_extension_compile:
-    name: Extension SDK compile (${{ matrix.build-type }})
-    continue-on-error: true
+    name: Extension tests (${{ matrix.build-type }})
     strategy:
       fail-fast: false
       matrix:
@@ -1196,27 +1194,23 @@ jobs:
             -B ${{ env.BUILD_DIR }}
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-      - name: CMake Build host tests and mock extensions
+      # A full build: the target list of the previous compile gate missed ov_genai_host_library_stem_tests and some mocks.
+      - name: CMake Build
         shell: pwsh
         run: |
           & "${{ env.OV_INSTALL_DIR }}/setupvars.ps1"
-          $targets = @(
-            'ov_genai_host_ext_tests',
-            'ov_genai_host_ext_conflict_tests',
-            'mock_ok', 'mock_ok2', 'mock_bad_spi', 'mock_bad_abi', 'mock_dup_task', 'mock_no_entry',
-            'mock_dual', 'mock_ov_fail', 'mock_ov_only', 'mock_exporter', 'mock_exporter_dup', 'mock_rt_ext',
-            'mock_dep_ok', 'mock_dep_missing', 'mock_exporter_only',
-            'mock_no_capability', 'mock_ov_query_only')
-          # mock_undefined_symbol is Unix only (Windows cannot keep an import unresolved: the mock would not link).
-          cmake --build ${{ env.BUILD_DIR }} --config ${{ matrix.build-type }} --parallel $ENV:NUMBER_OF_PROCESSORS --target $($targets -join ' ') --verbose
+          cmake --build ${{ env.BUILD_DIR }} --config ${{ matrix.build-type }} --parallel $ENV:NUMBER_OF_PROCESSORS
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-      - name: Register OV_EXT tests (list only)
+      # --no-tests=error: a build that registered no test must not pass as a green run.
+      - name: Run OV_EXT tests
         shell: pwsh
         working-directory: ${{ env.BUILD_DIR }}
         run: |
           & "${{ env.OV_INSTALL_DIR }}/setupvars.ps1"
-          ctest -L OV_EXT -N -C ${{ matrix.build-type }}
+          # BUILD_RPATH has no effect on Windows: the fixtures and the GenAI DLL are found through PATH.
+          $env:PATH = "${{ env.BUILD_DIR }}\genai_ext_fixtures;${{ env.BUILD_DIR }}\openvino_genai;$env:PATH"
+          ctest -L OV_EXT --no-tests=error --output-on-failure -C ${{ matrix.build-type }}
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
   # Installs WWB alone, the way a user does, so that its requirements resolve without the pins from tests/python_tests/requirements.txt (CVS-199281).
@@ -1248,7 +1242,7 @@ jobs:
 
   Overall_Status:
     name: ci/gha_overall_status_windows
-    needs: [smart_ci, openvino_download, prepare_test_matrices, genai_build_cpack, genai_build_wheels, genai_build_genai_wheel, genai_build_samples, genai_tests_wheel, genai_misaki_parity, genai_tools_tests, genai_samples_tests, genai_build_nodejs, genai_nodejs_tests, genai_wwb_standalone_install]
+    needs: [smart_ci, openvino_download, prepare_test_matrices, genai_build_cpack, genai_build_wheels, genai_build_genai_wheel, genai_build_samples, genai_tests_wheel, genai_misaki_parity, genai_tools_tests, genai_samples_tests, genai_build_nodejs, genai_nodejs_tests, genai_extension_compile, genai_wwb_standalone_install]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
