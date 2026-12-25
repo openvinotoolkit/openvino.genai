@@ -19,24 +19,38 @@ int main(int32_t argc, char* argv[]) try {
 
     std::filesystem::path models_dir = argv[1];
     std::string prompt = argv[2];
-    int64_t num_frames = (argc == 4) ? std::stoll(argv[3]) : 161;
 
     const std::string device = "CPU";  // GPU can be used as well
     float frame_rate = 25.0f;
 
     ov::genai::Text2VideoPipeline pipe(models_dir, device);
-    auto output = pipe.generate(
-        prompt,
+    ov::AnyMap recipe = {
         ov::genai::negative_prompt("worst quality, inconsistent motion, blurry, jittery, distorted"),
+        ov::genai::num_frames((argc == 4) ? std::stoll(argv[3]) : 161),
+        ov::genai::num_inference_steps(25),
+        ov::genai::frame_rate(frame_rate),
+        ov::genai::guidance_scale(3),
+    };
+    const ov::genai::VideoGenerationConfig default_config = pipe.get_generation_config();
+    if (default_config.num_frames == 0) {
+        // LTX-2.5, whose duration head picks the frame count from the prompt: keep its own recipe, e.g. the distilled
+        // transformer's 8 fixed steps with guidance off, which the settings above would replace
+        frame_rate = default_config.frame_rate.value_or(frame_rate);
+        recipe.clear();
+        if (argc == 4) {
+            recipe.insert(ov::genai::num_frames(std::stoll(argv[3])));
+        }
+    }
+    recipe.insert({
         ov::genai::height(480),
         ov::genai::width(704),
-        ov::genai::num_frames(num_frames),
-        ov::genai::num_inference_steps(25),
         ov::genai::num_videos_per_prompt(1),
         ov::genai::callback(progress_bar),
-        ov::genai::frame_rate(frame_rate),
-        ov::genai::guidance_scale(3)
-    );
+        // LTX-2.5 can rewrite a short prompt into the detailed description it was trained on, with the prompt
+        // enhancer it ships (off by default). To opt in:
+        // ov::genai::enable_prompt_enhancement(true),
+    });
+    auto output = pipe.generate(prompt, recipe);
 
     save_video("genai_video.avi", output.video, frame_rate);
     // TODO: Combine audio and video into one file inside GenAI for LTX-2, so users don't need ffmpeg.
