@@ -288,12 +288,54 @@ EncodedVideo VisionEncoderMuseGlimmer::encode_frames(const std::vector<ov::Tenso
     return encoded_video;
 }
 
+namespace {
+
+// Rewrites the Muse Glimmer chat template constructs that minja does not support:
+// - "x is sameas false" tests;
+// - "| replace(a, b)" filters;
+// - "| unique(case_sensitive=true) | sort(case_sensitive=true)" on the tool recipient names (tools only).
+std::string patch_muse_glimmer_chat_template(const std::string& chat_template) {
+    // minja "unique" is case-sensitive, and string "<" compares bytes, which is the code point order for UTF-8.
+    const std::string sorted_names_loop =
+        "{%- for name in rt.names | unique(case_sensitive=true) | sort(case_sensitive=true) -%}";
+    const std::string replacement = "{%- set sorted_names = namespace(items=[]) -%}"
+                                    "{%- for name in rt.names | unique -%}"
+                                    "{%-     set insertion = namespace(items=[], done=false) -%}"
+                                    "{%-     for item in sorted_names.items -%}"
+                                    "{%-         if not insertion.done and name < item -%}"
+                                    "{%-             set insertion.items = insertion.items + [name] -%}"
+                                    "{%-             set insertion.done = true -%}"
+                                    "{%-         endif -%}"
+                                    "{%-         set insertion.items = insertion.items + [item] -%}"
+                                    "{%-     endfor -%}"
+                                    "{%-     if not insertion.done -%}"
+                                    "{%-         set insertion.items = insertion.items + [name] -%}"
+                                    "{%-     endif -%}"
+                                    "{%-     set sorted_names.items = insertion.items -%}"
+                                    "{%- endfor -%}"
+                                    "{%- for name in sorted_names.items -%}";
+    std::string patched = chat_template;
+    for (size_t pos = patched.find(sorted_names_loop); pos != std::string::npos;
+         pos = patched.find(sorted_names_loop, pos + replacement.size())) {
+        patched.replace(pos, sorted_names_loop.size(), replacement);
+    }
+    return utils::patch_chat_template_replace_filters(utils::patch_chat_template_sameas_tests(patched));
+}
+
+}  // namespace
+
 InputsEmbedderMuseGlimmer::InputsEmbedderMuseGlimmer(const VLMConfig& vlm_config,
                                                      const VLMModelSource& source,
                                                      const Tokenizer& tokenizer,
                                                      const std::string& device,
                                                      const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+    patch_chat_template();
+}
+
+void InputsEmbedderMuseGlimmer::patch_chat_template() {
+    set_chat_template_patcher(m_tokenizer, patch_muse_glimmer_chat_template);
+}
 
 std::vector<EncodedImage> InputsEmbedderMuseGlimmer::encode_images(const std::vector<ov::Tensor>& images) {
     std::vector<EncodedImage> embeds;
