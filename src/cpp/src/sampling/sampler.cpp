@@ -137,7 +137,9 @@ MatchStopStringResult match_stop_string(Tokenizer& tokenizer,
                       bool is_include_to_output,
                       size_t draft_generated_tokens = 0) {
     MatchStopStringResult result;
-    if (generated_tokens.size() >= stop_strings.first) {
+    // A stop string can be completed before the sequence is as long as the longest encoded stop string, for example
+    // by the first generated token, so a shorter sequence is checked as a whole instead of being skipped.
+    if (!generated_tokens.empty()) {
         // draft_generated_tokens is to handle case with >= 1 generated tokens per step. It counts the validated
         // candidates, so after a rejection it can exceed the number of generated tokens.
         const size_t window = draft_generated_tokens + stop_strings.first;
@@ -988,22 +990,13 @@ std::vector<int64_t> Sampler::_try_finish_generation(SequenceGroup::Ptr& sequenc
     std::vector<int64_t> dropped_seq_ids;
     for (auto& running_sequence : sequence_group->get_running_sequences()) {
         const auto generated_len = running_sequence->get_generated_len();
-        if (sequence_group->get_max_new_tokens() <= generated_len || 
-            is_stop_token_id_hit(running_sequence->get_generated_ids().back(), sampling_params.stop_token_ids) && !sampling_params.ignore_eos) {
-            // stop sequence by max_new_tokens or stop token (eos included)
-            running_sequence->set_status(SequenceStatus::FINISHED);
+        const bool is_stop_token_hit =
+            is_stop_token_id_hit(running_sequence->get_generated_ids().back(), sampling_params.stop_token_ids) &&
+            !sampling_params.ignore_eos;
 
-            if (is_stop_token_id_hit(running_sequence->get_generated_ids().back(), sampling_params.stop_token_ids) && !sampling_params.ignore_eos) {
-                running_sequence->set_finish_reason(GenerationFinishReason::STOP);
-            } else if (sequence_group->get_max_new_tokens() == generated_len) {
-                running_sequence->set_finish_reason(GenerationFinishReason::LENGTH);
-            }
-
-            dropped_seq_ids.push_back(running_sequence->get_id());
-            continue;
-        }
-
-        if (!sampling_params.stop_strings.empty()) {
+        // Stop strings are checked before max_new_tokens, so a stop string completed by the last allowed token is
+        // still removed from the output.
+        if (!is_stop_token_hit && !sampling_params.stop_strings.empty()) {
             auto match_result = match_stop_string(m_tokenizer, running_sequence->get_generated_ids(), stop_strings,
                                                   sampling_params.include_stop_str_in_output, sequence_group->get_num_tokens_to_validate());
             if (match_result.is_matched) {
@@ -1012,7 +1005,21 @@ std::vector<int64_t> Sampler::_try_finish_generation(SequenceGroup::Ptr& sequenc
                 running_sequence->set_status(SequenceStatus::FINISHED);
                 running_sequence->set_finish_reason(GenerationFinishReason::STOP);
                 dropped_seq_ids.push_back(running_sequence->get_id());
+                continue;
             }
+        }
+
+        if (sequence_group->get_max_new_tokens() <= generated_len || is_stop_token_hit) {
+            // stop sequence by max_new_tokens or stop token (eos included)
+            running_sequence->set_status(SequenceStatus::FINISHED);
+
+            if (is_stop_token_hit) {
+                running_sequence->set_finish_reason(GenerationFinishReason::STOP);
+            } else if (sequence_group->get_max_new_tokens() == generated_len) {
+                running_sequence->set_finish_reason(GenerationFinishReason::LENGTH);
+            }
+
+            dropped_seq_ids.push_back(running_sequence->get_id());
         }
     }
     return dropped_seq_ids;
