@@ -23,7 +23,10 @@ TEST(HostAbiTag, IsTheExpectedList) {
 #else
     const std::string compiler = "unknown";
 #endif
-#if defined(_LIBCPP_VERSION)
+#if defined(_MSC_VER)
+    // abi.hpp: crt=<kind>[-debug];idl=<level>, the same composition as OV_GENAI_SDK_TAG_RUNTIME.
+    const std::string runtime = OV_GENAI_SDK_TAG_RUNTIME;
+#elif defined(_LIBCPP_VERSION)
     const std::string runtime = "libc++-abi" OV_GENAI_SDK_STR(_LIBCPP_ABI_VERSION);
 #elif defined(_GLIBCXX_DEBUG)
     const std::string runtime = "libstdc++;cxx11abi=" OV_GENAI_SDK_STR(_GLIBCXX_USE_CXX11_ABI) ";debug";

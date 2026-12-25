@@ -77,8 +77,8 @@ extern "C" MOCK_IMPORTED_SYMBOL int mock_unrelated_symbol();
 // Windows: this DLL must EXPORT create_extensions, and GetProcAddress() searches one module only -- never its
 // dependencies -- so linking the import library of the dependency is not enough. The linker export directive defines no
 // body: it forwards the export to the copy inside the dependency (which the import library loads), and the forwarder
-// then has an export in its own export directory.
-extern "C" __declspec(dllimport) void create_extensions(std::vector<ov::Extension::Ptr>& ext);
+// then has an export in its own export directory. The declaration is openvino/core/extension.hpp's (dllimport in a
+// consumer), so it is not repeated here: a redeclaration would be a C4273 inconsistency.
 #            if !defined(MOCK_DEP_MODULE)
 #                error "MOCK_FORWARD_OV_ENTRY on Windows needs MOCK_DEP_MODULE: the module that defines create_extensions"
 #            endif

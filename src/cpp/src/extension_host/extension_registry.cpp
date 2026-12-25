@@ -581,9 +581,9 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
     const std::filesystem::path path = [&] {
         const std::filesystem::path resolved = module_path(library);
 #    if defined(__APPLE__)
-        // A library loaded by a bare file name that exports no entry point has no code symbol to attribute to it, so the
-        // walk of the loaded images (by file name) is what identifies it; an empty answer keeps the bare name, which the
-        // loader itself resolves, instead of anchoring it to the current directory.
+        // A library loaded by a bare file name that exports no entry point has no code symbol to attribute to it; an
+        // empty answer keeps the bare name, which the loader itself resolves, instead of anchoring it to the current
+        // directory.
         if (resolved.empty() && is_bare_name(requested)) {
             return requested;
         }

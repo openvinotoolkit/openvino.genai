@@ -153,9 +153,9 @@ add_mock_extension(mock_dep_ok DEFINITIONS MOCK_TASK="ext_dep_ok" MOCK_DEP_SONAM
 # definition it forwards lives in libmock_rt_ext, which it links. Without the OpenVINO developer API the dependency has no
 # entry point to forward and the case cannot be expressed.
 if(MOCK_OV_DEV_API_TARGET)
-    add_mock_extension(mock_ov_forwarder DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_FORWARD_OV_ENTRY
+    add_mock_extension(mock_ov_forwarder DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_FORWARD_OV_ENTRY MOCK_DEP_LINKED
                        MOCK_DEP_SONAME="$<TARGET_FILE_NAME:mock_rt_ext>"
-                       MOCK_DEP_MODULE="$<TARGET_FILE_NAME:mock_rt_ext>" LINK mock_rt_ext)
+                       MOCK_DEP_MODULE="$<TARGET_FILE_BASE_NAME:mock_rt_ext>" LINK mock_rt_ext)
 endif()
 # Declares a library that is not loaded.
 add_mock_extension(mock_dep_missing DEFINITIONS MOCK_TASK="ext_dep_missing" MOCK_DEP_SONAME="libmock_not_loaded.so")
