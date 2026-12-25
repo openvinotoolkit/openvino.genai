@@ -160,6 +160,7 @@ class VisualTextEvaluator(TextEvaluator):
 
             # generate() rejects unknown kwargs that the model doesn't use (such as video_metadata).
             # Removing this from inputs, as remote-code Qwen4VLProcessor returns `video_metadata` by default.
+            # HF discussion: https://huggingface.co/Qwen/Qwen4-35B-A3B/discussions/205
             inputs.pop("video_metadata", None)
 
             # videochat_flash_qwen expects "inputs" instead of "input_ids" and requires "modalities" field to be set
