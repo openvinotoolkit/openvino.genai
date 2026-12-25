@@ -11,7 +11,8 @@ optimum-intel exports. OpenVINO transformations are in `openvino/src/common/tran
 - Example sizes of every dynamic dim must be at least 2, derived dims included. A size-1 example is specialised.
 - Avoid slices whose size depends on a symbol, such as `x[:-1]`: they add guards. Use `cat([mem, x])[:T]`, or add the
   `Slice` to the converted `ov.Model`.
-- `Dim.DYNAMIC` for every dim the pipeline varies: batch, sequence, past length, number of crops or frames.
+- Keep every dimension the consumer varies dynamic: batch, sequence, past length, crops or frames. Use `Dim.DYNAMIC`
+  or a named `Dim` with the constraints tracing requires. Check the saved IR shapes for unintended restrictions.
 - Head counts, head dims and state sizes are literals, never `-1`. A dynamic head dim breaks RoPE and SDPA fusion and
   SDPAToPagedAttention, and it breaks GenAI cache detection (below).
 
@@ -32,6 +33,12 @@ names, not a similar one.
   `bmm(x, weight.transpose(1, 2))`, dense routing via `scatter`, `* routing`, `.sum(0)`. Only this form fused to
   GatherMatmul on CPU. `unsqueeze(0).expand(E, -1, -1)` and `[experts, in, out]` weights gave the same numbers without
   fusing. Check that `ConvertTiledMoeBlockToGatherMatmuls` and `RoPEFusion` fired by looking at the compiled model.
+
+## Streaming encoder caches
+
+- When the runtime expects per-recording state, call `apply_make_stateful_transformation`
+  with the cache input-output pairs before `save_submodel`, as in FSMN-VAD.
+  The decoder-specific `make_stateful` helper adds `beam_idx`.
 
 ## Stateful models
 

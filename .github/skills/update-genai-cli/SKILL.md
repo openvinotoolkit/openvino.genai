@@ -24,7 +24,8 @@ pipeline and IR contract of a task. Build tiny models with the
 
 ## Rules
 
-- Use only native transformers or diffusers classes. Ask before using remote code, and only when no native class exists.
+- Use only native transformers or diffusers classes, or the model's upstream library pinned to a version the export was
+  verified with (`fsmn_vad` imports FunASR 1.4.16). Ask before using remote code, and only when no native class exists.
   It then needs `REQUIRES_REMOTE_CODE = True`. If no library ships the code, write minimal modules in the exporter's
   `modeling.py`, and never import the reference code.
 - Keep model-specific code inside `exporters/<model_type>/`. Change `base.py`, `common.py` or `main.py` only for a
@@ -39,17 +40,21 @@ pipeline and IR contract of a task. Build tiny models with the
 2. Check `get_native_exporter(model_type, None)`. If it returns an exporter, extend it and go to the matching step.
 3. If it returns `None`, continue only if optimum-intel cannot export the model correctly or the user asked for a native
    export. Otherwise the fallback works: stop and say so. Also stop if no GenAI pipeline consumes the task (see
-   [tasks.md](tasks.md)).
+   [tasks.md](tasks.md)) and no approved pending change adds one, as #5182 does for `voice-activity-detection`.
 4. Take the IR contract from the pipeline's C++ loader, or from an optimum-intel export of a similar model: file names,
    input and output names, shapes, states, and the config files next to the IRs.
-5. Pin `TRANSFORMERS_VERSION` to a version the export was run and verified with, never to a placeholder.
+5. Pin `TRANSFORMERS_VERSION` to a version the export was run and verified with, never to a placeholder. Set it to
+   `None` when the export does not use transformers.
 
 `get_native_exporter` returns `None` for any `--library` other than `transformers`, so such exports always go to
-optimum-intel. These capabilities are **not** in `base.py` and `main.py` yet. Add one generically when a model needs it:
+optimum-intel. Additional dependencies and checkpoint formats may need the following handling:
 
-- Extra requirements in the uv overlay. `main.py` overlays only `transformers==<TRANSFORMERS_VERSION>`.
-- `TRANSFORMERS_VERSION = None` for models that do not use transformers.
-- Recognising diffusers repositories, which have no `config.json`, by the `_class_name` of `model_index.json`.
+- Extra requirements in the uv overlay. `main.py` overlays only `transformers==<TRANSFORMERS_VERSION>`. A package the
+  export imports at an exact version, and whose dependencies the environment already has, can instead be provided
+  in-process by `uv_env.provide_packages`, as `fsmn_vad` does for `funasr==1.4.16`.
+- Recognising diffusers repositories by the `_class_name` of `model_index.json` is not implemented yet. Other
+  checkpoints without `config.json` are recognized by overriding `NativeExporter.recognizes`, as `fsmn_vad` does with
+  `config.yaml`.
 
 ## Step 2: Add the exporter package
 
@@ -121,6 +126,7 @@ because optimum-intel cannot load those IRs.
 ## Step 5: Tests
 
 No test may depend on an environment variable CI never sets. Use a tiny-random Hub model, or link a follow-up ticket.
+A numerical-reference test may use a small official checkpoint pinned to a revision, as `fsmn_vad` does.
 
 genai-cli tests are in `tests/python_tests/genai_cli/`. A registered exporter must be added to their tables, or they fail:
 
@@ -132,9 +138,11 @@ genai-cli tests are in `tests/python_tests/genai_cli/`. A registered exporter mu
 | `test_quantization.py` | weight formats, node counts, rt_info; `TASK_COMPRESSED_SUBMODEL`, `INT8_SYM_SUBMODELS_WEIGHT_NODES` |
 | `test_transformations.py` | `EXPECTED_TRANSFORMATIONS` per conversion and compilation |
 | `test_cb_compatible.py` | SDPA to PagedAttention, `CB_COMPATIBLE_SUBMODELS` |
-| `utils.py` | `SUPPORTED_ARCHITECTURES`, `TASK_PIPELINES`, `TASK_SUBMODELS` |
+| `test_fsmn_vad.py` | VAD export and compression; FSMN validation and reference tests |
+| `utils.py` | Checkpoint registry and task-based test selections |
 
-The shared helpers assume text output (`generates_text`, tokenizer, chat template): generalize them for other tasks.
+For tasks that do not generate text, reuse the shared checkpoint and export helpers where applicable.
+Keep task-specific inference and reference checks in dedicated tests, as in `test_fsmn_vad.py`.
 
 Other tests:
 

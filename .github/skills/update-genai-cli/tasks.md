@@ -14,6 +14,7 @@ optional models change. Task names are the optimum-intel ones (`<task>-with-past
 | `text-classification` | TextRerankPipeline | `openvino_model.xml` -> `logits` | `text-classification` |
 | `automatic-speech-recognition` | WhisperPipeline, ASRPipeline | `openvino_encoder_model.xml` (`input_features` -> `last_hidden_state`), `openvino_decoder_model.xml` (`encoder_hidden_states`, `input_ids`, `beam_idx`, optional `cache_position` -> `logits`), stateful | `automatic-speech-recognition` (llm_bench only, no wwb) |
 | `text-to-audio` | Text2SpeechPipeline | model specific, for example SpeechT5: encoder, decoder, postnet, vocoder; Qwen3-TTS: talker, code predictor, codec, speaker encoder | compare the waveform |
+| `voice-activity-detection` | `ov::genai::VAD`, pending in #5182 (not on master) | FSMN-VAD layout: `openvino_model.xml` (`speech` -> `probabilities`), stateful: one ReadValue/Assign pair per FSMN layer cache, zero-initialized. Next to it: `am.mvn` and `config.json` with `model_type` `fsmn_vad`, the `frontend_conf` and the resolved segmentation `model_conf` | compare with FunASR `FSMNExport` on identical inputs, chunked and whole |
 
 VLMPipeline optional submodels: `openvino_vision_embeddings_merger_model.xml`,
 `openvino_vision_embeddings_pos_model.xml`, `openvino_vision_projection_model.xml`, `openvino_resampler_model.xml`,

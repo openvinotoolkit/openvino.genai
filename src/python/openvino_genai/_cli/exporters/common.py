@@ -10,8 +10,10 @@ consume optimum-intel exports.
 
 import gc
 import logging
+import math
+import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -351,6 +353,58 @@ def convert_tokenizer(model_dir: Path, output: Path, chat_template: str | None =
         ov_tokenizer.set_rt_info(chat_template, "chat_template")
     ov.save_model(ov_tokenizer, output / OV_TOKENIZER_NAME)
     ov.save_model(ov_detokenizer, output / OV_DETOKENIZER_NAME)
+
+
+def is_integer_value(value: object) -> bool:
+    """Return whether ``value`` is an integer other than a boolean."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_finite_number(value: object) -> bool:
+    """Return whether ``value`` is a non-boolean int or float convertible to a finite float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def config_mismatches(name: str, actual: object, expected: Mapping[str, object]) -> list[str]:
+    """Return configuration mismatch messages in key order, or one message for a non-dict value."""
+    if not isinstance(actual, dict):
+        return [f"{name} is {actual!r}, expected a mapping"]
+    missing = object()
+    keys = sorted(expected.keys() | actual.keys(), key=str)
+    return [
+        f"{name}.{key} is {actual.get(key, '<missing>')!r}, expected {expected.get(key, '<absent>')!r}"
+        for key in keys
+        if actual.get(key, missing) != expected.get(key, missing)
+    ]
+
+
+def load_yaml_config(path: Path) -> object:
+    """Load UTF-8 YAML, treating unquoted values such as ``1e-4`` and ``1.0e4`` as floats.
+
+    Quoted values remain strings. Raise ValueError for file-access, decoding or YAML parsing errors.
+    """
+    import yaml
+
+    # OmegaConf treats unquoted values such as 1e-4 as floats; PyYAML's default loader does not.
+    class Loader(yaml.SafeLoader):
+        pass
+
+    Loader.add_implicit_resolver(
+        "tag:yaml.org,2002:float",
+        re.compile(r"^[-+]?[0-9]+(?:_[0-9]+)*(?:\.[0-9_]*)?[eE][-+]?[0-9]+$"),
+        list("-+0123456789"),
+    )
+    try:
+        return yaml.load(path.read_text(encoding="utf-8"), Loader=Loader)
+    except OSError as error:
+        raise ValueError(f"Cannot read {path}: {error}") from error
+    except (yaml.YAMLError, UnicodeDecodeError) as error:
+        raise ValueError(f"Cannot parse {path}: {error}") from error
 
 
 def resolve_model_dir(model: str, cache_dir: str | None, allow_patterns: list[str]) -> Path:
