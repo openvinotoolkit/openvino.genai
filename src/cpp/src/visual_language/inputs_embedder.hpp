@@ -188,6 +188,12 @@ public:
                                  const std::vector<size_t>& audios_sequence,
                                  const std::vector<std::pair<std::size_t, std::size_t>>& history_vision_count);
 
+    // Token IDs of a text-only prompt if embed_tokens() gives its embeddings, nullopt if get_inputs_embeds() is needed.
+    std::optional<ov::Tensor> get_text_prompt_ids(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics);
+
+    // Embeddings of the given tokens, [1, count, hidden_size].
+    ov::Tensor embed_tokens(const int64_t* token_ids, size_t count) const;
+
 private:
     class IInputsEmbedder {
     protected:
@@ -239,6 +245,14 @@ private:
                                              const std::vector<size_t>& image_sequence = {},
                                              const std::vector<size_t>& videos_sequence = {},
                                              const std::vector<std::pair<std::size_t, std::size_t>>& history_vision_count = {});
+
+        /// @brief Prepares a prompt without images, videos or audio like get_inputs_embeds() does, but returns its token
+        /// IDs. Only for models where the embeddings of such a prompt are the token embeddings and nothing else; the others
+        /// return nullopt and leave the state unchanged.
+        virtual std::optional<ov::Tensor> get_text_prompt_ids(const std::string& prompt,
+                                                              ov::genai::VLMPerfMetrics& metrics) {
+            return std::nullopt;
+        }
 
         virtual const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const;
 

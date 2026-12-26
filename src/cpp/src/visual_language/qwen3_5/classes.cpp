@@ -88,6 +88,18 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen3_5::get_generat
     return {position_ids, rope_delta};
 }
 
+std::optional<ov::Tensor> InputsEmbedderQwen3_5::get_text_prompt_ids(const std::string& prompt,
+                                                                    ov::genai::VLMPerfMetrics& metrics) {
+    if (m_cached_text_embeds_enabled) {
+        return std::nullopt;  // the EAGLE3 draft reads the embeddings of the whole prompt
+    }
+    const ov::Tensor input_ids = get_encoded_input_ids(prompt, metrics);
+    m_last_input_ids = input_ids;
+    std::tie(m_position_ids, m_rope_delta) =
+        create_position_ids(input_ids, {}, {}, 0, {}, {}, 0, m_vision_token_ids.at("vision_start"), {});
+    return input_ids;
+}
+
 const std::unordered_map<std::string, ov::Tensor>& InputsEmbedderQwen3_5::get_lm_extra_inputs() const {
     // Qwen3.5 LM has no additional vision-related inputs for LM model.
     // Override parent Qwen3VL getter with returning default empty map to reuse Qwen3VL get_inputs_embeds() method.

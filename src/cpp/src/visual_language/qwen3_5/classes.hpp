@@ -27,6 +27,8 @@ public:
 
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override;
 
+    std::optional<ov::Tensor> get_text_prompt_ids(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics) override;
+
     std::pair<ov::Tensor, std::optional<int64_t>> get_generation_phase_position_ids(
         const size_t inputs_embeds_size,
         const size_t history_size,

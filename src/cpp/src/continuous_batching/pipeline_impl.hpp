@@ -81,6 +81,11 @@ protected:
     virtual void _pull_awaiting_requests();
 
     /**
+     * Embeds the prompt tokens this step runs, for requests added as token IDs.
+     */
+    void embed_scheduled_prompt_tokens();
+
+    /**
      * Releases non-running (finished, dropped or OOM) requests from running queue
      */
     void _free_non_running_requests();

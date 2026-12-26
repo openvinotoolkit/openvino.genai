@@ -41,6 +41,16 @@ ov::Tensor create_draft_input_embeds(const ov::Tensor& input_embeds) {
     return shifted;
 }
 
+// The same for a prompt given as token IDs: row t of the draft is token t+1.
+ov::Tensor create_draft_input_ids(const ov::Tensor& input_ids) {
+    const auto shape = input_ids.get_shape();
+    OPENVINO_ASSERT(shape.size() == 2 && shape[0] == 1 && shape[1] > 1,
+                    "MTP draft input ids expect shape [1, seq_len>1], got ", shape);
+    ov::Tensor shifted(ov::element::i64, {1, shape[1] - 1});
+    std::copy_n(input_ids.data<const int64_t>() + 1, shape[1] - 1, shifted.data<int64_t>());
+    return shifted;
+}
+
 // The draft prompt holds the embeddings of tokens 1..L-1 at the positions of tokens 0..L-2.
 ov::Tensor create_draft_position_ids(const ov::Tensor& position_ids) {
     const auto shape = position_ids.get_shape();
@@ -166,8 +176,10 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
 
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     GenerationConfig draft_sampling_params = make_draft_generation_config(sampling_params);
-    // Draft gets shifted embeds only; VLM extras belong to the main model.
-    ov::Tensor draft_input_embeds = create_draft_input_embeds(input_ids);
+    // Draft gets the shifted prompt only; VLM extras belong to the main model.
+    const bool is_deferred = input_ids.get_element_type() == ov::element::i64 && prompt_ids.has_value();
+    const ov::Tensor draft_input = is_deferred ? create_draft_input_ids(input_ids) : create_draft_input_embeds(input_ids);
+    const std::optional<ov::Tensor> draft_prompt_ids = is_deferred ? std::make_optional(draft_input) : std::nullopt;
     OPENVINO_ASSERT(!m_main_pipeline->is_prefix_caching_enabled() ||
                         (prompt_ids.has_value() && prompt_ids->get_element_type() == ov::element::i64 &&
                          prompt_ids->get_size() == input_ids.get_shape()[1]),
@@ -185,7 +197,7 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
         if (main_position_ids) {
             m_inputs_embedder->set_position_ids(create_draft_position_ids(main_position_ids));
         }
-        m_draft_generations.insert_or_assign(request_id, m_draft_pipeline->add_request(request_id, draft_input_embeds, draft_sampling_params));
+        m_draft_generations.insert_or_assign(request_id, m_draft_pipeline->add_request(request_id, draft_input, draft_sampling_params, draft_prompt_ids));
         if (main_position_ids) {
             m_inputs_embedder->set_position_ids(main_position_ids);
         }
@@ -233,7 +245,7 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
 
     // Text-only serving path.
     ov::genai::VLMPerfMetrics metrics;
-    ov::Tensor inputs_embeds;
+    ov::Tensor inputs;
     ov::Tensor prompt_ids;
     std::unordered_map<std::string, ov::Tensor> lm_extra_inputs;
     {
@@ -246,18 +258,24 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
         // which would otherwise reach the model as plain text.
         const auto [unified_prompt, image_sequence, video_sequence, unused_audio_sequence] =
             m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, no_images, {}, {});
-        inputs_embeds = m_inputs_embedder->get_inputs_embeds(unified_prompt, no_images, metrics, true, image_sequence);
+        const auto text_prompt_ids = m_inputs_embedder->get_text_prompt_ids(unified_prompt, metrics);
+        // Token IDs are embedded when they are scheduled, so a prefix restored from the cache costs nothing.
+        if (text_prompt_ids) {
+            inputs = *text_prompt_ids;
+        } else {
+            inputs = m_inputs_embedder->get_inputs_embeds(unified_prompt, no_images, metrics, true, image_sequence);
+        }
         const auto& cached_ids = m_inputs_embedder->get_cache_state().get_state();
         OPENVINO_ASSERT(cached_ids.size() >= previous_tokens, "MTP prompt preparation cannot shrink token history");
         prompt_ids = ov::Tensor(ov::element::i64, {1, cached_ids.size() - previous_tokens});
         std::copy(cached_ids.begin() + previous_tokens, cached_ids.end(), prompt_ids.data<int64_t>());
-        const auto [position_ids, rope_delta] = m_inputs_embedder->get_position_ids(inputs_embeds.get_shape()[1], 0);
+        const auto [position_ids, rope_delta] = m_inputs_embedder->get_position_ids(inputs.get_shape()[1], 0);
         m_inputs_embedder->set_position_ids(position_ids);
         if (rope_delta.has_value()) {
             m_inputs_embedder->set_rope_delta(*rope_delta);
         }
         lm_extra_inputs = m_inputs_embedder->get_lm_extra_inputs();
-        return add_request(request_id, inputs_embeds, sampling_params, prompt_ids, std::move(lm_extra_inputs));
+        return add_request(request_id, inputs, sampling_params, prompt_ids, std::move(lm_extra_inputs));
     }
 }
 
