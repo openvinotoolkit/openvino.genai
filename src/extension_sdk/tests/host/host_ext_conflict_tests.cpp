@@ -53,12 +53,26 @@ TEST(HostExtensionConflict, DuplicateModelTypeIsRejectedAndLeavesNoState) {
     });
     EXPECT_NE(msg.find("model type 'mock_model'"), std::string::npos) << msg;
     EXPECT_NE(msg.find("already declared"), std::string::npos) << msg;
+    // Nothing of the rejected extension is routable: not its own task, not the model type of the first exporter.
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("genai_ext_exporter_dup_" + std::to_string(current_process_id()));
+    std::filesystem::create_directories(dir);
+    const auto no_task = error_of([&] {
+        ov::genai::dev::GenericPipeline("ext_exporter_dup", dir, "CPU");
+    });
+    EXPECT_NE(no_task.find("no registered extension declares task 'ext_exporter_dup'"), std::string::npos) << no_task;
+    std::filesystem::remove_all(dir);
     // The first extension still serves the model type; the rejected one left nothing behind.
     const auto report = ov::genai::dev::export_model_with_extensions("mock_model", "/m", "/o", {}, /*dry_run=*/true);
     ASSERT_TRUE(report.has_value());
     for (const auto& path : report->at("ov_extensions").as<std::vector<std::string>>()) {
         EXPECT_EQ(path.find("mock_exporter_dup"), std::string::npos) << path;
     }
+    // Retrying fails with the same diagnostic: the rejected load left no entry behind that a retry would trip over.
+    const auto retry = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_exporter_dup"));
+    });
+    EXPECT_EQ(retry, msg);
 }
 
 TEST(HostExtensionConflict, MissingDependencyIsRejectedAndLeavesNoState) {
@@ -86,17 +100,52 @@ TEST(HostExtensionConflict, DependencyIsRegisteredOnceAndExplicitLoadIsIdempoten
     std::filesystem::remove_all(dir);
 }
 
+// One copy per process of a Runtime extension a GenAI extension declares: mock_no_tasks_dep registers libmock_rt_ext,
+// and a file of the same name in another directory is rejected. The copy is mock_dual, a GenAI extension of its own, so
+// a host that merged its GenAI channel before rejecting the Runtime channel would leave the task 'ext_dual' routable.
 TEST(HostExtensionConflict, SecondCopyOfARegisteredRuntimeExtensionIsRejected) {
-    ov::genai::dev::add_extension(mock_path("mock_dep_ok"));
-    const auto copy_dir = std::filesystem::temp_directory_path() / ("genai_ext_copy_" + std::to_string(current_process_id()));
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_no_tasks_dep")));
+    const auto copy_dir =
+        std::filesystem::temp_directory_path() / ("genai_ext_copy_" + std::to_string(current_process_id()));
     std::filesystem::create_directories(copy_dir);
+#ifdef _WIN32
+    const auto copy = copy_dir / (std::string("mock_rt_ext") + MOCK_EXT_SUFFIX);
+#else
     const auto copy = copy_dir / (std::string("libmock_rt_ext") + MOCK_EXT_SUFFIX);
-    std::filesystem::copy_file(mock_path("libmock_rt_ext"), copy, std::filesystem::copy_options::overwrite_existing);
+#endif
+    std::filesystem::copy_file(mock_path("mock_dual"), copy, std::filesystem::copy_options::overwrite_existing);
     const auto msg = error_of([&] {
         ov::genai::dev::add_extension(copy);
     });
     EXPECT_NE(msg.find("second copy"), std::string::npos) << msg;
+    // The manifest name of the copy is not part of the diagnostic: its GenAI channel was never registered.
+    EXPECT_EQ(msg.find("ext_dual"), std::string::npos) << msg;
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("genai_ext_copy_task_" + std::to_string(current_process_id()));
+    std::filesystem::create_directories(dir);
+    const auto no_task = error_of([&] {
+        ov::genai::dev::GenericPipeline("ext_dual", dir, "CPU");
+    });
+    EXPECT_NE(no_task.find("no registered extension declares task 'ext_dual'"), std::string::npos) << no_task;
+    std::filesystem::remove_all(dir);
     std::filesystem::remove_all(copy_dir);
+}
+
+// A GenAI extension whose OpenVINO channel fails is rejected as a whole: the task of its GenAI channel must not stay
+// routable after add_library() threw.
+TEST(HostExtensionConflict, RejectedOpenVinoChannelLeavesNoTaskBehind) {
+    const auto msg = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_ov_fail"));
+    });
+    EXPECT_FALSE(msg.empty());
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("genai_ext_ov_fail_" + std::to_string(current_process_id()));
+    std::filesystem::create_directories(dir);
+    const auto no_task = error_of([&] {
+        ov::genai::dev::GenericPipeline("ext_ov_fail", dir, "CPU");
+    });
+    EXPECT_NE(no_task.find("no registered extension declares task 'ext_ov_fail'"), std::string::npos) << no_task;
+    std::filesystem::remove_all(dir);
 }
 
 // Two unrelated OpenVINO extensions that only share a file name are independent libraries, as they are for ov::Core: the
@@ -150,6 +199,15 @@ TEST(HostExtensionConflict, DuplicateManifestNameIsRejectedAndLeavesNoState) {
 // capability of its own.
 TEST(HostExtensionConflict, ExtensionWithOnlyARuntimeDependencyIsAccepted) {
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_no_tasks_dep")));
+}
+
+// A Provider is not a capability by itself: one that declares no task, next to no exporter and no Runtime extension
+// dependency, leaves the extension with nothing to provide -- and says so instead of loading empty.
+TEST(HostExtensionConflict, ProviderWithoutTasksIsRejected) {
+    const auto msg = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_no_tasks"));
+    });
+    EXPECT_NE(msg.find("provides none of the capabilities"), std::string::npos) << msg;
 }
 
 // A distinct name or no name at all is not a conflict: only two declared, equal names are.

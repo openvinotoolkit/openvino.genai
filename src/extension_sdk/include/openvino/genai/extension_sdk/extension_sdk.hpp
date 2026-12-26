@@ -45,11 +45,23 @@ namespace ov {
 namespace genai {
 namespace extension_sdk {
 
-/** @brief Capability slots an extension module may implement. */
-enum class CapabilityId : uint32_t {
-    GenericPipelineProvider = 1,
-    PipelineProvider = 2,  // reserved, not implemented by the host yet
-    ModelExporter = 3,     // optional: how the extension converts the checkpoints of its models
+class IGenericPipelineProvider;
+class IModelExporter;
+
+/**
+ * @brief Host -> extension sink of `IExtensionModule::register_capabilities()`. Every method takes a typed capability;
+ * the host indexes it under the keys the capability declares, and a second registration of a key another loaded
+ * extension already serves is a conflict that fails the load. An extension registers a capability once.
+ *
+ * A registrar is valid only for the duration of the call that hands it out: the host owns it and destroys it when the
+ * hook returns. An extension must not store the reference, it must not return it to anyone.
+ */
+class IRegistrar {
+public:
+    virtual ~IRegistrar() = default;
+
+    virtual void add_generic_pipeline_provider(IGenericPipelineProvider* provider) = 0;
+    virtual void add_model_exporter(IModelExporter* exporter) = 0;
 };
 
 /** @brief Services the host injects into the extension (host -> extension, one way). */
@@ -59,9 +71,6 @@ public:
 
     /** @brief Process wide ov::Core of the host. Extensions must not call set_property on it. */
     virtual ov::Core& core() = 0;
-
-    /** @brief Reserved for versioned optional services. Always returns nullptr in SPI 1.0. */
-    virtual const void* query_service(const char* id, uint32_t version) = 0;
 };
 
 /** @brief Root object of an extension library. */
@@ -72,10 +81,12 @@ public:
     virtual const char* name() const noexcept = 0;
 
     /**
-     * @brief Returns the interface for `id` or nullptr. For GenericPipelineProvider the returned pointer must be an
-     * `IGenericPipelineProvider*` converted to `void*`, for ModelExporter an `IModelExporter*`.
+     * @brief Submits the capabilities of the module to the host. Called once, right after the handshake. The capability
+     * objects must stay valid for the lifetime of the module. A capability may not be submitted twice, and a key
+     * another loaded extension already serves fails the load. `registrar` is borrowed: it must not be stored beyond
+     * this call.
      */
-    virtual void* query_capability(CapabilityId id) noexcept = 0;
+    virtual void register_capabilities(IRegistrar& registrar) = 0;
 };
 
 }  // namespace extension_sdk

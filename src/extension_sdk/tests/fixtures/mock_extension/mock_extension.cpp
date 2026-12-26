@@ -12,6 +12,7 @@
 //   MOCK_OV_QUERY_ONLY     also exports `ov_query_runtime_extension` (fails the OpenVINO handshake)
 //   MOCK_NO_PROVIDER       does not offer the GenericPipelineProvider capability
 //   MOCK_NO_TASKS          offers a GenericPipelineProvider that declares no task
+//   MOCK_DUP_TASK          the Provider declares its task twice: a duplicate registration inside one extension
 //   MOCK_EXPORT_TYPE       also offers the ModelExporter capability for this model type
 //   MOCK_DEP_SONAME        declares this library as a Runtime extension dependency in the manifest
 //   MOCK_DEP_LINKED        also references a symbol of that library, so it is a DT_NEEDED of this one
@@ -319,6 +320,8 @@ public:
     std::vector<std::string> declared_tasks() const override {
 #ifdef MOCK_NO_TASKS
         return {};
+#elif defined(MOCK_DUP_TASK)
+        return {MOCK_TASK, MOCK_TASK};
 #else
         return {MOCK_TASK};
 #endif
@@ -389,21 +392,21 @@ public:
 #endif
         return "mock_extension_" MOCK_TASK;
     }
-    void* query_capability(CapabilityId id) noexcept override {
-#ifndef MOCK_NO_PROVIDER
-        if (id == CapabilityId::GenericPipelineProvider) {
-            return static_cast<IGenericPipelineProvider*>(&m_provider);
+    void register_capabilities(IRegistrar& registrar) override {
+        if (m_register_calls++ > 0) {
+            throw std::runtime_error("register_capabilities() called more than once");
         }
+#ifndef MOCK_NO_PROVIDER
+        registrar.add_generic_pipeline_provider(&m_provider);
 #endif
 #ifdef MOCK_EXPORT_TYPE
-        if (id == CapabilityId::ModelExporter) {
-            return static_cast<IModelExporter*>(&m_exporter);
-        }
+        registrar.add_model_exporter(&m_exporter);
 #endif
-        return nullptr;
     }
 
 private:
+    // The host calls register_capabilities() once per module: a second call is a host bug this mock reports.
+    int m_register_calls = 0;
     EchoProvider m_provider;
 #ifdef MOCK_EXPORT_TYPE
     MockExporter m_exporter;

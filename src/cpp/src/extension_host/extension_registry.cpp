@@ -376,9 +376,6 @@ public:
     ov::Core& core() override {
         return utils::singleton_core();
     }
-    const void* query_service(const char*, uint32_t) override {
-        return nullptr;
-    }
 };
 
 HostServices& host_services() {
@@ -386,8 +383,121 @@ HostServices& host_services() {
     return services;
 }
 
-// Runs the handshake. Throws ov::Exception, never leaves a half initialized module behind.
-std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, void* library, void* entry_symbol) {
+// Collects what one extension submits through `register_capabilities()`: the keys it declares are written to the local
+// `pending` index, and the single index of the host is only read, to reject a key another extension already serves.
+class Registrar final : public extension_sdk::IRegistrar {
+public:
+    Registrar(std::string where, const std::map<CapabilityKey, CapabilityEntry>& index)
+        : m_where(std::move(where)),
+          m_index(index) {}
+
+    void add_generic_pipeline_provider(extension_sdk::IGenericPipelineProvider* provider) override {
+        OPENVINO_ASSERT(provider != nullptr, m_where, ": add_generic_pipeline_provider(nullptr)");
+        OPENVINO_ASSERT(!m_provider, m_where, ": registers a GenericPipelineProvider more than once");
+        m_provider = provider;
+        // And every key it declares, in the order it declares them: the first problem reached fails the load. A key can
+        // be rejected two ways: it collides with the index of the host, which is recorded and raised by the host after
+        // the hook returned, or it is malformed (an empty name), which is recorded the same way instead of thrown, so
+        // that the extension cannot swallow its own verdict by catching inside register_capabilities().
+        const std::vector<std::string> tasks = provider->declared_tasks();
+        for (const auto& task : tasks) {
+            add({KeyKind::Task, task}, provider, "task");
+        }
+    }
+
+    void add_model_exporter(extension_sdk::IModelExporter* exporter) override {
+        OPENVINO_ASSERT(exporter != nullptr, m_where, ": add_model_exporter(nullptr)");
+        OPENVINO_ASSERT(!m_exporter, m_where, ": registers a ModelExporter more than once");
+        m_exporter = exporter;
+        const std::vector<std::string> model_types = exporter->declared_model_types();
+        record(!model_types.empty(), ": ModelExporter declares no model types");
+        for (const auto& model_type : model_types) {
+            add({KeyKind::ModelType, model_type}, exporter, "model type");
+        }
+    }
+
+    /** The keys this extension declares, each with the capability that serves it. */
+    const std::map<CapabilityKey, CapabilityEntry>& pending() const {
+        return m_pending;
+    }
+
+    /**
+     * The first key another extension already serves, as the diagnostic of this layer spells it; empty when there is
+     * none. Recorded rather than thrown: the host raises it after `register_capabilities()` returned, so that an
+     * extension cannot swallow the conflict by catching it inside its own registration hook.
+     */
+    const std::string& conflict() const {
+        return m_conflict;
+    }
+
+private:
+    // The conflict check of the host: one key serves exactly one capability. `name` spells the kind as the diagnostics
+    // of this layer always have.
+    void add(const CapabilityKey& key, void* capability, const char* name) {
+        record(!key.second.empty(), ": declares an empty ", name, " name");
+        if (key.second.empty()) {
+            return;  // malformed: it is no key of the index, only the recorded diagnostic stays
+        }
+        const auto [entry, inserted] = m_pending.emplace(key, CapabilityEntry{});
+        // Both registrations come from this extension: it is its own predecessor.
+        record(inserted, ": declares ", name, " '", key.second, "' which is already declared by the extension itself");
+        if (!inserted) {
+            return;
+        }
+        if (key.first == KeyKind::Task) {
+            entry->second.provider = static_cast<extension_sdk::IGenericPipelineProvider*>(capability);
+        } else {
+            entry->second.exporter = static_cast<extension_sdk::IModelExporter*>(capability);
+        }
+        const auto registered = m_index.find(key);
+        if (registered != m_index.end()) {
+            record(false,
+                   ": declares ",
+                   name,
+                   " '",
+                   key.second,
+                   "' which is already declared by '",
+                   registered->second.extension->path.string(),
+                   "'");
+        }
+    }
+
+    template <typename... Args>
+    void record(bool ok, const Args&... parts) {
+        if (ok || !m_conflict.empty()) {
+            return;  // the first conflict reached fails the load
+        }
+        std::ostringstream stream;
+        stream << m_where;
+        (stream << ... << parts);
+        m_conflict = stream.str();
+    }
+
+    std::string m_where;
+    const std::map<CapabilityKey, CapabilityEntry>& m_index;  // read only: what the loaded extensions serve
+    std::map<CapabilityKey, CapabilityEntry> m_pending;       // what this extension declares
+    std::string m_conflict;
+    extension_sdk::IGenericPipelineProvider* m_provider = nullptr;
+    extension_sdk::IModelExporter* m_exporter = nullptr;
+};
+
+// The name of a manifest only identifies an extension when it was actually declared: the host substitutes a placeholder
+// for an unnamed extension, and two of those are not a conflict.
+bool manifest_name_is_identity(const std::string& name) {
+    return !name.empty() && name != "<unnamed>";
+}
+
+// Runs the handshake. Throws ov::Exception, never leaves a half initialized module behind. The keys of the extension
+// come back in `submitted`, stamped with the owner; a key that `registered` (the index of the host) already serves
+// fails the load, and the caller adds `submitted` to that index only when its whole load succeeds. `loaded` names the
+// extensions the host already accepted: the manifest name of this one must not be claimed by any of them.
+std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
+                                           void* library,
+                                           void* entry_symbol,
+                                           const std::vector<std::shared_ptr<LoadedExtension>>& loaded,
+                                           const std::map<CapabilityKey, CapabilityEntry>& registered,
+                                           std::map<CapabilityKey, CapabilityEntry>& submitted) {
+    submitted.clear();
     static const std::string genai_version = ov::genai::get_version().buildNumber;
     const char* host_tag = extension_sdk::abi_tag();
 
@@ -459,55 +569,48 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, vo
             result->runtime_extension_sonames.emplace_back(manifest.runtime_extension_sonames[i]);
         }
     }
-    try {
-        result->provider = static_cast<extension_sdk::IGenericPipelineProvider*>(
-            manifest.module->query_capability(extension_sdk::CapabilityId::GenericPipelineProvider));
-        if (result->provider != nullptr) {
-            result->tasks = result->provider->declared_tasks();
-            if (result->tasks.empty()) {
-                result->provider = nullptr;  // nothing declared: the capability is absent
+    // Manifest names identify an extension across builds: two different libraries claiming the same name are a
+    // packaging error (a stale copy, a renamed fork) and would make the diagnostics of the router ambiguous. Checked
+    // before the hook runs, so that the rejected name causes no registration of any kind.
+    if (manifest_name_is_identity(result->name)) {
+        for (const auto& existing : loaded) {
+            if (existing->name == result->name) {
+                OPENVINO_THROW("GenAI extension '",
+                               path.string(),
+                               "' declares the name '",
+                               result->name,
+                               "' which is already claimed by '",
+                               existing->path.string(),
+                               "'. Load only one of them.");
             }
         }
-        result->exporter = static_cast<extension_sdk::IModelExporter*>(
-            manifest.module->query_capability(extension_sdk::CapabilityId::ModelExporter));
-        if (result->exporter != nullptr) {
-            result->model_types = result->exporter->declared_model_types();
-        }
+    }
+    // The module submits its capabilities; the registrar rejects the keys another extension already serves, so that the
+    // load fails right here. `LoadedExtension::destroy` releases the module on that path. The hook is not noexcept: an
+    // exception of its own is reported like any other, and a conflict it caught itself is raised below.
+    Registrar registrar(where, registered);
+    try {
+        manifest.module->register_capabilities(registrar);
     } catch (const ov::Exception&) {
         throw;
     } catch (const std::exception& e) {
         OPENVINO_THROW(where, ": ", e.what());
+    } catch (...) {
+        OPENVINO_THROW(where, ": register_capabilities() failed with an unknown exception");
     }
-    OPENVINO_ASSERT(result->provider != nullptr || result->exporter != nullptr ||
-                        !result->runtime_extension_sonames.empty(),
+    // Raised outside the try block: the host owns the verdict on the keys, whatever the extension caught and dropped.
+    OPENVINO_ASSERT(registrar.conflict().empty(), registrar.conflict());
+    const auto& declared = registrar.pending();
+    OPENVINO_ASSERT(!declared.empty() || !result->runtime_extension_sonames.empty(),
                     where,
                     ": provides none of the capabilities of this host (GenericPipelineProvider, ModelExporter, a "
                     "Runtime extension)");
-    if (result->provider != nullptr) {
-        for (const auto& task : result->tasks) {
-            OPENVINO_ASSERT(!task.empty(), where, ": declares an empty task name");
-        }
-        std::set<std::string> unique(result->tasks.begin(), result->tasks.end());
-        OPENVINO_ASSERT(unique.size() == result->tasks.size(), where, ": declares a task more than once");
-    }
-
-    if (result->exporter != nullptr) {
-        OPENVINO_ASSERT(!result->model_types.empty(), where, ": ModelExporter declares no model types");
-        for (const auto& model_type : result->model_types) {
-            OPENVINO_ASSERT(!model_type.empty(), where, ": declares an empty model type");
-        }
-        std::set<std::string> unique_types(result->model_types.begin(), result->model_types.end());
-        OPENVINO_ASSERT(unique_types.size() == result->model_types.size(),
-                        where,
-                        ": declares a model type more than once");
+    // `submitted` is this function's own out-parameter; the keys get their owner here, so that the index of the host
+    // is filled with complete entries only.
+    for (const auto& [key, entry] : declared) {
+        submitted.insert_or_assign(key, CapabilityEntry{result, entry.provider, entry.exporter});
     }
     return result;
-}
-
-// The name of a manifest only identifies an extension when it was actually declared: the host substitutes a placeholder
-// for an unnamed extension, and two of those are not a conflict.
-bool manifest_name_is_identity(const std::string& name) {
-    return !name.empty() && name != "<unnamed>";
 }
 
 bool has_ov_entry(void* library) {
@@ -602,57 +705,23 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
 
     // Everything that can be rejected is checked before the first registration with the OpenVINO Core.
     std::shared_ptr<LoadedExtension> loaded;
+    // The keys the GenAI extension declares: they reach the index only once the whole load succeeded.
+    std::map<CapabilityKey, CapabilityEntry> declared;
     std::vector<std::filesystem::path> ov_paths;  // libraries to register with the Core, in order
     std::set<std::filesystem::path> dependencies;  // the subset of ov_paths a GenAI extension declares
     if (genai_entry != nullptr) {
-        loaded = handshake(path, library, genai_entry);
-        // Manifest names identify an extension across builds: two different libraries claiming the same name are a
-        // packaging error (a stale copy, a renamed fork) and would make the diagnostics of the router ambiguous.
-        if (manifest_name_is_identity(loaded->name)) {
-            for (const auto& existing : m_extensions) {
-                OPENVINO_ASSERT(existing->name != loaded->name,
-                                "GenAI extension '",
-                                path.string(),
-                                "' declares the name '",
-                                loaded->name,
-                                "' which is already claimed by '",
-                                existing->path.string(),
-                                "'. Load only one of them.");
-            }
-        }
-        for (const auto& existing : m_extensions) {
-            for (const auto& task : loaded->tasks) {
-                OPENVINO_ASSERT(std::find(existing->tasks.begin(), existing->tasks.end(), task) ==
-                                    existing->tasks.end(),
-                                "GenAI extension '",
-                                path.string(),
-                                "' declares task '",
-                                task,
-                                "' which is already declared by '",
-                                existing->path.string(),
-                                "'");
-            }
-            for (const auto& model_type : loaded->model_types) {
-                OPENVINO_ASSERT(std::find(existing->model_types.begin(), existing->model_types.end(), model_type) ==
-                                    existing->model_types.end(),
-                                "GenAI extension '",
-                                path.string(),
-                                "' declares model type '",
-                                model_type,
-                                "' which is already declared by '",
-                                existing->path.string(),
-                                "'");
-            }
-        }
+        // The manifest name is checked inside the handshake, before the extension registers anything.
+        loaded = handshake(path, library, genai_entry, m_extensions, m_capabilities, declared);
         for (const auto& soname : loaded->runtime_extension_sonames) {
             const auto dependency = loaded_library_path(soname);
-            OPENVINO_ASSERT(!dependency.empty(),
-                            "GenAI extension '",
-                            path.string(),
-                            "' depends on '",
-                            soname,
-                            "' which is not loaded: the DT_NEEDED entry of the extension does not match its manifest "
-                            "or the installation layout");
+            if (dependency.empty()) {
+                OPENVINO_THROW("GenAI extension '",
+                               path.string(),
+                               "' depends on '",
+                               soname,
+                               "' which is not loaded: the DT_NEEDED entry of the extension does not match its "
+                               "manifest or the installation layout");
+            }
             ov_paths.push_back(canonical_path(dependency));
             dependencies.insert(ov_paths.back());
         }
@@ -685,14 +754,22 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
         if (m_paths.count(ov_path)) {
             continue;  // loaded explicitly before: one registration per file
         }
-        utils::singleton_core().add_extension(ov_path);  // OpenVINO runs its own handshake and pins the library
+        // OpenVINO runs its own handshake and pins the library; a failure here leaves the GenAI channel unregistered,
+        // because its keys are still in `declared`.
+        utils::singleton_core().add_extension(ov_path);
         m_ov_extension_paths.push_back(ov_path);
         m_paths.insert(ov_path);
+        // A registered dependency is remembered right away: a Core failure of a later path of this list must not make
+        // the next load mistake this registration for the second copy of an unregistered extension.
+        if (dependencies.count(ov_path)) {
+            m_dependency_paths.insert(ov_path);
+        }
     }
-    m_dependency_paths.insert(dependencies.begin(), dependencies.end());
 
     if (loaded) {
         m_extensions.push_back(std::move(loaded));
+        // Only a load that reached its end adds keys: a rejected one leaves the index of the host untouched.
+        m_capabilities.merge(declared);
     }
     m_paths.insert(path);
 }
@@ -719,14 +796,12 @@ RouteMatch ExtensionRegistry::resolve(const std::string& requested_task, const s
                         "'");
     }
 
-    std::vector<std::shared_ptr<LoadedExtension>> snapshot;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        snapshot = m_extensions;
-    }
-    for (const auto& extension : snapshot) {
-        if (std::find(extension->tasks.begin(), extension->tasks.end(), task) != extension->tasks.end()) {
-            return {extension, task};  // tasks are unique across extensions (checked in add_library)
+        const auto it = m_capabilities.find({KeyKind::Task, task});
+        if (it != m_capabilities.end()) {
+            // One entry per task: the index rejects a second one at load time.
+            return {it->second.extension, task, it->second.provider};
         }
     }
     OPENVINO_THROW("no registered extension declares task '",
@@ -740,15 +815,14 @@ std::optional<ov::AnyMap> ExtensionRegistry::export_model(const std::string& mod
                                                           const ov::AnyMap& options,
                                                           bool dry_run) {
     std::shared_ptr<LoadedExtension> owner;
+    extension_sdk::IModelExporter* exporter = nullptr;
     std::vector<std::string> ov_extensions;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        for (const auto& extension : m_extensions) {
-            if (std::find(extension->model_types.begin(), extension->model_types.end(), model_type) !=
-                extension->model_types.end()) {
-                owner = extension;  // at most one: add_library rejects duplicate model types
-                break;
-            }
+        const auto it = m_capabilities.find({KeyKind::ModelType, model_type});
+        if (it != m_capabilities.end()) {
+            owner = it->second.extension;  // one entry per model type: rejected at load time otherwise
+            exporter = it->second.exporter;
         }
         for (const auto& path : m_ov_extension_paths) {
             ov_extensions.push_back(path.string());
@@ -768,7 +842,7 @@ std::optional<ov::AnyMap> ExtensionRegistry::export_model(const std::string& mod
     try {
         // The report comes from the extension library: rebuild every ov::Any wrapper inside the host DSO, exactly as
         // for the outputs of GenericPipeline, so that the caller holds host owned, canonical values only.
-        ov::AnyMap report = rewrap_outputs(owner->exporter->export_model(request), "report");
+        ov::AnyMap report = rewrap_outputs(exporter->export_model(request), "report");
         report["ov_extensions"] = ov_extensions;
         return report;
     } catch (const std::exception& e) {
@@ -782,8 +856,10 @@ std::vector<std::string> ExtensionRegistry::declared_model_types() {
     std::set<std::string> types;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        for (const auto& extension : m_extensions) {
-            types.insert(extension->model_types.begin(), extension->model_types.end());
+        for (const auto& [key, entry] : m_capabilities) {
+            if (key.first == KeyKind::ModelType) {
+                types.insert(key.second);
+            }
         }
     }
     return {types.begin(), types.end()};

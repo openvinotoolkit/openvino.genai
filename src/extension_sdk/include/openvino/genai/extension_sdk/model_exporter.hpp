@@ -33,7 +33,7 @@ public:
      * (bool, present only when true: validate the options and describe the result without reading weights or
      * writing anything) and the genai-cli export options the user set, keyed by their long names with '_' (e.g.
      * `weight_format`). Options are validated before any weight is read; an option the extension does not support
-     * throws: the caller does not fall back to another converter for a model the extension declared.
+     * fails the export: the caller does not fall back to another converter for a model the extension declared.
      *
      * Report (canonical value set): `submodels` (std::vector<ov::AnyMap>), one entry per written IR with `name`,
      * `file` (relative to the output directory) and, when the IR must be weight compressed by the caller, `compression`

@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "openvino/genai/extension_sdk/extension_sdk.hpp"
@@ -34,16 +35,32 @@ struct LoadedExtension {
     std::string version;
     extension_sdk::IExtensionModule* module = nullptr;
     void (*destroy)(extension_sdk::IExtensionModule*) = nullptr;
-    extension_sdk::IGenericPipelineProvider* provider = nullptr;
-    std::vector<std::string> tasks;
-    extension_sdk::IModelExporter* exporter = nullptr;  // optional capability
-    std::vector<std::string> model_types;               // declared by `exporter`
     std::vector<std::string> runtime_extension_sonames;
+};
+
+/** The kind of a key of the extension index: a task or a model type. */
+enum class KeyKind : uint32_t {
+    Task = 1,       // the key is a `declared_tasks()` entry of an IGenericPipelineProvider
+    ModelType = 2,  // the key is a `declared_model_types()` entry of an IModelExporter
+};
+
+/** One key of the extension index: which extension serves `(first, second)`. */
+using CapabilityKey = std::pair<KeyKind, std::string>;
+
+/**
+ * One entry of the extension index: the extension and the capability object that serves the key, typed by the kind of
+ * the key.
+ */
+struct CapabilityEntry {
+    std::shared_ptr<LoadedExtension> extension;
+    extension_sdk::IGenericPipelineProvider* provider = nullptr;  // KeyKind::Task
+    extension_sdk::IModelExporter* exporter = nullptr;            // KeyKind::ModelType
 };
 
 struct RouteMatch {
     std::shared_ptr<LoadedExtension> extension;
     std::string task;
+    extension_sdk::IGenericPipelineProvider* provider = nullptr;
 };
 
 /**
@@ -83,8 +100,11 @@ private:
     std::mutex m_mutex;
     std::set<std::filesystem::path> m_paths;
     std::vector<std::filesystem::path> m_ov_extension_paths;  // libraries registered with the OpenVINO Core
-    std::set<std::filesystem::path> m_dependency_paths;  // registered because a GenAI extension declares them
+    std::set<std::filesystem::path> m_dependency_paths;       // registered because a GenAI extension declares them
     std::vector<std::shared_ptr<LoadedExtension>> m_extensions;
+    // The single index of the host: `(kind, key)` -> who serves it. Conflicting registrations are rejected against
+    // this map only.
+    std::map<CapabilityKey, CapabilityEntry> m_capabilities;
 };
 
 }  // namespace detail

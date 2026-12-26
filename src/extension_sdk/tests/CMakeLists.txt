@@ -129,6 +129,8 @@ add_mock_extension(mock_ok3 DEFINITIONS MOCK_TASK="ext_echo3")
 add_mock_extension(mock_bad_spi DEFINITIONS MOCK_TASK="ext_bad_spi" MOCK_BAD_SPI)
 add_mock_extension(mock_bad_abi DEFINITIONS MOCK_TASK="ext_bad_abi" MOCK_BAD_ABI)
 add_mock_extension(mock_dup_task)                       # same task as mock_ok
+# The same task twice from one Provider: a duplicate registration inside a single extension.
+add_mock_extension(mock_dup_task_in_extension DEFINITIONS MOCK_TASK="ext_dup_task_in_extension" MOCK_DUP_TASK)
 add_mock_extension(mock_no_entry DEFINITIONS MOCK_NO_GENAI_ENTRY)
 add_mock_extension(mock_dual DEFINITIONS MOCK_TASK="ext_dual" MOCK_OV_CREATE_EXTENSIONS)
 add_mock_extension(mock_ov_fail DEFINITIONS MOCK_TASK="ext_ov_fail" MOCK_OV_FAIL)
@@ -139,6 +141,8 @@ add_mock_extension(mock_exporter_dup DEFINITIONS MOCK_TASK="ext_exporter_dup" MO
 # ModelExporter only (no GenericPipelineProvider) / no capability at all / OpenVINO query entry only.
 add_mock_extension(mock_exporter_only DEFINITIONS MOCK_NO_PROVIDER MOCK_EXPORT_TYPE="mock_model_only")
 add_mock_extension(mock_no_capability DEFINITIONS MOCK_NO_PROVIDER)
+# A Provider that declares no task, with no exporter and no Runtime extension dependency: nothing is provided.
+add_mock_extension(mock_no_tasks DEFINITIONS MOCK_NO_TASKS)
 add_mock_extension(mock_ov_query_only DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_OV_QUERY_ONLY)
 # Loaded only through the `extensions` property by one test.
 add_mock_extension(mock_lazy DEFINITIONS MOCK_TASK="ext_lazy")
@@ -174,10 +178,10 @@ endif()
 
 set(MOCK_TARGETS mock_ok mock_ok2 mock_nested_cb mock_ok3 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry
                  mock_dual mock_ov_fail mock_ov_only mock_exporter mock_exporter_dup mock_rt_ext mock_dep_ok
-                 mock_dep_missing mock_undefined_symbol mock_exporter_only mock_no_capability mock_ov_query_only
-                 mock_lazy mock_no_tasks_exporter mock_no_tasks_dep
+                 mock_dep_missing mock_undefined_symbol mock_exporter_only mock_no_capability mock_no_tasks
+                 mock_ov_query_only mock_lazy mock_no_tasks_exporter mock_no_tasks_dep
                  mock_ok_dup_name mock_ok_named mock_ok_unnamed mock_target_ok mock_target_major mock_target_future
-                 mock_target_garbage mock_legacy_manifest)
+                 mock_target_garbage mock_legacy_manifest mock_dup_task_in_extension)
 if(MOCK_OV_DEV_API_TARGET)
     list(APPEND MOCK_TARGETS mock_ov_forwarder)
 endif()

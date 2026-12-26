@@ -263,10 +263,23 @@ TEST_F(HostExtensionTest, UndefinedSymbolIsRejectedAtLoadTime) {
 #endif
 }
 
+// The test fixture loads mock_ok, whose task is "ext_echo": a second library claiming that task is a duplicate
+// registration on the `(KeyKind, key)` entry of the host index, so its load fails and the first one keeps the key.
 TEST_F(HostExtensionTest, DuplicateTaskIsRejected) {
     auto msg = error_of([] {
         ov::genai::dev::add_extension(mock_path("mock_dup_task"));
     });
+    EXPECT_NE(msg.find("declares task 'ext_echo'"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("already declared"), std::string::npos) << msg;
+}
+
+// One extension may declare a key twice as well: the second registration of the same `(KeyKind, key)` entry is a
+// conflict even when both come from the same extension.
+TEST_F(HostExtensionTest, DuplicateTaskOfOneExtensionIsRejected) {
+    auto msg = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_dup_task_in_extension"));
+    });
+    EXPECT_NE(msg.find("declares task 'ext_dup_task_in_extension'"), std::string::npos) << msg;
     EXPECT_NE(msg.find("already declared"), std::string::npos) << msg;
 }
 

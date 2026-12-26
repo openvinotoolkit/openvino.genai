@@ -56,8 +56,9 @@ ExtensionGenericAdapter::ExtensionGenericAdapter(const RouteMatch& route,
     : m_extension(route.extension),
       m_task(route.task) {
     const auto canonical_props = canonicalize_inputs(properties, "properties");
+    const auto provider = route.provider;
     try {
-        m_runner = m_extension->provider->create_runner(m_task, models_path, device, canonical_props);
+        m_runner = provider->create_runner(m_task, models_path, device, canonical_props);
     } catch (const ov::Exception&) {
         throw;
     } catch (const std::exception& e) {
