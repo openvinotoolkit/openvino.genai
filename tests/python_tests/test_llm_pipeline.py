@@ -654,6 +654,44 @@ def test_input_types_switching(llm_model: OVConvertedModelSchema, pipeline_type:
     assert ov_pipe.generate(new_history, generation_config=chat_config).texts == history_before
 
 
+@pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
+@pytest.mark.parametrize("previous_prompt", [QUESTIONS[0], QUESTIONS[1]])
+def test_chat_history_after_plain_generate_matches_fresh_pipeline(
+    llm_model: OVConvertedModelSchema, previous_prompt: str
+) -> None:
+    config = ov_genai.GenerationConfig(max_new_tokens=5, do_sample=False)
+    chat_history = ov_genai.ChatHistory([{"role": "user", "content": QUESTIONS[0]}])
+
+    fresh_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type=PipelineType.STATEFUL)
+    expected = fresh_pipe.generate(chat_history, config)
+
+    ov_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type=PipelineType.STATEFUL)
+    ov_pipe.generate(previous_prompt, config)
+    result = ov_pipe.generate(chat_history, config)
+
+    assert result.texts == expected.texts
+    # The texts can match even when part of the old KV cache is reused, the number of input tokens can't
+    assert result.perf_metrics.get_num_input_tokens() == expected.perf_metrics.get_num_input_tokens()
+
+
+@pytest.mark.parametrize("llm_model", CHAT_MODELS_LIST, indirect=True)
+def test_chat_history_after_plain_generate_keeps_cache_on_continuation(llm_model: OVConvertedModelSchema) -> None:
+    config = ov_genai.GenerationConfig(max_new_tokens=5, do_sample=False)
+    ov_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type=PipelineType.STATEFUL)
+    ov_pipe.generate(QUESTIONS[0], config)
+
+    chat_history = ov_genai.ChatHistory([{"role": "user", "content": QUESTIONS[0]}])
+    answer = ov_pipe.generate(chat_history, config).texts[0]
+    chat_history.append({"role": "assistant", "content": answer})
+    chat_history.append({"role": "user", "content": QUESTIONS[1]})
+    continuation = ov_pipe.generate(chat_history, config)
+
+    fresh_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type=PipelineType.STATEFUL)
+    full_prompt = fresh_pipe.generate(chat_history, config)
+    assert continuation.texts == full_prompt.texts
+    assert continuation.perf_metrics.get_num_input_tokens() < full_prompt.perf_metrics.get_num_input_tokens()
+
+
 @pytest.mark.transformers_dependent(
     reason="qwen3_next is not supported by optimum-intel 423b423 with transformers>=5.0"
 )
