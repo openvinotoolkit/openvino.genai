@@ -95,6 +95,26 @@ When analyzing failures and implementing fixes, refer to the following key locat
 
 **Some common failure points for similarity**:
 - If threshold is low, check whether chat_template is correctly applied and the model output correctly processed in the evaluator.
+- If one backend scores low on `visual-text` and the other passes, compare their input token counts for one prompt before blaming the runtime: `input_ids.shape[-1]` from the reference `preprocess_inputs` against `perf_metrics.get_num_input_tokens()` from GenAI. When they differ, count the tokens of the prompt the model's own `chat()` and processor build for that model version, and compare both sides with it. The reference comes from `whowhatbench/inputs_preprocessors/<model_type>.py` for `--hf` and from `preprocess_inputs` in optimum-intel `modeling_visual_language.py` for OpenVINO models. If the reference differs from the native prompt, fix the reference preprocessor. If GenAI differs, GenAI tokenization drops or splits media tokens: route it to model enablement.
+
+**Omni models (any-to-any)**:
+
+WWB has no omni model type. Omni models run as `--model-type visual-text` and `--model-type speech-generation`; WWB treats a model as omni when its `model_type` is in `OMNI_MODEL_TYPES` (`whowhatbench/utils.py`). Commands: [model-checker/omni.md](../model-checker/omni.md). Environment rule (one venv per model, exporter pin, report missing packages instead of installing): [omni.md Environment notes](../model-checker/omni.md#environment-notes).
+
+| Symptom | Cause | Owner / fix |
+|---|---|---|
+| HF generation ignores `max_new_tokens`/EOS, or synthesizes audio | Omni `generate` takes `thinker_*` kwargs and needs `return_audio=False` (`thinker_max_new_tokens` in `default_gen_answer()`, `visualtext_evaluator.py`) | WWB: pass `thinker_*` kwargs and `return_audio=False` at the call site |
+| `AttributeError` or shape error on a tuple output, transformers < 4.58 | `generate` returns `(text_ids, audio)` | WWB: unwrap the tuple in `default_gen_answer()` (`visualtext_evaluator.py`, `chat_visualtext_evaluator.py`) |
+| Chat path crash `'Tensor' object has no attribute 'sequences'` | Latent bug: after unwrapping, `default_gen_answer()` in `chat_visualtext_evaluator.py` reads `output.sequences` | WWB fix in `chat_visualtext_evaluator.py` |
+| CPU matmul dtype error (bf16 vs f32) on the HF dense model or `audio_tower` | Mixed thinker/talker dtypes. `Qwen3OmniSpeechWrapper._align_hf_talker_dtype_if_needed()` (`speech_generation_evaluator.py`) | Run the reference with `--hf --torch-dtype fp32` |
+| Different voice per backend, or unknown-speaker error | Speaker fallback diverged between backends; WWB default `QWEN3_OMNI_DEFAULT_SPEAKER` (`speech_generation_evaluator.py`) | Pass the same explicit `--speech-voice <voice>` to every run |
+| `hf_hub_download() got an unexpected keyword argument 'use_auth_token'` in speech scoring | speechbrain passes `use_auth_token`, which the installed huggingface_hub no longer accepts (CVS-199281) | Environment: report it with CVS-199281, and do not install packages |
+| Talker config load fails on `use_sliding_window` | transformers 5.0.x | Environment: needs transformers >= 5.1, tests use the `transformers_higher_v5_1` marker; do not install packages, report it |
+| `--seed` or `--max_new_tokens` has no effect on omni speech | 128 tokens and seed 42 are hardcoded (`_seed_deterministic_generation()` and `Qwen3OmniSpeechWrapper.generate()` in `speech_generation_evaluator.py`). `--seed` in `parse_args()` (`wwb.py`) is "Text-to-image specific" | Known gap, not a regression |
+| `--model-type speech-recognition` on an omni HF model crashes, ignores `max_new_tokens` or returns a tuple | The generic audio-VLM path, `MultimodalTranscriber.transcribe()` (`speech_recognition_model_wrappers/model_wrappers.py`), calls `generate(max_new_tokens=...)` without `thinker_*` kwargs or `return_audio=False` | WWB fix in `MultimodalTranscriber`, or report it as the known gap and use llm_bench for omni ASR |
+| HF vs GenAI speech scores differ slightly | Greedy is configured per backend (HF `*_do_sample=False`, Optimum temperature 0, GenAI top_k=1) | Expected; compare the scores as a trend, not as an exact match |
+
+Omni speech-recognition goes through the generic audio-VLM path (`MultimodalTranscriber`, `GenAIMultimodalTranscriber`), not an omni-specific one. A model whose `model_type` is not in `OMNI_MODEL_TYPES`, such as a class B in-stream speech model, is not registered yet: that is enablement work, not a WWB bug ([omni.md Verdict](../model-checker/omni.md#verdict)). Known gaps: [omni.md Known gaps](../model-checker/omni.md#known-gaps).
 
 ### Step 2: Report Results
 
