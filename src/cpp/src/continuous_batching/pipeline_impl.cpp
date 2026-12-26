@@ -173,9 +173,13 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::generate_candidates_for
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
     // A model with static logits rows runs one request at a time: dynamic_split_fuse does not enforce max_num_seqs.
-    const size_t num_admitted = !m_model_runner->has_static_logits_rows() ? m_awaiting_requests.size()
+    const bool one_at_a_time = m_model_runner->has_static_logits_rows();
+    const size_t num_admitted = !one_at_a_time                                       ? m_awaiting_requests.size()
                                 : m_requests.empty() && !m_awaiting_requests.empty() ? 1
                                                                                      : 0;
+    if (one_at_a_time && num_admitted != 0) {
+        _restore_prefix(m_awaiting_requests.front());
+    }
     m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.begin() + num_admitted);
     m_awaiting_requests.erase(m_awaiting_requests.begin(), m_awaiting_requests.begin() + num_admitted);
     m_pipeline_metrics.requests = m_requests.size();
@@ -438,8 +442,10 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
-        initialize_prefix_cache(sequence_group);
-        sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
+        // Cached blocks are pinned from here on, so a request that has to wait restores them when it is admitted.
+        if (!m_model_runner->has_static_logits_rows()) {
+            _restore_prefix(sequence_group);
+        }
         m_awaiting_requests.push_back(sequence_group);
     }
 

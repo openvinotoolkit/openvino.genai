@@ -195,6 +195,11 @@ public:
         }
     }
 
+    void _restore_prefix(const SequenceGroup::Ptr& group) {
+        initialize_prefix_cache(group);
+        group->set_num_prefix_cache_hit_tokens(group->get_num_processed_tokens());
+    }
+
     virtual bool sync_embeddings_after_candidates() const {
         return !m_is_validation_mode_enabled;
     }
