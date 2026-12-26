@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include "openvino/core/visibility.hpp"
+#include "openvino/frontend/manager.hpp"
 #include "openvino/genai/llm_pipeline.hpp"
 #include "openvino/genai/perf_metrics.hpp"
 #include "openvino/genai/text_streamer.hpp"
@@ -19,6 +20,7 @@
 #include "speculative_decoding/stateful/fast_draft_strategy.hpp"
 #include "speculative_decoding/stateful/gemma4_mtp_strategy.hpp"
 #include "utils.hpp"
+#include "gguf_utils/gguf_modeling.hpp"
 #include "gguf_utils/gguf_utils.hpp"
 #include "gguf_utils/gguf_tokenizer.hpp"
 #include "model_desc.hpp"
@@ -160,6 +162,29 @@ std::pair<std::string, Any> draft_model(
     const std::string& device,
     const ov::AnyMap& properties) {
     auto [plugin_config, scheduler_config] = utils::extract_scheduler_config(properties);
+
+    if (is_gguf_model(models_path)) {
+        // A GGUF draft converts into its backbone and, for DFlash-2, a separate Markov head. It
+        // borrows the target's embedding, output head and tokenizer.
+        auto gguf_properties = gguf_utils::extract_gguf_properties(plugin_config);
+        plugin_config = gguf_properties.rest;
+        ov::frontend::FrontEndManager manager;
+        auto frontend = load_gguf_frontend(manager, {});
+        const auto models = convert_gguf_with_frontend(
+            *frontend,
+            models_path.string(),
+            {ov::frontend::gguf::pass::AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS});
+        auto model = get_gguf_language_model(models, models_path.string());
+        utils::dflash::apply_dflash_rt_info(model, plugin_config);
+        OPENVINO_ASSERT(plugin_config.count("dflash_mode"),
+                        "GGUF draft '",
+                        models_path.string(),
+                        "' is not a DFlash draft; only DFlash drafts can be loaded from GGUF.");
+        const auto markov_head = models.find("markov_head");
+        utils::dflash::read_markov_head(markov_head == models.end() ? nullptr : markov_head->second, plugin_config);
+        return {utils::DRAFT_MODEL_ARG_NAME,
+                Any::make<ModelDesc>(model, Tokenizer{}, device, plugin_config, scheduler_config, GenerationConfig{})};
+    }
 
     const bool is_mtp = std::filesystem::exists(models_path / "openvino_mtp_model.xml");
     const std::filesystem::path openvino_model_name = is_mtp ? "openvino_mtp_model.xml" : "openvino_model.xml";

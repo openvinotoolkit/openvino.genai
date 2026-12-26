@@ -387,7 +387,7 @@ TEST(GGUFTokenizer, ChatTemplateSupportsUndefinedAndAdjacentStringLiterals) {
 TEST(GGUFTokenizer, GPT4OSplitsCombiningMarksLikeLlamaCPU) {
     // Pinned llama.cpp 03fa73cb: "a\u0301" splits into "a" and the acute accent.
     const std::vector<int64_t> expected{0, 3};
-    for (const auto& pre : {"gpt-4o", "llama4"}) {
+    for (const auto& pre : {"gpt-4o", "llama4", "inkling2"}) {
         ov::genai::GGUFTokenizer tokenizer(combining_marks_config(pre));
         const auto ids = tokenizer.encode("a\xCC\x81", ov::genai::add_special_tokens(false)).input_ids;
         ASSERT_EQ(ids.get_size(), expected.size()) << pre;

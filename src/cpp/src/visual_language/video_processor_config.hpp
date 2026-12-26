@@ -26,6 +26,8 @@ public:
 
     // Muse Glimmer-specific config params.
     size_t max_video_frame_tokens = 144;
+    /// @brief Average-pooling factor applied to each video frame's patch grid before the merge.
+    size_t pool_size = 1;
 
     // Molmo2-specific config params (Molmo2VideoProcessor).
     /// @brief Frame sampling mode, e.g. "uniform_last_frame" or "fps".
@@ -47,6 +49,7 @@ public:
         read_json_param(parsed_json, "num_frames", num_frames);
         read_json_param(parsed_json, "fps", fps);
         read_json_param(parsed_json, "max_video_frame_tokens", max_video_frame_tokens);
+        read_json_param(parsed_json, "pool_size", pool_size);
         read_json_param(parsed_json, "frame_sample_mode", frame_sample_mode);
         read_json_param(parsed_json, "max_fps", max_fps);
         read_json_param(parsed_json, "sampling_fps", sampling_fps);
