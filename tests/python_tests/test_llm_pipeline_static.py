@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from openvino_genai import (
+    ContinuousBatchingPipeline,
     GenerationConfig,
     GenerationFinishReason,
     Tokenizer,
@@ -669,6 +670,13 @@ def test_npu_paged_kernel_refusals(
     save_npu_paged_kernel_model(llm_model.models_path, tmp_path, input_changes, version)
     with pytest.raises(RuntimeError, match=message):
         LLMPipeline(tmp_path, "NPU", **properties)
+
+
+@pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
+def test_npu_paged_kernel_is_refused_by_continuous_batching_pipeline(llm_model: OVConvertedModelSchema, tmp_path: Path):
+    save_npu_paged_kernel_model(llm_model.models_path, tmp_path, {}, 1)
+    with pytest.raises(RuntimeError, match="LLMPipeline and VLMPipeline only"):
+        ContinuousBatchingPipeline(tmp_path, SchedulerConfig(), "NPU")
 
 
 # A CPU main model with an NPU draft model stays on stateful speculative decoding with an explicit

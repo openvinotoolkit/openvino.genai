@@ -22,10 +22,10 @@ public:
                                  std::optional<ov::Tensor> prompt_ids,
                                  std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) override {
         // Refused here: an error in step() fails every later request of the pipeline.
-        OPENVINO_ASSERT(
-            !sampling_params.echo && sampling_params.num_beams == 1 && sampling_params.num_return_sequences == 1,
-            "This model returns the logits of one token per step: echo, beam search and several return "
-            "sequences are not supported");
+        OPENVINO_ASSERT(!sampling_params.echo && sampling_params.num_beams == 1 &&
+                            sampling_params.num_return_sequences == 1 && !sampling_params.is_tree_search(),
+                        "This model returns the logits of one token per step: echo, beam search, tree search and "
+                        "several return sequences are not supported");
         return ContinuousBatchingImpl::add_request(request_id,
                                                    input_ids,
                                                    sampling_params,

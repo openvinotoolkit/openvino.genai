@@ -1151,6 +1151,8 @@ public:
                                 " token per step, ",
                                 gather_indices_values.size(),
                                 " are needed");
+                // A prefill chunk before the last one samples nothing: the kernel must not read a leftover index
+                std::memset(gather_indices.data(), 0, gather_indices.get_byte_size());
             } else {
                 gather_indices.set_shape({gather_indices_values.size()});
             }

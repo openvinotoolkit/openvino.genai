@@ -25,6 +25,7 @@
 #include "gguf_utils/gguf_tokenizer.hpp"
 #include "openvino/genai/gguf.hpp"
 #include "model_desc.hpp"
+#include "npu_paged_kernel.hpp"
 #include "visual_language/inputs_embedder.hpp"
 #include "visual_language/multimodal_inputs.hpp"
 #include "json_utils.hpp"
@@ -91,6 +92,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
         utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
     auto model = utils::read_model(models_path,
         utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
+    utils::assert_not_npu_paged_kernel(model);
     const auto gguf_properties = gguf_utils::extract_gguf_properties(properties_without_draft_model);
     auto properties_without_draft_model_without_gguf = gguf_properties.rest;
     properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
@@ -237,6 +239,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         utils::extract_extensions_to_core(properties_without_draft_model, gguf_frontend_registers_extensions_separately);
     auto model = utils::read_model(models_path,
         utils::get_model_properties(properties_without_draft_model, "language_model"), frontend_extensions);
+    utils::assert_not_npu_paged_kernel(model);
     auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
     properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = models_path;
 
@@ -356,6 +359,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
 
     utils::extract_extensions_to_core(properties_without_draft_model);
     auto model = utils::singleton_core().read_model(model_str, weights_tensor);
+    utils::assert_not_npu_paged_kernel(model);
 
     auto rt_info = model->get_rt_info();
     std::shared_ptr<InputsEmbedder> embedder = nullptr;
@@ -425,6 +429,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
 
     utils::extract_extensions_to_core(properties_without_draft_model);
     auto model = utils::singleton_core().read_model(model_pair.first, model_pair.second);
+    utils::assert_not_npu_paged_kernel(model);
 
     auto rt_info = model->get_rt_info();
     std::filesystem::path directory;

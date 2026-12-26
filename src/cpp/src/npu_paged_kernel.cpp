@@ -82,6 +82,12 @@ bool is_npu_paged_kernel(const std::shared_ptr<ov::Model>& model) {
     return model->has_rt_info("npu_paged_kernel");
 }
 
+void assert_not_npu_paged_kernel(const std::shared_ptr<ov::Model>& model) {
+    OPENVINO_ASSERT(
+        !is_npu_paged_kernel(model),
+        "A model with paged attention in its own NPU kernel is supported by LLMPipeline and VLMPipeline only");
+}
+
 bool use_npu_paged_kernel(const std::string& device,
                           const std::shared_ptr<ov::Model>& model,
                           const ov::AnyMap& properties) {
