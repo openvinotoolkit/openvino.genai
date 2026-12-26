@@ -160,8 +160,8 @@ Known limitations are isolated from the passing cases:
 | Mamba2 explicit PA/continuous batching | Non-strict xfail: no SDPA node for PA conversion |
 | Nemotron-H explicit PA/continuous batching | Non-strict xfail: SelectiveSSM fusion-count check fails during PA conversion |
 | Gemma2 explicit PA/continuous batching | Non-strict xfail: soft-capped attention has no SDPA node for PA conversion; automatic fallback passes |
-| Qwen4 explicit PA/continuous batching | Non-strict xfail, [#5167](https://github.com/openvinotoolkit/openvino.genai/pull/5167): only the stateful pipeline feeds the split n-gram lookup; automatic fallback passes |
 | LFM3 prefix-caching continuous batching | Non-strict xfail, [CVS-196941](https://jira.devtools.intel.com/browse/CVS-196941): restored cached state changes log probabilities by up to 0.047 on the synthetic fixture (token IDs match) |
+| Qwen4 prefix-caching continuous batching | Non-strict xfail, [CVS-196941](https://jira.devtools.intel.com/browse/CVS-196941): restored cached state changes log probabilities by up to 0.04 on the synthetic fixture, which flips the fifth generated token |
 | Qwen3.5/Qwen3.5-MoE prefix-caching continuous batching | Non-strict xfail, [CVS-196941](https://jira.devtools.intel.com/browse/CVS-196941): restored GatedDeltaNet state changes log probabilities by about 3e-3 on synthetic fixtures (token IDs match; LFM2 restores exactly) |
 
 Expected failures still execute. Unexpected passes are reported as XPASS without failing

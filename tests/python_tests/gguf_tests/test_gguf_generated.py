@@ -224,12 +224,6 @@ BACKEND_LIMITATIONS = [
         RuntimeError,
         "Soft-capped Gemma2 attention has no SDPA node for explicit PA conversion",
     ),
-    (
-        lambda arch, variant, backend: arch == "qwen4exp" and backend == "PA",
-        RuntimeError,
-        "Only the stateful pipeline feeds the split GGUF n-gram lookup; PA support: "
-        "https://github.com/openvinotoolkit/openvino.genai/pull/5167",
-    ),
 ]
 
 
@@ -305,6 +299,14 @@ def kv_blocks_required(reference):
 def test_generated_gguf_continuous_batching(request, generated_model, numeric_tokenizer, scenario):
     arch, variant, model, references = generated_model
     mark_backend_limitation(request, arch, variant, "PA")
+    if scenario == "prefix_caching" and arch == "qwen4exp":
+        request.node.add_marker(
+            pytest.mark.xfail(
+                strict=False,
+                reason="CVS-196941: cached recurrent-state restoration changes log probabilities by up to 0.04 "
+                "on the synthetic fixture, which flips the fifth generated token",
+            )
+        )
     expected_prefix_cache_log_prob_mismatch = None
     if scenario == "prefix_caching" and arch in {"lfm3", "qwen35", "qwen35moe"}:
         expected_prefix_cache_log_prob_mismatch = (

@@ -19,7 +19,6 @@
 #include "speculative_decoding/stateful/fast_draft_strategy.hpp"
 #include "speculative_decoding/stateful/gemma4_mtp_strategy.hpp"
 #include "utils.hpp"
-#include "logger.hpp"
 #include "gguf_utils/gguf_utils.hpp"
 #include "gguf_utils/gguf_tokenizer.hpp"
 #include "model_desc.hpp"
@@ -97,23 +96,17 @@ bool should_use_stateful_pipeline(bool is_npu_requested,
                                   bool has_draft_model,
                                   const std::string& attention_backend,
                                   const std::shared_ptr<ov::Model>& main_model,
-                                  const ov::AnyMap& properties,
-                                  const ov::AnyMap& user_properties) {
+                                  const ov::AnyMap& properties) {
     if (is_npu_requested) {
         return true;
     }
-    // Only the stateful pipeline feeds the split GGUF n-gram lookup.
+    // Both pipelines feed the split GGUF n-gram lookup.
     if (ov::genai::gguf_utils::has_gguf_ngram_embeddings_model(main_model)) {
         // The file's own MTP draft is routed to continuous batching before this check.
         OPENVINO_ASSERT(!has_draft_model,
                         "GGUF models with n-gram embeddings support speculative decoding only with their own MTP "
                         "draft (speculative_type=\"mtp\")");
-        OPENVINO_ASSERT(!ov::genai::utils::explicitly_requires_paged_attention(user_properties),
-                        "GGUF models with n-gram embeddings support only the SDPA attention backend. "
-                        "Remove ATTENTION_BACKEND=PA and the scheduler config.");
-        if (attention_backend == ov::genai::PA_BACKEND)
-            GENAI_INFO("GGUF model with a split n-gram lookup runs with the SDPA attention backend");
-        return true;
+        return attention_backend != ov::genai::PA_BACKEND;
     }
     if (has_draft_model && attention_backend == ov::genai::SDPA_BACKEND) {
         OPENVINO_ASSERT(ov::genai::is_gemma4_mtp_model_pair(main_model, peek_draft_model(properties)),
@@ -361,8 +354,7 @@ ov::genai::LLMPipeline::LLMPipeline(
                                                               device_properties,
                                                               generation_config,
                                                               models_path);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties,
-                                            user_properties)) {
+    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
         m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
     } else if (utils::explicitly_requires_paged_attention(user_properties)) {
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
@@ -444,8 +436,7 @@ ov::genai::LLMPipeline::LLMPipeline(
                                                               device_properties,
                                                               generation_config,
                                                               models_path);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties,
-                                            user_properties)) {
+    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
         m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
     } else if (utils::explicitly_requires_paged_attention(user_properties)) {
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
@@ -505,8 +496,7 @@ ov::genai::LLMPipeline::LLMPipeline(
                                                               device,
                                                               device_properties,
                                                               generation_config);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties,
-                                            user_properties)) {
+    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
         m_pimpl = StatefulPipeline::create(
             model,
             tokenizer,
