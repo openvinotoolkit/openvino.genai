@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "dflash_strategy.hpp"
+#include "continuous_batching/pipeline_impl.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -133,7 +134,16 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
     // The budget never limits a draft window, so the scheduler never splits a bidirectional block. A draft
     // step is still bounded by the target's previous step plus one block per request.
     draft_scheduler_config.num_linear_attention_blocks = 0;
-    draft_scheduler_config.max_num_batched_tokens = std::numeric_limits<size_t>::max();
+    // A draft step covers the target's previous step (<= main max_num_batched_tokens) plus one candidate block per
+    // request, so with sliding-window KV trimming (opt-in) a bounded budget with slack never limits a draft window
+    // and lets the draft's sliding-window layers be trimmed as well.
+    constexpr size_t kSwaTrimDraftBudgetSlack = 256;
+    if (is_swa_kv_trim_requested(main_scheduler_config)) {
+        draft_scheduler_config.max_num_batched_tokens =
+            main_scheduler_config.max_num_batched_tokens + kSwaTrimDraftBudgetSlack;
+    } else {
+        draft_scheduler_config.max_num_batched_tokens = std::numeric_limits<size_t>::max();
+    }
 
     m_tokenizer = main_model_desc.tokenizer;
     m_generation_config = main_model_desc.generation_config;

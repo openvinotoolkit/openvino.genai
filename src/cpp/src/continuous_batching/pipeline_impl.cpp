@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <map>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -23,6 +25,12 @@
 #include "continuous_batching/pipeline_impl.hpp"
 #include "lora/helper.hpp"
 #include "openvino/genai/text_streamer.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "utils.hpp"
 
@@ -87,9 +95,88 @@ struct overloaded : Ts... {
 template <class... Ts>
 overloaded(Ts...) -> overloaded<Ts...>;
 
+// Opt-in (OV_GENAI_SWA_KV_TRIM=1) release of KV blocks of sliding-window attention layers that left the window.
+// Requires per-layer block indices, bounded chunked prefill and no prefix caching / eviction / sparse attention.
+bool is_swa_kv_trim_requested(const SchedulerConfig& scheduler_config) {
+    const char* env = std::getenv("OV_GENAI_SWA_KV_TRIM");
+    if (!env || std::string(env) != "1") {
+        return false;
+    }
+    const bool ok = !scheduler_config.use_cache_eviction && !scheduler_config.use_sparse_attention &&
+                    !scheduler_config.enable_prefix_caching && scheduler_config.dynamic_split_fuse &&
+                    scheduler_config.max_num_batched_tokens <= (size_t{1} << 20);
+    if (!ok) {
+        GENAI_WARN("OV_GENAI_SWA_KV_TRIM=1 ignored: it needs dynamic_split_fuse, bounded max_num_batched_tokens "
+                   "and disabled prefix caching / cache eviction / sparse attention");
+    }
+    return ok;
+}
+
+// Recursively constant-folds a small subgraph; returns nullptr if it depends on non-constant nodes.
+static std::shared_ptr<ov::Node> fold_to_constant(const ov::Output<ov::Node>& output, int depth = 0) {
+    auto node = output.get_node_shared_ptr();
+    if (ov::is_type<ov::op::v0::Constant>(node)) {
+        return node;
+    }
+    if (depth > 8 || ov::is_type<ov::op::v0::Parameter>(node)) {
+        return nullptr;
+    }
+    ov::OutputVector folded_inputs;
+    for (const auto& input : node->input_values()) {
+        auto c = fold_to_constant(input, depth + 1);
+        if (!c) {
+            return nullptr;
+        }
+        folded_inputs.push_back(c->output(0));
+    }
+    ov::OutputVector result(node->get_output_size());
+    if (!node->constant_fold(result, folded_inputs) || result.empty()) {
+        return nullptr;
+    }
+    return result[output.get_index()].get_node_shared_ptr();
+}
+
+// Returns per-KV-layer sliding window (0 = full attention) read from the PagedAttention ops, indexed by key_cache.<N>.
+static std::vector<size_t> get_kv_sliding_windows(const std::shared_ptr<ov::Model>& model) {
+    std::map<size_t, size_t> windows;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (std::string(op->get_type_info().name) != "PagedAttentionExtension" || op->get_input_size() <= 10) {
+            continue;
+        }
+        const auto key_cache = ov::as_type_ptr<ov::op::v0::Parameter>(op->get_input_node_shared_ptr(3));
+        if (!key_cache) {
+            return {};
+        }
+        const std::string name = key_cache->get_friendly_name();
+        const auto pos = name.find("key_cache.");
+        if (pos == std::string::npos) {
+            return {};
+        }
+        const size_t layer = std::stoul(name.substr(pos + std::string("key_cache.").size()));
+        // sliding_window is a constant expression (e.g. Subtract/Multiply of Constants): fold it
+        std::shared_ptr<ov::Node> src = fold_to_constant(op->input_value(10));
+        const auto window = ov::as_type_ptr<ov::op::v0::Constant>(src);
+        if (!window || ov::shape_size(window->get_shape()) != 1) {
+            return {};  // unknown window: disable trimming for the whole model
+        }
+        const auto value = window->cast_vector<int64_t>()[0];
+        windows[layer] = value > 0 ? static_cast<size_t>(value) : 0;
+    }
+    std::vector<size_t> result;
+    for (size_t i = 0; i < windows.size(); ++i) {
+        const auto it = windows.find(i);
+        if (it == windows.end()) {
+            return {};
+        }
+        result.push_back(it->second);
+    }
+    return result;
+}
+
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config) {
     const bool need_per_layer_kv_cache_control = scheduler_config.use_cache_eviction;
+    const bool need_per_layer_block_indices = need_per_layer_kv_cache_control || is_swa_kv_trim_requested(scheduler_config);
     const bool allow_cache_rotation = scheduler_config.cache_eviction_config.apply_rotation;
     const bool allow_xattention = scheduler_config.use_sparse_attention &&
                                   scheduler_config.sparse_attention_config.mode == SparseAttentionMode::XATTENTION;
@@ -97,7 +184,7 @@ void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
     const bool allow_adaptive_rkv = scheduler_config.use_cache_eviction &&
                                     scheduler_config.cache_eviction_config.aggregation_mode == AggregationMode::ADAPTIVE_RKV;
 
-    ov::pass::SDPAToPagedAttention(need_per_layer_kv_cache_control,
+    ov::pass::SDPAToPagedAttention(need_per_layer_block_indices,
                                    need_per_layer_kv_cache_control,
                                    allow_score_aggregation,
                                    allow_cache_rotation,
@@ -230,8 +317,28 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     };
     const size_t hidden_state_bytes_per_token =
         normalized_config.enable_prefix_caching ? get_hidden_state_bytes_per_token(compiled_model) : 0;
-    auto cache_orchestrator =
-        CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
+    // Trimming needs per-layer block index inputs, which the model only has if it was converted with them.
+    const bool model_has_per_layer_block_indices = [&] {
+        for (const auto& parameter : model->get_parameters()) {
+            if (parameter->get_friendly_name() == "block_indices.0") {
+                return true;
+            }
+        }
+        return false;
+    }();
+    std::vector<size_t> kv_sliding_windows;
+    if (all_gpu_device && model_has_per_layer_block_indices && is_swa_kv_trim_requested(normalized_config)) {
+        kv_sliding_windows = get_kv_sliding_windows(model);
+        if (kv_sliding_windows.empty()) {
+            GENAI_WARN("SWA KV trimming disabled: cannot read constant sliding_window of all PagedAttention layers");
+        }
+    }
+    auto cache_orchestrator = CacheOrchestrator::create(infer_request,
+                                                        normalized_config,
+                                                        get_available_memory,
+                                                        hidden_state_bytes_per_token,
+                                                        kv_sliding_windows,
+                                                        model_has_per_layer_block_indices);
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 
     if (cache_orchestrator->has_kv_cache()) {
@@ -389,6 +496,19 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     }
     OPENVINO_ASSERT(sampling_params_copy.max_length > prompt_len,
                     "'max_length' must be greater than the number of prompt tokens");
+    if (m_scheduler->has_sliding_window_trimming()) {
+        // Blocks that left the sliding window are released and cannot be restored, so a speculative rollback
+        // (up to num_assistant_tokens) must stay within the margin kept by the trimming.
+        const size_t max_rollback = sampling_params_copy.num_assistant_tokens.value_or(0) + 1;
+        OPENVINO_ASSERT(max_rollback <= CacheOrchestrator::SWA_TRIM_ROLLBACK_TOKENS,
+                        "Sliding-window KV trimming keeps only ", CacheOrchestrator::SWA_TRIM_ROLLBACK_TOKENS,
+                        " tokens of rollback margin, but num_assistant_tokens + 1 = ", max_rollback,
+                        ". Reduce num_assistant_tokens or unset OV_GENAI_SWA_KV_TRIM.");
+        OPENVINO_ASSERT(sampling_params_copy.num_return_sequences <= CacheOrchestrator::swa_trim_max_sequences(),
+                        "Sliding-window KV trimming is sized for ", CacheOrchestrator::swa_trim_max_sequences(),
+                        " concurrent sequence(s) but the request asks for ", sampling_params_copy.num_return_sequences,
+                        ". Increase OV_GENAI_SWA_KV_TRIM_SEQS or unset OV_GENAI_SWA_KV_TRIM.");
+    }
     if (m_is_validation_mode_enabled && sampling_params_copy.is_assisting_generation()) {
         // The scheduler runs the validation windows of all sequences of a request in one forward, so a request whose
         // windows exceed the budget would fail every request of the pipeline. A confidence-driven draft proposes at
@@ -432,6 +552,19 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
         _throw_if_failed();
         initialize_prefix_cache(sequence_group);
         sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
+        if (m_scheduler->has_sliding_window_trimming()) {
+            size_t total_seqs = sequence_group->num_total_seqs();
+            for (const auto& r : m_requests) {
+                total_seqs += r->num_total_seqs();
+            }
+            for (const auto& r : m_awaiting_requests) {
+                total_seqs += r->num_total_seqs();
+            }
+            OPENVINO_ASSERT(total_seqs <= CacheOrchestrator::swa_trim_max_sequences(),
+                            "Sliding-window KV trimming is sized for ", CacheOrchestrator::swa_trim_max_sequences(),
+                            " concurrent sequence(s), but ", total_seqs,
+                            " would be active. Increase OV_GENAI_SWA_KV_TRIM_SEQS or unset OV_GENAI_SWA_KV_TRIM.");
+        }
         m_awaiting_requests.push_back(sequence_group);
     }
 
@@ -894,6 +1027,16 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
 
     _publish_completed_cache_blocks(scheduler_output);
     _cache_completed_hidden_state_blocks(scheduler_output);
+
+    // Release KV blocks of sliding-window layers that left the window (after sampling/rollback of this step).
+    if (m_scheduler->has_sliding_window_trimming()) {
+        for (size_t seq_group_id : scheduler_output.m_scheduled_sequence_groups_ids) {
+            const SequenceGroup::Ptr& sequence_group = m_requests[seq_group_id];
+            for (const auto& sequence : sequence_group->get_sequences()) {
+                m_scheduler->trim_sliding_window(sequence->get_id(), sequence_group->get_num_processed_tokens());
+            }
+        }
+    }
 
     // Promote the committed linear-attention state to the correct physical row for any
     // Commit after sampling rewinds the accepted prefix and before fork/free can release LA rows.

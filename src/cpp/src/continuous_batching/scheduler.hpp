@@ -480,6 +480,14 @@ public:
         m_cache_orchestrator->free_sequence(seq_id);
     }
 
+    bool has_sliding_window_trimming() const {
+        return m_cache_orchestrator->has_sliding_window_trimming();
+    }
+
+    size_t trim_sliding_window(uint64_t seq_id, size_t processed_tokens) {
+        return m_cache_orchestrator->trim_sliding_window(seq_id, processed_tokens);
+    }
+
     void fork_sequence(uint64_t parent_id, uint64_t child_id) {
         m_cache_orchestrator->fork_sequence(parent_id, child_id);
     }

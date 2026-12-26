@@ -12,6 +12,9 @@
 
 namespace ov::genai {
 
+// Whether opt-in sliding-window KV trimming (OV_GENAI_SWA_KV_TRIM=1) is requested and allowed by the config.
+bool is_swa_kv_trim_requested(const SchedulerConfig& scheduler_config);
+
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config);
 
