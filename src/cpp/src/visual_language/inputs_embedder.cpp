@@ -7,6 +7,8 @@
 #include "visual_language/clip.hpp"
 #include "visual_language/vision_encoder.hpp"
 #include "visual_language/embedding_model.hpp"
+#include "visual_language/vlm_model_source.hpp"
+#include "gguf_utils/gguf_utils.hpp"
 
 #include "visual_language/qwen2vl/classes.hpp"
 #include "visual_language/qwen2_5_vl/classes.hpp"
@@ -408,6 +410,112 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
     }
 }
 
+InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings,
+                               const Tokenizer& tokenizer,
+                               const std::string& device,
+                               const ov::AnyMap& properties,
+                               const std::shared_ptr<ov::Model>& ngram_embeddings) {
+    class TextInputsEmbedder : public IInputsEmbedder {
+    public:
+        TextInputsEmbedder(const Tokenizer& tokenizer,
+                           EmbeddingsModel::Ptr embedding,
+                           const std::shared_ptr<ov::Model>& ngram_embeddings,
+                           const ov::AnyMap& properties)
+            : IInputsEmbedder(VLMConfig{}, tokenizer, std::move(embedding)) {
+            if (ngram_embeddings)
+                m_ngram_lookup = std::make_unique<gguf_utils::GGUFNgramLookup>(ngram_embeddings, properties);
+        }
+
+        std::vector<EncodedImage> encode_images(const std::vector<ov::Tensor>& images) override {
+            OPENVINO_ASSERT(images.empty(), "This text-only model does not accept images.");
+            return {};
+        }
+
+        ov::Tensor get_inputs_embeds(const std::string& prompt,
+                                     const std::vector<EncodedImage>& images,
+                                     VLMPerfMetrics& metrics,
+                                     bool,
+                                     const std::vector<size_t>&) override {
+            OPENVINO_ASSERT(images.empty(), "This text-only model does not accept images.");
+            auto ids = get_encoded_input_ids(prompt, metrics);
+            CircularBufferQueueElementGuard<EmbeddingsRequest> guard(m_embedding->get_request_queue().get());
+            auto embeddings = get_text_embedding(guard.get(), ids, metrics);
+            ov::Tensor copy(embeddings.get_element_type(), embeddings.get_shape());
+            embeddings.copy_to(copy);
+            if (m_ngram_lookup)
+                set_prompt_ngram_inputs(ids);
+            return copy;
+        }
+
+        NormalizedPrompt normalize_prompt(const std::string& prompt,
+                                          size_t,
+                                          const std::vector<EncodedImage>& images) const override {
+            OPENVINO_ASSERT(images.empty(), "This text-only model does not accept images.");
+            return {prompt, {}, {}, {}};
+        }
+
+        const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override {
+            return m_lm_extra_inputs;
+        }
+
+        std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
+        get_ngram_embeddings_callback() override {
+            if (!m_ngram_lookup)
+                return nullptr;
+            return [this](const ov::Tensor& input_ids, const ov::Tensor& ngram_history) {
+                return m_ngram_lookup->lookup(input_ids, ngram_history);
+            };
+        }
+
+        std::unordered_map<std::string, ov::Tensor> get_token_prompt_lm_extra_inputs(const ov::Tensor& ids) override {
+            if (!m_ngram_lookup)
+                return {};
+            return make_ngram_inputs(ids, m_ngram_lookup->make_history({}));
+        }
+
+        void start_chat() override {
+            IInputsEmbedder::start_chat();
+            m_lm_extra_inputs.clear();
+        }
+
+        void finish_chat() override {
+            IInputsEmbedder::finish_chat();
+            m_lm_extra_inputs.clear();
+        }
+
+    private:
+        std::unique_ptr<gguf_utils::GGUFNgramLookup> m_ngram_lookup;
+        std::unordered_map<std::string, ov::Tensor> m_lm_extra_inputs;
+
+        std::unordered_map<std::string, ov::Tensor> make_ngram_inputs(const ov::Tensor& ids,
+                                                                      const ov::Tensor& history) {
+            ov::Tensor new_history;
+            auto embeddings = m_ngram_lookup->lookup(ids, history, &new_history);
+            // new_ngram_history seeds the history of generated tokens; it is not a language model input.
+            return {{"ngram_embeddings", std::move(embeddings)}, {"ngram_history", std::move(new_history)}};
+        }
+        // The history holds the tokens before the prompt: none for a new sequence, the cached tail of the
+        // conversation when the KV cache is reused.
+        void set_prompt_ngram_inputs(const ov::Tensor& ids) {
+            std::span<const int64_t> preceding;
+            if (m_is_chat_conversation && !m_cache_state.needs_reset()) {
+                const auto& cached = m_cache_state.get_state();
+                OPENVINO_ASSERT(cached.size() >= ids.get_size(), "The token cache is shorter than the current prompt.");
+                preceding = std::span<const int64_t>(cached).first(cached.size() - ids.get_size());
+            }
+            m_lm_extra_inputs = make_ngram_inputs(ids, m_ngram_lookup->make_history(preceding));
+        }
+    };
+    m_impl = std::make_shared<TextInputsEmbedder>(
+        tokenizer,
+        EmbeddingsModel::create(VLMModelPtrMapSource({{"text_embeddings", text_embeddings}}, TemporaryDirectory{}),
+                                1.0f,
+                                device,
+                                properties),
+        ngram_embeddings,
+        properties);
+}
+
 ov::Tensor InputsEmbedder::get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings, const std::vector<size_t>& image_sequence) {
     return m_impl->get_inputs_embeds(prompt, images, metrics, recalculate_merged_embeddings, image_sequence);
 }
@@ -445,6 +553,10 @@ std::function<ov::Tensor(const ov::Tensor& new_input_ids)> InputsEmbedder::get_p
 std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
 InputsEmbedder::get_ngram_embeddings_callback() {
     return m_impl->get_ngram_embeddings_callback();
+}
+
+std::unordered_map<std::string, ov::Tensor> InputsEmbedder::get_token_prompt_lm_extra_inputs(const ov::Tensor& input_ids) {
+    return m_impl->get_token_prompt_lm_extra_inputs(input_ids);
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedder::encode_images(const std::vector<ov::Tensor>& images) {
