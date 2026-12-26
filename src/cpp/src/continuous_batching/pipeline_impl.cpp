@@ -172,8 +172,12 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::generate_candidates_for
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-    m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.end());
-    m_awaiting_requests.clear();
+    // A model with static logits rows runs one request at a time: dynamic_split_fuse does not enforce max_num_seqs.
+    const size_t num_admitted = !m_model_runner->has_static_logits_rows() ? m_awaiting_requests.size()
+                                : m_requests.empty() && !m_awaiting_requests.empty() ? 1
+                                                                                     : 0;
+    m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.begin() + num_admitted);
+    m_awaiting_requests.erase(m_awaiting_requests.begin(), m_awaiting_requests.begin() + num_admitted);
     m_pipeline_metrics.requests = m_requests.size();
 }
 

@@ -1209,16 +1209,30 @@ VLMPipeline::VLMPipeline(
         auto language_model = utils::singleton_core().read_model(
             models_dir / "openvino_language_model.xml", {}, utils::get_model_properties(properties, "language_model"));
         if (utils::use_npu_paged_kernel(device, language_model, properties)) {
-            auto [device_properties, scheduler_config] = utils::npu_paged_kernel_config(language_model, properties);
+            auto [device_properties, scheduler_config] = utils::npu_paged_kernel_config(language_model, properties, true);
             const Tokenizer tokenizer(models_dir);
             // The kernel is the language model only: the embedding models run on the CPU, without the NPU's properties
-            ov::AnyMap embedder_properties;
-            for (const auto& property : device_properties) {
-                if (property.first.rfind("NPU", 0) != 0 && property.first.rfind("OV_", 0) != 0) {
-                    embedder_properties.insert(property);
+            const auto without_npu_properties = [](const ov::AnyMap& source) {
+                ov::AnyMap result;
+                for (const auto& property : source) {
+                    if (property.first.rfind("NPU", 0) != 0 && property.first.rfind("OV_", 0) != 0) {
+                        result.insert(property);
+                    }
                 }
+                return result;
+            };
+            ov::AnyMap embedder_properties = without_npu_properties(device_properties);
+            if (const auto it = embedder_properties.find(utils::PER_MODEL_PROPERTIES); it != embedder_properties.end()) {
+                ov::AnyMap roles;
+                for (const auto& [role, role_properties] : it->second.as<ov::AnyMap>()) {
+                    roles[role] = without_npu_properties(role_properties.as<ov::AnyMap>());
+                }
+                it->second = roles;
             }
             auto embedder = std::make_shared<InputsEmbedder>(models_dir, tokenizer, "CPU", embedder_properties);
+            OPENVINO_ASSERT(
+                !utils::has_input(language_model, "per_layer_inputs") || embedder->get_per_layer_embeddings_callback(),
+                "The model takes per_layer_inputs, which the embedding models of this VLM do not produce");
             m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(
                 language_model,
                 embedder,

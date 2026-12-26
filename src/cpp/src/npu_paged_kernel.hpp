@@ -21,9 +21,10 @@ bool use_npu_paged_kernel(const std::string& device,
                           const ov::AnyMap& properties);
 
 /// @brief Plugin properties and scheduler config of such a model: its static shapes set the KV blocks and the longest
-/// prefill step. Throws if continuous batching cannot drive the model.
+/// prefill step. Throws if continuous batching cannot drive the model, fed with embeddings or with token ids.
 std::pair<ov::AnyMap, SchedulerConfig> npu_paged_kernel_config(const std::shared_ptr<ov::Model>& model,
-                                                               const ov::AnyMap& properties);
+                                                               const ov::AnyMap& properties,
+                                                               bool takes_embeddings);
 
 }  // namespace utils
 }  // namespace genai

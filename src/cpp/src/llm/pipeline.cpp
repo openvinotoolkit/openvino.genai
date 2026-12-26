@@ -74,7 +74,7 @@ std::unique_ptr<ov::genai::ContinuousBatchingAdapter> make_npu_paged_kernel_pipe
     const ov::AnyMap& properties,
     const ov::genai::GenerationConfig& generation_config,
     const std::filesystem::path& models_path = {}) {
-    auto [device_properties, scheduler_config] = ov::genai::utils::npu_paged_kernel_config(model, properties);
+    auto [device_properties, scheduler_config] = ov::genai::utils::npu_paged_kernel_config(model, properties, false);
     return std::make_unique<ov::genai::ContinuousBatchingAdapter>(model,
                                                                   tokenizer,
                                                                   scheduler_config,

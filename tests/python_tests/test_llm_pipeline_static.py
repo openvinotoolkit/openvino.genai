@@ -615,7 +615,18 @@ def sparse_attention_config() -> SchedulerConfig:
         pytest.param({}, 2, {"NPU_USE_NPUW": "NO"}, "interface version 2", id="other_version"),
         pytest.param({}, 1, {}, "set NPU_USE_NPUW=NO", id="npuw_not_off"),
         pytest.param(
-            {"extra": (ov.Type.i32, [1])}, 1, {"NPU_USE_NPUW": "NO"}, "does not fill the input extra", id="unknown_input"
+            {"extra": (ov.Type.i32, [1])},
+            1,
+            {"NPU_USE_NPUW": "NO"},
+            "does not fill the input extra",
+            id="unknown_input",
+        ),
+        pytest.param(
+            {"token_type_ids": (ov.Type.i64, [8, 1])},
+            1,
+            {"NPU_USE_NPUW": "NO"},
+            "does not fill the input token_type_ids",
+            id="input_of_another_route",
         ),
         pytest.param(
             {"sampled_tokens_indices": (ov.Type.i64, [2])},
