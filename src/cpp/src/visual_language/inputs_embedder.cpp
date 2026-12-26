@@ -37,6 +37,7 @@
 #include "visual_language/lfm3_vl/classes.hpp"
 
 #include "continuous_batching/timer.hpp"
+#include "openvino/runtime/auto/properties.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -315,6 +316,19 @@ const std::unordered_map<std::string, ov::Tensor>& InputsEmbedder::IInputsEmbedd
 const std::set<int64_t>& InputsEmbedder::IInputsEmbedder::get_suppressed_token_ids() const {
     static const std::set<int64_t> empty_set;
     return empty_set;
+}
+
+std::pair<std::string, ov::AnyMap> embedding_models_placement(const std::string& device, ov::AnyMap properties) {
+    if (device.find("NPU") == std::string::npos) {
+        return {device, std::move(properties)};
+    }
+    auto device_properties = utils::pop_or_default<ov::AnyMap>(properties, ov::device::properties.name(), {});
+    auto auto_properties = utils::pop_or_default<ov::AnyMap>(device_properties, "AUTO", {});
+    auto_properties.insert(ov::device::priorities("CPU"));
+    auto_properties.insert(ov::intel_auto::enable_startup_fallback(false));
+    device_properties["AUTO"] = auto_properties;
+    properties[ov::device::properties.name()] = device_properties;
+    return {"AUTO", std::move(properties)};
 }
 
 InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,

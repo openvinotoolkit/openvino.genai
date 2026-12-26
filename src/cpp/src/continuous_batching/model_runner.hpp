@@ -424,6 +424,8 @@ class ModelRunner {
 
     std::shared_ptr<InputsEmbedder> m_inputs_embedder;
 
+    std::set<std::string> m_static_inputs;
+
     // Cached pre-allocated tensors to avoid CPU->GPU copy
     ov::Tensor m_cached_input_ids;
     ov::Tensor m_cached_inputs_embeds;
@@ -567,6 +569,16 @@ public:
 
     const BlockDiversityForEachSubsequence& get_last_block_diversities() const {
         return m_last_block_diversities;
+    }
+
+    // For a model whose inputs can't be resized: a static input keeps its shape and is filled from the front.
+    void use_static_inputs() {
+        const ov::CompiledModel compiled_model = m_request.get_compiled_model();
+        for (const auto& input : compiled_model.inputs()) {
+            if (input.get_partial_shape().is_static()) {
+                m_static_inputs.insert(input.get_names().begin(), input.get_names().end());
+            }
+        }
     }
 
     void set_cache_rotation_trig_lut(ov::Tensor&& rotation_trig_lut) {
@@ -1132,7 +1144,18 @@ public:
         if (matmul_gathering_is_available) {
             // use pre-allocated tensor for gather_indices as well
             ov::Tensor gather_indices = m_request.get_tensor("sampled_tokens_indices");
-            gather_indices.set_shape({gather_indices_values.size()});
+            if (_is_static_input("sampled_tokens_indices")) {  // the model's logits have this many rows
+                OPENVINO_ASSERT(gather_indices_values.size() <= gather_indices.get_size(),
+                                "The model returns the logits of ",
+                                gather_indices.get_size(),
+                                " token per step, ",
+                                gather_indices_values.size(),
+                                " are needed");
+                // A prefill chunk before the last one samples nothing: the kernel must not read a leftover index
+                std::memset(gather_indices.data(), 0, gather_indices.get_byte_size());
+            } else {
+                gather_indices.set_shape({gather_indices_values.size()});
+            }
             std::memcpy(gather_indices.data(), gather_indices_values.data(), gather_indices_values.size() * sizeof(int64_t));
         }
 
@@ -1583,6 +1606,17 @@ private:
                 return ov::Tensor(element_type, required_shape);
             }
        }
+       // A static input (an NPU paged-attention model) keeps its shape: the data fills the front, the model reads the
+       // counts from the other inputs.
+       if (cached_tensor.get_shape() != required_shape && _is_static_input(tensor_name)) {
+           OPENVINO_ASSERT(ov::shape_size(required_shape) <= cached_tensor.get_size(),
+                           tensor_name,
+                           " of shape ",
+                           required_shape,
+                           " does not fit the model's static ",
+                           cached_tensor.get_shape());
+           return cached_tensor;
+       }
        if (cached_tensor.get_shape() != required_shape) {
             try {
                 cached_tensor.set_shape(required_shape);
@@ -1591,6 +1625,10 @@ private:
             }
         }
         return cached_tensor;
+    }
+
+    bool _is_static_input(const std::string& tensor_name) const {
+        return m_static_inputs.count(tensor_name) != 0;
     }
 
     // Fills indices for sequences in the order defined by scheduler_output
@@ -1656,6 +1694,9 @@ private:
             const auto& target_tensor_name = dst_tensor_names[layer_idx];
             size_t tensor_size = m_request.get_tensor(target_tensor_name).get_size();
             size_t last_filled_element_idx = filled_blocks_per_layer[layer_idx];
+            if (_is_static_input(target_tensor_name)) {
+                continue;  // filled from the front, the begins give the count; _set_block_indices checked the capacity
+            }
             OPENVINO_ASSERT(tensor_size == last_filled_element_idx, "did not fill tensor ", target_tensor_name, " completely, tensor size in elements ", tensor_size, ", last filled idx ", last_filled_element_idx);
         }
     }
@@ -1755,7 +1796,18 @@ private:
         }
 
         for (size_t i = 0; i < num_layers; i++) {
-            m_request.get_tensor(tensor_names[i]).set_shape({num_blocks_per_layer[i]});
+            if (!_is_static_input(tensor_names[i])) {
+                m_request.get_tensor(tensor_names[i]).set_shape({num_blocks_per_layer[i]});
+            } else {  // checked before the indices are written through a raw pointer
+                const size_t capacity = m_request.get_tensor(tensor_names[i]).get_size();
+                OPENVINO_ASSERT(num_blocks_per_layer[i] <= capacity,
+                                tensor_names[i],
+                                " holds ",
+                                capacity,
+                                " blocks, ",
+                                num_blocks_per_layer[i],
+                                " are used");
+            }
         }
 
         _fill_indices_from_block_tables(tensor_names, sequence_groups, scheduler_output, seq_id_to_select_logical_idx_map);

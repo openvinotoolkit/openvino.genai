@@ -18,6 +18,7 @@
 #include "speculative_decoding/stateful/eagle3_strategy.hpp"
 #include "speculative_decoding/stateful/fast_draft_strategy.hpp"
 #include "speculative_decoding/stateful/gemma4_mtp_strategy.hpp"
+#include "npu_paged_kernel.hpp"
 #include "utils.hpp"
 #include "gguf_utils/gguf_utils.hpp"
 #include "gguf_utils/gguf_tokenizer.hpp"
@@ -64,6 +65,23 @@ bool use_npuw_pa(const std::string& device,
                     attention_backend,
                     "'. Remove ATTENTION_BACKEND or set it to PA.");
     return true;
+}
+
+std::unique_ptr<ov::genai::ContinuousBatchingAdapter> make_npu_paged_kernel_pipeline(
+    const std::shared_ptr<ov::Model>& model,
+    const ov::genai::Tokenizer& tokenizer,
+    const std::string& device,
+    const ov::AnyMap& properties,
+    const ov::genai::GenerationConfig& generation_config,
+    const std::filesystem::path& models_path = {}) {
+    auto [device_properties, scheduler_config] = ov::genai::utils::npu_paged_kernel_config(model, properties, false);
+    return std::make_unique<ov::genai::ContinuousBatchingAdapter>(model,
+                                                                  tokenizer,
+                                                                  scheduler_config,
+                                                                  device,
+                                                                  device_properties,
+                                                                  generation_config,
+                                                                  models_path);
 }
 
 bool should_use_stateful_pipeline(bool is_npu_requested,
@@ -299,7 +317,9 @@ ov::genai::LLMPipeline::LLMPipeline(
     std::shared_ptr<ov::Model> model = utils::read_model(models_path, properties, frontend_extensions);
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
-    if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
+    if (utils::use_npu_paged_kernel(device, model, properties)) {
+        m_pimpl = make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, generation_config, models_path);
+    } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
             utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
@@ -374,7 +394,9 @@ ov::genai::LLMPipeline::LLMPipeline(
     erase_gguf_tokenizer_metadata(model);
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
-    if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
+    if (utils::use_npu_paged_kernel(device, model, properties)) {
+        m_pimpl = make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, generation_config, models_path);
+    } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
             utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
@@ -435,7 +457,9 @@ ov::genai::LLMPipeline::LLMPipeline(
 
     std::shared_ptr<ov::Model> model = utils::singleton_core().read_model(model_str, weights_tensor);
 
-    if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
+    if (utils::use_npu_paged_kernel(device, model, properties)) {
+        m_pimpl = make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, generation_config);
+    } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
             utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());

@@ -13,9 +13,9 @@
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/tokenizer.hpp"
 #include "openvino/genai/visual_language/perf_metrics.hpp"
-#include "openvino/runtime/auto/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "sampling/sampler.hpp"
+#include "npu_paged_kernel.hpp"
 #include "utils.hpp"
 #include "speculative_decoding/dflash_model_transforms.hpp"
 #include "visual_language/continuous_batching_adapter.hpp"
@@ -58,14 +58,6 @@ void update_npu_properties(const std::filesystem::path& models_dir, ov::AnyMap& 
         default:
             break;
     }
-}
-
-void npu_auto_default_properties(ov::AnyMap& device_properties) {
-    auto auto_properties = utils::pop_or_default<ov::AnyMap>(device_properties, "AUTO", {});
-    auto_properties.insert(ov::device::priorities("CPU"));
-    auto_properties.insert(ov::intel_auto::enable_startup_fallback(false));
-
-    device_properties["AUTO"] = auto_properties;
 }
 
 constexpr std::array<const char*, 3> LFM3_SPEECH_MODELS{"depth_decoder", "audio_out_embeddings", "audio_decoder"};
@@ -242,18 +234,8 @@ private:
         update_adapters_from_properties(lm_properties, m_generation_config.adapters);
         lm_properties.erase(AdaptersProperty::name());
 
-        auto device_properties = utils::pop_or_default<ov::AnyMap>(
-            properties_copy, ov::device::properties.name(), { }
-        );
-
-        const auto embedder_device = m_is_npu ? "AUTO" : device;
-        if (m_is_npu) {
-            npu_auto_default_properties(device_properties);
-        }
-        if (!device_properties.empty()) {
-            properties_copy[ov::device::properties.name()] = device_properties;
-        }
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy);
+        const auto [embedder_device, embedder_properties] = embedding_models_placement(device, properties_copy);
+        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_dir, embedder_device, embedder_properties);
 
         if (m_generation_config.adapters) {
             m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
@@ -422,28 +404,6 @@ public:
                                                  generation_config,
                                                  device,
                                                  plugin_properties);
-    }
-
-    VLMPipelineImpl(
-        const std::filesystem::path& models_dir,
-        const std::string& device,
-        const ov::AnyMap& properties
-    ) :
-        m_generation_config{
-            utils::from_config_json_if_exists<GenerationConfig>(
-                models_dir, "generation_config.json"
-            )
-        },
-        m_vlm_config{
-            utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json")
-        } {
-        auto language_model_path = models_dir / "openvino_language_model.xml";
-        auto properties_copy = properties;
-
-        utils::extract_extensions_to_core(properties_copy);
-        auto language_model = utils::singleton_core().read_model(
-            language_model_path, {}, utils::get_model_properties(properties_copy, "language_model"));
-        initialize_from_model_and_dir(language_model, models_dir, device, properties_copy);
     }
 
     VLMPipelineImpl(
@@ -1226,9 +1186,21 @@ VLMPipeline::VLMPipeline(
     utils::validate_vlm_model_properties(properties);
     utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
     if (device == "NPU") {
-        auto it = properties.find("scheduler_config");
-        OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
-        m_pimpl = std::make_shared<VLMPipelineImpl>(models_dir, device, properties);
+        utils::extract_extensions_to_core(properties);
+        auto language_model = utils::singleton_core().read_model(
+            models_dir / "openvino_language_model.xml", {}, utils::get_model_properties(properties, "language_model"));
+        if (utils::use_npu_paged_kernel(device, language_model, properties)) {
+            auto [device_properties, scheduler_config] = utils::npu_paged_kernel_config(language_model, properties, true);
+            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
+                                                                     models_dir,
+                                                                     scheduler_config,
+                                                                     device,
+                                                                     device_properties);
+        } else {
+            auto it = properties.find("scheduler_config");
+            OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
+            m_pimpl = std::make_shared<VLMPipelineImpl>(language_model, models_dir, device, properties);
+        }
     } else {
         utils::extract_extensions_to_core(properties);
         auto language_model_path = models_dir / "openvino_language_model.xml";

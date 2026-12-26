@@ -44,6 +44,10 @@ struct NormalizedPrompt {
     std::vector<size_t> audios_sequence;
 };
 
+/// @brief Device and properties of the embedding models: an NPU pipeline runs them on AUTO with CPU priority, which
+/// the user can override.
+std::pair<std::string, ov::AnyMap> embedding_models_placement(const std::string& device, ov::AnyMap properties);
+
 class InputsEmbedder {
 public:
     InputsEmbedder(const VLMModelSource& source,

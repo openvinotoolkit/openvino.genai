@@ -163,6 +163,17 @@ public:
 
     virtual ~ContinuousBatchingImpl();
 
+    // The pipeline for a model: one with paged attention in its own NPU kernel is scheduled by NpuPagedKernel.
+    class NpuPagedKernel;
+    static std::shared_ptr<ContinuousBatchingImpl> create(
+        const std::shared_ptr<ov::Model>& model,
+        std::shared_ptr<InputsEmbedder> inputs_embedder,  // nullptr for a model that takes token ids
+        const Tokenizer& tokenizer,
+        const SchedulerConfig& scheduler_config,
+        const std::string& device,
+        const ov::AnyMap& properties,
+        const ov::genai::GenerationConfig& generation_config);
+
     GenerationHandle add_request(uint64_t request_id,
                                  const ov::Tensor& input_ids,
                                  const ov::genai::GenerationConfig& sampling_params,
