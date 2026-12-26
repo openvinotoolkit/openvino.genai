@@ -39,12 +39,9 @@ std::unique_ptr<ov::genai::LLMPipelineImplBase> create_gguf_mtp_pipeline(
     const std::optional<ov::genai::Tokenizer>& tokenizer,
     const std::string& device,
     const ov::AnyMap& user_properties) {
-    OPENVINO_ASSERT(!ov::genai::utils::is_npu_requested(device, user_properties), "GGUF MTP is not supported on NPU.");
-    auto [properties, attention_backend] = ov::genai::utils::extract_attention_backend(user_properties, false);
-    OPENVINO_ASSERT(attention_backend == ov::genai::PA_BACKEND,
-                    "GGUF MTP requires the paged attention backend (ATTENTION_BACKEND=\"PA\").");
     auto [device_properties, scheduler_config] =
-        ov::genai::utils::extract_scheduler_config(properties, ov::genai::utils::get_latency_oriented_scheduler_config());
+        ov::genai::utils::extract_scheduler_config(user_properties,
+                                                   ov::genai::utils::get_latency_oriented_scheduler_config());
     device_properties["sampler_num_threads"] = 1;
     std::unique_ptr<ov::genai::ContinuousBatchingPipeline> pipeline;
     if (tokenizer) {

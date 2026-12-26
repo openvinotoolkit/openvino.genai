@@ -29,6 +29,36 @@ void validate_mtp_target(const std::filesystem::path& models_path, const ov::gen
                     "pass the GGUF file as the model and set speculative_type=\"mtp\".");
 }
 
+struct SpeculativeRequest {
+    std::optional<std::string> type;
+    std::optional<std::filesystem::path> draft_path;
+};
+
+// Removes speculative_type and draft_model_path, validating what every target requires of them.
+SpeculativeRequest take_speculative_request(ov::AnyMap& properties) {
+    SpeculativeRequest request;
+    if (const auto it = properties.find(ov::genai::speculative_type.name()); it != properties.end()) {
+        request.type = it->second.as<std::string>();
+        OPENVINO_ASSERT(*request.type == "mtp",
+                        "Unsupported speculative_type '",
+                        *request.type,
+                        "'. Supported value: 'mtp'.");
+        properties.erase(it);
+    }
+    if (const auto it = properties.find(ov::genai::draft_model_path.name()); it != properties.end()) {
+        request.draft_path = get_draft_model_path(it->second);
+        properties.erase(it);
+    }
+    if (request.type || request.draft_path) {
+        OPENVINO_ASSERT(properties.find(utils::DRAFT_MODEL_ARG_NAME) == properties.end(),
+                        "draft_model cannot be combined with speculative_type or draft_model_path.");
+        const auto prompt_lookup_it = properties.find(ov::genai::prompt_lookup.name());
+        OPENVINO_ASSERT(prompt_lookup_it == properties.end() || !prompt_lookup_it->second.as<bool>(),
+                        "Speculative decoding and prompt lookup decoding are mutually exclusive.");
+    }
+    return request;
+}
+
 }  // namespace
 
 bool is_gguf_mtp_request(const std::filesystem::path& models_path, const ov::AnyMap& properties) {
@@ -41,28 +71,14 @@ bool is_gguf_mtp_request(const std::filesystem::path& models_path, const ov::Any
 }
 
 void strip_gguf_mtp_request(const std::filesystem::path& models_path, ov::AnyMap& properties) {
-    if (const auto it = properties.find(ov::genai::speculative_type.name()); it != properties.end()) {
-        const auto type = it->second.as<std::string>();
-        OPENVINO_ASSERT(type == "mtp", "Unsupported speculative_type '", type, "'. Supported value: 'mtp'.");
-        properties.erase(it);
-    }
-    if (const auto it = properties.find(ov::genai::draft_model_path.name()); it != properties.end()) {
-        const auto draft_path = get_draft_model_path(it->second);
+    if (const auto draft_path = take_speculative_request(properties).draft_path) {
         std::error_code ec;
-        const bool same_file = std::filesystem::equivalent(draft_path, models_path, ec) && !ec;
-        OPENVINO_ASSERT(is_gguf_model(draft_path) && same_file,
+        const bool same_file = std::filesystem::equivalent(*draft_path, models_path, ec) && !ec;
+        OPENVINO_ASSERT(is_gguf_model(*draft_path) && same_file,
                         "A GGUF target runs MTP with the draft layers of the same file. Set speculative_type=\"mtp\" "
                         "or pass the same GGUF file as draft_model_path.");
-        properties.erase(it);
     }
-    OPENVINO_ASSERT(properties.find(utils::DRAFT_MODEL_ARG_NAME) == properties.end(),
-                    "draft_model cannot be combined with speculative_type or draft_model_path.");
-    const auto prompt_lookup_it = properties.find(ov::genai::prompt_lookup.name());
-    if (prompt_lookup_it != properties.end()) {
-        OPENVINO_ASSERT(!prompt_lookup_it->second.as<bool>(),
-                        "Speculative decoding and prompt lookup decoding are mutually exclusive.");
-        properties.erase(prompt_lookup_it);
-    }
+    properties.erase(ov::genai::prompt_lookup.name());
 }
 
 ov::genai::ModelDesc get_draft_model_from_config(const ov::AnyMap& config) {
@@ -86,17 +102,8 @@ ov::AnyMap resolve_draft_model_request(const std::filesystem::path& models_path,
                                        const std::string& device,
                                        const ov::AnyMap& properties) {
     ov::AnyMap resolved = properties;
-    std::optional<std::string> speculative_type;
-    std::optional<std::filesystem::path> draft_path;
-    if (const auto it = resolved.find(ov::genai::speculative_type.name()); it != resolved.end()) {
-        speculative_type = it->second.as<std::string>();
-        resolved.erase(it);
-    }
-    if (const auto it = resolved.find(ov::genai::draft_model_path.name()); it != resolved.end()) {
-        draft_path = get_draft_model_path(it->second);
-        resolved.erase(it);
-    }
-    if (!speculative_type && !draft_path) {
+    const auto request = take_speculative_request(resolved);
+    if (!request.type && !request.draft_path) {
         const auto draft_it = resolved.find(utils::DRAFT_MODEL_ARG_NAME);
         if (draft_it != resolved.end()) {
             validate_mtp_target(models_path, draft_it->second.as<ov::genai::ModelDesc>());
@@ -104,23 +111,11 @@ ov::AnyMap resolve_draft_model_request(const std::filesystem::path& models_path,
         return resolved;
     }
 
-    OPENVINO_ASSERT(resolved.find(utils::DRAFT_MODEL_ARG_NAME) == resolved.end(),
-                    "draft_model cannot be combined with speculative_type or draft_model_path.");
-    const auto prompt_lookup_it = resolved.find(ov::genai::prompt_lookup.name());
-    OPENVINO_ASSERT(prompt_lookup_it == resolved.end() || !prompt_lookup_it->second.as<bool>(),
-                    "Speculative decoding and prompt lookup decoding are mutually exclusive.");
-
-    const auto source = draft_path.value_or(models_path);
-    if (speculative_type) {
-        OPENVINO_ASSERT(*speculative_type == "mtp",
-                        "Unsupported speculative_type '",
-                        *speculative_type,
-                        "'. Supported value: 'mtp'.");
-    }
+    const auto source = request.draft_path.value_or(models_path);
     OPENVINO_ASSERT(!is_gguf_model(source),
                     "A GGUF MTP draft runs only with its own GGUF target. Pass the GGUF file as the model and set "
                     "speculative_type=\"mtp\".");
-    if (speculative_type) {
+    if (request.type) {
         OPENVINO_ASSERT(std::filesystem::exists(source / "openvino_mtp_model.xml"),
                         "speculative_type='mtp' requires MTP layers, but none were found in '",
                         source.string(),
@@ -139,11 +134,9 @@ ov::AnyMap resolve_draft_model_request(const std::filesystem::path& models_path,
                              "ATTENTION_BACKEND"}) {
         draft_properties.erase(name);
     }
-    // A GGUF draft validates the reader options itself; an IR draft must not receive them.
-    if (!is_gguf_model(source)) {
-        draft_properties.erase(ov::genai::gguf_reader.name());
-        draft_properties.erase(ov::genai::enable_save_ov_model.name());
-    }
+    // An IR draft must not receive the GGUF reader options.
+    draft_properties.erase(ov::genai::gguf_reader.name());
+    draft_properties.erase(ov::genai::enable_save_ov_model.name());
     const auto draft = ov::genai::draft_model(source, device, draft_properties);
     validate_mtp_target(models_path, draft.second.as<ov::genai::ModelDesc>());
     resolved.insert(draft);

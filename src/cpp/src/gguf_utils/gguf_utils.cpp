@@ -40,6 +40,7 @@ GGUFProperties extract_gguf_properties(const ov::AnyMap& external_properties) {
         result.legacy_reader = reader == LEGACY_GGUF_READER;
         result.rest.erase(reader_it);
     }
+
     return result;
 }
 
@@ -72,8 +73,8 @@ GGUFMtpModels read_gguf_mtp_models(const std::filesystem::path& model_path,
                                    const GGUFProperties& properties,
                                    const ov::genai::ExtensionList& frontend_extensions) {
 #ifdef ENABLE_GGUF
-    OPENVINO_ASSERT(!properties.legacy_reader.value_or(false), "GGUF MTP drafts require GGUF_READER=\"FRONTEND\".");
-    OPENVINO_ASSERT(!properties.enable_save_ov_model, "Saving a GGUF MTP draft is not supported.");
+    OPENVINO_ASSERT(!properties.legacy_reader.value_or(false), "GGUF MTP requires GGUF_READER=\"FRONTEND\".");
+    OPENVINO_ASSERT(!properties.enable_save_ov_model, "Saving a GGUF MTP model is not supported.");
     ov::frontend::FrontEndManager manager;
     auto frontend = load_gguf_frontend(manager, frontend_extensions);
     ov::frontend::gguf::GenAIAdaptOptions adapt_options;
