@@ -66,6 +66,14 @@ class GenericPipelineTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "SPI version mismatch"):
             ov_genai.dev.add_extension(mock_path("mock_bad_spi"))
 
+    def test_add_extension_takes_a_library_path_only(self):
+        """add_extension() accepts a library path and nothing else: an ov::Extension object is registered through the
+        `extensions` property of a pipeline, and the object overloads of the C++ API have no Python counterpart."""
+        with self.assertRaises(TypeError):
+            ov_genai.dev.add_extension([])  # a list of ov::Extension objects used to be an overload
+        with self.assertRaises(TypeError):
+            ov_genai.dev.add_extension()
+
     def test_task_and_properties(self):
         pipe = ov_genai.dev.GenericPipeline(model_dir("props"), "GPU", cache_dir="./c", depth=3)
         self.assertEqual(pipe.task_type(), "ext_echo")

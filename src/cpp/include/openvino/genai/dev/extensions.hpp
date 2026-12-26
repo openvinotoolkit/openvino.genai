@@ -18,17 +18,13 @@ namespace dev {
 /**
  * @brief Experimental. Loads an extension library explicitly (process wide). The library may be an OpenVINO runtime
  * extension, a GenAI extension or both; the Runtime extension a GenAI extension links against is registered
- * automatically. Calling it again with the same path is a no-op. Throws ov::Exception and registers no GenAI
- * capability if the library is rejected; like every loaded library it stays mapped until the process exits.
- * The `ov::genai::extensions(...)` property of the pipelines goes through this function too.
+ * automatically. A GenAI extension (one that exports `ov_genai_query_extension`) is loaded once per file: calling it
+ * again with the same file is a no-op. Any other library is handed to the OpenVINO Core exactly as it was given, so the
+ * Core decides what is a duplicate. Throws ov::Exception and registers no GenAI capability if the library is rejected;
+ * like every loaded library it stays mapped until the process exits. The `ov::genai::extensions(...)` property of the
+ * pipelines goes through this function too.
  */
 OPENVINO_GENAI_EXPORTS void add_extension(const std::filesystem::path& library_path);
-
-/** @brief Experimental. Adds an ov::Extension object to the OpenVINO Core used by GenAI pipelines. */
-OPENVINO_GENAI_EXPORTS void add_extension(const std::shared_ptr<ov::Extension>& extension);
-
-/** @brief Experimental. Adds ov::Extension objects to the OpenVINO Core used by GenAI pipelines. */
-OPENVINO_GENAI_EXPORTS void add_extension(const std::vector<std::shared_ptr<ov::Extension>>& extensions);
 
 }  // namespace dev
 }  // namespace genai

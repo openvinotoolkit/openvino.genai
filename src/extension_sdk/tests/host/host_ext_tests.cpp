@@ -4,8 +4,8 @@
 
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +22,9 @@
 #include "openvino/genai/dev/extension_export.hpp"
 #include "openvino/genai/dev/extensions.hpp"
 #include "openvino/genai/dev/generic_pipeline.hpp"
+#include "openvino/core/op_extension.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/runtime/core.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace {
@@ -265,12 +268,15 @@ TEST_F(HostExtensionTest, UndefinedSymbolIsRejectedAtLoadTime) {
 
 // The test fixture loads mock_ok, whose task is "ext_echo": a second library claiming that task is a duplicate
 // registration on the `(KeyKind, key)` entry of the host index, so its load fails and the first one keeps the key.
+// The failure is immediate (no task is registered for the rejected library) and the first owner keeps serving the key.
 TEST_F(HostExtensionTest, DuplicateTaskIsRejected) {
     auto msg = error_of([] {
         ov::genai::dev::add_extension(mock_path("mock_dup_task"));
     });
     EXPECT_NE(msg.find("declares task 'ext_echo'"), std::string::npos) << msg;
     EXPECT_NE(msg.find("already declared"), std::string::npos) << msg;
+    auto dir = make_model_dir("dup_task_owner", "echo.marker");
+    EXPECT_EQ(ov::genai::dev::GenericPipeline(dir, "CPU").task_type(), "ext_echo");
 }
 
 // One extension may declare a key twice as well: the second registration of the same `(KeyKind, key)` entry is a
@@ -290,8 +296,18 @@ TEST_F(HostExtensionTest, DualChannelLibraryLoadsBothEntries) {
     EXPECT_EQ(pipe.task_type(), "ext_dual");
 }
 
+// A library the user passes that is no GenAI extension is forwarded to the Core unchanged and recorded for the report:
+// a caller that loads it for its own Core (genai-cli: the ops of its IRs) has to see it there.
 TEST_F(HostExtensionTest, OpenVinoOnlyLibraryIsForwardedToCore) {
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ov_only")));
+    ov::genai::dev::add_extension(mock_path("mock_exporter"));
+    const auto report = ov::genai::dev::export_model_with_extensions("mock_model", "/m", "/o", {}, /*dry_run=*/true);
+    ASSERT_TRUE(report.has_value());
+    const auto ov_extensions = report->at("ov_extensions").as<std::vector<std::string>>();
+    EXPECT_EQ(std::count_if(ov_extensions.begin(), ov_extensions.end(), [](const std::string& path) {
+                  return std::filesystem::path(path).stem().string() == "mock_ov_only";
+              }),
+              1);
 }
 
 TEST_F(HostExtensionTest, FailedOpenVinoChannelRollsBackGenAiChannel) {
@@ -330,6 +346,10 @@ TEST_F(HostExtensionTest, ExplicitTaskMustMatchJson) {
         ov::genai::dev::GenericPipeline("ext_echo", dir, "CPU");
     });
     EXPECT_NE(msg.find("does not match the task 'ext_echo2'"), std::string::npos) << msg;
+    // Both tasks are declared by a loaded extension, so nothing but the comparison of the two names can reject it, and
+    // the diagnostic names both of them and the file they disagree about.
+    EXPECT_NE(msg.find("task_type 'ext_echo'"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("openvino_genai_pipeline.json"), std::string::npos) << msg;
     // without a JSON file the explicit task alone is enough, and must be declared by some extension
     auto no_json = make_model_dir("no_json", "");
     auto msg2 = error_of([&] {
@@ -814,8 +834,20 @@ TEST_F(HostExtensionTest, ConcurrentLoadAndConstruct) {
     EXPECT_EQ(failures.load(), 0);
 }
 
-TEST_F(HostExtensionTest, ExtensionObjectOverloadsDelegateToCore) {
-    EXPECT_NO_THROW(ov::genai::dev::add_extension(std::vector<std::shared_ptr<ov::Extension>>{}));
+// The `extensions` property is the only way to register extension objects: dev::add_extension() takes a library path and
+// nothing else, and the property goes through the private entry of the host.
+TEST_F(HostExtensionTest, ExtensionObjectsAreRegisteredOnlyThroughTheProperty) {
+    auto dir = make_model_dir("objects", "echo.marker");
+    // The property carries extension objects with no library path: it reaches the Core and is stripped before the
+    // pipeline is routed, so the task is resolved and nothing of the property is left as a compile_model property.
+    ov::genai::dev::GenericPipeline pipe(dir,
+                                         "CPU",
+                                         {ov::genai::extensions(std::vector<std::shared_ptr<ov::Extension>>{
+                                              std::make_shared<ov::OpExtension<ov::op::v0::Relu>>()}),
+                                          {"keep", 1}});
+    EXPECT_EQ(pipe.task_type(), "ext_echo");
+    auto keys = pipe.generate(ov::AnyMap{}).at("prop_keys").as<std::vector<std::string>>();
+    EXPECT_EQ(keys, (std::vector<std::string>{"keep"}));
 }
 
 TEST_F(HostExtensionTest, ExportIsNulloptForModelTypesNoExtensionDeclares) {

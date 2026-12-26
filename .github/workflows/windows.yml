@@ -1202,7 +1202,7 @@ jobs:
             -B ${{ env.BUILD_DIR }}
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-      # A full build: the target list of an earlier compile gate missed ov_genai_host_library_stem_tests and some mocks.
+      # A full build: the target list of an earlier compile gate missed some test binaries and mocks.
       - name: CMake Build
         shell: pwsh
         run: |

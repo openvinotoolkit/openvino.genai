@@ -30,6 +30,7 @@
 #include "openvino/genai/lora_adapter.hpp"
 #include "openvino/genai/dev/extensions.hpp"
 #include "gguf_utils/gguf_utils.hpp"
+#include "extension_host/extension_objects.hpp"
 #ifdef ENABLE_GGUF
 #    include "gguf_utils/gguf_frontend_extensions.hpp"
 #endif
@@ -1178,7 +1179,8 @@ ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_front
     (void)gguf_frontend_registers_extensions_separately;
 #endif
 
-    // Same entry as ov::genai::dev::add_extension: a library is loaded and de-duplicated once per process.
+    // A library is loaded through ov::genai::dev::add_extension, which hands a library that is not a GenAI extension to
+    // the Core with this very argument: no rewritten path and no duplicate check of the host.
     for (const auto& extension : extensions) {
         if (std::holds_alternative<std::filesystem::path>(extension)) {
             ov::genai::dev::add_extension(std::get<std::filesystem::path>(extension));
@@ -1189,7 +1191,9 @@ ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_front
                 continue;
             }
 #endif
-            ov::genai::dev::add_extension(object);
+            // Internal header on purpose: an extension object never needs the path based entry, so the object overloads
+            // are not part of the public dev:: API.
+            ov::genai::detail::add_extension_objects(object);
         }
     }
     return extensions;

@@ -10,7 +10,6 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
-#include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -31,9 +30,7 @@
 #include <nlohmann/json.hpp>
 
 #include "extension_host/canonical_value.hpp"
-#include "extension_host/library_stem.hpp"
 #include "openvino/core/except.hpp"
-#include "openvino/core/version.hpp"
 #include "openvino/genai/version.hpp"
 #include "utils.hpp"
 
@@ -293,82 +290,12 @@ std::filesystem::path resolve_library_path(const std::filesystem::path& path) {
     return path_exists(absolute) ? absolute : path;
 }
 
-// OpenVINO runtime of this process: the stable numeric macros (the buildNumber of a developer build also carries the
-// commit, e.g. "2026.5.0-23668-174dcd29cff"). Both the runtime extension check below and the version a GenAI extension
-// declares are about major.minor.
-constexpr uint32_t kOpenVinoVersionMajor = OPENVINO_VERSION_MAJOR;
-constexpr uint32_t kOpenVinoVersionMinor = OPENVINO_VERSION_MINOR;
-
-// Its OpenVINO version as a `major.minor[.patch]` tuple for the diagnostics below.
-std::string openvino_version_string() {
-    return std::to_string(kOpenVinoVersionMajor) + "." + std::to_string(kOpenVinoVersionMinor) + "." +
-           std::to_string(OPENVINO_VERSION_PATCH);
-}
-
-// "2026.5" / "2026.5.0" / "2026.5.0-23668-abc" -> {2026, 5, 0}; `patch` stays 0 when the string has no patch part.
-// Parsing stops at the first character that is neither a digit nor a '.' between the numbers, so the build suffix of a
-// developer version is ignored. Returns nullopt when no major.minor pair can be read.
-std::optional<std::vector<uint32_t>> parse_version(const std::string& version) {
-    std::vector<uint32_t> parts;
-    std::size_t pos = 0;
-    while (parts.size() < 3 && pos < version.size()) {
-        std::size_t end = pos;
-        uint64_t number = 0;
-        while (end < version.size() && version[end] >= '0' && version[end] <= '9') {
-            number = number * 10 + static_cast<uint64_t>(version[end] - '0');
-            if (number > std::numeric_limits<uint32_t>::max()) {
-                return std::nullopt;
-            }
-            ++end;
-        }
-        if (end == pos) {
-            return std::nullopt;
-        }
-        parts.push_back(static_cast<uint32_t>(number));
-        pos = end;
-        if (pos < version.size() && version[pos] == '.') {
-            ++pos;  // continue with the next number; a trailing '.' ends the parse with what was read
-            if (pos == version.size()) {
-                break;
-            }
-        } else {
-            break;  // e.g. the '-' of "2026.5.0-23668-..." or a pre-release suffix
-        }
-    }
-    if (parts.size() < 2) {
-        return std::nullopt;
-    }
-    if (parts.size() < 3) {
-        parts.push_back(0);
-    }
-    return parts;
-}
-
-// Fails unless the OpenVINO runtime of this process can serve the runtime extension target version of the extension.
-// The runtime extension ABI is only guaranteed inside one OpenVINO release series: the same major and at least the
-// minor the extension was built against.
-void validate_runtime_extension_target_version(const std::string& where, const std::string& target) {
-    if (target.empty()) {
-        return;  // the extension does not constrain the OpenVINO runtime
-    }
-    const auto parsed = parse_version(target);
-    OPENVINO_ASSERT(parsed.has_value(),
-                    where,
-                    ": invalid runtime extension target version '",
-                    target,
-                    "' (expected 'major.minor[.patch]', e.g. '",
-                    kOpenVinoVersionMajor,
-                    ".",
-                    kOpenVinoVersionMinor,
-                    "')");
-    const auto& target_version = *parsed;
-    OPENVINO_ASSERT(target_version[0] == kOpenVinoVersionMajor && target_version[1] <= kOpenVinoVersionMinor,
-                    where,
-                    ": built for OpenVINO ",
-                    target,
-                    ", which the OpenVINO runtime of this process (",
-                    openvino_version_string(),
-                    ") cannot serve: the runtime extension ABI is only valid within one OpenVINO release series");
+// Whether `library_path` exports the GenAI entry point. The probe pins the library for the process lifetime, like every
+// library this host loads: nothing is ever unloaded. A bare library name therefore ends up as one loaded module, which
+// add_library() below finds again instead of opening a second copy.
+bool is_genai_extension(const std::filesystem::path& library_path) {
+    void* probe = open_library(resolve_library_path(library_path));
+    return find_own_symbol(probe, OV_GENAI_EXTENSION_ENTRY_NAME) != nullptr;
 }
 
 class HostServices final : public extension_sdk::IHostServices {
@@ -502,7 +429,6 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
     const char* host_tag = extension_sdk::abi_tag();
 
     OvGenaiExtensionHostInfo host{};
-    host.struct_size = sizeof(host);
     host.spi_major = OV_GENAI_EXTENSION_SDK_SPI_MAJOR;
     host.spi_minor = OV_GENAI_EXTENSION_SDK_SPI_MINOR;
     host.abi_tag = host_tag;
@@ -510,7 +436,6 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
     host.services = &host_services();
 
     OvGenaiExtensionManifest manifest{};
-    manifest.struct_size = sizeof(manifest);
     const int status = reinterpret_cast<ov_genai_query_extension_fn>(entry_symbol)(&host, &manifest);
 
     auto result = std::make_shared<LoadedExtension>();
@@ -520,13 +445,6 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
 
     const std::string where = "GenAI extension '" + path.string() + "'";
     OPENVINO_ASSERT(status == OV_GENAI_EXT_OK, where, ": entry point failed with status ", status);
-    OPENVINO_ASSERT(manifest.struct_size >= OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET,
-                    where,
-                    ": manifest is too small (",
-                    manifest.struct_size,
-                    " < ",
-                    OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET,
-                    ")");
     OPENVINO_ASSERT(manifest.spi_major == OV_GENAI_EXTENSION_SDK_SPI_MAJOR &&
                         manifest.spi_minor <= OV_GENAI_EXTENSION_SDK_SPI_MINOR,
                     where,
@@ -552,11 +470,6 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
     result->name = manifest.name ? manifest.name : "<unnamed>";
     result->version = manifest.version ? manifest.version : "";
     result->path = path;
-    if (manifest.struct_size >= OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET + sizeof(manifest.runtime_extension_target_version) &&
-        manifest.runtime_extension_target_version != nullptr) {
-        // SPI 1.0 additive field: only read when the extension reports a manifest big enough to hold it.
-        validate_runtime_extension_target_version(where, manifest.runtime_extension_target_version);
-    }
     if (manifest.runtime_extension_count > 0) {
         OPENVINO_ASSERT(manifest.runtime_extension_sonames != nullptr,
                         where,
@@ -669,11 +582,28 @@ ExtensionRegistry& ExtensionRegistry::instance() {
 }
 
 void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    // Under the lock: the probe loads the library, and loading a library is process wide state -- LoadLibraryW() runs
+    // with SetDllDirectoryW() set, a directory the whole process searches. The handle itself stays open afterwards.
+    const bool genai = is_genai_extension(library_path);
+
+    // A library that exports no GenAI entry point is not an extension of this host: it is handed to the OpenVINO Core
+    // with the argument the user gave, unchanged and without a duplicate check of the host, exactly like
+    // ov::Core::add_extension(). The GenAI channel below owns its own libraries only. The Core keeps the library loaded,
+    // so it is recorded (for the report of export_model()) but never deduplicated by this host.
+    if (!genai) {
+        utils::singleton_core().add_extension(library_path);
+        const std::filesystem::path registered = resolve_library_path(library_path);
+        if (std::find(m_ov_extension_paths.begin(), m_ov_extension_paths.end(), registered) ==
+            m_ov_extension_paths.end()) {
+            m_ov_extension_paths.push_back(registered);
+        }
+        return;
+    }
+
     // A path that exists on disk is canonicalized; a bare library name ("libfoo.so" found through LD_LIBRARY_PATH) is
     // handed to the loader as is and its real location is learned from the loaded module below.
     const std::filesystem::path requested = resolve_library_path(library_path);
-
-    std::lock_guard<std::mutex> lock(m_mutex);
     if (m_paths.count(requested) || m_paths.count(canonical_path(requested))) {
         return;
     }
@@ -684,7 +614,7 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
     const std::filesystem::path path = [&] {
         const std::filesystem::path resolved = module_path(library);
 #    if defined(__APPLE__)
-        // A library loaded by a bare file name that exports no entry point has no code symbol to attribute to it; an
+        // A library loaded by a bare file name that exports no code symbol has no file to attribute to it; an
         // empty answer keeps the bare name, which the loader itself resolves, instead of anchoring it to the current
         // directory.
         if (resolved.empty() && is_bare_name(requested)) {
@@ -696,58 +626,29 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
     if (m_paths.count(path)) {
         return;  // the same file was registered under its canonical path already
     }
-    // D5: a library is a GenAI extension when it exports the GenAI entry, an OpenVINO extension when it exports one of
-    // its own; a library with neither may still be an OpenVINO extension that forwards `create_extensions` out of a
-    // dependency, which the OpenVINO loader has always accepted. It is handed to the Core, which accepts or rejects it,
-    // unless it also exports the GenAI entry and fails that handshake.
     void* genai_entry = find_own_symbol(library, OV_GENAI_EXTENSION_ENTRY_NAME);
-    const bool ov_entry = has_ov_entry(library);
 
     // Everything that can be rejected is checked before the first registration with the OpenVINO Core.
     std::shared_ptr<LoadedExtension> loaded;
     // The keys the GenAI extension declares: they reach the index only once the whole load succeeded.
     std::map<CapabilityKey, CapabilityEntry> declared;
+    // The manifest name is checked inside the handshake, before the extension registers anything.
+    loaded = handshake(path, library, genai_entry, m_extensions, m_capabilities, declared);
     std::vector<std::filesystem::path> ov_paths;  // libraries to register with the Core, in order
-    std::set<std::filesystem::path> dependencies;  // the subset of ov_paths a GenAI extension declares
-    if (genai_entry != nullptr) {
-        // The manifest name is checked inside the handshake, before the extension registers anything.
-        loaded = handshake(path, library, genai_entry, m_extensions, m_capabilities, declared);
-        for (const auto& soname : loaded->runtime_extension_sonames) {
-            const auto dependency = loaded_library_path(soname);
-            if (dependency.empty()) {
-                OPENVINO_THROW("GenAI extension '",
-                               path.string(),
-                               "' depends on '",
-                               soname,
-                               "' which is not loaded: the DT_NEEDED entry of the extension does not match its "
-                               "manifest or the installation layout");
-            }
-            ov_paths.push_back(canonical_path(dependency));
-            dependencies.insert(ov_paths.back());
+    for (const auto& soname : loaded->runtime_extension_sonames) {
+        const auto dependency = loaded_library_path(soname);
+        if (dependency.empty()) {
+            OPENVINO_THROW("GenAI extension '",
+                           path.string(),
+                           "' depends on '",
+                           soname,
+                           "' which is not loaded: the DT_NEEDED entry of the extension does not match its "
+                           "manifest or the installation layout");
         }
+        ov_paths.push_back(canonical_path(dependency));
     }
-    if (ov_entry) {
-        ov_paths.push_back(path);
-    }
-    if (genai_entry == nullptr && !ov_entry) {
-        ov_paths.push_back(path);  // possibly a library forwarding the OpenVINO entry from its dependency (D5)
-    }
-
-    // One copy per process of a Runtime extension a GenAI extension depends on. Unrelated OpenVINO extensions that only
-    // share a file name are independent libraries, as they are for ov::Core.
-    for (const auto& ov_path : ov_paths) {
-        for (const auto& registered : m_ov_extension_paths) {
-            if (registered == ov_path || library_stem(registered) != library_stem(ov_path)) {
-                continue;
-            }
-            OPENVINO_ASSERT(!dependencies.count(ov_path) && !m_dependency_paths.count(registered),
-                            "OpenVINO extension '",
-                            ov_path.string(),
-                            "' is a second copy of '",
-                            registered.string(),
-                            "' that is already registered. Load only one copy: the one the GenAI extension links "
-                            "against.");
-        }
+    if (has_ov_entry(library)) {
+        ov_paths.push_back(path);  // a GenAI extension may be an OpenVINO extension as well: register both channels
     }
 
     for (const auto& ov_path : ov_paths) {
@@ -759,18 +660,11 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
         utils::singleton_core().add_extension(ov_path);
         m_ov_extension_paths.push_back(ov_path);
         m_paths.insert(ov_path);
-        // A registered dependency is remembered right away: a Core failure of a later path of this list must not make
-        // the next load mistake this registration for the second copy of an unregistered extension.
-        if (dependencies.count(ov_path)) {
-            m_dependency_paths.insert(ov_path);
-        }
     }
 
-    if (loaded) {
-        m_extensions.push_back(std::move(loaded));
-        // Only a load that reached its end adds keys: a rejected one leaves the index of the host untouched.
-        m_capabilities.merge(declared);
-    }
+    m_extensions.push_back(std::move(loaded));
+    // Only a load that reached its end adds keys: a rejected one leaves the index of the host untouched.
+    m_capabilities.merge(declared);
     m_paths.insert(path);
 }
 

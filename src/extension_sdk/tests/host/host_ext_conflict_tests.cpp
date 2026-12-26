@@ -91,60 +91,42 @@ TEST(HostExtensionConflict, MissingDependencyIsRejectedAndLeavesNoState) {
 
 TEST(HostExtensionConflict, DependencyIsRegisteredOnceAndExplicitLoadIsIdempotent) {
     // mock_dep_ok links libmock_rt_ext.so (DT_NEEDED) and declares it: the host registers that instance itself.
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_exporter")));
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_dep_ok")));
+    // Positive side of the rule, before anything loads the dependency explicitly: the dependency the manifest declares
+    // really reached the Core, and it is listed exactly once. mock_exporter is the loaded exporter that makes the report
+    // available; it declares no Runtime extension itself.
+    const auto report = ov::genai::dev::export_model_with_extensions("mock_model", "/m", "/o", {}, /*dry_run=*/true);
+    ASSERT_TRUE(report.has_value());
+    const auto runtime_extension_entries = [&report] {
+        const auto paths = report->at("ov_extensions").as<std::vector<std::string>>();
+        return std::count_if(paths.begin(), paths.end(), [](const std::string& path) {
+            return std::filesystem::path(path).stem().string() == "libmock_rt_ext";
+        });
+    };
+    EXPECT_EQ(runtime_extension_entries(), 1);
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("libmock_rt_ext")));  // same file: no second registration
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_dep_ok")));
+    // Still one entry: the explicit load of the same file added nothing.
+    EXPECT_EQ(runtime_extension_entries(), 1);
     const auto dir = std::filesystem::temp_directory_path() / ("genai_ext_dep_ok_" + std::to_string(current_process_id()));
     std::filesystem::create_directories(dir);
     EXPECT_EQ(ov::genai::dev::GenericPipeline("ext_dep_ok", dir, "CPU").task_type(), "ext_dep_ok");
     std::filesystem::remove_all(dir);
 }
 
-// One copy per process of a Runtime extension a GenAI extension declares: mock_no_tasks_dep registers libmock_rt_ext,
-// and a file of the same name in another directory is rejected. The copy is mock_dual, a GenAI extension of its own, so
-// a host that merged its GenAI channel before rejecting the Runtime channel would leave the task 'ext_dual' routable.
-TEST(HostExtensionConflict, SecondCopyOfARegisteredRuntimeExtensionIsRejected) {
-    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_no_tasks_dep")));
-    const auto copy_dir =
-        std::filesystem::temp_directory_path() / ("genai_ext_copy_" + std::to_string(current_process_id()));
-    std::filesystem::create_directories(copy_dir);
-#ifdef _WIN32
-    const auto copy = copy_dir / (std::string("mock_rt_ext") + MOCK_EXT_SUFFIX);
-#else
-    const auto copy = copy_dir / (std::string("libmock_rt_ext") + MOCK_EXT_SUFFIX);
-#endif
-    std::filesystem::copy_file(mock_path("mock_dual"), copy, std::filesystem::copy_options::overwrite_existing);
-    const auto msg = error_of([&] {
-        ov::genai::dev::add_extension(copy);
-    });
-    EXPECT_NE(msg.find("second copy"), std::string::npos) << msg;
-    // The manifest name of the copy is not part of the diagnostic: its GenAI channel was never registered.
-    EXPECT_EQ(msg.find("ext_dual"), std::string::npos) << msg;
-    const auto dir =
-        std::filesystem::temp_directory_path() / ("genai_ext_copy_task_" + std::to_string(current_process_id()));
-    std::filesystem::create_directories(dir);
-    const auto no_task = error_of([&] {
-        ov::genai::dev::GenericPipeline("ext_dual", dir, "CPU");
-    });
-    EXPECT_NE(no_task.find("no registered extension declares task 'ext_dual'"), std::string::npos) << no_task;
-    std::filesystem::remove_all(dir);
-    std::filesystem::remove_all(copy_dir);
-}
-
-// A GenAI extension whose OpenVINO channel fails is rejected as a whole: the task of its GenAI channel must not stay
-// routable after add_library() threw.
-TEST(HostExtensionConflict, RejectedOpenVinoChannelLeavesNoTaskBehind) {
-    const auto msg = error_of([] {
-        ov::genai::dev::add_extension(mock_path("mock_ov_fail"));
-    });
-    EXPECT_FALSE(msg.empty());
+// A library that exports no GenAI entry point is not a capability of this host at any time: it goes to the Core, and no
+// task of it ever becomes routable through this host. mock_ov_only is such a library.
+TEST(HostExtensionConflict, LibraryOfTheCoreAloneExposesNoTask) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ov_only")));
     const auto dir = std::filesystem::temp_directory_path() /
-                     ("genai_ext_ov_fail_" + std::to_string(current_process_id()));
+                     ("genai_ext_ov_only_" + std::to_string(current_process_id()));
     std::filesystem::create_directories(dir);
+    // mock_ov_only declares no task of its own; the name of a task it does not declare is never routable.
     const auto no_task = error_of([&] {
-        ov::genai::dev::GenericPipeline("ext_ov_fail", dir, "CPU");
+        ov::genai::dev::GenericPipeline("ext_ov_only", dir, "CPU");
     });
-    EXPECT_NE(no_task.find("no registered extension declares task 'ext_ov_fail'"), std::string::npos) << no_task;
+    EXPECT_NE(no_task.find("no registered extension declares task 'ext_ov_only'"), std::string::npos) << no_task;
     std::filesystem::remove_all(dir);
 }
 
@@ -217,31 +199,12 @@ TEST(HostExtensionConflict, DistinctAndEmptyManifestNamesAreAccepted) {
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok_unnamed")));
 }
 
-// GA-12 #2: `runtime_extension_target_version` is checked against the OpenVINO runtime of the process when it is set.
-TEST(HostExtensionConflict, RuntimeExtensionTargetVersionIsChecked) {
-    // The OpenVINO release of this process: what a matching extension declares, and must be accepted.
-    const std::string matching = MOCK_HOST_OV_VERSION;
-    EXPECT_NE(matching.find('.'), std::string::npos) << matching;
-    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_target_ok")));
-
-    const auto major = error_of([] {
-        ov::genai::dev::add_extension(mock_path("mock_target_major"));
+// The manifest carries no size and no version of the Runtime extension: the two sided handshake is the only version gate,
+// and the SPI major is part of it. mock_bad_spi reports `spi_major + 1` (there is no newer-minor mock: the handshake
+// accepts any minor <= the host one).
+TEST(HostExtensionConflict, ExtensionOfANewerSpiMajorIsRejected) {
+    const auto msg = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_bad_spi"));
     });
-    EXPECT_NE(major.find("built for OpenVINO 1.0"), std::string::npos) << major;
-    EXPECT_NE(major.find("OpenVINO runtime of this process"), std::string::npos) << major;
-
-    const auto future = error_of([] {
-        ov::genai::dev::add_extension(mock_path("mock_target_future"));
-    });
-    EXPECT_NE(future.find("built for OpenVINO 2999.0"), std::string::npos) << future;
-
-    const auto garbage = error_of([] {
-        ov::genai::dev::add_extension(mock_path("mock_target_garbage"));
-    });
-    EXPECT_NE(garbage.find("invalid runtime extension target version 'not-a-version'"), std::string::npos) << garbage;
-}
-
-// A SPI 1.0 manifest does not reach the appended field: the host must not read past the `struct_size` it reports.
-TEST(HostExtensionConflict, TargetVersionOfALegacyManifestIsNotRead) {
-    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_legacy_manifest")));
+    EXPECT_NE(msg.find("SPI version mismatch"), std::string::npos) << msg;
 }

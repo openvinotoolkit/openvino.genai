@@ -26,17 +26,10 @@ class GenericPipeline:
         """
     def task_type(self) -> str:
         ...
-@typing.overload
 def add_extension(library_path: os.PathLike | str | bytes) -> None:
     """
-    Loads an OpenVINO runtime extension and / or a GenAI extension library. Repeated calls with the same path are no-ops.
+    Loads an OpenVINO runtime extension and / or a GenAI extension library. A GenAI extension (one that exports `ov_genai_query_extension`) is loaded once per file: repeated calls with the same file are no-ops. Any other library is handed to the OpenVINO Core exactly as it was given, so the Core decides what is a duplicate.
     """
-@typing.overload
-def add_extension(extension: openvino._pyopenvino.Extension) -> None:
-    ...
-@typing.overload
-def add_extension(extensions: collections.abc.Sequence[openvino._pyopenvino.Extension]) -> None:
-    ...
 def declared_model_types() -> list[str]:
     """
     The `model_type`s declared by the GenAI extensions loaded with add_extension(), sorted. Diagnostics only: it explains why export_model_with_extensions() returns None for a model type.

@@ -19,8 +19,6 @@
 //   MOCK_DEP_MODULE        Windows only, with MOCK_FORWARD_OV_ENTRY: module name that defines create_extensions
 //   MOCK_UNDEFINED_SYMBOL  references a function that nothing provides (RTLD_NOW must reject the load)
 //   MOCK_NAME              manifest `name` (default "mock_extension"); two libraries with the same name are a conflict
-//   MOCK_TARGET_VERSION    manifest `runtime_extension_target_version` (default: field left null)
-//   MOCK_LEGACY_MANIFEST   reports a SPI 1.0 `struct_size` (before the target version field) and leaves it null
 
 #include <cstring>
 #include <filesystem>
@@ -418,15 +416,9 @@ private:
 #ifndef MOCK_NO_GENAI_ENTRY
 extern "C" OV_GENAI_EXTENSION_EXPORT int ov_genai_query_extension(const OvGenaiExtensionHostInfo* host,
                                                                   OvGenaiExtensionManifest* out) noexcept {
-    if (!host || !out || host->struct_size < sizeof(OvGenaiExtensionHostInfo)) {
+    if (!host || !out) {
         return OV_GENAI_EXT_ERR_BAD_ARGS;
     }
-#    ifdef MOCK_LEGACY_MANIFEST
-    // SPI 1.0 manifest: the host must not read the appended target version field of such a manifest.
-    out->struct_size = OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET;
-#    else
-    out->struct_size = sizeof(OvGenaiExtensionManifest);
-#    endif
 #    ifdef MOCK_BAD_SPI
     out->spi_major = OV_GENAI_EXTENSION_SDK_SPI_MAJOR + 1;
 #    else
@@ -440,9 +432,6 @@ extern "C" OV_GENAI_EXTENSION_EXPORT int ov_genai_query_extension(const OvGenaiE
 #    endif
     out->name = MOCK_NAME;
     out->version = "1";
-#    ifdef MOCK_TARGET_VERSION
-    out->runtime_extension_target_version = MOCK_TARGET_VERSION;
-#    endif
 #    ifdef MOCK_DEP_SONAME
     static const char* const kDeps[] = {MOCK_DEP_SONAME};
     out->runtime_extension_sonames = kDeps;

@@ -401,19 +401,9 @@ void init_dev(py::module_& main_module) {
             ov::genai::dev::add_extension(path);
         },
         py::arg("library_path"),
-        "Loads an OpenVINO runtime extension and / or a GenAI extension library. Repeated calls with the same path are no-ops.");
-    m.def(
-        "add_extension",
-        [](const std::shared_ptr<ov::Extension>& extension) {
-            ov::genai::dev::add_extension(extension);
-        },
-        py::arg("extension"));
-    m.def(
-        "add_extension",
-        [](const std::vector<std::shared_ptr<ov::Extension>>& extensions) {
-            ov::genai::dev::add_extension(extensions);
-        },
-        py::arg("extensions"));
+        "Loads an OpenVINO runtime extension and / or a GenAI extension library. A GenAI extension (one that exports "
+        "`ov_genai_query_extension`) is loaded once per file: repeated calls with the same file are no-ops. Any other "
+        "library is handed to the OpenVINO Core exactly as it was given, so the Core decides what is a duplicate.");
     m.def(
         "export_model_with_extensions",
         [](const std::string& model_type,
