@@ -230,18 +230,19 @@ class EmbeddingsEvaluator(BaseEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, result_folder)
+        if self.num_samples is not None:
+            predictions = predictions.iloc[: self.num_samples]
+        compared_rows = min(len(self.gt_data), len(predictions))
+        gt_data = self.gt_data.iloc[:compared_rows]
+        predictions = predictions.iloc[:compared_rows]
         self.predictions = predictions
 
-        all_metrics_per_prompt = {}
-        all_metrics = {}
-        all_metrics, all_metrics_per_prompt = self.similarity.evaluate(
-            self.gt_data[: self.num_samples], predictions[: self.num_samples]
-        )
+        all_metrics, all_metrics_per_prompt = self.similarity.evaluate(gt_data, predictions)
 
         self.last_cmp = all_metrics_per_prompt
-        self.last_cmp["passages"] = predictions["passages"].values[: self.num_samples]
-        self.last_cmp["source_model"] = self.gt_data["embeds_path"].values[: self.num_samples]
-        self.last_cmp["optimized_model"] = predictions["embeds_path"].values[: self.num_samples]
+        self.last_cmp["passages"] = predictions["passages"].values
+        self.last_cmp["source_model"] = gt_data["embeds_path"].values
+        self.last_cmp["optimized_model"] = predictions["embeds_path"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
 
         return pd.DataFrame(all_metrics_per_prompt), pd.DataFrame([all_metrics])
