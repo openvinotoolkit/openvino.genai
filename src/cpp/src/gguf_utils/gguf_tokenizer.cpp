@@ -180,6 +180,10 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
         "((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*"
         "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|"
         "\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    // llama.cpp LLAMA3 pre-type. Differs from qwen2 only in grouping up to three digits.
+    static const std::string llama3 =
+        "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| "
+        "?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
     // taken from
     // https://github.com/ggml-org/llama.cpp/blob/8551c44d840a7db50adb958ccaf464dc3ded82e7/src/llama-vocab.cpp#L279
     // TODO: complete for other archs
@@ -216,6 +220,17 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
          }},
         {"gpt-4o", {gpt4o}},
         {"llama4", {gpt4o}},
+        // LLAMA_VOCAB_PRE_TYPE_LLAMA3 group
+        {"llama3", {llama3}},
+        {"llama-v3", {llama3}},
+        {"llama-bpe", {llama3}},
+        {"falcon3", {llama3}},
+        {"falcon-h1", {llama3}},
+        {"midm-2.0", {llama3}},
+        {"lfm2", {llama3}},
+        {"jina-v5-nano", {llama3}},
+        // LLAMA_VOCAB_PRE_TYPE_DBRX uses the same expression
+        {"dbrx", {llama3}},
     };
 
     if (regex_map.count(pre)) {
