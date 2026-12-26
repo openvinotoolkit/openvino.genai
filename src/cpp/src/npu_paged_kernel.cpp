@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <set>
+#include <vector>
 
 #include "utils.hpp"
 
@@ -66,10 +67,34 @@ void check_interface(const std::shared_ptr<ov::Model>& model, bool takes_embeddi
         key_cache.is_static() && key_cache.size() == 4 && key_cache[0] != 0 && key_cache[2] != 0,
         "key_cache.0 of the NPU paged-kernel model must be static [blocks, heads, block size, head size], got ",
         key_cache);
-    const ov::PartialShape logits = model->output("logits").get_partial_shape();
-    OPENVINO_ASSERT(logits.is_static() && logits.size() == 3 && logits[0] == 1 && logits[1] == 1,
-                    "The NPU paged-kernel model must return logits of shape [1, 1, vocab_size], got ",
-                    logits);
+    // Bound on every step: the first dimension has to hold one full step of one sequence
+    const int64_t tokens = position_ids[0].get_length();
+    std::vector<std::pair<std::string, int64_t>> bound{{takes_embeddings ? "inputs_embeds" : "input_ids", tokens},
+                                                       {"past_lens", 1},
+                                                       {"subsequence_begins", 2},
+                                                       {"block_indices", key_cache[0].get_length()},
+                                                       {"block_indices_begins", 2},
+                                                       {"max_context_len", 1}};
+    if (ov::genai::utils::has_input(model, "per_layer_inputs")) {
+        bound.emplace_back("per_layer_inputs", tokens);
+    }
+    for (const auto& [name, size] : bound) {
+        const ov::PartialShape shape = model->input(name).get_partial_shape();  // throws if it is missing
+        OPENVINO_ASSERT(shape.is_static() && (shape.size() == 0 ? 1 : shape[0].get_length()) >= size,
+                        name,
+                        " of the NPU paged-kernel model must have a static first dimension of at least ",
+                        size,
+                        ", got ",
+                        shape);
+    }
+    const auto logits = model->output("logits");
+    const ov::PartialShape logits_shape = logits.get_partial_shape();
+    OPENVINO_ASSERT(logits.get_element_type() == ov::element::f32 && logits_shape.is_static() &&
+                        logits_shape.size() == 3 && logits_shape[0] == 1 && logits_shape[1] == 1,
+                    "The NPU paged-kernel model must return f32 logits of shape [1, 1, vocab_size], got ",
+                    logits.get_element_type(),
+                    " ",
+                    logits_shape);
 }
 
 }  // namespace

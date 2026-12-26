@@ -588,11 +588,16 @@ def save_npu_paged_kernel_model(models_path: Path, out: Path, input_changes: dic
         if file.name.startswith(("openvino_tokenizer", "openvino_detokenizer", "tokenizer", "config", "generation")):
             shutil.copy(file, out / file.name)
     parameters = []
-    for name, (element_type, shape) in (NPU_PAGED_KERNEL_INPUTS | input_changes).items():
+    changes = dict(input_changes)
+    logits_type = changes.pop("logits_type", np.float32)
+    for name, port in (NPU_PAGED_KERNEL_INPUTS | changes).items():
+        if port is None:  # the model lacks this input
+            continue
+        element_type, shape = port
         parameter = ov.opset13.parameter(ov.PartialShape(shape), element_type, name=name)
         parameter.output(0).set_names({name})
         parameters.append(parameter)
-    logits = ov.opset13.constant(np.zeros((1, 1, 16), np.float32)).output(0)
+    logits = ov.opset13.constant(np.zeros((1, 1, 16), logits_type)).output(0)
     logits.set_names({"logits"})
     model = ov.Model([ov.opset13.result(logits, name="logits")], parameters, "npu_paged_kernel")
     model.set_rt_info(False, ["npu_paged_kernel", "prefix_caching"])
@@ -642,6 +647,27 @@ def sparse_attention_config() -> SchedulerConfig:
             {"NPU_USE_NPUW": "NO"},
             "key_cache.0 .* must be static",
             id="zero_block_size",
+        ),
+        pytest.param(
+            {"past_lens": None},
+            1,
+            {"NPU_USE_NPUW": "NO"},
+            "'past_lens' is not found",
+            id="missing_input",
+        ),
+        pytest.param(
+            {"input_ids": (ov.Type.i64, [4])},
+            1,
+            {"NPU_USE_NPUW": "NO"},
+            "input_ids .* at least 8",
+            id="short_input_ids",
+        ),
+        pytest.param(
+            {"logits_type": np.float16},
+            1,
+            {"NPU_USE_NPUW": "NO"},
+            "must return f32 logits",
+            id="f16_logits",
         ),
         pytest.param(
             {},
