@@ -43,6 +43,13 @@ def _csv(tmp_path, name, prompts, answers):
         # 1 substitution over 8 reference characters: corpus similarity is 7/8.
         ("zh", ["今天天气很好", "你好"], ["今天天气真好", "你好"], 7 / 8, [5 / 6, 1.0]),
         ("Japanese", ["あいうえお", "かきく"], ["あいうえか", "かきく"], 7 / 8, [4 / 5, 1.0]),
+        # Punctuation is ignored in every script, not only in ASCII.
+        ("zh", ["你好，世界。"], ["你好世界"], 1.0, [1.0]),
+        ("en", ["It’s “fine”…"], ['It\'s "fine"...'], 1.0, [1.0]),
+        ("es", ["¿Cómo estás?"], ["cómo estás"], 1.0, [1.0]),
+        # Combining vowel signs are not punctuation and must stay.
+        ("hi", ["नमस्ते दुनिया।"], ["नमस्ते दुनिया"], 1.0, [1.0]),
+        ("hi", ["की"], ["का"], 0.0, [0.0]),
     ],
 )
 def test_transcript_similarity(language, references, hypotheses, corpus, per_prompt):

@@ -16,6 +16,7 @@ import logging
 import tarfile
 import datasets
 import itertools
+import unicodedata
 import transformers
 
 import numpy as np
@@ -254,7 +255,8 @@ def normalize_text(text: str) -> str:
     """Normalize text for forgiving transcript comparison."""
     text = text.lower().strip()
     text = re.sub(r"[-‐-‒–—]+", " ", text)  # treat hyphens/dashes as separators
-    text = text.translate(str.maketrans("", "", string.punctuation))
+    # string.punctuation is ASCII only, the Unicode "P*" categories cover the other scripts
+    text = "".join(ch for ch in text if ch not in string.punctuation and unicodedata.category(ch)[0] != "P")
     text = re.sub(r"\s+", " ", text)
     return text.strip()
 
