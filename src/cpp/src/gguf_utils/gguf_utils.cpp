@@ -127,5 +127,53 @@ std::shared_ptr<ov::Model> take_gguf_ngram_embeddings_model(const std::shared_pt
     return ngram;
 }
 
+GGUFNgramLookup::GGUFNgramLookup(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties) {
+    const auto& history = model->input("ngram_history").get_partial_shape();
+    OPENVINO_ASSERT(history.rank().is_static() && history.size() == 2 && history[1].is_static(),
+                    "ngram_history must have shape [batch, n - 1], got ",
+                    history);
+    m_context_length = static_cast<size_t>(history[1].get_length());
+    m_padding_token = model->get_rt_info<int64_t>("ngram_padding_token_id");
+    ov::AnyMap overlays;
+    for (const auto& key : {utils::PER_MODEL_PROPERTIES, std::string(ov::device::properties.name())}) {
+        if (const auto it = properties.find(key); it != properties.end())
+            overlays.insert(*it);
+    }
+    auto compiled =
+        utils::singleton_core().compile_model(model,
+                                              "CPU",
+                                              utils::get_model_properties(overlays, "ngram_embeddings", "CPU"));
+    utils::print_compiled_model_properties(compiled, "GGUF n-gram embeddings model");
+    m_request = compiled.create_infer_request();
+}
+
+void GGUFNgramLookup::fill_history(std::span<const int64_t> preceding, int64_t* dst) const {
+    const size_t count = std::min(preceding.size(), m_context_length);
+    std::fill_n(dst, m_context_length - count, m_padding_token);
+    std::copy(preceding.end() - count, preceding.end(), dst + m_context_length - count);
+}
+
+ov::Tensor GGUFNgramLookup::make_history(std::span<const int64_t> preceding) const {
+    ov::Tensor history(ov::element::i64, {1, m_context_length});
+    fill_history(preceding, history.data<int64_t>());
+    return history;
+}
+
+ov::Tensor GGUFNgramLookup::lookup(const ov::Tensor& input_ids, const ov::Tensor& history, ov::Tensor* new_history) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_request.set_tensor("input_ids", input_ids);
+    m_request.set_tensor("ngram_history", history);
+    m_request.infer();
+    // Copies: the request reuses its output buffers on the next call.
+    const auto copy = [](const ov::Tensor& source) {
+        ov::Tensor target(source.get_element_type(), source.get_shape());
+        source.copy_to(target);
+        return target;
+    };
+    if (new_history)
+        *new_history = copy(m_request.get_tensor("new_ngram_history"));
+    return copy(m_request.get_tensor("ngram_embeddings"));
+}
+
 }  // namespace gguf_utils
 }  // namespace ov::genai
