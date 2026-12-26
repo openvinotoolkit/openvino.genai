@@ -303,8 +303,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     return generate(prompts, images_vector, videos_vector, empty_videos_metadata_vector, sampling_params, streamer);
 }
 
-std::vector<VLMDecodedResults>
-ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
+std::vector<VLMDecodedResults> ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     const std::vector<std::string>& prompts,
     const std::vector<std::vector<ov::Tensor>>& images_vector,
     const std::vector<std::vector<ov::Tensor>>& videos_vector,
@@ -312,8 +311,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     const std::vector<std::vector<ov::Tensor>>& audios_vector,
     const std::vector<GenerationConfig>& sampling_params,
     const StreamerVariant& streamer,
-    std::shared_ptr<OmniStreamerBase> omni_streamer
-) {
+    std::shared_ptr<OmniStreamerBase> omni_streamer) {
     PendingOmniStreamerGuard bridge_guard{omni_streamer};
     auto generate_start_time = std::chrono::steady_clock::now();
     OPENVINO_ASSERT(m_model_input_type == ModelInputType::EMBEDDINGS);
@@ -590,10 +588,9 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     // Omni speech needs the exact prompt-token slice the Thinker consumed, but collecting it must
     // not force ChatHistory through the string path (which would misplace multimodal tokens).
     const bool capture_prompt_ids =
-        omni_streamer ||
-        std::any_of(sampling_params.begin(), sampling_params.end(), [this](const GenerationConfig& params) {
-            return params.return_omni_outputs || params.is_assisting_generation() || reads_prompt_ids(params) ||
-                   requires_prompt_ids_for_generation();
+        omni_streamer || requires_prompt_ids_for_generation() ||
+        std::any_of(sampling_params.begin(), sampling_params.end(), [](const GenerationConfig& params) {
+            return params.return_omni_outputs || params.is_assisting_generation() || reads_prompt_ids(params);
         });
 
     std::vector<VLMChatContext> chat_contexts;

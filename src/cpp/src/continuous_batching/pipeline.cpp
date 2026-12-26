@@ -87,8 +87,6 @@ GGUFMtpParts load_gguf_mtp_parts(const std::filesystem::path& models_path,
     utils::validate_vlm_model_properties(properties);
     const auto frontend_extensions = utils::extract_extensions_to_core(properties, true);
     const auto gguf_properties = gguf_utils::extract_gguf_properties(properties);
-    OPENVINO_ASSERT(!gguf_properties.legacy_reader.value_or(false), "GGUF MTP requires GGUF_READER=\"FRONTEND\".");
-    OPENVINO_ASSERT(!gguf_properties.enable_save_ov_model, "Saving a GGUF MTP model is not supported.");
     auto models = gguf_utils::read_gguf_mtp_models(models_path, gguf_properties, frontend_extensions);
     const Tokenizer mtp_tokenizer =
         tokenizer ? *tokenizer

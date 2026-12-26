@@ -9,6 +9,7 @@
 #include "visual_language/clip.hpp"
 #include "visual_language/vision_encoder.hpp"
 #include "visual_language/embedding_model.hpp"
+#include "visual_language/vlm_model_source.hpp"
 
 #include "visual_language/qwen2vl/classes.hpp"
 #include "visual_language/qwen2_5_vl/classes.hpp"
@@ -539,37 +540,12 @@ InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings
             m_lm_extra_inputs["ngram_history"] = std::move(new_history);
         }
     };
-    class TextEmbeddingsSource : public VLMModelSource {
-    public:
-        explicit TextEmbeddingsSource(std::shared_ptr<ov::Model> model) : m_model(std::move(model)) {}
-
-        bool has_model(const std::string& name) const override {
-            return name == "text_embeddings";
-        }
-
-        std::shared_ptr<ov::Model> read_model(const std::string& name, const ov::AnyMap&) const override {
-            OPENVINO_ASSERT(has_model(name), "VLM model '", name, "' is missing");
-            // EmbeddingsModel merges its postprocessing into the returned model.
-            return m_model->clone();
-        }
-
-        ov::CompiledModel compile_model(const std::string& name,
-                                        const std::string& device,
-                                        const ov::AnyMap& properties) const override {
-            return utils::singleton_core().compile_model(read_model(name, {}), device, properties);
-        }
-
-        const std::filesystem::path& get_config_dir() const override {
-            return m_config_dir;
-        }
-
-    private:
-        std::shared_ptr<ov::Model> m_model;
-        std::filesystem::path m_config_dir;
-    };
     m_impl = std::make_shared<TextInputsEmbedder>(
         tokenizer,
-        EmbeddingsModel::create(TextEmbeddingsSource(text_embeddings), 1.0f, device, properties),
+        EmbeddingsModel::create(VLMModelPtrMapSource({{"text_embeddings", text_embeddings}}, TemporaryDirectory{}),
+                                1.0f,
+                                device,
+                                properties),
         ngram_embeddings,
         properties);
 }
