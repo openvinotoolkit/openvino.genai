@@ -67,6 +67,23 @@ bool use_npuw_pa(const std::string& device,
     return true;
 }
 
+std::unique_ptr<ov::genai::ContinuousBatchingAdapter> make_npu_paged_kernel_pipeline(
+    const std::shared_ptr<ov::Model>& model,
+    const ov::genai::Tokenizer& tokenizer,
+    const std::string& device,
+    const ov::AnyMap& properties,
+    const ov::genai::GenerationConfig& generation_config,
+    const std::filesystem::path& models_path = {}) {
+    auto [device_properties, scheduler_config] = ov::genai::utils::npu_paged_kernel_config(model, properties);
+    return std::make_unique<ov::genai::ContinuousBatchingAdapter>(model,
+                                                                  tokenizer,
+                                                                  scheduler_config,
+                                                                  device,
+                                                                  device_properties,
+                                                                  generation_config,
+                                                                  models_path);
+}
+
 bool should_use_stateful_pipeline(bool is_npu_requested,
                                   bool has_draft_model,
                                   const std::string& attention_backend,
@@ -301,14 +318,7 @@ ov::genai::LLMPipeline::LLMPipeline(
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
     if (utils::use_npu_paged_kernel(device, model, properties)) {
-        auto [device_properties, scheduler_config] = utils::npu_paged_kernel_config(model, properties);
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model,
-                                                              tokenizer,
-                                                              scheduler_config,
-                                                              device,
-                                                              device_properties,
-                                                              generation_config,
-                                                              models_path);
+        m_pimpl = make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, generation_config, models_path);
     } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
@@ -385,14 +395,7 @@ ov::genai::LLMPipeline::LLMPipeline(
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
     if (utils::use_npu_paged_kernel(device, model, properties)) {
-        auto [device_properties, scheduler_config] = utils::npu_paged_kernel_config(model, properties);
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model,
-                                                              tokenizer,
-                                                              scheduler_config,
-                                                              device,
-                                                              device_properties,
-                                                              generation_config,
-                                                              models_path);
+        m_pimpl = make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, generation_config, models_path);
     } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
@@ -455,13 +458,7 @@ ov::genai::LLMPipeline::LLMPipeline(
     std::shared_ptr<ov::Model> model = utils::singleton_core().read_model(model_str, weights_tensor);
 
     if (utils::use_npu_paged_kernel(device, model, properties)) {
-        auto [device_properties, scheduler_config] = utils::npu_paged_kernel_config(model, properties);
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model,
-                                                              tokenizer,
-                                                              scheduler_config,
-                                                              device,
-                                                              device_properties,
-                                                              generation_config);
+        m_pimpl = make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, generation_config);
     } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =

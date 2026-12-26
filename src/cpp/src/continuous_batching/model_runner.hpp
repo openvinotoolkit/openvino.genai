@@ -1692,15 +1692,8 @@ private:
             const auto& target_tensor_name = dst_tensor_names[layer_idx];
             size_t tensor_size = m_request.get_tensor(target_tensor_name).get_size();
             size_t last_filled_element_idx = filled_blocks_per_layer[layer_idx];
-            if (_is_static_input(target_tensor_name)) {  // filled from the front; the begins give the count
-                OPENVINO_ASSERT(last_filled_element_idx <= tensor_size,
-                                target_tensor_name,
-                                " holds ",
-                                tensor_size,
-                                " blocks, ",
-                                last_filled_element_idx,
-                                " are used");
-                continue;
+            if (_is_static_input(target_tensor_name)) {
+                continue;  // filled from the front, the begins give the count; _set_block_indices checked the capacity
             }
             OPENVINO_ASSERT(tensor_size == last_filled_element_idx, "did not fill tensor ", target_tensor_name, " completely, tensor size in elements ", tensor_size, ", last filled idx ", last_filled_element_idx);
         }
@@ -1803,6 +1796,15 @@ private:
         for (size_t i = 0; i < num_layers; i++) {
             if (!_is_static_input(tensor_names[i])) {
                 m_request.get_tensor(tensor_names[i]).set_shape({num_blocks_per_layer[i]});
+            } else {  // checked before the indices are written through a raw pointer
+                const size_t capacity = m_request.get_tensor(tensor_names[i]).get_size();
+                OPENVINO_ASSERT(num_blocks_per_layer[i] <= capacity,
+                                tensor_names[i],
+                                " holds ",
+                                capacity,
+                                " blocks, ",
+                                num_blocks_per_layer[i],
+                                " are used");
             }
         }
 
