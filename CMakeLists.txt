@@ -135,10 +135,6 @@ set(CPACK_COMPONENTS_ALL core_genai core_genai_dev core_c_genai core_c_genai_dev
 # The extension SDK headers and OpenVINOGenAIExtensionSDKConfig.cmake are always installed: an extension is built against
 # the installed packages, even when the reference extension library itself is not built (GA-11).
 list(APPEND CPACK_COMPONENTS_ALL genai_extension_sdk)
-# ENABLE_GENAI_EXTENSION is declared in src/CMakeLists.txt, which add_subdirectory(src) above already processed.
-if(ENABLE_GENAI_EXTENSION)
-    list(APPEND CPACK_COMPONENTS_ALL genai_extension)
-endif()
 if(ENABLE_PYTHON)
     list(APPEND CPACK_COMPONENTS_ALL pygenai_${Python3_VERSION_MAJOR}_${Python3_VERSION_MINOR})
 endif()

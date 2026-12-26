@@ -92,16 +92,8 @@ if(ENABLE_JS)
     add_subdirectory(js)
 endif()
 
-# The host layer (openvino/genai/dev/*, openvino_genai.dev, the loading of the `extensions` property) is part of
-# libopenvino_genai in every build: this option only controls the reference extension library and its tools.
-option(ENABLE_GENAI_EXTENSION "Build the reference GenAI extension library and its tools" OFF)
-
 # Host tests of the extension SDK do not need the extension library: the host layer they exercise is compiled into
 # libopenvino_genai, so they are built and registered whenever tests are enabled (GA-1).
 if(ENABLE_TESTS)
     add_subdirectory(extension_sdk/tests)
-endif()
-
-if(ENABLE_GENAI_EXTENSION)
-    add_subdirectory(extension)
 endif()

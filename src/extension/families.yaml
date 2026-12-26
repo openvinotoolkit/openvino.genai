@@ -1,7 +1,0 @@
-- name: demo_scale_add
-  tasks: [demo_scale_add]
-  model_types: [demo]
-  requires: []
-  devices: [CPU, GPU]
-  converter: none
-  status: demo        # test-only toy family; built when GENAI_EXT_WITH_DEMO_FAMILY=ON

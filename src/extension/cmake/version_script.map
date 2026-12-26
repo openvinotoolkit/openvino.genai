@@ -1,6 +1,0 @@
-{
-  global:
-    ov_genai_query_extension;
-  local:
-    *;
-};

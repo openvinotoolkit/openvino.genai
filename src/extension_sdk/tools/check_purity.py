@@ -15,9 +15,6 @@ check_purity.py --symbols LIB --baseline FILE
     G2: exports of LIB minus the baseline must be ov::genai::dev:: symbols, or weak ov::Any::Impl<...> template
     artifacts. `FILE` is `nm -D --defined-only -C <master lib>` with the address and type columns removed, sorted.
     Use --write-baseline to create it.
-check_purity.py --extension-sources
-    G4/G6/G8/G10/G15: source level rules inside src/extension/src, plus the yaml-cpp isolation rule of G-GA-1:
-    only the legacy YAML front-end (entry/legacy_yaml_loader.{hpp,cpp}) may reference YAML:: or yaml-cpp.
 """
 
 import argparse
@@ -30,7 +27,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 
 OWN_PREFIXES = (
-    "src/extension/",
     "src/extension_sdk/",
     "src/cpp/src/extension_host/",
     "src/cpp/include/openvino/genai/dev/",
@@ -66,12 +62,6 @@ ALLOWED_NEW_EXPORT = re.compile(
 # layer of the extension lives in `ov::genai::detail` but is compiled into libopenvino_genai, so every such symbol would
 # be a new export. `nm -D -C build/openvino_genai/libopenvino_genai.so | grep -c 'ov::genai::detail'` is 0 on this
 # branch, and the check now keeps it that way.
-
-# Only these two files may touch yaml-cpp: the optional legacy front-end is the single place the JSON native engine
-# gets a YAML input from (G-GA-1: everything else must stay YAML free, so that -DGENAI_EXT_WITH_LEGACY_YAML=OFF drops it).
-YAML_ALLOWED = ("entry/legacy_yaml_loader.hpp", "entry/legacy_yaml_loader.cpp")
-YAML_PATTERN = re.compile(r"\bYAML::|yaml-cpp|\byaml\.h\b")
-
 
 def git(*args):
     return subprocess.run(["git", "-C", str(REPO), *args], check=True, capture_output=True, text=True).stdout
@@ -181,42 +171,6 @@ def check_extension_binary(lib):
     return errors
 
 
-def check_extension_sources():
-    """G6/G8/G10/G15 plus the yaml-cpp isolation of G-GA-1: source level rules inside src/extension/src."""
-    errors = []
-    root = REPO / "src/extension/src"
-    for path in root.rglob("*"):
-        if path.suffix not in (".cpp", ".hpp", ".h") or not path.is_file():
-            continue
-        rel = path.relative_to(root).as_posix()
-        text = path.read_text(errors="ignore")
-        if re.search(
-            r"\bcore(\(\))?\s*(\.|->)\s*set_property\s*\(|\bm_core->set_property|\bget_core\(\)->set_property", text
-        ):
-            errors.append(f"G10: set_property on a shared ov::Core in {rel}")
-        if re.search(
-            r'^\s*#\s*include\s+"openvino/genai/(?!extension_sdk/|dev/generic_streamer\.hpp|streamer_base\.hpp|version\.hpp)',
-            text,
-            re.M,
-        ):
-            errors.append(f"G4: {rel} includes a genai header that implies linking the host")
-        owner = re.match(r"families/([^/]+)/", rel)
-        for m in re.finditer(r'#\s*include\s+"families/([^/"]+)/', text):
-            if not owner or m.group(1) != owner.group(1):
-                errors.append(f"G8: {rel} includes family '{m.group(1)}' from outside it")
-        if owner is None and re.search(r'#\s*include\s+"families/(?!family_registry\.hpp)', text):
-            errors.append(f"G8: engine / entry file {rel} includes a family")
-        if rel.startswith(("engine/", "modules/")) and re.search(r'#\s*include\s+"capabilities/', text):
-            errors.append(f"G15: {rel} is below the capability layer but includes it")
-        if rel not in YAML_ALLOWED:
-            for i, line in enumerate(text.splitlines(), 1):
-                if YAML_PATTERN.search(line):
-                    errors.append(
-                        f"G6: {rel}:{i} uses yaml-cpp outside {YAML_ALLOWED[0]} / {YAML_ALLOWED[1]}: {line.strip()}"
-                    )
-    return errors
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--genai-tree", action="store_true")
@@ -225,7 +179,6 @@ def main():
     ap.add_argument("--baseline")
     ap.add_argument("--write-baseline", action="store_true")
     ap.add_argument("--extension", help="path to libopenvino_genai_extension.so (G4/G5)")
-    ap.add_argument("--extension-sources", action="store_true", help="G4/G6/G8/G10 source scan")
     args = ap.parse_args()
 
     errors = []
@@ -238,8 +191,6 @@ def main():
             errors += check_symbols(args.symbols, args.baseline)
     if args.extension:
         errors += check_extension_binary(args.extension)
-    if args.extension_sources:
-        errors += check_extension_sources()
     for e in errors:
         print(e)
     print("check_purity: " + ("FAILED" if errors else "OK"))

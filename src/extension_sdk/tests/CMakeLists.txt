@@ -280,11 +280,3 @@ endif()
 
 # Host layer tests: they run without the extension library (ENABLE_GENAI_EXTENSION=OFF) and gate the extension CI.
 set_tests_properties(ov_genai_host_ext_tests ov_genai_host_ext_conflict_tests PROPERTIES LABELS "OV_EXT")
-
-find_package(Python3 QUIET COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME ov_genai_ext_purity_check
-             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_purity.py"
-                     --extension-sources)
-    set_tests_properties(ov_genai_ext_purity_check PROPERTIES LABELS "OV_EXT")
-endif()
