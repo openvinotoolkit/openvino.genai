@@ -219,12 +219,8 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
         {"llama4", {gpt4o}},
     };
 
-    // llama.cpp maps these pre-tokenizer types to the regex of another one.
-    static const std::unordered_map<std::string, std::string> aliases = {{"qwen4", "qwen35"}};
-    const auto alias = aliases.find(pre);
-    const auto& key = alias == aliases.end() ? pre : alias->second;
-    if (regex_map.count(key)) {
-        return regex_map.at(key);
+    if (regex_map.count(pre)) {
+        return regex_map.at(pre);
     }
 
     std::vector<std::string> default_regex_exprs = {

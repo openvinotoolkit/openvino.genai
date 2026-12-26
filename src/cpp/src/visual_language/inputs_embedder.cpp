@@ -4,12 +4,11 @@
 #include "openvino/genai/visual_language/perf_metrics.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
-#include <mutex>
-
 #include "visual_language/clip.hpp"
 #include "visual_language/vision_encoder.hpp"
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/vlm_model_source.hpp"
+#include "gguf_utils/gguf_utils.hpp"
 
 #include "visual_language/qwen2vl/classes.hpp"
 #include "visual_language/qwen2_5_vl/classes.hpp"
@@ -423,21 +422,8 @@ InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings
                            const std::shared_ptr<ov::Model>& ngram_embeddings,
                            const ov::AnyMap& properties)
             : IInputsEmbedder(VLMConfig{}, tokenizer, std::move(embedding)) {
-            if (!ngram_embeddings)
-                return;
-            const auto& history_shape = ngram_embeddings->input("ngram_history").get_partial_shape();
-            OPENVINO_ASSERT(history_shape.rank().is_static() && history_shape.rank().get_length() == 2 &&
-                                history_shape[1].is_static(),
-                            "The n-gram lookup input ngram_history must have shape [batch, ngram_size - 1], got ",
-                            history_shape);
-            m_ngram_context_length = static_cast<size_t>(history_shape[1].get_length());
-            m_ngram_padding_token = ngram_embeddings->get_rt_info<int64_t>("ngram_padding_token_id");
-            // The exact 64-bit n-gram hash is computed on CPU.
-            m_ngram_request = utils::singleton_core()
-                                  .compile_model(ngram_embeddings,
-                                                 "CPU",
-                                                 utils::get_model_properties(properties, "ngram_embeddings", "CPU"))
-                                  .create_infer_request();
+            if (ngram_embeddings)
+                m_ngram_lookup = std::make_unique<gguf_utils::GGUFNgramLookup>(ngram_embeddings, properties);
         }
 
         std::vector<EncodedImage> encode_images(const std::vector<ov::Tensor>& images) override {
@@ -456,7 +442,7 @@ InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings
             auto embeddings = get_text_embedding(guard.get(), ids, metrics);
             ov::Tensor copy(embeddings.get_element_type(), embeddings.get_shape());
             embeddings.copy_to(copy);
-            if (m_ngram_request)
+            if (m_ngram_lookup)
                 set_prompt_ngram_inputs(ids);
             return copy;
         }
@@ -474,20 +460,17 @@ InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings
 
         std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)>
         get_ngram_embeddings_callback() override {
-            if (!m_ngram_request)
+            if (!m_ngram_lookup)
                 return nullptr;
             return [this](const ov::Tensor& input_ids, const ov::Tensor& ngram_history) {
-                return run_ngram(input_ids, ngram_history).first;
+                return m_ngram_lookup->lookup(input_ids, ngram_history);
             };
         }
 
         std::unordered_map<std::string, ov::Tensor> get_token_prompt_lm_extra_inputs(const ov::Tensor& ids) override {
-            if (!m_ngram_request)
+            if (!m_ngram_lookup)
                 return {};
-            ov::Tensor history(ov::element::i64, {1, m_ngram_context_length});
-            std::fill_n(history.data<int64_t>(), m_ngram_context_length, m_ngram_padding_token);
-            auto [embeddings, new_history] = run_ngram(ids, history);
-            return {{"ngram_embeddings", std::move(embeddings)}, {"ngram_history", std::move(new_history)}};
+            return make_ngram_inputs(ids, m_ngram_lookup->make_history({}));
         }
 
         void start_chat() override {
@@ -501,43 +484,26 @@ InputsEmbedder::InputsEmbedder(const std::shared_ptr<ov::Model>& text_embeddings
         }
 
     private:
-        ov::InferRequest m_ngram_request;
-        std::mutex m_ngram_mutex;
-        size_t m_ngram_context_length = 0;
-        int64_t m_ngram_padding_token = 0;
+        std::unique_ptr<gguf_utils::GGUFNgramLookup> m_ngram_lookup;
         std::unordered_map<std::string, ov::Tensor> m_lm_extra_inputs;
 
-        std::pair<ov::Tensor, ov::Tensor> run_ngram(const ov::Tensor& input_ids, const ov::Tensor& ngram_history) {
-            std::lock_guard<std::mutex> lock(m_ngram_mutex);
-            m_ngram_request.set_tensor("input_ids", input_ids);
-            m_ngram_request.set_tensor("ngram_history", ngram_history);
-            m_ngram_request.infer();
-            // Copies: the request reuses its output buffers on the next call.
-            const auto copy = [](const ov::Tensor& source) {
-                ov::Tensor target(source.get_element_type(), source.get_shape());
-                source.copy_to(target);
-                return target;
-            };
-            return {copy(m_ngram_request.get_tensor("ngram_embeddings")),
-                    copy(m_ngram_request.get_tensor("new_ngram_history"))};
+        std::unordered_map<std::string, ov::Tensor> make_ngram_inputs(const ov::Tensor& ids,
+                                                                      const ov::Tensor& history) {
+            ov::Tensor new_history;
+            auto embeddings = m_ngram_lookup->lookup(ids, history, &new_history);
+            // new_ngram_history seeds the history of generated tokens; it is not a language model input.
+            return {{"ngram_embeddings", std::move(embeddings)}, {"ngram_history", std::move(new_history)}};
         }
-
-        // The history holds the tokens before the prompt: padding for a new sequence, the cached tail
-        // of the conversation when the KV cache is reused.
+        // The history holds the tokens before the prompt: none for a new sequence, the cached tail of the
+        // conversation when the KV cache is reused.
         void set_prompt_ngram_inputs(const ov::Tensor& ids) {
-            ov::Tensor history(ov::element::i64, {1, m_ngram_context_length});
-            std::fill_n(history.data<int64_t>(), m_ngram_context_length, m_ngram_padding_token);
+            std::span<const int64_t> preceding;
             if (m_is_chat_conversation && !m_cache_state.needs_reset()) {
                 const auto& cached = m_cache_state.get_state();
                 OPENVINO_ASSERT(cached.size() >= ids.get_size(), "The token cache is shorter than the current prompt.");
-                const size_t prefix = cached.size() - ids.get_size();
-                const size_t n = std::min(prefix, m_ngram_context_length);
-                std::copy_n(cached.begin() + prefix - n, n, history.data<int64_t>() + m_ngram_context_length - n);
+                preceding = std::span<const int64_t>(cached).first(cached.size() - ids.get_size());
             }
-            auto [embeddings, new_history] = run_ngram(ids, history);
-            m_lm_extra_inputs["ngram_embeddings"] = std::move(embeddings);
-            // Seeds the history of generated tokens; not a language model input.
-            m_lm_extra_inputs["ngram_history"] = std::move(new_history);
+            m_lm_extra_inputs = make_ngram_inputs(ids, m_ngram_lookup->make_history(preceding));
         }
     };
     m_impl = std::make_shared<TextInputsEmbedder>(
