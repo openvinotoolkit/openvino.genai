@@ -418,6 +418,12 @@ public:
     }
 
     void clear() override {
+        if (m_context) {
+            // Remote (GPU) tensors stay pinned by the infer request until the next infer, so dropping them here
+            // does not free memory and the next allocate_cache_if_needed() would keep old and new caches alive
+            // at once (2x peak). Keep the allocation; block manager reset makes the blocks reusable.
+            return;
+        }
         for (size_t decoder_layer_id = 0; decoder_layer_id < m_num_layers; ++decoder_layer_id) {
             m_key_cache[decoder_layer_id] = ov::Tensor();
             m_value_cache[decoder_layer_id] = ov::Tensor();
