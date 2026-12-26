@@ -302,6 +302,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                                                        is_use_xattention,
                                                        /* is_use_adaptive_rkv = */ false);
     }
+    if (utils::is_npu_paged_kernel(model)) {
+        m_model_runner->use_static_inputs();
+    }
 
     if (hidden_state_bytes_per_token > 0) {
         m_hidden_state_cache = std::make_unique<HiddenStateCache>([cache_orchestrator, kv_block_size] {

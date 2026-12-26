@@ -3,6 +3,8 @@
 
 #include "continuous_batching/pipeline_impl.hpp"
 #include "npu_paged_kernel.hpp"
+#include "utils.hpp"
+#include "visual_language/inputs_embedder.hpp"
 
 namespace ov::genai {
 
@@ -13,10 +15,6 @@ class ContinuousBatchingPipeline::ContinuousBatchingImpl::NpuPagedKernel
 public:
     using ContinuousBatchingImpl::add_request;
     using ContinuousBatchingImpl::ContinuousBatchingImpl;
-
-    void use_static_inputs() {
-        m_model_runner->use_static_inputs();
-    }
 
     GenerationHandle add_request(uint64_t request_id,
                                  const ov::Tensor& input_ids,
@@ -62,21 +60,22 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::create(const std::shared_ptr
                                                            const ov::AnyMap& properties,
                                                            const GenerationConfig& generation_config) {
     if (utils::is_npu_paged_kernel(model)) {
-        auto impl = inputs_embedder ? std::make_shared<NpuPagedKernel>(model,
-                                                                       inputs_embedder,
-                                                                       tokenizer,
-                                                                       scheduler_config,
-                                                                       device,
-                                                                       properties,
-                                                                       generation_config)
-                                    : std::make_shared<NpuPagedKernel>(model,
-                                                                       tokenizer,
-                                                                       scheduler_config,
-                                                                       device,
-                                                                       properties,
-                                                                       generation_config);
-        impl->use_static_inputs();
-        return impl;
+        OPENVINO_ASSERT(!inputs_embedder || !utils::has_input(model, "per_layer_inputs") ||
+                            inputs_embedder->get_per_layer_embeddings_callback(),
+                        "The model takes per_layer_inputs, which the embedding models of this VLM do not produce");
+        return inputs_embedder ? std::make_shared<NpuPagedKernel>(model,
+                                                                  inputs_embedder,
+                                                                  tokenizer,
+                                                                  scheduler_config,
+                                                                  device,
+                                                                  properties,
+                                                                  generation_config)
+                               : std::make_shared<NpuPagedKernel>(model,
+                                                                  tokenizer,
+                                                                  scheduler_config,
+                                                                  device,
+                                                                  properties,
+                                                                  generation_config);
     }
     return inputs_embedder ? std::make_shared<ContinuousBatchingImpl>(model,
                                                                       inputs_embedder,
