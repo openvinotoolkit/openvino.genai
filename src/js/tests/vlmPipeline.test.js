@@ -271,8 +271,10 @@ describe("VLMPipeline", { skip: process.platform === "darwin" }, () => {
       ["textEmbeddingDurations", () => firstMetrics.getTextEmbeddingDuration()],
     ];
     for (const [rawMetricName, getMetric] of durationMetrics) {
-      const durations = expected[rawMetricName];
-      const expectedMean = durations.reduce((sum, duration) => sum + duration, 0) / durations.length;
+      // Raw durations are in microseconds, the calculated statistics are in milliseconds.
+      const durations = expected[rawMetricName].map((duration) => duration / 1000);
+      const expectedMean =
+        durations.reduce((sum, duration) => sum + duration, 0) / durations.length;
       assert.ok(
         Math.abs(getMetric().mean - expectedMean) < 1e-3,
         `Should recalculate the mean for ${rawMetricName} after accumulation`,
