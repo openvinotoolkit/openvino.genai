@@ -269,14 +269,33 @@ set_target_properties(ov_genai_host_library_stem_tests PROPERTIES
 add_test(NAME ov_genai_host_library_stem_tests COMMAND ov_genai_host_library_stem_tests)
 set_tests_properties(ov_genai_host_library_stem_tests PROPERTIES LABELS "OV_EXT")
 
-if(ENABLE_PYTHON AND TARGET py_openvino_genai AND Python3_EXECUTABLE)
+if(ENABLE_PYTHON)
+    # ENABLE_PYTHON=ON with a missing binding target or interpreter is a broken build, not a reason to skip silently.
+    if(NOT TARGET py_openvino_genai)
+        message(FATAL_ERROR "ENABLE_PYTHON=ON but the target py_openvino_genai does not exist: the Python extension "
+                            "tests cannot be registered")
+    endif()
+    if(NOT Python3_EXECUTABLE)
+        message(FATAL_ERROR "ENABLE_PYTHON=ON but Python3_EXECUTABLE is not set: the Python extension tests cannot run")
+    endif()
     add_test(NAME ov_genai_host_ext_python_tests
              COMMAND ${CMAKE_COMMAND} -E env
                      MOCK_EXT_DIR=${MOCK_OUT_DIR}
                      OV_GENAI_PY_DIR=$<TARGET_FILE_DIR:py_openvino_genai>
                      ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/python/test_generic_pipeline.py")
     set_tests_properties(ov_genai_host_ext_python_tests PROPERTIES LABELS "OV_EXT")
+
+    # `genai-cli export --extension` against the mock exporter (CPU only, no model data): the mock is the extension that
+    # owns `mock_model`, so no reference extension library is needed. The CLI sources are imported from the source tree.
+    add_test(NAME ov_genai_ext_cli_export_mock_python_tests
+             COMMAND ${CMAKE_COMMAND} -E env
+                     MOCK_EXT_DIR=${MOCK_OUT_DIR}
+                     MOCK_EXPORTER=$<TARGET_FILE:mock_exporter>
+                     OV_GENAI_PY_DIR=$<TARGET_FILE_DIR:py_openvino_genai>
+                     GENAI_PY_SRC=${OpenVINOGenAI_SOURCE_DIR}/src/python
+                     ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/python/test_genai_cli_export.py")
+    set_tests_properties(ov_genai_ext_cli_export_mock_python_tests PROPERTIES LABELS "OV_EXT")
 endif()
 
-# Host layer tests: they run without the extension library (ENABLE_GENAI_EXTENSION=OFF) and gate the extension CI.
+# Host layer tests: they run without a reference extension library and gate the extension CI.
 set_tests_properties(ov_genai_host_ext_tests ov_genai_host_ext_conflict_tests PROPERTIES LABELS "OV_EXT")

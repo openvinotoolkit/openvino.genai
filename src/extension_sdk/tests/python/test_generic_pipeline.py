@@ -4,8 +4,9 @@
 """GenericPipeline / add_extension Python tests using the mock GenAI extension.
 
 Environment:
-  MOCK_EXT_DIR      directory with mock_*.so (genai_ext_fixtures)
+  MOCK_EXT_DIR      directory with the mock_* fixtures (genai_ext_fixtures)
   OV_GENAI_PY_DIR   directory containing py_openvino_genai (defaults to the openvino_genai package)
+  OPENVINO_LIB_PATHS  Windows only: directories of the OpenVINO libraries (set by setupvars)
 """
 
 import gc
@@ -18,8 +19,16 @@ import unittest
 
 import numpy as np
 
+# On Windows the built extension and libopenvino_genai.dll are found through the DLL search path, not PATH.
+if hasattr(os, "add_dll_directory"):
+    for _dir in os.environ.get("OPENVINO_LIB_PATHS", "").split(os.pathsep):
+        if _dir and os.path.isdir(_dir):
+            os.add_dll_directory(_dir)
+
 if os.environ.get("OV_GENAI_PY_DIR"):
     sys.path.insert(0, os.environ["OV_GENAI_PY_DIR"])
+    if hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(os.environ["OV_GENAI_PY_DIR"])
     import py_openvino_genai as ov_genai
 else:
     import openvino_genai as ov_genai
@@ -28,7 +37,7 @@ MOCK_EXT_DIR = os.environ["MOCK_EXT_DIR"]
 
 
 def mock_path(name):
-    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    suffix = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
     return os.path.join(MOCK_EXT_DIR, name + suffix)
 
 

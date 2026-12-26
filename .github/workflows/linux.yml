@@ -1158,14 +1158,10 @@ jobs:
           # lfm2 conversion fails in CI: CVS-195736
           python3 -m pytest -v ${{ env.SRC_DIR }}/tests/python_tests/test_llm_pipeline.py -m "transformers_lower_v5 or transformers_dependent" -k "not lfm2"
 
-  # GenAI extension: host tests (label OV_EXT, registered whenever ENABLE_TESTS=ON) plus the extension library, built
-  # twice: with the legacy YAML pipeline configs (GENAI_EXT_WITH_LEGACY_YAML=ON) and pure JSON (OFF).
+  # GenAI extension: the host tests, the fixtures and the extension SDK tests (label OV_EXT, registered whenever
+  # ENABLE_TESTS=ON), built against the downloaded OpenVINO package and actually run.
   genai_extension_tests:
-    name: Extension tests (legacy YAML ${{ matrix.legacy-yaml }})
-    strategy:
-      fail-fast: false
-      matrix:
-        legacy-yaml: [ON, OFF]
+    name: Extension tests
     needs: [ openvino_download ]
     timeout-minutes: 60
     defaults:
@@ -1181,7 +1177,7 @@ jobs:
       CMAKE_GENERATOR: Unix Makefiles
       INSTALL_DIR: ${{ github.workspace }}/ov
       SRC_DIR: ${{ github.workspace }}/src
-      BUILD_DIR: ${{ github.workspace }}/build_extension_yaml_${{ matrix.legacy-yaml }}
+      BUILD_DIR: ${{ github.workspace }}/build_extension
 
     steps:
       - name: Clone openvino.genai
@@ -1197,26 +1193,16 @@ jobs:
           path: ${{ env.INSTALL_DIR }}
           merge-multiple: true
 
-      # The legacy YAML parity tests compare the loader against yaml.safe_load() through tests/python/yaml_to_json_oracle.py
-      # and only skip when the oracle reports exit code 2 (PyYAML missing). Installing it here keeps that skip a local
-      # convenience instead of a silent CI hole.
-      - name: Install PyYAML (legacy YAML AST oracle)
-        run: python3 -m pip install --disable-pip-version-check pyyaml
-
       # The Python OV_EXT tests (GenericPipeline, genai-cli export) need numpy next to the built bindings.
       - name: Install numpy (Python extension tests)
         run: python3 -m pip install --disable-pip-version-check numpy
 
-      # No GENAI_EXT_OV_SOURCE_DIR: host tests and mocks must build against the OpenVINO package alone.
-      - name: CMake Build (ENABLE_GENAI_EXTENSION=ON, GENAI_EXT_WITH_LEGACY_YAML=${{ matrix.legacy-yaml }})
+      - name: CMake Build (ENABLE_TESTS=ON)
         run: |
           source ${{ env.INSTALL_DIR }}/setupvars.sh
           cmake -DOpenVINODeveloperPackage_DIR=${{ env.INSTALL_DIR }}/developer_package/cmake \
                 -DENABLE_PYTHON=ON \
                 -DENABLE_TESTS=ON \
-                -DENABLE_GENAI_EXTENSION=ON \
-                -DGENAI_EXT_WITH_DEMO_FAMILY=ON \
-                -DGENAI_EXT_WITH_LEGACY_YAML=${{ matrix.legacy-yaml }} \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
                 -DCMAKE_C_COMPILER_LAUNCHER=sccache \

@@ -6,7 +6,7 @@
 # The host layer only needs ov::Core and utils::singleton_core(), so a two-line stub replaces the rest of genai.
 #
 #   run_sanitizers.sh <address|thread> <genai_build_dir> <openvino_src_dir> <openvino_bin_dir>
-# <genai_build_dir> must be a configured genai build with ENABLE_GENAI_EXTENSION=ON (gtest + mock libs are reused).
+# <genai_build_dir> must be a configured genai build with ENABLE_TESTS=ON (gtest + mock libs are reused).
 set -euo pipefail
 
 SAN="${1:?sanitizer: address|thread}"

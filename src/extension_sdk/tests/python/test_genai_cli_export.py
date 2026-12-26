@@ -3,15 +3,16 @@
 
 """`genai-cli export --extension` (CPU only, no model data, no torch, no OpenVINO Python package).
 
-The genai-cli sources are imported from the source tree and call the real host through py_openvino_genai. Two kinds of
-extensions are used: the mock exporter (writes two fake IRs; tests the genai-cli side) and the real
-libopenvino_genai_extension.so (declares no exporter unless a family ships a converter).
+The genai-cli sources are imported from the source tree and call the real host through py_openvino_genai. The extensions
+are the SDK fixtures: the mock exporter (writes two fake IRs; tests the genai-cli side) and a mock GenAI extension
+without an exporter (`mock_ok`, an ordinary library of the host task table).
 
 Environment:
-  GENAI_EXT_LIBRARY     path to libopenvino_genai_extension.so
   MOCK_EXPORTER         path to the mock_exporter library (tests/fixtures/mock_extension, model type `mock_model`)
+  MOCK_EXT_DIR          directory with the mock_*.so fixtures (genai_ext_fixtures)
   OV_GENAI_PY_DIR       directory containing py_openvino_genai
   GENAI_PY_SRC          src/python of the genai source tree (the openvino_genai/_cli sources)
+  OPENVINO_LIB_PATHS    Windows only: directories of the OpenVINO libraries (set by setupvars)
 """
 
 import contextlib
@@ -25,8 +26,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+# On Windows the built extension and libopenvino_genai.dll are found through the DLL search path, not PATH.
+if hasattr(os, "add_dll_directory"):
+    for _dir in os.environ.get("OPENVINO_LIB_PATHS", "").split(os.pathsep):
+        if _dir and os.path.isdir(_dir):
+            os.add_dll_directory(_dir)
+
 sys.path.insert(0, os.environ["OV_GENAI_PY_DIR"])
 import py_openvino_genai  # noqa: E402
+
+if hasattr(os, "add_dll_directory"):
+    os.add_dll_directory(os.environ["OV_GENAI_PY_DIR"])
 
 host = py_openvino_genai.dev
 
@@ -37,14 +47,17 @@ sys.modules["openvino_genai"] = _package
 
 from openvino_genai._cli import extension_export, main as cli_main  # noqa: E402
 
-GENAI_EXT_LIBRARY = os.environ["GENAI_EXT_LIBRARY"]
 MOCK_EXPORTER = os.environ["MOCK_EXPORTER"]
+# The mock is <name>.dll on Windows, <name>.dylib on macOS and <name>.so everywhere else (CMAKE_SHARED_LIBRARY_SUFFIX).
+EXT_LIBRARY = os.path.join(
+    os.environ["MOCK_EXT_DIR"], "mock_ok" + {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
+)
 
 
 class ExportTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        host.add_extension(GENAI_EXT_LIBRARY)
+        host.add_extension(EXT_LIBRARY)
         host.add_extension(MOCK_EXPORTER)
 
     def setUp(self):
@@ -70,7 +83,7 @@ class ExportTestBase(unittest.TestCase):
                 "-m",
                 str(self.checkpoint),
                 "--extension",
-                GENAI_EXT_LIBRARY,
+                EXT_LIBRARY,
                 "--extension",
                 MOCK_EXPORTER,
                 *argv,
@@ -206,7 +219,7 @@ class MockExtensionExportTest(ExportTestBase):
             "-m",
             str(self.checkpoint),
             "--extension",
-            GENAI_EXT_LIBRARY,
+            EXT_LIBRARY,
             "--extension",
             MOCK_EXPORTER,
             str(self.output),
@@ -391,19 +404,6 @@ class CompressSubmodelsTest(unittest.TestCase):
     def test_nothing_to_compress_does_not_import_openvino(self):
         with mock.patch.dict(sys.modules, {"openvino": None}):
             extension_export._compress_submodels({"submodels": [{"name": "dit", "file": "dit.xml"}]}, Path("/nowhere"))
-
-
-class RealExtensionExportTest(ExportTestBase):
-    """The extension library of the build declares no ModelExporter unless a family ships a converter."""
-
-    def test_demo_family_is_not_claimed(self):
-        self.checkpoint_with("demo")
-        parser, args = self.args()
-        self.assertIsNone(
-            host.export_model_with_extensions(
-                "demo", self.checkpoint, self.root / "out.tmp", extension_export._user_options(parser, args), True
-            )
-        )
 
 
 if __name__ == "__main__":

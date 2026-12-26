@@ -1102,7 +1102,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: 'pip'
 
       # JS pacakges uses the OpenVINO and OpenVINO GenAI libraries from the bin directory.
@@ -1132,9 +1132,8 @@ jobs:
         working-directory: ${{ env.SRC_DIR }}/src/js
         run: npm test
 
-  # Windows gate of the GenAI extension: builds the host tests, the mock extensions and the extension library, then runs
-  # the OV_EXT tests (GA-17). The host tests are registered whenever ENABLE_TESTS=ON, so this also covers the
-  # ENABLE_GENAI_EXTENSION=OFF default configuration.
+  # Windows gate of the GenAI extension: builds the host tests, the mock extensions and the extension SDK tests, then runs
+  # the OV_EXT tests (GA-17). The tests are registered whenever ENABLE_TESTS=ON and need no reference extension library.
   genai_extension_compile:
     name: Extension tests (${{ matrix.build-type }})
     strategy:
@@ -1173,28 +1172,37 @@ jobs:
           Expand-Archive -Force ninja-win.zip
           Add-Content -Path $env:GITHUB_PATH -Value "${{ github.workspace }}/ninja-win"
 
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # The Python OV_EXT tests (GenericPipeline, genai-cli export) need numpy next to the built bindings.
+      - name: Install numpy (Python extension tests)
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check numpy
+
       - name: Configure Developer Command Prompt for Microsoft Visual C++
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           toolset: 14.42 # v2022
 
-      # Compile only: the host tests and mock extensions of src/extension_sdk/tests, built against the OpenVINO package
-      # (no GENAI_EXT_OV_SOURCE_DIR). The extension library itself is configured but not built here.
+      # Builds the host tests, the mock extensions and the extension SDK tests against the OpenVINO package.
+      # ENABLE_PYTHON is on: the Python OV_EXT tests run too.
       - name: CMake Configure
         run: |
           & "${{ env.OV_INSTALL_DIR }}/setupvars.ps1"
           cmake -G "${{ env.CMAKE_GENERATOR }}" `
             -DOpenVINODeveloperPackage_DIR="${{ env.OV_INSTALL_DIR }}/developer_package/cmake" `
             -DCMAKE_BUILD_TYPE=${{ matrix.build-type }} `
-            -DENABLE_PYTHON=OFF `
+            -DENABLE_PYTHON=ON `
             -DENABLE_TESTS=ON `
-            -DENABLE_GENAI_EXTENSION=ON `
-            -DGENAI_EXT_WITH_DEMO_FAMILY=ON `
             -S ${{ env.SRC_DIR }} `
             -B ${{ env.BUILD_DIR }}
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-      # A full build: the target list of the previous compile gate missed ov_genai_host_library_stem_tests and some mocks.
+      # A full build: the target list of an earlier compile gate missed ov_genai_host_library_stem_tests and some mocks.
       - name: CMake Build
         shell: pwsh
         run: |

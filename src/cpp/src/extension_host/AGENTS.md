@@ -3,8 +3,8 @@
 Host side of `ov::genai::dev::add_extension()` and `ov::genai::dev::GenericPipeline`.
 
 Rules (G1, G3, G14):
-- This layer is compiled into libopenvino_genai in every build; `ENABLE_GENAI_EXTENSION` only controls the reference
-  extension library. A change here is a change of the default build and has to pass `ctest -L OV_EXT` of a default build.
+- This layer is compiled into libopenvino_genai in every build and has no switch of its own: it is built even when no
+  extension library is. A change here is a change of the default build and has to pass `ctest -L OV_EXT` of a default build.
 - Everything here is new code. Do not change function bodies of existing pipelines from this directory's PRs.
 - Allowed includes: `openvino/**` (public headers, `openvino/genai/extension_sdk/*`, `openvino/genai/dev/*`), `nlohmann`,
   `utils.hpp` (only for `singleton_core()`). Never include `openvino/extension/dev/**` or `openvino/core/extension_abi.h`,
