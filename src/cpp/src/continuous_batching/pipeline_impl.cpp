@@ -22,6 +22,7 @@
 #include "continuous_batching/paged_attention_transformations.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "lora/helper.hpp"
+#include "npu_paged_kernel.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "utils.hpp"
@@ -89,7 +90,7 @@ overloaded(Ts...) -> overloaded<Ts...>;
 
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config) {
-    if (model->has_rt_info("npu_paged_kernel")) {
+    if (utils::is_npu_paged_kernel(model)) {
         return;  // the model already has the paged-attention interface
     }
     const bool need_per_layer_kv_cache_control = scheduler_config.use_cache_eviction;
@@ -172,16 +173,8 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::generate_candidates_for
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_pull_awaiting_requests() {
     std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
-    // A model with static logits rows runs one request at a time: dynamic_split_fuse does not enforce max_num_seqs.
-    const bool one_at_a_time = m_model_runner->has_static_logits_rows();
-    const size_t num_admitted = !one_at_a_time                                       ? m_awaiting_requests.size()
-                                : m_requests.empty() && !m_awaiting_requests.empty() ? 1
-                                                                                     : 0;
-    if (one_at_a_time && num_admitted != 0) {
-        _restore_prefix(m_awaiting_requests.front());
-    }
-    m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.begin() + num_admitted);
-    m_awaiting_requests.erase(m_awaiting_requests.begin(), m_awaiting_requests.begin() + num_admitted);
+    m_requests.insert(m_requests.end(), m_awaiting_requests.begin(), m_awaiting_requests.end());
+    m_awaiting_requests.clear();
     m_pipeline_metrics.requests = m_requests.size();
 }
 
@@ -241,8 +234,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     };
     const size_t hidden_state_bytes_per_token =
         normalized_config.enable_prefix_caching ? get_hidden_state_bytes_per_token(compiled_model) : 0;
-    auto cache_orchestrator =
-        CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
+    auto cache_orchestrator = CacheOrchestrator::create(infer_request,
+                                                        normalized_config,
+                                                        get_available_memory,
+                                                        hidden_state_bytes_per_token,
+                                                        utils::is_npu_paged_kernel(model));
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 
     if (cache_orchestrator->has_kv_cache()) {
@@ -375,12 +371,7 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     if (sampling_params_copy.eos_token_id == -1)
         sampling_params_copy.set_eos_token_id(m_generation_config.eos_token_id);
     sampling_params_copy.validate();
-    // Refused here: an error in step() fails every later request of the pipeline.
-    OPENVINO_ASSERT(!m_model_runner->has_static_logits_rows() ||
-                        (!sampling_params_copy.echo && sampling_params_copy.num_beams == 1 &&
-                         sampling_params_copy.num_return_sequences == 1),
-                    "This model returns the logits of one token per step: echo, beam search and several return "
-                    "sequences are not supported");
+    // Beam search selects tokens without the LogitProcessor, so it would sample suppressed ids
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
                     "Beam search is not supported for this model because it has suppressed token ids");
@@ -442,10 +433,8 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     {
         std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
         _throw_if_failed();
-        // Cached blocks are pinned from here on, so a request that has to wait restores them when it is admitted.
-        if (!m_model_runner->has_static_logits_rows()) {
-            _restore_prefix(sequence_group);
-        }
+        initialize_prefix_cache(sequence_group);
+        sequence_group->set_num_prefix_cache_hit_tokens(sequence_group->get_num_processed_tokens());
         m_awaiting_requests.push_back(sequence_group);
     }
 

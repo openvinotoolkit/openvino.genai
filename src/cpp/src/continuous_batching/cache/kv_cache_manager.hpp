@@ -117,7 +117,7 @@ public:
         return false;
     }
 
-    explicit KVCacheManager(ov::InferRequest request) :
+    explicit KVCacheManager(ov::InferRequest request, bool npu_paged_kernel = false) :
         m_request(request) {
         // extract information about inference device
         ov::CompiledModel compiled_model = request.get_compiled_model();
@@ -189,10 +189,11 @@ public:
         m_num_layers = m_value_precisions.size();
         OPENVINO_ASSERT(m_num_layers == m_key_precisions.size(), "Invalid case: a different number of K and V caches in a LLM model");
 
-        // Static cache inputs on the NPU: a model with paged attention in its own kernel, [blocks, heads, block size,
-        // head size]. The cache lives in NPU host memory, so the kernel writes into the tensors that are bound, without
-        // copies.
-        if (m_device.find("NPU") == 0 && m_num_layers > 0 && m_key_shapes[0].is_static()) {
+        // A model with paged attention in its own NPU kernel has static cache inputs [blocks, heads, block size, head
+        // size]. The cache lives in NPU host memory, so the kernel writes into the bound tensors, without copies.
+        if (npu_paged_kernel) {
+            OPENVINO_ASSERT(m_num_layers > 0 && m_key_shapes[0].is_static(),
+                            "The model's KV cache inputs must be static");
             m_block_size = m_key_shapes[0][2].get_length();
             m_static_num_blocks = m_key_shapes[0][0].get_length();
             OPENVINO_ASSERT(m_block_size > 0 && m_static_num_blocks > 0,

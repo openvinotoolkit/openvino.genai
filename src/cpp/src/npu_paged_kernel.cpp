@@ -78,10 +78,14 @@ namespace ov {
 namespace genai {
 namespace utils {
 
+bool is_npu_paged_kernel(const std::shared_ptr<ov::Model>& model) {
+    return model->has_rt_info("npu_paged_kernel");
+}
+
 bool use_npu_paged_kernel(const std::string& device,
                           const std::shared_ptr<ov::Model>& model,
                           const ov::AnyMap& properties) {
-    if (device != "NPU" || !model->has_rt_info("npu_paged_kernel")) {
+    if (device != "NPU" || !is_npu_paged_kernel(model)) {
         return false;
     }
     const auto model_properties = get_model_properties(properties, "language_model", device);

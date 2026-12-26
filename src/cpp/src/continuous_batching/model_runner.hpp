@@ -479,7 +479,6 @@ public:
           m_is_use_adaptive_rkv(m_is_use_adaptive_rkv_inputs) {
         OPENVINO_ASSERT(m_num_decoder_layers != 0, "num_decoder_layers must be non-zero");
         _reset_cache_rotation_coefficients();
-        _discover_static_inputs();
 
         // Discover linear attention paging groups from model inputs.
         // Each group has {prefix}block_indices, {prefix}block_indices_begins,
@@ -572,8 +571,14 @@ public:
         return m_last_block_diversities;
     }
 
-    bool has_static_logits_rows() const {
-        return _is_static_input("sampled_tokens_indices");
+    // For a model whose inputs can't be resized: a static input keeps its shape and is filled from the front.
+    void use_static_inputs() {
+        const ov::CompiledModel compiled_model = m_request.get_compiled_model();
+        for (const auto& input : compiled_model.inputs()) {
+            if (input.get_partial_shape().is_static()) {
+                m_static_inputs.insert(input.get_names().begin(), input.get_names().end());
+            }
+        }
     }
 
     void set_cache_rotation_trig_lut(ov::Tensor&& rotation_trig_lut) {
@@ -1618,15 +1623,6 @@ private:
             }
         }
         return cached_tensor;
-    }
-
-    void _discover_static_inputs() {
-        const ov::CompiledModel compiled_model = m_request.get_compiled_model();
-        for (const auto& input : compiled_model.inputs()) {
-            if (input.get_partial_shape().is_static()) {
-                m_static_inputs.insert(input.get_names().begin(), input.get_names().end());
-            }
-        }
     }
 
     bool _is_static_input(const std::string& tensor_name) const {

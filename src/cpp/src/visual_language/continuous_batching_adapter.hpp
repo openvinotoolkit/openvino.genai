@@ -51,13 +51,13 @@ public:
                                                                                            generation_config);
             m_impl.m_impl->set_config(effective_config);
         } else {
-            m_impl.m_impl = std::make_shared<ContinuousBatchingPipeline::ContinuousBatchingImpl>(language_model,
-                                                                                                 embedder,
-                                                                                                 tokenizer,
-                                                                                                 scheduler_config,
-                                                                                                 device,
-                                                                                                 backend_properties,
-                                                                                                 generation_config);
+            m_impl.m_impl = ContinuousBatchingPipeline::ContinuousBatchingImpl::create(language_model,
+                                                                                       embedder,
+                                                                                       tokenizer,
+                                                                                       scheduler_config,
+                                                                                       device,
+                                                                                       backend_properties,
+                                                                                       generation_config);
         }
         set_attention_backend(PA_BACKEND);
     }

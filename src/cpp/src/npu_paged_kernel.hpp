@@ -14,8 +14,10 @@ namespace ov {
 namespace genai {
 namespace utils {
 
-/// @brief Whether the model implements paged attention in its own NPU kernel: it declares rt_info "npu_paged_kernel" and
-/// the device is NPU. Throws for such a model unless NPU_USE_NPUW is NO.
+/// @brief Whether the model implements paged attention in its own NPU kernel: it declares rt_info "npu_paged_kernel".
+bool is_npu_paged_kernel(const std::shared_ptr<ov::Model>& model);
+
+/// @brief Whether such a model runs on the NPU path. Throws for one on the NPU unless NPU_USE_NPUW is NO.
 bool use_npu_paged_kernel(const std::string& device,
                           const std::shared_ptr<ov::Model>& model,
                           const ov::AnyMap& properties);

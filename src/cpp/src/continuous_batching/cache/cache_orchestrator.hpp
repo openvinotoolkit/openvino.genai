@@ -171,12 +171,13 @@ public:
             ov::InferRequest& infer_request,
             SchedulerConfig& config,
             std::function<size_t(const std::string&, size_t)> get_available_memory,
-            size_t hidden_state_bytes_per_token = 0) {
+            size_t hidden_state_bytes_per_token = 0,
+            bool npu_paged_kernel = false) {
         config.validate();
 
         auto orchestrator = std::make_shared<CacheOrchestrator>();
 
-        auto [kv_mgr, la_mgr] = detect_cache_managers(infer_request, config);
+        auto [kv_mgr, la_mgr] = detect_cache_managers(infer_request, config, npu_paged_kernel);
 
         const size_t num_cache_tensors =
             (kv_mgr ? kv_mgr->get_num_cache_tensors() : 0) +
@@ -1096,12 +1097,12 @@ private:
      *        Returns a tuple of (kv_manager, la_manager).
      */
     static std::tuple<std::unique_ptr<KVCacheManager>, std::unique_ptr<LinearAttentionCacheManager>>
-    detect_cache_managers(ov::InferRequest& infer_request, const SchedulerConfig& config) {
+    detect_cache_managers(ov::InferRequest& infer_request, const SchedulerConfig& config, bool npu_paged_kernel) {
         ov::CompiledModel compiled_model = infer_request.get_compiled_model();
 
         std::unique_ptr<KVCacheManager> kv_manager;
         if (KVCacheManager::has_cache_inputs(compiled_model)) {
-            kv_manager = std::make_unique<KVCacheManager>(infer_request);
+            kv_manager = std::make_unique<KVCacheManager>(infer_request, npu_paged_kernel);
         }
 
         std::unique_ptr<LinearAttentionCacheManager> la_manager;
