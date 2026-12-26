@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
+#include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/genai/extensions.hpp"
 
@@ -21,9 +22,11 @@ std::shared_ptr<ov::frontend::FrontEnd> load_gguf_frontend(ov::frontend::FrontEn
 /// \brief Load a .gguf file with the given GGUF frontend and adapt it to GenAI.
 ///
 /// Returns the named models from ov::frontend::gguf::adapt_to_genai for a decoder GGUF.
+/// With load_options.include_mtp_draft, the result also holds "mtp_draft" for a file with NextN layers.
 ov::frontend::gguf::ModelMap convert_gguf_with_frontend(ov::frontend::FrontEnd& frontend,
                                                         const std::string& model_path,
-                                                        const ov::frontend::gguf::GenAIAdaptOptions& options = {});
+                                                        const ov::frontend::gguf::GenAIAdaptOptions& options = {},
+                                                        const ov::frontend::gguf::LoadOptions& load_options = {});
 
 std::shared_ptr<ov::Model> get_gguf_language_model(const ov::frontend::gguf::ModelMap& models,
                                                    const std::string& model_path);
