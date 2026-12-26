@@ -137,9 +137,7 @@ def test_gguf_only_selects_existing_gguf_jobs(monkeypatch, tmp_path, platform):
 def test_gguf_gtest_filter_covers_gguf_test_files(workflow):
     steps = [
         step
-        for job in yaml.safe_load((SCRIPTS_DIR.parent / "workflows" / workflow).read_text(encoding="utf-8"))[
-            "jobs"
-        ].values()
+        for job in load_yaml(SCRIPTS_DIR.parent / "workflows" / workflow)["jobs"].values()
         for step in job.get("steps", [])
         if step.get("name") == "GGUF gtests"
     ]
