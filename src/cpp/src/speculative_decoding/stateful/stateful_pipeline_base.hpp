@@ -44,9 +44,6 @@ public:
                             OptionalGenerationConfig generation_config,
                             StreamerVariant streamer) override;
 
-    void start_chat(const std::string& system_message) override;
-    void finish_chat() override;
-
 protected:
     /**
      * @brief Ensures num_assistant_tokens is set and validates generation config.
@@ -121,11 +118,6 @@ protected:
                                                   TimePoint generate_start_time);
 
 protected:
-    // Chat state management
-    bool m_is_chat_active = false;
-    ChatHistory m_chat_history;
-    bool m_streaming_was_cancelled = false;
-
     // Performance metrics (to be populated by child classes)
     SDPerModelsPerfMetrics m_sd_perf_metrics;
     SpeculativeDecodingMetrics m_sd_metrics;

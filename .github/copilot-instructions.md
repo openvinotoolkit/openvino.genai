@@ -1,6 +1,6 @@
 # OpenVINO GenAI Copilot Instructions
 
-OpenVINO GenAI is a C++17 library (`ov::genai`, public headers in `src/cpp/include`) with Python (pybind11, `src/python`), C (`src/c`) and JS (`src/js`) bindings. When reviewing, comment only on issues a maintainer would ask to fix. Skip formatting that linters already check.
+OpenVINO GenAI is a C++20 library (`ov::genai`, public headers in `src/cpp/include`) with Python (pybind11, `src/python`), C (`src/c`) and JS (`src/js`) bindings. When reviewing, comment only on issues a maintainer would ask to fix. Skip formatting that linters already check.
 
 This file holds rules for the whole repository. Rules for C++ sources, Python bindings, tests, samples and builds are in `.github/instructions/`.
 

@@ -96,7 +96,7 @@ Recommended models: meta-llama/Llama-2-7b-chat-hf, TinyLlama/TinyLlama-1.1B-Chat
   ```
 #### Missing chat template
 If you encounter an exception indicating a missing "chat template" when launching the `ov::genai::LLMPipeline` in chat mode, it likely means the model was not tuned for chat functionality. To work this around, manually add the chat template to tokenizer_config.json of your model or update it using call `pipe.get_tokenizer().set_chat_template(new_chat_template)`.
-The following template can be used as a default, but it may not work properly with every model:
+The following template can be used as a fallback, but it may not work properly with every model and it ignores system prompts:
 ```
 "chat_template": "{% for message in messages %}{% if (message['role'] == 'user') %}{{'<|im_start|>user\n' + message['content'] + '<|im_end|>\n<|im_start|>assistant\n'}}{% elif (message['role'] == 'assistant') %}{{message['content'] + '<|im_end|>\n'}}{% endif %}{% endfor %}",
 ```
@@ -342,6 +342,16 @@ The sample is verified with `meta-llama/Llama-3.2-3B-Instruct` model. Other mode
   The sample prints finish reason for each generation turn. In the tool-calling turn, generation is stopped with `TOOL_CALL` as soon as the incremental parser successfully parses the `functools[...]` payload.
   The sample is verified with `microsoft/Phi-4-mini-instruct` model. Other models may not produce the expected results or might require different system prompt.
 
+### 14. LES Greedy Causal LM (`les_greedy_causal_lm`)
+- **Description:**
+This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Experts models with MoE offloading. LES with MoE offloading is supported only on GPU. With `OFFLOAD_RATIO` > 0, that share (%) of the routed experts stays on disk (in the model weights file) and is loaded to the GPU on demand. A LES predictor (`LESPredictor`, a safetensors file with one small head per MoE layer) predicts, one layer ahead, which experts the router of the next MoE layer selects, so the GPU plugin can load them in advance. The generated text does not change; only the decode speed does.
+- **Main Feature:** Faster decoding of MoE models with offloaded experts
+- **Run Command:**
+  ```bash
+  python les_greedy_causal_lm.py model_dir predictor_safetensors_file prompt [--offload_ratio 50]
+  ```
+  The predictor must be trained for the model. It predicts as many experts per token as the model router selects, from the current and the previous token.
+  The sample passes the predictor file path (str or `pathlib.Path`) as `les_predictor`; a `LESPredictor(predictor_path)` object works as well.
 
 ## Troubleshooting
 

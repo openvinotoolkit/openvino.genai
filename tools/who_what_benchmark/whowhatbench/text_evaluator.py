@@ -10,6 +10,7 @@ from typing import Any, Union
 from importlib.resources import files
 
 from .registry import register_evaluator, BaseEvaluator
+from .utils import SDMetricsCollector
 from .whowhat_metrics import TextDivergency, TextSimilarity, KLDivergency
 from .text_generation_strategies import GenerationStrategy, TextGenerationFn, TextGenerationContext
 from .artifacts_manager import GenerationResults, Metrics, ArtifactsSchema, ArtifactsManager
@@ -224,6 +225,7 @@ class TextEvaluator(BaseEvaluator):
         prompt_data = data["prompts"]
         prompts = prompt_data.values if self.num_samples is None else prompt_data.values[: self.num_samples]
 
+        sd_metrics = SDMetricsCollector()
         artifacts_collector = ArtifactsManager(self.requisted_artifacts, output_dir)
         generated_token_ids = artifacts_collector.collect_metadata_for_generation(reference_token_ids_path)
 
@@ -247,6 +249,7 @@ class TextEvaluator(BaseEvaluator):
                     context=TextGenerationContext(reference_tokens=reference_tokens),
                 )
 
+                sd_metrics.collect(output)
                 artifacts_collector.collect(
                     sample_idx,
                     p,
@@ -257,19 +260,17 @@ class TextEvaluator(BaseEvaluator):
                 for k, v in self.generation_config_extra.items():
                     if hasattr(generation_config, k):
                         setattr(generation_config, k, v)
-            with tqdm(total=len(prompt_data.values), desc="Evaluate pipeline") as progress_bar:
+            with tqdm(total=len(prompts), desc="Evaluate pipeline") as progress_bar:
                 batch = []
-                for p_idx, p in enumerate(prompt_data.values):
+                for p_idx, p in enumerate(prompts):
                     progress_bar.update(1)
                     batch.append(p)
-                    if (
-                        len(batch) == self.seqs_per_request
-                        or p_idx == len(prompt_data.values) - 1
-                    ):
+                    if len(batch) == self.seqs_per_request or p_idx == len(prompts) - 1:
                         batch_start_idx = p_idx - len(batch) + 1
                         ans_batch = model.generate(
                             batch, [generation_config] * len(batch)
                         )
+                        sd_metrics.collect_batch(ans_batch)
                         for batch_offset, ans in enumerate(ans_batch):
                             sample_idx = batch_start_idx + batch_offset
                             artifacts_collector.collect(
@@ -280,4 +281,6 @@ class TextEvaluator(BaseEvaluator):
 
                         batch.clear()
 
-        return artifacts_collector.build_csv(self.language, self.long_prompt, self.metrics_list)
+        df = artifacts_collector.build_csv(self.language, self.long_prompt, self.metrics_list)
+        sd_metrics.add_columns(df)
+        return df

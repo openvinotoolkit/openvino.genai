@@ -594,19 +594,11 @@ VisionEncoderMolmo2::PreprocessingOptions read_options(const nlohmann::json& jso
 
 } // namespace
 
-VisionEncoderMolmo2::VisionEncoderMolmo2(const std::filesystem::path& model_dir,
+VisionEncoderMolmo2::VisionEncoderMolmo2(const VLMModelSource& source,
                                          const std::string& device,
                                          const ov::AnyMap properties)
-    : VisionEncoder(model_dir, device, properties) {
-    read_preprocessing_options(model_dir);
-}
-
-VisionEncoderMolmo2::VisionEncoderMolmo2(const ModelsMap& models_map,
-                                         const std::filesystem::path& config_dir_path,
-                                         const std::string& device,
-                                         const ov::AnyMap properties)
-    : VisionEncoder(models_map, config_dir_path, device, properties) {
-    read_preprocessing_options(config_dir_path);
+    : VisionEncoder(source, device, properties) {
+    read_preprocessing_options(source.get_config_dir());
 }
 
 void VisionEncoderMolmo2::read_preprocessing_options(const std::filesystem::path& config_dir) {
@@ -716,26 +708,14 @@ EncodedVideo VisionEncoderMolmo2::encode_frames(const std::vector<ov::Tensor>& f
     return encoded;
 }
 
-InputsEmbedderMolmo2::InputsEmbedderMolmo2(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
-        validate_video_config(model_dir);
-    }
-
-InputsEmbedderMolmo2::InputsEmbedderMolmo2(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-        validate_video_config(config_dir_path);
-    }
+InputsEmbedderMolmo2::InputsEmbedderMolmo2(const VLMConfig& vlm_config,
+                                           const VLMModelSource& source,
+                                           const Tokenizer& tokenizer,
+                                           const std::string& device,
+                                           const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+    validate_video_config(source.get_config_dir());
+}
 
 void InputsEmbedderMolmo2::validate_video_config(const std::filesystem::path& config_dir) const {
     // VideoProcessorConfig narrows num_frames to size_t: the JSON value is checked first, so that -1 is not taken as a
