@@ -15,14 +15,14 @@ Enables a new omni model in GenAI. The text and vision path reuses [vlm-model-en
 
 ## Working Directory
 
-Put all intermediate assets in `.model_enabler/<model_type>/`. Take `<model_type>` from the exported `config.json`. Never share the directory between model types.
+Put all intermediate assets in `.model_enabler/<model_type>/`. Take `<model_type>` from the exported `config.json`. Never share the directory between model types; give each `<model_type>` its own.
 
 ## Rules
 
 - Write experiments as `.py` files in the working directory. Keep shell commands to build and run steps.
 - Build with `pip install --pre -U . --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly` and confirm `openvino_genai.__file__` points at this checkout's build, as in vlm-model-enabler Step 2.2.
 - Check that every checkpoint file exists before moving on. Track progress with the todo list tool.
-- Keep the PR scoped. Move extras to a new Jira ticket (#4422, #4702 review).
+- Keep the change scoped to the model. File extras as a new Jira ticket.
 - Make a new modality or speech path mirror the existing ones. Branch on a capability, not on another `model_type ==` check, where you can.
 - Use one venv per model and the exporter's exact transformers pin: [omni.md Environment notes](../model-checker/omni.md#environment-notes).
 
@@ -44,22 +44,22 @@ hf download <model_id> --revision <commit> --local-dir <src_dir> || exit 1
 optimum-cli export openvino -m <src_dir> --task image-text-to-text --weight-format fp16 --trust-remote-code <out_dir>
 ```
 
-Keep `--trust-remote-code` only when the checkpoint's `config.json` has `auto_map` (class B worked example: LFM3-Omni), and only after reviewing the files it points to in `<src_dir>`. Drop it otherwise (class A worked example: Qwen3-Omni is native in transformers). The OpenVINO export command has no `--revision` flag, so the snapshot pinned with `--revision <commit>` is what ties the export to the reviewed code. `--weight-format fp16` stops optimum-intel from compressing large submodels to int8 by default ([omni.md Export](../model-checker/omni.md#export)). The installed optimum-intel must support the model type. [omni.md Environment notes](../model-checker/omni.md#environment-notes) says how to check it and which commit to install.
+Keep `--trust-remote-code` only when the checkpoint's `config.json` has `auto_map` (class B worked example: LFM3-Omni), and only after inspecting the files it points to in `<src_dir>`. Drop it otherwise (class A worked example: Qwen3-Omni is native in transformers). The OpenVINO export command has no `--revision` flag, so the snapshot pinned with `--revision <commit>` is what ties the export to the inspected code. `--weight-format fp16` stops optimum-intel from compressing large submodels to int8 by default ([omni.md Export](../model-checker/omni.md#export)). The installed optimum-intel must support the model type. [omni.md Environment notes](../model-checker/omni.md#environment-notes) says how to check it and which commit to install.
 
-Without `--task`, `infer_task` in `optimum/exporters/openvino/__main__.py` (optimum-intel) runs before the omni redirect and raises `KeyError`, because the Hub tag `any-to-any` has no mapping. `main_export` and `_main_quantize` in the same file force `image-text-to-text` for omni model types (optimum-intel#1700, optimum-intel#2087). The optimum-intel runtime class is `OVModelForMultimodalLM`, gated by `MULTIMODAL_LM_MODEL_TYPES`. GenAI test fixtures convert tiny omni models the same way (`tests/python_tests/samples/conftest.py`: `--trust-remote-code --task image-text-to-text`).
+Without `--task`, `infer_task` in `optimum/exporters/openvino/__main__.py` (optimum-intel) runs before the omni redirect and raises `KeyError`, because the Hub tag `any-to-any` has no mapping. `main_export` and `_main_quantize` in the same file force `image-text-to-text` for omni model types. The optimum-intel runtime class is `OVModelForMultimodalLM`, gated by `MULTIMODAL_LM_MODEL_TYPES`. GenAI test fixtures convert tiny omni models the same way (`tests/python_tests/samples/conftest.py`: `--trust-remote-code --task image-text-to-text`).
 
 ## Do not
 
-- Read special token ids from transformers class defaults. They can be stale: Qwen3-Omni's config class publishes Qwen2.5-era ids (#4422). Read them from the exported `config.json`.
-- Apply the chat template before media normalization. It moves media tags out of the user message and changes the output (#4218).
-- Force f32 on every speech submodel. Decide per submodel by measurement (#4187, #4218).
-- Keep per-call media or the speech request in member state. Pass them as arguments (#4422, #4772).
-- Blanket-xfail a test or use `xfail(strict=True)`. Use narrow xfails keyed to the exact error, with a ticket (#4015, #4422).
-- Xfail around a tiny-checkpoint defect before checking its token ids, patch sizes and role ids against the tokenizer (CVS-194799).
-- Edit shared patchers, shared test fixtures or unrelated files to make your model pass.
-- Add a config knob the IR cannot honor. `cp_repetition_penalty` was removed from Qwen3-Omni for that reason (#4218).
-- Add a cache without measuring it. The talker embedding LRU saved at most 0.03% and was removed (#4533).
-- Keep a tensor from `get_tensor()` across the next `infer()`. It aliases the request buffer, so copy it first (#4533, #4711).
+- Read special token ids from transformers class defaults. They can be stale: Qwen3-Omni's config class publishes Qwen2.5-era ids. Read them from the exported `config.json`.
+- Apply the chat template before media normalization. It moves media tags out of the user message and changes the output. Normalize media first, then apply the chat template.
+- Force f32 on every speech submodel. Decide per submodel by measurement.
+- Keep per-call media or the speech request in member state. Pass them as arguments.
+- Blanket-xfail a test or use `xfail(strict=True)`. Use narrow xfails keyed to the exact error, with a ticket.
+- Xfail around a tiny-checkpoint defect before checking its token ids, patch sizes and role ids against the tokenizer (CVS-194799); run the [Tiny checkpoint](omni-validation.md#tiny-checkpoint) checks first and get a failing checkpoint fixed upstream.
+- Edit shared patchers, shared test fixtures or unrelated files to make your model pass; fix the model's own code, or file the shared problem as a new Jira ticket.
+- Add a config knob the IR cannot honor; reject the field at validation instead (Step 5). Qwen3-Omni rejects `cp_repetition_penalty` for that reason.
+- Add a cache without measuring it; measure the gain first and keep the cache only when it pays off. A talker embedding LRU saves at most 0.03%, so the talker has none.
+- Keep a tensor from `get_tensor()` across the next `infer()`. It aliases the request buffer, so copy it first.
 
 ---
 
@@ -76,7 +76,7 @@ Read `.model_analysis/<model_type>_analysis.md`. List the exported IRs (`openvin
 | | (A) Two-stage thinker → talker | (B) In-stream speech |
 |---|---|---|
 | Shape | Thinker VLM finishes (or streams) text and hidden states; a separate talker stack produces codec codes; a vocoder makes audio | The LM emits audio slots in its own token stream; a depth decoder samples codebooks from the last `hidden_states`; a feedback embedding re-enters the LM |
-| Worked example | Qwen3-Omni (#4102, #4218) | LFM3-Omni (#4772) |
+| Worked example | Qwen3-Omni | LFM3-Omni |
 | GenAI hook | `TalkerBase` subclass or a new speech pipeline behind `Talker` | `VLMBackend::check_speech_in_stream` / `generate_with_speech` override |
 
 Full comparison: [omni-architecture.md](omni-architecture.md#class-a-vs-class-b).
@@ -85,7 +85,7 @@ Full comparison: [omni-architecture.md](omni-architecture.md#class-a-vs-class-b)
 
 ### 1.3 Map the rest
 
-- **Sibling VL model**: the closest existing `src/cpp/src/visual_language/*/classes.hpp`. Reusing it gives image, video and chat for free (#4738, #4772).
+- **Sibling VL model**: the closest existing `src/cpp/src/visual_language/*/classes.hpp`. Reusing it gives image, video and chat for free.
 - **IR list**: which IR each GenAI component loads, and which are optional.
 - **Token ids**: audio placeholder, speech markers, role ids. Source: exported `config.json` keys.
 - **Speech path**: talker submodels (A) or depth decoder, feedback embedding and codec (B). Sample rate and samples per frame.
@@ -121,7 +121,7 @@ Follow vlm-model-enabler [Step 2](../vlm-model-enabler/SKILL.md#step-2--text-onl
 1. Add `VLMModelType::<NEW>` in `src/cpp/src/visual_language/vlm_config.hpp` and its strings in `vlm_config.cpp`. Parse nested sections (`thinker_config.*`, `talker_config.*` or the in-stream speech config).
 2. Subclass the sibling's `InputsEmbedder` and `VisionEncoder` (`InputsEmbedderLFM3Omni : InputsEmbedderLFM3VL`, `InputsEmbedderQwen3Omni : InputsEmbedderQwen3VL`).
 3. Add factory branches in **both** constructors, path and `ModelsMap`, in `inputs_embedder.cpp` and `vision_encoder.cpp`. A missing `ModelsMap` branch passes every path-based test.
-4. Class A: set `enable_audio_output`. `is_audio_output_enabled()` reads it and `OmniPipeline(vlm, talker)` rejects the model without it (#4102).
+4. Class A: set `enable_audio_output`. `is_audio_output_enabled()` reads it and `OmniPipeline(vlm, talker)` rejects the model without it.
 
 ### Checkpoint
 
@@ -135,7 +135,7 @@ Follow vlm-model-enabler [Step 2](../vlm-model-enabler/SKILL.md#step-2--text-onl
 
 ## Step 3 — Audio input
 
-**Goal:** audio encodes to the same token count and features as the HF processor and binds to the right prompt position (#4422, #4452, #4772).
+**Goal:** audio encodes to the same token count and features as the HF processor and binds to the right prompt position.
 
 ### 3.1 Embedder overrides
 
@@ -143,10 +143,10 @@ Follow vlm-model-enabler [Step 2](../vlm-model-enabler/SKILL.md#step-2--text-onl
 std::vector<EncodedAudio> encode_audios(const std::vector<ov::Tensor>& audios) override;
 ```
 
-- `encode_audios` is pure. It returns one `EncodedAudio{audio_features, num_audio_tokens}` per input and keeps an empty input as a zero-token slot (#4422).
+- `encode_audios` is pure. It returns one `EncodedAudio{audio_features, num_audio_tokens}` per input and keeps an empty input as a zero-token slot.
 - Override the 7-arg `normalize_prompt(prompt, image_base_id, video_base_id, audio_base_id, images, videos, audios)`. Map `<ov_genai_audio_N>` through the shared media-tag normalization, then expand native tags to the encoder-derived pad count. Untagged audio is prepended.
 - Override the audio-aware `get_inputs_embeds` and call the shared `vlm_utils::merge_audio_embeddings` (`src/cpp/src/visual_language/vlm_utils.hpp`). It binds placeholder run k to `audios[audios_sequence[k]]`, so reordered and repeated tags work.
-- Flat prompts use list-relative N. `ChatHistory` uses conversation-absolute N (#4422).
+- Flat prompts use list-relative N. `ChatHistory` uses conversation-absolute N.
 
 ### 3.2 Token ids
 
@@ -157,13 +157,13 @@ std::vector<EncodedAudio> encode_audios(const std::vector<ov::Tensor>& audios) o
 
 Port the HF processor and encoder `forward()` exactly:
 
-- Chunk width and **disjoint** windows. Overlapping windows duplicated words (#4452).
-- Padding to the **longest actual chunk**, not a full window. Sub-window audio otherwise reads past the mask (#4452).
+- Chunk width and **disjoint** windows. Overlapping windows duplicate words.
+- Padding to the **longest actual chunk**, not a full window. Sub-window audio otherwise reads past the mask.
 - Post-CNN length formula.
-- Centered vs uncentered STFT (`WhisperFeatureExtractor::extract_uncentered`, #4772), log floor, normalization.
-- Validate input at the boundary: 1-D f32, length bounds (#4102).
+- Centered vs uncentered STFT (`WhisperFeatureExtractor::extract_uncentered`), log floor, normalization.
+- Validate input at the boundary: 1-D f32, length bounds.
 
-Test with clips longer than the largest attention window. A 1600-frame window hid the duplication bug below 16 s (#4452).
+Test with clips longer than the largest attention window. A 1600-frame window hides the duplication bug below 16 s.
 
 ### 3.4 C++ tests
 
@@ -197,14 +197,14 @@ Write `.model_enabler/<model_type>/audio_token_counts.md`:
 ### 4.1 Class A: talker
 
 - Implement a `TalkerBase` subclass, or add a speech pipeline that `Talker::Impl` dispatches to. `Talker` is hard-wired to `Qwen3OmniSpeechPipeline` today (`src/cpp/src/omni/talker.cpp`).
-- Provide the full virtual set, a path constructor and a `ModelsMap` + `device_mapping` constructor (#4218).
-- Install `SpeechStreamerGuard` (`src/cpp/src/omni/speech_streamer_utils.hpp`) before any work, so `end()` runs once on every path (#4247).
+- Provide the full virtual set, a path constructor and a `ModelsMap` + `device_mapping` constructor.
+- Install `SpeechStreamerGuard` (`src/cpp/src/omni/speech_streamer_utils.hpp`) before any work, so `end()` runs once on every path.
 - The talker reads `intermediate_hidden_states[0]` and `full_token_ids[0]` from `VLMDecodedResults`.
 
 ### 4.2 Class B: in-stream
 
 - Override `check_speech_in_stream` and `generate_with_speech` in the backend (`src/cpp/src/visual_language/pipeline_base.hpp`). The base `check_speech_in_stream` throws.
-- The LM IR must export `hidden_states`. Compile all speech submodels in the constructor. Tolerate missing optional IRs, but name the missing model when a request needs it (#4772).
+- The LM IR must export `hidden_states`. Compile all speech submodels in the constructor. Tolerate missing optional IRs, but name the missing model when a request needs it.
 
 ### 4.3 Routing
 
@@ -212,10 +212,10 @@ Write `.model_enabler/<model_type>/audio_token_counts.md`:
 
 ### 4.4 Precision and parity
 
-- **GPU precision**: per submodel, by measurement. Qwen3-Omni forces f32 only on the CodePredictor. f32 on Code2Wav attenuated the waveform (#4187, #4218, `speech_compilation_props` in `qwen3_omni/speech_pipeline.cpp`).
-- **Vocoder streaming**: left-context chunked decode, one warmup trim per utterance (#4636).
-- **Codec quantization**: compile the codec without dynamic quantization when chunk parity matters (`AUDIO_DECODER_DEFAULTS` in `lfm3_omni/speech_engine.cpp`, #4772).
-- **Sampling parity**: repetition penalty once per unique id (#4785). Processor order is penalty, suppress, temperature, top-k, top-p, min-p (#4772).
+- **GPU precision**: per submodel, by measurement. Qwen3-Omni forces f32 only on the CodePredictor. f32 on Code2Wav attenuates the waveform (`speech_compilation_props` in `qwen3_omni/speech_pipeline.cpp`).
+- **Vocoder streaming**: left-context chunked decode, one warmup trim per utterance.
+- **Codec quantization**: compile the codec without dynamic quantization when chunk parity matters (`AUDIO_DECODER_DEFAULTS` in `lfm3_omni/speech_engine.cpp`).
+- **Sampling parity**: repetition penalty once per unique id. Processor order is penalty, suppress, temperature, top-k, top-p, min-p.
 
 ### Checkpoint
 
@@ -231,9 +231,9 @@ Write `.model_enabler/<model_type>/audio_token_counts.md`:
 
 **Goal:** speech settings flow through one config type and are validated everywhere.
 
-- Reuse `OmniTalkerSpeechConfig` (`src/cpp/include/openvino/genai/omni/talker_speech_config.hpp`). Map the checkpoint's `generation_config.json` speech keys onto existing fields. LFM3-Omni maps `audio_temperature`/`audio_top_k` onto `cp_temperature`/`cp_top_k` (#4772).
+- Reuse `OmniTalkerSpeechConfig` (`src/cpp/include/openvino/genai/omni/talker_speech_config.hpp`). Map the checkpoint's `generation_config.json` speech keys onto existing fields. LFM3-Omni maps `audio_temperature`/`audio_top_k` onto `cp_temperature`/`cp_top_k`.
 - A new field needs all of: an entry in `omni_talker_speech_config_keys()`, AnyMap parsing, validation on every entry point, pybind, `.pyi` and JS ([omni-architecture.md](omni-architecture.md#omnitalkerspeechconfig)).
-- Reject fields the model cannot honor. Patterns: `has_in_stream_speech_fields` in `src/cpp/src/omni/talker.cpp`, and LFM3-Omni rejecting `speaker` and `talker_*` (#4772).
+- Reject fields the model cannot honor. Patterns: `has_in_stream_speech_fields` in `src/cpp/src/omni/talker.cpp`, and LFM3-Omni rejecting `speaker` and `talker_*`.
 
 ### Checkpoint
 
@@ -246,10 +246,10 @@ Write `.model_enabler/<model_type>/audio_token_counts.md`:
 
 **Goal:** speech works on the backends it claims, and fails loudly on the rest.
 
-- **Class A** needs CB hidden-state collection. Export `intermediate_hidden_states` with a static last dimension and set `return_omni_outputs` internally. `HiddenStateCache` then replays hidden states under prefix caching (#4711). `assert_omni_capable` rejects SDPA (`src/cpp/src/omni/pipeline_impl.cpp`).
-- **Class B** runs speech on SDPA through `requires_sdpa` (`src/cpp/src/visual_language/pipeline.cpp`), or on PA through a CB step hook. The generic `IStepHook` is proposed in #4886.
-- If text mode must not sample speech tokens, return them from `get_suppressed_token_ids()`. Beam search is then rejected, because it bypasses the logit processor (#4772).
-- With speech output: `num_return_sequences == 1`, no beam search, no speculative decoding or prompt lookup (`enforce_text_config_compatible_with_audio`).
+- **Class A** needs CB hidden-state collection. Export `intermediate_hidden_states` with a static last dimension and set `return_omni_outputs` internally. `HiddenStateCache` then replays hidden states under prefix caching. `assert_omni_capable` rejects SDPA (`src/cpp/src/omni/pipeline_impl.cpp`).
+- **Class B** runs speech on SDPA through `requires_sdpa` (`src/cpp/src/visual_language/pipeline.cpp`), or on PA through a CB step hook. A generic `IStepHook` does not exist yet ([IStepHook](omni-architecture.md#istephook-pending)).
+- If text mode must not sample speech tokens, return them from `get_suppressed_token_ids()`. Beam search is then rejected, because it bypasses the logit processor.
+- With speech output, use greedy or multinomial sampling with `num_return_sequences == 1`. `enforce_text_config_compatible_with_audio` rejects beam search, speculative decoding and prompt lookup.
 
 ### Checkpoint
 
@@ -261,12 +261,12 @@ Write `.model_enabler/<model_type>/audio_token_counts.md`:
 
 ## Step 7 — Bindings, docs, samples
 
-- **Python**: update `src/python/py_omni_pipeline.cpp` and `py_vlm_pipeline.cpp` as needed, then regenerate `src/python/openvino_genai/py_openvino_genai.pyi` and update `__init__.py`. Keep kwargs aligned with C++ AnyMap keys (#4247).
-- **JS**: `src/js/lib/utils.ts` and `src/js/src/helper.cpp` for any new config field (#4636, #4772).
-- **Roles**: add new submodel roles to `known_roles` in `src/cpp/src/utils.cpp` so `MODEL_PROPERTIES` per-role overrides work (#4772).
-- **Site docs**: describe behavior generically with a per-model list, in C++ and Python tabs (`site/docs/use-cases/visual-processing/_sections/_usage_options/index.mdx`, #4422). Add the model to `site/docs/supported-models/_components/vlm-models-table/models.ts` with its export command and transformers requirement.
-- **Samples**: `samples/cpp/omni/` and `samples/python/omni/`. Write `output_audio_<turn>.wav` per turn, 24 kHz mono (#4241). `omni_chat` must build through `OmniPipeline(models_path, device)`, never by constructing a `Talker` (#4772).
-- **Release notes**: any public API rename or removal needs a release-note ticket (#4218 CVS-192824, #4247).
+- **Python**: update `src/python/py_omni_pipeline.cpp` and `py_vlm_pipeline.cpp` as needed, then regenerate `src/python/openvino_genai/py_openvino_genai.pyi` and update `__init__.py`. Keep kwargs aligned with C++ AnyMap keys.
+- **JS**: `src/js/lib/utils.ts` and `src/js/src/helper.cpp` for any new config field.
+- **Roles**: add new submodel roles to `known_roles` in `src/cpp/src/utils.cpp` so `MODEL_PROPERTIES` per-role overrides work.
+- **Site docs**: describe behavior generically with a per-model list, in C++ and Python tabs (`site/docs/use-cases/visual-processing/_sections/_usage_options/index.mdx`). Add the model to `site/docs/supported-models/_components/vlm-models-table/models.ts` with its export command and transformers requirement.
+- **Samples**: `samples/cpp/omni/` and `samples/python/omni/`. Write `output_audio_<turn>.wav` per turn, 24 kHz mono. `omni_chat` must build through `OmniPipeline(models_path, device)`, never by constructing a `Talker`.
+- **Release notes**: any public API rename or removal needs a release-note ticket (CVS-192824).
 
 ### Checkpoint
 
@@ -305,10 +305,10 @@ Run the full-size model: per-turn WAV from the samples, WWB visual-text and spee
 
 ## Known gaps
 
-Out of scope for an enablement PR. List the ones that apply in the PR body. The WWB, llm_bench and export gaps live only in [omni.md Known gaps](../model-checker/omni.md#known-gaps). Enablement-specific ones:
+Out of scope for an enablement change. List the ones that apply in the change description. The WWB, llm_bench and export gaps live only in [omni.md Known gaps](../model-checker/omni.md#known-gaps). Enablement-specific ones:
 
-- The Python sample takes audio as `--audio <wav>`. The C++ sample takes it positionally (`<model> <image> <audio> <video>`). Flagged in #4241 review, still unaligned.
-- CVS-194799: `tiny-random-qwen3-omni` had inconsistent token ids and patch sizes, which blocked audio and video tests. After the checkpoint was regenerated, #4581 moved the audio guard test (`test_qwen3_omni_audio_rejected_on_audio_token_id_mismatch` in `tests/python_tests/test_vlm_pipeline.py`) to a corrupted copy of `config.json`.
+- The Python sample takes audio as `--audio <wav>`. The C++ sample takes it positionally (`<model> <image> <audio> <video>`).
+- CVS-194799: inconsistent token ids and patch sizes in `tiny-random-qwen3-omni` block audio and video tests on a checkpoint that is not regenerated. The audio guard test (`test_qwen3_omni_audio_rejected_on_audio_token_id_mismatch` in `tests/python_tests/test_vlm_pipeline.py`) runs on a corrupted copy of `config.json`.
 
 ## Final Deliverables
 

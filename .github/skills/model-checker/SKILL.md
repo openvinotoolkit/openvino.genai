@@ -80,7 +80,7 @@ Do **not** use skip flags on the first run. Only use them when retrying after a 
 
 ### Omni (any-to-any) models
 
-Do not use `.github/skills/model-checker/scripts/check_model.py` for omni models (text, image, audio or video in; text plus speech out). With `--task image-text-to-text` it runs visual-text only, gates at `WWB_SIMILARITY_THRESHOLD` (0.95, above the published omni references, #4015) and has no speech step. Its `TASK_MAPPING` has no `any-to-any` entry, and neither optimum nor optimum-intel defines an `any-to-any` export task. Check these models with [omni.md](omni.md): WWB `--model-type visual-text` and `--model-type speech-generation`, then llm_bench with an explicit `--model-type` (#4015, #4077, #4112). Do not edit `check_model.py` to add the task.
+Do not use `.github/skills/model-checker/scripts/check_model.py` for omni models (text, image, audio or video in; text plus speech out); use [omni.md](omni.md) instead. With `--task image-text-to-text` it runs visual-text only, gates at `WWB_SIMILARITY_THRESHOLD` (0.95, above the published omni references) and has no speech step. Its `TASK_MAPPING` has no `any-to-any` entry, and neither optimum nor optimum-intel defines an `any-to-any` export task. Check these models with [omni.md](omni.md): WWB `--model-type visual-text` and `--model-type speech-generation`, then llm_bench with an explicit `--model-type`. Do not edit `check_model.py` to add the task; report the missing `any-to-any` entry as a known gap ([omni.md Known gaps](omni.md#known-gaps)).
 
 ### Step 2: Interpret Results
 
