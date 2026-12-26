@@ -96,6 +96,15 @@ def main():
         "a value of 0 disables relevance weighting, while higher values (up to 1.0) emphasize relevance, making pruning more conservative on borderline tokens.",
     )
 
+    parser.add_argument(
+        "--max_num_batched_tokens",
+        type=int,
+        default=sys.maxsize,
+        help="Max tokens per scheduler step; smaller values enable chunked prefill (multiple of 16). "
+        "Default is unlimited (whole prompt in one step).",
+    )
+    parser.add_argument("--print_output", action="store_true", help="Print generated text of the last iteration.")
+
     args = parser.parse_args()
 
     if args.device == "NPU" and args.draft_model:
@@ -148,7 +157,8 @@ def main():
         # Setting SchedulerConfig triggers ContinuousBatching pipeline usage.
         scheduler_config = ov_genai.SchedulerConfig()
         scheduler_config.enable_prefix_caching = False
-        scheduler_config.max_num_batched_tokens = sys.maxsize
+        scheduler_config.max_num_batched_tokens = args.max_num_batched_tokens
+        scheduler_config.dynamic_split_fuse = True
         properties["scheduler_config"] = scheduler_config
         pipe = ov_genai.VLMPipeline(models_path, device, **properties)
 
@@ -172,6 +182,8 @@ def main():
             sd_perf_metrics = next_sd_perf_metrics
     if image_size:
         print(f"Image is resized to: {image_size[0]}x{image_size[1]}")
+    if args.print_output:
+        print(f"Generated text: {res.texts[0]!r}")
     print(f"Input token size: {res.perf_metrics.get_num_input_tokens()}")
     print(f"Output token size: {res.perf_metrics.get_num_generated_tokens()}")
     print(f"Load time: {perf_metrics.get_load_time():.2f} ms")
