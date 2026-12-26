@@ -19,7 +19,6 @@
 #include "speculative_decoding/stateful/fast_draft_strategy.hpp"
 #include "speculative_decoding/stateful/gemma4_mtp_strategy.hpp"
 #include "utils.hpp"
-#include "logger.hpp"
 #include "gguf_utils/gguf_utils.hpp"
 #include "gguf_utils/gguf_tokenizer.hpp"
 #include "model_desc.hpp"
@@ -71,8 +70,7 @@ bool should_use_stateful_pipeline(bool is_npu_requested,
                                   bool has_draft_model,
                                   const std::string& attention_backend,
                                   const std::shared_ptr<ov::Model>& main_model,
-                                  const ov::AnyMap& properties,
-                                  const ov::AnyMap& user_properties) {
+                                  const ov::AnyMap& properties) {
     if (is_npu_requested) {
         return true;
     }
@@ -320,8 +318,7 @@ ov::genai::LLMPipeline::LLMPipeline(
                                                               device_properties,
                                                               generation_config,
                                                               models_path);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties,
-                                            user_properties)) {
+    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
         m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
     } else if (utils::explicitly_requires_paged_attention(user_properties)) {
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
@@ -396,8 +393,7 @@ ov::genai::LLMPipeline::LLMPipeline(
                                                               device_properties,
                                                               generation_config,
                                                               models_path);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties,
-                                            user_properties)) {
+    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
         m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
     } else if (utils::explicitly_requires_paged_attention(user_properties)) {
         // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
@@ -457,8 +453,7 @@ ov::genai::LLMPipeline::LLMPipeline(
                                                               device,
                                                               device_properties,
                                                               generation_config);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties,
-                                            user_properties)) {
+    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
         m_pimpl = StatefulPipeline::create(
             model,
             tokenizer,

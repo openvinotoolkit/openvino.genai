@@ -180,6 +180,10 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
         "((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*"
         "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|"
         "\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    // llama.cpp QWEN35 pre-type, also used by qwen4
+    static const std::string qwen35 =
+        "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| "
+        "?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
     // taken from
     // https://github.com/ggml-org/llama.cpp/blob/8551c44d840a7db50adb958ccaf464dc3ded82e7/src/llama-vocab.cpp#L279
     // TODO: complete for other archs
@@ -204,11 +208,8 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
              "\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| "
              "?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
          }},
-        {"qwen35",
-         {
-             "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| "
-             "?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-         }},
+        {"qwen35", {qwen35}},
+        {"qwen4", {qwen35}},
         {"smollm",
          {
              "\\p{N}",
@@ -218,12 +219,8 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
         {"llama4", {gpt4o}},
     };
 
-    // llama.cpp maps these pre-types to the regex of another one.
-    static const std::unordered_map<std::string, std::string> aliases = {{"qwen4", "qwen35"}};
-    const auto alias = aliases.find(pre);
-    const auto& key = alias == aliases.end() ? pre : alias->second;
-    if (regex_map.count(key)) {
-        return regex_map.at(key);
+    if (regex_map.count(pre)) {
+        return regex_map.at(pre);
     }
 
     std::vector<std::string> default_regex_exprs = {

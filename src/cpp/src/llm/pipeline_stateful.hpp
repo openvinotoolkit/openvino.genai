@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 
+#include "gguf_utils/gguf_utils.hpp"
 #include "llm/pipeline_base.hpp"
 #include "lm_encoding.hpp"
 #include "sampling/sampler.hpp"
@@ -28,13 +29,9 @@ class StatefulLLMPipeline final : public LLMPipelineImplBase {
     utils::CacheState m_cache_state;
 
     // Split GGUF hashed n-gram lookup (Qwen4), run on CPU.
-    std::optional<ov::InferRequest> m_ngram_request;
-    size_t m_ngram_context = 0;
-    int64_t m_ngram_padding_token = 0;
+    std::unique_ptr<gguf_utils::GGUFNgramLookup> m_ngram_lookup;
 
     void reset_state();
-    std::pair<ov::Tensor, ov::Tensor> get_ngram_embeddings(const ov::Tensor& input_ids,
-                                                           const ov::Tensor& ngram_history);
     void drop_cached_history();
 
     EncodedResults generate_tokens(

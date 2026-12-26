@@ -5,13 +5,15 @@
 
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/model.hpp"
-#include "openvino/runtime/compiled_model.hpp"
 #include "openvino/genai/extensions.hpp"
+#include "openvino/runtime/infer_request.hpp"
 
 namespace ov::genai {
 
@@ -50,12 +52,34 @@ bool has_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model);
 /// new_ngram_history; its "ngram_padding_token_id" rt_info fills the history of a new sequence.
 std::shared_ptr<ov::Model> take_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& model);
 
-/// \brief Compile the n-gram lookup on CPU, where its 64-bit hash is exact.
+/// \brief Runs a split n-gram lookup on CPU, where its 64-bit hash is exact.
 ///
 /// Only DEVICE_PROPERTIES["CPU"] and MODEL_PROPERTIES["ngram_embeddings"] from \p properties apply;
 /// the other properties target the language model's device.
-ov::CompiledModel compile_gguf_ngram_embeddings_model(const std::shared_ptr<ov::Model>& ngram_model,
-                                                      const ov::AnyMap& properties);
+class GGUFNgramLookup {
+public:
+    GGUFNgramLookup(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties);
+
+    size_t context_length() const {
+        return m_context_length;
+    }
+    int64_t padding_token() const {
+        return m_padding_token;
+    }
+
+    /// Writes the n - 1 tokens that precede a token to \p dst: the tail of \p preceding, left-padded.
+    void fill_history(std::span<const int64_t> preceding, int64_t* dst) const;
+    ov::Tensor make_history(std::span<const int64_t> preceding) const;
+
+    /// Returns ngram_embeddings for \p input_ids after \p history, and new_ngram_history if requested.
+    ov::Tensor lookup(const ov::Tensor& input_ids, const ov::Tensor& history, ov::Tensor* new_history = nullptr);
+
+private:
+    ov::InferRequest m_request;
+    std::mutex m_mutex;
+    size_t m_context_length = 0;
+    int64_t m_padding_token = 0;
+};
 
 }  // namespace gguf_utils
 }  // namespace ov::genai
