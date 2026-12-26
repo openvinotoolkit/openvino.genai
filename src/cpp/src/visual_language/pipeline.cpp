@@ -1213,9 +1213,9 @@ VLMPipeline::VLMPipeline(
             const Tokenizer tokenizer(models_dir);
             // The kernel is the language model only: the embedding models run on the CPU, without the NPU's properties
             ov::AnyMap embedder_properties;
-            for (const std::string& key : {utils::PER_MODEL_PROPERTIES, std::string{ov::device::properties.name()}}) {
-                if (const auto it = properties.find(key); it != properties.end()) {
-                    embedder_properties.insert(*it);
+            for (const auto& property : device_properties) {
+                if (property.first.rfind("NPU", 0) != 0 && property.first.rfind("OV_", 0) != 0) {
+                    embedder_properties.insert(property);
                 }
             }
             auto embedder = std::make_shared<InputsEmbedder>(models_dir, tokenizer, "CPU", embedder_properties);

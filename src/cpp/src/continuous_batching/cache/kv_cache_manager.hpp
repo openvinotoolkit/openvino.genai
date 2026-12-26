@@ -195,6 +195,9 @@ public:
         if (m_device.find("NPU") == 0 && m_num_layers > 0 && m_key_shapes[0].is_static()) {
             m_block_size = m_key_shapes[0][2].get_length();
             m_static_num_blocks = m_key_shapes[0][0].get_length();
+            OPENVINO_ASSERT(m_block_size > 0 && m_static_num_blocks > 0,
+                            "The model's static KV cache must have blocks of a non-zero size, got ",
+                            m_key_shapes[0]);
             m_host_context = compiled_model.get_context();
         }
 
