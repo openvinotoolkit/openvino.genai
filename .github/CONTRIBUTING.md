@@ -24,6 +24,21 @@ After that, checks run automatically on every `git commit`. To run manually on c
 pre-commit run --from-ref origin/master --to-ref HEAD
 ```
 
+# GGUF CI selection
+
+Changes to `src/cpp/src/gguf_utils/**`, `tests/cpp/gguf/**` and the standalone
+`tests/python_tests/gguf_tests/gguf_reference/CMakeLists.txt` are labeled `category: GGUF` only, not
+the product-wide build category. They run the GGUF matrix jobs and the GGUF gtests
+(`--gtest_filter="*GGUF*:VLMModelSource.*"`) in the Linux and Windows tools jobs, and skip the Linux
+`ENABLE_XGRAMMAR=OFF` job when GGUF is the only affected component. Keep new suite names in
+`tests/cpp/gguf/` containing `GGUF`; `.github/scripts/tests` checks that the filter covers them.
+
+Validate CI selection changes with:
+
+```bash
+python -m pytest -v .github/scripts/tests
+```
+
 # New feature contribution
 In order to get accepted PR with new features, the following list of items MUST be completed. Otherwise, PR will be rejected.
 1. Proof of Concept (PoC) pipeline including model preparation step using `optimum-intel` and `GenAI` inference implementation.
