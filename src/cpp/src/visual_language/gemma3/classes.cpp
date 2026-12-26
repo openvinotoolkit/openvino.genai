@@ -51,26 +51,14 @@ EncodedImage VisionEncoderGemma3::encode(const ov::Tensor& image, const ov::AnyM
     return {std::move(image_features)};
 }
 
-InputsEmbedderGemma3::InputsEmbedderGemma3(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
-        patch_chat_template();
-    }
-
-InputsEmbedderGemma3::InputsEmbedderGemma3(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-        patch_chat_template();
-    }
+InputsEmbedderGemma3::InputsEmbedderGemma3(const VLMConfig& vlm_config,
+                                           const VLMModelSource& source,
+                                           const Tokenizer& tokenizer,
+                                           const std::string& device,
+                                           const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+    patch_chat_template();
+}
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderGemma3::encode_images(const std::vector<ov::Tensor>& images) {
     std::vector<EncodedImage> embeds;

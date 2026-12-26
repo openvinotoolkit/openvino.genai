@@ -4,6 +4,7 @@
 #include <filesystem>
 
 #include <pybind11/pybind11.h>
+#include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <pybind11/stl_bind.h>
 #include <pybind11/stl/filesystem.h>
@@ -27,10 +28,12 @@ using ov::genai::StreamerBase;
 using ov::genai::StringInputs;
 using ov::genai::StreamingStatus;
 using ov::genai::TextStreamer;
+using ov::genai::TokenLogprobs;
 using ov::genai::Tokenizer;
 using ov::genai::get_version;
 
 void init_lora_adapter(py::module_& m);
+void init_les_predictor(py::module_& m);
 void init_perf_metrics(py::module_& m);
 void init_chat_history(py::module_& m);
 void init_tokenizer(py::module_& m);
@@ -49,6 +52,7 @@ void init_omni_pipeline(py::module_& m);
 void init_whisper_pipeline(py::module_& m);
 void init_asr_pipeline(py::module_& m);
 void init_rag_pipelines(py::module_& m);
+void init_classification_pipeline(py::module_& m);
 void init_speech_generation_pipeline(py::module_& m);
 
 namespace {
@@ -92,6 +96,18 @@ auto encoded_results_docstring = R"(
     metrics: performance metrics with tpot, ttft, etc. of type ov::genai::PerfMetrics.
     extended_perf_metrics: performance pipeline specifics metrics,
                            applicable for pipelines with implemented extended metrics: SpeculativeDecoding Pipeline.
+    top_logprobs: GenerationConfig.top_logprobs results: top_logprobs[i][j] belongs to tokens[i][j].
+    token_id_logprobs: GenerationConfig.logprob_token_ids results: token_id_logprobs[i][j][k] is the
+                       log-probability of logprob_token_ids[k] at the position of tokens[i][j].
+)";
+
+auto token_logprobs_docstring = R"(
+    Log-probabilities GenerationConfig.top_logprobs requests for one generated token.
+
+    Parameters:
+    token_ids: token ids, the most likely first. Empty if logprobs covers the whole vocabulary:
+               logprobs[i] then belongs to token id i.
+    logprobs:  log-probabilities of the tokens.
 )";
 
 } // namespace
@@ -138,14 +154,25 @@ PYBIND11_MODULE(py_openvino_genai, m) {
             return res;
         });
 
+    py::class_<TokenLogprobs>(m, "TokenLogprobs", token_logprobs_docstring)
+        .def_property_readonly("token_ids", [](const TokenLogprobs& token_logprobs) {
+            return py::array_t<int64_t>(token_logprobs.token_ids.size(), token_logprobs.token_ids.data());
+        })
+        .def_property_readonly("logprobs", [](const TokenLogprobs& token_logprobs) {
+            return py::array_t<float>(token_logprobs.logprobs.size(), token_logprobs.logprobs.data());
+        });
+
     py::class_<EncodedResults>(m, "EncodedResults", encoded_results_docstring)
         .def_readonly("tokens", &EncodedResults::tokens)
         .def_readonly("scores", &EncodedResults::scores)
         .def_readonly("perf_metrics", &EncodedResults::perf_metrics)
         .def_readonly("finish_reasons", &EncodedResults::finish_reasons)
-        .def_readonly("extended_perf_metrics", &EncodedResults::extended_perf_metrics);
+        .def_readonly("extended_perf_metrics", &EncodedResults::extended_perf_metrics)
+        .def_readonly("top_logprobs", &EncodedResults::top_logprobs)
+        .def_readonly("token_id_logprobs", &EncodedResults::token_id_logprobs);
 
     init_lora_adapter(m);
+    init_les_predictor(m);
     init_parsers(m);
     init_generation_config(m);
     init_chat_history(m);
@@ -163,5 +190,6 @@ PYBIND11_MODULE(py_openvino_genai, m) {
     init_whisper_pipeline(m);
     init_asr_pipeline(m);
     init_rag_pipelines(m);
+    init_classification_pipeline(m);
     init_speech_generation_pipeline(m);
 }

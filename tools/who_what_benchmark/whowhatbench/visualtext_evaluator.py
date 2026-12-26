@@ -16,6 +16,8 @@ from .text_evaluator import TextEvaluator, PROMPTS_FILE, LONG_PROMPTS_FILE
 from .utils import (
     OMNI_MODEL_TYPES,
     get_ignore_parameters_flag,
+    parquet_generate_tables,
+    patched_parquet,
     prepare_default_data_image,
     prepare_default_data_video,
     fix_phi3_v_eos_token_id,
@@ -155,6 +157,12 @@ class VisualTextEvaluator(TextEvaluator):
                 preprocess_inputs = MODEL_TYPE_TO_CLS_MAPPING_OPT[model.config.model_type].preprocess_inputs
             inputs = preprocess_inputs(prompt, image, processor, tokenizer, config=model.config, video=video)
             input_ids_len = inputs["input_ids"].shape[-1]
+
+            # generate() rejects unknown kwargs that the model doesn't use (such as video_metadata).
+            # Removing this from inputs, as remote-code Qwen4VLProcessor returns `video_metadata` by default.
+            # HF discussion: https://huggingface.co/Qwen/Qwen4-35B-A3B/discussions/205
+            inputs.pop("video_metadata", None)
+
             # videochat_flash_qwen expects "inputs" instead of "input_ids" and requires "modalities" field to be set
             if model.config.model_type == "videochat_flash_qwen":
                 inputs["inputs"] = inputs.pop("input_ids")
@@ -214,10 +222,14 @@ class VisualTextEvaluator(TextEvaluator):
                     "videos": [None] * len(prompts_list),
                 }
             elif self.is_image_input:
-                input_data = prepare_default_data_image(self.num_samples)
+                with patched_parquet(parquet_generate_tables):
+                    input_data = list(prepare_default_data_image(self.num_samples))
             else:
                 input_data = prepare_default_data_video(self.num_samples, self.frames_num)
             data = pd.DataFrame.from_dict(input_data)
+
+        if self.num_samples is not None:
+            data = data.iloc[: self.num_samples]
 
         # Skip prompts that cause issues for specific models
         self._skip_prompts_for_model(data, model)

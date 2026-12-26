@@ -71,7 +71,7 @@ def generate_tiny_kokoro_model(output_dir: Path) -> Path:
         from kokoro.modules import CustomAlbert, ProsodyPredictor, TextEncoder
         from transformers import AlbertConfig
     except ImportError as error:
-        pytest.skip(f"Required Kokoro dependencies not available: {error}")
+        pytest.fail(f"Required Kokoro dependencies not available: {error}")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -247,7 +247,7 @@ def generate_tiny_g2p_model(output_dir: Path) -> Path:
     try:
         from transformers import BartConfig, BartForConditionalGeneration
     except ImportError as error:
-        pytest.skip(f"Required transformers dependency not available: {error}")
+        pytest.fail(f"Required transformers dependency not available: {error}")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)

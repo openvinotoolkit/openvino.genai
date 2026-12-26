@@ -106,8 +106,6 @@ public:
 
     ov::genai::SpeculativeDecodingMetrics get_speculative_decoding_metrics() const;
 
-    void finish_chat() override;
-
 protected:
     GenerationConfig resolve_generation_config(OptionalGenerationConfig generation_config) override;
 

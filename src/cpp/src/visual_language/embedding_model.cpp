@@ -40,33 +40,18 @@ std::unique_ptr<ov::genai::CircularBufferQueue<ov::genai::EmbeddingsRequest>> in
 namespace ov {
 namespace genai {
 
-EmbeddingsModel::EmbeddingsModel(const std::filesystem::path& model_dir,
+EmbeddingsModel::EmbeddingsModel(const VLMModelSource& source,
                                  const float scale_emb,
                                  const std::string& device,
                                  const ov::AnyMap& properties) {
     ov::Core core = utils::singleton_core();
     const auto text_embeddings_props = utils::get_model_properties(properties, "text_embeddings", device);
-    std::shared_ptr<ov::Model> m_model = core.read_model(model_dir / "openvino_text_embeddings_model.xml", {}, text_embeddings_props);
+    std::shared_ptr<ov::Model> m_model = source.read_model("text_embeddings", text_embeddings_props);
     // apply embedding postprocessing step by merging them into the model
     merge_postprocess(m_model, scale_emb);
 
     ov::CompiledModel compiled_model = core.compile_model(m_model, device, text_embeddings_props);
     ov::genai::utils::print_compiled_model_properties(compiled_model, "text embeddings model");
-    m_embeddings_requests_queue = init(compiled_model);
-}
-
-EmbeddingsModel::EmbeddingsModel(const std::string& model,
-                                 const ov::Tensor& weights,
-                                 const float scale_emb,
-                                 const std::string& device,
-                                 const ov::AnyMap& properties) {
-    ov::Core core = utils::singleton_core();
-    std::shared_ptr<ov::Model> m_model = core.read_model(model, weights);
-    // apply embedding postprocessing step by merging them into the model
-    merge_postprocess(m_model, scale_emb);
-
-    ov::CompiledModel compiled_model = core.compile_model(
-        m_model, device, utils::get_model_properties(properties, "text_embeddings", device));
     m_embeddings_requests_queue = init(compiled_model);
 }
 

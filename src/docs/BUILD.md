@@ -8,7 +8,7 @@ The preferred approach is to build both OpenVINO and OpenVINO GenAI from sources
 ### Linux
 
 - [CMake](https://cmake.org/download/) 3.26 or higher
-- GCC 7.5 or higher
+- GCC 10 or higher
 - Python 3.11 or higher
 - Git
 

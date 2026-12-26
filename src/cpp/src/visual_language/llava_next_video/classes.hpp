@@ -17,12 +17,7 @@ public:
 
     ov::Tensor preprocess_frames_cpp(const std::vector<ov::Tensor>& frames);
 
-    VisionEncoderLLaVANextVideo(const std::filesystem::path& model_dir, const std::string& device, const ov::AnyMap properties);
-
-    VisionEncoderLLaVANextVideo(const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    VisionEncoderLLaVANextVideo(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 
     CircularBufferQueueElementGuard<ov::InferRequest> get_multi_modal_projector() {
         return m_ireq_queue_multi_modal_projector.get();
@@ -53,21 +48,12 @@ private:
 
 class InputsEmbedderLLaVANextVideo : public InputsEmbedderLLaVANext {
 public:
-    InputsEmbedderLLaVANextVideo(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    InputsEmbedderLLaVANextVideo(const VLMConfig& vlm_config,
+                                 const VLMModelSource& source,
+                                 const Tokenizer& tokenizer,
+                                 const std::string& device,
+                                 const ov::AnyMap device_config);
 
-    InputsEmbedderLLaVANextVideo(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
-        
     ov::Tensor get_inputs_embeds(
         const std::string& prompt,
         const std::vector<ov::genai::EncodedImage>& images,

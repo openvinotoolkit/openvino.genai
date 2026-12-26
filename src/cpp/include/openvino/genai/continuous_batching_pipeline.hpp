@@ -365,27 +365,6 @@ public:
     ) {
         return generate(histories, AnyMap{std::forward<Properties>(properties)...});
     }
-
-    /**
-    * @brief start chat with keeping history in kv cache.
-    * @param system_message optional system message.
-    * @deprecated start_chat() / finish_chat() API is deprecated and will be removed in the next major release.
-    * Please, use generate() with ChatHistory argument.
-    */
-    OPENVINO_DEPRECATED(
-        "start_chat() / finish_chat() API is deprecated and will be removed in the next major release. "
-        "Please, use generate() with ChatHistory argument.")
-    void start_chat(const std::string& system_message = {});
-
-    /**
-    * @brief finish chat and clear kv cache.
-    * @deprecated start_chat() / finish_chat() API is deprecated and will be removed in the next major release.
-    * Please, use generate() with ChatHistory argument.
-    */
-    OPENVINO_DEPRECATED(
-        "start_chat() / finish_chat() API is deprecated and will be removed in the next major release. "
-        "Please, use generate() with ChatHistory argument.")
-    void finish_chat();
 };
 
 static constexpr ov::Property<std::vector<GenerationConfig>> generation_config_batches{"generation_config_batches"};

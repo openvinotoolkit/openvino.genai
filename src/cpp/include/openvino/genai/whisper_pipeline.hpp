@@ -90,6 +90,12 @@ struct WhisperDecodedResults {
     std::optional<std::vector<WhisperDecodedResultChunk>> chunks = std::nullopt;
     std::optional<std::vector<WhisperWordTiming>> words = std::nullopt;
     WhisperPerfMetrics perf_metrics;
+    // Average token log-probabilities indexed by [audio][window].
+    // Set only when return_avg_logprob is true.
+    std::optional<std::vector<std::vector<float>>> avg_logprobs = std::nullopt;
+    // No-speech probabilities indexed by [audio][window].
+    // Set only when return_no_speech_prob is true.
+    std::optional<std::vector<std::vector<float>>> no_speech_probs = std::nullopt;
 
     operator std::string() const {
         std::stringstream ss;
