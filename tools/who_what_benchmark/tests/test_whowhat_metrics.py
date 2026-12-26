@@ -1,6 +1,8 @@
 # Copyright (C) 2023-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+
 import pandas as pd
 import pytest
 import torch
@@ -53,6 +55,73 @@ def test_divergency_does_not_treat_token_id_zero_as_empty():
     _, per_question = _divergency("zero", "zero")
     assert list(per_question["FDT"]) == [1]
     assert list(per_question["SDT"]) == [0]
+
+
+@pytest.mark.parametrize(
+    "gold, prediction, expected_fdt, expected_sdt, expected_fdt_norm, expected_sdt_norm, expected_metric",
+    [
+        (
+            ["Yes Yes Yes Yes", "No No"],
+            ["Yes Yes Yes Yes", "Yes Yes"],
+            [4, 0],
+            [0, 2],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            {"FDT": 2.0, "SDT": 1.0, "FDT norm": 0.5, "SDT norm": 0.5},
+        ),
+        (
+            [""],
+            [""],
+            [0],
+            [0],
+            [1.0],
+            [0.0],
+            {"FDT": 0.0, "SDT": 0.0, "FDT norm": 1.0, "SDT norm": 0.0},
+        ),
+        (
+            [""],
+            ["Yes"],
+            [0],
+            [1],
+            [0.0],
+            [1.0],
+            {"FDT": 0.0, "SDT": 1.0, "FDT norm": 0.0, "SDT norm": 1.0},
+        ),
+        (
+            ["", "Yes"],
+            ["", "Yes"],
+            [0, 1],
+            [0, 0],
+            [1.0, 1.0],
+            [0.0, 0.0],
+            {"FDT": 0.5, "SDT": 0.0, "FDT norm": 1.0, "SDT norm": 0.0},
+        ),
+    ],
+)
+def test_fdt_norm_metrics(
+    gold,
+    prediction,
+    expected_fdt,
+    expected_sdt,
+    expected_fdt_norm,
+    expected_sdt_norm,
+    expected_metric,
+):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        metric, per_question = evaluate_divergency(
+            _WordTokenizer(),
+            pd.DataFrame({"answers": gold}),
+            pd.DataFrame({"answers": prediction}),
+        )
+    assert list(per_question["FDT"]) == expected_fdt
+    assert list(per_question["SDT"]) == expected_sdt
+    assert list(per_question["FDT norm"]) == pytest.approx(expected_fdt_norm)
+    assert list(per_question["SDT norm"]) == pytest.approx(expected_sdt_norm)
+    assert metric["FDT"] == pytest.approx(expected_metric["FDT"])
+    assert metric["SDT"] == pytest.approx(expected_metric["SDT"])
+    assert metric["FDT norm"] == pytest.approx(expected_metric["FDT norm"])
+    assert metric["SDT norm"] == pytest.approx(expected_metric["SDT norm"])
 
 
 @pytest.mark.parametrize(
