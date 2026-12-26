@@ -91,6 +91,10 @@ bool use_npu_paged_kernel(const std::string& device,
 std::pair<ov::AnyMap, SchedulerConfig> npu_paged_kernel_config(const std::shared_ptr<ov::Model>& model,
                                                                const ov::AnyMap& properties) {
     check_interface(model);
+    const auto lookup = properties.find(ov::genai::prompt_lookup.name());
+    OPENVINO_ASSERT(
+        properties.count(DRAFT_MODEL_ARG_NAME) == 0 && (lookup == properties.end() || !lookup->second.as<bool>()),
+        "Speculative decoding is not supported by a model with paged attention in its own NPU kernel");
     // A model with recurrent or sliding-window state cannot rewind it
     const bool can_rewind = model->get_rt_info<bool>({"npu_paged_kernel", "prefix_caching"});
     auto [device_properties, scheduler_config] = extract_scheduler_config(properties);

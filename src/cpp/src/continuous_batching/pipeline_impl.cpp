@@ -367,7 +367,12 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     if (sampling_params_copy.eos_token_id == -1)
         sampling_params_copy.set_eos_token_id(m_generation_config.eos_token_id);
     sampling_params_copy.validate();
-    // Beam search selects tokens without the LogitProcessor, so it would sample suppressed ids
+    // Refused here: an error in step() fails every later request of the pipeline.
+    OPENVINO_ASSERT(!m_model_runner->has_static_logits_rows() ||
+                        (!sampling_params_copy.echo && sampling_params_copy.num_beams == 1 &&
+                         sampling_params_copy.num_return_sequences == 1),
+                    "This model returns the logits of one token per step: echo, beam search and several return "
+                    "sequences are not supported");
     OPENVINO_ASSERT(!sampling_params_copy.is_beam_search() || !m_inputs_embedder ||
                         m_inputs_embedder->get_suppressed_token_ids().empty(),
                     "Beam search is not supported for this model because it has suppressed token ids");

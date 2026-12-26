@@ -572,6 +572,10 @@ public:
         return m_last_block_diversities;
     }
 
+    bool has_static_logits_rows() const {
+        return _is_static_input("sampled_tokens_indices");
+    }
+
     void set_cache_rotation_trig_lut(ov::Tensor&& rotation_trig_lut) {
         m_cache_rotation_trig_lut = std::move(rotation_trig_lut);
     }
