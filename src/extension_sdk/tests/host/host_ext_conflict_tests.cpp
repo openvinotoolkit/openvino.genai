@@ -89,6 +89,33 @@ TEST(HostExtensionConflict, MissingDependencyIsRejectedAndLeavesNoState) {
     std::filesystem::remove_all(dir);
 }
 
+// The dependency first, then the GenAI extension that declares it: the host has to recognise the file the explicit
+// load already registered with the Core and add no second registration for it. mock_exporter is only the loaded exporter
+// that makes the report available; it declares no Runtime extension itself.
+TEST(HostExtensionConflict, DependencyLoadedBeforeItsUserIsRegisteredOnce) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_exporter")));
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("libmock_rt_ext")));
+    const auto runtime_extension_entries = [] {
+        const auto report =
+            ov::genai::dev::export_model_with_extensions("mock_model", "/m", "/o", {}, /*dry_run=*/true);
+        EXPECT_TRUE(report.has_value());
+        const auto paths = report->at("ov_extensions").as<std::vector<std::string>>();
+        return std::count_if(paths.begin(), paths.end(), [](const std::string& path) {
+            return std::filesystem::path(path).stem().string() == "libmock_rt_ext";
+        });
+    };
+    // The explicit load reached the Core, listed once.
+    EXPECT_EQ(runtime_extension_entries(), 1);
+    // mock_dep_ok links libmock_rt_ext.so (DT_NEEDED) and declares it: the dependency is already registered, so this load
+    // must neither register it a second time with the Core nor list it twice.
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_dep_ok")));
+    EXPECT_EQ(runtime_extension_entries(), 1);
+    const auto dir = std::filesystem::temp_directory_path() / ("genai_ext_dep_ok_" + std::to_string(current_process_id()));
+    std::filesystem::create_directories(dir);
+    EXPECT_EQ(ov::genai::dev::GenericPipeline("ext_dep_ok", dir, "CPU").task_type(), "ext_dep_ok");
+    std::filesystem::remove_all(dir);
+}
+
 TEST(HostExtensionConflict, DependencyIsRegisteredOnceAndExplicitLoadIsIdempotent) {
     // mock_dep_ok links libmock_rt_ext.so (DT_NEEDED) and declares it: the host registers that instance itself.
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_exporter")));
@@ -105,6 +132,7 @@ TEST(HostExtensionConflict, DependencyIsRegisteredOnceAndExplicitLoadIsIdempoten
         });
     };
     EXPECT_EQ(runtime_extension_entries(), 1);
+    // The reverse order is DependencyLoadedBeforeItsUserIsRegisteredOnce; here the explicit load comes after.
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("libmock_rt_ext")));  // same file: no second registration
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_dep_ok")));
     // Still one entry: the explicit load of the same file added nothing.

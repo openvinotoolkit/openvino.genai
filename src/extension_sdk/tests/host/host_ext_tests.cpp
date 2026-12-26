@@ -294,6 +294,15 @@ TEST_F(HostExtensionTest, DualChannelLibraryLoadsBothEntries) {
     auto dir = make_model_dir("dual", "dual.marker");
     ov::genai::dev::GenericPipeline pipe(dir, "CPU");
     EXPECT_EQ(pipe.task_type(), "ext_dual");
+    // The same file also exports the OpenVINO entry point: it reached the Core as well, and the report lists it once.
+    ov::genai::dev::add_extension(mock_path("mock_exporter"));
+    const auto report = ov::genai::dev::export_model_with_extensions("mock_model", "/m", "/o", {}, /*dry_run=*/true);
+    ASSERT_TRUE(report.has_value());
+    const auto ov_extensions = report->at("ov_extensions").as<std::vector<std::string>>();
+    const auto dual_entries = std::count_if(ov_extensions.begin(), ov_extensions.end(), [](const std::string& path) {
+        return std::filesystem::path(path).stem().string() == "mock_dual";
+    });
+    EXPECT_EQ(dual_entries, 1);
 }
 
 // A library the user passes that is no GenAI extension is forwarded to the Core unchanged and recorded for the report:

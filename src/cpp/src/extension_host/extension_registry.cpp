@@ -234,7 +234,8 @@ std::filesystem::path loaded_library_path(const std::string& soname) {
 
 // Canonical path of the file `library` was loaded from: the glibc link map names it directly, which is the file the
 // handle was opened for. Elsewhere -- and on glibc for a handle opened by a name it kept verbatim -- the address of a
-// symbol this library itself defines maps to that file through dladdr instead.
+// symbol this library itself defines maps to that file through dladdr instead. Only a GenAI extension is resolved here,
+// so the library always defines `OV_GENAI_EXTENSION_ENTRY_NAME`.
 std::filesystem::path module_path(void* library) {
 #    if defined(__GLIBC__) && !defined(__ANDROID__)
     if (const link_map* map = own_link_map(library); map != nullptr && map->l_name != nullptr &&
@@ -242,18 +243,7 @@ std::filesystem::path module_path(void* library) {
         return std::filesystem::path(map->l_name);
     }
 #    endif
-    void* symbol = nullptr;
-    for (const char* name : {OV_GENAI_EXTENSION_ENTRY_NAME, kOvQueryEntryName, kOvEntryName, kOvLegacyEntryName}) {
-        symbol = find_own_symbol(library, name);
-        if (symbol != nullptr) {
-            break;
-        }
-    }
-    if (symbol == nullptr) {
-        // No entry point at all: the handle is not a code address inside the library (on glibc it is the link_map*), so
-        // dladdr() cannot resolve it and the path stays the one the caller gave.
-        symbol = library;
-    }
+    void* symbol = find_own_symbol(library, OV_GENAI_EXTENSION_ENTRY_NAME);
     Dl_info info{};
     if (dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
         return {};
@@ -613,18 +603,12 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
     // the system search and the same file by its full path must register the extension once.
     const std::filesystem::path path = [&] {
         const std::filesystem::path resolved = module_path(library);
-#    if defined(__APPLE__)
-        // A library loaded by a bare file name that exports no code symbol has no file to attribute to it; an
-        // empty answer keeps the bare name, which the loader itself resolves, instead of anchoring it to the current
-        // directory.
-        if (resolved.empty() && is_bare_name(requested)) {
-            return requested;
-        }
-#    endif
         return resolved.empty() ? canonical_path(requested) : canonical_path(resolved);
     }();
+    // Not redundant with the check above: that one compares the input as given, this one the file the loader opened. A
+    // bare name and the full path of the same file differ as strings; only this key recognises them as one library.
     if (m_paths.count(path)) {
-        return;  // the same file was registered under its canonical path already
+        return;
     }
     void* genai_entry = find_own_symbol(library, OV_GENAI_EXTENSION_ENTRY_NAME);
 
@@ -651,8 +635,15 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
         ov_paths.push_back(path);  // a GenAI extension may be an OpenVINO extension as well: register both channels
     }
 
+    // Both channels record what reached the Core, so both are consulted: a library of the OpenVINO channel (no GenAI
+    // entry point, added to `m_ov_extension_paths` only) is registered once as well, also when the GenAI extension that
+    // depends on it came first.
+    const auto registered_with_core = [this](const std::filesystem::path& ov_path) {
+        return m_paths.count(ov_path) ||
+               std::find(m_ov_extension_paths.begin(), m_ov_extension_paths.end(), ov_path) != m_ov_extension_paths.end();
+    };
     for (const auto& ov_path : ov_paths) {
-        if (m_paths.count(ov_path)) {
+        if (registered_with_core(ov_path)) {
             continue;  // loaded explicitly before: one registration per file
         }
         // OpenVINO runs its own handshake and pins the library; a failure here leaves the GenAI channel unregistered,
