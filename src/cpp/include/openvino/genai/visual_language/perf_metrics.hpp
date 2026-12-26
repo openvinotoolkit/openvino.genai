@@ -56,6 +56,7 @@ struct OPENVINO_GENAI_EXPORTS VLMPerfMetrics : public PerfMetrics {
     void evaluate_statistics(std::optional<TimePoint> start_time = std::nullopt) override;
 
     VLMPerfMetrics operator+(const VLMPerfMetrics& metrics) const;
+    VLMPerfMetrics& operator+=(const VLMPerfMetrics& right);
 
     VLMRawPerfMetrics vlm_raw_metrics;
 };

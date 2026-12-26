@@ -1712,6 +1712,43 @@ def test_perf_metrics(
     assert perf_metrics.get_total_image_slice_count() == sum(vlm_raw_metrics.per_image_slice_counts)
 
 
+@pytest.mark.parametrize(
+    "ov_pipe_model",
+    [("optimum-intel-internal-testing/tiny-random-mistral3", backend) for backend in ATTENTION_BACKEND],
+    ids=lambda p: f"{p[0]}/{p[1]}",
+    indirect=["ov_pipe_model"],
+)
+def test_perf_metrics_accumulation(ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor):
+    ov_pipe = ov_pipe_model.pipeline
+    config = GenerationConfig(max_new_tokens=DEFAULT_MAX_NEW_TOKENS)
+    first = ov_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=config).perf_metrics
+    second = ov_pipe.generate(PROMPTS[0], images=[cat_tensor, cat_tensor], generation_config=config).perf_metrics
+
+    raw_metrics_names = (
+        "prepare_embeddings_durations",
+        "vision_encoding_durations",
+        "text_embedding_durations",
+        "per_image_slice_counts",
+    )
+    expected = {
+        name: getattr(first.vlm_raw_metrics, name) + getattr(second.vlm_raw_metrics, name) for name in raw_metrics_names
+    }
+    expected_slice_count = first.get_total_image_slice_count() + second.get_total_image_slice_count()
+
+    accumulated = first + second
+    accumulated_in_place = first
+    accumulated_in_place += second
+
+    for metrics in (accumulated, accumulated_in_place):
+        assert type(metrics) is type(second)
+        assert len(metrics.raw_metrics.generate_durations) == 2
+        for name in raw_metrics_names:
+            assert getattr(metrics.vlm_raw_metrics, name) == expected[name]
+        prepare_embeddings_durations = np.array(expected["prepare_embeddings_durations"]) / 1000
+        assert np.allclose(metrics.get_prepare_embeddings_duration().mean, np.mean(prepare_embeddings_durations))
+        assert metrics.get_total_image_slice_count() == expected_slice_count
+
+
 @pytest.mark.transformers_dependent(
     reason="minicpmv, minicpmo is not supported by transformers>=v5; gemma3, llava-next, llava - CVS-186059"
 )
