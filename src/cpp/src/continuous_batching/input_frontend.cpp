@@ -211,10 +211,9 @@ PreparedPrompt EmbeddingsInputFrontend::prepare_prompt(const std::string& prompt
 
     vlm_utils::update_image_slice_counts(metrics, encoded_images);
 
-    std::vector<EncodedAudio> encoded_audios;
+    const auto audio_encoding_start = std::chrono::steady_clock::now();
+    const auto encoded_audios = m_inputs_embedder->encode_audios(audios);
     if (!audios.empty()) {
-        const auto audio_encoding_start = std::chrono::steady_clock::now();
-        encoded_audios = m_inputs_embedder->encode_audios(audios);
         PerfMetrics::emplace_duration(metrics.vlm_raw_metrics.audio_encoding_durations, audio_encoding_start);
     }
 

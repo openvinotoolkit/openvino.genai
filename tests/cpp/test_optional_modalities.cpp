@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "continuous_batching/input_frontend.hpp"
 #include "model_resolver.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/llm_pipeline.hpp"
@@ -248,6 +249,21 @@ TEST(OptionalModalitiesTest, Qwen3AsrSkipsAudioEncoderWhenAudioModalityNotReques
         EXPECT_TRUE(emb_missing.encode_audios({}).empty());
         expect_throw_contains([&]() { (void)emb_missing.encode_audios({dummy_audio}); }, expected_err);
     }
+
+    // Repeated text-only prepare_prompt() calls must still invoke encode_audios({}) to reset Qwen3-ASR's cache state.
+    auto text_only_embedder = std::make_shared<InputsEmbedder>(
+        map_without_audio, tokenizer, dir.path(), "CPU", ov::AnyMap{}, ModalityFlags{});
+    EmbeddingsInputFrontend frontend(tokenizer, text_only_embedder);
+    GenerationConfig text_cfg;
+    text_cfg.apply_chat_template = false;
+    VLMPerfMetrics perf_metrics;
+    const auto first = frontend.prepare_prompt("a b", {}, {}, {}, {}, text_cfg, perf_metrics);
+    const size_t first_cache_size = text_only_embedder->get_cache_state().get_state().size();
+    ASSERT_GT(first_cache_size, 0u);
+    const auto second = frontend.prepare_prompt("a b", {}, {}, {}, {}, text_cfg, perf_metrics);
+    EXPECT_EQ(text_only_embedder->get_cache_state().get_state().size(), first_cache_size);
+    EXPECT_EQ(first.inputs.get_shape(), second.inputs.get_shape());
+    EXPECT_TRUE(perf_metrics.vlm_raw_metrics.audio_encoding_durations.empty());
 
     // Requesting AUDIO still fails eagerly at construction when audio_encoder is missing or invalid.
     EXPECT_THROW(InputsEmbedder(map_without_audio, tokenizer, dir.path(), "CPU", ov::AnyMap{}, ModalityFlag::AUDIO),

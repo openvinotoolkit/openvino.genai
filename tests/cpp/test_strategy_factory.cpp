@@ -11,6 +11,7 @@
 
 #include "continuous_batching/strategy_factory.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
+#include "openvino/genai/llm_pipeline.hpp"
 #include "openvino/genai/speculative_decoding/perf_metrics.hpp"
 #include "pipeline_test_utils.hpp"
 
@@ -465,4 +466,35 @@ TEST(StrategyFactoryTest, ContinuousBatchingRejectsSdpaBackendAndStripsNestedSam
     const auto out = vlm_cb.generate({make_prompt_ids({8, 9, 8})}, {gen_cfg});
     ASSERT_EQ(out.size(), 1u);
     EXPECT_EQ(out[0].m_generation_ids[0].size(), 3u);
+
+    // Stateful speculative wrappers do not consume les_predictor and must reject it on target or draft.
+    auto [draft_xml, draft_weights] = serialize_model(make_stateful_sdpa_language_model(false));
+    expect_throw_contains(
+        [&]() {
+            (void)ov::genai::LLMPipeline(
+                xml_str,
+                weights,
+                tokenizer,
+                "CPU",
+                {ov::genai::les_predictor(ov::genai::LESPredictor{}),
+                 ov::genai::draft_model(draft_xml, draft_weights, tokenizer, "NPU", ov::AnyMap{})},
+                gen_cfg);
+        },
+        "les_predictor is not supported with stateful speculative decoding pipelines");
+    expect_throw_contains(
+        [&]() {
+            (void)ov::genai::LLMPipeline(
+                xml_str,
+                weights,
+                tokenizer,
+                "CPU",
+                {ov::genai::draft_model(
+                    draft_xml,
+                    draft_weights,
+                    tokenizer,
+                    "NPU",
+                    ov::AnyMap{ov::genai::les_predictor(ov::genai::LESPredictor{})})},
+                gen_cfg);
+        },
+        "les_predictor is not supported with stateful speculative decoding pipelines");
 }

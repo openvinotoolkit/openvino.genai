@@ -163,6 +163,9 @@ static std::unique_ptr<LLMPipelineImplBase> create(const ResolvedModel& resolved
 
     if (resolved.genai_properties.draft.has_value() && resolved.genai_properties.draft->model) {
         ModelDesc draft_model_descr = *resolved.genai_properties.draft;
+        OPENVINO_ASSERT(!main_model_descr.cb_properties.les_predictor.has_value() &&
+                            !draft_model_descr.cb_properties.les_predictor.has_value(),
+                        "les_predictor is not supported with stateful speculative decoding pipelines.");
         if (is_gemma4_mtp_model_pair(main_model_descr.model, draft_model_descr.model)) {
             return std::make_unique<StatefulGemma4MTPLLMPipeline>(main_model_descr, draft_model_descr);
         }

@@ -679,11 +679,11 @@ public:
                     tokens.copy_to(packed_tokens);
                     std::copy_n(packed_tokens.data<const int64_t>(), packed_tokens.get_size(), m_prompt_ids.begin());
                 }
-                // Phi uses negative image placeholders to align the cache with embedding positions.
-                // They have no vocabulary entry and cannot be sampled, proposed, or scored for echo.
+                // Some VLM embedders (e.g. Phi, VideoChat-Flash) use negative image placeholders to align the cache
+                // with embedding positions. Echo handles them with synthetic log probabilities in
+                // _fill_prompt_log_probs(), while sampling and prompt lookup use filtered m_text_prompt_ids.
                 const auto placeholder = [](int64_t id) { return id < 0; };
                 if (std::any_of(m_prompt_ids.begin(), m_prompt_ids.end(), placeholder)) {
-                    OPENVINO_ASSERT(!sampling_params.echo, "Echo is not supported for synthetic image placeholders");
                     m_text_prompt_ids = m_prompt_ids;
                     std::erase_if(*m_text_prompt_ids, placeholder);
                 }

@@ -270,10 +270,23 @@ TEST(InputFrontendTest, ImagePlaceholdersStayAlignedButAreNotVocabularyTokens) {
     ASSERT_EQ(results.size(), 1u);
     EXPECT_EQ(results.front().m_status, GenerationStatus::FINISHED);
 
-    cfg.echo = true;
-    expect_throw_contains(
-        [&]() { SequenceGroup(1, embeddings, cfg, std::nullopt, std::nullopt, std::nullopt, ids); },
-        "synthetic image placeholders");
+    GenerationConfig echo_cfg;
+    echo_cfg.max_new_tokens = 3;
+    echo_cfg.ignore_eos = true;
+    echo_cfg.echo = true;
+    const SequenceGroup echo_group(1, embeddings, echo_cfg, std::nullopt, std::nullopt, std::nullopt, ids);
+    EXPECT_EQ(echo_group.get_prompt_ids(), (TokenIds{8, -1, -1, -2, 9}));
+    EXPECT_EQ(echo_group.get_text_prompt_ids(), (TokenIds{8, 9}));
+    auto echo_resolved = ModelResolver::resolve_models_map(models, make_test_tokenizer(), dir.path(), "CPU", {});
+    auto echo_pipeline = ContinuousBatchingStrategyFactory::create_from_resolved(
+        echo_resolved, make_tiny_scheduler_config(), InputsEmbedder::ModalityFlags{});
+    const auto echo_results = echo_pipeline->generate_prepared({prompt}, {echo_cfg}, std::monostate{});
+    ASSERT_EQ(echo_results.size(), 1u);
+    EXPECT_EQ(echo_results.front().m_status, GenerationStatus::FINISHED);
+    ASSERT_GE(echo_results.front().m_generation_ids.front().size(), 5u);
+    EXPECT_EQ((TokenIds(echo_results.front().m_generation_ids.front().begin(),
+                        echo_results.front().m_generation_ids.front().begin() + 5)),
+              (TokenIds{8, -1, -1, -2, 9}));
 }
 
 TEST(InputFrontendTest, EmbeddingSequencesDefaultToZeroRopeDeltaAndPreserveExplicitOffsets) {
