@@ -145,6 +145,11 @@ public:
                                      const std::string& device,
                                      const ov::AnyMap properties = {});
 
+    /// @brief Constructs an encoder that has the processor configuration but no model, for a pipeline that takes
+    /// text only. Encoding an image or a video throws.
+    /// @param source Provides the directory containing preprocessor_config.json.
+    static VisionEncoder::Ptr create_without_model(const VLMModelSource& source);
+
     /// @brief Compute embeddings of an image given
     /// ProcessorConfig members.
     /// @param image An image to infer embeddings for. Image shape must be
@@ -167,6 +172,11 @@ public:
     /// @brief Gets video processor config
     /// @return Video processor config
     VideoProcessorConfig get_video_processor_config() const;
+
+    /// @brief Loads image and video processor configurations from a model config directory without compiling any model.
+    static std::pair<ProcessorConfig, VideoProcessorConfig> load_processor_configs(
+        const std::filesystem::path& config_dir_path,
+        bool log_video_fallback = true);
 
 protected:
     /// @brief  Infer requests queue for image encoding model.

@@ -55,12 +55,17 @@ InputsEmbedderGemma3::InputsEmbedderGemma3(const VLMConfig& vlm_config,
                                            const VLMModelSource& source,
                                            const Tokenizer& tokenizer,
                                            const std::string& device,
-                                           const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+                                           const ov::AnyMap device_config,
+                                           InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
     patch_chat_template();
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderGemma3::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedImage> embeds;
 
     ov::AnyMap vision_config = {{"patch_size", m_vlm_config.vision_config_patch_size}};
@@ -68,7 +73,7 @@ std::vector<ov::genai::EncodedImage> InputsEmbedderGemma3::encode_images(const s
     std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
     embeds.reserve(single_images.size());
     for (const ov::Tensor& image : single_images) {
-        embeds.emplace_back(m_vision_encoder->encode(image, vision_config));
+        embeds.emplace_back(encoder->encode(image, vision_config));
     }
     
     return embeds;
@@ -102,6 +107,9 @@ NormalizedPrompt InputsEmbedderGemma3::normalize_prompt(const std::string& promp
 }
 
 void InputsEmbedderGemma3::patch_chat_template() {
+    // VLM-only prompt normalization workaround (#3867): InputsEmbedderGemma3 expands
+    // `\n\n<start_of_image>...<end_of_image>\n\n` before `apply_chat_template`, so `| trim`
+    // must be stripped on VLM only (kept intact on text-only Gemma 3 LLMs for accuracy).
     set_chat_template_patcher(m_tokenizer, [](const std::string& chat_template) {
         std::string patched_chat_template = chat_template;
         const std::string trim_filter = "| trim";
@@ -182,6 +190,13 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderGemma3::get_generati
     // position_ids in Gemma3 are 1-indexed
     // https://github.com/huggingface/optimum-intel/blob/v1.24.0/optimum/intel/openvino/modeling_visual_language.py#L874-L876
     return IInputsEmbedder::get_position_ids(inputs_embeds_size, history_size + 1);
+}
+
+void InputsEmbedderGemma3::prepare_inputs_for_token_ids(const ov::Tensor&, const ov::Tensor& inputs_embeds) {
+    const size_t seq_len = inputs_embeds.get_shape()[1];
+    ov::Tensor token_type_ids_all_0(ov::element::i64, {1, seq_len});
+    std::fill_n(token_type_ids_all_0.data<int64_t>(), token_type_ids_all_0.get_size(), 0);
+    m_lm_extra_inputs["token_type_ids"] = std::move(token_type_ids_all_0);
 }
 
 } // namespace ov::genai

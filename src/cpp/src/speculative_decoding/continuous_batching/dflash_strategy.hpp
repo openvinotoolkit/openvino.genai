@@ -20,6 +20,10 @@ public:
                        const ov::genai::ModelDesc& draft_model_desc,
                        const ov::genai::utils::dflash::DFlashRTInfo& rt_info);
 
+    GenerationHandle add_prepared_request(uint64_t request_id,
+                                          const PreparedPrompt& prompt,
+                                          const ov::genai::GenerationConfig& sampling_params) override;
+
     GenerationHandle add_request(uint64_t request_id,
                                  const ov::Tensor& input_ids,
                                  const ov::genai::GenerationConfig& sampling_params,
@@ -31,12 +35,9 @@ public:
                                  const ov::genai::GenerationConfig& sampling_params) override;
 
     std::vector<EncodedGenerationResult>
-    generate(const std::vector<ov::Tensor>& input_ids,
-             const std::vector<GenerationConfig>& sampling_params,
-             const StreamerVariant& streamer,
-             const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids = std::nullopt,
-             const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
-             const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
+    generate_prepared(const std::vector<PreparedPrompt>& prompts,
+                      const std::vector<GenerationConfig>& sampling_params,
+                      const StreamerVariant& streamer) override;
 
 protected:
     DFlashDecodingImpl() = default;

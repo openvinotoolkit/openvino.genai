@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include "continuous_batching/strategy_factory.hpp"
 #include "dflash_model_transforms.hpp"
 
 #include <algorithm>
@@ -30,6 +31,7 @@
 #include "eagle3_model_transforms.hpp"
 #include "logger.hpp"
 #include "model_desc.hpp"
+#include "speculative_decoding/draft_model_transforms.hpp"
 #include "utils.hpp"
 
 namespace ov {
@@ -353,38 +355,13 @@ void expose_target_hidden_states(std::shared_ptr<ov::Model>& model,
                                  const std::vector<int32_t>& target_layer_ids) {
     OPENVINO_ASSERT(model, "DFlash target model cannot be null.");
     OPENVINO_ASSERT(!target_layer_ids.empty(), "DFlash target_layer_ids cannot be empty.");
-    std::vector<ov::Output<ov::Node>> outputs;
-
-    if (retained_locators) {
-        OPENVINO_ASSERT(!retained_locators->empty(), "DFlash hidden-state locators cannot be empty.");
-        OPENVINO_ASSERT(retained_locators->size() == target_layer_ids.size(),
-                        "DFlash hidden-state locator count does not match target_layer_ids.");
-        const auto live_nodes = model->get_ordered_ops();
-        outputs.reserve(retained_locators->size());
-        for (const auto& retained : *retained_locators) {
-            const auto current_output = resolve_live_hidden_state_output(
-                live_nodes,
-                retained.producer,
-                retained.output.get_index(),
-                retained.hidden_size);
-            OPENVINO_ASSERT(current_output.get_node_shared_ptr() == retained.output.get_node_shared_ptr(),
-                            "DFlash hidden-state producer ",
-                            retained.producer,
-                            " no longer resolves to the retained output identity.");
-            outputs.push_back(retained.output);
-        }
-    } else {
-        OPENVINO_ASSERT(!model->has_rt_info(DFLASH_HIDDEN_STATES_RT_INFO_KEY),
-                        "DFlash hidden-state fallback cannot be used when target metadata is present.");
-        outputs = eagle3::find_decoder_layer_hidden_state_outputs(model, target_layer_ids);
-        OPENVINO_ASSERT(outputs.size() == target_layer_ids.size(),
-                        "DFlash target model has no hidden-state RT info and Eagle3 fallback found ",
-                        outputs.size(),
-                        " outputs for ",
-                        target_layer_ids.size(),
-                        " requested target layers.");
-    }
-    add_dflash_hidden_state_result(model, outputs);
+    utils::draft::TargetHiddenLayerSpec spec;
+    spec.mode = utils::draft::TargetHiddenLayerMode::DECODER_LAYERS;
+    spec.layer_ids = target_layer_ids;
+    spec.retained_locators = retained_locators;
+    spec.concat_friendly_name = "dflash_hidden_states_concat";
+    spec.require_all_layers = true;
+    utils::draft::expose_target_hidden_layers(model, spec);
 }
 
 namespace {
@@ -629,14 +606,7 @@ DFlashRTInfo extract_dflash_info_from_config(ov::AnyMap& config) {
 }
 
 void reject_dflash_draft_on_npu(bool is_npu_requested, const ov::AnyMap& properties) {
-    if (!is_npu_requested) {
-        return;
-    }
-    const auto draft_properties = get_draft_model_from_config(properties).properties;
-    const auto dflash_mode = draft_properties.find("dflash_mode");
-    OPENVINO_ASSERT(dflash_mode == draft_properties.end() || !dflash_mode->second.as<bool>(),
-                    "DFlash speculative decoding requires the Continuous Batching/Paged Attention backend on CPU or GPU; "
-                    "NPU is not supported.");
+    ContinuousBatchingStrategyFactory::reject_unsupported_npu_draft(is_npu_requested, properties);
 }
 
 void apply_dflash_gpu_compile_properties(const DFlashRTInfo& info,
@@ -801,49 +771,14 @@ void attach_target_lm_head_to_draft(const std::shared_ptr<ov::Model>& main_model
                                     const std::shared_ptr<ov::Model>& draft_model,
                                     bool keep_hidden_state) {
     OPENVINO_ASSERT(main_model && draft_model, "DFlash lm_head graft requires both target and draft models.");
-
-    auto target_head = std::get<0>(ov::genai::utils::find_llm_matmul(main_model));
-    auto target_matmul = ov::as_type_ptr<ov::op::v0::MatMul>(target_head);
-    OPENVINO_ASSERT(target_matmul,
-                    "DFlash: could not locate the target lm_head MatMul to graft onto the draft.");
-
-    // Clone ONLY the weight side (input(1)); input(0) is the target activation and is not reused.
-    // Cloning recursively carries any INT4 decompression subgraph intact.
-    auto weight_source = target_matmul->input_value(1);
-    std::unordered_map<ov::Node*, std::shared_ptr<ov::Node>> cloned_nodes;
-    auto cloned_weight = eagle3::clone_node_recursive(weight_source.get_node_shared_ptr(), cloned_nodes);
-    OPENVINO_ASSERT(cloned_weight, "DFlash: failed to clone the target lm_head weight subgraph.");
-    auto cloned_weight_out = cloned_weight->output(weight_source.get_index());
-
-    std::shared_ptr<ov::op::v0::Result> hidden_result;
-    for (const auto& result : draft_model->get_results()) {
-        if (result->output(0).get_names().count(LAST_HIDDEN_STATE_OUTPUT_NAME) != 0 ||
-            result->get_friendly_name() == LAST_HIDDEN_STATE_OUTPUT_NAME) {
-            hidden_result = result;
-            break;
-        }
-    }
-    OPENVINO_ASSERT(hidden_result,
+    OPENVINO_ASSERT(std::any_of(draft_model->get_results().begin(),
+                                draft_model->get_results().end(),
+                                [](const std::shared_ptr<ov::op::v0::Result>& result) {
+                                    return result->output(0).get_names().count(LAST_HIDDEN_STATE_OUTPUT_NAME) != 0 ||
+                                           result->get_friendly_name() == LAST_HIDDEN_STATE_OUTPUT_NAME;
+                                }),
                     "DFlash draft model must expose a 'last_hidden_state' output to graft the target lm_head.");
-
-    // Feed the draft post-norm hidden into a bare MatMul with the target head weight + transpose flags.
-    auto draft_hidden = hidden_result->input_value(0);
-    auto logits_matmul = std::make_shared<ov::op::v0::MatMul>(draft_hidden,
-                                                              cloned_weight_out,
-                                                              target_matmul->get_transpose_a(),
-                                                              target_matmul->get_transpose_b());
-    logits_matmul->set_friendly_name("dflash_grafted_lm_head");
-
-    auto logits_result = std::make_shared<ov::op::v0::Result>(logits_matmul);
-    logits_result->output(0).set_names({"logits"});
-    logits_result->set_friendly_name("logits");
-    logits_result->get_rt_info()["manually_added_output"] = true;
-
-    draft_model->add_results({logits_result});
-    if (!keep_hidden_state) {
-        draft_model->remove_result(hidden_result);
-    }
-    draft_model->validate_nodes_and_infer_types();
+    utils::draft::attach_draft_lm_head(draft_model, main_model, keep_hidden_state, "dflash_grafted_lm_head");
 }
 
 void gather_last_hidden_state_with_logits(const std::shared_ptr<ov::Model>& draft_model) {
@@ -869,59 +804,17 @@ void attach_target_embedding_to_draft(const std::shared_ptr<ov::Model>& main_mod
                                       const std::shared_ptr<ov::Model>& draft_model,
                                       float input_embedding_scale) {
     OPENVINO_ASSERT(main_model && draft_model, "DFlash embedding attach requires both target and draft models.");
-
-    auto gather = eagle3::find_embedding_gather(main_model);
-    OPENVINO_ASSERT(gather,
-                    "DFlash: could not find the target token-embedding Gather to attach onto the draft.");
-
-    // Clone the embedding weight (input(0)). The recursive clone is precision-agnostic: it copies a
-    // plain f16/f32 Constant or an int8/int4 dequant chain intact, so the draft owns its embedding.
-    auto weight_source = gather->input_value(0);
-    std::unordered_map<ov::Node*, std::shared_ptr<ov::Node>> cloned_nodes;
-    auto cloned_weight = eagle3::clone_node_recursive(weight_source.get_node_shared_ptr(), cloned_nodes);
-    OPENVINO_ASSERT(cloned_weight, "DFlash: failed to clone the target embedding weight subgraph.");
-    auto cloned_weight_out = cloned_weight->output(weight_source.get_index());
-
-    auto inputs_embeds_param = find_inputs_embeds_parameter(draft_model);
-    OPENVINO_ASSERT(inputs_embeds_param,
+    OPENVINO_ASSERT(find_inputs_embeds_parameter(draft_model) != nullptr,
                     "DFlash draft model must expose an 'inputs_embeds' input to attach the target embedding.");
-
-    // Snapshot the live consumers of inputs_embeds before rewiring them onto the new Gather.
-    auto original_consumers = get_live_consumers(draft_model, inputs_embeds_param->output(0));
-    OPENVINO_ASSERT(!original_consumers.empty(), "DFlash draft inputs_embeds input has no live consumers.");
-
-    auto input_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
-    input_ids->set_friendly_name("input_ids");
-    input_ids->output(0).set_names({"input_ids"});
-
-    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0});
-    auto embed_gather = std::make_shared<ov::op::v8::Gather>(cloned_weight_out, input_ids, axis);
-    embed_gather->set_friendly_name("dflash_draft_embedding");
-    auto embedding_output = scale_draft_embeddings(embed_gather, input_embedding_scale);
-
-    for (auto consumer : original_consumers) {
-        consumer.replace_source_output(embedding_output);
-    }
-    draft_model->add_parameters({input_ids});
-    draft_model->remove_parameter(inputs_embeds_param);
-    draft_model->validate_nodes_and_infer_types();
+    utils::draft::attach_draft_token_embeddings(
+        draft_model,
+        utils::draft::DraftEmbeddingSource::from_target_model(main_model),
+        input_embedding_scale);
 }
 
 void scale_draft_inputs_embeds(const std::shared_ptr<ov::Model>& draft_model,
                                float input_embedding_scale) {
-    OPENVINO_ASSERT(draft_model, "DFlash draft model cannot be null.");
-    if (input_embedding_scale == 1.0f) {
-        return;
-    }
-    auto inputs_embeds = find_inputs_embeds_parameter(draft_model);
-    OPENVINO_ASSERT(inputs_embeds, "DFlash VLM draft model must expose an 'inputs_embeds' input.");
-    auto original_consumers = get_live_consumers(draft_model, inputs_embeds->output(0));
-    OPENVINO_ASSERT(!original_consumers.empty(), "DFlash VLM draft inputs_embeds input has no live consumers.");
-    const auto scaled_embeddings = scale_draft_embeddings(inputs_embeds->output(0), input_embedding_scale);
-    for (auto consumer : original_consumers) {
-        consumer.replace_source_output(scaled_embeddings);
-    }
-    draft_model->validate_nodes_and_infer_types();
+    utils::draft::scale_draft_inputs_embeds(draft_model, input_embedding_scale);
 }
 
 }  // namespace dflash

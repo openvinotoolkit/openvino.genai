@@ -6,27 +6,11 @@
 #include "continuous_batching/pipeline_base.hpp"
 #include "eagle3_strategy.hpp"
 #include "openvino/pass/pa_kv_reorder_fusion.hpp"
+#include "speculative_decoding/draft_model_transforms.hpp"
 #include "speculative_decoding/eagle3_model_transforms.hpp"
 
 namespace ov::genai {
 namespace {
-
-constexpr char kDraftEmbeddingsExtraInputName[] = "__ov_genai_internal_draft_embeddings";
-
-ov::Tensor extract_draft_embeddings(std::optional<std::unordered_map<std::string, ov::Tensor>>& lm_extra_inputs) {
-    if (!lm_extra_inputs.has_value()) {
-        return {};
-    }
-
-    auto it = lm_extra_inputs->find(kDraftEmbeddingsExtraInputName);
-    if (it == lm_extra_inputs->end()) {
-        return {};
-    }
-
-    ov::Tensor draft_embeddings = it->second;
-    lm_extra_inputs->erase(it);
-    return draft_embeddings;
-}
 
 // The main model's KV cache update after every step handles one sequence per request, so this holds also for a
 // request that runs the main model only.
@@ -51,10 +35,15 @@ KVUpdateWrapper::KVUpdateWrapper(const ov::genai::ModelDesc& kv_model_desc) {
 ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::genai::ModelDesc& main_model_desc,
                                                                  const ov::genai::ModelDesc& draft_model_desc,
                                                                  const std::vector<int32_t>& hidden_layers) {
-    // Enable query-to-query bias for Eagle3 main model only
-    ov::genai::ModelDesc main_model_desc_with_qq_bias = main_model_desc;
-    main_model_desc_with_qq_bias.properties["query_to_query_bias"] = true;
-    auto scheduler_configs = init_speculative_models(main_model_desc_with_qq_bias, draft_model_desc);
+    auto main_model = main_model_desc.model;
+    auto draft_model = draft_model_desc.model;
+    OPENVINO_ASSERT(main_model && draft_model);
+
+    // main and draft model use same tokenizer, but could differ in configurations
+    // for example, llama3 draft model has different eos_token_id in config.json
+    const Tokenizer& main_model_tokenizer = main_model_desc.tokenizer;
+    const Tokenizer& draft_model_tokenizer = draft_model_desc.tokenizer;
+    m_tokenizer = main_model_tokenizer;
 
     if (main_model_desc.inputs_embedder) {
         m_inputs_embedder = main_model_desc.inputs_embedder;
@@ -62,9 +51,14 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
         m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
     }
 
-    auto main_model = main_model_desc.model;
-    auto draft_model = draft_model_desc.model;
-    OPENVINO_ASSERT(main_model && draft_model);
+    // Attach or reconcile draft token embeddings BEFORE SDPAToPagedAttention flattens sequence inputs.
+    utils::draft::attach_draft_token_embeddings(draft_model,
+                                                ensure_frontend()->get_draft_embedding_source(main_model));
+
+    // Enable query-to-query bias for Eagle3 main model only
+    ov::genai::ModelDesc main_model_desc_with_qq_bias = main_model_desc;
+    main_model_desc_with_qq_bias.properties["query_to_query_bias"] = true;
+    auto scheduler_configs = init_speculative_models(main_model_desc_with_qq_bias, draft_model_desc);
 
     auto main_device = main_model_desc.device;
     std::string draft_device = draft_model_desc.device.empty() ? main_model_desc.device : draft_model_desc.device;
@@ -72,23 +66,18 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
     ov::AnyMap draft_properties =
         draft_model_desc.properties.empty() ? main_model_desc.properties : draft_model_desc.properties;
 
-    // main and draft model use same tokenizer, but could differ in configurations
-    // for example, llama3 draft model has different eos_token_id in config.json
-    const Tokenizer& main_model_tokenizer = main_model_desc.tokenizer;
-    const Tokenizer& draft_model_tokenizer = draft_model_desc.tokenizer;
-    m_tokenizer = main_model_tokenizer;
-    // for eagle model, we need to obtain hidden layer state as extra output
-    // apply transformations needed to run eagle model
-    utils::eagle3::share_vocabulary(main_model, draft_model);
+    // Apply composable draft graph primitives for EAGLE3
     utils::eagle3::transform_hidden_state(main_model, hidden_layers);
     // move the FC layer from draft model to main model
     utils::eagle3::move_fc_from_draft_to_main(draft_model, main_model);
     utils::eagle3::transform_hidden_state(draft_model, {-1});
 
     // to create kv cache update pipeline for main model post-validation
-    auto kv_model = utils::eagle3::create_eagle3_kv_update_model(main_model);
+    auto kv_model = utils::draft::build_tree_kv_compactor(main_model);
     // to create `main_pipeline` with enabled validation_mode and `draft_pipeline` with disabled validation mode
 
+    const auto draft_cb_properties =
+        draft_model_desc.cb_properties.with_inherited_from(main_model_desc.cb_properties, draft_model_desc.properties.empty());
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         m_main_pipeline = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(main_model,
                                                                                     m_inputs_embedder,
@@ -97,7 +86,8 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
                                                                                     scheduler_configs.first,
                                                                                     main_device,
                                                                                     main_model_desc.properties,
-                                                                                    true);
+                                                                                    true,
+                                                                                    main_model_desc.cb_properties);
         m_draft_pipeline = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(draft_model,
                                                                                      m_inputs_embedder,
                                                                                      draft_model_tokenizer,
@@ -105,7 +95,8 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
                                                                                      scheduler_configs.second,
                                                                                      draft_device,
                                                                                      draft_properties,
-                                                                                     false);
+                                                                                     false,
+                                                                                     draft_cb_properties);
     } else {
         m_main_pipeline = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(main_model,
                                                                                     main_model_tokenizer,
@@ -113,14 +104,16 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
                                                                                     scheduler_configs.first,
                                                                                     main_device,
                                                                                     main_model_desc.properties,
-                                                                                    true);
+                                                                                    true,
+                                                                                    main_model_desc.cb_properties);
         m_draft_pipeline = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(draft_model,
                                                                                      draft_model_tokenizer,
                                                                                      draft_model_desc.generation_config,
                                                                                      scheduler_configs.second,
                                                                                      draft_device,
                                                                                      draft_properties,
-                                                                                     false);
+                                                                                     false,
+                                                                                     draft_cb_properties);
     }
     ov::genai::ModelDesc kv_model_desc;
     kv_model_desc.model = kv_model;
@@ -294,92 +287,60 @@ void ContinuousBatchingPipeline::Eagle3DecodingImpl::update_eagle_pipeline_param
     m_draft_eagle_pipeline->set_d2t_for_draft_decoding(d2t_tensor);
 }
 
-std::unordered_map<std::string, ov::Tensor>
-ContinuousBatchingPipeline::Eagle3DecodingImpl::prepare_lm_extra_inputs(
-    std::unordered_map<std::string, ov::Tensor> lm_extra_inputs) const {
-    auto prepared_inputs = IContinuousBatchingPipeline::prepare_lm_extra_inputs(std::move(lm_extra_inputs));
-    if (m_inputs_embedder) {
-        // Preserve each request's text embeddings before the embedder reuses its cache.
-        const ov::Tensor cached_text_embeds = m_inputs_embedder->get_cached_text_embeds();
-        if (cached_text_embeds) {
-            ov::Tensor cached_text_embeds_copy(cached_text_embeds.get_element_type(), cached_text_embeds.get_shape());
-            cached_text_embeds.copy_to(cached_text_embeds_copy);
-            prepared_inputs[kDraftEmbeddingsExtraInputName] = std::move(cached_text_embeds_copy);
-        }
-    }
-    return prepared_inputs;
-}
-
-void ContinuousBatchingPipeline::Eagle3DecodingImpl::prepare_inputs_embedder(
+bool ContinuousBatchingPipeline::Eagle3DecodingImpl::needs_text_only_prompt_embeddings(
     const GenerationConfig& sampling_params) const {
-    if (m_inputs_embedder) {
-        const bool drafting_disabled = sampling_params.num_assistant_tokens.has_value() &&
-                                       sampling_params.num_assistant_tokens.value() == 0;
-        m_inputs_embedder->set_cached_text_embeds_enabled(!drafting_disabled);
+    if (!m_inputs_embedder) {
+        return false;
     }
+    const bool drafting_disabled = sampling_params.num_assistant_tokens.has_value() &&
+                                   sampling_params.num_assistant_tokens.value() == 0;
+    return !drafting_disabled;
 }
 
-GenerationHandle
-ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
-                                                                 const ov::Tensor& input_ids,
-                                                                 const ov::genai::GenerationConfig& sampling_params,
-                                                                 std::optional<ov::Tensor> prompt_ids,
-                                                                 std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
+GenerationHandle ContinuousBatchingPipeline::Eagle3DecodingImpl::add_prepared_request(
+    uint64_t request_id,
+    const PreparedPrompt& prompt,
+    const ov::genai::GenerationConfig& sampling_params) {
     validate_single_sequence(sampling_params);
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     if (sampling_params.num_assistant_tokens.has_value() && sampling_params.num_assistant_tokens.value() == 0) {
         // No speculative draft for this request: run only the main model.
-        extract_draft_embeddings(lm_extra_inputs);
-        return m_main_pipeline->add_request(request_id,
-                                            input_ids,
-                                            sampling_params,
-                                            prompt_ids,
-                                            lm_extra_inputs);
+        return m_main_pipeline->add_prepared_request(request_id, prompt, sampling_params);
     }
 
     const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
 
-    // Extract draft-only embeddings that were staged in lm_extra_inputs and remove
-    // them so the main pipeline receives only its regular auxiliary inputs.
-    ov::Tensor draft_embeddings = extract_draft_embeddings(lm_extra_inputs);
-    // remove first token from input_ids to create the draft model input
-    // refer to: https://github.com/SafeAILab/EAGLE/blob/main/eagle/model/cnets.py#L617
-    ov::Tensor draft_input = create_draft_input(draft_embeddings ? draft_embeddings : input_ids);
-    std::optional<ov::Tensor> draft_prompt_ids = prompt_ids;
-    ov::Tensor main_position_ids;
-    std::optional<int64_t> main_rope_delta;
+    // Remove first token from text-only embeddings (on VLM) or input_ids to create the draft model input.
+    // Refer to: https://github.com/SafeAILab/EAGLE/blob/main/eagle/model/cnets.py#L617
+    PreparedPrompt draft_prompt;
+    draft_prompt.inputs = create_draft_input(prompt.text_only_embeds ? prompt.text_only_embeds : prompt.inputs);
+    if (prompt.prompt_ids.has_value()) {
+        draft_prompt.prompt_ids = trim_first_token_sequence_tensor(*prompt.prompt_ids, "prompt_ids");
+    }
 
-    if (draft_prompt_ids.has_value()) {
-        draft_prompt_ids = trim_first_token_sequence_tensor(*draft_prompt_ids, "prompt_ids");
-    }
-    // Temporarily set draft position_ids/rope_delta (first token trimmed) for the draft pipeline.
+    PreparedPrompt main_prompt = prompt;
     if (m_model_input_type == ModelInputType::EMBEDDINGS && m_inputs_embedder) {
-        std::tie(main_position_ids, main_rope_delta) = m_inputs_embedder->get_position_ids(input_ids.get_shape()[1], 0);
-        ov::Tensor draft_position_ids = trim_first_token_sequence_tensor(main_position_ids, "position_ids");
-        m_inputs_embedder->set_position_ids(draft_position_ids);
-        m_inputs_embedder->set_rope_delta(compute_rope_delta(draft_position_ids));
-    }
-    const auto restore_main_position_ids = [&]() {
-        if (m_model_input_type == ModelInputType::EMBEDDINGS && m_inputs_embedder && main_position_ids.get_size() > 0) {
-            m_inputs_embedder->set_position_ids(main_position_ids);
-            m_inputs_embedder->set_rope_delta(main_rope_delta.value_or(compute_rope_delta(main_position_ids)));
+        if (!main_prompt.position_ids.has_value()) {
+            main_prompt.position_ids = m_inputs_embedder->get_position_ids(prompt.inputs.get_shape()[1], 0);
         }
-    };
+        ov::Tensor draft_position_ids =
+            trim_first_token_sequence_tensor(main_prompt.position_ids->first, "position_ids");
+        draft_prompt.position_ids =
+            PreparedPrompt::PositionIds{draft_position_ids, compute_rope_delta(draft_position_ids)};
+        if (!main_prompt.position_ids->second.has_value()) {
+            main_prompt.position_ids->second = compute_rope_delta(main_prompt.position_ids->first);
+        }
+    }
+
     try {
         // The speculative draft path only uses language-model inputs. Multimodal auxiliary inputs such as
-        // deepstack/visual tensors are consumed only by the main model, so lm_extra_inputs are not forwarded here.
-        m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, draft_input, draft_sampling_params, draft_prompt_ids)});
-        // Restore main position_ids/rope_delta before adding to the main pipeline.
-        restore_main_position_ids();
-        auto main_generation = m_main_pipeline->add_request(request_id,
-                                                            input_ids,
-                                                            sampling_params,
-                                                            prompt_ids,
-                                                            lm_extra_inputs);
+        // deepstack/visual tensors are consumed only by the main model, so lm_extra_inputs stay on main_prompt.
+        m_draft_generations.insert(
+            {request_id, m_draft_pipeline->add_prepared_request(request_id, draft_prompt, draft_sampling_params)});
+        auto main_generation = m_main_pipeline->add_prepared_request(request_id, main_prompt, sampling_params);
         align_request_pair_processed_prefix(request_id);
         return main_generation;
     } catch (...) {
-        restore_main_position_ids();
         discard_awaiting_request(request_id);
         throw;
     }
@@ -387,8 +348,23 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
 
 GenerationHandle
 ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
-                                                                 const std::string& prompt,
-                                                                 const ov::genai::GenerationConfig& sampling_params) {
+                                                            const ov::Tensor& input_ids,
+                                                            const ov::genai::GenerationConfig& sampling_params,
+                                                            std::optional<ov::Tensor> prompt_ids,
+                                                            std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
+    PreparedPrompt prepared;
+    prepared.inputs = input_ids;
+    prepared.prompt_ids = std::move(prompt_ids);
+    if (lm_extra_inputs.has_value()) {
+        prepared.lm_extra_inputs = std::move(*lm_extra_inputs);
+    }
+    return add_prepared_request(request_id, prepared, sampling_params);
+}
+
+GenerationHandle
+ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
+                                                            const std::string& prompt,
+                                                            const ov::genai::GenerationConfig& sampling_params) {
     validate_single_sequence(sampling_params);
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         return ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_request(request_id, prompt, {}, sampling_params);
@@ -416,32 +392,28 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
     }
 }
 
-std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::Eagle3DecodingImpl::generate(
-    const std::vector<ov::Tensor>& input_ids,
+std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::Eagle3DecodingImpl::generate_prepared(
+    const std::vector<PreparedPrompt>& prompts,
     const std::vector<GenerationConfig>& sampling_params,
-    const StreamerVariant& streamer,
-    const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
-    const std::optional<std::vector<ov::Tensor>>& prompt_ids,
-    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list
-) {
+    const StreamerVariant& streamer) {
     GenerateStrategy strategy;
     strategy.prepare_request = [this](size_t,
-                                      const ov::Tensor& in_ids,
+                                      const PreparedPrompt& in_prompt,
                                       GenerationConfig& main_cfg,
-                                      ov::Tensor& main_in) {
+                                      PreparedPrompt& main_prompt) {
         OPENVINO_ASSERT(main_cfg.assistant_confidence_threshold == 0.f,
                         "Eagle3 only supports num_assistant_tokens (assistant_confidence_threshold must be 0.f)");
         if (!main_cfg.num_assistant_tokens.has_value()) {
             main_cfg.num_assistant_tokens = m_main_pipeline->default_num_assistant_tokens;
         }
-        main_in = in_ids;
+        main_prompt = in_prompt;
     };
 
     strategy.check_streaming = [](const std::shared_ptr<ThreadedStreamerWrapper>& streamer_ptr,
-                                  const std::vector<ov::Tensor>& input_ids,
+                                  const std::vector<PreparedPrompt>& prompts,
                                   const std::vector<GenerationConfig>& sampling_params) {
         OPENVINO_ASSERT(!streamer_ptr->has_callback() ||
-                        (input_ids.size() == 1 &&
+                        (prompts.size() == 1 &&
                          (sampling_params[0].is_greedy_decoding() || sampling_params[0].is_multinomial() ||
                           sampling_params[0].is_tree_search())),
                         "Eagle3 streaming only supports batch size=1 with greedy, multinomial or tree search");
@@ -453,7 +425,7 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::Eagle3DecodingI
         return PerfMetrics::get_microsec(std::chrono::steady_clock::now() - start);
     };
 
-    return generate_common(this, input_ids, sampling_params, streamer, position_ids, prompt_ids, lm_extra_inputs_list, strategy);
+    return generate_common(this, prompts, sampling_params, streamer, strategy);
 }
 
 ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::trim_first_token_sequence_tensor(const ov::Tensor& tensor,

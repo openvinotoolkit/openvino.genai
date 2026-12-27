@@ -115,16 +115,21 @@ InputsEmbedderNanoLLaVA::InputsEmbedderNanoLLaVA(const VLMConfig& vlm_config,
                                                  const VLMModelSource& source,
                                                  const Tokenizer& tokenizer,
                                                  const std::string& device,
-                                                 const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
+                                                 const ov::AnyMap device_config,
+                                                 InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {}
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderNanoLLaVA::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedImage> embeds;
     ov::AnyMap vision_config = {{"patch_size", m_vlm_config.vision_config_patch_size}};
     std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
     embeds.reserve(single_images.size());
     for (const ov::Tensor& image : single_images) {
-        embeds.emplace_back(m_vision_encoder->encode(image, vision_config));
+        embeds.emplace_back(encoder->encode(image, vision_config));
     }
     return embeds;
 }

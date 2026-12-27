@@ -4,6 +4,7 @@
 #include "eagle3_model_transforms.hpp"
 
 #include <fstream>
+#include <limits>
 #include <string>
 #include <nlohmann/json.hpp>
 
@@ -18,6 +19,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/scatter_update.hpp"
+#include "speculative_decoding/draft_model_transforms.hpp"
 #include "utils.hpp"
 
 namespace ov {
@@ -31,11 +33,29 @@ Eagle3RTInfo extract_eagle3_info_from_config(ov::AnyMap& config, const std::file
         eagle_rt_info.eagle3_mode = config.at("eagle3_mode").as<bool>();
         config.erase("eagle3_mode");
         auto it = config.find("hidden_layers_list");
+        if (!eagle_rt_info.eagle3_mode) {
+            if (it != config.end()) {
+                config.erase(it);
+            }
+            return eagle_rt_info;
+        }
         if (it != config.end()) {
-            OPENVINO_ASSERT(it->second.is<std::vector<int32_t>>(),
-                            "hidden_layers_list must be a vector of int32_t values");
-            eagle_rt_info.hidden_layers_list = it->second.as<std::vector<int32_t>>();
-            config.erase("hidden_layers_list");
+            if (it->second.is<std::vector<int32_t>>()) {
+                eagle_rt_info.hidden_layers_list = it->second.as<std::vector<int32_t>>();
+            } else if (it->second.is<std::vector<int64_t>>()) {
+                const auto& layers_i64 = it->second.as<std::vector<int64_t>>();
+                eagle_rt_info.hidden_layers_list.reserve(layers_i64.size());
+                for (int64_t layer_id : layers_i64) {
+                    OPENVINO_ASSERT(layer_id >= std::numeric_limits<int32_t>::min() &&
+                                        layer_id <= std::numeric_limits<int32_t>::max(),
+                                    "hidden_layers_list entry out of int32_t range: ",
+                                    layer_id);
+                    eagle_rt_info.hidden_layers_list.push_back(static_cast<int32_t>(layer_id));
+                }
+            } else {
+                OPENVINO_THROW("hidden_layers_list must be a vector of int32_t or int64_t values");
+            }
+            config.erase(it);
         } else {
             // compute the layers from number of hidden layers
             auto config_file_path = models_path / "config.json";
@@ -77,97 +97,29 @@ Eagle3RTInfo extract_eagle3_info_from_config(ov::AnyMap& config, const std::file
 
 void apply_eagle3_rt_info(std::shared_ptr<ov::Model>& model, ov::AnyMap& properties) {
     if (model->has_rt_info("eagle3_mode") && model->get_rt_info<bool>("eagle3_mode")) {
-        properties["eagle3_mode"] = true;
+        properties.try_emplace("eagle3_mode", true);
         if (model->has_rt_info("hidden_layers_list")) {
-            properties["hidden_layers_list"] = model->get_rt_info<std::vector<int>>("hidden_layers_list");
+            properties.try_emplace("hidden_layers_list", model->get_rt_info<std::vector<int>>("hidden_layers_list"));
         }
     }
 }
 
 std::shared_ptr<ov::Node> find_embedding_gather(const std::shared_ptr<ov::Model>& model) {
-    constexpr size_t MIN_VOCAB_SIZE_THRESHOLD = 1000;
-    for (const auto& node : model->get_ordered_ops()) {
-        auto gather = std::dynamic_pointer_cast<ov::op::util::GatherBase>(node);
-        if (!gather) 
-            continue;
-        // [vocab, hidden_size] * [batch, seq_len] -> [batch, seq_len, hidden_size]
-        auto data_node = gather->input_value(0).get_node_shared_ptr();
-        auto indices_node = gather->input_value(1).get_node_shared_ptr();
-        if (!data_node || !indices_node) 
-            continue;
-        // indices_node should be on parameter path, maybe this is better rule
-        ov::PartialShape ps = data_node->get_output_partial_shape(0);
-        if (ps.rank().is_static() && ps.rank().get_length() >= 2) {
-            if (ps[0].is_static() && 
-                ps[0].get_length() > MIN_VOCAB_SIZE_THRESHOLD) { // Heuristic: vocab size > 1000
-                return gather;
-            }
-        }
-        std::string fname = data_node->get_friendly_name();
-        if (fname.find("embed_tokens") != std::string::npos || fname.find("embedding") != std::string::npos) {
-            return gather;
-        }
-    }
-    return nullptr;
+    return utils::draft::find_token_embedding_gather(model);
 }
 
 std::shared_ptr<ov::Node> clone_node_recursive(const std::shared_ptr<ov::Node>& node,
                                                std::unordered_map<ov::Node*, std::shared_ptr<ov::Node>>& cloned_nodes) {
-    auto it = cloned_nodes.find(node.get());
-    if (it != cloned_nodes.end()) {
-        return it->second;
-    }
-
-    std::shared_ptr<ov::Node> cloned;
-
-    if (auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
-        // For Constant nodes, create a deep copy with new data
-        cloned = std::make_shared<ov::op::v0::Constant>(constant->get_element_type(),
-                                                        constant->get_shape(),
-                                                        constant->get_data_ptr());
-    } else {
-        // For other nodes, clone recursively with cloned inputs
-        ov::OutputVector cloned_inputs;
-        for (size_t i = 0; i < node->get_input_size(); ++i) {
-            auto input_node = node->get_input_node_shared_ptr(i);
-            auto cloned_input = clone_node_recursive(input_node, cloned_nodes);
-            cloned_inputs.push_back(cloned_input->output(node->get_input_source_output(i).get_index()));
-        }
-        cloned = node->clone_with_new_inputs(cloned_inputs);
-    }
-
-    cloned->set_friendly_name(node->get_friendly_name() + "_cloned_for_draft");
-    cloned_nodes[node.get()] = cloned;
-    return cloned;
+    return utils::draft::clone_weight_subgraph(node, cloned_nodes, "_cloned_for_draft");
 }
 
 void share_vocabulary(const std::shared_ptr<ov::Model>& main_model, const std::shared_ptr<ov::Model>& draft_model) {
-    // extract embedding weight from main model
-    auto main_gather = find_embedding_gather(main_model);
-    auto draft_gather = find_embedding_gather(draft_model);
-    if (!main_gather || !draft_gather) {
+    if (!main_model || !draft_model) {
         return;
     }
-    auto main_weight_node = main_gather->input_value(0).get_node_shared_ptr();
-    auto draft_weight_node = draft_gather->input_value(0).get_node_shared_ptr();
-
-    if (main_weight_node.get() == draft_weight_node.get()) {
-        return;
-    }
-
-    GENAI_INFO("Copying embedding weights from main to draft model for eagle3 speculative decoding.");
-
-    // Clone the entire subgraph from main model
-    std::unordered_map<ov::Node*, std::shared_ptr<ov::Node>> cloned_nodes;
-    auto cloned_weight_node = clone_node_recursive(main_weight_node, cloned_nodes);
-
-    OPENVINO_ASSERT(cloned_weight_node,
-                    "Failed to clone embedding weight node from main model to draft model. "
-                    "This is required for Eagle3 speculative decoding.");
-
-    // Replace draft model's weight node with the cloned subgraph
-    // This avoids cross-model references by duplicating the vocabulary weights
-    draft_weight_node->output(0).replace(cloned_weight_node->output(0));
+    utils::draft::attach_draft_token_embeddings(
+        draft_model,
+        utils::draft::DraftEmbeddingSource::from_target_model(main_model));
 }
 
 void move_fc_from_draft_to_main(std::shared_ptr<ov::Model>& draft_model, std::shared_ptr<ov::Model>& main_model) {
@@ -293,42 +245,13 @@ void transform_hidden_state(std::shared_ptr<ov::Model>& model, const std::vector
                     "Expected exactly 1 or 3 hidden layers for extraction: 1 for draft model, 3 for main model "
                     "(early/middle/late stages).");
 
-    std::vector<std::string> patterns;
-    if (hidden_layers_to_abstract.size() > 1) {
-        patterns.reserve(hidden_layers_to_abstract.size());
-        for (int32_t idx : hidden_layers_to_abstract) {
-            patterns.emplace_back("layers." + std::to_string(idx) + "/");  // main description
-        }
-    } else {
-        patterns.emplace_back("midlayer");  // draft description
-    }
-
-    std::vector<ov::Output<ov::Node>> residual_outputs;
-    if (hidden_layers_to_abstract.size() > 1) {
-        residual_outputs = find_decoder_layer_hidden_state_outputs(model, hidden_layers_to_abstract);
-    } else {
-        residual_outputs = find_hidden_state_outputs_by_patterns(model, patterns);
-    }
-
-    if (!residual_outputs.empty()) {
-        OPENVINO_ASSERT(residual_outputs.size() == patterns.size(),
-                        "Number of extracted hidden states does not match the requested number.");
-        std::shared_ptr<ov::Node> node_to_operate;
-        if (residual_outputs.size() > 1) {
-            auto concat = std::make_shared<ov::op::v0::Concat>(residual_outputs, -1);
-            concat->set_friendly_name("eagle3_hidden_states_concat");
-            node_to_operate = concat;
-        } else {
-            node_to_operate = residual_outputs[0].get_node_shared_ptr();
-        }
-        auto result = std::make_shared<ov::op::v0::Result>(node_to_operate);
-        const std::string output_name = "last_hidden_state";
-        result->output(0).set_names({output_name});
-        result->set_friendly_name(output_name);
-        // NPUW use this info to identify manually added outputs
-        result->get_rt_info()["manually_added_output"] = true;
-        model->add_results({result});
-    }
+    utils::draft::TargetHiddenLayerSpec spec;
+    spec.mode = utils::draft::TargetHiddenLayerMode::DECODER_LAYERS;
+    spec.layer_ids = hidden_layers_to_abstract.size() == 1 ? std::vector<int32_t>{-1} : hidden_layers_to_abstract;
+    spec.concat_friendly_name = "eagle3_hidden_states_concat";
+    spec.single_layer_pattern = "midlayer";
+    spec.require_all_layers = false;
+    utils::draft::expose_target_hidden_layers(model, spec);
 }
 
 ov::Tensor slice_hidden_state_for_last_token(const ov::Tensor& hidden_features) {
@@ -344,130 +267,7 @@ ov::Tensor slice_hidden_state_for_last_token(const ov::Tensor& hidden_features) 
 }
 
 std::shared_ptr<ov::Model> create_eagle3_kv_update_model(const std::shared_ptr<ov::Model>& main_model) {
-    // The KV update model accepts all KV cache inputs from main_model.
-    // Extra inputs for updating KV cache: block_indices, block_indices_begins, block_update_indices,
-    // block_update_indices_begins, all element::i32, PartialShape{-1}.
-    using namespace ov;
-    ParameterVector inputs;
-    // clone the kv cache parameters from the main model
-    auto params = main_model->get_parameters();
-    std::vector<Output<Node>> key_caches;
-    std::vector<Output<Node>> value_caches;
-    for (const auto& param : params) {
-        const std::string& name = param->get_friendly_name();
-        // Find paged_attention op connected to this param
-        std::shared_ptr<ov::Node> paged_attention_op = nullptr;
-        for (const auto& node : main_model->get_ordered_ops()) {
-            // Typical paged_attention op is custom, so check op type and input
-            if (node->get_friendly_name().find("PagedAttentionExtension") != std::string::npos) {
-                for (size_t idx = 0; idx < node->get_input_size(); ++idx) {
-                    if (node->get_input_node_shared_ptr(idx).get() == param.get()) {
-                        paged_attention_op = node;
-                        break;
-                    }
-                }
-                if (paged_attention_op)
-                    break;
-            }
-        }
-        if (name.find("key_cache") != std::string::npos) {
-            // Use explicit precision instead of dynamic
-            auto cache_precision = param->get_element_type();
-            if (cache_precision.is_dynamic()) {
-                // Fallback to f16 if precision is dynamic
-                cache_precision = element::f16;
-            }
-            auto cloned_param = std::make_shared<ov::op::v0::Parameter>(cache_precision, param->get_partial_shape());
-            cloned_param->set_friendly_name(name);
-            cloned_param->output(0).set_names({name});
-            cloned_param->get_rt_info() = param->get_rt_info();
-            // Clone runtime info from paged_attention op if found
-            if (paged_attention_op) {
-                for (const auto& [key, value] : paged_attention_op->get_rt_info()) {
-                    cloned_param->get_rt_info()[key] = value;
-                }
-            }
-            inputs.push_back(cloned_param);
-            key_caches.push_back(cloned_param);
-        } else if (name.find("value_cache") != std::string::npos) {
-            // Use explicit precision instead of dynamic
-            auto cache_precision = param->get_element_type();
-            if (cache_precision.is_dynamic()) {
-                // Fallback to f16 if precision is dynamic
-                cache_precision = element::f16;
-            }
-            auto cloned_param = std::make_shared<ov::op::v0::Parameter>(cache_precision, param->get_partial_shape());
-            cloned_param->set_friendly_name(name);
-            cloned_param->output(0).set_names({name});
-            cloned_param->get_rt_info() = param->get_rt_info();
-            // Clone runtime info from paged_attention op if found
-            if (paged_attention_op) {
-                for (const auto& [key, value] : paged_attention_op->get_rt_info()) {
-                    cloned_param->get_rt_info()[key] = value;
-                }
-            }
-            inputs.push_back(cloned_param);
-            value_caches.push_back(cloned_param);
-        }
-    }
-
-    auto block_indices_begins = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
-    block_indices_begins->set_friendly_name("block_indices_begins");
-    block_indices_begins->output(0).set_names({"block_indices_begins"});
-    inputs.push_back(std::move(block_indices_begins));
-
-    auto block_indices = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
-    block_indices->set_friendly_name("block_indices");
-    block_indices->output(0).set_names({"block_indices"});
-    inputs.push_back(block_indices);
-
-    auto block_update_indices = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
-    block_update_indices->set_friendly_name("block_update_indices");
-    block_update_indices->output(0).set_names({"block_update_indices"});
-    inputs.push_back(block_update_indices);
-
-    auto block_update_indices_begins = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
-    block_update_indices_begins->set_friendly_name("block_update_indices_begins");
-    block_update_indices_begins->output(0).set_names({"block_update_indices_begins"});
-    inputs.push_back(std::move(block_update_indices_begins));
-
-    ResultVector results;
-    size_t pair_count = std::min(key_caches.size(), value_caches.size());
-    for (size_t i = 0; i < pair_count; ++i) {
-        auto key_gather =
-            std::make_shared<op::v8::Gather>(key_caches[i],
-                                             block_update_indices,
-                                             std::make_shared<op::v0::Constant>(element::i32, ov::Shape{1}, 0));
-        key_gather->set_friendly_name("reordered_key_cache_" + std::to_string(i));
-        auto key_scatter =
-            std::make_shared<op::v3::ScatterUpdate>(key_caches[i],
-                                                    block_indices,
-                                                    key_gather,
-                                                    std::make_shared<op::v0::Constant>(element::i32, ov::Shape{1}, 0));
-        key_scatter->set_friendly_name("updated_key_cache_" + std::to_string(i));
-
-        auto value_gather =
-            std::make_shared<op::v8::Gather>(value_caches[i],
-                                             block_update_indices,
-                                             std::make_shared<op::v0::Constant>(element::i32, ov::Shape{1}, 0));
-        value_gather->set_friendly_name("reordered_value_cache_" + std::to_string(i));
-        auto value_scatter =
-            std::make_shared<op::v3::ScatterUpdate>(value_caches[i],
-                                                    block_indices,
-                                                    value_gather,
-                                                    std::make_shared<op::v0::Constant>(element::i32, ov::Shape{1}, 0));
-        value_scatter->set_friendly_name("updated_value_cache_" + std::to_string(i));
-
-        // Concat key and value scatter outputs along last axis
-        auto concat =
-            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{key_scatter->output(0), value_scatter->output(0)},
-                                                 -1);
-        concat->set_friendly_name("kv_cache_pair_concat_" + std::to_string(i));
-        results.push_back(std::make_shared<op::v0::Result>(concat));
-    }
-
-    auto model = std::make_shared<Model>(results, inputs, "kv_cache_reorder_model");
-    return model;
+    return utils::draft::build_tree_kv_compactor(main_model);
 }
 
 void apply_eagle3_attention_mask_transform(std::shared_ptr<ov::Model>& model) {

@@ -152,17 +152,43 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::SpeculativeDecodingImpl(con
     // todo: remove this condition after support of CVS-154103
     OPENVINO_ASSERT(are_tokenizers_equal(main_model_tokenizer, draft_model_tokenizer), "Tokenizers for draft and main models are different!");
     m_tokenizer = main_model_tokenizer;
-    ov::AnyMap draft_properties = draft_model_desc.properties.empty() ? main_model_desc.properties : draft_model_desc.properties;
+    const bool draft_inherits_main_properties = draft_model_desc.properties.empty();
+    ov::AnyMap draft_properties =
+        draft_inherits_main_properties ? main_model_desc.properties : draft_model_desc.properties;
     // to create `main_pipeline` with enabled validation_mode and `draft_pipeline` with disabled validation mode
     m_main_pipeline = std::make_shared<ContinuousBatchingForSpeculativeDecodingImpl>(
         main_model_desc.model, main_model_tokenizer, main_model_desc.generation_config,
-        scheduler_configs.first, main_device, main_model_desc.properties, true);
+        scheduler_configs.first, main_device, main_model_desc.properties, true, main_model_desc.cb_properties);
     m_draft_pipeline = std::make_shared<ContinuousBatchingForSpeculativeDecodingImpl>(
         draft_model_desc.model, draft_model_tokenizer, draft_model_desc.generation_config,
-        scheduler_configs.second, draft_device, draft_properties, false);
+        scheduler_configs.second, draft_device, draft_properties, false,
+        draft_model_desc.cb_properties.with_inherited_from(main_model_desc.cb_properties, draft_inherits_main_properties));
 
     m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
     m_draft_pipeline->raw_perf_metrics.m_inference_durations =  {{ MicroSeconds(0.0f) }};
+}
+
+GenerationHandle
+ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_prepared_request(
+    uint64_t request_id,
+    const PreparedPrompt& prompt,
+    const ov::genai::GenerationConfig& sampling_params) {
+    std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
+    const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
+    try {
+        // The speculative draft path only uses language-model inputs. Multimodal auxiliary inputs such as
+        // deepstack/visual tensors are consumed only by the main model, so lm_extra_inputs are not forwarded here.
+        PreparedPrompt draft_prompt;
+        draft_prompt.inputs = prompt.inputs;
+        draft_prompt.prompt_ids = prompt.prompt_ids;
+        draft_prompt.position_ids = prompt.position_ids;
+        m_draft_generations.insert(
+            {request_id, m_draft_pipeline->add_prepared_request(request_id, draft_prompt, draft_sampling_params)});
+        return m_main_pipeline->add_prepared_request(request_id, prompt, sampling_params);
+    } catch (...) {
+        discard_awaiting_request(request_id);
+        throw;
+    }
 }
 
 GenerationHandle
@@ -171,21 +197,13 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::add_request(uint64_t reques
                                                                  const ov::genai::GenerationConfig& sampling_params,
                                                                  std::optional<ov::Tensor> prompt_ids,
                                                                  std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
-    std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
-    const auto draft_sampling_params = make_draft_sampling_params(sampling_params);
-    try {
-        // The speculative draft path only uses language-model inputs. Multimodal auxiliary inputs such as
-        // deepstack/visual tensors are consumed only by the main model, so lm_extra_inputs are not forwarded here.
-        m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, input_ids, draft_sampling_params, prompt_ids)});
-        return m_main_pipeline->add_request(request_id,
-                                            input_ids,
-                                            sampling_params,
-                                            prompt_ids,
-                                            lm_extra_inputs);
-    } catch (...) {
-        discard_awaiting_request(request_id);
-        throw;
+    PreparedPrompt prepared;
+    prepared.inputs = input_ids;
+    prepared.prompt_ids = std::move(prompt_ids);
+    if (lm_extra_inputs.has_value()) {
+        prepared.lm_extra_inputs = std::move(*lm_extra_inputs);
     }
+    return add_prepared_request(request_id, prepared, sampling_params);
 }
 
 GenerationHandle
@@ -359,29 +377,27 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
 }
 
 std::vector<EncodedGenerationResult>
-ContinuousBatchingPipeline::SpeculativeDecodingImpl::generate(const std::vector<ov::Tensor>& input_ids,
-                                                              const std::vector<GenerationConfig>& sampling_params,
-                                                              const StreamerVariant& streamer,
-                                                              const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
-                                                              const std::optional<std::vector<ov::Tensor>>& prompt_ids,
-                                                              const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
+ContinuousBatchingPipeline::SpeculativeDecodingImpl::generate_prepared(
+    const std::vector<PreparedPrompt>& prompts,
+    const std::vector<GenerationConfig>& sampling_params,
+    const StreamerVariant& streamer) {
     GenerateStrategy strategy;
     strategy.prepare_request = [this](size_t,
-                                  const ov::Tensor& in_ids,
-                                  GenerationConfig& main_cfg,
-                                  ov::Tensor& main_in) {
+                                      const PreparedPrompt& in_prompt,
+                                      GenerationConfig& main_cfg,
+                                      PreparedPrompt& main_prompt) {
         if (main_cfg.assistant_confidence_threshold == 0.f) {
             if (!main_cfg.num_assistant_tokens.has_value() || main_cfg.num_assistant_tokens.value() == 0) {
                 main_cfg.num_assistant_tokens = m_main_pipeline->default_num_assistant_tokens;
             }
         }
-        main_in = in_ids;
+        main_prompt = in_prompt;
     };
     strategy.check_streaming = [](const std::shared_ptr<ThreadedStreamerWrapper>& streamer_ptr,
-                                  const std::vector<ov::Tensor>& input_ids,
+                                  const std::vector<PreparedPrompt>& prompts,
                                   const std::vector<GenerationConfig>& sampling_params) {
         OPENVINO_ASSERT(!streamer_ptr->has_callback() ||
-                        (input_ids.size() == 1 &&
+                        (prompts.size() == 1 &&
                          (sampling_params[0].is_greedy_decoding() || sampling_params[0].is_multinomial())),
                         "Streaming only supports batch size=1 with greedy/multinomial");
     };
@@ -390,7 +406,7 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::generate(const std::vector<
         return PerfMetrics::get_microsec(std::chrono::steady_clock::now() - start);
     };
 
-    return generate_common(this, input_ids, sampling_params, streamer, position_ids, prompt_ids, lm_extra_inputs_list, strategy);
+    return generate_common(this, prompts, sampling_params, streamer, strategy);
 }
 
 SpeculativeDecodingMetrics

@@ -24,7 +24,8 @@ public:
                              const VLMModelSource& source,
                              const Tokenizer& tokenizer,
                              const std::string& device,
-                             const ov::AnyMap device_config);
+                             const ov::AnyMap device_config,
+                             InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
 protected:
     std::pair<ov::Tensor, ov::Tensor> run_video_image_embeddings_merger(

@@ -10,6 +10,7 @@
 #include <limits>
 #include <utility>
 
+#include "openvino/genai/les_predictor.hpp"
 #include "openvino/genai/perf_metrics.hpp"
 #include "speculative_decoding/continuous_batching/dflash_candidate_lattice.hpp"
 #include "utils.hpp"
@@ -63,11 +64,13 @@ CandidateSelector::CandidateSelector(const utils::dflash::DFlashRTInfo& rt_info,
     if (!markov_head) {
         return;
     }
-    // A draft without properties takes the target's, which can carry a MODEL_PROPERTIES overlay and the GenAI-only
-    // sampler_num_threads that LLMPipeline adds. The head compiles with the language model's properties, as the
-    // backbone does.
-    ov::AnyMap compile_properties = utils::get_model_properties(properties, "language_model", device);
-    compile_properties.erase("sampler_num_threads");
+    // A draft without properties takes the target's, which can carry a MODEL_PROPERTIES["language_model"] overlay.
+    // The head compiles with the language model's plugin properties, without pipeline-level options.
+    ov::AnyMap cleaned_properties = properties;
+    std::optional<size_t> unused_sampler_threads;
+    utils::strip_sampler_num_threads(cleaned_properties, device, unused_sampler_threads);
+    utils::extract_language_model_property(cleaned_properties, device, ov::genai::les_predictor.name());
+    const auto compile_properties = utils::get_model_properties(cleaned_properties, "language_model", device);
     auto request =
         utils::singleton_core().compile_model(markov_head, device, compile_properties).create_infer_request();
     if (utils::dflash::is_markov_step(markov_head)) {

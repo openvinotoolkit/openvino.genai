@@ -10,11 +10,13 @@
 #include "openvino/genai/perf_metrics.hpp"
 #include "openvino/genai/text_streamer.hpp"
 
+#include "backend_selection.hpp"
+#include "continuous_batching/strategy_factory.hpp"
+#include "les_predictor/les_predictor.hpp"
 #include "llm/pipeline_stateful.hpp"
 #include "llm/pipeline_continuous_batching_adapter.hpp"
-#include "speculative_decoding/dflash_model_transforms.hpp"
+#include "model_resolver.hpp"
 #include "speculative_decoding/eagle3_model_transforms.hpp"
-#include "speculative_decoding/mtp_model_transforms.hpp"
 #include "speculative_decoding/stateful/eagle3_strategy.hpp"
 #include "speculative_decoding/stateful/fast_draft_strategy.hpp"
 #include "speculative_decoding/stateful/gemma4_mtp_strategy.hpp"
@@ -24,65 +26,6 @@
 #include "model_desc.hpp"
 
 namespace {
-
-std::shared_ptr<ov::Model> peek_draft_model(const ov::AnyMap& properties) {
-    auto it = properties.find(ov::genai::utils::DRAFT_MODEL_ARG_NAME);
-    if (it == properties.end()) {
-        return nullptr;
-    }
-    return it->second.as<ov::genai::ModelDesc>().model;
-}
-
-// With the main model on NPU, NPUW_PA=YES selects the NPU PA front-end, which runs under continuous batching.
-// It is read from the language model's compile properties, the ones continuous batching compiles with.
-// Without it the NPU runs the stateful pipeline, so explicit PA requests are rejected instead of ignored.
-bool use_npuw_pa(const std::string& device,
-                 const ov::AnyMap& user_properties,
-                 const ov::AnyMap& properties,
-                 const std::string& attention_backend) {
-    if (device != "NPU") {
-        return false;
-    }
-    const auto model_properties = ov::genai::utils::get_model_properties(properties, "language_model", device);
-    if (!ov::genai::utils::is_property_enabled(model_properties, "NPUW_PA")) {
-        const bool pa_backend_requested =
-            user_properties.count("ATTENTION_BACKEND") > 0 && attention_backend == ov::genai::PA_BACKEND;
-        OPENVINO_ASSERT(!pa_backend_requested,
-                        "ATTENTION_BACKEND=PA on NPU needs NPUW_PA=YES. Set NPUW_PA=YES, or remove ATTENTION_BACKEND "
-                        "to use the stateful NPU pipeline.");
-        OPENVINO_ASSERT(user_properties.count(ov::genai::scheduler_config.name()) == 0,
-                        "A scheduler config on NPU needs NPUW_PA=YES. Set NPUW_PA=YES, or remove the scheduler "
-                        "config to use the stateful NPU pipeline.");
-        return false;
-    }
-    OPENVINO_ASSERT(properties.count(ov::genai::utils::DRAFT_MODEL_ARG_NAME) == 0,
-                    "NPUW_PA=YES does not support speculative decoding. Remove the draft model or NPUW_PA.");
-    OPENVINO_ASSERT(model_properties.count("NPU_USE_NPUW") == 0 || ov::genai::utils::is_npuw_enabled(model_properties),
-                    "NPUW_PA=YES runs on NPUW, but NPU_USE_NPUW is NO. Remove NPU_USE_NPUW or NPUW_PA.");
-    OPENVINO_ASSERT(attention_backend == ov::genai::PA_BACKEND,
-                    "NPUW_PA=YES needs ATTENTION_BACKEND=PA, but ATTENTION_BACKEND is '",
-                    attention_backend,
-                    "'. Remove ATTENTION_BACKEND or set it to PA.");
-    return true;
-}
-
-bool should_use_stateful_pipeline(bool is_npu_requested,
-                                  bool has_draft_model,
-                                  const std::string& attention_backend,
-                                  const std::shared_ptr<ov::Model>& main_model,
-                                  const ov::AnyMap& properties) {
-    if (is_npu_requested) {
-        return true;
-    }
-    if (has_draft_model && attention_backend == ov::genai::SDPA_BACKEND) {
-        OPENVINO_ASSERT(ov::genai::is_gemma4_mtp_model_pair(main_model, peek_draft_model(properties)),
-                        "Speculative decoding with the SDPA attention backend on non-NPU devices is only "
-                        "supported for Gemma4 MTP model pairs. For other model pairs use the Paged Attention "
-                        "backend (ATTENTION_BACKEND=\"PA\") or run on NPU.");
-        return true;
-    }
-    return false;
-}
 
 // This is a decorator function that wraps a generation callable to apply parsers and reset them before generation if needed.
 ov::genai::DecodedResults run_generate_with_parsers(const ov::genai::OptionalGenerationConfig& generation_config,
@@ -155,24 +98,37 @@ std::pair<std::string, Any> generation_config(const GenerationConfig& config) {
     return {utils::CONFIG_ARG_NAME, Any::make<GenerationConfig>(config)};
 }
 
+namespace {
+ContinuousBatchingProperties extract_draft_cb_properties(ov::AnyMap& properties, const std::string& device) {
+    ContinuousBatchingProperties result;
+    // For an inherited device, ModelResolver must see all layers together to apply language-model overrides last.
+    if (!device.empty()) {
+        utils::strip_sampler_num_threads(properties, device, result.sampler_num_threads);
+        les::extract_from_properties(properties, result.les_predictor, device);
+    }
+    return result;
+}
+}  // namespace
+
 std::pair<std::string, Any> draft_model(
     const std::filesystem::path& models_path,
     const std::string& device,
     const ov::AnyMap& properties) {
     auto [plugin_config, scheduler_config] = utils::extract_scheduler_config(properties);
+    auto cb_properties = extract_draft_cb_properties(plugin_config, device);
 
     const bool is_mtp = std::filesystem::exists(models_path / "openvino_mtp_model.xml");
     const std::filesystem::path openvino_model_name = is_mtp ? "openvino_mtp_model.xml" : "openvino_model.xml";
     auto model = utils::singleton_core().read_model(models_path / openvino_model_name, {}, plugin_config);
-    utils::dflash::apply_dflash_rt_info(model, plugin_config);
-    utils::dflash::read_markov_head(models_path, plugin_config);
     if (is_mtp) {
         plugin_config["mtp_mode"] = true;
     }
-    utils::eagle3::apply_eagle3_rt_info(model, plugin_config);
+    ContinuousBatchingStrategyFactory::apply_draft_rt_info(model, plugin_config, models_path);
     auto generation_config = utils::from_config_json_if_exists(models_path);
     auto tokenizer = ov::genai::Tokenizer(models_path);
-    return { utils::DRAFT_MODEL_ARG_NAME, Any::make<ModelDesc>(model, tokenizer, device, plugin_config, scheduler_config, generation_config) };
+    return {utils::DRAFT_MODEL_ARG_NAME,
+            Any::make<ModelDesc>(
+                model, tokenizer, nullptr, device, plugin_config, scheduler_config, generation_config, cb_properties)};
 }
 
 std::pair<std::string, Any> draft_model(
@@ -183,89 +139,111 @@ std::pair<std::string, Any> draft_model(
     const ov::AnyMap& properties,
     const ov::genai::GenerationConfig& generation_config) {
     auto [plugin_config, scheduler_config] = utils::extract_scheduler_config(properties);
+    auto cb_properties = extract_draft_cb_properties(plugin_config, device);
 
     auto model = utils::singleton_core().read_model(model_str, weights_tensor);
-    utils::dflash::apply_dflash_rt_info(model, plugin_config);
-    utils::mtp::apply_mtp_rt_info(model, plugin_config);
-    utils::eagle3::apply_eagle3_rt_info(model, plugin_config);
-    return { utils::DRAFT_MODEL_ARG_NAME, Any::make<ModelDesc>(model, tokenizer, device, plugin_config, scheduler_config, generation_config) };
+    ContinuousBatchingStrategyFactory::apply_draft_rt_info(model, plugin_config);
+    return {utils::DRAFT_MODEL_ARG_NAME,
+            Any::make<ModelDesc>(
+                model, tokenizer, nullptr, device, plugin_config, scheduler_config, generation_config, cb_properties)};
 }
 
 class StatefulPipeline {
 public:
-static std::unique_ptr<LLMPipelineImplBase> create(
-    const std::filesystem::path& models_path,
-    const ov::genai::Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap& properties) {
-    return create(ov::genai::utils::read_model(models_path, properties, ov::genai::ExtensionList{}),
-                  tokenizer,
-                  device,
-                  properties,
-                  utils::from_config_json_if_exists(models_path),
-                  models_path);
-}
+static std::unique_ptr<LLMPipelineImplBase> create(const ResolvedModel& resolved) {
+    OPENVINO_ASSERT(resolved.language_model, "Model must not be null");
+    auto main_model_descr = ov::genai::ModelDesc(resolved.language_model,
+                                                 resolved.tokenizer,
+                                                 nullptr,
+                                                 resolved.device,
+                                                 resolved.plugin_properties,
+                                                 {},
+                                                 resolved.generation_config,
+                                                 resolved.genai_properties.cb_properties());
 
-static std::unique_ptr<LLMPipelineImplBase> create(
-    const std::filesystem::path& models_path,
-    const std::string& device,
-    const ov::AnyMap& plugin_config) {
-    return create(models_path, Tokenizer(models_path, plugin_config), device, plugin_config);
-}
-
-static std::unique_ptr<LLMPipelineImplBase> create(const std::shared_ptr<ov::Model>& model,
-                                                   const ov::genai::Tokenizer& tokenizer,
-                                                   const std::string& device,
-                                                   const ov::AnyMap& properties,
-                                                   const ov::genai::GenerationConfig& generation_config,
-                                                   const std::filesystem::path& models_path = {}) {
-    OPENVINO_ASSERT(model, "Model must not be null");
-    auto properties_without_draft_model = properties;
-    auto draft_model_descr = ov::genai::extract_draft_model_from_config(properties_without_draft_model);
-
-    // GGUF-specific properties configure conversion, which already happened by the time we get a
-    // model, so drop them: the plugin rejects unknown properties, and this descriptor outlives
-    // the function so strip once, here (StatefulLLMPipeline strips them itself elsewhere).
-    properties_without_draft_model = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
-
-    auto main_model_descr =
-        ov::genai::ModelDesc(model, tokenizer, device, properties_without_draft_model, {}, generation_config);
-    OPENVINO_ASSERT(main_model_descr.model, "Model descriptor must contain a valid model");
-
-    if (draft_model_descr.model) {
+    if (resolved.genai_properties.draft.has_value() && resolved.genai_properties.draft->model) {
+        ModelDesc draft_model_descr = *resolved.genai_properties.draft;
         if (is_gemma4_mtp_model_pair(main_model_descr.model, draft_model_descr.model)) {
             return std::make_unique<StatefulGemma4MTPLLMPipeline>(main_model_descr, draft_model_descr);
         }
 
         // FIXME: Add support for StatefulSpeculativeLLMPipeline for non-NPU devices for both models.
-        OPENVINO_ASSERT(device == "NPU" || draft_model_descr.device == "NPU",
+        OPENVINO_ASSERT(resolved.device == "NPU" || draft_model_descr.device == "NPU",
                         "Stateful FastDraft and Stateful Eagle3 Speculative Decoding require NPU to be "
                         "the execution device for at least one model.");
 
-        // Check if Eagle3 mode is enabled in draft model properties
         bool is_eagle3_mode = draft_model_descr.properties.find("eagle3_mode") != draft_model_descr.properties.end() &&
                               draft_model_descr.properties.at("eagle3_mode").as<bool>();
-
         if (is_eagle3_mode) {
-            // Eagle3 Speculative Decoding mode
-            auto eagle_rt_info = utils::eagle3::extract_eagle3_info_from_config(draft_model_descr.properties, models_path);
+            auto eagle_rt_info =
+                utils::eagle3::extract_eagle3_info_from_config(draft_model_descr.properties, resolved.config_dir);
             if (!eagle_rt_info.hidden_layers_list.empty()) {
                 draft_model_descr.properties["hidden_layers_list"] = eagle_rt_info.hidden_layers_list;
             }
             return std::make_unique<StatefulEagle3LLMPipeline>(main_model_descr, draft_model_descr);
-        } else {
-            // Standard Speculative Decoding mode (FastDraft)
-            return std::make_unique<StatefulSpeculativeLLMPipeline>(main_model_descr, draft_model_descr);
         }
+        return std::make_unique<StatefulSpeculativeLLMPipeline>(main_model_descr, draft_model_descr);
     }
 
     return std::make_unique<StatefulLLMPipeline>(main_model_descr.model,
                                                  main_model_descr.tokenizer,
                                                  main_model_descr.device,
                                                  main_model_descr.properties,
-                                                 main_model_descr.generation_config);
+                                                 main_model_descr.generation_config,
+                                                 resolved.genai_properties.les_predictor);
 }
 };
+
+namespace {
+
+std::unique_ptr<LLMPipelineImplBase> build_llm_pipeline(ResolvedModel& resolved) {
+    const bool is_gemma4_mtp = resolved.genai_properties.draft.has_value() &&
+                               is_gemma4_mtp_model_pair(resolved.language_model, resolved.genai_properties.draft->model);
+    AttentionBackendSelectionInput backend_input{
+        .pipeline_type = GenAIPipelineType::LLM,
+        .model_input_type = resolved.model_input_type,
+    };
+    if (is_gemma4_mtp) {
+        backend_input.flags.set(AttentionBackendFlag::GEMMA4_MTP_PAIR);
+    }
+    const AttentionBackendSelection selection = select_attention_backend(
+        resolved.genai_properties,
+        resolved.device,
+        resolved.plugin_properties,
+        backend_input);
+
+    switch (selection.type) {
+    case AttentionBackendType::NPUW_PA:
+        // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback.
+        // NPUW_PA is an NPUW option, so NPUW is on by default, as for the stateful NPU pipeline.
+        utils::set_config_default(resolved.plugin_properties, "NPU_USE_NPUW", std::string{"YES"});
+        return std::make_unique<ContinuousBatchingAdapter>(resolved, selection.scheduler_config);
+    case AttentionBackendType::STATEFUL:
+        return StatefulPipeline::create(resolved);
+    case AttentionBackendType::PAGED_ATTENTION_EXPLICIT:
+        return std::make_unique<ContinuousBatchingAdapter>(resolved, selection.scheduler_config);
+    case AttentionBackendType::PAGED_ATTENTION_WITH_FALLBACK:
+        try {
+            return std::make_unique<ContinuousBatchingAdapter>(resolved, selection.scheduler_config);
+        } catch (const ov::Exception& exception) {
+            utils::log_paged_attention_fallback(exception);
+            if (resolved.reread_language_model) {
+                resolved.language_model = resolved.reread_language_model();
+            }
+        }
+        // FIXME: Switch to StatefulPipeline::create after resolving issues
+        //        with GPU and CPU for StatefulSpeculativeLLMPipeline
+        return std::make_unique<StatefulLLMPipeline>(resolved.language_model,
+                                                     resolved.tokenizer,
+                                                     resolved.device,
+                                                     resolved.plugin_properties,
+                                                     resolved.generation_config,
+                                                     resolved.genai_properties.les_predictor);
+    }
+    OPENVINO_THROW("Unreachable AttentionBackendType in build_llm_pipeline");
+}
+
+}  // namespace
 
 // Public LLMPipeline
 
@@ -286,57 +264,8 @@ ov::genai::LLMPipeline::LLMPipeline(
     const ov::AnyMap& user_properties) :
     m_device(device) {
     auto start_time = std::chrono::steady_clock::now();
-
-    bool is_npu_requested = ov::genai::utils::is_npu_requested(device, user_properties);
-    auto [properties, attention_backend] = utils::extract_attention_backend(user_properties, is_npu_requested);
-    bool has_draft_model = properties.find(utils::DRAFT_MODEL_ARG_NAME) != properties.end();
-    utils::dflash::reject_dflash_draft_on_npu(is_npu_requested, properties);
-    const bool gguf_frontend_registers_extensions_separately =
-        is_gguf_model(models_path) && !gguf_utils::extract_gguf_properties(properties).use_legacy_reader();
-    const auto frontend_extensions =
-        utils::extract_extensions_to_core(properties, gguf_frontend_registers_extensions_separately);
-
-    std::shared_ptr<ov::Model> model = utils::read_model(models_path, properties, frontend_extensions);
-
-    const auto generation_config = utils::from_config_json_if_exists(models_path);
-    if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
-        // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
-        auto [device_properties, scheduler_config] =
-            utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-        // NPUW_PA is an NPUW option, so NPUW is on by default, as for the stateful NPU pipeline
-        utils::set_config_default(device_properties, "NPU_USE_NPUW", std::string{"YES"});
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model,
-                                                              tokenizer,
-                                                              scheduler_config,
-                                                              device,
-                                                              device_properties,
-                                                              generation_config,
-                                                              models_path);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
-        m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
-    } else if (utils::explicitly_requires_paged_attention(user_properties)) {
-        // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
-        auto [device_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config, models_path);
-    } else if (attention_backend == PA_BACKEND) {
-        try {
-            // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
-            // but cannot perform its inference later
-#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-            m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, utils::get_latency_oriented_scheduler_config(), device, properties, generation_config, models_path);
-#endif
-        } catch (const ov::Exception& exception) {
-            utils::log_paged_attention_fallback(exception);
-            model = utils::read_model(models_path, properties, frontend_extensions);
-        }
-    }
-
-    if (m_pimpl == nullptr) {
-        // FIXME: Switch to StatefulPipeline::create after resolving issues
-        //        with GPU and CPU for StatefulSpeculativeLLMPipeline
-        m_pimpl = std::make_unique<StatefulLLMPipeline>(model, tokenizer, device, properties, generation_config);
-    }
-
+    auto resolved = ModelResolver::resolve_directory(models_path, device, user_properties, tokenizer);
+    m_pimpl = build_llm_pipeline(resolved);
     utils::log_attention_backend(m_pimpl->get_attention_backend());
     m_pimpl->save_load_time(start_time);
 }
@@ -347,72 +276,8 @@ ov::genai::LLMPipeline::LLMPipeline(
     const ov::AnyMap& user_properties) :
     m_device(device) {
     auto start_time = std::chrono::steady_clock::now();
-
-    bool is_npu_requested = ov::genai::utils::is_npu_requested(device, user_properties);
-    auto [properties, attention_backend] = utils::extract_attention_backend(user_properties, is_npu_requested);
-    const auto gguf_properties = gguf_utils::extract_gguf_properties(properties);
-    const bool gguf_frontend_registers_extensions_separately =
-        is_gguf_model(models_path) && !gguf_properties.use_legacy_reader();
-    const auto frontend_extensions =
-        utils::extract_extensions_to_core(properties, gguf_frontend_registers_extensions_separately);
-    bool has_draft_model = properties.find(utils::DRAFT_MODEL_ARG_NAME) != properties.end();
-    utils::dflash::reject_dflash_draft_on_npu(is_npu_requested, properties);
-
-    // The reader choice determines whether tokenizer metadata is available on the model.
-    // Read model and create tokenizer once to avoid double I/O during pipeline construction.
-    std::shared_ptr<ov::Model> model = utils::read_model(models_path, properties, frontend_extensions);
-    // For GGUF the frontend attaches tokenizer metadata to the model's rt_info, so build the
-    // tokenizer from what was already read instead of re-opening the .gguf. Exceptions: the
-    // legacy reader's model has no such rt_info, and enable_save_ov_model needs the source
-    // directory to write the tokenizer/detokenizer IRs to, which the metadata alone can't give.
-    const bool tokenizer_from_model = is_gguf_model(models_path) && !gguf_properties.enable_save_ov_model &&
-                                      !gguf_properties.use_legacy_reader();
-    const Tokenizer tokenizer =
-        tokenizer_from_model ? GGUFTokenizer(GGUFTokenizerParameters(take_gguf_tokenizer_metadata(model)), properties)
-                             : Tokenizer(models_path, properties);
-    // On the from-file path the frontend's metadata is still on the model and no longer read.
-    erase_gguf_tokenizer_metadata(model);
-
-    const auto generation_config = utils::from_config_json_if_exists(models_path);
-    if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
-        // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
-        auto [device_properties, scheduler_config] =
-            utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-        // NPUW_PA is an NPUW option, so NPUW is on by default, as for the stateful NPU pipeline
-        utils::set_config_default(device_properties, "NPU_USE_NPUW", std::string{"YES"});
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model,
-                                                              tokenizer,
-                                                              scheduler_config,
-                                                              device,
-                                                              device_properties,
-                                                              generation_config,
-                                                              models_path);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
-        m_pimpl = StatefulPipeline::create(model, tokenizer, device, properties, generation_config, models_path);
-    } else if (utils::explicitly_requires_paged_attention(user_properties)) {
-        // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
-        auto [device_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config, models_path);
-    } else if (attention_backend == PA_BACKEND) {
-        // try to call CB adapter one more time, but with safe guard to silent exception
-        try {
-            // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
-            // but cannot perform its inference later
-#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-            m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, utils::get_latency_oriented_scheduler_config(), device, properties, generation_config, models_path);
-#endif
-        } catch (const ov::Exception& exception) {
-            utils::log_paged_attention_fallback(exception);
-            model = utils::read_model(models_path, properties, frontend_extensions);
-        }
-    }
-
-    if (m_pimpl == nullptr) {
-        // FIXME: Switch to StatefulPipeline::create after resolving issues
-        //        with GPU and CPU for StatefulSpeculativeLLMPipeline
-        m_pimpl = std::make_unique<StatefulLLMPipeline>(model, tokenizer, device, properties, generation_config);
-    }
-
+    auto resolved = ModelResolver::resolve_directory(models_path, device, user_properties);
+    m_pimpl = build_llm_pipeline(resolved);
     utils::log_attention_backend(m_pimpl->get_attention_backend());
     m_pimpl->save_load_time(start_time);
 }
@@ -426,63 +291,9 @@ ov::genai::LLMPipeline::LLMPipeline(
     const ov::genai::GenerationConfig& generation_config) :
     m_device(device) {
     auto start_time = std::chrono::steady_clock::now();
-
-    bool is_npu_requested = ov::genai::utils::is_npu_requested(device, user_properties);
-    auto [properties, attention_backend] = utils::extract_attention_backend(user_properties, is_npu_requested);
-    bool has_draft_model = properties.find(utils::DRAFT_MODEL_ARG_NAME) != properties.end();
-    utils::dflash::reject_dflash_draft_on_npu(is_npu_requested, properties);
-    utils::extract_extensions_to_core(properties);
-
-    std::shared_ptr<ov::Model> model = utils::singleton_core().read_model(model_str, weights_tensor);
-
-    if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
-        // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
-        auto [device_properties, scheduler_config] =
-            utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-        // NPUW_PA is an NPUW option, so NPUW is on by default, as for the stateful NPU pipeline
-        utils::set_config_default(device_properties, "NPU_USE_NPUW", std::string{"YES"});
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model,
-                                                              tokenizer,
-                                                              scheduler_config,
-                                                              device,
-                                                              device_properties,
-                                                              generation_config);
-    } else if (should_use_stateful_pipeline(is_npu_requested, has_draft_model, attention_backend, model, properties)) {
-        m_pimpl = StatefulPipeline::create(
-            model,
-            tokenizer,
-            device,
-            properties,
-            generation_config);
-    } else if (utils::explicitly_requires_paged_attention(user_properties)) {
-        // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
-        auto [device_properties, scheduler_config] = utils::extract_scheduler_config(properties, utils::get_latency_oriented_scheduler_config());
-        m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, scheduler_config, device, device_properties, generation_config);
-    } else if (attention_backend == PA_BACKEND) {
-        // try to call CB adapter one more time, but with safe guard to silent exception
-        try {
-            // we need use CB only for x86 and arm64, as for other architectures like risc-v we can create Paged Attention based model
-            // but cannot perform its inference later
-#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-            m_pimpl = std::make_unique<ContinuousBatchingAdapter>(model, tokenizer, utils::get_latency_oriented_scheduler_config(), device, properties, generation_config);
-#endif
-        } catch (const ov::Exception& exception) {
-            utils::log_paged_attention_fallback(exception);
-            model = utils::singleton_core().read_model(model_str, weights_tensor);
-        }
-    }
-
-    if (m_pimpl == nullptr) {
-        // FIXME: Switch to StatefulPipeline::create after resolving issues
-        //        with GPU and CPU for StatefulSpeculativeLLMPipeline
-        m_pimpl = std::make_unique<StatefulLLMPipeline>(
-            model,
-            tokenizer,
-            device,
-            properties,
-            generation_config);
-    }
-
+    auto resolved =
+        ModelResolver::resolve_model_str(model_str, weights_tensor, tokenizer, device, user_properties, generation_config);
+    m_pimpl = build_llm_pipeline(resolved);
     utils::log_attention_backend(m_pimpl->get_attention_backend());
     m_pimpl->save_load_time(start_time);
 }

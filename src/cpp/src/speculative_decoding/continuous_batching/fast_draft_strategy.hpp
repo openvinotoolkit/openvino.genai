@@ -16,11 +16,11 @@
 namespace ov::genai {
 struct GenerateStrategy {
     std::function<void(size_t,
-                       const ov::Tensor& in_ids,
+                       const PreparedPrompt& in_prompt,
                        GenerationConfig& main_cfg,
-                       ov::Tensor& main_in)> prepare_request;
+                       PreparedPrompt& main_prompt)> prepare_request;
     std::function<void(const std::shared_ptr<ThreadedStreamerWrapper>&,
-                       const std::vector<ov::Tensor>&,
+                       const std::vector<PreparedPrompt>&,
                        const std::vector<GenerationConfig>&)> check_streaming;
     std::function<TimePoint()> start_timer;
     std::function<uint64_t(TimePoint)> stop_timer;
@@ -29,18 +29,15 @@ struct GenerateStrategy {
 template<class Impl>
 std::vector<EncodedGenerationResult> generate_common(
     Impl* self,
-    const std::vector<ov::Tensor>& input_ids,
+    const std::vector<PreparedPrompt>& prompts,
     const std::vector<GenerationConfig>& sampling_params,
     const StreamerVariant& streamer,
-    std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>> position_ids,
-    std::optional<std::vector<ov::Tensor>> prompt_ids,
-    const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list,
     GenerateStrategy& strategy) {
     self->reset_generate_metrics();
 
     OPENVINO_ASSERT(!self->has_non_finished_requests(),
                     "Generate cannot be called while ContinuousBatchingPipeline is already running");
-    OPENVINO_ASSERT(input_ids.size() == sampling_params.size());
+    OPENVINO_ASSERT(prompts.size() == sampling_params.size());
 
     auto t_start = strategy.start_timer();
 
@@ -53,40 +50,15 @@ std::vector<EncodedGenerationResult> generate_common(
 
     auto streamer_ptr = std::make_shared<ThreadedStreamerWrapper>(streamer, self->tokenizer());
 
-    strategy.check_streaming(streamer_ptr, input_ids, sampling_params);
-    if (position_ids.has_value()) {
-        OPENVINO_ASSERT(position_ids->size() == input_ids.size(),
-                        "position_ids size must match input_ids size.");
-    }
-    if (lm_extra_inputs_list.has_value()) {
-        OPENVINO_ASSERT(lm_extra_inputs_list->size() == input_ids.size(),
-                        "lm_extra_inputs_list size must match input_ids size.");
-    }
+    strategy.check_streaming(streamer_ptr, prompts, sampling_params);
 
     std::vector<GenerationHandle> main_generations;
     try {
-        for (size_t rid = 0; rid < input_ids.size(); ++rid) {
+        for (size_t rid = 0; rid < prompts.size(); ++rid) {
             GenerationConfig main_cfg = sampling_params[rid];
-            ov::Tensor main_in;
-            strategy.prepare_request(rid, input_ids[rid], main_cfg, main_in);
-
-            const bool has_valid_prompt_ids = prompt_ids.has_value() && rid < prompt_ids->size();
-
-            if (position_ids.has_value() && self->m_inputs_embedder) {
-                const auto [position_ids_tensor, rope_delta] = (*position_ids)[rid];
-                self->m_inputs_embedder->set_position_ids(position_ids_tensor);
-                // TODO: The rope_delta here has to be recomputed, if rope_delta is not provided then a stale value is used
-                if (rope_delta.has_value()) {
-                    self->m_inputs_embedder->set_rope_delta(*rope_delta);
-                }
-            }
-
-            main_generations.push_back(self->add_request(
-                rid,
-                main_in,
-                main_cfg,
-                has_valid_prompt_ids ? std::make_optional((*prompt_ids)[rid]) : std::nullopt,
-                lm_extra_inputs_list.has_value() ? std::make_optional((*lm_extra_inputs_list)[rid]) : std::nullopt));
+            PreparedPrompt main_prompt;
+            strategy.prepare_request(rid, prompts[rid], main_cfg, main_prompt);
+            main_generations.push_back(self->add_prepared_request(rid, main_prompt, main_cfg));
         }
     } catch (...) {
         std::lock_guard<std::mutex> lock{self->m_draft_generations_mutex};
@@ -169,7 +141,7 @@ std::vector<EncodedGenerationResult> generate_common(
         results.push_back(std::move(result));
     }
 
-    OPENVINO_ASSERT(results.size() == input_ids.size());
+    OPENVINO_ASSERT(results.size() == prompts.size());
     return results;
 }
 
@@ -218,17 +190,17 @@ public:
     template<class Impl>
     friend std::vector<EncodedGenerationResult> generate_common(
             Impl* self,
-            const std::vector<ov::Tensor>& input_ids,
+            const std::vector<PreparedPrompt>& prompts,
             const std::vector<GenerationConfig>& sampling_params,
             const StreamerVariant& streamer,
-            std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>> position_ids,
-            std::optional<std::vector<ov::Tensor>> prompt_ids,
-            const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list,
             GenerateStrategy& strategy);
 
     SpeculativeDecodingImpl() = default;
     SpeculativeDecodingImpl(const ov::genai::ModelDesc& main_model_desc, const ov::genai::ModelDesc& draft_model_desc);
 
+    GenerationHandle add_prepared_request(uint64_t request_id,
+                                          const PreparedPrompt& prompt,
+                                          const ov::genai::GenerationConfig& sampling_params) override;
     GenerationHandle add_request(uint64_t request_id,
                                  const ov::Tensor& input_ids,
                                  const ov::genai::GenerationConfig& sampling_params,
@@ -247,12 +219,9 @@ public:
     void step() override;
 
     std::vector<EncodedGenerationResult>
-    generate(const std::vector<ov::Tensor>& input_ids,
-             const std::vector<GenerationConfig>& sampling_params,
-             const StreamerVariant& streamer,
-             const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids = std::nullopt,
-             const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
-             const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
+    generate_prepared(const std::vector<PreparedPrompt>& prompts,
+                      const std::vector<GenerationConfig>& sampling_params,
+                      const StreamerVariant& streamer) override;
 
     SpeculativeDecodingMetrics get_speculative_decoding_metrics();
     SDPerModelsPerfMetrics& perf_metrics() { return m_perf_metrics; }

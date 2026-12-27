@@ -205,6 +205,35 @@ LESPredictor::LESPredictor(const std::filesystem::path& path) : m_pimpl(std::mak
 
 namespace les {
 
+namespace {
+
+LESPredictor parse_les_predictor_property(const ov::Any& value, const std::string& name) {
+    // a path: std::filesystem::path from Python pathlib.Path, std::string from Python str or a JSON config
+    if (value.is<LESPredictor>()) {
+        return value.as<LESPredictor>();
+    }
+    if (value.is<std::filesystem::path>()) {
+        return LESPredictor(value.as<std::filesystem::path>());
+    }
+    OPENVINO_ASSERT(value.is<std::string>(), "LES predictor: the ", name,
+                    " property must be a LESPredictor or the path to the predictor file");
+    return LESPredictor(value.as<std::string>());
+}
+
+}  // namespace
+
+bool extract_from_properties(ov::AnyMap& properties,
+                             std::optional<LESPredictor>& predictor,
+                             const std::string& device) {
+    const std::string name = ov::genai::les_predictor.name();
+    auto value = utils::extract_language_model_property(properties, device, name);
+    if (!value) {
+        return false;
+    }
+    predictor = parse_les_predictor_property(*value, name);
+    return true;
+}
+
 bool extract_from_properties(utils::SharedOptional<const ov::AnyMap>& properties,
                              std::optional<LESPredictor>& predictor) {
     const std::string name = ov::genai::les_predictor.name();
@@ -212,16 +241,7 @@ bool extract_from_properties(utils::SharedOptional<const ov::AnyMap>& properties
     if (it == properties->end()) {
         return false;
     }
-    // a path: std::filesystem::path from Python pathlib.Path, std::string from Python str or a JSON config
-    if (it->second.is<LESPredictor>()) {
-        predictor = it->second.as<LESPredictor>();
-    } else if (it->second.is<std::filesystem::path>()) {
-        predictor = LESPredictor(it->second.as<std::filesystem::path>());
-    } else {
-        OPENVINO_ASSERT(it->second.is<std::string>(), "LES predictor: the ", name,
-                        " property must be a LESPredictor or the path to the predictor file");
-        predictor = LESPredictor(it->second.as<std::string>());
-    }
+    predictor = parse_les_predictor_property(it->second, name);
     properties.fork().erase(name);
     return true;
 }

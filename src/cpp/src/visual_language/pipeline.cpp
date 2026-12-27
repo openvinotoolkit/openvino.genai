@@ -8,7 +8,9 @@
 #include <optional>
 #include <random>
 
+#include "les_predictor/les_predictor.hpp"
 #include "lm_encoding.hpp"
+#include "logger.hpp"
 #include "lora/helper.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/tokenizer.hpp"
@@ -17,7 +19,9 @@
 #include "openvino/runtime/properties.hpp"
 #include "sampling/sampler.hpp"
 #include "utils.hpp"
-#include "speculative_decoding/dflash_model_transforms.hpp"
+#include "backend_selection.hpp"
+#include "continuous_batching/strategy_factory.hpp"
+#include "model_resolver.hpp"
 #include "visual_language/continuous_batching_adapter.hpp"
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/inputs_embedder.hpp"
@@ -27,9 +31,7 @@
 #include "visual_language/vlm_chat_context.hpp"
 #include "visual_language/vlm_config.hpp"
 #include "visual_language/vlm_utils.hpp"
-#ifdef ENABLE_GGUF
-#    include "gguf_utils/gguf_multimodal.hpp"
-#endif
+#include "gguf_utils/gguf_tokenizer.hpp"
 
 using namespace ov::genai;
 
@@ -70,25 +72,6 @@ void npu_auto_default_properties(ov::AnyMap& device_properties) {
 
 constexpr std::array<const char*, 3> LFM3_SPEECH_MODELS{"depth_decoder", "audio_out_embeddings", "audio_decoder"};
 
-SchedulerConfig get_vlm_scheduler_config(const ov::AnyMap& user_properties, bool bidirectional_image_attention) {
-    const auto requested_scheduler = user_properties.find(ov::genai::scheduler_config.name());
-    if (bidirectional_image_attention && requested_scheduler != user_properties.end()) {
-        const auto& scheduler_config = requested_scheduler->second.as<SchedulerConfig>();
-        OPENVINO_ASSERT(!scheduler_config.enable_prefix_caching,
-                        "Prefix caching is not supported for VLMs with bidirectional image attention; "
-                        "set scheduler_config.enable_prefix_caching to false");
-        OPENVINO_ASSERT(!scheduler_config.dynamic_split_fuse,
-                        "Chunked prefill is not supported for VLMs with bidirectional image attention; "
-                        "set scheduler_config.dynamic_split_fuse to false");
-    }
-
-    auto default_scheduler = utils::get_latency_oriented_scheduler_config();
-    if (bidirectional_image_attention) {
-        default_scheduler.enable_prefix_caching = false;
-        default_scheduler.dynamic_split_fuse = false;
-    }
-    return default_scheduler;
-}
 }
 
 VLMDecodedResults VLMPipelineBase::generate(const std::string& prompt,
@@ -163,15 +146,30 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     // export has no speech models, and a speech request then throws.
     std::unique_ptr<LFM3OmniSpeechEngine> m_speech_engine;
 private:
-    // Slice-before-matmul rewrites LM logits to be produced only for the last token.
-    // After this transformation, default path returns logits with seq_len == 1,
-    // i.e. [N, 1, vocab_size], not [N, conversation length, vocab_size].
     void compile_language_model(const std::shared_ptr<ov::Model>& language_model,
                                 const std::string& device,
-                                const ov::AnyMap& properties) {
-        utils::apply_slice_before_matmul_transformation(language_model);
-        m_language = utils::singleton_core().compile_model(
-            language_model, device, properties).create_infer_request();
+                                const ov::AnyMap& properties,
+                                const utils::KVAxesPosition& kv_pos,
+                                const std::optional<LESPredictor>& predictor) {
+        ov::CompiledModel compiled_language_model;
+        if (m_is_npu) {
+            if (predictor) {
+                GENAI_WARN("LES predictor: device %s does not support LES, the predictor is not used", device.c_str());
+            }
+            utils::KVDesc kv_desc;
+            std::tie(compiled_language_model, kv_desc) = utils::compile_decoder_for_npu(language_model, properties, kv_pos);
+            m_max_prompt_len = kv_desc.max_prompt_len;
+        } else {
+            // Slice-before-matmul restricts logits to the last token on non-NPU devices.
+            utils::apply_slice_before_matmul_transformation(language_model);
+            utils::SharedOptional<const ov::AnyMap> lm_properties(&properties);
+            if (predictor) {
+                les::add_plugin_properties(lm_properties, device, language_model, *predictor);
+            }
+            compiled_language_model = utils::singleton_core().compile_model(language_model, device, *lm_properties);
+        }
+        utils::print_compiled_model_properties(compiled_language_model, "VLM language model");
+        m_language = compiled_language_model.create_infer_request();
         m_language.get_tensor("attention_mask").set_shape({1, 0});
         if (m_adapter_controller) {
             // Initialize LoRA state before the first generation and reuse constructor-prepared tensors.
@@ -214,7 +212,9 @@ private:
         const std::shared_ptr<ov::Model>& language_model,
         const std::filesystem::path& models_dir,
         const std::string& device,
-        const ov::AnyMap& properties
+        const ov::AnyMap& properties,
+        const std::optional<Tokenizer>& tokenizer = std::nullopt,
+        const std::optional<LESPredictor>& predictor = std::nullopt
     ) {
         m_is_npu = device.find("NPU") != std::string::npos;
 
@@ -253,7 +253,9 @@ private:
         if (!device_properties.empty()) {
             properties_copy[ov::device::properties.name()] = device_properties;
         }
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy);
+        m_inputs_embedder = tokenizer.has_value()
+                                ? std::make_shared<InputsEmbedder>(models_dir, *tokenizer, embedder_device, properties_copy)
+                                : std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy);
 
         if (m_generation_config.adapters) {
             m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
@@ -261,33 +263,10 @@ private:
             m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
         }
 
-        ov::CompiledModel compiled_language_model;
         if (m_is_npu) {
-            utils::KVDesc kv_desc;
             update_npu_properties(models_dir, lm_properties);
-            std::tie(compiled_language_model, kv_desc) = utils::compile_decoder_for_npu(
-                language_model,
-                lm_properties,
-                kv_pos);
-            m_max_prompt_len = kv_desc.max_prompt_len;
-        } else {
-            // Slice-before-matmul rewrites LM logits to be produced only for the last token.
-            // After this transformation, the non-NPU path returns logits with seq_len == 1,
-            // i.e. [N, 1, vocab_size], not [N, conversation length, vocab_size].
-            utils::apply_slice_before_matmul_transformation(language_model);
-            compiled_language_model = utils::singleton_core().compile_model(
-                language_model, device, lm_properties);
         }
-        ov::genai::utils::print_compiled_model_properties(compiled_language_model, "VLM language model");
-
-        m_language = compiled_language_model.create_infer_request();
-        m_language.get_tensor("attention_mask").set_shape({1, 0});
-        if (m_adapter_controller) {
-            // Initialize LoRA state before the first generation and reuse constructor-prepared tensors.
-            // Subsequent unchanged applies on this request can then skip state uploads.
-            m_adapter_controller->apply(m_language);
-        }
-
+        compile_language_model(language_model, device, lm_properties, kv_pos, predictor);
         finalize_initialization(language_model, kv_pos);
         if (m_vlm_config.model_type == VLMModelType::LFM3_OMNI && !m_is_npu &&
             std::all_of(LFM3_SPEECH_MODELS.begin(), LFM3_SPEECH_MODELS.end(), [&models_dir](const char* name) {
@@ -304,7 +283,8 @@ private:
         const Tokenizer& tokenizer,
         const std::filesystem::path& config_dir_path,
         const std::string& device,
-        const ov::AnyMap& properties
+        const ov::AnyMap& properties,
+        const std::optional<LESPredictor>& predictor = std::nullopt
     ) {
         m_is_npu = device.find("NPU") != std::string::npos;
         OPENVINO_ASSERT(!m_is_npu,
@@ -336,7 +316,7 @@ private:
             m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
         }
 
-        compile_language_model(language_model, device, lm_properties);
+        compile_language_model(language_model, device, lm_properties, kv_pos, predictor);
         finalize_initialization(language_model, kv_pos);
         if (m_vlm_config.model_type == VLMModelType::LFM3_OMNI &&
             std::all_of(LFM3_SPEECH_MODELS.begin(), LFM3_SPEECH_MODELS.end(), [&models_map](const char* name) {
@@ -356,7 +336,8 @@ public:
                     std::shared_ptr<InputsEmbedder> embedder,
                     const GenerationConfig& generation_config,
                     const std::string& device,
-                    const ov::AnyMap& properties)
+                    const ov::AnyMap& properties,
+                    const std::optional<LESPredictor>& predictor)
         : m_generation_config(generation_config),
           m_vlm_config(vlm_config) {
         m_inputs_embedder = std::move(embedder);
@@ -371,57 +352,8 @@ public:
             set_foreign_tensor_name_prefix(*m_generation_config.adapters, m_inputs_embedder->get_lora_tensor_prefix());
             m_adapter_controller = AdapterController(language_model, *m_generation_config.adapters, device);
         }
-        compile_language_model(language_model, device, lm_properties);
+        compile_language_model(language_model, device, lm_properties, kv_pos, predictor);
         finalize_initialization(language_model, kv_pos);
-    }
-
-    // TODO: Route directory and ModelsMap loading through this source-based backend selection path.
-    static std::shared_ptr<VLMBackend> create_vlm_backend(const VLMModelSource& model_source,
-                                                          const Tokenizer& tokenizer,
-                                                          const GenerationConfig& generation_config,
-                                                          const std::string& device,
-                                                          const ov::AnyMap& properties,
-                                                          const ov::AnyMap& user_properties,
-                                                          const std::string& attention_backend) {
-        const auto vlm_config =
-            utils::from_config_json_if_exists<VLMConfig>(model_source.get_config_dir(), "config.json");
-        auto language_model = model_source.read_model("language");
-        const auto default_scheduler =
-            get_vlm_scheduler_config(user_properties, utils::has_input(language_model, "token_type_ids"));
-        const auto scheduled = utils::extract_scheduler_config(properties, default_scheduler);
-        const auto& plugin_properties = scheduled.first;
-        auto embedder_properties = forward_adapters_to_submodels(plugin_properties, std::nullopt);
-        embedder_properties.erase(ov::genai::prompt_lookup.name());
-        auto embedder = std::make_shared<InputsEmbedder>(model_source, tokenizer, device, embedder_properties);
-        const auto paged = [&]() {
-            return std::make_shared<VLMContinuousBatchingAdapter>(language_model,
-                                                                  embedder,
-                                                                  tokenizer,
-                                                                  vlm_config,
-                                                                  scheduled.second,
-                                                                  device,
-                                                                  plugin_properties,
-                                                                  generation_config);
-        };
-        if (utils::explicitly_requires_paged_attention(user_properties))
-            return paged();
-#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-        if (attention_backend == PA_BACKEND) {
-            // The paged attention conversion rewrites its model.
-            try {
-                return paged();
-            } catch (const ov::Exception& exception) {
-                utils::log_paged_attention_fallback(exception);
-                language_model = model_source.read_model("language");
-            }
-        }
-#endif
-        return std::make_shared<VLMPipelineImpl>(language_model,
-                                                 vlm_config,
-                                                 embedder,
-                                                 generation_config,
-                                                 device,
-                                                 plugin_properties);
     }
 
     VLMPipelineImpl(
@@ -468,18 +400,17 @@ public:
     VLMPipelineImpl(
         const std::shared_ptr<ov::Model>& language_model,
         const std::filesystem::path& models_dir,
+        const Tokenizer& tokenizer,
         const std::string& device,
-        const ov::AnyMap& properties
+        const ov::AnyMap& properties,
+        const GenerationConfig& generation_config,
+        const std::optional<LESPredictor>& predictor
     ) :
-        m_generation_config{
-            utils::from_config_json_if_exists<GenerationConfig>(
-                models_dir, "generation_config.json"
-            )
-        },
+        m_generation_config{generation_config},
         m_vlm_config{
             utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json")
         } {
-        initialize_from_model_and_dir(language_model, models_dir, device, properties);
+        initialize_from_model_and_dir(language_model, models_dir, device, properties, tokenizer, predictor);
     }
 
     VLMPipelineImpl(
@@ -489,13 +420,14 @@ public:
         const std::filesystem::path& config_dir_path,
         const std::string& device,
         const ov::AnyMap& properties,
-        const GenerationConfig& generation_config
+        const GenerationConfig& generation_config,
+        const std::optional<LESPredictor>& predictor
     ) :
         m_generation_config{generation_config},
         m_vlm_config{
             utils::from_config_json_if_exists<VLMConfig>(config_dir_path, "config.json")
         } {
-        initialize_from_model_and_map(language_model, models_map, tokenizer, config_dir_path, device, properties);
+        initialize_from_model_and_map(language_model, models_map, tokenizer, config_dir_path, device, properties, predictor);
     }
 
     VLMDecodedResults generate(
@@ -1193,6 +1125,61 @@ bool requires_sdpa(const std::filesystem::path& models_dir) {
     return vlm_config.model_type == VLMModelType::LFM3_OMNI;
 }
 
+template <typename MakeCbFn, typename MakeStatefulFn>
+auto build_vlm_pipeline(ResolvedModel& resolved,
+                        const std::filesystem::path& config_dir,
+                        MakeCbFn&& make_cb,
+                        MakeStatefulFn&& make_stateful) {
+    OPENVINO_ASSERT(resolved.model_input_type == ModelInputType::EMBEDDINGS,
+                    "VLMPipeline requires a language model with an 'inputs_embeds' input");
+    AttentionBackendSelectionInput backend_input{
+        .pipeline_type = GenAIPipelineType::VLM,
+        .model_input_type = resolved.model_input_type,
+    };
+    if (requires_sdpa(config_dir)) {
+        backend_input.flags.set(AttentionBackendFlag::MODEL_REQUIRES_SDPA);
+    }
+    auto selection = select_attention_backend(
+        resolved.genai_properties,
+        resolved.device,
+        resolved.plugin_properties,
+        backend_input);
+
+    // Bidirectional image attention needs the complete image in one prefill, without prefix reuse.
+    if (utils::has_input(resolved.language_model, "token_type_ids")) {
+        auto& scheduler = selection.scheduler_config;
+        if (!resolved.genai_properties.scheduler_config) {
+            scheduler.enable_prefix_caching = false;
+            scheduler.dynamic_split_fuse = false;
+        }
+        OPENVINO_ASSERT(!scheduler.enable_prefix_caching,
+                        "Prefix caching is not supported for VLMs with bidirectional image attention; "
+                        "set scheduler_config.enable_prefix_caching to false");
+        OPENVINO_ASSERT(!scheduler.dynamic_split_fuse,
+                        "Chunked prefill is not supported for VLMs with bidirectional image attention; "
+                        "set scheduler_config.dynamic_split_fuse to false");
+    }
+
+    switch (selection.type) {
+    case AttentionBackendType::STATEFUL:
+        return make_stateful();
+    case AttentionBackendType::PAGED_ATTENTION_EXPLICIT:
+    case AttentionBackendType::NPUW_PA:
+        return make_cb(selection.scheduler_config);
+    case AttentionBackendType::PAGED_ATTENTION_WITH_FALLBACK:
+        try {
+            return make_cb(selection.scheduler_config);
+        } catch (const ov::Exception& exception) {
+            utils::log_paged_attention_fallback(exception);
+            if (resolved.reread_language_model) {
+                resolved.language_model = resolved.reread_language_model();
+            }
+        }
+        return make_stateful();
+    }
+    OPENVINO_THROW("Unreachable AttentionBackendType in build_vlm_pipeline");
+}
+
 VLMPipeline::VLMPipeline(
     const std::filesystem::path& models_dir,
     const std::string& device,
@@ -1200,74 +1187,44 @@ VLMPipeline::VLMPipeline(
 ) {
     auto start_time = std::chrono::steady_clock::now();
 
-    auto [properties, attention_backend] = utils::extract_attention_backend(user_properties);
-    if (is_gguf_model(models_dir)) {
-#ifdef ENABLE_GGUF
-        OPENVINO_ASSERT(device.find("NPU") == std::string::npos,
-                        "GGUF VLMPipeline is currently supported on CPU and GPU devices only");
-        const auto models = read_gguf_multimodal(models_dir, properties);
-        m_pimpl = VLMPipelineImpl::create_vlm_backend(*models.source,
-                                                      models.tokenizer,
-                                                      models.generation_config(),
-                                                      device,
-                                                      properties,
-                                                      user_properties,
-                                                      attention_backend);
-        utils::log_attention_backend(m_pimpl->get_attention_backend());
-        m_pimpl->set_load_time(
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time)
-                .count());
-        return;
-#else
-        OPENVINO_THROW("GGUF support is disabled; rebuild GenAI with ENABLE_GGUF=ON");
-#endif
-    }
-    utils::clear_false_prompt_lookup_from_config(properties);
-    utils::validate_vlm_model_properties(properties);
-    utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
-    if (device == "NPU") {
-        auto it = properties.find("scheduler_config");
-        OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
-        m_pimpl = std::make_shared<VLMPipelineImpl>(models_dir, device, properties);
-    } else {
-        utils::extract_extensions_to_core(properties);
-        auto language_model_path = models_dir / "openvino_language_model.xml";
-        auto language_model = utils::singleton_core().read_model(
-            language_model_path, {}, utils::get_model_properties(properties, "language_model"));
-        const auto default_scheduler =
-            get_vlm_scheduler_config(user_properties, utils::has_input(language_model, "token_type_ids"));
+    auto resolved = ModelResolver::resolve_directory(models_dir,
+                                                     device,
+                                                     user_properties,
+                                                     std::nullopt,
+                                                     /*tokenizer_properties=*/std::nullopt,
+                                                     /*validate_vlm_roles=*/true,
+                                                     /*require_language_submodel=*/true);
 
-        // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
-        if (utils::explicitly_requires_paged_attention(user_properties)) {
-            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, default_scheduler);
-            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
-                                                                     models_dir,
-                                                                     scheduler_config,
-                                                                     device,
-                                                                     plugin_properties);
-        } else if (attention_backend == PA_BACKEND && !requires_sdpa(models_dir)) {
-            // try to call CB adapter one more time, but with safe guard to silent exception
-            try {
-                auto [plugin_properties, scheduler_config] =
-                    utils::extract_scheduler_config(properties, default_scheduler);
-                // We need CB only for x86 and arm64. Other architectures can create a PA model but cannot run it.
-#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
-                                                                         models_dir,
-                                                                         scheduler_config,
-                                                                         device,
-                                                                         plugin_properties);
-#endif
-            } catch (const ov::Exception& exception) {
-                utils::log_paged_attention_fallback(exception);
-                language_model = utils::singleton_core().read_model(language_model_path, {}, properties);
+    m_pimpl = build_vlm_pipeline(
+        resolved,
+        resolved.config_dir,
+        [&](const SchedulerConfig& sched) -> std::shared_ptr<VLMBackend> {
+            return std::make_shared<VLMContinuousBatchingAdapter>(resolved, sched);
+        },
+        [&]() -> std::shared_ptr<VLMBackend> {
+            if (is_gguf_model(models_dir)) {
+                auto embedder = std::make_shared<InputsEmbedder>(
+                    *resolved.vlm_model_source,
+                    resolved.tokenizer,
+                    device,
+                    forward_adapters_to_submodels(resolved.submodel_properties, resolved.generation_config.adapters));
+                return std::make_shared<VLMPipelineImpl>(
+                    resolved.language_model,
+                    utils::from_config_json_if_exists<VLMConfig>(resolved.config_dir, "config.json"),
+                    std::move(embedder),
+                    resolved.generation_config,
+                    device,
+                    resolved.plugin_properties,
+                    resolved.genai_properties.les_predictor);
             }
-        }
-
-        if (m_pimpl == nullptr) {
-            m_pimpl = std::make_shared<VLMPipelineImpl>(language_model, models_dir, device, properties);
-        }
-    }
+            return std::make_shared<VLMPipelineImpl>(resolved.language_model,
+                                                     models_dir,
+                                                     resolved.tokenizer,
+                                                     device,
+                                                     resolved.submodel_properties,
+                                                     resolved.generation_config,
+                                                     resolved.genai_properties.les_predictor);
+        });
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());
     auto stop_time = std::chrono::steady_clock::now();
@@ -1284,59 +1241,25 @@ VLMPipeline::VLMPipeline(
 ) {
     auto start_time = std::chrono::steady_clock::now();
 
-    auto [properties, attention_backend] = utils::extract_attention_backend(user_properties);
-    utils::clear_false_prompt_lookup_from_config(properties);
-    utils::validate_vlm_model_properties(properties);
-    utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
-    if (device == "NPU") {
-        auto it = properties.find("scheduler_config");
-        OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
-        m_pimpl = std::make_shared<VLMPipelineImpl>(models_map, tokenizer, config_dir_path, device, properties, generation_config);
-    } else {
-        utils::extract_extensions_to_core(properties);
-        const auto& [model_str, weights] = utils::get_model_weights_pair(models_map, "language");
-        auto language_model = utils::singleton_core().read_model(model_str, weights);
-        const auto default_scheduler =
-            get_vlm_scheduler_config(user_properties, utils::has_input(language_model, "token_type_ids"));
+    auto resolved = ModelResolver::resolve_models_map(
+        models_map, tokenizer, config_dir_path, device, user_properties, generation_config);
 
-        // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
-        if (utils::explicitly_requires_paged_attention(user_properties)) {
-            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, default_scheduler);
-            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
-                                                                     models_map,
-                                                                     tokenizer,
-                                                                     config_dir_path,
-                                                                     scheduler_config,
-                                                                     device,
-                                                                     plugin_properties,
-                                                                     generation_config);
-        } else if (attention_backend == PA_BACKEND && !requires_sdpa(config_dir_path)) {
-            // try to call CB adapter one more time, but with safe guard to silent exception
-            try {
-                auto [plugin_properties, scheduler_config] =
-                    utils::extract_scheduler_config(properties, default_scheduler);
-                // We need CB only for x86 and arm64. Other architectures can create a PA model but cannot run it.
-#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
-                m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
-                                                                         models_map,
-                                                                         tokenizer,
-                                                                         config_dir_path,
-                                                                         scheduler_config,
-                                                                         device,
-                                                                         plugin_properties,
-                                                                         generation_config);
-#endif
-            } catch (const ov::Exception& exception) {
-                utils::log_paged_attention_fallback(exception);
-                language_model = utils::singleton_core().read_model(model_str, weights);
-            }
-        }
-
-        if (m_pimpl == nullptr) {
-            m_pimpl = std::make_shared<VLMPipelineImpl>(language_model, models_map, tokenizer, config_dir_path, device, properties, generation_config);
-        }
-
-    }
+    m_pimpl = build_vlm_pipeline(
+        resolved,
+        config_dir_path,
+        [&](const SchedulerConfig& sched) -> std::shared_ptr<VLMBackend> {
+            return std::make_shared<VLMContinuousBatchingAdapter>(resolved, sched);
+        },
+        [&]() -> std::shared_ptr<VLMBackend> {
+            return std::make_shared<VLMPipelineImpl>(resolved.language_model,
+                                                     models_map,
+                                                     tokenizer,
+                                                     config_dir_path,
+                                                     device,
+                                                     resolved.submodel_properties,
+                                                     generation_config,
+                                                     resolved.genai_properties.les_predictor);
+        });
 
     utils::log_attention_backend(m_pimpl->get_attention_backend());
     auto stop_time = std::chrono::steady_clock::now();

@@ -929,9 +929,11 @@ InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(const VLMConfig& vlm_config,
                                              const VLMModelSource& source,
                                              const Tokenizer& tokenizer,
                                              const std::string& device,
-                                             const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
-    if (source.has_model("vision_embeddings_merger")) {
+                                             const ov::AnyMap device_config,
+                                             InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
+    if (requested_modalities.is_set(InputsEmbedder::ModalityFlag::VISION) &&
+        source.has_model("vision_embeddings_merger")) {
         auto model = source.read_model("vision_embeddings_merger");
         utils::request_vl_sdpa_transformations(model);
         init_vision_lora(model, device, device_config);
@@ -953,7 +955,7 @@ InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(const VLMConfig& vlm_config,
 
     encode_vision_placeholder_tokens();
 
-    m_merge_length = std::pow(m_vision_encoder->get_processor_config().merge_size, 2);
+    m_merge_length = std::pow(get_processor_config().merge_size, 2);
 }
 
 void InputsEmbedderQwen2VL::encode_vision_placeholder_tokens() {
@@ -1104,6 +1106,7 @@ ov::Tensor InputsEmbedderQwen2VL::get_inputs_embeds(const std::string& unified_p
     );
 
     if (images.empty() && videos.empty()) {
+        set_cached_text_embeds(text_embeds);
         ov::Tensor inputs_embeds(text_embeds.get_element_type(), text_embeds.get_shape());
         std::memcpy(inputs_embeds.data(), text_embeds.data(), text_embeds.get_byte_size());
         return inputs_embeds;
@@ -1137,7 +1140,7 @@ ov::Tensor InputsEmbedderQwen2VL::get_inputs_embeds(const std::string& unified_p
                                        /*video_pad_token_id=*/-1,
                                        vision_start_token_id,
                                        vision_end_token_id,
-                                       m_vision_encoder->get_processor_config().merge_size};
+                                       get_processor_config().merge_size};
 
         if (auto pruning_result = execute_pruning_pipeline(pruning_context)) {
             merged_image_embeddings_tensor = std::move(pruning_result->pruned_image_embeddings);
@@ -1157,6 +1160,12 @@ ov::Tensor InputsEmbedderQwen2VL::get_inputs_embeds(const std::string& unified_p
                                                                  video_pad_token_id);
 }
 
+void InputsEmbedderQwen2VL::prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor&) {
+    const int64_t vision_start_token_id = m_vision_token_ids.at("vision_start");
+    std::tie(m_position_ids, m_rope_delta) =
+        create_position_ids(input_ids, {}, {}, 0, {}, {}, 0, vision_start_token_id, {});
+}
+
 std::vector<ov::genai::EncodedVideo> InputsEmbedderQwen2VL::encode_videos(
     const std::vector<ov::Tensor>& videos,
     const std::vector<VideoMetadata>& videos_metadata
@@ -1164,6 +1173,10 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderQwen2VL::encode_videos(
     OPENVINO_ASSERT(videos.size() == videos_metadata.size() || videos_metadata.empty(),
         "Number of videos and videos metadata must match if metadata provided.");
 
+    if (videos.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedVideo> encoded_videos;
     VideoMetadata default_metadata{};
     for (size_t i = 0; i < videos.size(); ++i) {
@@ -1171,7 +1184,7 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderQwen2VL::encode_videos(
         const VideoMetadata& video_metadata = i < videos_metadata.size() ? videos_metadata[i] : default_metadata;
         const auto sampled_video = sample_video_if_needed(video, video_metadata);
         std::vector<ov::Tensor> frames = to_single_image_tensors({sampled_video});
-        auto encoded_video = m_vision_encoder->encode_frames(frames);
+        auto encoded_video = encoder->encode_frames(frames);
         encoded_video.metadata = video_metadata;
         encoded_videos.emplace_back(encoded_video);
     }
@@ -1179,11 +1192,15 @@ std::vector<ov::genai::EncodedVideo> InputsEmbedderQwen2VL::encode_videos(
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderQwen2VL::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedImage> embeds;
     std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
     for (ov::Tensor& image : single_images) {
         cvt_to_3_chn_image(image);
-        embeds.emplace_back(m_vision_encoder->encode(image));
+        embeds.emplace_back(encoder->encode(image));
     }
     return embeds;
 }
@@ -1358,7 +1375,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen2VL::run_video_image_embeddi
 }
 
 ov::Tensor InputsEmbedderQwen2VL::get_rotary_pos_emb(const std::vector<std::array<size_t, 3>>& grids_thw) const {
-    const size_t spatial_merge_size = m_vision_encoder->get_processor_config().merge_size;
+    const size_t spatial_merge_size = get_processor_config().merge_size;
 
     std::vector<std::vector<size_t>> all_pos_ids;
     size_t max_grid_size = 0;
@@ -1477,7 +1494,7 @@ std::pair<ov::Tensor, int64_t> InputsEmbedderQwen2VL::create_position_ids(
     const int64_t vision_start_token_id,
     const std::vector<std::pair<std::size_t, std::size_t>>& history_vision_count
 ) {
-    const size_t spatial_merge_size = m_vision_encoder->get_processor_config().merge_size;
+    const size_t spatial_merge_size = get_processor_config().merge_size;
     const size_t tokens_per_second = m_vlm_config.vision_config_tokens_per_second;
 
     auto reordered_vision_grid_thw = get_vision_grid_thw_for_position_ids(

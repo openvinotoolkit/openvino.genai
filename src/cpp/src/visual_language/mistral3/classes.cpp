@@ -187,28 +187,35 @@ InputsEmbedderMistral3::InputsEmbedderMistral3(const VLMConfig& vlm_config,
                                                const VLMModelSource& source,
                                                const Tokenizer& tokenizer,
                                                const std::string& device,
-                                               const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
-    auto compiled_model =
-        source.compile_model("multi_modal_projector",
-                             device,
-                             utils::get_model_properties(device_config, "multi_modal_projector", device));
-    ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM multi-modal projector model");
-    m_ireq_queue_multi_modal_projector = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled_model.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled_model]() -> ov::InferRequest {
-            return compiled_model.create_infer_request();
-        });
+                                               const ov::AnyMap device_config,
+                                               InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
+    if (requested_modalities.is_set(InputsEmbedder::ModalityFlag::VISION)) {
+        auto compiled_model =
+            source.compile_model("multi_modal_projector",
+                                 device,
+                                 utils::get_model_properties(device_config, "multi_modal_projector", device));
+        ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM multi-modal projector model");
+        m_ireq_queue_multi_modal_projector = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+            compiled_model.get_property(ov::optimal_number_of_infer_requests),
+            [&compiled_model]() -> ov::InferRequest {
+                return compiled_model.create_infer_request();
+            });
+    }
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderMistral3::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedImage> encoded_images;
     std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
     encoded_images.reserve(single_images.size());
 
     for (const ov::Tensor& image : single_images) {
         // Vision encoder produces [num_patches, hidden_size] and grid dims
-        EncodedImage enc = m_vision_encoder->encode(image, {});
+        EncodedImage enc = encoder->encode(image, {});
 
         const ImageSize grid_size = enc.resized_source_size;
 

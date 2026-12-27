@@ -4,12 +4,14 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <openvino/runtime/properties.hpp>
 
-#include "openvino/genai/scheduler_config.hpp"
 #include "openvino/genai/generation_config.hpp"
+#include "openvino/genai/les_predictor.hpp"
+#include "openvino/genai/scheduler_config.hpp"
 #include "openvino/genai/tokenizer.hpp"
 
 namespace ov {
@@ -17,6 +19,28 @@ class Model;
 
 namespace genai {
 class InputsEmbedder;
+
+enum class ModelInputType {
+    TOKENS,
+    EMBEDDINGS
+};
+
+struct ContinuousBatchingProperties {
+    std::optional<size_t> sampler_num_threads;
+    std::optional<LESPredictor> les_predictor;
+
+    ContinuousBatchingProperties for_inherited_draft(bool inherits_main_properties) const {
+        return {inherits_main_properties ? sampler_num_threads : std::nullopt, std::nullopt};
+    }
+
+    ContinuousBatchingProperties with_inherited_from(const ContinuousBatchingProperties& main_properties,
+                                                     bool inherits_main_properties) const {
+        return {sampler_num_threads.has_value()
+                    ? sampler_num_threads
+                    : (inherits_main_properties ? main_properties.sampler_num_threads : std::nullopt),
+                les_predictor};
+    }
+};
 
 struct ModelDesc {
     std::shared_ptr<ov::Model> model = nullptr;
@@ -26,19 +50,22 @@ struct ModelDesc {
     ov::AnyMap properties;
     ov::genai::SchedulerConfig scheduler_config;
     ov::genai::GenerationConfig generation_config;
+    ContinuousBatchingProperties cb_properties;
 
     ModelDesc(const std::shared_ptr<ov::Model>& model,
               const ov::genai::Tokenizer& tokenizer,
               const std::string& device = {},
               const ov::AnyMap& properties = {},
               const ov::genai::SchedulerConfig& scheduler_config = {},
-              const ov::genai::GenerationConfig& generation_config = {})
+              const ov::genai::GenerationConfig& generation_config = {},
+              ContinuousBatchingProperties cb_properties = {})
         : model(model),
           tokenizer(tokenizer),
           device(device),
           properties(properties),
           scheduler_config(scheduler_config),
-          generation_config(generation_config) {}
+          generation_config(generation_config),
+          cb_properties(std::move(cb_properties)) {}
 
     ModelDesc(const std::shared_ptr<ov::Model>& model,
               const ov::genai::Tokenizer& tokenizer,
@@ -46,14 +73,16 @@ struct ModelDesc {
               const std::string& device = {},
               const ov::AnyMap& properties = {},
               const ov::genai::SchedulerConfig& scheduler_config = {},
-              const ov::genai::GenerationConfig& generation_config = {})
+              const ov::genai::GenerationConfig& generation_config = {},
+              ContinuousBatchingProperties cb_properties = {})
         : model(model),
           tokenizer(tokenizer),
           inputs_embedder(std::move(inputs_embedder)),
           device(device),
           properties(properties),
           scheduler_config(scheduler_config),
-          generation_config(generation_config) {}
+          generation_config(generation_config),
+          cb_properties(std::move(cb_properties)) {}
 
     ModelDesc() = default;
 };
