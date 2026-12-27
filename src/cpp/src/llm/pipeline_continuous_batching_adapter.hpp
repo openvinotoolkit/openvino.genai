@@ -121,8 +121,8 @@ public:
         }
 
         PerfMetrics perf_metrics;
-        // For GenerationResults, all perf_metrics are the same except tokenization and detokenization durations.
-        // Since we return here only one perf_metrics, we should accumulate all tokenization and detokenization times.
+        // For GenerationResults, all perf_metrics are the same except prompt token counts, tokenization and detokenization durations.
+        // Since we return here only one perf_metrics, we should accumulate all of them.
         OPENVINO_ASSERT(!generated.empty());
         perf_metrics = generated[0].perf_metrics;
         perf_metrics.load_time = m_load_time_ms;
@@ -131,6 +131,8 @@ public:
         // Need to collect them into a single perf_metric for DecodedResult.
         auto& raw_metrics = perf_metrics.raw_metrics;
         for (size_t i = 1; i < generated.size(); ++i){
+            perf_metrics.num_input_tokens += generated[i].perf_metrics.num_input_tokens;
+            perf_metrics.num_prefix_cache_hit_tokens += generated[i].perf_metrics.num_prefix_cache_hit_tokens;
             auto tok_durations = generated[i].perf_metrics.raw_metrics.tokenization_durations;
             auto detok_durations = generated[i].perf_metrics.raw_metrics.detokenization_durations;
             for (size_t j = 0; j < tok_durations.size(); ++j) {
@@ -288,10 +290,14 @@ public:
         }
         
         PerfMetrics perf_metrics;
-        // For EncodedGenerationResults, all perf_metrics are the same.
+        // For EncodedGenerationResults, all perf_metrics are the same except prompt token counts.
         OPENVINO_ASSERT(!generated.empty());
         perf_metrics = generated[0].perf_metrics;
         perf_metrics.load_time = m_load_time_ms;
+        for (size_t i = 1; i < generated.size(); ++i) {
+            perf_metrics.num_input_tokens += generated[i].perf_metrics.num_input_tokens;
+            perf_metrics.num_prefix_cache_hit_tokens += generated[i].perf_metrics.num_prefix_cache_hit_tokens;
+        }
 
         auto& raw_counters = perf_metrics.raw_metrics;
         raw_counters.generate_durations.clear();
