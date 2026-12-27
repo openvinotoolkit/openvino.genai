@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <fstream>
 #include <numeric>
 
 #include "openvino/runtime/core.hpp"
@@ -10,7 +11,9 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 
+#include "temporary_directory.hpp"
 #include "visual_language/inputs_embedder.hpp"
+#include "visual_language/vlm_model_source.hpp"
 #include "continuous_batching/model_runner.hpp"
 #include "continuous_batching/cache/block_manager.hpp"
 #include "utils.hpp"
@@ -417,4 +420,56 @@ TEST(TestModelRunnerHiddenStateExport, unscheduled_sequence_keeps_its_rows) {
     EXPECT_EQ(first_sequence->get_hidden_state_first_position(), 0);
     EXPECT_EQ(tensor_values<float>(second_sequence->get_hidden_state()), (std::vector<float>{9}));
     EXPECT_EQ(second_sequence->get_hidden_state_first_position(), 3);
+}
+
+TEST(TestModelRunnerPositionIds, uses_first_scheduled_embedding_group) {
+    // The test supplies embeddings directly; these stub graphs only initialize the embedder.
+    auto stub_output = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 1}, {0.0f});
+    auto stub = std::make_shared<ov::Model>(ov::OutputVector{stub_output}, ov::ParameterVector{});
+    TemporaryDirectory config_dir;
+    std::ofstream(config_dir.path() / "config.json") << R"({"model_type":"llava"})";
+    VLMModelPtrMapSource source({{"text_embeddings", stub}, {"vision_embeddings", stub}}, std::move(config_dir));
+
+    ov::ParameterVector params;
+    auto add_input = [&](const std::string& name, const ov::element::Type& type, const ov::PartialShape& shape) {
+        auto param = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        param->output(0).get_tensor().set_names({name});
+        params.push_back(param);
+    };
+    add_input("inputs_embeds", ov::element::f32, {-1, 1});
+    add_input("position_ids", ov::element::i64, {3, -1});
+    for (const auto* name : {"past_lens", "subsequence_begins", "block_indices", "block_indices_begins"}) {
+        add_input(name, ov::element::i32, {-1});
+    }
+    add_input("max_context_len", ov::element::i32, {});
+    auto logits = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 8}, {0.0f});
+    logits->output(0).get_tensor().set_names({"logits"});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{logits}, params);
+
+    ov::Core core;
+    auto request = core.compile_model(model, "CPU").create_infer_request();
+    ModelRunner runner(request, /*block_size=*/4, /*num_decoder_layers=*/1);
+    runner.set_inputs_embedder(std::make_shared<InputsEmbedder>(source, Tokenizer{}, "CPU", ov::AnyMap{}));
+
+    float embeddings[] = {1.0f, 2.0f};
+    const ov::Tensor prompt(ov::element::f32, {1, 2, 1}, embeddings);
+    int64_t positions[] = {1, 2, 3, 4, 5, 6};
+    const ov::Tensor position_ids(ov::element::i64, {3, 1, 2}, positions);
+    const auto config = utils::get_greedy_config();
+    auto inactive = std::make_shared<SequenceGroup>(0, prompt, config, std::nullopt, position_ids);
+    inactive->get_running_sequences().front()->set_status(SequenceStatus::WAITING);
+    auto active = std::make_shared<SequenceGroup>(1, prompt, config, std::nullopt, position_ids);
+    active->schedule_tokens(2);
+
+    ContinuousBatchingScheduler::Output out;
+    out.m_scheduled_sequence_groups_ids = {1};
+    out.m_total_num_scheduled_tokens = 2;
+    out.set_kv_block_tables(active->get_running_sequences().front()->get_id(),
+                            {BlocksPerLayer{std::make_shared<CacheBlock>(0)}});
+
+    std::ignore = runner.forward({inactive, active}, out);
+
+    auto actual = request.get_tensor("position_ids");
+    ASSERT_EQ(actual.get_shape(), (ov::Shape{3, 2}));
+    EXPECT_EQ(tensor_values<int64_t>(actual), (std::vector<int64_t>{1, 2, 3, 4, 5, 6}));
 }
