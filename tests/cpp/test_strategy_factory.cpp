@@ -89,11 +89,12 @@ TEST(StrategyFactoryTest, ExtractsCbPropertiesAndInheritsOnlySamplerThreads) {
     }
     EXPECT_EQ(properties.count("NUM_STREAMS"), 1u);
 
-    const auto inherited = cfg.cb_properties.for_inherited_draft(true);
+    const ov::genai::ContinuousBatchingProperties empty_draft_cb;
+    const auto inherited = empty_draft_cb.with_inherited_from(cfg.cb_properties, true);
     EXPECT_EQ(inherited.sampler_num_threads, std::optional<size_t>{3u});
     EXPECT_FALSE(inherited.les_predictor.has_value());
 
-    const auto explicit_draft = cfg.cb_properties.for_inherited_draft(false);
+    const auto explicit_draft = empty_draft_cb.with_inherited_from(cfg.cb_properties, false);
     EXPECT_FALSE(explicit_draft.sampler_num_threads.has_value());
     EXPECT_FALSE(explicit_draft.les_predictor.has_value());
 }
