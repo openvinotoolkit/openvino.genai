@@ -68,7 +68,7 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
                         !draft_model_desc.scheduler_config.use_cache_eviction,
                     "DFlash speculative decoding does not support cache eviction.");
     const std::string draft_device = draft_model_desc.device.empty() ? main_model_desc.device : draft_model_desc.device;
-    const bool draft_inherits_target_properties = draft_model_desc.properties.empty();
+    const bool draft_inherits_target_properties = draft_model_desc.inherits_main_properties();
     // PagedAttention is the only DFlash draft backend.
     auto [draft_properties, draft_attention_backend] = utils::extract_attention_backend(
         draft_inherits_target_properties ? main_model_desc.properties : draft_model_desc.properties);

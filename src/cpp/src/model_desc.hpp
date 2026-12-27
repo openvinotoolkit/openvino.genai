@@ -29,8 +29,8 @@ struct ContinuousBatchingProperties {
     std::optional<size_t> sampler_num_threads;
     std::optional<LESPredictor> les_predictor;
 
-    ContinuousBatchingProperties for_inherited_draft(bool inherits_main_properties) const {
-        return {inherits_main_properties ? sampler_num_threads : std::nullopt, std::nullopt};
+    bool empty() const {
+        return !sampler_num_threads.has_value() && !les_predictor.has_value();
     }
 
     ContinuousBatchingProperties with_inherited_from(const ContinuousBatchingProperties& main_properties,
@@ -51,6 +51,10 @@ struct ModelDesc {
     ov::genai::SchedulerConfig scheduler_config;
     ov::genai::GenerationConfig generation_config;
     ContinuousBatchingProperties cb_properties;
+
+    bool inherits_main_properties() const {
+        return properties.empty() && cb_properties.empty();
+    }
 
     ModelDesc(const std::shared_ptr<ov::Model>& model,
               const ov::genai::Tokenizer& tokenizer,

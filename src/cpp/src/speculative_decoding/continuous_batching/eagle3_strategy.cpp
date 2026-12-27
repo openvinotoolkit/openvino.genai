@@ -63,8 +63,9 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
     auto main_device = main_model_desc.device;
     std::string draft_device = draft_model_desc.device.empty() ? main_model_desc.device : draft_model_desc.device;
 
+    const bool draft_inherits_main_properties = draft_model_desc.inherits_main_properties();
     ov::AnyMap draft_properties =
-        draft_model_desc.properties.empty() ? main_model_desc.properties : draft_model_desc.properties;
+        draft_inherits_main_properties ? main_model_desc.properties : draft_model_desc.properties;
 
     // Apply composable draft graph primitives for EAGLE3
     utils::eagle3::transform_hidden_state(main_model, hidden_layers);
@@ -77,7 +78,7 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
     // to create `main_pipeline` with enabled validation_mode and `draft_pipeline` with disabled validation mode
 
     const auto draft_cb_properties =
-        draft_model_desc.cb_properties.with_inherited_from(main_model_desc.cb_properties, draft_model_desc.properties.empty());
+        draft_model_desc.cb_properties.with_inherited_from(main_model_desc.cb_properties, draft_inherits_main_properties);
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         m_main_pipeline = std::make_shared<ContinuousBatchingForEagle3DecodingImpl>(main_model,
                                                                                     m_inputs_embedder,

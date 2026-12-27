@@ -86,8 +86,9 @@ ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(const ov::genai::Mo
 
     auto main_device = main_model_desc.device;
     std::string draft_device = draft_model_desc.device.empty() ? main_model_desc.device : draft_model_desc.device;
+    const bool draft_inherits_main_properties = draft_model_desc.inherits_main_properties();
     ov::AnyMap draft_properties =
-        draft_model_desc.properties.empty() ? main_model_desc.properties : draft_model_desc.properties;
+        draft_inherits_main_properties ? main_model_desc.properties : draft_model_desc.properties;
 
     const Tokenizer& main_model_tokenizer = main_model_desc.tokenizer;
     const Tokenizer& draft_model_tokenizer = draft_model_desc.tokenizer;
@@ -141,7 +142,7 @@ ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(const ov::genai::Mo
                     "MTP main and draft pipelines must use the same enable_prefix_caching setting");
 
     const auto draft_cb_properties =
-        draft_model_desc.cb_properties.with_inherited_from(main_model_desc.cb_properties, draft_model_desc.properties.empty());
+        draft_model_desc.cb_properties.with_inherited_from(main_model_desc.cb_properties, draft_inherits_main_properties);
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         m_main_pipeline = std::make_shared<ContinuousBatchingForMtpDecodingImpl>(main_model,
                                                                                  inputs_embedder,

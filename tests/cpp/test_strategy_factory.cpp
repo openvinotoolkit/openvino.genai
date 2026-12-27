@@ -536,4 +536,60 @@ TEST(StrategyFactoryTest, ContinuousBatchingRejectsSdpaBackendAndStripsNestedSam
                 gen_cfg);
         },
         "les_predictor is not supported with stateful speculative decoding pipelines");
+
+    // Stripping sampler_num_threads or les_predictor into cb_properties must not flip a draft into inheriting
+    // target compile properties when its remaining plugin-property map becomes empty.
+    {
+        ov::AnyMap empty_draft_props = {
+            ov::genai::draft_model(draft_xml, draft_weights, tokenizer, "CPU", ov::AnyMap{}),
+        };
+        const auto empty_extracted = ov::genai::ModelResolver::extract_genai_properties(empty_draft_props, "CPU");
+        ASSERT_TRUE(empty_extracted.draft.has_value());
+        EXPECT_TRUE(empty_extracted.draft->properties.empty());
+        EXPECT_TRUE(empty_extracted.draft->inherits_main_properties());
+
+        ov::AnyMap explicit_dev_sampler_props = {
+            ov::genai::draft_model(
+                draft_xml, draft_weights, tokenizer, "CPU", ov::AnyMap{{"sampler_num_threads", size_t{2}}}),
+        };
+        const auto explicit_extracted =
+            ov::genai::ModelResolver::extract_genai_properties(explicit_dev_sampler_props, "CPU");
+        ASSERT_TRUE(explicit_extracted.draft.has_value());
+        EXPECT_TRUE(explicit_extracted.draft->properties.empty());
+        EXPECT_EQ(explicit_extracted.draft->cb_properties.sampler_num_threads, std::optional<size_t>{2u});
+        EXPECT_FALSE(explicit_extracted.draft->inherits_main_properties());
+
+        ov::AnyMap inherited_dev_sampler_props = {
+            ov::genai::draft_model(
+                draft_xml, draft_weights, tokenizer, "", ov::AnyMap{{"sampler_num_threads", size_t{2}}}),
+        };
+        const auto inherited_extracted =
+            ov::genai::ModelResolver::extract_genai_properties(inherited_dev_sampler_props, "CPU");
+        ASSERT_TRUE(inherited_extracted.draft.has_value());
+        EXPECT_TRUE(inherited_extracted.draft->properties.empty());
+        EXPECT_EQ(inherited_extracted.draft->cb_properties.sampler_num_threads, std::optional<size_t>{2u});
+        EXPECT_FALSE(inherited_extracted.draft->inherits_main_properties());
+
+        ov::AnyMap les_only_props = {
+            ov::genai::draft_model(draft_xml,
+                                   draft_weights,
+                                   tokenizer,
+                                   "CPU",
+                                   ov::AnyMap{ov::genai::les_predictor(ov::genai::LESPredictor{})}),
+        };
+        const auto les_extracted = ov::genai::ModelResolver::extract_genai_properties(les_only_props, "CPU");
+        ASSERT_TRUE(les_extracted.draft.has_value());
+        EXPECT_TRUE(les_extracted.draft->properties.empty());
+        EXPECT_TRUE(les_extracted.draft->cb_properties.les_predictor.has_value());
+        EXPECT_FALSE(les_extracted.draft->inherits_main_properties());
+
+        ov::AnyMap mtp_flag_only_props = {
+            ov::genai::draft_model(draft_xml, draft_weights, tokenizer, "CPU", ov::AnyMap{{"mtp_mode", true}}),
+        };
+        auto mtp_extracted = ov::genai::ModelResolver::extract_genai_properties(mtp_flag_only_props, "CPU");
+        const auto mtp_strategy_cfg =
+            ov::genai::ContinuousBatchingStrategyFactory::resolve_strategy(mtp_extracted, {});
+        EXPECT_TRUE(mtp_strategy_cfg.draft.properties.empty());
+        EXPECT_TRUE(mtp_strategy_cfg.draft.inherits_main_properties());
+    }
 }

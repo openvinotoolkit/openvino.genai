@@ -152,7 +152,7 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::SpeculativeDecodingImpl(con
     // todo: remove this condition after support of CVS-154103
     OPENVINO_ASSERT(are_tokenizers_equal(main_model_tokenizer, draft_model_tokenizer), "Tokenizers for draft and main models are different!");
     m_tokenizer = main_model_tokenizer;
-    const bool draft_inherits_main_properties = draft_model_desc.properties.empty();
+    const bool draft_inherits_main_properties = draft_model_desc.inherits_main_properties();
     ov::AnyMap draft_properties =
         draft_inherits_main_properties ? main_model_desc.properties : draft_model_desc.properties;
     // to create `main_pipeline` with enabled validation_mode and `draft_pipeline` with disabled validation mode
