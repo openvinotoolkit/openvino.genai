@@ -31,6 +31,7 @@ public:
         m_perf_metrics.raw_metrics.m_inference_durations = {{ MicroSeconds(0.0f) }};
         m_pipeline = std::make_shared<ContinuousBatchingForPromptLookupImpl>(
             model, tokenizer, scheduler_config, device, properties, generation_config, cb_properties);
+        m_generation_config = m_pipeline->get_config();
     };
 
     PromptLookupImpl(const std::shared_ptr<ov::Model>& model,

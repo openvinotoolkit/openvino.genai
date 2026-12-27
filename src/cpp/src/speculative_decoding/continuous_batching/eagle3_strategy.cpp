@@ -115,6 +115,7 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::Eagle3DecodingImpl(const ov::gen
                                                                                      false,
                                                                                      draft_cb_properties);
     }
+    m_generation_config = m_main_pipeline->get_config();
     ov::genai::ModelDesc kv_model_desc;
     kv_model_desc.model = kv_model;
     kv_model_desc.device = std::move(main_device);

@@ -201,6 +201,7 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
                                                                                     candidate_selector,
                                                                                     draft_cb_properties);
     }
+    m_generation_config = m_main_pipeline->get_config();
     m_main_pipeline->set_hidden_state_export_needed(true);
 
     m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();

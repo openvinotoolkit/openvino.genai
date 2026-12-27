@@ -179,6 +179,7 @@ ContinuousBatchingPipeline::MtpDecodingImpl::MtpDecodingImpl(const ov::genai::Mo
                                                                                   false,
                                                                                   draft_cb_properties);
     }
+    m_generation_config = m_main_pipeline->get_config();
 
     m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
     m_perf_metrics.raw_metrics.m_inference_durations = {{MicroSeconds(0.0f)}};

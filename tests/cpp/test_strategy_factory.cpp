@@ -225,6 +225,9 @@ TEST_P(UnboundCbConstructorTest, PlainAndPromptLookupBatchParity) {
                                             config_dir,
                                             {{"prompt_lookup", true}, {"sampler_num_threads", size_t{2}}},
                                             gen_cfg);
+    EXPECT_EQ(pl_pipe.get_config().max_new_tokens, gen_cfg.max_new_tokens);
+    EXPECT_EQ(pl_pipe.get_config().ignore_eos, gen_cfg.ignore_eos);
+    EXPECT_EQ(pl_pipe.get_config().eos_token_id, tokenizer.get_eos_token_id());
 
     const std::vector<ov::Tensor> prompts = {make_prompt_ids({8, 9, 8, 9}), make_prompt_ids({8, 9, 8, 9, 8, 9, 8})};
     const auto plain_res = plain_pipe.generate(prompts, {gen_cfg, gen_cfg});
@@ -298,6 +301,12 @@ TEST_P(UnboundCbConstructorTest, EnforcesStrategyRequirementsAndRunsTokenMtp) {
         config_dir,
         {ov::genai::draft_model(mtp_xml, mtp_weights, tokenizer, "CPU", mtp_props)},
         gen_cfg);
+    const auto resolved_mtp_cfg = mtp_pipe.get_config();
+    EXPECT_EQ(resolved_mtp_cfg.max_new_tokens, gen_cfg.max_new_tokens);
+    EXPECT_EQ(resolved_mtp_cfg.ignore_eos, gen_cfg.ignore_eos);
+    EXPECT_EQ(resolved_mtp_cfg.eos_token_id, tokenizer.get_eos_token_id());
+    ASSERT_TRUE(resolved_mtp_cfg.num_assistant_tokens.has_value());
+    EXPECT_GT(*resolved_mtp_cfg.num_assistant_tokens, 0u);
     const auto mtp_res = mtp_pipe.generate(prompts, {mtp_gen_cfg, mtp_gen_cfg});
     ASSERT_EQ(mtp_res.size(), 2u);
     EXPECT_EQ(mtp_res[0].m_generation_ids[0], plain_res[0].m_generation_ids[0]);
@@ -312,6 +321,36 @@ TEST_P(UnboundCbConstructorTest, EnforcesStrategyRequirementsAndRunsTokenMtp) {
         mtp_pipe.step();
     }
     EXPECT_EQ(handle->get_status(), ov::genai::GenerationStatus::FINISHED);
+
+    if (tc.kind == UnboundConstructorKind::IN_MEMORY_MODEL_STR_TOKENS) {
+        // LLMPipeline's ContinuousBatchingAdapter reads the outer wrapper's get_config(); verify token-frontend MTP
+        // preserves resolved generation_config defaults and can generate() without an explicit per-call config.
+        auto [main_xml, main_weights] = serialize_model(make_stateful_sdpa_language_model(false));
+        ov::genai::GenerationConfig llm_default_cfg;
+        llm_default_cfg.max_new_tokens = 4;
+        llm_default_cfg.do_sample = true;
+        llm_default_cfg.temperature = 0.7f;
+        llm_default_cfg.top_k = 4;
+        llm_default_cfg.ignore_eos = true;
+        llm_default_cfg.apply_chat_template = false;
+        ov::genai::LLMPipeline llm_mtp(
+            main_xml,
+            main_weights,
+            tokenizer,
+            "CPU",
+            {ov::genai::scheduler_config(scheduler_cfg),
+             ov::genai::draft_model(mtp_xml, mtp_weights, tokenizer, "CPU", mtp_props)},
+            llm_default_cfg);
+        const auto llm_cfg = llm_mtp.get_generation_config();
+        EXPECT_EQ(llm_cfg.max_new_tokens, 4u);
+        EXPECT_TRUE(llm_cfg.do_sample);
+        EXPECT_FLOAT_EQ(llm_cfg.temperature, 0.7f);
+        EXPECT_EQ(llm_cfg.eos_token_id, tokenizer.get_eos_token_id());
+        ASSERT_TRUE(llm_cfg.num_assistant_tokens.has_value());
+        EXPECT_GT(*llm_cfg.num_assistant_tokens, 0u);
+        const auto llm_out = llm_mtp.generate(std::string("abab"));
+        ASSERT_EQ(llm_out.texts.size(), 1u);
+    }
 
     // EAGLE3 without a directory or explicit hidden_layers_list explains what property to set.
     auto [eagle_xml, eagle_weights] = serialize_model(make_stateful_sdpa_language_model(false));
