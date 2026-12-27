@@ -160,7 +160,8 @@ def resolve_model_dir(model_path: str | Path) -> Path:
     # Accepts a model dir or a path to an OpenVINO .xml; returns the dir holding the model.
     p = Path(model_path)
     if p.name.endswith("xml"):
-        return p.parents[2]
+        # The IR file sits in the model directory (openvino_model.xml next to config.json).
+        return p.parent
     return p
 
 

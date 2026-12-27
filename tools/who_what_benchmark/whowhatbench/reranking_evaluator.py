@@ -96,16 +96,19 @@ class RerankingEvaluator(BaseEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, result_folder)
+        if self.num_samples is not None:
+            predictions = predictions.iloc[: self.num_samples]
+        compared_rows = min(len(self.gt_data), len(predictions))
+        gt_data = self.gt_data.iloc[:compared_rows]
+        predictions = predictions.iloc[:compared_rows]
         self.predictions = predictions
 
-        all_metrics, all_metrics_per_query = self.similarity.evaluate(
-            self.gt_data, predictions
-        )
+        all_metrics, all_metrics_per_query = self.similarity.evaluate(gt_data, predictions)
 
         self.last_cmp = all_metrics_per_query
         self.last_cmp["query"] = predictions["query"].values
         self.last_cmp["passages"] = predictions["passages"].values
-        self.last_cmp["source_model"] = self.gt_data["top_n_scores_path"].values
+        self.last_cmp["source_model"] = gt_data["top_n_scores_path"].values
         self.last_cmp["optimized_model"] = predictions["top_n_scores_path"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
 

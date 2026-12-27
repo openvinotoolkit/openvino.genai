@@ -32,7 +32,42 @@ Both fields have one entry per generated token:
 - `token_id_logprobs[i][k]` is the log-probability of `logprob_token_ids[k]` at the position of generated token `i`.
 
 :::info
-`top_logprobs` and `logprob_token_ids` are supported with greedy and multinomial decoding. They are not supported with `echo`, beam search, speculative decoding and prompt lookup decoding.
+`top_logprobs` and `logprob_token_ids` are supported with greedy and multinomial decoding. They are not supported with beam search, speculative decoding and prompt lookup decoding.
+:::
+
+## Prompt tokens
+
+With `echo` the output starts with the prompt tokens, and `top_logprobs` and `token_id_logprobs` have an entry for each of them as well. The entry of a prompt token describes the model output for the position of that token, given the prompt tokens before it. The entry of the first prompt token is empty, because no token precedes it.
+
+Set `max_new_tokens` to `0` to process the prompt without generating. The model output after the last prompt token is then not returned. It belongs to the first generated token, so set `max_new_tokens` to `1` to get it.
+
+This gives the distribution of the model over the whole vocabulary at every position of a text, for example to compute the KL divergence between two models:
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        generation_config = ov_genai.GenerationConfig(max_new_tokens=1, echo=True)
+        generation_config.top_logprobs = sys.maxsize
+        result = pipe.generate([input_ids], [generation_config])[0]
+        # One row for each input token: the model output after that token.
+        logprobs = np.stack([entry.logprobs for entry in result.top_logprobs[0][1:]])
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        ov::genai::GenerationConfig generation_config;
+        generation_config.max_new_tokens = 1;
+        generation_config.echo = true;
+        generation_config.top_logprobs = std::numeric_limits<size_t>::max();
+        const ov::genai::EncodedGenerationResult result = pipe.generate({input_ids}, {generation_config})[0];
+        // After the first entry, one entry for each input token: the model output after that token.
+        const std::vector<ov::genai::TokenLogprobs>& entries = result.m_top_logprobs[0];
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+:::info
+`echo` is supported by `ContinuousBatchingPipeline` and by `LLMPipeline` with the paged attention backend. `echo` with `top_logprobs` or `logprob_token_ids` requires `SchedulerConfig.enable_prefix_caching` to be `False`. `LLMPipeline` enables it by default.
 :::
 
 ## Examples
