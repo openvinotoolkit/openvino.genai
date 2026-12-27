@@ -448,13 +448,39 @@ void init_asr_pipeline(py::module_& m) {
             return res;
         });
 
+    const ASRStreamingConfig default_streaming_config{};
     py::class_<ASRStreamingConfig>(m, "ASRStreamingConfig", asr_streaming_config_docstring)
-        .def(py::init<>())
+        .def(py::init([](float chunk_size_sec,
+                         size_t window_max_chunk_num,
+                         size_t window_rollback_chunk_num,
+                         size_t warmup_pass_num,
+                         size_t context_rollback_token_num) {
+                 ASRStreamingConfig config;
+                 config.chunk_size_sec = chunk_size_sec;
+                 config.window_max_chunk_num = window_max_chunk_num;
+                 config.window_rollback_chunk_num = window_rollback_chunk_num;
+                 config.warmup_pass_num = warmup_pass_num;
+                 config.context_rollback_token_num = context_rollback_token_num;
+                 return config;
+             }),
+             py::kw_only(),
+             py::arg("chunk_size_sec") = default_streaming_config.chunk_size_sec,
+             py::arg("window_max_chunk_num") = default_streaming_config.window_max_chunk_num,
+             py::arg("window_rollback_chunk_num") = default_streaming_config.window_rollback_chunk_num,
+             py::arg("warmup_pass_num") = default_streaming_config.warmup_pass_num,
+             py::arg("context_rollback_token_num") = default_streaming_config.context_rollback_token_num)
         .def_readwrite("chunk_size_sec", &ASRStreamingConfig::chunk_size_sec)
         .def_readwrite("window_max_chunk_num", &ASRStreamingConfig::window_max_chunk_num)
         .def_readwrite("window_rollback_chunk_num", &ASRStreamingConfig::window_rollback_chunk_num)
         .def_readwrite("warmup_pass_num", &ASRStreamingConfig::warmup_pass_num)
-        .def_readwrite("context_rollback_token_num", &ASRStreamingConfig::context_rollback_token_num);
+        .def_readwrite("context_rollback_token_num", &ASRStreamingConfig::context_rollback_token_num)
+        .def("__repr__", [](const ASRStreamingConfig& config) {
+            return py::str("ASRStreamingConfig(chunk_size_sec=" + std::to_string(config.chunk_size_sec) +
+                           ", window_max_chunk_num=" + std::to_string(config.window_max_chunk_num) +
+                           ", window_rollback_chunk_num=" + std::to_string(config.window_rollback_chunk_num) +
+                           ", warmup_pass_num=" + std::to_string(config.warmup_pass_num) +
+                           ", context_rollback_token_num=" + std::to_string(config.context_rollback_token_num) + ")");
+        });
 
     py::class_<ASRStreamingResult>(m, "ASRStreamingResult", asr_streaming_result_docstring)
         .def(py::init<>())
