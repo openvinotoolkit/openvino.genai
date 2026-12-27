@@ -3,8 +3,17 @@
 
 #pragma once
 
+#include <cstdint>
+#include <exception>
+#include <future>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "fast_draft_strategy.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/runtime/tensor.hpp"
 
 namespace ov::genai {
 class KVUpdateWrapper {
@@ -41,6 +50,56 @@ private:
     ov::CompiledModel m_compiled_model;
     mutable ov::InferRequest m_request;
 };
+
+namespace detail {
+
+// The next step mutates requests before waiting for this future. Read the pipeline only on the
+// decoding thread and pass the worker the update vectors and tensor handles it needs for inference.
+template <class Pipeline, class Wrapper>
+std::future<void> launch_eagle3_kv_update(const std::shared_ptr<Pipeline>& pipeline,
+                                         const std::shared_ptr<Wrapper>& wrapper) {
+    try {
+        const auto requests = pipeline->get_generated_requests();
+        std::vector<int32_t> indices, begins;
+        pipeline->collect_block_update_info(requests, indices, begins);
+        if (indices.empty()) {
+            return {};
+        }
+
+        auto blocks = pipeline->get_tensor_by_name("block_indices");
+        auto block_begins = pipeline->get_tensor_by_name("block_indices_begins");
+        std::vector<ov::Tensor> keys, values;
+        for (const auto& input : wrapper->get_compiled_model().inputs()) {
+            const auto name = input.get_any_name();
+            if (name.find("key_cache.") != 0) {
+                continue;
+            }
+            const auto layer = std::stoul(name.substr(std::string("key_cache.").size()));
+            if (layer >= keys.size()) {
+                keys.resize(layer + 1);
+                values.resize(layer + 1);
+            }
+            keys[layer] = pipeline->get_tensor_by_name(name);
+            values[layer] = pipeline->get_tensor_by_name("value_cache." + std::to_string(layer));
+        }
+
+        return std::async(std::launch::async,
+                          [wrapper, blocks, block_begins, indices = std::move(indices), begins = std::move(begins),
+                           keys = std::move(keys), values = std::move(values)]() mutable {
+                              ov::Tensor update_indices(ov::element::i32, {indices.size()}, indices.data());
+                              ov::Tensor update_begins(ov::element::i32, {begins.size()}, begins.data());
+                              wrapper->infer(blocks, block_begins, update_indices, update_begins, keys, values);
+                          });
+    } catch (...) {
+        // Report preparation errors at the same synchronization point as inference errors.
+        std::promise<void> failed_update;
+        failed_update.set_exception(std::current_exception());
+        return failed_update.get_future();
+    }
+}
+
+}  // namespace detail
+
 class ContinuousBatchingPipeline::Eagle3DecodingImpl : public ContinuousBatchingPipeline::SpeculativeDecodingImpl {
 public:
     template<class Impl>

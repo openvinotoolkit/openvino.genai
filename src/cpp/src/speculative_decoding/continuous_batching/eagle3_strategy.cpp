@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
-#include <future>
 
 #include "continuous_batching/pipeline_base.hpp"
 #include "eagle3_strategy.hpp"
@@ -480,67 +479,6 @@ void ContinuousBatchingPipeline::Eagle3DecodingImpl::step() {
     // general step for speculative decoding
     ContinuousBatchingPipeline::SpeculativeDecodingImpl::step();
     auto main_pipeline = std::static_pointer_cast<ContinuousBatchingForEagle3DecodingImpl>(m_main_pipeline);
-    // specific step for eagle3 to update main model kv cache after validation.
-    // Read the main pipeline here, on the thread that runs step(): the next step() changes its requests and
-    // sequences (update_request(), sync_generated_embeddings()) before it waits for m_sync_future, so the
-    // asynchronous task gets copies and runs only the KV update inference.
-    try {
-        const auto main_generated_requests = main_pipeline->get_generated_requests();
-        std::vector<int32_t> block_update_indices, block_update_begins;
-        main_pipeline->collect_block_update_info(main_generated_requests, block_update_indices, block_update_begins);
-
-        if (block_update_indices.empty()) {
-            return;
-        }
-
-        ov::Tensor block_indices_tensor = main_pipeline->get_tensor_by_name("block_indices");
-        ov::Tensor block_indices_begins_tensor = main_pipeline->get_tensor_by_name("block_indices_begins");
-
-        // Collect KV caches directly from main model's infer request
-        // The infer request already has all KV cache tensors set by cache_manager
-        std::vector<ov::Tensor> key_caches, value_caches;
-        for (const auto& input : m_kv_update_wrapper->get_compiled_model().inputs()) {
-            auto input_name = input.get_any_name();
-            if (input_name.find("key_cache.") == 0) {
-                // Extract layer_id from "key_cache.N" format (note: uses dot, not underscore)
-                size_t layer_id = std::stoul(input_name.substr(std::string("key_cache.").size()));
-                if (layer_id >= key_caches.size()) {
-                    key_caches.resize(layer_id + 1);
-                    value_caches.resize(layer_id + 1);
-                }
-                // Get tensors directly from main model's infer request instead of going through scheduler
-                key_caches[layer_id] = main_pipeline->get_tensor_by_name(input_name);
-                value_caches[layer_id] = main_pipeline->get_tensor_by_name("value_cache." + std::to_string(layer_id));
-            }
-        }
-
-        // Launch KV update asynchronously
-        m_sync_future = std::async(std::launch::async,
-                                   [wrapper = m_kv_update_wrapper,
-                                    block_indices_tensor = std::move(block_indices_tensor),
-                                    block_indices_begins_tensor = std::move(block_indices_begins_tensor),
-                                    block_update_indices = std::move(block_update_indices),
-                                    block_update_begins = std::move(block_update_begins),
-                                    key_caches = std::move(key_caches),
-                                    value_caches = std::move(value_caches)]() mutable {
-                                       ov::Tensor block_update_indices_tensor(ov::element::i32,
-                                                                              {block_update_indices.size()},
-                                                                              block_update_indices.data());
-                                       ov::Tensor block_update_indices_begins_tensor(ov::element::i32,
-                                                                                     {block_update_begins.size()},
-                                                                                     block_update_begins.data());
-                                       wrapper->infer(block_indices_tensor,
-                                                      block_indices_begins_tensor,
-                                                      block_update_indices_tensor,
-                                                      block_update_indices_begins_tensor,
-                                                      key_caches,
-                                                      value_caches);
-                                   });
-    } catch (...) {
-        // Report the failure where the asynchronous version did: at the next wait for m_sync_future.
-        std::promise<void> failed_update;
-        failed_update.set_exception(std::current_exception());
-        m_sync_future = failed_update.get_future();
-    }
+    m_sync_future = detail::launch_eagle3_kv_update(main_pipeline, m_kv_update_wrapper);
 }
 }  // namespace ov::genai
