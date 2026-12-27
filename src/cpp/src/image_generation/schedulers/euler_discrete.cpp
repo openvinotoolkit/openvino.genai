@@ -142,7 +142,8 @@ void EulerDiscreteScheduler::set_timesteps(size_t num_inference_steps, float str
     }
     case TimestepSpacing::TRAILING: {
         float step_ratio = static_cast<float>(m_config.num_train_timesteps) / static_cast<float>(m_num_inference_steps);
-        for (float i = m_config.num_train_timesteps; i > 0; i -= step_ratio) {
+        for (size_t step = 0; step < m_num_inference_steps; ++step) {
+            const float i = m_config.num_train_timesteps - step * step_ratio;
             m_timesteps.push_back(static_cast<int64_t>(std::round(i)) - 1);
         }
         break;
