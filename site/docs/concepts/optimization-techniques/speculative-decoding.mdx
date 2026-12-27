@@ -34,7 +34,9 @@ All six strategies are available through the `LLMPipeline` Python and C++ APIs.
 Prompt Lookup Decoding, EAGLE3, DFlash, DSpark and DFlash-2 are additionally supported in `VLMPipeline` (e.g. Qwen3-VL, Qwen3.5, MiniCPM-V 4.7).
 
 The Continuous Batching backend supports multi-request batching; the Stateful backend is single-request.
-Multinomial sampling is supported on the Continuous Batching backend, except with EAGLE3 tree drafting; the Stateful backend supports greedy decoding only.
+Multinomial sampling is supported on the Continuous Batching backend, except with EAGLE3 tree drafting.
+Speculative decoding requires `num_return_sequences=1`, regardless of the target architecture.
+The Stateful backend supports greedy decoding only.
 :::
 
 Every strategy is configured in two places: the drafter is selected when the pipeline is **constructed**, and the drafting behavior is tuned **per request** through `GenerationConfig`.
@@ -56,8 +58,8 @@ cached prefixes across requests with shared prompts. For hybrid-attention models
 also depends on linear-attention state checkpoints; see
 [Hybrid Attention Model Cache Management](./hybrid-attention-models-cache.md) for checkpoint
 granularity and memory-budget guidance.
-With prefix caching, speculative decoding of hybrid-attention models supports greedy decoding only.
-To use multinomial sampling, set `enable_prefix_caching` to `false`; `LLMPipeline` and `VLMPipeline` enable it when no `SchedulerConfig` is passed.
+For hybrid-attention targets, use a fixed `num_assistant_tokens` rather than `assistant_confidence_threshold`.
+`LLMPipeline` and `VLMPipeline` enable prefix caching when no `SchedulerConfig` is passed.
 
 With MTP, DFlash, DSpark and DFlash-2 drafting, the main and draft models must use the same `enable_prefix_caching` setting.
 The pipeline restores both models to a common reusable prefix before processing a request.
@@ -429,7 +431,6 @@ As the block grows, the accepted tokens per step rise and then plateau, while th
 ### Sampling
 
 DFlash supports multinomial sampling as well as greedy decoding: the draft samples its candidates, and the target validates them with speculative sampling, as described in the [Overview](#overview).
-With prefix caching, a hybrid-attention target such as Qwen3.5 supports greedy decoding only; see [Prefix Caching with Speculative Decoding](#prefix-caching-with-speculative-decoding).
 
 :::warning Runtime limits
 DFlash uses the Continuous Batching backend on CPU and GPU; NPU and the Stateful backend are not supported.
