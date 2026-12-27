@@ -294,7 +294,7 @@ class OptimumTextGenerationChatAdapter(ChatGenerationAdapter):
 
         # ===== Detokenization =====
         tok_decode_start = time.perf_counter()
-        generated_text = self.tokenizer.batch_decode([answer_result])
+        generated_text = self.tokenizer.batch_decode([answer_result], skip_special_tokens=True)
         tok_decode_end = time.perf_counter()
         tok_decode_time = (tok_decode_end - tok_decode_start) * 1000
         self.chat_history.append({"role": "assistant", "content": generated_text[0]})
