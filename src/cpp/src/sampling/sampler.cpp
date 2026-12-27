@@ -1358,6 +1358,8 @@ Token Sampler::_multinomial_sample(SequenceGroup::Ptr sequence_group,
         sampler_output.m_forked_sequences.insert(
             {forked_sequence_id,
              create_n_forked_sequences(sequence_group, ctx.logit_processor, sampled_tokens, position_logprobs)});
+        // The caller counts one token per running sequence, so add the first tokens of the forked ones.
+        sampler_output.num_generated_tokens += num_return_sequences - 1;
     }
     return sampled_tokens.front();
 }

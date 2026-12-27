@@ -1157,6 +1157,22 @@ def test_perf_metrics(
 
 
 @pytest.mark.parametrize("llm_model", ["optimum-intel-internal-testing/tiny-random-gemma2"], indirect=True)
+@pytest.mark.parametrize("pipeline_type", [PipelineType.STATEFUL, PipelineType.PAGED_ATTENTION])
+def test_perf_metrics_num_return_sequences(
+    llm_model: OVConvertedModelSchema,
+    pipeline_type: PipelineType,
+) -> None:
+    ov_pipe = create_ov_pipeline(llm_model.models_path, pipeline_type)
+    input_ids = ov_pipe.get_tokenizer().encode("Why is the Sun yellow?").input_ids
+
+    result = ov_pipe.generate(input_ids, max_new_tokens=8, ignore_eos=True, do_sample=True, num_return_sequences=3)
+
+    num_returned_tokens = sum(len(tokens) for tokens in result.tokens)
+    assert num_returned_tokens == 3 * 8
+    assert result.perf_metrics.get_num_generated_tokens() == num_returned_tokens
+
+
+@pytest.mark.parametrize("llm_model", ["optimum-intel-internal-testing/tiny-random-gemma2"], indirect=True)
 @pytest.mark.parametrize("generation_config,prompt", PERF_METRICS_STRUCTURED_OUTPUT_TEST_CASES)
 def test_perf_metrics_with_structured_output(
     ov_pipe: ov_genai.LLMPipeline,
