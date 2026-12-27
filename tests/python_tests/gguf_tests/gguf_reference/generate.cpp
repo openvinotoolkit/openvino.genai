@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
         // The generic fixture sets residual/SWA metadata even for architectures
         // that ignore it. MiniCPM has its own backward-compatible scale defaults.
         gguf_remove_key(metadata.get(), (prefix + "residual_scale").c_str());
-        if (arch != LLM_ARCH_GEMMA2 && arch != LLM_ARCH_OPENAI_MOE) {
+        if (arch != LLM_ARCH_GEMMA2 && arch != LLM_ARCH_OPENAI_MOE && arch != LLM_ARCH_DEEPSEEK41) {
             gguf_remove_key(metadata.get(), (prefix + "attention.sliding_window").c_str());
             gguf_remove_key(metadata.get(), (prefix + "attention.sliding_window_pattern").c_str());
         }
@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
             gguf_remove_key(metadata.get(), (prefix + "leading_dense_block_count").c_str());
         if (arch != LLM_ARCH_ERNIE4_5_MOE)
             gguf_remove_key(metadata.get(), (prefix + "interleave_moe_layer_step").c_str());
-        if (moe && arch != LLM_ARCH_BAILINGMOE2)
+        if (moe && arch != LLM_ARCH_BAILINGMOE2 && arch != LLM_ARCH_DEEPSEEK41)
             gguf_set_val_u32(metadata.get(), (prefix + "expert_gating_func").c_str(), 1);
         if (moe) {
             gguf_set_val_u32(metadata.get(), (prefix + "expert_count").c_str(), 4);
@@ -83,8 +83,8 @@ int main(int argc, char** argv) {
         // decoder configuration. F32 weights do not need the randomly initialized
         // quantization scale tensors.
         const bool keep_biases = arch == LLM_ARCH_OPENAI_MOE || arch == LLM_ARCH_JAIS2;
-        const bool keep_expert_bias =
-            arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_MINIMAX_M2;
+        const bool keep_expert_bias = arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_LFM2MOE ||
+                                      arch == LLM_ARCH_MINIMAX_M2 || arch == LLM_ARCH_DEEPSEEK41;
         for (const auto& [name, tensor] : model_and_ctx.first->tensors_by_name) {
             if ((!keep_biases && name.find("ssm_dt.bias") == std::string::npos &&
                  name.find("ssm_conv1d.bias") == std::string::npos &&

@@ -30,6 +30,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="CPU reference b
 # Native frontend architectures that the pinned llama.cpp generator can export.
 ARCHITECTURES = [
     "bailingmoe2",
+    "deepseek41",
     "ernie4_5-moe",
     "exaone4",
     "gemma",
@@ -59,6 +60,7 @@ ARCHITECTURES = [
 ]
 MOE_ARCHITECTURES = {
     "bailingmoe2",
+    "deepseek41",
     "ernie4_5-moe",
     "glm4moe",
     "gpt-oss",
