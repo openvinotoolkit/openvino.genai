@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <optional>
 
 #include "openvino/genai/generation_config.hpp"
 #include "sampling/logit_transformers.hpp"
@@ -18,6 +20,10 @@ protected:
 
     std::shared_ptr<std::map<int64_t, size_t>> m_unique_generated_token_ids = std::shared_ptr<std::map<int64_t, size_t>>(new std::map<int64_t, size_t>);
     std::shared_ptr<std::set<int64_t>> m_unique_prompt_token_ids = std::shared_ptr<std::set<int64_t>>(new std::set<int64_t>);
+    // m_unique_generated_token_ids counts the tokens of the active sequence. The parallel samples of a request
+    // (num_return_sequences > 1) share the logit processor, so the counts of the other sequences are kept here.
+    std::optional<uint64_t> m_active_sequence_id;
+    std::map<uint64_t, std::map<int64_t, size_t>> m_inactive_generated_token_ids;
     size_t m_generated_tokens = 0;
     // The prompt followed by the generated tokens of the sequence sampled next. Set only for the n-gram ban.
     std::shared_ptr<LogitTransformers::TokenIds> m_token_ids = nullptr;
@@ -154,6 +160,34 @@ public:
                 transformer->apply(logits);
             }
         }
+    }
+
+    // Makes the penalties and register_new_generated_token() use the generated tokens of the given sequence. A sequence
+    // seen for the first time starts with the tokens of the sequence it was forked from, if any.
+    void set_active_sequence(uint64_t sequence_id, std::optional<uint64_t> parent_sequence_id = std::nullopt) {
+        if (!m_active_sequence_id) {
+            // The tokens registered so far belong to the first sequence.
+            m_active_sequence_id = sequence_id;
+            return;
+        }
+        if (*m_active_sequence_id == sequence_id) {
+            return;
+        }
+        std::map<int64_t, size_t> token_ids;
+        if (auto it = m_inactive_generated_token_ids.find(sequence_id); it != m_inactive_generated_token_ids.end()) {
+            token_ids = std::move(it->second);
+            m_inactive_generated_token_ids.erase(it);
+        } else if (parent_sequence_id && *parent_sequence_id == *m_active_sequence_id) {
+            token_ids = *m_unique_generated_token_ids;
+        } else if (parent_sequence_id) {
+            if (auto parent = m_inactive_generated_token_ids.find(*parent_sequence_id);
+                parent != m_inactive_generated_token_ids.end()) {
+                token_ids = parent->second;
+            }
+        }
+        m_inactive_generated_token_ids[*m_active_sequence_id] = std::move(*m_unique_generated_token_ids);
+        *m_unique_generated_token_ids = std::move(token_ids);
+        m_active_sequence_id = sequence_id;
     }
 
     void update_generated_len(size_t updated_len) {

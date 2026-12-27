@@ -1250,3 +1250,40 @@ TEST(SamplerMinNewTokens, masks_stop_token_for_every_parallel_sample) {
         EXPECT_EQ(sequence->get_generated_ids(), (TokenIds{1, 2, 2}));
     }
 }
+
+// The repetition penalty of a parallel sample counts only its own generated tokens, not those of the other samples.
+TEST(SamplerPenalties, repetition_penalty_counts_the_tokens_of_each_parallel_sample) {
+    GenerationConfig config;
+    config.max_new_tokens = 10;
+    config.do_sample = true;
+    config.top_k = 1;
+    config.num_return_sequences = 2;
+    config.repetition_penalty = 2.0f;
+    std::vector<int64_t> input_vector{0};
+    ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, 1}, input_vector.data());
+    auto group = std::make_shared<SequenceGroup>(0, input_tensor, config);
+    Sampler sampler;
+
+    group->schedule_tokens(input_vector.size());
+    group->set_output_seq_len(1);
+    std::vector<float> prompt_logits = {0, 5.f, 0, 0, 0};
+    sampler.sample({group}, ov::Tensor(ov::element::f32, ov::Shape{1, 1, 5}, prompt_logits.data()));
+    ASSERT_EQ(group->num_running_seqs(), 2);
+
+    // The first sample generates token 2, the second token 3.
+    group->schedule_tokens(1);
+    std::vector<float> logits = {0, 0, 5.f, 0, 0,
+                                 0, 0, 0, 5.f, 0};
+    sampler.sample({group}, ov::Tensor(ov::element::f32, ov::Shape{2, 1, 5}, logits.data()));
+
+    // Each sample penalizes the token it generated (5 -> 2.5), so it picks the token the other sample generated.
+    group->schedule_tokens(1);
+    logits = {0, 0, 5.f, 4.f, 0,
+              0, 0, 5.f, 4.f, 0};
+    sampler.sample({group}, ov::Tensor(ov::element::f32, ov::Shape{2, 1, 5}, logits.data()));
+
+    const auto sequences = group->get_sequences();
+    ASSERT_EQ(sequences.size(), 2);
+    EXPECT_EQ(sequences[0]->get_generated_ids(), (TokenIds{1, 2, 3}));
+    EXPECT_EQ(sequences[1]->get_generated_ids(), (TokenIds{1, 3, 2}));
+}
