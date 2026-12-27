@@ -26,6 +26,13 @@ public:
                             sampling_params.num_return_sequences == 1 && !sampling_params.is_tree_search(),
                         "This model returns the logits of one token per step: echo, beam search, tree search and "
                         "several return sequences are not supported");
+        OPENVINO_ASSERT(!lm_extra_inputs || lm_extra_inputs->count("token_type_ids") == 0,
+                        "The NPU paged-kernel model does not take the token_type_ids of its embedding models");
+        // M-RoPE embedders give [3 or 4, 1, tokens]
+        OPENVINO_ASSERT(
+            !m_inputs_embedder ||
+                m_inputs_embedder->get_position_ids(input_ids.get_shape().at(1), 0).first.get_shape().size() < 3,
+            "The NPU paged-kernel model takes one position per token, its embedding models give multimodal positions");
         return ContinuousBatchingImpl::add_request(request_id,
                                                    input_ids,
                                                    sampling_params,

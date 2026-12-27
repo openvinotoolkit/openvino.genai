@@ -1606,15 +1606,17 @@ private:
                 return ov::Tensor(element_type, required_shape);
             }
        }
-       // A static input (an NPU paged-attention model) keeps its shape: the data fills the front, the model reads the
-       // counts from the other inputs.
+       // A static input (an NPU paged-attention model) keeps its shape: the data fills the first rows, the model reads
+       // the counts from the other inputs.
        if (cached_tensor.get_shape() != required_shape && _is_static_input(tensor_name)) {
-           OPENVINO_ASSERT(ov::shape_size(required_shape) <= cached_tensor.get_size(),
+           const ov::Shape& shape = cached_tensor.get_shape();
+           OPENVINO_ASSERT(required_shape.size() == shape.size() && required_shape[0] <= shape[0] &&
+                               std::equal(required_shape.begin() + 1, required_shape.end(), shape.begin() + 1),
                            tensor_name,
                            " of shape ",
                            required_shape,
                            " does not fit the model's static ",
-                           cached_tensor.get_shape());
+                           shape);
            return cached_tensor;
        }
        if (cached_tensor.get_shape() != required_shape) {
