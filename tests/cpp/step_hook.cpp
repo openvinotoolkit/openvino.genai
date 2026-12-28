@@ -369,6 +369,43 @@ protected:
     }
 };
 
+TEST_F(LFM3StepHookTest, speech_after_failed_text_request_uses_forced_frame_tokens) {
+    const auto streamer = std::make_shared<RecordingStreamer>();
+    streamer->fail_write = true;
+    EXPECT_THROW(generate(nullptr, streamer), std::runtime_error);
+    ASSERT_EQ(streamer->tokens, (std::vector<int64_t>{7}));
+
+    cache.reset_state();
+    speech.output_mode = SpeechOutputMode::SPEECH_ONLY;
+    const auto result = run_speech();
+    EXPECT_EQ(result.results.tokens.front(), (std::vector<int64_t>{2, 2}));
+}
+
+class LFM3EmptyHiddenStateTest : public LFM3StepHookTest, public testing::WithParamInterface<ov::Shape> {};
+
+TEST_P(LFM3EmptyHiddenStateTest, rejects_missing_hidden_row_before_frame_decode) {
+    speech.output_mode = SpeechOutputMode::SPEECH_ONLY;
+    data = std::make_shared<LFM3SpeechPayload>(LFM3SpeechRequest(speech, config), guard, nullptr);
+    ov::Tensor inputs(ov::element::f32, {1, 2, 8});
+    std::optional<ov::Tensor> ids = token_tensor({1, 5}, {1, 2});
+    SamplingOverrides overrides;
+    auto state = speech_hook->before_add_request(inputs, ids, overrides, data);
+    auto group = std::make_shared<SequenceGroup>(0, *ids, speech_hook->sampling_config(config));
+    group->set_step_state(std::move(state));
+    const auto& sequence = group->get_sequences().front();
+    sequence->append_token(2, 0.f);
+    sequence->update_hidden_state(ov::Tensor(ov::element::f32, GetParam()));
+
+    const auto outcomes = speech_hook->after_sampling({group});
+    ASSERT_EQ(outcomes.size(), 1);
+    expect_ov_failure_mentioning(outcomes.front().error, "non-empty hidden state");
+    EXPECT_FALSE(outcomes.front().next_embedding);
+}
+
+INSTANTIATE_TEST_SUITE_P(InvalidShapes,
+                         LFM3EmptyHiddenStateTest,
+                         testing::Values(ov::Shape{1, 0, 8}, ov::Shape{1, 1, 0}, ov::Shape{}));
+
 TEST_F(LFM3StepHookTest, frame_ids_are_excluded_from_decoded_text) {
     speech.output_mode = SpeechOutputMode::SPEECH_ONLY;
     const auto result = run_speech();

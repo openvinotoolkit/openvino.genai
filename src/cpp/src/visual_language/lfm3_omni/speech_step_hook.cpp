@@ -36,7 +36,11 @@ ov::Tensor last_hidden_row(const Sequence& sequence) {
     const ov::Tensor hidden_state = sequence.get_hidden_state();
     OPENVINO_ASSERT(hidden_state && hidden_state.is_continuous() && hidden_state.get_element_type() == ov::element::f32,
                     "LFM3-Omni speech needs the f32 hidden states of the language model");
-    const size_t hidden_size = hidden_state.get_shape().back();
+    const auto& shape = hidden_state.get_shape();
+    OPENVINO_ASSERT(!shape.empty() && hidden_state.get_size() > 0,
+                    "LFM3-Omni speech needs a non-empty hidden state, got shape ",
+                    shape);
+    const size_t hidden_size = shape.back();
     return ov::Tensor(ov::element::f32,
                       {1, hidden_size},
                       hidden_state.data<float>() + hidden_state.get_size() - hidden_size);

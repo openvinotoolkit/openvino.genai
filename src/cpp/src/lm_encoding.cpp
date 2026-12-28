@@ -471,10 +471,12 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     }
     return finish_info;
 } catch (...) {
+    // Clear every request before releasing any state borrowed by a forced-token callback.
+    for (const auto& group : sequence_groups) {
+        sampler.clear_request_info(group->get_request_id());
+    }
     if (step_hook && sequence_groups.size() == 1) {
         const auto& group = sequence_groups.front();
-        // The sampler's forced-token callback borrows the request state.
-        sampler.clear_request_info(group->get_request_id());
         if (auto state = group->take_step_state()) {
             try {
                 step_hook->after_remove_request(*state, group, GenerationStatus::FAILED);
