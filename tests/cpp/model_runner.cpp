@@ -918,3 +918,24 @@ TEST_P(TestModelRunnerGeneratedEmbeddingRejection, rejects_bad_position_ids) {
 INSTANTIATE_TEST_SUITE_P(BadShapes,
                          TestModelRunnerGeneratedEmbeddingRejection,
                          testing::Values(ov::Shape{1, 2}, ov::Shape{1}));
+
+class TestModelRunnerGeneratedEmbeddingShape : public TestModelRunnerGeneratedEmbedding,
+                                              public testing::WithParamInterface<ov::Shape> {};
+
+TEST_P(TestModelRunnerGeneratedEmbeddingShape, rejects_bad_embedding_before_appending_position_ids) {
+    const auto position_ids = make_position_ids({1, 1}, 42);
+    const ov::Tensor embedding(ov::element::f32, GetParam());
+    EXPECT_THROW(m_runner.append_generated_embedding(m_group, m_sequence, embedding, position_ids), ov::Exception);
+    EXPECT_TRUE(m_sequence->get_generated_ids_embeds().empty());
+    EXPECT_TRUE(m_sequence->get_position_ids_list().empty());
+
+    append_with_position_ids(position_ids);
+    EXPECT_EQ(m_sequence->get_generated_ids_embeds().size(), 1);
+    EXPECT_EQ(m_sequence->get_position_ids_list().size(), 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(BadShapes,
+                         TestModelRunnerGeneratedEmbeddingShape,
+                         testing::Values(ov::Shape{GENERATED_EMBEDDING_HIDDEN_SIZE},
+                                         ov::Shape{1, GENERATED_EMBEDDING_HIDDEN_SIZE},
+                                         ov::Shape{1, 1, GENERATED_EMBEDDING_HIDDEN_SIZE, 1}));

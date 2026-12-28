@@ -1261,8 +1261,14 @@ public:
         const size_t token_idx = sequence->get_generated_ids_embeds().size();
         OPENVINO_ASSERT(token_idx + 1 == sequence->get_generated_len(),
                         "A generated embedding can only be set for the last generated token");
-        OPENVINO_ASSERT(embedding.get_size() == sequence_group->get_hidden_size(),
-                        "A generated embedding must have the hidden size of the prompt embeddings");
+        const auto& embedding_shape = embedding.get_shape();
+        const size_t hidden_size = sequence_group->get_hidden_size();
+        OPENVINO_ASSERT(embedding_shape.size() == 3 && embedding_shape[0] == 1 && embedding_shape[1] == 1 &&
+                            embedding_shape[2] == hidden_size,
+                        "A generated embedding must have shape [1, 1, ",
+                        hidden_size,
+                        "], got ",
+                        embedding_shape);
         if (position_ids) {
             const auto shape = position_ids->get_shape();
             OPENVINO_ASSERT(shape.size() == 2 || shape.size() == 3,
