@@ -49,7 +49,7 @@
 /src/cpp/src/omni/ @sgonorov
 /src/cpp/src/prompt_lookup/ @sgonorov
 /src/cpp/src/rag/ @as-suvorov
-/src/cpp/src/sampling/ @as-suvorov
+/src/cpp/src/sampling/ @pavel-esir
 /src/cpp/src/speculative_decoding/ @sbalandi
 /src/cpp/src/speech_generation/ @RyanMetcalfeInt8
 /src/cpp/src/tokenizer/ @pavel-esir
