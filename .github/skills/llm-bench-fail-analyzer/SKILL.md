@@ -90,13 +90,13 @@ llm_bench registers the `qwen3-omni` prefix in four `USE_CASES` entries (`UseCas
 | `AttributeError` or shape error on a tuple output, transformers < 4.58 | `generate` returns `(text_ids, audio)` | llm_bench: unwrap the tuple in the PT wrapper |
 | CPU matmul dtype error (bf16 vs f32) on the dense model or `audio_tower` (`-f pt`) | Mixed thinker/talker dtypes | `_load_qwen3_omni_hf_model()` forces fp32 (`llm_bench_utils/pt_utils.py`), so check that path is taken |
 | Different voice per backend, or unknown-speaker error | Speaker fallback diverged between Optimum and GenAI runners | Resolve once through `resolve_omni_speaker()` (`llm_bench_utils/tts_utils.py`), and pass the same explicit `--speech_voice <voice>` to every run |
-| ASR transcript truncated around 512 tokens | Omni ASR runs through the VLM benchmark, and builds without the 1000-token default in `run_omni_speech_2_txt_benchmark()` cap it at 512 | `run_omni_speech_2_txt_benchmark()` defaults to `DEFAULT_OUTPUT_TOKEN_SIZE = 1000` (`task/speech_to_text_generation.py`). On builds that cap at 512, pass `-ic` |
+| ASR transcript truncated around 512 tokens | Omni ASR runs through the VLM benchmark, and builds without the 1000-token default in `run_vlm_speech_2_txt_benchmark()` cap it at 512 | `run_vlm_speech_2_txt_benchmark()` defaults to `DEFAULT_OUTPUT_TOKEN_SIZE = 1000` (`task/speech_to_text_generation.py`). On builds that cap at 512, pass `-ic` |
 | Talker config load fails on `use_sliding_window` | transformers 5.0.x | Environment: needs transformers >= 5.1, tests use the `transformers_higher_v5_1` marker. Do not install packages, report it |
 | `ImportError: libopenvino_*.so.<ver>` at `import openvino_genai` | Editable GenAI build cannot find the OpenVINO runtime it was built against | Environment issue, not omni-specific, report it |
 
 TTS output to check: per-iteration `RTF: <x>` (`print_metrics()`) and `[Average] P[<i>] Generation Time: <t>s, Output size: <n> samples (<d>s), RTF: <x>` (`print_average_tts()`), both in `llm_bench_utils/metrics_print.py`. RTF is generation time divided by audio duration at 24 kHz (`_build_tts_audio_metrics()` in `task/text_to_speech_generation.py`, `OMNI_TTS_SAMPLE_RATE` in `llm_bench_utils/tts_utils.py`). Report `Output size` with every RTF. RTF across backends with different output durations is not comparable.
 
-A model whose `model_type` matches no `USE_CASES` prefix, such as a class B in-stream speech model, is not registered yet and is not matched by `is_omni_model`: that is enablement work, not an llm_bench bug ([omni.md Verdict](../model-checker/omni.md#verdict)).
+A model whose `model_type` matches no `USE_CASES` prefix, such as an in-stream speech model, is not registered yet and is not matched by `is_omni_model`: that is enablement work, not an llm_bench bug ([omni.md Verdict](../model-checker/omni.md#verdict)).
 
 
 ### Step 2: Report Results

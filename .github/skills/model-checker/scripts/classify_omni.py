@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Classify a checkpoint as omni (class A, B or C) from its raw config.json, without running model code."""
+"""Classify a checkpoint as omni and its speech path (talker, in-stream or separate-tts) from its raw config.json, without running model code."""
 
 import argparse
 import json
@@ -22,12 +22,12 @@ def classify(config: dict) -> str:
     )
     omni = speech_out or "omni" in model_type
     if "talker_config" in config:
-        cls = "A"
+        speech = "talker"
     elif "tts_config" in config:
-        cls = "C"
+        speech = "separate-tts"
     else:
-        cls = "B" if omni else "-"
-    return f"model_type={model_type} omni={omni} class={cls} auto_map={'auto_map' in config}"
+        speech = "in-stream" if omni else "-"
+    return f"model_type={model_type} omni={omni} speech={speech} auto_map={'auto_map' in config}"
 
 
 def main() -> None:

@@ -28,7 +28,7 @@ Check the tiny checkpoint's consistency before writing any xfail. `tiny-random-q
 
 - [ ] Every placeholder token (image, audio, video) is in the tokenizer vocab and encodes to the `*_token_id` in `config.json`.
 - [ ] Image and video `patch_size` match between processor and vision configs.
-- [ ] Talker role token ids are within the tokenizer vocab (class A).
+- [ ] Talker role token ids are within the tokenizer vocab (talker models).
 
 If a check fails, get the checkpoint fixed upstream instead of xfailing around it.
 
@@ -54,7 +54,7 @@ Behavior, each with an exact assertion:
 - [ ] Path constructor == `ModelsMap` constructor, **exactly** on CPU, for text and speech.
 - [ ] Speech `max_new_tokens` gives exactly that many steps or frames, not a range.
 - [ ] Different `rng_seed` values give distinct speech; the same seed repeats exactly.
-- [ ] Changing `speaker` changes speech (class A).
+- [ ] Changing `speaker` changes speech (talker models).
 - [ ] `ChatHistory` with every modality the model accepts; media does not replay on later turns.
 - [ ] Speech streamer `end()` called exactly once, including on rejected requests.
 - [ ] Streamed chunks concatenate to the returned waveform, length equals the non-streamed decode, and error vs full decode is bounded and falling as left context grows.
@@ -64,7 +64,7 @@ Behavior, each with an exact assertion:
 - [ ] Guards (token-id mismatch, missing submodels) are tested by corrupting a **copy** of `config.json` in `tmp_path`, not by relying on a broken checkpoint. Pattern: `test_qwen3_omni_audio_rejected_on_audio_token_id_mismatch` in `tests/python_tests/test_vlm_pipeline.py`.
 - [ ] Optimum parity: text exact vs `OVModelForMultimodalLM` for each modality.
 - [ ] Xfails are narrow: keyed to the exact error string, with a linked ticket, and without `strict=True`, which blocks CI once the cause is fixed.
-- [ ] Class B: check speech structurally (frame counts, slot layout, streaming, seeds), not by equal codes, because GenAI and torch RNGs differ.
+- [ ] In-stream models: check speech structurally (frame counts, slot layout, streaming, seeds), not by equal codes, because GenAI and torch RNGs differ.
 
 ### Samples test
 

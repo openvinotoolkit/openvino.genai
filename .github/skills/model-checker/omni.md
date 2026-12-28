@@ -1,8 +1,15 @@
 # Omni (any-to-any) model checks
 
-Manual validation for omni models: text, image, audio or video in; text plus speech out. This file is the only command source for omni checks. Other skills link here. Step 0 decides whether the model is omni, its class, and whether WWB and llm_bench know it yet. Steps 1-3 give WWB visual-text and speech-generation numbers plus llm_bench metrics. Map the result with [Verdict](#verdict).
+Manual validation for omni models: text, image, audio or video in; text plus speech out. This file is the only command source for omni checks. Other skills link here. Step 0 decides whether the model is omni, its speech path, and whether WWB and llm_bench know it yet. Steps 1-3 give WWB visual-text and speech-generation numbers plus llm_bench metrics. Map the result with [Verdict](#verdict).
 
-Placeholders: `<HF_ID>` is the source checkpoint, `<REV>` the commit you pin it to, `<SRC_DIR>` the local snapshot of `<HF_ID>` at `<REV>`, `<OV_DIR>` the exported IR directory, `<model_type>` the `model_type` from `config.json`, `<voice>` one speaker name used on every backend (Qwen3-Omni: `Ethan`, `QWEN3_OMNI_DEFAULT_SPEAKER` in `tools/who_what_benchmark/whowhatbench/speech_generation_evaluator.py`).
+Placeholders:
+
+- `<HF_ID>`: the source checkpoint.
+- `<REV>`: the commit you pin it to.
+- `<SRC_DIR>`: the local snapshot of `<HF_ID>` at `<REV>`.
+- `<OV_DIR>`: the exported IR directory.
+- `<model_type>`: the `model_type` from `config.json`.
+- `<voice>`: one speaker name used on every backend (Qwen3-Omni: `Ethan`, `QWEN3_OMNI_DEFAULT_SPEAKER` in `tools/who_what_benchmark/whowhatbench/speech_generation_evaluator.py`).
 
 ## Why not check_model.py
 
@@ -22,7 +29,7 @@ hf download <HF_ID> config.json --revision <REV> --local-dir <SRC_DIR>
 
 If the input is an existing OpenVINO IR directory, skip this download and run the classifier on that directory. It becomes `<OV_DIR>`. Steps 1 and 2 still need the HF reference weights, so ask the caller for `<HF_ID>` and `<REV>`, then follow [Export](#export) for the pinned snapshot download and the remote-code inspection, and skip only its `optimum-cli export` command.
 
-Then classify from the raw `config.json`. Do not use `AutoConfig` here; parse the raw JSON with the script below. Without remote code, `AutoConfig` fails on models that ship their own config class, which hides the class.
+Then classify from the raw `config.json`. Do not use `AutoConfig` here; parse the raw JSON with the script below. Without remote code, `AutoConfig` fails on models that ship their own config class, which hides the speech path.
 
 ```bash
 python3 .github/skills/model-checker/scripts/classify_omni.py <SRC_DIR>
@@ -30,11 +37,11 @@ python3 .github/skills/model-checker/scripts/classify_omni.py <SRC_DIR>
 
 **Omni predicate:** `omni=True` when `config.json` has `talker_config`, `tts_config`, `enable_audio_output: true`, `init_tts: true`, an audio-output token key (`audio_out_token_id`), or a `model_type` containing `omni`. The model-enabler agent uses this predicate in Steps 1 and 3. If `omni=False` and the task is not `any-to-any`, this file does not apply.
 
-| Class | Signature | Worked example |
+| Speech path | Signature | Worked example |
 |---|---|---|
-| A: thinker plus talker | `talker_config` and `code2wav_config` in `config.json`; the IRs include `openvino_talker_model.xml`, `openvino_code2wav_model.xml` | Qwen3-Omni |
-| B: in-stream speech | No `talker_config` or `tts_config`. The LM emits audio slots (`audio_out_token_id`), a depth decoder samples codebooks | LFM3-Omni |
-| C: separate TTS module | `tts_config` (often with `init_tts: true`) and no `talker_config`. A TTS model turns LM hidden states into audio codes, and a separate vocoder makes the waveform | MiniCPM-o (`minicpmo`) |
+| `talker` | `talker_config` and `code2wav_config` in `config.json`; the IRs include `openvino_talker_model.xml`, `openvino_code2wav_model.xml` | Qwen3-Omni |
+| `in-stream` | No `talker_config` or `tts_config`. The LM emits audio slots (`audio_out_token_id`), a depth decoder samples codebooks | LFM3-Omni |
+| `separate-tts` | `tts_config` (often with `init_tts: true`) and no `talker_config`. A TTS model turns LM hidden states into audio codes, and a separate vocoder makes the waveform | MiniCPM-o (`minicpmo`) |
 
 **Registered?** Check both tools by name:
 
@@ -45,13 +52,13 @@ A model being enabled is usually in neither yet. That is the "not registered" ro
 
 ### Checkpoint
 
-`step0_config.log` holds `model_type`, `omni`, `class`, `auto_map`, plus the registration result for WWB and llm_bench.
+`step0_config.log` holds `model_type`, `omni`, `speech`, `auto_map`, plus the registration result for WWB and llm_bench.
 
 ## Export
 
-Neither optimum nor optimum-intel defines an `any-to-any` export task, so always pass `--task image-text-to-text`. If `--task` is omitted for a Hub id, `infer_task` in `optimum/exporters/openvino/__main__.py` (optimum-intel) reads the Hub tag `any-to-any`, finds no mapping and raises `KeyError` before the omni redirect in `main_export` runs.
+Optimum and optimum-intel define no `any-to-any` export task, so always pass `--task image-text-to-text`. If `--task` is omitted for a Hub id, `infer_task` in `optimum/exporters/openvino/__main__.py` (optimum-intel) reads the Hub tag `any-to-any`, finds no mapping and raises `KeyError` before the omni redirect in `main_export` runs.
 
-Always pass `--weight-format fp16`. Without it, `_apply_model_size_based_quantization` in the same file compresses every submodel with 1e9 or more parameters to int8 when nncf is installed, and WWB's requirements install `optimum-intel[nncf]`. The visual-text gate is calibrated on fp16.
+Always pass `--weight-format fp16`. Without it, `_apply_model_size_based_quantization` in the same file compresses every submodel with 1e9 or more parameters to int8 when NNCF is installed, and WWB's requirements install `optimum-intel[nncf]`. The visual-text gate is calibrated on fp16.
 
 Step 0 downloaded only `config.json`. Download the full pinned snapshot into the same directory before export. `pipefail` does not stop a failed standalone command, so the download exits on failure instead of exporting an older snapshot left in `<SRC_DIR>`:
 
@@ -85,7 +92,7 @@ Delete `gt.csv` first so a failed HF run cannot leave a stale reference for the 
 
 ### Checkpoint
 
-Three return codes recorded, plus `similarity` for Optimum and GenAI.
+Three WWB command return codes recorded, plus `similarity` for Optimum and GenAI.
 
 ## Step 2: WWB speech-generation
 
@@ -104,11 +111,11 @@ wwb --target-model <OV_DIR> --gt-data "${W:?}/gt_speech.csv" --model-type speech
 - Decoding is greedy on every backend: HF `*_do_sample=False`, Optimum temperature 0, GenAI top_k=1.
 - Content scoring transcribes with whisper, `--tts-eval-whisper-model` in `parse_args()` (`tools/who_what_benchmark/whowhatbench/wwb.py`, default `base.en`), loaded through pywhispercpp. It may download the model on first use.
 
-**Metrics:** read `overall similarity` and `text WER` from `$W/wwb_tts_<backend>/metrics.csv`, written by `--output`. The log summary (`_log_speech_metrics_summary()` in `wwb.py`) prints `overall similarity` and the speaker, content, duration and acoustic scores, but not `text WER`. Column names: `SPEAKER_SCORE_COL` and the score columns after it in `speech_generation_evaluator.py`. No team-agreed threshold exists. These numbers never gate.
+**Metrics:** read `overall similarity` and `text WER` from `$W/wwb_tts_<backend>/metrics.csv`, written by `--output`. The log summary (`_log_speech_metrics_summary()` in `wwb.py`) prints `overall similarity` and the speaker, content, duration and acoustic scores, but not `text WER`. Column names: `SPEAKER_SCORE_COL`, `CONTENT_SCORE_COL`, `DURATION_SCORE_COL`, `ACOUSTIC_SCORE_COL`, `TEXT_WER_COL`, `TEXT_SIM_COL`, `OVERALL_SCORE_COL` in `speech_generation_evaluator.py`. No team-agreed threshold exists. These numbers do not affect the [Verdict](#verdict); record them as notes.
 
 ### Checkpoint
 
-Three return codes recorded, plus `overall similarity` and `text WER` per target from `metrics.csv`.
+Three WWB command return codes recorded, plus `overall similarity` and `text WER` per target from `metrics.csv`.
 
 ## Step 3: llm_bench
 
@@ -120,11 +127,11 @@ python tools/llm_bench/benchmark.py -m <OV_DIR> --media <wav> -p "Transcribe thi
 python tools/llm_bench/benchmark.py -m <OV_DIR> -p "Hello OpenVINO GenAI" -n 2 --model-type speech-generation --speech_voice <voice> --genai 2>&1 | tee "${W:?}/step3_tts_genai.log"
 ```
 
-Repeat each with `--optimum` instead of `--genai`, logging to `step3_<name>_optimum.log`. `-n 2` is one warm-up plus one measured iteration, so the numbers are smoke-level.
+Repeat each with `--optimum` instead of `--genai`, logging to `step3_<name>_optimum.log`. `-n 2` is one warm-up plus two measured iterations (`range(num_iters + 1)` in the task files), so the numbers are smoke-level.
 
 - Always pass `--model-type`. An omni prefix is registered in four `USE_CASES` entries (`config_class.py`), and `--task` in `get_argparser()` (`tools/llm_bench/benchmark.py`) is deprecated.
-- `-ic` is the output token budget. Keep it at 128 or more, or the latency and throughput numbers mean nothing.
-- ASR runs through the VLM benchmark. `run_omni_speech_2_txt_benchmark()` (`tools/llm_bench/task/speech_to_text_generation.py`) defaults the token budget to `DEFAULT_OUTPUT_TOKEN_SIZE` (1000).
+- `-ic` is the output token budget. Keep it at 128 or more. The latency and throughput numbers aren't stable otherwise.
+- ASR runs through the VLM benchmark. `run_vlm_speech_2_txt_benchmark()` (`tools/llm_bench/task/speech_to_text_generation.py`) defaults the token budget to `DEFAULT_OUTPUT_TOKEN_SIZE` (1000).
 - TTS prints `RTF: <x>` per iteration (`print_metrics()`) and an average line (`print_average_tts()`, both in `tools/llm_bench/llm_bench_utils/metrics_print.py`):
 
 ```
@@ -155,7 +162,7 @@ The visual-text result decides PASS or FAIL, and a broken GenAI speech path bloc
 | GenAI speech generation fails in the backend (Step 2 GenAI run or Step 3 TTS throws in `OmniPipeline`, or `Output size` is 0), and the error is not in [Known gaps](#known-gaps) | FAIL: GenAI speech | Step 2, then Step 3 |
 | Both visual-text `similarity` values against the HF fp32 reference are >= 0.85 | PASS | Step 4 |
 
-Apart from the GenAI speech row, Steps 2 and 3 never change the verdict and never skip a later step, the docs step included; record their outcomes as notes next to the verdict: speech metrics, RTF, a known gap hit (for example CVS-199281), or a tool crash. For a crash, run the WWB or llm_bench fail analyzer and record its finding, but keep the verdict's next step.
+Apart from the GenAI speech row, Steps 2 and 3 never change the verdict and never skip a later step, the docs step included; record their outcomes as notes next to the verdict: speech metrics, RTF, a known gap hit, or a tool crash. For a crash, run the WWB or llm_bench fail analyzer and record its finding, but keep the verdict's next step.
 
 The 0.85 gate is provisional, set below the published 30B MoE fp16 references (0.93 Optimum / 0.92 GenAI); it is not a team-agreed threshold.
 
@@ -174,12 +181,11 @@ The only list of omni known gaps. Other skills link here. Each gap is keyed on i
 
 - No `any-to-any` export task in optimum or optimum-intel (`optimum/exporters/tasks.py` in optimum has no `any-to-any` task, and optimum-intel registers none).
 - `TASK_MAPPING` in `.github/skills/model-checker/scripts/check_model.py` has no `any-to-any` entry.
-- WWB speech scoring fails with `hf_hub_download() got an unexpected keyword argument 'use_auth_token'`: speechbrain passes `use_auth_token`, which the installed huggingface_hub no longer accepts (CVS-199281). Report it and do not install packages.
 - WWB `--seed` (`parse_args()` in `wwb.py`, help "Text-to-image specific") and `--max_new_tokens` are ignored for omni speech: `_seed_deterministic_generation()` and `Qwen3OmniSpeechWrapper.generate()` in `speech_generation_evaluator.py` hardcode seed 42 and 128 tokens.
 - `thinker_eos_token_id=151645` is hardcoded in `Qwen3OmniSpeechWrapper.generate()`.
 - WWB `--model-type speech-recognition` sends omni models to the generic audio-VLM path (`MultimodalTranscriber`, `GenAIMultimodalTranscriber` in `speech_recognition_model_wrappers/model_wrappers.py`). The HF branch calls `generate(max_new_tokens=...)` without `thinker_*` kwargs or `return_audio=False`, so it fails on omni HF models. Use llm_bench for omni ASR numbers.
 - llm_bench `is_omni_model` in `analyze_args()` is a `startswith("qwen3-omni")` prefix check (`tools/llm_bench/llm_bench_utils/model_utils.py`).
-- Class B (LFM3-Omni) and class C (MiniCPM-o) have no WWB or llm_bench speech entries. Record it as a note; the visual-text checks still run.
+- In-stream (LFM3-Omni) and separate-TTS (MiniCPM-o) models have no WWB or llm_bench speech entries. Record it as a note; the visual-text checks still run.
 
 ## Do not
 
@@ -195,7 +201,7 @@ The only list of omni known gaps. Other skills link here. Each gap is keyed on i
 
 ## Final Deliverables
 
-- **Class and config:** `<model_type>`, class A, B or C, `<HF_ID>` and `<REV>`, `auto_map`, WWB and llm_bench registration.
+- **Speech path and config:** `<model_type>`, speech path (`talker`, `in-stream` or `separate-tts`), `<HF_ID>` and `<REV>`, `auto_map`, WWB and llm_bench registration.
 - **Export:** weight format (`fp16`), whether `--trust-remote-code` was used and which files were inspected.
 - **Per step:** exact command, return code, log path under `.model_enabler/<model_type>/omni_check/`.
 - **Visual-text:** `similarity` per backend (Optimum, GenAI).

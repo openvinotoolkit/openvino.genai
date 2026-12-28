@@ -1,12 +1,12 @@
 # GenAI Omni Architecture Reference
 
-Interfaces, contracts and extension points for omni models in OpenVINO GenAI: speech output, audio input and the CB plumbing behind them. Read it with [genai-vlm-architecture.md](../vlm-model-enabler/genai-vlm-architecture.md), which covers the shared VLM front end. Qwen3-Omni and LFM3-Omni appear below only as worked examples of each class.
+Interfaces, contracts and extension points for omni models in OpenVINO GenAI: speech output, audio input and the CB plumbing behind them. Read it with [genai-vlm-architecture.md](../vlm-model-enabler/genai-vlm-architecture.md), which covers the shared VLM front end. Qwen3-Omni and LFM3-Omni appear below only as worked examples of talker and in-stream models.
 
 Public headers: `src/cpp/include/openvino/genai/omni/`. Internal sources: `src/cpp/src/omni/` and `src/cpp/src/visual_language/`.
 
-## Class A vs class B
+## Talker vs in-stream models
 
-| | (A) Two-stage thinker → talker | (B) In-stream speech |
+| | `talker`: two-stage thinker → talker | `in-stream`: in-stream speech |
 |---|---|---|
 | Speech generator | Separate talker stack (talker LM → code predictor → vocoder) after or alongside the thinker | Depth decoder samples codebooks for each audio slot the LM emits; feedback embedding re-enters the LM; codec decodes frames |
 | LM outputs needed | `hidden_states` and `intermediate_hidden_states` (static last dim) | `logits` and `hidden_states` |
@@ -28,11 +28,11 @@ Header: [pipeline.hpp](../../../src/cpp/include/openvino/genai/omni/pipeline.hpp
 - **Leftover AnyMap keys** are broadcast to both configs, so `max_new_tokens` and `rng_seed` land on text and speech (`extract_omni_props`, `pipeline.cpp`).
 - **Validation before the VLM runs**: `validate_request` checks the speech config, text/speech compatibility and video metadata, and ends the speech streamer if it throws.
 - **Text/speech compatibility** (`enforce_text_config_compatible_with_audio`): with `return_audio`, require `num_return_sequences == 1`, no beam search, no prompt lookup or speculative decoding. `stream_text2speech` requires `return_audio`.
-- **Routing**: `OmniPipeline(models_path, ...)` reads `config.json` and builds a talker-less impl for `VLMModelType::LFM3_OMNI`. Class B models go through `generate_speech_in_stream`, which forwards `talker_speech_config` and `speech_streamer` into `vlm->generate(AnyMap)`.
+- **Routing**: `OmniPipeline(models_path, ...)` reads `config.json` and builds a talker-less impl for `VLMModelType::LFM3_OMNI`. In-stream models go through `generate_speech_in_stream`, which forwards `talker_speech_config` and `speech_streamer` into `vlm->generate(AnyMap)`.
 
 ## VLMPipelineBase capabilities
 
-Two queries on `VLMPipelineBase` (`src/cpp/include/openvino/genai/visual_language/pipeline.hpp`) gate class A speech:
+Two queries on `VLMPipelineBase` (`src/cpp/include/openvino/genai/visual_language/pipeline.hpp`) gate speech for talker models:
 
 | Method | Capability of | True when |
 |---|---|---|
@@ -75,7 +75,7 @@ Unset optionals fall back to the checkpoint's `generation_config.json`.
 
 A new field is done only when all of these exist:
 
-1. Its key in `omni_talker_speech_config_keys()` (`src/cpp/src/omni/talker_speech_config.cpp`), the single source of recognized keys. Unknown keys are rejected.
+1. Its key in `omni_talker_speech_config_keys()` (`src/cpp/src/omni/talker_speech_config.cpp`), the single source of recognized keys. `resolve_talker_properties` rejects unknown keys (the `is_omni_talker_speech_config_key` assert in `talker_speech_config.cpp`); `update_omni_talker_speech_config`, which `OmniPipeline` calls for its shared property bag (`src/cpp/src/omni/pipeline.cpp`), ignores them.
 2. AnyMap parsing (`update_omni_talker_speech_config`) and the `resolve_talker_properties` overlay.
 3. `validate_omni_talker_speech_config` (`talker_speech_config_utils.hpp`) on **every** entry point: `OmniPipeline`, `set_speech_config`, the AnyMap path, `VLMBackend::check_speech_in_stream`, and any typed `generate`. Gap: the typed `Talker::generate(vlm_result, config, streamer)` does not call it today, so it may accept out-of-range values.
 4. pybind (`src/python/py_omni_pipeline.cpp`, `py_vlm_pipeline.cpp`), the regenerated `.pyi`, and JS (`src/js/lib/utils.ts`, `src/js/src/helper.cpp`).
@@ -93,7 +93,7 @@ Header: [speech_streamer_base.hpp](../../../src/cpp/include/openvino/genai/omni/
 - After `write()` returns STOP, drop held-back samples instead of flushing them.
 - `ov::genai::speech_streamer(...)` stores the **concrete alternative** in `ov::Any`, not the variant. Storing the variant breaks `as<>` with "Bad as from".
 
-## In-stream hooks (class B)
+## In-stream hooks
 
 Declared on `VLMPipeline::VLMBackend` in `src/cpp/src/visual_language/pipeline_base.hpp`:
 
@@ -114,7 +114,7 @@ Not on this branch. The proposed `continuous_batching/step_hook.hpp` adds a gene
 - `after_sampling(requests)`: one `RequestOutcome` per request: the next embedding to feed instead of the sampled token's, an ending, or a per-request error.
 - `after_remove_request(state, request, status)`: called once per removed request with state, for FINISHED, IGNORED, STOP, CANCEL or FAILED.
 
-Without it, class B speech runs on SDPA through `requires_sdpa`. With explicit `ATTENTION_BACKEND=PA`, `return_audio=true` throws.
+Without it, in-stream speech runs on SDPA through `requires_sdpa`. With explicit `ATTENTION_BACKEND=PA`, `return_audio=true` throws.
 
 ## Suppressed token ids
 
@@ -122,7 +122,7 @@ Without it, class B speech runs on SDPA through `requires_sdpa`. With explicit `
 
 ## HiddenStateCache
 
-`src/cpp/src/continuous_batching/cache/hidden_state_cache.hpp`. Class A only.
+`src/cpp/src/continuous_batching/cache/hidden_state_cache.hpp`. Talker models only.
 
 - **Problem**: PA enables prefix caching by default. A restored prefix produces no `intermediate_hidden_states`, so the talker read hidden states of the wrong tokens from turn 2 on.
 - **Design**: LRU over full KV blocks keyed by the block-end prefix hash. `put()` stores copies. `get_prefix(block_hashes)` returns copies of the longest cached leading run. KV restore never goes past the replayable hidden states.
@@ -142,11 +142,11 @@ The fix, for any such vocoder:
 3. The first chunk has no context, so the warmup is trimmed once per utterance.
 4. Derive `samples_per_frame` from the config's upsample factors (`code2wav_config_upsample_rates` in `vlm_config.hpp`), never a literal.
 
-Qwen3-Omni example numbers: 1920 samples per frame, 555 warmup samples, so a 4-frame first chunk is 7125 samples (~297 ms at 24 kHz) and later chunks are 320 ms. Context is re-decoded per chunk, so vocoder time per chunk rises. Implementation: `stack_codes_range` and `decode_chunk` in `qwen3_omni/speech_pipeline.cpp`. Class B codecs with an ISTFT overlap also hold the overlap back per chunk and flush it at the end.
+Qwen3-Omni example numbers: 1920 samples per frame, 555 warmup samples, so a 4-frame first chunk is 7125 samples (~297 ms at 24 kHz) and later chunks are 320 ms. Context is re-decoded per chunk, so vocoder time per chunk rises. Implementation: `stack_codes_range` and `decode_chunk` in `qwen3_omni/speech_pipeline.cpp`. In-stream codecs with an ISTFT overlap also hold the overlap back per chunk and flush it at the end.
 
 ## Thinker → talker streaming
 
-Lets a class A talker start speaking while the thinker still generates. Set `GenerationConfig::stream_text2speech` (requires `return_audio` and the CB backend).
+Lets the talker of a talker model start speaking while the thinker still generates. Set `GenerationConfig::stream_text2speech` (requires `return_audio` and the CB backend).
 
 - **Write end**: `OmniStreamerBase` (`include/openvino/genai/omni/streamer_base.hpp`): `write(AnyMap)`, `end()`, `abandon()`. Exactly one of `end()` or `abandon()`.
 - **Read end**: `OmniTextSourceBase` (`text_source_base.hpp`): `read()` returns `optional<AnyMap>`; `truncated()`.
@@ -154,7 +154,7 @@ Lets a class A talker start speaking while the thinker still generates. Set `Gen
 - **Channel**: internal `OmniChannel` (`src/cpp/src/omni/channel.{hpp,cpp}`), an unbounded deque by design.
 - **Stop strings**: speech lags text by the token length of the longest stop string, because tokens are released only once no stop string can cut them.
 - **CANCEL** calls `abandon()`, so the talker does not voice a cancelled turn.
-- No effect on class B.
+- No effect on in-stream models.
 
 ## Audio input infrastructure
 

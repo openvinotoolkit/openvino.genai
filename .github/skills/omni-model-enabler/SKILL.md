@@ -28,7 +28,7 @@ Put all intermediate assets in `.model_enabler/<model_type>/`. Take `<model_type
 
 ## Reference
 
-- [omni-architecture.md](omni-architecture.md): class A vs B comparison, `OmniPipeline`, `TalkerBase`, `OmniTalkerSpeechConfig`, streamer contracts, in-stream hooks, CB hidden states, vocoder streaming, routing points.
+- [omni-architecture.md](omni-architecture.md): talker vs in-stream comparison, `OmniPipeline`, `TalkerBase`, `OmniTalkerSpeechConfig`, streamer contracts, in-stream hooks, CB hidden states, vocoder streaming, routing points.
 - [omni-validation.md](omni-validation.md): test, CI and real-model validation checklist for Steps 8 and 9.
 - [../model-checker/omni.md](../model-checker/omni.md): the only source of WWB, llm_bench and export commands for omni models, plus the verdict table.
 - [../wwb-fail-analyzer/SKILL.md](../wwb-fail-analyzer/SKILL.md) and [../llm-bench-fail-analyzer/SKILL.md](../llm-bench-fail-analyzer/SKILL.md): omni sections for WWB and llm_bench failures.
@@ -44,7 +44,7 @@ hf download <model_id> --revision <commit> --local-dir <src_dir> || exit 1
 optimum-cli export openvino -m <src_dir> --task image-text-to-text --weight-format fp16 --trust-remote-code <out_dir>
 ```
 
-Keep `--trust-remote-code` only when the checkpoint's `config.json` has `auto_map` (class B worked example: LFM3-Omni), and only after inspecting the files it points to in `<src_dir>`. Drop it otherwise (class A worked example: Qwen3-Omni is native in transformers). The OpenVINO export command has no `--revision` flag, so the snapshot pinned with `--revision <commit>` is what ties the export to the inspected code. `--weight-format fp16` stops optimum-intel from compressing large submodels to int8 by default ([omni.md Export](../model-checker/omni.md#export)). The installed optimum-intel must support the model type. [omni.md Environment notes](../model-checker/omni.md#environment-notes) says how to check it and which commit to install.
+Keep `--trust-remote-code` only when the checkpoint's `config.json` has `auto_map` (in-stream worked example: LFM3-Omni), and only after inspecting the files it points to in `<src_dir>`. Drop it otherwise (talker worked example: Qwen3-Omni is native in transformers). The OpenVINO export command has no `--revision` flag, so the snapshot pinned with `--revision <commit>` is what ties the export to the inspected code. `--weight-format fp16` stops optimum-intel from compressing large submodels to int8 by default ([omni.md Export](../model-checker/omni.md#export)). The installed optimum-intel must support the model type. [omni.md Environment notes](../model-checker/omni.md#environment-notes) says how to check it and which commit to install.
 
 Without `--task`, `infer_task` in `optimum/exporters/openvino/__main__.py` (optimum-intel) runs before the omni redirect and raises `KeyError`, because the Hub tag `any-to-any` has no mapping. `main_export` and `_main_quantize` in the same file force `image-text-to-text` for omni model types. The optimum-intel runtime class is `OVModelForMultimodalLM`, gated by `MULTIMODAL_LM_MODEL_TYPES`. GenAI test fixtures convert tiny omni models the same way (`tests/python_tests/samples/conftest.py`: `--trust-remote-code --task image-text-to-text`).
 
@@ -65,30 +65,30 @@ Without `--task`, `infer_task` in `optimum/exporters/openvino/__main__.py` (opti
 
 ## Step 1 — Classify and design
 
-**Goal:** decide the speech architecture class and map the model onto GenAI before writing code. Everything downstream depends on the class.
+**Goal:** decide the speech path (`talker`, `in-stream` or `separate-tts`) and map the model onto GenAI before writing code. Everything downstream depends on it.
 
 ### 1.1 Read the analysis report
 
 Read `.model_analysis/<model_type>_analysis.md`. List the exported IRs (`openvino_*_model.xml`), the nested `config.json` sections and the `generation_config.json` speech keys.
 
-### 1.2 Pick the class
+### 1.2 Pick the speech path
 
-| | (A) Two-stage thinker → talker | (B) In-stream speech |
+| | `talker`: two-stage thinker → talker | `in-stream`: in-stream speech |
 |---|---|---|
 | Shape | Thinker VLM finishes (or streams) text and hidden states; a separate talker stack produces codec codes; a vocoder makes audio | The LM emits audio slots in its own token stream; a depth decoder samples codebooks from the last `hidden_states`; a feedback embedding re-enters the LM |
 | Worked example | Qwen3-Omni | LFM3-Omni |
 | GenAI hook | `TalkerBase` subclass or a new speech pipeline behind `Talker` | `VLMBackend::check_speech_in_stream` / `generate_with_speech` override |
 
-Full comparison: [omni-architecture.md](omni-architecture.md#class-a-vs-class-b).
+Full comparison: [omni-architecture.md](omni-architecture.md#talker-vs-in-stream-models).
 
-(C) Separate TTS module ([omni.md Step 0](../model-checker/omni.md#step-0-classify), worked example MiniCPM-o) has no GenAI speech path yet. Stop here and report the model as an unsupported speech architecture. Do not map it onto A or B.
+`separate-tts`: separate TTS module ([omni.md Step 0](../model-checker/omni.md#step-0-classify), worked example MiniCPM-o) has no GenAI speech path yet. Stop here and report the model as an unsupported speech architecture. Do not map it onto `talker` or `in-stream`.
 
 ### 1.3 Map the rest
 
 - **Sibling VL model**: the closest existing `src/cpp/src/visual_language/*/classes.hpp`. Reusing it gives image, video and chat for free.
 - **IR list**: which IR each GenAI component loads, and which are optional.
 - **Token ids**: audio placeholder, speech markers, role ids. Source: exported `config.json` keys.
-- **Speech path**: talker submodels (A) or depth decoder, feedback embedding and codec (B). Sample rate and samples per frame.
+- **Speech path**: talker submodels for talker models, or depth decoder, feedback embedding and codec for in-stream models. Sample rate and samples per frame.
 - **Config fields**: which `OmniTalkerSpeechConfig` fields the model honors and which it must reject.
 - **Routing**: which hard-coded `model_type` checks need a branch ([omni-architecture.md](omni-architecture.md#hard-coded-routing-points)).
 
@@ -98,7 +98,7 @@ Append to `.model_analysis/<model_type>_analysis.md`:
 
 ```
 ## GenAI Omni Enablement Design
-- Class: A (thinker -> talker) | B (in-stream) — because <reason>
+- Speech path type: talker | in-stream — because <reason>
 - Sibling VL model: <name> — because <reason>
 - IRs: <file> -> <GenAI component>, required|optional
 - Token ids: <name>=<id> from config.json key <key>
@@ -121,7 +121,7 @@ Follow vlm-model-enabler [Step 2](../vlm-model-enabler/SKILL.md#step-2--text-onl
 1. Add `VLMModelType::<NEW>` in `src/cpp/src/visual_language/vlm_config.hpp` and its strings in `vlm_config.cpp`. Parse nested sections (`thinker_config.*`, `talker_config.*` or the in-stream speech config).
 2. Subclass the sibling's `InputsEmbedder` and `VisionEncoder` (`InputsEmbedderLFM3Omni : InputsEmbedderLFM3VL`, `InputsEmbedderQwen3Omni : InputsEmbedderQwen3VL`).
 3. Add factory branches in **both** constructors, path and `ModelsMap`, in `inputs_embedder.cpp` and `vision_encoder.cpp`. A missing `ModelsMap` branch passes every path-based test.
-4. Class A: set `enable_audio_output`. `is_audio_output_enabled()` reads it and `OmniPipeline(vlm, talker)` rejects the model without it.
+4. Talker models: set `enable_audio_output`. `is_audio_output_enabled()` reads it and `OmniPipeline(vlm, talker)` rejects the model without it.
 
 ### Checkpoint
 
@@ -194,14 +194,14 @@ Write `.model_enabler/<model_type>/audio_token_counts.md`:
 
 **Goal:** `OmniPipeline(models_path, device)` returns speech, streamed and non-streamed.
 
-### 4.1 Class A: talker
+### 4.1 Talker models
 
 - Implement a `TalkerBase` subclass, or add a speech pipeline that `Talker::Impl` dispatches to. `Talker` is hard-wired to `Qwen3OmniSpeechPipeline` today (`src/cpp/src/omni/talker.cpp`).
 - Provide the full virtual set, a path constructor and a `ModelsMap` + `device_mapping` constructor.
 - Install `SpeechStreamerGuard` (`src/cpp/src/omni/speech_streamer_utils.hpp`) before any work, so `end()` runs once on every path.
 - The talker reads `intermediate_hidden_states[0]` and `full_token_ids[0]` from `VLMDecodedResults`.
 
-### 4.2 Class B: in-stream
+### 4.2 In-stream models
 
 - Override `check_speech_in_stream` and `generate_with_speech` in the backend (`src/cpp/src/visual_language/pipeline_base.hpp`). The base `check_speech_in_stream` throws.
 - The LM IR must export `hidden_states`. Compile all speech submodels in the constructor. Tolerate missing optional IRs, but name the missing model when a request needs it.
@@ -246,15 +246,15 @@ Write `.model_enabler/<model_type>/audio_token_counts.md`:
 
 **Goal:** speech works on the backends it claims, and fails loudly on the rest.
 
-- **Class A** needs CB hidden-state collection. Export `intermediate_hidden_states` with a static last dimension and set `return_omni_outputs` internally. `HiddenStateCache` then replays hidden states under prefix caching. `assert_omni_capable` rejects SDPA (`src/cpp/src/omni/pipeline_impl.cpp`).
-- **Class B** runs speech on SDPA through `requires_sdpa` (`src/cpp/src/visual_language/pipeline.cpp`), or on PA through a CB step hook. A generic `IStepHook` does not exist yet ([IStepHook](omni-architecture.md#istephook-pending)).
+- **Talker models** need CB hidden-state collection. Export `intermediate_hidden_states` with a static last dimension and set `return_omni_outputs` internally. `HiddenStateCache` then replays hidden states under prefix caching. `assert_omni_capable` rejects SDPA (`src/cpp/src/omni/pipeline_impl.cpp`).
+- **In-stream models** run speech on SDPA through `requires_sdpa` (`src/cpp/src/visual_language/pipeline.cpp`), or on PA through a CB step hook. A generic `IStepHook` does not exist yet ([IStepHook](omni-architecture.md#istephook-pending)).
 - If text mode must not sample speech tokens, return them from `get_suppressed_token_ids()`. Beam search is then rejected, because it bypasses the logit processor.
 - With speech output, use greedy or multinomial sampling with `num_return_sequences == 1`. `enforce_text_config_compatible_with_audio` rejects beam search, speculative decoding and prompt lookup.
 
 ### Checkpoint
 
 - [ ] Speech or a clear error on each of SDPA and PA
-- [ ] Class A: turn 2 with prefix caching gives the same token ids as without, and a cache hit is asserted
+- [ ] Talker models: turn 2 with prefix caching gives the same token ids as without, and a cache hit is asserted
 - [ ] Text mode never emits the suppressed ids
 
 ---

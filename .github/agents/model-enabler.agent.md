@@ -26,7 +26,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 Expect the user to provide:
 
 - **model_id**: HuggingFace model identifier (e.g. `google/gemma-3-4b-it`), or path to local directory with exported OpenVINO IR model (tiny-random or real weights).
-- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`). For diffusion models: `image-generation` to enable every supported mode, or `text-to-image` / `image-to-image` to enable only that mode. For omni models: `any-to-any` (HF `pipeline_tag`, exported as `image-text-to-text`).
+- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`). For diffusion models: `image-generation` to enable every supported mode, or `text-to-image` / `image-to-image` to enable only that mode. For omni models: `any-to-any`, the Hub `pipeline_tag` from the model card metadata (not a `config.json` field), exported as `image-text-to-text`.
 
 If either is missing, ask for them before proceeding.
 
@@ -50,13 +50,13 @@ Optimum and optimum-intel define no `any-to-any` export task. When the task is `
 
 ### Omni detection
 
-A model is omni when the task is `any-to-any`, or when [omni.md Step 0](../skills/model-checker/omni.md#step-0-classify) prints `omni=True` from the checkpoint's `config.json` (`talker_config`, an audio-output key, or an omni `model_type`). Run that classifier first for `image-text-to-text` too. Steps 1 and 3 both use this result.
+Run `python3 .github/skills/model-checker/scripts/classify_omni.py <SRC_DIR>` ([omni.md Step 0](../skills/model-checker/omni.md#step-0-classify) has the details). The model is omni when the task is `any-to-any` or the script prints `omni=True`. Steps 1 and 3 both use this result.
 
 ### Step 1: Model Validation
 
-For an omni model, follow [omni.md](../skills/model-checker/omni.md) instead of `check_model.py`. Its [Verdict](../skills/model-checker/omni.md#verdict) table gives the next step for every outcome: PASS, FAIL: Optimum, FAIL: GenAI, FAIL: GenAI speech, FAIL: reference preprocessing, FAIL: transformers, NOT REGISTERED and TOOL FAILURE. A GenAI speech backend failure that is not a known gap is FAIL: GenAI speech and goes to Steps 2 and 3. Other speech and llm_bench outcomes, known gaps included, are notes next to the verdict and do not change the next step.
+Read and follow the **model-checker** skill.
 
-For every other model, read and follow the **model-checker** skill.
+For an omni model, follow [omni.md](../skills/model-checker/omni.md) instead of `check_model.py`. Its [Verdict](../skills/model-checker/omni.md#verdict) table gives the next step for every outcome: PASS, FAIL: Optimum, FAIL: GenAI, FAIL: GenAI speech, FAIL: reference preprocessing, FAIL: transformers, NOT REGISTERED and TOOL FAILURE. A GenAI speech backend failure that is not a known gap is FAIL: GenAI speech and goes to Steps 2 and 3. Other speech and llm_bench outcomes, known gaps included, are notes next to the verdict and do not change the next step.
 
 For `image-generation`, first select the modes with Step 1.1 of the **image-generation-model-enabler** skill, then run model-checker once per mode with `--task text-to-image` and/or `--task image-to-image`; every selected mode must pass. Use `--work-dir .model_enabler/<model_type>/model_checker/<mode>` for each run, because model-checker overwrites the IR, WWB data and logs in its work directory. For `text-to-image` or `image-to-image`, run model-checker only for that task.
 
@@ -114,10 +114,10 @@ Report a structured summary:
   - For diffusion tasks: image generation time and per-step denoising time for every enabled mode instead of token latencies
   - Optimum similarity / GenAI similarity
 - **Omni** (omni models only), from the omni.md Final Deliverables:
-  - Class, `<model_type>`, pinned revision, export weight format, `--trust-remote-code` used or not
+  - Speech path, `<model_type>`, pinned revision, export weight format, `--trust-remote-code` used or not
   - Verdict row from omni.md and its notes
   - Speech `overall similarity` and `text WER` per backend
-  - llm_bench RTF with `Output size` per backend
+  - llm_bench real time factor (RTF) with `Output size` per backend
   - Known gaps hit, each with its citation
 - **Tools Failure Analysis** (if wwb-fail-analyzer or llm-bench-fail-analyzer was run):
   - **Root Cause**: Brief description of what failed and why
