@@ -3510,6 +3510,20 @@ def test_vlm_prompt_lookup_functionality(cat_tensor, model_id):
     )
 
 
+def test_vlm_prompt_lookup_batch_echoes_prompt_of_each_request():
+    model_path = _get_ov_model("optimum-intel-internal-testing/tiny-random-qwen2.5-vl")
+    pipeline = ContinuousBatchingPipeline(model_path, SchedulerConfig(), "CPU", {"prompt_lookup": True})
+    config = GenerationConfig(max_new_tokens=5, do_sample=False, apply_chat_template=False, echo=True)
+    config.num_assistant_tokens = 5
+    config.max_ngram_size = 3
+    prompts = ["one two three four", "red blue green black"]
+
+    results = pipeline.generate(prompts, images=[[] for _ in prompts], generation_config=[config] * len(prompts))
+
+    for prompt, result in zip(prompts, results):
+        assert result.texts[0].startswith(prompt)
+
+
 @pytest.fixture(scope="module", params=ATTENTION_BACKEND, ids=lambda b: f"VideoChat-Flash-Qwen/{b}")
 def ov_videochatflash_qwen_pipe_raw(request: pytest.FixtureRequest) -> VLMPipeline:
     """
