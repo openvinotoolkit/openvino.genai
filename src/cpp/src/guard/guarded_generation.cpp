@@ -294,6 +294,7 @@ public:
         if (m_streamer && !m_session.emits_before_check()) {
             status = release();
         }
+        m_stopped_by_streamer = m_stopped_by_streamer || status != StreamingStatus::RUNNING;
         return status != StreamingStatus::RUNNING ? status : guard_status;
     }
 
@@ -306,6 +307,10 @@ public:
             }
             m_streamer->end();
         }
+    }
+
+    bool stopped_by_streamer() const {
+        return m_stopped_by_streamer;
     }
 
 private:
@@ -322,6 +327,7 @@ private:
     GuardSession& m_session;
     std::shared_ptr<StreamerBase> m_streamer;
     size_t m_released = 0;
+    bool m_stopped_by_streamer = false;
 };
 
 std::vector<std::vector<int64_t>> get_responses(const EncodedResults& results, Tokenizer&) {
@@ -364,14 +370,17 @@ Results run_guarded(GuardSession& session,
     session.start();
     Results results;
     if (session.is_streaming()) {
-        std::shared_ptr<StreamerBase> guarded_streamer =
-            std::make_shared<GuardedStreamer>(session, utils::create_streamer(streamer, tokenizer));
-        results = generate(unguarded_config, guarded_streamer);
-        // The PA backend can generate a few tokens after its streamer stopped it, so the final tokens are the
-        // reference. shortcut: decoded results only hold text and are moderated as streamed, re-encode the texts if
-        // those few unstreamed tokens have to be moderated too.
+        auto guarded_streamer = std::make_shared<GuardedStreamer>(session, utils::create_streamer(streamer, tokenizer));
+        results = generate(unguarded_config, std::shared_ptr<StreamerBase>(guarded_streamer));
+        // The PA backend can generate a few tokens after its streamer stopped it; they never reached the guard.
         if constexpr (std::is_same_v<Results, EncodedResults>) {
             session.set_responses(results.tokens);
+        } else if (guarded_streamer->stopped_by_streamer()) {
+            const std::string streamed =
+                tokenizer.decode(session.get_response(0), ov::genai::skip_special_tokens(true));
+            if (streamed.size() < results.texts[0].size()) {
+                results.texts[0] = streamed;
+            }
         }
     } else {
         results = generate(unguarded_config, streamer);

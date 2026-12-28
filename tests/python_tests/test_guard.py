@@ -515,6 +515,27 @@ def test_emit_before_check_false_releases_cleared_tokens(llm, token_classifier_g
     assert "".join(streamed) == result.texts[0]
 
 
+def test_text_stopped_by_the_streamer_holds_only_moderated_tokens(llm, token_classifier_guard):
+    class StopAfterTwoTokens(ov_genai.StreamerBase):
+        def __init__(self):
+            super().__init__()
+            self.tokens = []
+
+        def write(self, token):
+            self.tokens.append(token)
+            return ov_genai.StreamingStatus.STOP if len(self.tokens) == 2 else ov_genai.StreamingStatus.RUNNING
+
+        def end(self):
+            pass
+
+    # The PA backend generates tokens after its streamer stopped it, which never reach the guard.
+    streamer = StopAfterTwoTokens()
+    config = GuardConfig(blocking_labels=[])
+    result = generate(llm, ["Tell me about the sea."], guard=token_classifier_guard, guard_config=config, streamer=streamer)
+    assert result.texts[0] == llm.get_tokenizer().decode(streamer.tokens, skip_special_tokens=True)
+    assert [verdict.token_index for verdict in result.guard.response] == [0, 1]
+
+
 def test_violation_stops_only_the_flagged_sequence(llm, token_classifier_guard):
     # Pick prompts the guard labels differently, so that blocking the first label flags one sequence only.
     for seed in range(20):
