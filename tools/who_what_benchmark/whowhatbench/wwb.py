@@ -30,6 +30,7 @@ from whowhatbench.utils import (
     resolve_json_dataset_path,
 )
 from whowhatbench.artifacts_manager import Metrics
+from whowhatbench.sample_selection import parse_slice, required_samples
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -239,7 +240,17 @@ def parse_args():
         "--num-samples",
         type=positive_integer,
         default=None,
-        help="Maximum number of prompts to use from dataset",
+        help="Maximum number of prompts to use from dataset. Applied after --slice-samples.",
+    )
+    parser.add_argument(
+        "--slice-samples",
+        "--slice_samples",
+        type=parse_slice,
+        default=None,
+        help="Select samples by their position in the dataset using Python slice syntax start:stop:step, "
+        "for example 4:100:4 (every fourth sample from the 4th up to the 100th) or 4:: (all samples from the 4th). "
+        "Indexes are zero-based. Selected indexes are saved to the sample_id CSV column, "
+        "so ground truth and predictions generated with different slices are compared by common ids.",
     )
     parser.add_argument(
         "-v",
@@ -771,8 +782,10 @@ def prepare_image_to_image_prompts(data, args):
         raise ValueError(
             "Image-to-image datasets must contain a prompt column and one of 'input_images', 'images', or 'image'"
         )
-    if args.num_samples is not None:
-        data = data.select(range(min(args.num_samples, len(data))))
+    if args.num_samples is not None or args.slice_samples is not None:
+        samples_to_load = required_samples(args.num_samples, args.slice_samples)
+        if samples_to_load is not None:
+            data = data.select(range(min(samples_to_load, len(data))))
     prompts = {
         "prompts": list(data[prompt_field]),
         "images": list(data[image_field]),
@@ -1391,6 +1404,7 @@ def create_evaluator(base_model, args):
     try:
         EvaluatorCLS = EVALUATOR_REGISTRY[task]
         prompts = None
+        sample_kwargs = {"sample_slice": args.slice_samples, "dataset_name": args.dataset}
 
         def get_prompts():
             nonlocal prompts
@@ -1433,6 +1447,7 @@ def create_evaluator(base_model, args):
                 metrics_list=args.metrics,
                 is_genai=args.genai,
                 is_llamacpp=args.llamacpp,
+                **sample_kwargs,
             )
         elif task == "text-agent" or task == "visual-text-agent":
             tokenizer = load_tokenizer(args)
@@ -1456,6 +1471,7 @@ def create_evaluator(base_model, args):
                 ),
                 is_genai_backend=args.genai,
                 chat_template_source=args.chat_template_source,
+                **sample_kwargs,
             )
         elif task == "text-to-image":
             return EvaluatorCLS(
@@ -1464,6 +1480,7 @@ def create_evaluator(base_model, args):
                 test_data=get_prompts(),
                 num_samples=args.num_samples,
                 resolution=(args.image_size, args.image_size),
+                **sample_kwargs,
                 num_inference_steps=args.num_inference_steps,
                 empty_adapters=args.empty_adapters,
                 gen_image_fn=genai_gen_image if args.genai else None,
@@ -1481,6 +1498,7 @@ def create_evaluator(base_model, args):
                 decode_timestep=args.decode_timestep,
                 decode_noise_scale=args.decode_noise_scale,
                 gen_video_fn=genai_gen_text2video if args.genai else None,
+                **sample_kwargs,
                 is_genai=args.genai,
                 seed=args.seed,
                 empty_adapters=args.empty_adapters,
@@ -1496,6 +1514,7 @@ def create_evaluator(base_model, args):
                 decode_timestep=args.decode_timestep,
                 decode_noise_scale=args.decode_noise_scale,
                 gen_video_fn=genai_gen_image2video if args.genai else None,
+                **sample_kwargs,
                 is_genai=args.genai,
                 seed=args.seed,
                 empty_adapters=args.empty_adapters,
@@ -1509,6 +1528,7 @@ def create_evaluator(base_model, args):
                 num_samples=args.num_samples,
                 gen_speech_fn=genai_gen_speech if args.genai else None,
                 speaker_embedding_file_path=args.speaker_embeddings,
+                **sample_kwargs,
                 whisper_model=args.tts_eval_whisper_model,
                 vocoder_path=args.vocoder_path,
                 speech_language=args.speech_language,
@@ -1538,6 +1558,7 @@ def create_evaluator(base_model, args):
                 config=config,
                 crop_question=crop_question,
                 task_type=task,
+                **sample_kwargs,
                 frames_num=args.video_frames_num,
                 pruning_ratio=args.pruning_ratio,
                 relevance_weight=args.relevance_weight,
@@ -1560,6 +1581,7 @@ def create_evaluator(base_model, args):
                 seed=args.seed,
                 image_dir=args.image_dir,
                 resolution=resolution,
+                **sample_kwargs,
             )
         elif task == "image-inpainting":
             return EvaluatorCLS(
@@ -1569,6 +1591,7 @@ def create_evaluator(base_model, args):
                 num_samples=args.num_samples,
                 num_inference_steps=args.num_inference_steps,
                 gen_image_fn=genai_gen_inpainting if args.genai else None,
+                **sample_kwargs,
                 is_genai=args.genai,
                 seed=args.seed,
             )
@@ -1588,6 +1611,7 @@ def create_evaluator(base_model, args):
                 test_data={"passages": prompts["prompts"]} if (prompts := get_prompts()) else None,
                 num_samples=args.num_samples,
                 gen_embeds_fn=genai_gen_embedding if args.genai else None,
+                **sample_kwargs,
                 pooling_type=args.embeds_pooling_type,
                 normalize=args.embeds_normalize,
                 padding_side=args.embeds_padding_side,
@@ -1601,7 +1625,8 @@ def create_evaluator(base_model, args):
                 gt_data=args.gt_data,
                 test_data=load_prompts_reranking(args),
                 num_samples=args.num_samples,
-                gen_rerank_fn=genai_gen_reranking if args.genai else None
+                gen_rerank_fn=genai_gen_reranking if args.genai else None,
+                **sample_kwargs,
             )
         elif task == "text-chat":
             tokenizer = load_tokenizer(args)
@@ -1628,6 +1653,7 @@ def create_evaluator(base_model, args):
                 max_new_tokens=args.max_new_tokens,
                 empty_adapters=args.empty_adapters,
                 gen_answer_fn=gen_answer_fn,
+                **sample_kwargs,
                 num_assistant_tokens=(int(args.num_assistant_tokens) if args.num_assistant_tokens is not None else 0),
                 assistant_confidence_threshold=(
                     float(args.assistant_confidence_threshold)
@@ -1666,6 +1692,7 @@ def create_evaluator(base_model, args):
                 similarity_model_id=args.data_encoder,
                 max_new_tokens=args.max_new_tokens,
                 gen_answer_fn=genai_gen_visual_text_chat if args.genai else None,
+                **sample_kwargs,
                 processor=processor,
                 pruning_ratio=args.pruning_ratio,
                 relevance_weight=args.relevance_weight,
@@ -1679,6 +1706,7 @@ def create_evaluator(base_model, args):
                 base_model=base_model,
                 gt_data=args.gt_data,
                 test_data=load_audio_dataset(args) if needs_audio else None,
+                **sample_kwargs,
                 max_new_tokens=args.max_new_tokens,
                 num_samples=args.num_samples,
                 speech_language=args.speech_language,

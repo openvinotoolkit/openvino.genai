@@ -204,6 +204,8 @@ class ChatVisualTextEvaluator(TextEvaluator):
         crop_question=True,
         device="CPU",
         generation_config_extra=None,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         if base_model is None and gt_data is None:
             raise ValueError("Text generation pipeline for evaluation or ground truth data must be defined")
@@ -211,7 +213,7 @@ class ChatVisualTextEvaluator(TextEvaluator):
         self.test_data = test_data
         self.max_new_tokens = max_new_tokens
         self.tokenizer = tokenizer
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.generation_fn = gen_answer_fn
         self.pruning_ratio = pruning_ratio
         self.relevance_weight = relevance_weight
@@ -254,12 +256,8 @@ class ChatVisualTextEvaluator(TextEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, result_folder)
-        if self.num_samples is not None:
-            predictions = predictions.iloc[: self.num_samples]
-        compared_rows = min(len(self.gt_data), len(predictions))
-        gt_data = self.gt_data.iloc[:compared_rows]
-        predictions = predictions.iloc[:compared_rows]
         self.predictions = predictions
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
 
         all_metrics_per_prompt = {}
         all_metrics = {}
@@ -344,9 +342,10 @@ class ChatVisualTextEvaluator(TextEvaluator):
         else:
             input_data = self.prepare_default_data()
 
+        sample_ids = self._select_sample_ids(len(input_data))
+        input_data = [input_data[sample_id] for sample_id in sample_ids]
         answers = []
         prompts_paths = []
-        input_data = input_data if self.num_samples is None else input_data[: self.num_samples]
 
         Path(result_dir).mkdir(parents=True, exist_ok=True)
 
@@ -357,7 +356,8 @@ class ChatVisualTextEvaluator(TextEvaluator):
 
         inputs: List[VisualTextChatInput]
         for i, inputs in tqdm(
-            enumerate(input_data),
+            zip(sample_ids, input_data),
+            total=len(input_data),
             desc="Evaluate pipeline",
         ):
             answer = gen_answer_fn(
@@ -387,5 +387,6 @@ class ChatVisualTextEvaluator(TextEvaluator):
 
         res_data = {"prompts": prompts_paths, "answers": answers}
         df = pd.DataFrame(res_data)
+        self._tag_samples(df, sample_ids)
 
         return df

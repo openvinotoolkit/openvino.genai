@@ -28,8 +28,9 @@ class MultiImage2ImageEvaluator(Image2ImageEvaluator):
             split="train",
             streaming=True,
         )
+        samples_to_load = self._samples_to_load()
         default_dataset = default_dataset.filter(lambda example: 2 <= len(example["input_images"]) <= 3).take(
-            7 if self.num_samples is None else self.num_samples
+            7 if samples_to_load is None else samples_to_load
         )
         return default_dataset.map(
             lambda example, index: {

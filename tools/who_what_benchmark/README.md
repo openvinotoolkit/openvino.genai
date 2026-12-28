@@ -578,6 +578,12 @@ wwb --base-model meta-llama/Llama-2-7b-chat-hf --gt-data llama_2_7b_wwb_gt.csv -
 # Use -v for verbose mode to see the difference in the results
 wwb --target-model /home/user/models/Llama_2_7b_chat_hf_int8 --gt-data llama_2_7b_wwb_gt.csv  --num-samples 10 -v
 
+# Use --slice-samples (Python slice syntax start:stop:step) to take samples not from the beginning:
+# every 4th sample from the 4th up to the 100th, or all samples starting from the 4th.
+# The sample_id and dataset CSV columns keep the selected ids; only common ids are compared.
+wwb --base-model meta-llama/Llama-2-7b-chat-hf --gt-data llama_2_7b_wwb_gt.csv --slice-samples 4:100:4
+wwb --base-model meta-llama/Llama-2-7b-chat-hf --gt-data llama_2_7b_wwb_gt.csv --slice-samples 4:: --num-samples 10
+
 # Load Hugging Face model weights in FP32
 wwb --base-model meta-llama/Llama-2-7b-chat-hf --gt-data llama_2_7b_wwb_gt.csv --hf --torch-dtype float32
 

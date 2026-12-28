@@ -31,6 +31,8 @@ from datasets.packaged_modules.parquet.parquet import Parquet
 from datasets.utils.file_utils import xopen
 from transformers.image_utils import load_image
 
+from .sample_selection import required_samples
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -335,7 +337,8 @@ def prepare_default_data_video(num_samples=None, num_frames=10):
             )
             NUM_SAMPLES = len(all_videos)
 
-        video_samples = random.Random(43).sample(all_videos, NUM_SAMPLES)  # nosec
+        # A full shuffle keeps the order stable for any NUM_SAMPLES, so sample ids match between runs
+        video_samples = random.Random(43).sample(all_videos, len(all_videos))[:NUM_SAMPLES]  # nosec
         for sample in video_samples:
             tar.extract(sample, path=extract_dir)
 
@@ -515,7 +518,9 @@ def load_audio_dataset(args):
     else:
         path, name = dataset, None
     audio_field = args.dataset_field if args.dataset_field not in (None, "text") else "audio"
-    num_samples = args.num_samples if args.num_samples is not None else DEFAULT_NUM_SAMPLES
+    num_samples = required_samples(args.num_samples, getattr(args, "slice_samples", None))
+    if num_samples is None:
+        num_samples = DEFAULT_NUM_SAMPLES
 
     data = load_dataset(path=path, name=name, split=split, streaming=True)
     # datasets>=5 needs torchcodec to decode Audio; decode with soundfile instead.

@@ -61,7 +61,9 @@ class RerankingEvaluator(BaseEvaluator):
         gt_data: str = None,
         test_data: Union[str, list] = None,
         num_samples=None,
-        gen_rerank_fn=None
+        gen_rerank_fn=None,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         assert (
             base_model is not None or gt_data is not None
@@ -69,7 +71,7 @@ class RerankingEvaluator(BaseEvaluator):
 
         self.test_data = test_data
         self.tokenizer = tokenizer
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.generation_fn = gen_rerank_fn
         self.gt_dir = os.path.dirname(gt_data or "")
 
@@ -96,12 +98,8 @@ class RerankingEvaluator(BaseEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, result_folder)
-        if self.num_samples is not None:
-            predictions = predictions.iloc[: self.num_samples]
-        compared_rows = min(len(self.gt_data), len(predictions))
-        gt_data = self.gt_data.iloc[:compared_rows]
-        predictions = predictions.iloc[:compared_rows]
         self.predictions = predictions
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
 
         all_metrics, all_metrics_per_query = self.similarity.evaluate(gt_data, predictions)
 
@@ -174,20 +172,17 @@ class RerankingEvaluator(BaseEvaluator):
                 raise RuntimeError("Test data for text-reranking must contain 'query' and 'passages' keys")
             df = pd.DataFrame({"query": self.test_data["query"], "passages": self.test_data["passages"]})
         else:
-            df = pd.DataFrame.from_dict(prepare_default_data(self.num_samples))
+            df = pd.DataFrame.from_dict(prepare_default_data(self._samples_to_load()))
 
+        df, sample_ids = self._select_samples(df)
         scores_path = []
         passages = []
         queries = []
-        inputs = (
-            df.values
-            if self.num_samples is None
-            else df.values[: self.num_samples]
-        )
+        inputs = df.values
 
         if not os.path.exists(result_dir):
             os.makedirs(result_dir)
-        for i, data in tqdm(enumerate(inputs), total=len(inputs), desc="Evaluate pipeline"):
+        for i, data in tqdm(zip(sample_ids, inputs), total=len(inputs), desc="Evaluate pipeline"):
             query = data[0]
             documents = data[1]
             if is_qwen3(model.config):
@@ -204,4 +199,4 @@ class RerankingEvaluator(BaseEvaluator):
         res_data = {"query": queries, "passages": passages, "top_n_scores_path": scores_path}
         df_result = pd.DataFrame(res_data)
 
-        return df_result
+        return self._tag_samples(df_result, sample_ids)

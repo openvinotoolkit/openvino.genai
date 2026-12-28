@@ -49,6 +49,8 @@ class Text2ImageEvaluator(BaseEvaluator):
         seed=42,
         is_genai=False,
         empty_adapters=False,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         assert (
             base_model is not None or gt_data is not None
@@ -58,7 +60,7 @@ class Text2ImageEvaluator(BaseEvaluator):
         self.metrics = metrics
         self.resolution = resolution
         self.crop_prompt = crop_prompts
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.num_inference_steps = num_inference_steps or self.DEFAULT_NUM_INFERENCE_STEPS
         self.seed = seed
         self.similarity = None
@@ -93,24 +95,20 @@ class Text2ImageEvaluator(BaseEvaluator):
             predictions = self._generate_data(
                 model_or_data, gen_image_fn, image_folder
             )
-        if self.num_samples is not None:
-            self.gt_data = self.gt_data.iloc[: self.num_samples]
-            predictions = predictions.iloc[: self.num_samples]
         self.predictions = predictions
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
 
         all_metrics_per_prompt = {}
         all_metrics = {}
 
         if self.similarity:
-            metric_dict, metric_per_question = self.similarity.evaluate(
-                self.gt_data, predictions
-            )
+            metric_dict, metric_per_question = self.similarity.evaluate(gt_data, predictions)
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
         self.last_cmp = all_metrics_per_prompt
         self.last_cmp["prompts"] = predictions["prompts"].values
-        self.last_cmp["source_model"] = self.gt_data["images"].values
+        self.last_cmp["source_model"] = gt_data["images"].values
         self.last_cmp["optimized_model"] = predictions["images"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
 
@@ -152,19 +150,15 @@ class Text2ImageEvaluator(BaseEvaluator):
         else:
             data = pd.DataFrame.from_dict(default_data)
 
-        prompts = data["prompts"]
-        prompts = (
-            prompts.values
-            if self.num_samples is None
-            else prompts.values[: self.num_samples]
-        )
+        data, sample_ids = self._select_samples(data)
+        prompts = data["prompts"].values
         images = []
         rng = torch.Generator(device="cpu")
 
         if not os.path.exists(image_dir):
             os.makedirs(image_dir)
 
-        for i, prompt in tqdm(enumerate(prompts), total=len(prompts), desc="Evaluate pipeline"):
+        for i, prompt in tqdm(zip(sample_ids, prompts), total=len(prompts), desc="Evaluate pipeline"):
             set_seed(self.seed)
             rng = rng.manual_seed(self.seed)
             image = generation_fn(
@@ -181,4 +175,4 @@ class Text2ImageEvaluator(BaseEvaluator):
         res_data = {"prompts": list(prompts), "images": images}
         df = pd.DataFrame(res_data)
 
-        return df
+        return self._tag_samples(df, sample_ids)

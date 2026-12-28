@@ -54,6 +54,8 @@ class InpaintingEvaluator(Text2ImageEvaluator):
         gen_image_fn=None,
         seed=42,
         is_genai=False,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         assert (
             base_model is not None or gt_data is not None
@@ -61,7 +63,7 @@ class InpaintingEvaluator(Text2ImageEvaluator):
         self.test_data = test_data
         self.metrics = metrics
         self.crop_prompt = crop_prompts
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.num_inference_steps = num_inference_steps or self.DEFAULT_NUM_INFERENCE_STEPS
         self.seed = seed
         self.similarity = None
@@ -106,10 +108,9 @@ class InpaintingEvaluator(Text2ImageEvaluator):
                 data = pd.DataFrame.from_dict(data)
         else:
             with patched_parquet(parquet_generate_tables):
-                data = pd.DataFrame.from_dict(prepare_default_data(self.num_samples))
+                data = pd.DataFrame.from_dict(prepare_default_data(self._samples_to_load()))
 
-        if self.num_samples is not None:
-            data = data.iloc[: self.num_samples]
+        data, sample_ids = self._select_samples(data)
         prompts = data["prompts"]
         images = data["images"]
         masks = data["masks"]
@@ -120,7 +121,7 @@ class InpaintingEvaluator(Text2ImageEvaluator):
             os.makedirs(image_dir)
 
         for i, (prompt, image, mask) in tqdm(
-            enumerate(zip(prompts, images, masks)),
+            zip(sample_ids, zip(prompts, images, masks)),
             total=min(len(prompts), len(images), len(masks)),
             desc="Evaluate pipeline",
         ):
@@ -141,4 +142,4 @@ class InpaintingEvaluator(Text2ImageEvaluator):
         res_data = {"prompts": list(prompts), "images": output_images}
         df = pd.DataFrame(res_data)
 
-        return df
+        return self._tag_samples(df, sample_ids)

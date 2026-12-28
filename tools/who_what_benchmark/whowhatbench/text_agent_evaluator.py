@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import inspect
 import json
@@ -39,6 +39,8 @@ class TextAgentEvaluator(BaseEvaluator):
         assistant_confidence_threshold: float = 0.0,
         is_genai_backend: bool = False,
         chat_template_source: Optional[str] = None,
+        sample_slice: Optional[slice] = None,
+        dataset_name: Optional[str] = None,
     ) -> None:
         if base_model is None and gt_data is None:
             raise ValueError("Text generation pipeline for evaluation or ground truth data must be defined")
@@ -46,7 +48,7 @@ class TextAgentEvaluator(BaseEvaluator):
         self.test_data = test_data
         self.metrics = metrics
         self.max_new_tokens = max_new_tokens
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.tokenizer = tokenizer
         self.generation_fn = gen_answer_fn
         self.empty_adapters = empty_adapters
@@ -61,7 +63,7 @@ class TextAgentEvaluator(BaseEvaluator):
             result_dir = os.path.join(self.gt_dir, "reference")
             self.gt_data = self._generate_data(base_model, gen_answer_fn, result_dir=result_dir)
         else:
-            self.gt_data = pd.read_csv(gt_data, keep_default_na=False).iloc[:num_samples]
+            self.gt_data = pd.read_csv(gt_data, keep_default_na=False)
 
         self.similarity = None
         self.divergency = None
@@ -112,14 +114,14 @@ class TextAgentEvaluator(BaseEvaluator):
         return pd.DataFrame(text_data)
 
     @staticmethod
-    def _save_prompts_and_answers(prompts, answers, result_dir: str):
+    def _save_prompts_and_answers(prompts, answers, result_dir: str, sample_ids):
         os.makedirs(result_dir, exist_ok=True)
         prompts_dir = os.path.join(result_dir, "prompts")
         os.makedirs(prompts_dir, exist_ok=True)
 
         prompt_paths = []
         answer_paths = []
-        for i, (prompt, answer) in enumerate(zip(prompts, answers)):
+        for i, prompt, answer in zip(sample_ids, prompts, answers):
             prompt_path = os.path.join(prompts_dir, f"agent_prompt_{i}.txt")
             with open(prompt_path, "w", encoding="utf-8") as f:
                 f.write(str(prompt))
@@ -142,16 +144,17 @@ class TextAgentEvaluator(BaseEvaluator):
         self.target_dir = result_folder
 
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
-            predictions = pd.read_csv(model_or_data, keep_default_na=False).iloc[: self.num_samples]
+            predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, result_dir=result_folder)
         self.predictions = predictions
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
 
         all_metrics_per_prompt = {}
         all_metrics = {}
 
-        gt_data_text = self._read_text_data(self.gt_data)
-        predictions_text = self._read_text_data(self.predictions)
+        gt_data_text = self._read_text_data(gt_data)
+        predictions_text = self._read_text_data(predictions)
 
         if self.similarity:
             metric_dict, metric_per_question = self.similarity.evaluate(gt_data_text, predictions_text)
@@ -183,15 +186,13 @@ class TextAgentEvaluator(BaseEvaluator):
 
         return [row for _, row in res.iterrows()]
 
-    def _get_records(self) -> List[Dict[str, Any]]:
+    def _get_records(self) -> Tuple[List[Dict[str, Any]], List[int]]:
         if self.test_data is None:
             raise ValueError("text-agent evaluator requires a JSON dataset (--dataset) with messages records")
         if not isinstance(self.test_data, list):
             raise ValueError("text-agent evaluator expects test_data as a list of dict records")
-        records = self.test_data
-        if self.num_samples is not None:
-            records = records[: self.num_samples]
-        return records
+        sample_ids = self._select_sample_ids(len(self.test_data))
+        return [self.test_data[sample_id] for sample_id in sample_ids], sample_ids
 
     def _record_max_new_tokens(self, record: Dict[str, Any]) -> int:
         # Keep dataset token budget, but never exceed CLI/global evaluator cap.
@@ -515,23 +516,24 @@ class TextAgentEvaluator(BaseEvaluator):
 
         chat_template = self._load_chat_template(model, self.tokenizer)
 
-        records = self._get_records()
+        records, sample_ids = self._get_records()
         prompts = []
         answers = []
-        for idx, record in enumerate(tqdm(records, desc="Evaluate pipeline")):
+        for sample_id, record in zip(sample_ids, tqdm(records, desc="Evaluate pipeline")):
             self._validate_messages_list(record)
             prompt_preview = self._extract_prompt_preview(record)
             if not isinstance(prompt_preview, str) or not prompt_preview.strip():
                 raise ValueError(
-                    f"Prompt preview is empty for record index {idx}; check the messages content in your dataset"
+                    f"Prompt preview is empty for record index {sample_id}; check the messages content in your dataset"
                 )
             prompts.append(prompt_preview)
             answers.append(gen_answer_fn(model, self.tokenizer, record, chat_template=chat_template))
 
         # For long prompts/answers prefer path-based storage in CSV.
         if result_dir:
-            prompt_paths, answer_paths = self._save_prompts_and_answers(prompts, answers, result_dir)
-            return pd.DataFrame({"prompts": prompt_paths, "answers": answer_paths})
-
-        # Backward-compatible fallback when no result directory is provided.
-        return pd.DataFrame({"prompts": prompts, "answers": answers})
+            prompt_paths, answer_paths = self._save_prompts_and_answers(prompts, answers, result_dir, sample_ids)
+            df = pd.DataFrame({"prompts": prompt_paths, "answers": answer_paths})
+        else:
+            # Backward-compatible fallback when no result directory is provided.
+            df = pd.DataFrame({"prompts": prompts, "answers": answers})
+        return self._tag_samples(df, sample_ids)
