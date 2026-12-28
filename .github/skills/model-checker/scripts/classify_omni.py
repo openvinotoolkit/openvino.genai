@@ -20,13 +20,16 @@ def classify(config: dict) -> str:
         config.get("enable_audio_output"),
         config.get("init_tts"),
     )
-    omni = speech_out or "omni" in model_type
-    if "talker_config" in config:
+    # Standalone TTS checkpoints such as Qwen3-TTS also carry talker_config, but take no image or audio input.
+    omni = (speech_out or "omni" in model_type) and "tts_model_type" not in config
+    if not omni:
+        speech = "-"
+    elif "talker_config" in config:
         speech = "talker"
     elif "tts_config" in config:
         speech = "separate-tts"
     else:
-        speech = "in-stream" if omni else "-"
+        speech = "in-stream"
     return f"model_type={model_type} omni={omni} speech={speech} auto_map={'auto_map' in config}"
 
 
