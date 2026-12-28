@@ -35,7 +35,7 @@ const std::vector<std::string> LORA_VISION_MODULES = {"base_model.model.model.vi
 std::optional<std::string> find_vision_lora_prefix(const AdapterConfig& adapters) {
     std::optional<std::string> found;
     for (const std::string& module : LORA_VISION_MODULES) {
-        if (find_lora_tensor_in_modules(adapters, {module})) {
+        if (find_lora_tensor_name_for_modules(adapters, {module})) {
             OPENVINO_ASSERT(!found, "LoRA adapters mix vision tensors named ", *found, "* and ", module, ".*");
             found = module + ".";
         }

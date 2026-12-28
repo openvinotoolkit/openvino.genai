@@ -47,8 +47,8 @@ void set_foreign_tensor_name_prefix(AdapterConfig& config, const std::optional<s
 
 // Returns the first LoRA or replacement-constant tensor name that matches the configured prefix and belongs to one of
 // `modules`: equals the module path or is nested under it.
-std::optional<std::string> find_lora_tensor_in_modules(const AdapterConfig& adapters,
-                                                       const std::vector<std::string>& modules);
+std::optional<std::string> find_lora_tensor_name_for_modules(const AdapterConfig& adapters,
+                                                             const std::vector<std::string>& modules);
 
 // Throws if `adapters` has LoRA tensors of `unsupported_modules`, given as HF module paths relative to the model root.
 void validate_lora_modules(const std::optional<AdapterConfig>& adapters,

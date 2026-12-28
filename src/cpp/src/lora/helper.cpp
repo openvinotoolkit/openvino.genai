@@ -95,7 +95,7 @@ void validate_lora_modules(const std::optional<AdapterConfig>& adapters,
         modules.push_back("base_model.model." + module);
         modules.push_back("base_model.model.model." + module);
     }
-    const auto tensor = find_lora_tensor_in_modules(*adapters, modules);
+    const auto tensor = find_lora_tensor_name_for_modules(*adapters, modules);
     OPENVINO_ASSERT(!tensor,
                     "LoRA tensor '", tensor.value_or(""), "' targets a model part that this model doesn't apply LoRA to. ",
                     "Remove the tensors of this part from the adapter.");

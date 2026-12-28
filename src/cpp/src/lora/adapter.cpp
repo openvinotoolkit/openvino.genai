@@ -1241,8 +1241,8 @@ std::string detect_lora_prefix(const AdapterConfig& adapters) {
     return "transformer";
 }
 
-std::optional<std::string> find_lora_tensor_in_modules(const AdapterConfig& adapters,
-                                                       const std::vector<std::string>& modules) {
+std::optional<std::string> find_lora_tensor_name_for_modules(const AdapterConfig& adapters,
+                                                             const std::vector<std::string>& modules) {
     const std::string configured_prefix = adapters.get_tensor_name_prefix().value_or("");
     const auto matches = [&](const std::string& name) {
         return name.find(configured_prefix) == 0 &&
