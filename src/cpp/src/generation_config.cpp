@@ -345,7 +345,6 @@ void GenerationConfig::validate() const {
             "'top_logprobs' and 'logprob_token_ids' are supported for greedy and multinomial decoding only");
         OPENVINO_ASSERT(!is_assisting_generation(),
             "'top_logprobs' and 'logprob_token_ids' are not supported with assisting generation");
-        OPENVINO_ASSERT(!echo, "'top_logprobs' and 'logprob_token_ids' are not supported with 'echo'");
     }
 
     // generic penalties, but not supported by beam search currently
