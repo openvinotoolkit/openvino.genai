@@ -122,6 +122,11 @@ def output_avg_min_median(iter_data_list, include_tts_metrics=False):
             result[input_key] = [copy.deepcopy(same_prompt_datas[0]) for i in range(3)]
             for i in range(len(iters_idx)):
                 result[input_key][i]["iteration"] = iters_idx[i]
+            # output_repr describes one generated output: kept in the summary rows
+            # only when every iteration produced the same one
+            if len({data.get("output_repr", "") for data in same_prompt_datas}) > 1:
+                for data in result[input_key]:
+                    data["output_repr"] = ""
             for key in key_word:
                 values = []
                 for prompt in same_prompt_datas:
@@ -271,7 +276,6 @@ def write_result(
         "infer_count",
         "generation_time(s)",
         "output_size",
-        "output_repr",
         "latency(ms)",
         f"1st_latency({first_latenct_unit})",
         "2nd_avg_latency(ms)",
@@ -282,7 +286,6 @@ def write_result(
         f"max_increase_sys_mem({mem_unit.value})",
         "prompt_idx",
         "chat_idx",
-        "prompt_repr",
         f"1st_infer_latency({first_latenct_unit})",
         "2nd_infer_avg_latency(ms)",
         "num_beams",
@@ -303,6 +306,8 @@ def write_result(
         )
     if include_e2e_throughput:
         header.extend(["throughput_token_count", "end_to_end_token_throughput(tokens/s)"])
+    # appended last, so the positions of all the columns before them are unchanged
+    header.extend(["prompt_repr", "output_repr"])
     out_file = Path(report_file)
 
     if len(iter_data_list) > 0:

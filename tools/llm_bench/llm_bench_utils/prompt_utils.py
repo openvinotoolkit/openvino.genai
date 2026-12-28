@@ -397,7 +397,7 @@ class BenchPrompt(dict):
         either, so ``Image.open()`` is not sufficient here.
         """
         try:
-            return load_image(str(path)).size
+            return load_image(_image_source(path)).size
         except Exception as exc:
             log.warning(f"BenchPrompt: cannot probe image '{path}': {exc}")
             return None
@@ -414,6 +414,7 @@ class BenchPrompt(dict):
         account for the decimation applied during the run. It is displayed for
         information only.
         """
+        cap = None
         try:
             cap = cv2.VideoCapture(str(path))
             if not cap.isOpened():
@@ -421,15 +422,24 @@ class BenchPrompt(dict):
             w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            cap.release()
             return (n, h, w)
         except Exception as exc:
             log.warning(f"BenchPrompt: cannot probe video '{path}': {exc}")
             return None
+        finally:
+            if cap is not None:
+                cap.release()
 
     @staticmethod
     def _get_audio_info(path):
-        """Return ``(duration_sec, sample_rate)`` or ``None`` on failure."""
+        """Return ``(duration_sec, sample_rate)`` or ``None`` on failure.
+
+        A remote file (HTTP(S) URL, e.g. the default speech prompt) is not
+        probed: librosa cannot read a URL, and fetching it only for the repr
+        would download it once more.
+        """
+        if str(path).startswith(("http://", "https://")):
+            return None
         try:
             import librosa
 
@@ -545,6 +555,21 @@ class BenchPrompt(dict):
 
         return " + ".join(parts) if parts else "<empty prompt>"
 
+    #: media keys and the names they are logged with by :meth:`media_sources`
+    _MEDIA_LOG_NAMES = (("media", "image"), ("mask_image", "mask"), ("video", "video"), ("audio", "audio"))
+
+    def media_sources(self):
+        """Where the prompt's media come from, e.g. ``"image=/data/cat.png, audio=https://.../a.wav"``.
+
+        ``repr()`` gives only the media sizes; the file names / URLs identify
+        the prompt in the log. An image decoded by HF datasets has no path.
+        """
+        sources = []
+        for key, name in self._MEDIA_LOG_NAMES:
+            for item in _normalize_to_list(self.get(key)):
+                sources.append(f"{name}={'<dataset image>' if isinstance(item, Image.Image) else item}")
+        return ", ".join(sources)
+
     def introduce_in_stdout(self, num, prefix):
         if num == 0:
             if self.get("prompt"):
@@ -553,6 +578,9 @@ class BenchPrompt(dict):
                     f"{prefix} Unable print input text",
                     max_output=metrics_print.MAX_INPUT_TXT_IN_LOG,
                 )
+            media = self.media_sources()
+            if media:
+                log.info(f"{prefix} Input media: {media}")
         prompt_repr = repr(self)
         log.info(f"{prefix} Prompt: {prompt_repr}")
 
@@ -640,6 +668,9 @@ class BenchChatPrompt(list):
                         f"{prefix}[P{turn_idx}] Unable print input text",
                         max_output=metrics_print.MAX_INPUT_TXT_IN_LOG,
                     )
+                media = turn.media_sources()
+                if media:
+                    log.info(f"{prefix}[P{turn_idx}] Input media: {media}")
         log.info(f"{prefix} Prompt: {repr(self)}")
 
     def stamp_repr(self, iter_data_list, start_index):
@@ -958,46 +989,10 @@ class BenchPrompter(list):
             samples = get_dataset_samples(args)
             raw_list = samples if self._task == "visual_text_gen" else [sample["prompt"] for sample in samples]
         else:
-            output_data_list, is_json_data, sources = get_param_from_file(args, input_key)
-            if is_json_data:
-                # parse_text_json_data returns plain strings; all other parsers
-                # return dicts — both are accepted by BenchPrompt.__init__.
-                raw_list = spec.parse(output_data_list)
-                # Relative media paths are resolved against the prompt file each entry
-                # was read from (several --prompt_file may live in several
-                # directories); the parsers return one entry per prompt file line, so
-                # entries and sources pair up one to one.  Key renames (e.g.
-                # speech_to_text 'media' -> 'audio') run unconditionally instead, so
-                # that downstream consumers always find the expected key.
-                for entry, base in with_prompt_files(raw_list, sources):
-                    # A chat entry is a list of turn dicts, a single-prompt entry is
-                    # one dict (or a plain string, from parse_text_json_data).
-                    # Resolving per leaf dict keeps both on one code path.  This
-                    # runs BEFORE the spec's chat_turns expansion, so a replicated
-                    # turn resolves its paths once rather than once per copy.
-                    for item in entry if isinstance(entry, list) else [entry]:
-                        if not isinstance(item, dict):
-                            continue
-                        if base is not None:
-                            for key in spec.path_keys:
-                                if key not in item:
-                                    continue
-                                value = item[key]
-                                # A media key may hold a single path or a list of them.
-                                if isinstance(value, list):
-                                    item[key] = [resolve_media_file_path(sub, base) for sub in value]
-                                else:
-                                    item[key] = resolve_media_file_path(value, base)
-                        for src, dst in spec.rename.items():
-                            if src in item:
-                                item[dst] = item.pop(src)
-            elif spec.nonjson_wrap is not None:
-                raw_list = [spec.nonjson_wrap(item) for item in output_data_list]
-            else:
-                raw_list = output_data_list
+            raw_list = self._read_prompt_args(args, spec, input_key)
 
         if not raw_list:
-            raise RuntimeError("BenchPrompter: prompt list is empty")
+            raise RuntimeError("==Failure prompts is empty ==")
 
         for key in spec.arg_defaults:
             if args.get(key) is None:
@@ -1009,6 +1004,47 @@ class BenchPrompter(list):
 
         for entry in raw_list:
             self.append(self._wrap(entry, args))
+
+    @staticmethod
+    def _read_prompt_args(args, spec, input_key):
+        """Read the raw prompt entries from the CLI args or the --prompt_file(s)."""
+        output_data_list, is_json_data, sources = get_param_from_file(args, input_key)
+        if is_json_data:
+            # parse_text_json_data returns plain strings; all other parsers
+            # return dicts — both are accepted by BenchPrompt.__init__.
+            raw_list = spec.parse(output_data_list)
+            # Relative media paths are resolved against the prompt file each entry
+            # was read from (several --prompt_file may live in several
+            # directories); the parsers return one entry per prompt file line, so
+            # entries and sources pair up one to one.  Key renames (e.g.
+            # speech_to_text 'media' -> 'audio') run unconditionally instead, so
+            # that downstream consumers always find the expected key.
+            for entry, base in with_prompt_files(raw_list, sources):
+                # A chat entry is a list of turn dicts, a single-prompt entry is
+                # one dict (or a plain string, from parse_text_json_data).
+                # Resolving per leaf dict keeps both on one code path.  This
+                # runs BEFORE the spec's chat_turns expansion, so a replicated
+                # turn resolves its paths once rather than once per copy.
+                for item in entry if isinstance(entry, list) else [entry]:
+                    if not isinstance(item, dict):
+                        continue
+                    if base is not None:
+                        for key in spec.path_keys:
+                            if key not in item:
+                                continue
+                            value = item[key]
+                            # A media key may hold a single path or a list of them.
+                            if isinstance(value, list):
+                                item[key] = [resolve_media_file_path(sub, base) for sub in value]
+                            else:
+                                item[key] = resolve_media_file_path(value, base)
+                    for src, dst in spec.rename.items():
+                        if src in item:
+                            item[dst] = item.pop(src)
+            return raw_list
+        if spec.nonjson_wrap is not None:
+            return [spec.nonjson_wrap(item) for item in output_data_list]
+        return output_data_list
 
     # ------------------------------------------------------------------ #
     # List interface                                                       #

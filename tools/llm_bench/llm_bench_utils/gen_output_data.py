@@ -46,6 +46,20 @@ def text_output_repr(text, text_tokens=None):
     return f"text:{n}w/{text_tokens}t" if text_tokens is not None else f"text:{n}w"
 
 
+def video_output_repr(frames):
+    """Size summary of one generated video, e.g. ``"video:640x480@16f"``.
+
+    Read from the frames themselves (PIL images, or an ``(N, H, W, C)`` array):
+    a prompt file entry may set its own width / height / num_frames, so the
+    CLI values are not the size of every video.
+    """
+    if len(frames) == 0:
+        return "video:0x0@0f"
+    first = frames[0]
+    height, width = first.shape[:2] if hasattr(first, "shape") else first.size[::-1]
+    return f"video:{width}x{height}@{len(frames)}f"
+
+
 def gen_iterate_data(
     iter_idx="",
     in_size="",
