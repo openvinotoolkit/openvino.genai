@@ -26,10 +26,10 @@ The results are returned together with token ids:
 
 `generate()` calls that return text, including `VLMPipeline`, raise an error if `top_logprobs` or `logprob_token_ids` is set. Use `ContinuousBatchingPipeline` `add_request()` for visual language models.
 
-Both fields have one entry per generated token:
+Both fields have one entry per output token. The output tokens are the generated tokens, preceded by the [prompt tokens](#prompt-tokens) when `echo` is set:
 
-- `top_logprobs[i]` holds `token_ids`, the most likely first, and their `logprobs` at the position of generated token `i`. If `top_logprobs` is greater than or equal to the vocabulary size, the whole vocabulary is returned: `token_ids` is empty and `logprobs[t]` belongs to token id `t`.
-- `token_id_logprobs[i][k]` is the log-probability of `logprob_token_ids[k]` at the position of generated token `i`.
+- `top_logprobs[i]` holds `token_ids`, the most likely first, and their `logprobs` at the position of output token `i`. If `top_logprobs` is greater than or equal to the vocabulary size, the whole vocabulary is returned: `token_ids` is empty and `logprobs[t]` belongs to token id `t`.
+- `token_id_logprobs[i][k]` is the log-probability of `logprob_token_ids[k]` at the position of output token `i`.
 
 :::info
 `top_logprobs` and `logprob_token_ids` are supported with greedy and multinomial decoding. They are not supported with beam search, speculative decoding and prompt lookup decoding.
