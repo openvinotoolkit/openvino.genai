@@ -1250,19 +1250,7 @@ std::string InputsEmbedderQwen2VL::get_last_pruned_prompt(const std::string& ori
     return pruned_prompt;
 }
 
-std::vector<std::string> InputsEmbedderQwen2VL::get_unsupported_lora_modules() const {
-    auto modules = IInputsEmbedder::get_unsupported_lora_modules();
-    if (!m_ireq_queue_vision_embeddings_merger) {
-        return modules;
-    }
-    // Only the merger takes LoRA; patch and position embeddings are separate sub-models.
-    std::erase(modules, "visual");
-    modules.insert(modules.end(), {"visual.patch_embed", "visual.pos_embed"});
-    return modules;
-}
-
 void InputsEmbedderQwen2VL::set_adapters(const std::optional<AdapterConfig>& adapters) {
-    IInputsEmbedder::set_adapters(adapters);
     m_vision_lora.set(adapters);
 }
 

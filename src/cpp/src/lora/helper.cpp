@@ -84,13 +84,19 @@ void set_foreign_tensor_name_prefix(AdapterConfig& config, const std::optional<s
     config.foreign_tensor_name_prefix = prefix;
 }
 
-void validate_lora_modules(const std::optional<AdapterConfig>& adapters,
-                           const std::vector<std::string>& unsupported_modules) {
+// HF module paths, relative to the model root, of VLM parts that no inputs embedder applies LoRA to.
+// Extend it when a new VLM architecture is added.
+const std::vector<std::string> VLM_MODULES_WITHOUT_LORA = {
+    "visual.patch_embed", "visual.pos_embed", "vision_tower", "vision_model", "vision_backbone",
+    "vision_embed_tokens", "multi_modal_projector", "mm_projector", "projector", "mlp1", "vpm", "resampler",
+    "sam_model", "embed_tokens_extend", "embed_vision", "embed_audio", "audio_tower"};
+
+void validate_vlm_lora_targets(const std::optional<AdapterConfig>& adapters) {
     if (!adapters) {
         return;
     }
     std::vector<std::string> modules;
-    for (const std::string& module : unsupported_modules) {
+    for (const std::string& module : VLM_MODULES_WITHOUT_LORA) {
         // transformers>=4.52 nests the submodules of VLMs under "model."
         modules.push_back("base_model.model." + module);
         modules.push_back("base_model.model.model." + module);

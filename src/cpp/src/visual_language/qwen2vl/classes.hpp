@@ -108,7 +108,6 @@ public:
         const std::vector<EncodedVideo>& videos) const override;
 
     void set_adapters(const std::optional<AdapterConfig>& adapters) override;
-    std::vector<std::string> get_unsupported_lora_modules() const override;
     std::optional<std::string> get_lora_tensor_prefix() const override;
 
 protected:

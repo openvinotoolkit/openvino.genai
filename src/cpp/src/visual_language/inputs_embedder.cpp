@@ -111,16 +111,6 @@ InputsEmbedder::IInputsEmbedder::IInputsEmbedder(const VLMConfig& vlm_config,
       m_tokenizer{tokenizer},
       m_pruning_processor(std::make_shared<VisionTokenPruningProcessor>(device)) {}
 
-void InputsEmbedder::IInputsEmbedder::set_adapters(const std::optional<AdapterConfig>& adapters) {
-    validate_lora_modules(adapters, get_unsupported_lora_modules());
-}
-
-std::vector<std::string> InputsEmbedder::IInputsEmbedder::get_unsupported_lora_modules() const {
-    return {"visual", "vision_tower", "vision_model", "vision_backbone", "vision_embed_tokens",
-            "multi_modal_projector", "mm_projector", "projector", "mlp1", "vpm", "resampler", "sam_model",
-            "embed_tokens_extend", "embed_vision", "embed_audio", "audio_tower"};
-}
-
 ov::Tensor InputsEmbedder::IInputsEmbedder::apply_chat_template_tokenize(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics) {
     const bool add_special_tokens =
         m_add_special_tokens_is_set ? m_add_special_tokens
@@ -426,7 +416,7 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
         OPENVINO_THROW("Unsupported model type in VLM InputsEmbedder class. Please, create feature request on new model support");
     }
 
-    validate_lora_modules(adapters, m_impl->get_unsupported_lora_modules());
+    validate_vlm_lora_targets(adapters);
 }
 
 ov::Tensor InputsEmbedder::get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings, const std::vector<size_t>& image_sequence) {
@@ -539,6 +529,7 @@ EmbeddingsModel::Ptr InputsEmbedder::get_embedding_model() const {
 }
 
 void InputsEmbedder::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    validate_vlm_lora_targets(adapters);
     m_impl->set_adapters(adapters);
 }
 

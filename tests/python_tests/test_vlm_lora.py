@@ -281,11 +281,13 @@ def _create_unsupported_visual_lora_pipeline(
 @pytest.mark.parametrize(
     "target_modules, unsupported_visual_lora",
     [
-        pytest.param(["model.visual.blocks.0.attn.q_proj"], True, id="qwen-vision"),
+        pytest.param(["model.visual.patch_embed.proj"], True, id="qwen-patch-embed"),
         pytest.param(["vision_tower.vision_model.encoder.layers.0.self_attn.q_proj"], True, id="other-vision"),
         pytest.param(["model.vision_tower.transformer.layers.0.attention.q_proj"], True, id="own-vision"),
         pytest.param(["model.multi_modal_projector.linear_1"], True, id="projector"),
-        pytest.param(["model.layers.0.self_attn.q_proj", "model.visual.blocks.0.attn.q_proj"], True, id="mixed"),
+        pytest.param(["model.layers.0.self_attn.q_proj", "model.multi_modal_projector.linear_1"], True, id="mixed"),
+        # Only the embedders that adapt the Qwen-VL merger check these tensors.
+        pytest.param(["model.visual.blocks.0.attn.q_proj"], False, id="qwen-merger"),
         pytest.param(["model.layers.0.self_attn.q_proj"], False, id="lm-only"),
         pytest.param(["model.layers.0.mlp1"], False, id="lm-mlp1"),
         pytest.param(["model.visual_extra.blocks.0.attn.q_proj"], False, id="similar-prefix"),
@@ -306,7 +308,7 @@ def test_vlm_unsupported_visual_lora_constructor(
 @pytest.mark.parametrize(
     "target_modules, unsupported_visual_lora",
     [
-        pytest.param(["model.visual.blocks.0.attn.q_proj"], True, id="qwen-vision"),
+        pytest.param(["model.multi_modal_projector.linear_1"], True, id="projector"),
         pytest.param(["model.layers.0.self_attn.q_proj"], False, id="lm-only"),
     ],
 )
@@ -319,11 +321,20 @@ def test_vlm_unsupported_visual_lora_constructor_backends(
 
 
 @pytest.mark.parametrize("backend", ATTENTION_BACKEND)
-def test_vlm_unsupported_visual_lora_generate(backend, unsupported_vision_lora_model, vision_lora) -> None:
-    _, adapter = vision_lora
+def test_vlm_unsupported_visual_lora_generate(backend, unsupported_vision_lora_model, tmp_path) -> None:
+    from safetensors.numpy import save_file
+
+    adapter_path = tmp_path / "projector.safetensors"
+    save_file(
+        {
+            "base_model.model.model.multi_modal_projector.linear_1.lora_A.weight": np.ones((2, 64), dtype=np.float32),
+            "base_model.model.model.multi_modal_projector.linear_1.lora_B.weight": np.ones((64, 2), dtype=np.float32),
+        },
+        str(adapter_path),
+    )
     pipe = VLMPipeline(unsupported_vision_lora_model, "CPU", ATTENTION_BACKEND=backend)
     with pytest.raises(RuntimeError, match=UNSUPPORTED_LORA_MODULE):
-        pipe.generate(PROMPTS[0], max_new_tokens=1, adapters=AdapterConfig(adapter))
+        pipe.generate(PROMPTS[0], max_new_tokens=1, adapters=AdapterConfig(Adapter(str(adapter_path))))
 
 
 @pytest.mark.parametrize("backend", ATTENTION_BACKEND)
