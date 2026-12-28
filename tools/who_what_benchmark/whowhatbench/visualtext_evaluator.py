@@ -86,8 +86,13 @@ class VisualTextEvaluator(TextEvaluator):
             predictions = self._generate_data(model_or_data, gen_answer_fn, self.generation_config)
         self.predictions = predictions
 
-        # Align gt_data with predictions (handles skipped prompts)
-        self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
+        def has_file_prompts(prompts):
+            return len(prompts) > 0 and isinstance(prompts.iloc[0], str) and os.path.isfile(prompts.iloc[0])
+
+        # prompts may be stored as file paths or as a text string
+        # let's avoid to compare this when prompts are saved as file paths
+        if not (has_file_prompts(self.gt_data["prompts"]) or has_file_prompts(predictions["prompts"])):
+            self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
 
         all_metrics_per_prompt = {}
         all_metrics = {}
