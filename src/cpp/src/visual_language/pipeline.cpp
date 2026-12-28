@@ -13,7 +13,6 @@
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/tokenizer.hpp"
 #include "openvino/genai/visual_language/perf_metrics.hpp"
-#include "openvino/runtime/auto/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "sampling/sampler.hpp"
 #include "utils.hpp"
@@ -58,14 +57,6 @@ void update_npu_properties(const std::filesystem::path& models_dir, ov::AnyMap& 
         default:
             break;
     }
-}
-
-void npu_auto_default_properties(ov::AnyMap& device_properties) {
-    auto auto_properties = utils::pop_or_default<ov::AnyMap>(device_properties, "AUTO", {});
-    auto_properties.insert(ov::device::priorities("CPU"));
-    auto_properties.insert(ov::intel_auto::enable_startup_fallback(false));
-
-    device_properties["AUTO"] = auto_properties;
 }
 
 constexpr std::array<const char*, 3> LFM3_SPEECH_MODELS{"depth_decoder", "audio_out_embeddings", "audio_decoder"};
@@ -242,17 +233,7 @@ private:
         update_adapters_from_properties(lm_properties, m_generation_config.adapters);
         lm_properties.erase(AdaptersProperty::name());
 
-        auto device_properties = utils::pop_or_default<ov::AnyMap>(
-            properties_copy, ov::device::properties.name(), { }
-        );
-
-        const auto embedder_device = m_is_npu ? "AUTO" : device;
-        if (m_is_npu) {
-            npu_auto_default_properties(device_properties);
-        }
-        if (!device_properties.empty()) {
-            properties_copy[ov::device::properties.name()] = device_properties;
-        }
+        const auto embedder_device = utils::get_embedder_device(device, properties_copy);
         m_inputs_embedder = std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy);
 
         if (m_generation_config.adapters) {
@@ -1225,9 +1206,8 @@ VLMPipeline::VLMPipeline(
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
     utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
-    if (device == "NPU") {
-        auto it = properties.find("scheduler_config");
-        OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
+    const bool npuw_pa = utils::use_npuw_pa(device, user_properties, properties, attention_backend);
+    if (device == "NPU" && !npuw_pa) {
         m_pimpl = std::make_shared<VLMPipelineImpl>(models_dir, device, properties);
     } else {
         utils::extract_extensions_to_core(properties);
@@ -1237,8 +1217,13 @@ VLMPipeline::VLMPipeline(
         const auto default_scheduler =
             get_vlm_scheduler_config(user_properties, utils::has_input(language_model, "token_type_ids"));
 
-        // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
-        if (utils::explicitly_requires_paged_attention(user_properties)) {
+        if (npuw_pa) {
+            // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
+            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, default_scheduler);
+            utils::set_config_default(plugin_properties, "NPU_USE_NPUW", std::string{"YES"});
+            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_dir, scheduler_config, device, plugin_properties);
+        } else if (utils::explicitly_requires_paged_attention(user_properties)) {
+            // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
             auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, default_scheduler);
             m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
                                                                      models_dir,
@@ -1288,9 +1273,8 @@ VLMPipeline::VLMPipeline(
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
     utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
-    if (device == "NPU") {
-        auto it = properties.find("scheduler_config");
-        OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
+    const bool npuw_pa = utils::use_npuw_pa(device, user_properties, properties, attention_backend);
+    if (device == "NPU" && !npuw_pa) {
         m_pimpl = std::make_shared<VLMPipelineImpl>(models_map, tokenizer, config_dir_path, device, properties, generation_config);
     } else {
         utils::extract_extensions_to_core(properties);
@@ -1299,8 +1283,13 @@ VLMPipeline::VLMPipeline(
         const auto default_scheduler =
             get_vlm_scheduler_config(user_properties, utils::has_input(language_model, "token_type_ids"));
 
-        // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
-        if (utils::explicitly_requires_paged_attention(user_properties)) {
+        if (npuw_pa) {
+            // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
+            auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, default_scheduler);
+            utils::set_config_default(plugin_properties, "NPU_USE_NPUW", std::string{"YES"});
+            m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model, models_map, tokenizer, config_dir_path, scheduler_config, device, plugin_properties, generation_config);
+        } else if (utils::explicitly_requires_paged_attention(user_properties)) {
+            // If CB is invoked explicitly, create CB adapter as is and re-throw in case if internal issues
             auto [plugin_properties, scheduler_config] = utils::extract_scheduler_config(properties, default_scheduler);
             m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
                                                                      models_map,

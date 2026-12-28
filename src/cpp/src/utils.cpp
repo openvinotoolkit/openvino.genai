@@ -12,6 +12,7 @@
 #include <memory>
 #include <regex>
 
+#include "openvino/runtime/auto/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
@@ -1152,6 +1153,49 @@ std::pair<ov::AnyMap, std::string> extract_attention_backend(const ov::AnyMap& e
 
     return {properties, attention_backend};
 };
+
+bool use_npuw_pa(const std::string& device,
+                 const ov::AnyMap& user_properties,
+                 const ov::AnyMap& properties,
+                 const std::string& attention_backend) {
+    if (device != "NPU") {
+        return false;
+    }
+    const auto model_properties = get_model_properties(properties, "language_model", device);
+    if (!is_property_enabled(model_properties, "NPUW_PA")) {
+        const bool pa_backend_requested =
+            user_properties.count("ATTENTION_BACKEND") > 0 && attention_backend == PA_BACKEND;
+        OPENVINO_ASSERT(!pa_backend_requested,
+                        "ATTENTION_BACKEND=PA on NPU needs NPUW_PA=YES. Set NPUW_PA=YES, or remove ATTENTION_BACKEND "
+                        "to use the stateful NPU pipeline.");
+        OPENVINO_ASSERT(user_properties.count(ov::genai::scheduler_config.name()) == 0,
+                        "A scheduler config on NPU needs NPUW_PA=YES. Set NPUW_PA=YES, or remove the scheduler "
+                        "config to use the stateful NPU pipeline.");
+        return false;
+    }
+    OPENVINO_ASSERT(properties.count(DRAFT_MODEL_ARG_NAME) == 0,
+                    "NPUW_PA=YES does not support speculative decoding. Remove the draft model or NPUW_PA.");
+    OPENVINO_ASSERT(model_properties.count("NPU_USE_NPUW") == 0 || is_npuw_enabled(model_properties),
+                    "NPUW_PA=YES runs on NPUW, but NPU_USE_NPUW is NO. Remove NPU_USE_NPUW or NPUW_PA.");
+    OPENVINO_ASSERT(attention_backend == PA_BACKEND,
+                    "NPUW_PA=YES needs ATTENTION_BACKEND=PA, but ATTENTION_BACKEND is '",
+                    attention_backend,
+                    "'. Remove ATTENTION_BACKEND or set it to PA.");
+    return true;
+}
+
+std::string get_embedder_device(const std::string& device, ov::AnyMap& properties) {
+    if (device.find("NPU") == std::string::npos) {
+        return device;
+    }
+    auto device_properties = pop_or_default<ov::AnyMap>(properties, ov::device::properties.name(), {});
+    auto auto_properties = pop_or_default<ov::AnyMap>(device_properties, "AUTO", {});
+    auto_properties.insert(ov::device::priorities("CPU"));
+    auto_properties.insert(ov::intel_auto::enable_startup_fallback(false));
+    device_properties["AUTO"] = auto_properties;
+    properties[ov::device::properties.name()] = device_properties;
+    return "AUTO";
+}
 
 ExtensionList extract_extensions(ov::AnyMap& properties) {
     auto it = properties.find(EXTENSIONS_ARG_NAME);
