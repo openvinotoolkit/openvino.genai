@@ -316,6 +316,8 @@ LARGE_NUMBER_CASES = [
     "3000000000000000",
     "9000000000000000000",
     "9223372036854775807",
+    "9223372036854775808",
+    "18446744073709551615",
 ]
 
 
@@ -343,3 +345,13 @@ def test_misaki_cpp_large_ordinals(number: str, language: str) -> None:
     engine = _build_cpp_engine(language)
 
     assert engine.phonemize(f"{number}th") == engine.phonemize(number) + "θ"
+
+
+@pytest.mark.parametrize("language", ["en-us", "en-gb"])
+def test_misaki_cpp_min_int64(language: str) -> None:
+    """Python misaki returns nothing for negative numbers this large, so compare with the positive number instead."""
+    engine = _build_cpp_engine(language)
+    minus = engine.phonemize("-1").removesuffix(engine.phonemize("1"))
+
+    assert minus == "mˈInəs "
+    assert engine.phonemize("-9223372036854775808") == minus + engine.phonemize("9223372036854775808")

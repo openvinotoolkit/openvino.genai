@@ -1667,14 +1667,11 @@ private:
     return under_20[h] + " hundred " + int_below_1000_to_words(r);
   }
 
-  static std::string integer_to_words(std::int64_t value) {
-    if (value == 0) {
+  // Takes the number without its sign, expand_symbol_or_number() adds "minus" itself.
+  static std::string integer_to_words(std::uint64_t number) {
+    if (number == 0) {
       return "zero";
     }
-
-    const bool negative = value < 0;
-    // Negate as unsigned, -value overflows for the smallest int64.
-    std::uint64_t number = negative ? 0ULL - static_cast<std::uint64_t>(value) : static_cast<std::uint64_t>(value);
 
     static const std::vector<std::pair<std::uint64_t, std::string>> scales = {
         {1000000000000000000ULL, "quintillion"}, {1000000000000000ULL, "quadrillion"}, {1000000000000ULL, "trillion"},
@@ -1693,9 +1690,6 @@ private:
     }
 
     std::ostringstream oss;
-    if (negative) {
-      oss << "minus ";
-    }
     for (std::size_t i = 0; i < chunks.size(); ++i) {
       if (i > 0) {
         oss << ' ';
@@ -1727,7 +1721,7 @@ private:
     return word + "th";
   }
 
-  static std::string integer_to_ordinal_words(std::int64_t value) {
+  static std::string integer_to_ordinal_words(std::uint64_t value) {
     const auto cardinal = integer_to_words(value);
     std::vector<std::string> parts;
     {
@@ -2077,10 +2071,14 @@ private:
     });
   }
 
-  static std::optional<long long> parse_i64(const std::string &text) {
+  static std::optional<std::uint64_t> parse_u64(const std::string &text) {
+    // std::stoull accepts a leading "-" and wraps the value around.
+    if (!is_all_digits(text)) {
+      return std::nullopt;
+    }
     try {
       std::size_t consumed = 0;
-      const auto value = std::stoll(text, &consumed);
+      const auto value = std::stoull(text, &consumed);
       if (consumed != text.size()) {
         return std::nullopt;
       }
@@ -2107,7 +2105,7 @@ private:
     if (!is_all_digits(digits)) {
       return std::nullopt;
     }
-    const auto parsed_value = parse_i64(digits);
+    const auto parsed_value = parse_u64(digits);
     if (!parsed_value.has_value()) {
       return std::nullopt;
     }
@@ -2389,7 +2387,7 @@ private:
       const std::string major = currency_major_word(currency_symbol);
       const std::string minor = currency_symbol == "£" ? "pence" : "cent";
 
-      const auto major_value_opt = parse_i64(parsed.whole.empty() ? "0" : parsed.whole);
+      const auto major_value_opt = parse_u64(parsed.whole.empty() ? "0" : parsed.whole);
       if (!major_value_opt.has_value()) {
         return std::nullopt;
       }
@@ -2406,7 +2404,7 @@ private:
         for (std::string w; iss >> w;) {
           words.push_back(w);
         }
-        words.push_back((std::llabs(major_value) == 1) ? major : (major + "s"));
+        words.push_back((major_value == 1) ? major : (major + "s"));
       }
       if (minor_value != 0) {
         if (major_value != 0) {
@@ -2425,7 +2423,7 @@ private:
     const bool ordinal_suffix = is_ordinal_suffix(parsed.suffix);
     const bool morph_suffix = is_numeric_word_suffix(parsed.suffix);
     if (ordinal_suffix) {
-      const auto whole_value = parse_i64(parsed.whole.empty() ? "0" : parsed.whole);
+      const auto whole_value = parse_u64(parsed.whole.empty() ? "0" : parsed.whole);
       if (!whole_value.has_value()) {
         return std::nullopt;
       }
@@ -2487,7 +2485,7 @@ private:
       const bool is_year = !parsed.negative && parsed.original_core.size() == 4 &&
                            std::all_of(parsed.original_core.begin(), parsed.original_core.end(),
                                        [](char c) { return std::isdigit(static_cast<unsigned char>(c)); });
-      const auto whole_value = parse_i64(parsed.whole.empty() ? "0" : parsed.whole);
+      const auto whole_value = parse_u64(parsed.whole.empty() ? "0" : parsed.whole);
       if (!whole_value.has_value()) {
         return std::nullopt;
       }
@@ -2519,7 +2517,7 @@ private:
       fractional.pop_back();
     }
 
-    const auto whole_value = parse_i64(parsed.whole.empty() ? "0" : parsed.whole);
+    const auto whole_value = parse_u64(parsed.whole.empty() ? "0" : parsed.whole);
     if (!whole_value.has_value()) {
       return std::nullopt;
     }
