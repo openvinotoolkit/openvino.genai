@@ -961,6 +961,9 @@ InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(const VLMConfig& vlm_config,
             [&compiled_model]() -> ov::InferRequest {
                 return compiled_model.create_infer_request();
             });
+    } else {
+        OPENVINO_ASSERT(!adapters || !find_vision_lora_prefix(*adapters),
+                        "LoRA adapters have vision tensors, but the model has no vision_embeddings_merger to apply them to.");
     }
 
     encode_vision_placeholder_tokens();

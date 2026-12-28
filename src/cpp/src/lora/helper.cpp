@@ -84,5 +84,22 @@ void set_foreign_tensor_name_prefix(AdapterConfig& config, const std::optional<s
     config.foreign_tensor_name_prefix = prefix;
 }
 
+void validate_lora_modules(const std::optional<AdapterConfig>& adapters,
+                           const std::vector<std::string>& unsupported_modules) {
+    if (!adapters) {
+        return;
+    }
+    std::vector<std::string> modules;
+    for (const std::string& module : unsupported_modules) {
+        // transformers>=4.52 nests the submodules of VLMs under "model."
+        modules.push_back("base_model.model." + module);
+        modules.push_back("base_model.model.model." + module);
+    }
+    const auto tensor = find_lora_tensor_in_modules(*adapters, modules);
+    OPENVINO_ASSERT(!tensor,
+                    "LoRA tensor '", tensor.value_or(""), "' targets a model part that this model doesn't apply LoRA to. ",
+                    "Remove the tensors of this part from the adapter.");
+}
+
 }
 }

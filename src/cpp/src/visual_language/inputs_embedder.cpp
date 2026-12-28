@@ -112,19 +112,7 @@ InputsEmbedder::IInputsEmbedder::IInputsEmbedder(const VLMConfig& vlm_config,
       m_pruning_processor(std::make_shared<VisionTokenPruningProcessor>(device)) {}
 
 void InputsEmbedder::IInputsEmbedder::set_adapters(const std::optional<AdapterConfig>& adapters) {
-    if (!adapters) {
-        return;
-    }
-    std::vector<std::string> modules;
-    for (const std::string& module : get_unsupported_lora_modules()) {
-        // transformers>=4.52 nests the submodules of VLMs under "model."
-        modules.push_back("base_model.model." + module);
-        modules.push_back("base_model.model.model." + module);
-    }
-    const auto tensor = find_lora_tensor_in_modules(*adapters, modules);
-    OPENVINO_ASSERT(!tensor,
-                    "LoRA tensor '", tensor.value_or(""), "' targets a model part that this model doesn't apply LoRA to. ",
-                    "Remove the tensors of this part from the adapter.");
+    validate_lora_modules(adapters, get_unsupported_lora_modules());
 }
 
 std::vector<std::string> InputsEmbedder::IInputsEmbedder::get_unsupported_lora_modules() const {
@@ -438,7 +426,7 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
         OPENVINO_THROW("Unsupported model type in VLM InputsEmbedder class. Please, create feature request on new model support");
     }
 
-    m_impl->set_adapters(adapters);
+    validate_lora_modules(adapters, m_impl->get_unsupported_lora_modules());
 }
 
 ov::Tensor InputsEmbedder::get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings, const std::vector<size_t>& image_sequence) {
