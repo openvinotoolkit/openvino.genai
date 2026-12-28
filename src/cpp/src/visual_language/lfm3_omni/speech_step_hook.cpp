@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -50,6 +51,20 @@ LFM3SpeechPayload::LFM3SpeechPayload(LFM3SpeechRequest request,
       speech_streamer(speech_streamer),
       text_streamer(std::move(text_streamer)) {}
 
+LFM3SpeechPayload::~LFM3SpeechPayload() {
+    try {
+        end_inline_streamer();
+    } catch (...) {
+        GENAI_WARN("Text streamer end() failed during speech cleanup");
+    }
+}
+
+void LFM3SpeechPayload::end_inline_streamer() {
+    if (auto streamer = std::exchange(inline_streamer, nullptr)) {
+        streamer->end();
+    }
+}
+
 void LFM3SpeechPayload::finish_generation(EncodedGenerationResult& generation) {
     if (!result) {
         return;
@@ -69,6 +84,10 @@ void LFM3SpeechPayload::finish_generation(EncodedGenerationResult& generation) {
         }
     }
     speech_streamer.end();
+    if (!generation.m_generation_ids.empty()) {
+        generation.m_generation_ids.front() = std::move(result->text_tokens);
+        generation.m_scores.front() = result->text_log_prob;
+    }
 }
 
 struct LFM3SpeechStepHook::RequestState final : StepRequestState {
@@ -97,6 +116,29 @@ LFM3SpeechStepHook::RequestState& LFM3SpeechStepHook::as_request_state(const Seq
     auto* const state = request.get_step_state();
     OPENVINO_ASSERT(state, "LFM3-Omni speech request ", request.get_request_id(), " has no step state");
     return as_request_state(*state);
+}
+
+GenerationConfig LFM3SpeechStepHook::sampling_config(const GenerationConfig& text_config) const {
+    const auto& speech_config = m_models->config();
+
+    GenerationConfig pipeline_config = text_config;
+    // <|text_end|> starts the speech tail of an interleaved answer and every frame slot forces the audio output
+    // token, so only the hook may end the turn on either.
+    const std::set<int64_t> hook_token_ids{speech_config.text_end_token_id, speech_config.audio_out_token_id};
+    for (const int64_t token_id : hook_token_ids) {
+        pipeline_config.stop_token_ids.erase(token_id);
+    }
+    if (hook_token_ids.count(pipeline_config.eos_token_id)) {
+        // validate() needs the EOS among the stop ids. A media placeholder is neither sampled as text nor forced
+        // for a frame, so the pipeline never stops on it, and the stop ids stay non-empty for add_request().
+        const auto& placeholders = speech_config.placeholder_token_ids;
+        const auto placeholder = std::find_if(placeholders.begin(), placeholders.end(), [&](int64_t token_id) {
+            return token_id != speech_config.audio_out_token_id;
+        });
+        OPENVINO_ASSERT(placeholder != placeholders.end(), "LFM3-Omni config.json defines no media placeholder");
+        pipeline_config.set_eos_token_id(*placeholder);
+    }
+    return pipeline_config;
 }
 
 std::unique_ptr<StepRequestState> LFM3SpeechStepHook::before_add_request(
@@ -128,7 +170,12 @@ std::unique_ptr<StepRequestState> LFM3SpeechStepHook::before_add_request(
             prompt_ids = extended;
         }
     }
-    speech.start(inputs_embeds.get_shape().at(1));
+    const size_t context_length = prompt_ids ? prompt_ids->get_size() : inputs_embeds.get_shape().at(1);
+    OPENVINO_ASSERT(state->payload->request.text_config.max_length > context_length,
+                    "LFM3-Omni: max_length must exceed the prompt length including the mode marker (",
+                    context_length,
+                    ")");
+    speech.start(context_length);
     sampling_overrides = lfm3_text_sampling_overrides(m_models->config());
     // The sampler context of a request is cleared in the step its state ends, and it samples no more in between.
     sampling_overrides.forced_token = [&speech] {
@@ -152,6 +199,7 @@ void LFM3SpeechStepHook::after_remove_request(StepRequestState& step_state,
         if (status == GenerationStatus::STOP || status == GenerationStatus::CANCEL) {
             state.speech.end_with(status);
         }
+        state.payload->end_inline_streamer();
         state.result = state.speech.finish(*m_models);
     }
     state.payload->result = std::move(state.result);
@@ -198,6 +246,7 @@ IStepHook::RequestOutcome LFM3SpeechStepHook::after_slot(const SequenceGroup& re
         // at max_new_tokens and stop tokens. Either way the result is final here, before the handle is notified.
         // Flush before the caller joins the text worker, which may be waiting for the final audio.
         speech.accept_text_stream_status(text_stream_status(*state.payload));
+        state.payload->end_inline_streamer();
         state.result = speech.finish(*m_models);
         // A request only the sampler ended keeps the sampler's reason, unless the final flush stopped or cancelled it.
         if (state.result->status != GenerationStatus::FINISHED || speech.finished()) {
@@ -235,10 +284,15 @@ std::optional<std::vector<int64_t>> LFM3SpeechStepHook::accept_frame_slot(Reques
 }
 
 void LFM3SpeechStepHook::accept_text_slot(RequestState& state, const Sequence& sequence) {
-    const auto status = text_stream_status(*state.payload);
+    auto status = text_stream_status(*state.payload);
     const auto token = sequence.get_generated_ids().back();
     if (state.payload->text_streamer) {
         state.payload->text_streamer->write(token);
+    } else if (state.payload->inline_streamer) {
+        // A failed write must not trigger a second callback during cleanup.
+        auto streamer = std::move(state.payload->inline_streamer);
+        status = streamer->write(token);
+        state.payload->inline_streamer = std::move(streamer);
     }
     state.speech.accept_text(token, sequence.get_generated_log_probs().back(), status);
 }

@@ -19,7 +19,7 @@
 #include "visual_language/continuous_batching_adapter.hpp"
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/inputs_embedder.hpp"
-#include "visual_language/lfm3_omni/speech_engine.hpp"
+#include "visual_language/lfm3_omni/speech_step_hook.hpp"
 #include "visual_language/pipeline_base.hpp"
 #include "visual_language/embeddings_registry.hpp"
 #include "visual_language/vlm_chat_context.hpp"
@@ -155,9 +155,7 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
 
     std::shared_ptr<EmbeddingsRegistry> m_embeddings_registry;
 
-    // LFM3-Omni speaks in the language model stream: the engine replaces the text decode loop. It is unset when the
-    // export has no speech models, and a speech request then throws.
-    std::unique_ptr<LFM3OmniSpeechEngine> m_speech_engine;
+    std::unique_ptr<LFM3SpeechStepHook> m_speech_hook;
 private:
     // Slice-before-matmul rewrites LM logits to be produced only for the last token.
     // After this transformation, default path returns logits with seq_len == 1,
@@ -286,8 +284,9 @@ private:
 
         finalize_initialization(language_model, kv_pos);
         if (m_vlm_config.model_type == VLMModelType::LFM3_OMNI && !m_is_npu && has_lfm3_speech_models(models_dir)) {
-            m_speech_engine =
-                std::make_unique<LFM3OmniSpeechEngine>(models_dir, m_language, m_embedding, device, properties_copy);
+            m_speech_hook = std::make_unique<LFM3SpeechStepHook>(
+                std::make_unique<LFM3SpeechModels>(models_dir, device, properties_copy),
+                m_embedding);
         }
     }
 
@@ -332,12 +331,9 @@ private:
         compile_language_model(language_model, device, lm_properties);
         finalize_initialization(language_model, kv_pos);
         if (m_vlm_config.model_type == VLMModelType::LFM3_OMNI && has_lfm3_speech_models(models_map)) {
-            m_speech_engine = std::make_unique<LFM3OmniSpeechEngine>(models_map,
-                                                                     config_dir_path,
-                                                                     m_language,
-                                                                     m_embedding,
-                                                                     device,
-                                                                     properties_copy);
+            m_speech_hook = std::make_unique<LFM3SpeechStepHook>(
+                std::make_unique<LFM3SpeechModels>(models_map, config_dir_path, device, properties_copy),
+                m_embedding);
         }
     }
 public:
@@ -1074,42 +1070,47 @@ private:
             m_adapter_controller->apply(m_language, generation_config.adapters);
         }
 
-        std::vector<SequenceGroup::Ptr> requests;
-        size_t request_id = 0;
-
-        const size_t history_size = m_language.get_tensor("attention_mask").get_shape().at(1) - cache_state.num_tokens_to_trim;
-        const size_t inputs_embeds_size = inputs_embeds.get_shape().at(1);
-
-        std::vector<int64_t> tokenized_history = cache_state.get_state();
-        ov::Tensor prompt_ids(ov::element::i64, { history_size + inputs_embeds_size });
-        OPENVINO_ASSERT(prompt_ids.get_size() >= tokenized_history.size(), "Prompt ids size is less than tokenized history size");
-        std::fill_n(prompt_ids.data<int64_t>(), prompt_ids.get_size(), m_tokenizer.get_pad_token_id());
-        std::copy(tokenized_history.begin(), tokenized_history.end(), prompt_ids.data<int64_t>());
-
-        // Update perf metrics with num_input_tokens
-        perf_metrics.num_input_tokens = prompt_ids.get_size();
-
-        SequenceGroup::Ptr sequence_group = std::make_shared<SequenceGroup>(request_id, prompt_ids, generation_config);
-        requests.push_back(std::move(sequence_group));
-
-        std::shared_ptr<StreamerBase> streamer_ptr = utils::create_streamer(streamer, m_tokenizer);
-
+        auto streamer_ptr = utils::create_streamer(streamer, m_tokenizer);
         OPENVINO_ASSERT(streamer_ptr == nullptr || generation_config.num_return_sequences == 1 &&
             (generation_config.is_greedy_decoding() || generation_config.is_multinomial()),
             "Currently streaming is possible only with batch size=1 and only for greedy or multinomial decoding");
 
-        ov::Tensor new_atten_mask = ov::Tensor{ov::element::i64, { 1, history_size + inputs_embeds_size }};
-        std::fill_n(new_atten_mask.data<int64_t>(), new_atten_mask.get_size(), 1);
+        const size_t history_size = m_language.get_tensor("attention_mask").get_shape().at(1) - cache_state.num_tokens_to_trim;
+        const size_t prompt_size = history_size + inputs_embeds.get_shape().at(1);
+        const auto& tokenized_history = cache_state.get_state();
+        ov::Tensor prompt_ids(ov::element::i64, {1, prompt_size});
+        OPENVINO_ASSERT(prompt_size >= tokenized_history.size(), "Prompt ids size is less than tokenized history size");
+        std::fill_n(prompt_ids.data<int64_t>(), prompt_size, m_tokenizer.get_pad_token_id());
+        std::copy(tokenized_history.begin(), tokenized_history.end(), prompt_ids.data<int64_t>());
 
+        std::shared_ptr<LFM3SpeechPayload> payload;
+        SequenceGroup::Ptr group;
         if (speech_request) {
-            return decode_with_speech(inputs_embeds,
-                                      new_atten_mask,
-                                      last_prompt_token,
-                                      generation_config,
-                                      streamer_ptr,
-                                      *speech_request,
-                                      cache_state);
+            payload = std::make_shared<LFM3SpeechPayload>(LFM3SpeechRequest(speech_request->config, generation_config),
+                                                          speech_request->streamer_guard,
+                                                          nullptr);
+            payload->inline_streamer = std::move(streamer_ptr);
+            // The full-history reset can clear the cache before the hook checks the prompt marker.
+            if (last_prompt_token >= 0) {
+                prompt_ids.data<int64_t>()[prompt_size - 1] = last_prompt_token;
+            }
+            std::optional<ov::Tensor> ids = prompt_ids;
+            SamplingOverrides overrides;
+            auto state = m_speech_hook->before_add_request(inputs_embeds, ids, overrides, payload);
+            if (ids->get_size() > prompt_size) {
+                cache_state.add_inputs(ov::Tensor(*ids, {0, prompt_size}, {1, ids->get_size()}));
+            }
+            group = std::make_shared<SequenceGroup>(0, *ids, m_speech_hook->sampling_config(generation_config));
+            group->set_step_state(std::move(state));
+            group->set_sampling_overrides(std::move(overrides));
+        } else {
+            group = std::make_shared<SequenceGroup>(0, prompt_ids, generation_config);
         }
+
+        perf_metrics.num_input_tokens = group->get_prompt_len();
+        const size_t inputs_embeds_size = inputs_embeds.get_shape().at(1);
+        ov::Tensor new_atten_mask(ov::element::i64, {1, history_size + inputs_embeds_size});
+        std::fill_n(new_atten_mask.data<int64_t>(), new_atten_mask.get_size(), 1);
 
         ov::Tensor position_ids;
         std::optional<int64_t> rope_delta;
@@ -1128,13 +1129,13 @@ private:
         if (m_is_npu) {
             max_kv_cache_size = ov::genai::utils::get_npu_kv_cache_capacity(m_language.get_compiled_model());
         }
-        return ov::genai::get_lm_encoded_results(
+        auto finish_info = ov::genai::get_lm_encoded_results(
             m_language,
             inputs_embeds,
             new_atten_mask,
             streamer_ptr,
             m_sampler,
-            std::move(requests),
+            {group},
             m_has_position_ids ? std::optional<ov::Tensor>{position_ids} : std::nullopt,
             cache_state,
             m_embedding,
@@ -1143,48 +1144,30 @@ private:
             use_intermediate_remote_tensor,
             lm_extra_inputs,
             std::move(per_layer_callback),
-            std::move(ngram_embeddings_callback)
+            std::move(ngram_embeddings_callback),
+            payload ? m_speech_hook.get() : nullptr
         );
+        if (payload) {
+            payload->speech_streamer.end();
+            OPENVINO_ASSERT(payload->result, "LFM3-Omni speech request ended without a result");
+            auto& speech = *payload->result;
+            finish_info.results.tokens.front() = std::move(speech.text_tokens);
+            finish_info.results.scores.front() = speech.text_log_prob;
+            finish_info.results.finish_reasons.front() = speech.finish_reason;
+            finish_info.streaming_finish_status = speech.status;
+            finish_info.speech_waveform = std::move(speech.waveform);
+        }
+        return finish_info;
     }
 
     void check_speech_in_stream(const OmniTalkerSpeechConfig& speech_config) const override {
         if (m_vlm_config.model_type != VLMModelType::LFM3_OMNI || m_is_npu) {
             VLMBackend::check_speech_in_stream(speech_config);
         }
-        check_lfm3_speech_models_loaded(m_speech_engine != nullptr);
+        check_lfm3_speech_models_loaded(m_speech_hook != nullptr);
         LFM3SpeechRequest::validate(speech_config);
     }
 
-    utils::GenerationFinishInfo decode_with_speech(const ov::Tensor& inputs_embeds,
-                                                   const ov::Tensor& attention_mask,
-                                                   int64_t last_prompt_token,
-                                                   const GenerationConfig& generation_config,
-                                                   const std::shared_ptr<StreamerBase>& streamer,
-                                                   const SpeechRequest& speech_request,
-                                                   utils::CacheState& cache_state) {
-        const LFM3SpeechRequest request(speech_request.config, generation_config);
-        const LFM3SpeechResult speech = m_speech_engine->generate(inputs_embeds,
-                                                                  attention_mask,
-                                                                  last_prompt_token,
-                                                                  request,
-                                                                  streamer,
-                                                                  speech_request.streamer);
-        speech_request.streamer_guard.end();
-        // The language model has consumed every slot but the last sampled one.
-        if (speech.slot_tokens.size() > 1) {
-            ov::Tensor consumed(ov::element::i64, {1, speech.slot_tokens.size() - 1});
-            std::copy_n(speech.slot_tokens.begin(), consumed.get_size(), consumed.data<int64_t>());
-            cache_state.add_inputs(consumed);
-        }
-        utils::GenerationFinishInfo finish_info;
-        finish_info.results.tokens = {speech.text_tokens};
-        finish_info.results.scores = {speech.text_log_prob};
-        finish_info.results.finish_reasons = {speech.finish_reason};
-        finish_info.results.perf_metrics.raw_metrics = speech.raw_perf_metrics;
-        finish_info.streaming_finish_status = speech.status;
-        finish_info.speech_waveform = speech.waveform;
-        return finish_info;
-    }
 };
 
 bool requires_sdpa(const std::filesystem::path& models_dir) {

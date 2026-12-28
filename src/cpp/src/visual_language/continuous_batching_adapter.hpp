@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <functional>
-#include <set>
 
 #include "continuous_batching/pipeline_base.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
@@ -399,25 +398,7 @@ private:
         text_config.validate();
         const LFM3SpeechRequest request(speech_request.config, text_config);
 
-        const LFM3SpeechModelConfig& speech_config = m_speech_hook->config();
-
-        GenerationConfig pipeline_config = text_config;
-        // <|text_end|> starts the speech tail of an interleaved answer and every frame slot forces the audio output
-        // token, so only the hook may end the turn on either.
-        const std::set<int64_t> hook_token_ids{speech_config.text_end_token_id, speech_config.audio_out_token_id};
-        for (const int64_t token_id : hook_token_ids) {
-            pipeline_config.stop_token_ids.erase(token_id);
-        }
-        if (hook_token_ids.count(pipeline_config.eos_token_id)) {
-            // validate() needs the EOS among the stop ids. A media placeholder is neither sampled as text nor forced
-            // for a frame, so the pipeline never stops on it, and the stop ids stay non-empty for add_request().
-            const auto& placeholders = speech_config.placeholder_token_ids;
-            const auto placeholder = std::find_if(placeholders.begin(), placeholders.end(), [&](int64_t token_id) {
-                return token_id != speech_config.audio_out_token_id;
-            });
-            OPENVINO_ASSERT(placeholder != placeholders.end(), "LFM3-Omni config.json defines no media placeholder");
-            pipeline_config.set_eos_token_id(*placeholder);
-        }
+        const auto pipeline_config = m_speech_hook->sampling_config(text_config);
 
         Tokenizer tokenizer = m_impl.get_tokenizer();
         auto text_streamer = std::make_shared<ThreadedStreamerWrapper>(streamer, tokenizer);
@@ -444,8 +425,6 @@ private:
         LFM3SpeechResult speech = std::move(*payload->result);
         const auto stop_time = std::chrono::steady_clock::now();
         VLMDecodedResults decoded = finalize_decoded_results(decoded_results, start_time, stop_time);
-        // Text tokens only, as on SDPA; a speech frame adds no log-probability.
-        decoded.scores = {speech.text_log_prob};
         // Speech and text come from one decode loop, so the speech time is the whole call.
         decoded.speech_result.perf_metrics.generation_time_ms =
             PerfMetrics::get_microsec(stop_time - start_time) / 1000.0f;

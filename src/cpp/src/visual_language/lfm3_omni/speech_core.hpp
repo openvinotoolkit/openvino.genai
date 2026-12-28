@@ -16,7 +16,6 @@
 #include "openvino/genai/generation_config.hpp"
 #include "openvino/genai/omni/speech_streamer_base.hpp"
 #include "openvino/genai/omni/talker_speech_config.hpp"
-#include "openvino/genai/perf_metrics.hpp"
 #include "openvino/genai/streamer_base.hpp"
 #include "openvino/runtime/infer_request.hpp"
 #include "sampling/sampling_overrides.hpp"
@@ -71,13 +70,8 @@ struct LFM3SpeechResult {
     std::vector<int64_t> text_tokens;
     /// @brief Sum of the log-probabilities the sampler reported for the text tokens; 0 for greedy text decode.
     float text_log_prob = 0.0f;
-    /// @brief Every token added to the context after the prompt: the appended mode marker, if any, then each generated
-    /// slot, with <|audio_out|> standing for each speech frame.
-    std::vector<int64_t> slot_tokens;
     GenerationStatus status = GenerationStatus::RUNNING;
     GenerationFinishReason finish_reason = GenerationFinishReason::STOP;
-    /// @brief Decode timings in the layout of the text pipelines: one new token time per generated slot.
-    RawPerfMetrics raw_perf_metrics;
     /// @brief 24 kHz speech [1, 1, samples]: every sample emitted, as streamed chunks or one final decode. Empty when
     /// no sample was emitted.
     ov::Tensor waveform;

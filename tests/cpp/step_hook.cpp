@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -21,6 +23,8 @@
 #include "continuous_batching/scheduler.hpp"
 #include "continuous_batching/step_hook.hpp"
 #include "helper.hpp"
+#include "lm_encoding.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "openvino/genai/streamer_base.hpp"
@@ -33,6 +37,7 @@
 #include "scheduler_test_utils.hpp"
 #include "sequence_group.hpp"
 #include "utils.hpp"
+#include "visual_language/lfm3_omni/speech_step_hook.hpp"
 
 using namespace ov::genai;
 
@@ -209,6 +214,270 @@ std::exception_ptr request_failure() {
     return std::make_exception_ptr(std::runtime_error("request failure"));
 }
 
+class SDPAStepHookTest : public testing::Test {
+protected:
+    FakeStepHook hook;
+    Sampler sampler;
+    utils::CacheState cache;
+    ov::InferRequest language;
+    EmbeddingsModel::Ptr embedding;
+    GenerationConfig config = make_config(3);
+    size_t capacity = SIZE_MAX;
+    std::vector<int64_t> prompt{1, 2};
+
+    void SetUp() override {
+        using namespace ov::op::v0;
+        auto input = std::make_shared<Parameter>(ov::element::f32, ov::PartialShape{1, -1, 8});
+        auto mask = std::make_shared<Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+        auto beam = std::make_shared<Parameter>(ov::element::i32, ov::Shape{1});
+        input->output(0).get_tensor().set_names({"inputs_embeds"});
+        mask->output(0).get_tensor().set_names({"attention_mask"});
+        beam->output(0).get_tensor().set_names({"beam_idx"});
+        auto logits = std::make_shared<ov::op::v1::Add>(input, Constant::create(ov::element::f32, {8}, LOGITS_ROW));
+        auto hidden = std::make_shared<ov::op::v1::Multiply>(input, Constant::create(ov::element::f32, {}, {2.f}));
+        logits->output(0).get_tensor().set_names({"logits"});
+        hidden->output(0).get_tensor().set_names({"hidden_states"});
+        auto types = std::make_shared<Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+        types->output(0).get_tensor().set_names({"token_type_ids"});
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{logits, hidden},
+                                                 ov::ParameterVector{input, mask, beam, types});
+        language = ov::Core().compile_model(model, "CPU").create_infer_request();
+
+        // Normal token lookup makes 6 win. A hook can supply a different embedding instead.
+        auto id = std::make_shared<Parameter>(ov::element::i64, ov::Shape{1, 1});
+        auto row = Constant::create(ov::element::f32, {1, 1, 8}, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 2.f, 0.f});
+        auto lookup = std::make_shared<ov::Model>(ov::OutputVector{row}, ov::ParameterVector{id});
+        VLMModelPtrMapSource source({{"text_embeddings", lookup}}, TemporaryDirectory{});
+        embedding = EmbeddingsModel::create(source, 1.f, "CPU", {});
+    }
+
+    utils::GenerationFinishInfo generate(IStepHook* step_hook,
+                                         const std::shared_ptr<StreamerBase>& streamer = nullptr,
+                                         const std::shared_ptr<StepRequestPayload>& request = payload(1)) {
+        ov::Tensor inputs(ov::element::f32, {1, 2, 8});
+        std::fill_n(inputs.data<float>(), inputs.get_size(), 0.f);
+        std::optional<ov::Tensor> ids = token_tensor(prompt, {1, prompt.size()});
+        SamplingOverrides overrides;
+        auto state = step_hook ? step_hook->before_add_request(inputs, ids, overrides, request) : nullptr;
+        auto group = std::make_shared<SequenceGroup>(0, *ids, config);
+        group->set_step_state(std::move(state));
+        group->set_sampling_overrides(std::move(overrides));
+        auto mask = token_tensor(std::vector<int64_t>(ids->get_size(), 1), ids->get_shape());
+        return get_lm_encoded_results(language, inputs, mask, streamer, sampler, {group}, std::nullopt, cache,
+                                      embedding, std::nullopt, capacity, false, {{"token_type_ids", mask}},
+                                      nullptr, nullptr, step_hook);
+    }
+};
+
+class RecordingStreamer : public StreamerBase {
+public:
+    StreamingStatus write(int64_t token) override {
+        tokens.push_back(token);
+        if (fail_write) {
+            throw std::runtime_error("write failed");
+        }
+        return status;
+    }
+
+    void end() override {
+        ++ends;
+    }
+
+    bool fail_write = false;
+    StreamingStatus status = StreamingStatus::STOP;
+    std::vector<int64_t> tokens;
+    size_t ends = 0;
+};
+
+TEST_F(SDPAStepHookTest, stopped_streamer_prevents_another_sample) {
+    const auto streamer = std::make_shared<RecordingStreamer>();
+    const auto result = generate(&hook, streamer);
+    EXPECT_EQ(result.streaming_finish_status, GenerationStatus::STOP);
+    EXPECT_EQ(hook.after_sampling_calls.size(), 1);
+    EXPECT_EQ(streamer->tokens, (std::vector<int64_t>{7}));
+    ASSERT_EQ(hook.remove_calls.size(), 1);
+    EXPECT_EQ(hook.remove_calls.front().status, GenerationStatus::STOP);
+}
+
+TEST_F(SDPAStepHookTest, cache_exhaustion_removes_ignored_request) {
+    capacity = 2;
+    const auto result = generate(&hook);
+    EXPECT_EQ(result.streaming_finish_status, GenerationStatus::IGNORED);
+    ASSERT_EQ(hook.remove_calls.size(), 1);
+    EXPECT_EQ(hook.remove_calls.front().status, GenerationStatus::IGNORED);
+}
+
+TEST_F(SDPAStepHookTest, prompt_only_request_never_calls_after_sampling) {
+    config.max_new_tokens = 0;
+    config.echo = true;
+    expect_ov_failure_mentioning(capture_failure([&] { generate(&hook); }), "generated token");
+    EXPECT_TRUE(hook.after_sampling_calls.empty());
+}
+
+class LFM3StepHookTest : public SDPAStepHookTest {
+protected:
+    TemporaryDirectory dir;
+    OmniSpeechStreamerVariant audio = std::monostate{};
+    SpeechStreamerGuard guard{audio, false};
+    OmniTalkerSpeechConfig speech;
+    std::unique_ptr<LFM3SpeechStepHook> speech_hook;
+    std::shared_ptr<LFM3SpeechPayload> data;
+
+    void SetUp() override {
+        SDPAStepHookTest::SetUp();
+        using namespace ov::op::v0;
+        const auto& path = dir.path();
+        std::filesystem::create_directory(path / "audio_tokenizer");
+        std::ofstream(path / "audio_tokenizer" / "config.json")
+            << R"({"stft_frame_stack":1,"stft_hop_length":1,"stft_win_length":1})";
+        std::ofstream(path / "config.json") << R"({
+            "text_config":{"vocab_size":8,"hidden_size":8},
+            "audio_token_id":1,"audio_out_token_id":2,"image_token_id":3,"video_token_id":4,
+            "audio_start_token_id":5,"mixed_start_token_id":6,"text_end_token_id":0,
+            "num_codebooks":1,"maskgit_schedule":[1],"codebook_size":4,"audio_eos_code":3
+        })";
+        auto input = [](const std::string& name, ov::element::Type type, const ov::Shape& shape) {
+            auto param = std::make_shared<Parameter>(type, shape);
+            param->output(0).get_tensor().set_names({name});
+            return param;
+        };
+        auto save = [&](const std::string& name, const ov::ParameterVector& params,
+                        const std::shared_ptr<Constant>& output, const std::string& tensor_name) {
+            output->output(0).get_tensor().set_names({tensor_name});
+            ov::serialize(std::make_shared<ov::Model>(ov::OutputVector{output}, params),
+                          path / ("openvino_" + name + "_model.xml"));
+        };
+        save("depth_decoder",
+             {input("hidden_states", ov::element::f32, {1, 8}), input("codes", ov::element::i64, {1, 1}),
+              input("masked", ov::element::boolean, {1, 1})},
+             Constant::create(ov::element::f32, {1, 1, 4}, {0.f, 20.f, 0.f, 0.f}), "logits");
+        save("audio_out_embeddings", {input("codes", ov::element::i64, {1, 1})},
+             Constant::create(ov::element::f32, {1, 8}, {1.f}), "inputs_embeds");
+        save("audio_decoder", {input("audio_codes", ov::element::i64, {1, 1, 2})},
+             Constant::create(ov::element::f32, {1, 2}, {0.25f, 0.5f}), "audio_values");
+        speech_hook = std::make_unique<LFM3SpeechStepHook>(
+            std::make_unique<LFM3SpeechModels>(path, "CPU", ov::AnyMap{}), embedding);
+        speech.max_new_tokens = 2;
+        speech.cp_temperature = 0.f;
+    }
+
+    utils::GenerationFinishInfo run_speech(const std::shared_ptr<StreamerBase>& streamer = nullptr) {
+        data = std::make_shared<LFM3SpeechPayload>(LFM3SpeechRequest(speech, config), guard, nullptr);
+        data->inline_streamer = streamer;
+        config = speech_hook->sampling_config(config);
+        return generate(speech_hook.get(), nullptr, data);
+    }
+};
+
+TEST_F(LFM3StepHookTest, frame_ids_are_excluded_from_decoded_text) {
+    speech.output_mode = SpeechOutputMode::SPEECH_ONLY;
+    const auto result = run_speech();
+    EXPECT_EQ(result.results.tokens.front(), (std::vector<int64_t>{2, 2}));
+    ASSERT_TRUE(data->result);
+    ASSERT_EQ(data->result->waveform.get_size(), 2);
+    EXPECT_EQ(data->result->waveform.data<float>()[1], 0.5f);
+    EncodedGenerationResult encoded;
+    encoded.m_generation_ids = result.results.tokens;
+    encoded.m_scores = result.results.scores;
+    data->finish_generation(encoded);
+    ASSERT_EQ(encoded.m_generation_ids.size(), 1);
+    EXPECT_TRUE(encoded.m_generation_ids.front().empty());
+}
+
+TEST_F(LFM3StepHookTest, inline_stop_ends_once_before_any_frame) {
+    const auto streamer = std::make_shared<RecordingStreamer>();
+    const auto result = run_speech(streamer);
+    EXPECT_EQ(result.streaming_finish_status, GenerationStatus::STOP);
+    EXPECT_EQ(streamer->tokens.size(), 1);
+    EXPECT_EQ(streamer->ends, 1);
+    ASSERT_TRUE(data->result);
+    EXPECT_FALSE(data->result->waveform);
+}
+
+TEST_F(LFM3StepHookTest, inline_cancel_discards_audio_and_ends_once) {
+    const auto streamer = std::make_shared<RecordingStreamer>();
+    streamer->status = StreamingStatus::CANCEL;
+    const auto result = run_speech(streamer);
+    EXPECT_EQ(result.streaming_finish_status, GenerationStatus::CANCEL);
+    EXPECT_EQ(streamer->tokens.size(), 1);
+    EXPECT_EQ(streamer->ends, 1);
+    ASSERT_TRUE(data->result);
+    EXPECT_FALSE(data->result->waveform);
+}
+
+TEST_F(LFM3StepHookTest, failed_inline_write_is_not_retried_during_cleanup) {
+    const auto streamer = std::make_shared<RecordingStreamer>();
+    streamer->fail_write = true;
+    EXPECT_THROW(run_speech(streamer), std::runtime_error);
+    data.reset();
+    EXPECT_EQ(streamer->tokens.size(), 1);
+    EXPECT_EQ(streamer->ends, 0);
+}
+
+TEST_F(LFM3StepHookTest, max_length_includes_cached_ids_and_appended_marker) {
+    prompt = {1, 2, 3, 4};
+    config.max_new_tokens = SIZE_MAX;
+    config.max_length = 6;
+    run_speech();
+    ASSERT_TRUE(data->result);
+    EXPECT_EQ(data->result->text_tokens.size(), 1);
+    EXPECT_EQ(data->result->finish_reason, GenerationFinishReason::LENGTH);
+}
+
+TEST_F(LFM3StepHookTest, max_length_must_allow_the_appended_marker) {
+    config.max_length = 3;
+    expect_ov_failure_mentioning(capture_failure([&] { run_speech(); }), "max_length");
+}
+
+TEST_F(SDPAStepHookTest, empty_outcome_keeps_normal_token_lookup) {
+    const auto plain = generate(nullptr);
+    EXPECT_EQ(plain.results.tokens.front(), (std::vector<int64_t>{7, 6, 6}));
+    cache.reset_state();
+    const auto hooked = generate(&hook);
+    EXPECT_EQ(hooked.results.tokens, plain.results.tokens);
+    EXPECT_EQ(hooked.results.finish_reasons, plain.results.finish_reasons);
+    EXPECT_EQ(hook.remove_count(1), 1);
+}
+
+TEST_F(SDPAStepHookTest, frame_embedding_reaches_decode_and_hook_ends_turn) {
+    hook.outcomes = [](const FakeStepHook::Requests& requests) {
+        const auto& seq = requests.front()->get_sequences().front();
+        IStepHook::RequestOutcome outcome;
+        if (seq->get_generated_len() == 1) {
+            EXPECT_EQ(seq->get_hidden_state_first_position(), 0);
+            EXPECT_EQ(last_hidden_value(seq), 0.f);
+            ov::Tensor frame(ov::element::f32, {1, 1, 8});
+            std::fill_n(frame.data<float>(), 8, 0.f);
+            frame.data<float>()[3] = 5.f;
+            outcome.next_embedding = frame;
+        } else {
+            EXPECT_EQ(seq->get_hidden_state_first_position(), 2);
+            EXPECT_EQ(seq->get_hidden_state().data<float>()[3], 10.f);
+            outcome = ending_outcome(GenerationStatus::STOP, GenerationFinishReason::STOP);
+        }
+        return std::vector<IStepHook::RequestOutcome>{outcome};
+    };
+    const auto result = generate(&hook);
+    EXPECT_EQ(language.get_tensor("token_type_ids").get_shape(), (ov::Shape{1, 1}));
+    EXPECT_EQ(result.results.tokens.front(), (std::vector<int64_t>{7, 3}));
+    EXPECT_EQ(result.streaming_finish_status, GenerationStatus::STOP);
+    EXPECT_EQ(cache.get_state(), (std::vector<int64_t>{7}));
+    EXPECT_EQ(hook.remove_count(1), 1);
+}
+
+TEST_F(SDPAStepHookTest, failed_hook_releases_sampler_before_request_id_reuse) {
+    hook.overrides.forced_token = [] { return std::optional<int64_t>{4}; };
+    hook.outcomes = fail_request(0, request_failure());
+    EXPECT_THROW(generate(&hook), std::runtime_error);
+    ASSERT_EQ(hook.remove_calls.size(), 1);
+    EXPECT_EQ(hook.remove_calls.front().status, GenerationStatus::FAILED);
+    hook.overrides = {};
+    hook.outcomes = every_request(ending_outcome(GenerationStatus::FINISHED, GenerationFinishReason::STOP));
+    const auto result = generate(&hook);
+    EXPECT_EQ(result.results.tokens.front(), (std::vector<int64_t>{7}));
+    EXPECT_EQ(hook.remove_count(1), 2);
+}
+
 class CountingStreamer : public StreamerBase {
 public:
     using StreamerBase::write;
@@ -258,7 +527,6 @@ protected:
             drop_requests();
         }
 
-        using ContinuousBatchingImpl::_apply_model_ending;
         using ContinuousBatchingImpl::_release_failed_requests;
         using ContinuousBatchingImpl::drop_requests;
 
@@ -1021,7 +1289,7 @@ TEST_P(CBStepHookEndingTest, applies_single_precedence_rule) {
     // A fresh output holds only what the ending adds, not the sampler's own drops.
     SamplerOutput sampler_output;
 
-    pipeline._apply_model_ending(group, expected.ending, sampler_output);
+    apply_model_ending(group, expected.ending, sampler_output);
 
     const auto stream = group->get_generation_stream();
     EXPECT_EQ(stream->get_status(), expected.stream.status);
@@ -1076,7 +1344,7 @@ TEST_F(CBStepHookEndingTest, rejects_non_terminal_status) {
     SamplerOutput sampler_output;
 
     const auto failure = capture_failure([&] {
-        pipeline._apply_model_ending(group, {GenerationStatus::RUNNING, GenerationFinishReason::NONE}, sampler_output);
+        apply_model_ending(group, {GenerationStatus::RUNNING, GenerationFinishReason::NONE}, sampler_output);
     });
 
     expect_ov_failure_mentioning(failure, "only as FINISHED, STOP or CANCEL");

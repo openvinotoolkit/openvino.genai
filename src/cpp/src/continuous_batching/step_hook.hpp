@@ -24,7 +24,7 @@ public:
     virtual void finish_generation(EncodedGenerationResult&) {}
 };
 
-/// @brief Model-specific work inside a continuous batching step, for models whose next input is not always the
+/// @brief Model-specific work inside a generation step, for models whose next input is not always the
 /// embedding of a sampled token: LFM3-Omni feeds back speech frames.
 class IStepHook {
 public:
@@ -49,7 +49,7 @@ public:
 
     virtual ~IStepHook() = default;
 
-    /// @brief Called by add_request() on the caller's thread, before the request is built. inputs are embeddings
+    /// @brief Called on the caller's thread, before the request is built. inputs are embeddings
     /// [1, n, hidden_size] or token ids; appended prompt rows must also extend prompt_ids.
     /// @param sampling_overrides Output: sampling rules of this request only, a forced token among them.
     /// @param payload May be null.
@@ -78,5 +78,11 @@ public:
         return request.requires_sampling() ? HiddenStateExport::Window : HiddenStateExport::None;
     }
 };
+
+struct SamplerOutput;
+
+void apply_model_ending(const SequenceGroup::Ptr& request,
+                        const IStepHook::Ending& ending,
+                        SamplerOutput& sampler_output);
 
 }  // namespace ov::genai

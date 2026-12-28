@@ -169,11 +169,6 @@ protected:
     /// Frees and removes the requests a step hook failed in this step, then rethrows the first cleanup error.
     void _release_failed_requests(const std::vector<SequenceGroup::Ptr>& failed);
 
-    /// Applies a model's ending to request; finished sequences go to sampler_output.m_dropped_sequences.
-    void _apply_model_ending(const SequenceGroup::Ptr& request,
-                             const IStepHook::Ending& ending,
-                             SamplerOutput& sampler_output);
-
     /// add_request() with the step hook payload of the request; a non-null payload must be taken by the step hook.
     GenerationHandle _add_request(uint64_t request_id,
                                   const ov::Tensor& input_ids,

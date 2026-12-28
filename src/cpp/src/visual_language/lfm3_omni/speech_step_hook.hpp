@@ -20,6 +20,8 @@ struct LFM3SpeechPayload final : StepRequestPayload {
                       SpeechStreamerGuard& speech_streamer,
                       std::shared_ptr<ThreadedStreamerWrapper> text_streamer);
 
+    ~LFM3SpeechPayload() override;
+    void end_inline_streamer();
     void finish_generation(EncodedGenerationResult& generation) override;
 
     const LFM3SpeechRequest request;
@@ -27,21 +29,20 @@ struct LFM3SpeechPayload final : StepRequestPayload {
     SpeechStreamerGuard& speech_streamer;
     /// @brief Optional worker joined by the caller after the final speech chunk has been delivered.
     const std::shared_ptr<ThreadedStreamerWrapper> text_streamer;
+    // SDPA needs the callback status before the next language step.
+    std::shared_ptr<StreamerBase> inline_streamer;
     /// @brief Set once the request finished, stopped or was cancelled.
     std::optional<LFM3SpeechResult> result;
 };
 
-/// @brief LFM3-Omni speech on continuous batching: the sampler draws text tokens, the hook makes speech frames
+/// @brief LFM3-Omni speech on SDPA and continuous batching: the sampler draws text tokens, the hook makes speech frames
 /// with the depth decoder and feeds them back as <|audio_out|>. Requests without an LFM3SpeechPayload are untouched.
 class LFM3SpeechStepHook : public IStepHook {
 public:
     /// @param embedding The language model's token embedding, for the prompt mode marker.
     LFM3SpeechStepHook(std::unique_ptr<LFM3SpeechModels> models, EmbeddingsModel::Ptr embedding);
 
-    /// @brief Speech settings of the model.
-    const LFM3SpeechModelConfig& config() const {
-        return m_models->config();
-    }
+    GenerationConfig sampling_config(const GenerationConfig& text_config) const;
 
     std::unique_ptr<StepRequestState> before_add_request(ov::Tensor& inputs_embeds,
                                                          std::optional<ov::Tensor>& prompt_ids,

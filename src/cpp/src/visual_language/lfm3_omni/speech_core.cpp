@@ -461,7 +461,6 @@ int64_t LFM3SpeechState::take_prompt_marker(int64_t last_prompt_token) {
         return -1;
     }
     const int64_t marker = interleaved ? m_config.mixed_start_token_id : m_config.audio_start_token_id;
-    m_result.slot_tokens.push_back(marker);
     return marker;
 }
 
@@ -491,7 +490,6 @@ std::vector<std::vector<int64_t>> LFM3SpeechState::codebook_history() const {
 void LFM3SpeechState::accept_text(int64_t token, float log_prob, StreamingStatus stream_status) {
     const bool interleaving = m_mode == Mode::INTERLEAVED;
     m_result.text_tokens.push_back(token);
-    m_result.slot_tokens.push_back(token);
     m_result.text_log_prob += log_prob;
     accept_text_stream_status(stream_status);
     if (token == m_config.text_end_token_id) {
@@ -536,7 +534,6 @@ std::vector<int64_t> LFM3SpeechState::accept_frame(std::vector<int64_t> codes, L
             }
         }
     }
-    m_result.slot_tokens.push_back(m_config.audio_out_token_id);
     if (!m_finished && m_frames.size() >= m_max_audio_frames) {
         m_result.finish_reason = GenerationFinishReason::LENGTH;
         m_finished = true;

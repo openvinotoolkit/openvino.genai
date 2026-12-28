@@ -1228,19 +1228,15 @@ def test_paged_attention_prefix_cache_does_not_change_speech(lfm3_omni_model_pat
     np.testing.assert_array_equal(rerun, first)
 
 
-@SKIP_PA_ON_MACOS_ARM64
-def test_paged_attention_failed_speech_request_leaves_no_state(
-    omni_pa_pipe: ov_genai.OmniPipeline, lfm3_omni_model_path: Path
-) -> None:
-    # The request is rejected after the speech step hook took it, so the hook must forget it: a leaked speech state
-    # would turn the next text-only answer into speech frames.
+def test_failed_speech_request_leaves_no_state(speech_pipe: ov_genai.OmniPipeline, lfm3_omni_model_path: Path) -> None:
+    # A leaked speech state would turn the next text-only answer into speech frames.
     audio_out_token_id = json.loads((lfm3_omni_model_path / "config.json").read_text())["audio_out_token_id"]
     text_config = _text_config(1000)
     text_config.max_length = 3
     with pytest.raises(RuntimeError, match="max_length"):
-        omni_pa_pipe.generate(PROMPT, text_config=text_config, talker_speech_config=_speech_config(2))
+        speech_pipe.generate(PROMPT, text_config=text_config, talker_speech_config=_speech_config(2))
     collector = TokenCollector()
-    omni_pa_pipe.generate(
+    speech_pipe.generate(
         PROMPT,
         text_config=_text_config(TEXT_TOKENS),
         talker_speech_config=_speech_config(2, return_audio=False),
@@ -1248,7 +1244,7 @@ def test_paged_attention_failed_speech_request_leaves_no_state(
     )
     assert len(collector.tokens) == TEXT_TOKENS
     assert audio_out_token_id not in collector.tokens
-    _waveform(omni_pa_pipe.generate(PROMPT, text_config=_text_config(1000), talker_speech_config=_speech_config(2)))
+    _waveform(speech_pipe.generate(PROMPT, text_config=_text_config(1000), talker_speech_config=_speech_config(2)))
 
 
 @SKIP_PA_ON_MACOS_ARM64
