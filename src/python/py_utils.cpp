@@ -473,6 +473,10 @@ ov::Any py_object_to_any(const py::object& py_obj, std::string property_name) {
         return py_obj_to_structural_tag(py_obj);
     } else if (py::isinstance<ov::genai::GenerationConfig>(py_obj)) {
         return py::cast<ov::genai::GenerationConfig>(py_obj);
+    } else if (py::isinstance<ov::genai::Guard>(py_obj)) {
+        return py::cast<std::shared_ptr<ov::genai::Guard>>(py_obj);
+    } else if (py::isinstance<ov::genai::GuardConfig>(py_obj)) {
+        return py::cast<ov::genai::GuardConfig>(py_obj);
     } else if (py::isinstance<ov::genai::ReasoningConfig>(py_obj)) {
         return py::cast<ov::genai::ReasoningConfig>(py_obj);
     } else if (py::isinstance<ov::genai::ImageGenerationConfig>(py_obj)) {

@@ -85,7 +85,8 @@ py::object call_common_generate(
             res = pipe.generate(string_input, updated_config, streamer);
         }
         // If input was a string return a single string otherwise return DecodedResults.
-        if (updated_config.num_return_sequences == 1) {
+        // The guard report only fits in DecodedResults.
+        if (updated_config.num_return_sequences == 1 && !updated_config.guard) {
             results = py::cast<py::object>(pyutils::handle_utf8(res.texts[0]));
         } else {
             results = py::cast(res);

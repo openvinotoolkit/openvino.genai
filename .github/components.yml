@@ -18,6 +18,7 @@ tests_dependencies:
     - tokenizers
     - sampling
     - text_streamer
+    - guard
     - RAG
     - classification
     - WWB
@@ -94,6 +95,7 @@ LLM:
     - GGUF
     - llm_bench
     - WWB
+    - guard
 
 visual_language:
   revalidate:
@@ -133,6 +135,10 @@ RAG:
 classification:
   revalidate:
     - classification_samples
+
+guard:
+  revalidate:
+    - LLM_samples
 
 speech_generation:
   revalidate:

@@ -16,6 +16,7 @@
 #include "openvino/genai/scheduler_config.hpp"
 #include "openvino/genai/lora_adapter.hpp"
 #include "openvino/genai/parsers.hpp"
+#include "openvino/genai/guard/guard.hpp"
 
 namespace ov {
 namespace genai {
@@ -690,6 +691,11 @@ struct OPENVINO_GENAI_EXPORTS ReasoningConfig {
  *        Interaction with stop_strings: a token reaches the talker only once no stop string can
  *        remove it, which delays speech by the token length of the longest stop string.
  *        Has no effect on LFM3-Omni: it has no talker and decodes speech together with the text.
+ *
+ * @param guard if set, the guard model moderates the prompt and the generated tokens. Only supported by LLMPipeline.
+ *        Generations that can be streamed (batch size 1, greedy or multinomial decoding, one return sequence) are
+ *        moderated as they unfold and stopped early, the others once they are complete.
+ * @param guard_config moderation settings of guard.
  */
 class OPENVINO_GENAI_EXPORTS GenerationConfig {
 public:
@@ -789,6 +795,9 @@ public:
     }
 
     std::vector<std::shared_ptr<Parser>> parsers;
+
+    std::shared_ptr<Guard> guard;
+    GuardConfig guard_config;
 
     virtual void update_generation_config(const ov::AnyMap& properties);
 

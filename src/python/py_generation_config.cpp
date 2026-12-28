@@ -182,6 +182,11 @@ char generation_config_docstring[] = R"(
                         once no stop string can remove it, which delays speech by the token length of the longest stop string.
                         Has no effect on LFM3-Omni: it has no talker and decodes speech together with the text.
                         (default: false)
+    guard:          if set, the guard model moderates the prompt and the generated tokens. Only supported by LLMPipeline.
+                    Generations that can be streamed (batch size 1, greedy or multinomial decoding, one return sequence)
+                    are moderated as they unfold and stopped early, the others once they are complete.
+                    The verdicts are returned in the guard field of the results.
+    guard_config:   moderation settings of guard, a GuardConfig.
 
     repetition_penalty: the parameter for repetition penalty. 1.0 means no penalty.
     presence_penalty: reduces absolute log prob if the token was generated at least once.
@@ -519,6 +524,8 @@ void init_generation_config(py::module_& m) {
         .def_readwrite("apply_chat_template", &GenerationConfig::apply_chat_template)
         .def_readwrite("return_omni_outputs", &GenerationConfig::return_omni_outputs)
         .def_readwrite("stream_text2speech", &GenerationConfig::stream_text2speech)
+        .def_readwrite("guard", &GenerationConfig::guard)
+        .def_readwrite("guard_config", &GenerationConfig::guard_config)
         .def("set_eos_token_id", &GenerationConfig::set_eos_token_id, py::arg("tokenizer_eos_token_id"))
         .def("is_beam_search", &GenerationConfig::is_beam_search)
         .def("is_greedy_decoding", &GenerationConfig::is_greedy_decoding)

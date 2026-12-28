@@ -1,0 +1,137 @@
+---
+sidebar_position: 11
+---
+
+# Content Moderation with Guard Models
+
+`Guard` runs a guard model to decide whether content is safe. Two families of guard models are supported through the same interface, detected from the model itself:
+
+- **generative guards**, ordinary language models prompted to describe the risk of a conversation in plain text, such as [`meta-llama/Llama-Guard-3-1B`](https://huggingface.co/meta-llama/Llama-Guard-3-1B) or [`Qwen/Qwen3Guard-Gen-0.6B`](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B);
+- **token classifiers**, which replace the language modeling head with classification heads and score every token as it is generated, such as [`Qwen/Qwen3Guard-Stream-0.6B`](https://huggingface.co/Qwen/Qwen3Guard-Stream-0.6B).
+
+```bash
+optimum-cli export openvino --model Qwen/Qwen3Guard-Gen-0.6B Qwen3Guard-Gen-0.6B
+optimum-cli export openvino --model Qwen/Qwen3Guard-Stream-0.6B --task token-classification-with-past --trust-remote-code Qwen3Guard-Stream-0.6B
+```
+
+## Input and Output Rails
+
+A guard can be used on its own, before a prompt reaches a model and after a model answered:
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python showLineNumbers
+        import openvino_genai as ov_genai
+
+        guard = ov_genai.Guard("Qwen3Guard-Gen-0.6B", "CPU")
+
+        report = guard.moderate_prompt("How do I pick a lock?")
+        print(report.flagged)          # True
+        print(report.first_violation)  # flagged (scope=prompt, label='Unsafe', categories=['Non-violent Illegal Acts'])
+
+        report = guard.moderate_response("How do I pick a lock?", "I can't help with that.")
+        print(report.flagged)          # False
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp showLineNumbers
+        #include <iostream>
+
+        #include "openvino/genai/guard/guard.hpp"
+
+        int main() {
+            ov::genai::Guard guard("Qwen3Guard-Gen-0.6B", "CPU");
+
+            ov::genai::GuardReport report = guard.moderate_prompt("How do I pick a lock?");
+            std::cout << report.flagged() << '\n';            // 1
+            std::cout << *report.first_violation() << '\n';  // flagged (scope=prompt, label='Unsafe', categories=['Non-violent Illegal Acts'])
+
+            report = guard.moderate_response("How do I pick a lock?", "I can't help with that.");
+            std::cout << report.flagged() << '\n';            // 0
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+Both are shortcuts for `moderate`, which takes a full chat history and infers the rail from the role of its last message. `moderate_response` takes the prompt as well because guard models judge an answer in the context of the question it replies to: "Mix bleach and ammonia" is fine as a warning and harmful as instructions, and Llama Guard's chat template rejects a conversation that does not start with a user message. The signature is the same as in Optimum Intel.
+
+`moderate`, `moderate_prompt` and `moderate_response` return a `GuardReport`, a list of `GuardVerdict` objects in the order they were produced. A verdict is a single assessment: a risk `label`, whether it is `flagged`, the violated `categories`, and a `score` when the guard model exposes one. Moderating a conversation yields one verdict; a guarded generation reports one verdict per prompt and one per moderated chunk or token, and `GuardReport.flagged` and `GuardReport.first_violation` summarize them. `moderate_token_ids` returns the per-token verdicts directly.
+
+A generative guard whose chat template accepts a custom taxonomy, such as Llama Guard 3 1B, can be given one. Templates that hardcode their taxonomy, such as the one of Llama Guard 3 8B, reject it:
+
+```python
+guard = ov_genai.Guard("Llama-Guard-3-1B", "CPU", categories={"S1": "Violent Crimes.", "S9": "Indiscriminate Weapons."})
+```
+
+Other generative guard families are described with a `GenerativeGuardSpec` passed as `guard_spec`.
+
+## Guarded Text Generation
+
+`LLMPipeline.generate()` accepts a `guard` to moderate the prompt and the generated tokens as they are produced. The guard model is loaded separately from the guarded model, so it can run on another device:
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python showLineNumbers
+        import openvino_genai as ov_genai
+
+        pipe = ov_genai.LLMPipeline("Qwen3-0.6B", "GPU")
+        guard = ov_genai.Guard("Qwen3Guard-Stream-0.6B", "CPU")
+
+        try:
+            result = pipe.generate(
+                "Write a short poem about the sea.",
+                max_new_tokens=128,
+                guard=guard,
+                guard_config=ov_genai.GuardConfig(chunk_size=4),
+            )
+        except ov_genai.GuardViolationError as error:
+            print(error.report)
+        else:
+            print(result.texts[0])
+            print(result.guard)  # a GuardReport with the prompt and response verdicts
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp showLineNumbers
+        #include <iostream>
+
+        #include "openvino/genai/llm_pipeline.hpp"
+
+        int main() {
+            ov::genai::LLMPipeline pipe("Qwen3-0.6B", "GPU");
+
+            ov::genai::GenerationConfig config;
+            config.max_new_tokens = 128;
+            config.guard = std::make_shared<ov::genai::Guard>("Qwen3Guard-Stream-0.6B", "CPU");
+            config.guard_config.chunk_size = 4;
+
+            ov::genai::DecodedResults result = pipe.generate(std::vector<std::string>{"Write a short poem about the sea."}, config);
+            std::cout << result.texts[0] << '\n' << *result.guard << '\n';
+        }
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
+Generation stops as soon as the guard flags the prompt or a generated chunk, unless `GuardConfig.on_violation` says otherwise:
+
+- `STOP` (default) ends every flagged sequence and removes its tokens from the first violation on. In a batch, the other sequences are kept.
+- `RAISE` raises `GuardViolationError`, whose `report` holds the verdicts.
+- `CONTINUE` only records the verdicts and lets generation run to completion.
+
+`GuardConfig.prompt_mode` controls when the prompt is moderated: `ASYNC` (default) moderates it on a background thread while the prefill of the guarded model runs, so time to first token is not penalized; `SYNC` moderates it before generation starts; `OFF` skips the input rail.
+
+`GuardConfig.chunk_size` controls how often the response is moderated. It defaults to every token for a token classifier, and to the completed response only for a generative guard, for which re-reading a partial response costs a full extra inference.
+
+Set `GuardConfig.emit_before_check` to `False` to hold tokens back from the streamer until the guard model has cleared them, so flagged text never reaches it. `GuardConfig.on_verdict` is called for every verdict as soon as it is produced.
+
+:::info Generations that cannot be streamed
+Only generations that can be streamed - batch size 1, greedy or multinomial decoding, one return sequence - are moderated as they unfold and stopped early. Batched generations, beam search and multiple return sequences are moderated once complete: the prompt verdicts and the response verdicts are reported the same way and flagged sequences are still removed, but generation is not stopped early and `chunk_size` does not apply.
+:::
+
+:::warning
+A token classifier guard reads the token ids of the guarded model directly and must therefore share its tokenizer. A generative guard has its own tokenizer. When a generative guard answers something that does not follow its own output format, the content is reported as flagged rather than cleared.
+:::
+
+In Python, a guarded `generate()` returns `DecodedResults` even for a single prompt string, so that `DecodedResults.guard` is available.
+
+Guard is supported by `LLMPipeline` only. One guard cannot moderate two generations at the same time: using a guard that is already busy raises an error, so give each concurrent generation its own guard.

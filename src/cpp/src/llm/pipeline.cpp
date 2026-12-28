@@ -12,6 +12,7 @@
 
 #include "llm/pipeline_stateful.hpp"
 #include "llm/pipeline_continuous_batching_adapter.hpp"
+#include "guard/guard_backend.hpp"
 #include "speculative_decoding/dflash_model_transforms.hpp"
 #include "speculative_decoding/eagle3_model_transforms.hpp"
 #include "speculative_decoding/mtp_model_transforms.hpp"
@@ -132,6 +133,26 @@ ov::genai::DecodedResults run_generate_with_parsers(const ov::genai::OptionalGen
         res.parsed[i] = msg;
     }
     return res;
+}
+
+// Moderates generate with GenerationConfig::guard, if it is set.
+template <typename Inputs, typename Generate>
+auto run_generate_with_guard(const Inputs& inputs,
+                             const ov::genai::OptionalGenerationConfig& generation_config,
+                             const ov::genai::StreamerVariant& streamer,
+                             ov::genai::LLMPipelineImplBase& pipeline,
+                             Generate&& generate) {
+    if (!generation_config.has_value() || !generation_config->guard) {
+        return generate(generation_config, streamer);
+    }
+    return ov::genai::generate_with_guard(inputs,
+                                          *generation_config,
+                                          streamer,
+                                          pipeline.get_tokenizer(),
+                                          [&generate](const ov::genai::GenerationConfig& config,
+                                                      const ov::genai::StreamerVariant& guarded_streamer) {
+                                              return generate(config, guarded_streamer);
+                                          });
 }
 
 }
@@ -493,7 +514,9 @@ DecodedResults LLMPipeline::generate(
         StreamerVariant streamer) {
 
     return run_generate_with_parsers(generation_config, streamer, [&]() -> DecodedResults {
-        return m_pimpl->generate(inputs, generation_config, streamer);
+        return run_generate_with_guard(inputs, generation_config, streamer, *m_pimpl, [&](const auto& config, const auto& guarded_streamer) {
+            return m_pimpl->generate(inputs, config, guarded_streamer);
+        });
     });
 }
 
@@ -504,7 +527,9 @@ DecodedResults LLMPipeline::generate(StringInputs text, const ov::AnyMap& config
     auto streamer = utils::get_streamer_from_map(config_map);
     
     return run_generate_with_parsers(config_arg, streamer, [&]() -> DecodedResults {
-        return m_pimpl->generate(text, config, streamer);
+        return run_generate_with_guard(text, config, streamer, *m_pimpl, [&](const auto& guarded_config, const auto& guarded_streamer) {
+            return m_pimpl->generate(text, guarded_config, guarded_streamer);
+        });
     });
 }
 
@@ -513,7 +538,9 @@ DecodedResults LLMPipeline::generate(
         OptionalGenerationConfig generation_config,
         StreamerVariant streamer) {
     return run_generate_with_parsers(generation_config, streamer, [&]() -> DecodedResults {
-        return m_pimpl->generate(history, generation_config, streamer);
+        return run_generate_with_guard(history, generation_config, streamer, *m_pimpl, [&](const auto& config, const auto& guarded_streamer) {
+            return m_pimpl->generate(history, config, guarded_streamer);
+        });
     });
 }
 
@@ -524,7 +551,9 @@ DecodedResults LLMPipeline::generate(const ChatHistory& history, const ov::AnyMa
     auto streamer = utils::get_streamer_from_map(config_map);
 
     return run_generate_with_parsers(config, streamer, [&]() -> DecodedResults {
-        return m_pimpl->generate(history, config, streamer);
+        return run_generate_with_guard(history, config, streamer, *m_pimpl, [&](const auto& guarded_config, const auto& guarded_streamer) {
+            return m_pimpl->generate(history, guarded_config, guarded_streamer);
+        });
     });
 }
 
@@ -532,7 +561,9 @@ EncodedResults LLMPipeline::generate(
     const EncodedInputs& inputs,
     OptionalGenerationConfig generation_config,
     StreamerVariant streamer) {
-    return m_pimpl->generate(inputs, generation_config, streamer);
+    return run_generate_with_guard(inputs, generation_config, streamer, *m_pimpl, [&](const auto& config, const auto& guarded_streamer) {
+        return m_pimpl->generate(inputs, config, guarded_streamer);
+    });
 }
 
 EncodedResults LLMPipeline::generate(const EncodedInputs& inputs, const ov::AnyMap& config_map) {
@@ -540,7 +571,9 @@ EncodedResults LLMPipeline::generate(const EncodedInputs& inputs, const ov::AnyM
     GenerationConfig config = config_arg.value_or(get_generation_config());
     config.update_generation_config(config_map);
 
-    return m_pimpl->generate(inputs, config, utils::get_streamer_from_map(config_map));
+    return run_generate_with_guard(inputs, config, utils::get_streamer_from_map(config_map), *m_pimpl, [&](const auto& guarded_config, const auto& guarded_streamer) {
+        return m_pimpl->generate(inputs, guarded_config, guarded_streamer);
+    });
 }
 
 ov::genai::GenerationConfig ov::genai::LLMPipeline::get_generation_config() const {
