@@ -7,12 +7,9 @@ namespace ov {
 namespace genai {
 
 
-ov::AnyMap get_embedder_properties(const ov::AnyMap& properties, const GenerationConfig& generation_config) {
-    ov::AnyMap embedder_properties = properties;
-    if (generation_config.adapters) {
-        embedder_properties.emplace(AdaptersProperty::name(), *generation_config.adapters);
-    }
-    return embedder_properties;
+ov::AnyMap split_adapters_from_properties(const ov::AnyMap& properties, std::optional<AdapterConfig>& adapters) {
+    validate_no_nested_adapters(properties);
+    return *extract_adapters_from_properties(properties, &adapters);
 }
 
 utils::SharedOptional<const AnyMap> extract_adapters_from_properties (const AnyMap& properties, std::optional<AdapterConfig>* adapter_config) {

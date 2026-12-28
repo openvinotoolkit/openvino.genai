@@ -46,25 +46,30 @@ struct NormalizedPrompt {
 
 class InputsEmbedder {
 public:
+    // `adapters` property in device_config overrides `adapters`.
     InputsEmbedder(const VLMModelSource& source,
                    const Tokenizer& tokenizer,
                    const std::string& device,
-                   const ov::AnyMap device_config);
+                   const ov::AnyMap device_config,
+                   std::optional<AdapterConfig> adapters = std::nullopt);
 
     InputsEmbedder(const std::filesystem::path& model_dir,
                    const Tokenizer& tokenizer,
                    const std::string& device,
-                   const ov::AnyMap device_config);
+                   const ov::AnyMap device_config,
+                   const std::optional<AdapterConfig>& adapters = std::nullopt);
 
     InputsEmbedder(const std::filesystem::path& model_dir,
                    const std::string& device,
-                   const ov::AnyMap device_config);
+                   const ov::AnyMap device_config,
+                   const std::optional<AdapterConfig>& adapters = std::nullopt);
 
     InputsEmbedder(const ModelsMap& models_map,
                    const Tokenizer& tokenizer,
                    const std::filesystem::path& config_dir_path,
                    const std::string& device,
-                   const ov::AnyMap device_config);
+                   const ov::AnyMap device_config,
+                   const std::optional<AdapterConfig>& adapters = std::nullopt);
 
     // compute input embedding for prompt and multiple images
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {});

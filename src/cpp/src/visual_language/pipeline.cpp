@@ -220,8 +220,8 @@ private:
 
         utils::validate_vlm_model_properties(properties);
 
-        auto properties_copy = get_embedder_properties(properties, m_generation_config);
-        update_adapters_from_properties(properties_copy, m_generation_config.adapters);
+        auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
+        auto& properties_copy = filtered_properties.fork();
         auto kv_pos = ov::genai::utils::get_kv_axes_pos(language_model);
 
         // In case user provided properties per-device
@@ -247,7 +247,8 @@ private:
         if (!device_properties.empty()) {
             properties_copy[ov::device::properties.name()] = device_properties;
         }
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy);
+        m_inputs_embedder =
+            std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy, m_generation_config.adapters);
 
         if (m_generation_config.adapters) {
             m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
@@ -288,8 +289,7 @@ private:
                 return std::filesystem::exists(models_dir / ("openvino_" + std::string(name) + "_model.xml"));
             })) {
             m_speech_engine =
-                std::make_unique<LFM3OmniSpeechEngine>(models_dir, m_language, m_embedding, device,
-                                                       *extract_adapters_from_properties(properties_copy));
+                std::make_unique<LFM3OmniSpeechEngine>(models_dir, m_language, m_embedding, device, properties_copy);
         }
     }
 
@@ -307,13 +307,18 @@ private:
 
         utils::validate_vlm_model_properties(properties);
 
-        auto properties_copy = get_embedder_properties(properties, m_generation_config);
-        update_adapters_from_properties(properties_copy, m_generation_config.adapters);
+        auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
+        auto& properties_copy = filtered_properties.fork();
 
         auto lm_properties = utils::get_model_properties(properties_copy, "language_model", device);
         lm_properties.erase(AdaptersProperty::name());
 
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, config_dir_path, device, properties_copy);
+        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_map,
+                                                             tokenizer,
+                                                             config_dir_path,
+                                                             device,
+                                                             properties_copy,
+                                                             m_generation_config.adapters);
 
         m_tokenizer = m_inputs_embedder->get_tokenizer();
         m_embedding = m_inputs_embedder->get_embedding_model();
@@ -337,7 +342,7 @@ private:
                                                                      m_language,
                                                                      m_embedding,
                                                                      device,
-                                                                     *extract_adapters_from_properties(properties_copy));
+                                                                     properties_copy);
         }
     }
 public:

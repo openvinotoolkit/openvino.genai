@@ -342,33 +342,34 @@ const std::set<int64_t>& InputsEmbedder::IInputsEmbedder::get_suppressed_token_i
 
 InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
                                const std::string& device,
-                               const ov::AnyMap device_config) :
+                               const ov::AnyMap device_config,
+                               const std::optional<AdapterConfig>& adapters) :
     InputsEmbedder(model_dir, [&] {
         validate_no_nested_adapters(device_config);
         return Tokenizer(model_dir, device_config);
-    }(), device, device_config) {}
+    }(), device, device_config, adapters) {}
 
 InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
                                const Tokenizer& tokenizer,
                                const std::string& device,
-                               const ov::AnyMap device_config)
-    : InputsEmbedder(VLMDirectoryModelSource(model_dir), tokenizer, device, device_config) {}
+                               const ov::AnyMap device_config,
+                               const std::optional<AdapterConfig>& adapters)
+    : InputsEmbedder(VLMDirectoryModelSource(model_dir), tokenizer, device, device_config, adapters) {}
 
 InputsEmbedder::InputsEmbedder(const ModelsMap& models_map,
                                const Tokenizer& tokenizer,
                                const std::filesystem::path& config_dir_path,
                                const std::string& device,
-                               const ov::AnyMap device_config)
-    : InputsEmbedder(VLMModelsMapSource(models_map, config_dir_path), tokenizer, device, device_config) {}
+                               const ov::AnyMap device_config,
+                               const std::optional<AdapterConfig>& adapters)
+    : InputsEmbedder(VLMModelsMapSource(models_map, config_dir_path), tokenizer, device, device_config, adapters) {}
 
 InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
                                const Tokenizer& tokenizer,
                                const std::string& device,
-                               const ov::AnyMap properties) {
-    validate_no_nested_adapters(properties);
-    std::optional<AdapterConfig> adapters;
-    const auto filtered_properties = extract_adapters_from_properties(properties, &adapters);
-    const ov::AnyMap& device_config = *filtered_properties;
+                               const ov::AnyMap properties,
+                               std::optional<AdapterConfig> adapters) {
+    const auto device_config = split_adapters_from_properties(properties, adapters);
     auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
 
     if (vlm_config.model_type == VLMModelType::MINICPM) {
