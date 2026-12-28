@@ -28,27 +28,6 @@ namespace ov::genai {
 
 namespace {
 
-// transformers<4.52 names the vision tensors without the "model." level.
-const std::vector<std::string> LORA_VISION_MODULES = {"base_model.model.model.visual", "base_model.model.visual"};
-
-// Returns the tensor name prefix of the vision tensors, or std::nullopt if the adapters have none.
-std::optional<std::string> find_vision_lora_prefix(const AdapterConfig& adapters) {
-    std::optional<std::string> found;
-    for (const std::string& module : LORA_VISION_MODULES) {
-        if (find_lora_tensor_name_for_modules(adapters, {module})) {
-            OPENVINO_ASSERT(!found, "LoRA adapters mix vision tensors named ", *found, "* and ", module, ".*");
-            found = module + ".";
-        }
-    }
-    return found;
-}
-
-AdapterConfig to_vision_config(AdapterConfig config, const std::optional<std::string>& vision_prefix) {
-    config.set_tensor_name_prefix(vision_prefix.value_or(LORA_VISION_MODULES[0] + "."));
-    set_foreign_tensor_name_prefix(config, std::nullopt);
-    return config;
-}
-
 std::shared_ptr<ov::Node> create_f32_nchw_input(std::shared_ptr<ov::Node> input) {
     auto raw_images_f32 = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
     auto img_trans = std::make_shared<ov::op::v1::Transpose>(
@@ -946,7 +925,7 @@ InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(const VLMConfig& vlm_config,
     if (source.has_model("vision_embeddings_merger")) {
         auto model = source.read_model("vision_embeddings_merger");
         utils::request_vl_sdpa_transformations(model);
-        init_vision_lora(model, device, adapters);
+        m_vision_lora.init(model, device, adapters);
 
         auto compiled_model = utils::singleton_core().compile_model(
             model, device, utils::get_model_properties(device_config, "vision_embeddings_merger", device));
@@ -962,7 +941,7 @@ InputsEmbedderQwen2VL::InputsEmbedderQwen2VL(const VLMConfig& vlm_config,
                 return compiled_model.create_infer_request();
             });
     } else {
-        OPENVINO_ASSERT(!adapters || !find_vision_lora_prefix(*adapters),
+        OPENVINO_ASSERT(!adapters || !m_vision_lora.has_tensors(*adapters),
                         "LoRA adapters have vision tensors, but the model has no vision_embeddings_merger to apply them to.");
     }
 
@@ -1282,35 +1261,13 @@ std::vector<std::string> InputsEmbedderQwen2VL::get_unsupported_lora_modules() c
     return modules;
 }
 
-void InputsEmbedderQwen2VL::init_vision_lora(const std::shared_ptr<ov::Model>& merger,
-                                          const std::string& device,
-                                          std::optional<AdapterConfig> adapters) {
-    const auto vision_prefix = adapters ? find_vision_lora_prefix(*adapters) : std::nullopt;
-    if (!vision_prefix) {
-        return;
-    }
-    const auto vision_config = to_vision_config(*adapters, vision_prefix);
-    m_lora_tensor_prefix = vision_config.get_tensor_name_prefix();
-    m_vision_adapter_controller = AdapterController(merger, vision_config, device);
+void InputsEmbedderQwen2VL::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    IInputsEmbedder::set_adapters(adapters);
+    m_vision_lora.set(adapters);
 }
 
 std::optional<std::string> InputsEmbedderQwen2VL::get_lora_tensor_prefix() const {
-    return m_lora_tensor_prefix;
-}
-
-void InputsEmbedderQwen2VL::set_adapters(const std::optional<AdapterConfig>& adapters) {
-    IInputsEmbedder::set_adapters(adapters);
-    const auto vision_prefix = adapters ? find_vision_lora_prefix(*adapters) : std::nullopt;
-    OPENVINO_ASSERT(m_vision_adapter_controller || !vision_prefix,
-                    "Visual LoRA was not enabled when this pipeline was created. "
-                    "Pass visual LoRA adapters to the pipeline constructor before using them in generate().");
-    m_vision_adapters = adapters ? std::optional(to_vision_config(*adapters, vision_prefix)) : std::nullopt;
-}
-
-void InputsEmbedderQwen2VL::apply_vision_adapters(ov::InferRequest& request) {
-    if (m_vision_adapter_controller) {
-        m_vision_adapter_controller->apply(request, m_vision_adapters);
-    }
+    return m_vision_lora.get_tensor_prefix();
 }
 
 void InputsEmbedderQwen2VL::start_chat() {
@@ -1347,7 +1304,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen2VL::run_video_image_embeddi
 
     CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_embeddings_merger.get());
     ov::InferRequest& vision_embeddings_merger = infer_request_guard.get();
-    apply_vision_adapters(vision_embeddings_merger);
+    m_vision_lora.apply(vision_embeddings_merger);
     vision_embeddings_merger.set_tensor("hidden_states", concatenated_embeds);
     if (m_with_cu_seqlens_input) {
         ov::Tensor cu_seq_lens = qwen2_vl_utils::get_cu_seqlens(reordered_images_grid_thw, reordered_videos_grid_thw);

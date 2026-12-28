@@ -183,11 +183,11 @@ def test_vlm_vision_lora_legacy_naming(
 def test_vlm_vision_lora_mixed_naming_rejected(backend, vision_lora, legacy_vision_lora) -> None:
     models_path, adapter = vision_lora
     adapters = AdapterConfig([adapter, legacy_vision_lora])
-    with pytest.raises(RuntimeError, match="LoRA adapters mix vision tensors named"):
+    with pytest.raises(RuntimeError, match="LoRA adapters mix tensors named"):
         VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=adapters)
 
     pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=AdapterConfig(adapter))
-    with pytest.raises(RuntimeError, match="LoRA adapters mix vision tensors named"):
+    with pytest.raises(RuntimeError, match="LoRA adapters mix tensors named"):
         pipe.generate(PROMPTS[0], max_new_tokens=1, adapters=adapters)
 
 
@@ -378,7 +378,7 @@ def test_vlm_visual_lora_requires_constructor_config(backend, constructor_adapte
         )
         properties["adapters"] = AdapterConfig(Adapter(str(adapter_path)), 1.0, AdapterConfig.Mode.MODE_DYNAMIC)
     pipe = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, **properties)
-    with pytest.raises(RuntimeError, match="Visual LoRA was not enabled when this pipeline was created"):
+    with pytest.raises(RuntimeError, match="were not enabled when this pipeline was created"):
         pipe.generate(
             PROMPTS[0], max_new_tokens=1, adapters=AdapterConfig(adapter, 1.0, AdapterConfig.Mode.MODE_DYNAMIC)
         )

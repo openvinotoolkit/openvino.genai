@@ -8,6 +8,7 @@
 #include "visual_language/vlm_config.hpp"
 
 #include "openvino/genai/lora_adapter.hpp"
+#include "lora/submodel_adapters.hpp"
 #include "visual_language/vision_encoder.hpp"
 #include "visual_language/inputs_embedder.hpp"
 #include "circular_buffer_queue.hpp"
@@ -129,20 +130,8 @@ protected:
 
     bool m_with_cu_seqlens_input = false;
 
-    // Patches the merger sub-model with LoRA adapters. Kept alive because in the dynamic modes the adapter weights
-    // live in the infer request state and have to be uploaded into every request taken from the pool.
-    std::optional<AdapterController> m_vision_adapter_controller;
-    // Adapters requested for the next generation, forwarded from the pipeline generation config.
-    std::optional<AdapterConfig> m_vision_adapters;
-    std::optional<std::string> m_lora_tensor_prefix;
-
-    void init_vision_lora(const std::shared_ptr<ov::Model>& merger,
-                          const std::string& device,
-                          std::optional<AdapterConfig> adapters);
-
-    // Uploads the LoRA state into a merger infer request taken from the pool. Does nothing in the static modes,
-    // where the adapter weights are already baked into the compiled model.
-    void apply_vision_adapters(ov::InferRequest& request);
+    // transformers<4.52 names the vision tensors without the "model." level.
+    SubmodelAdapters m_vision_lora{{"base_model.model.model.visual", "base_model.model.visual"}};
 
     virtual std::string get_expanded_video_tag(const EncodedVideo& encoded_video) const;
 
