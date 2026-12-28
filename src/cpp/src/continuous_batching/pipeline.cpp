@@ -299,6 +299,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_descr.properties);
     auto eagle_rt_info = utils::eagle3::extract_eagle3_info_from_config(draft_model_descr.properties, model_config_dir_path);
     auto mtp_rt_info = utils::mtp::extract_mtp_info_from_config(draft_model_descr.properties);
+    utils::validate_vlm_model_properties(properties_without_draft_model);
     auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
     if (!model_config_dir_path.empty()) {
         properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = model_config_dir_path;

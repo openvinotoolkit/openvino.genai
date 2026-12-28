@@ -29,6 +29,7 @@
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/lora_adapter.hpp"
 #include "gguf_utils/gguf_utils.hpp"
+#include "lora/helper.hpp"
 #ifdef ENABLE_GGUF
 #    include "gguf_utils/gguf_frontend_extensions.hpp"
 #endif
@@ -1050,6 +1051,7 @@ void validate_vlm_model_properties(const ov::AnyMap& properties) {
         "audio_out_embeddings",
         "audio_decoder",
     };
+    validate_no_nested_adapters(properties);
     const auto it = properties.find(PER_MODEL_PROPERTIES);
     if (it == properties.end()) {
         return;

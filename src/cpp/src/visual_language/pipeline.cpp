@@ -358,8 +358,6 @@ public:
         const auto kv_pos = utils::get_kv_axes_pos(language_model);
         auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
         auto lm_properties = utils::get_model_properties(*filtered_properties, "language_model", device);
-        update_adapters_from_properties(lm_properties, m_generation_config.adapters);
-        lm_properties.erase(AdaptersProperty::name());
         if (m_generation_config.adapters) {
             m_generation_config.adapters->set_tensor_name_prefix(
                 m_generation_config.adapters->get_tensor_name_prefix().value_or("base_model.model."));

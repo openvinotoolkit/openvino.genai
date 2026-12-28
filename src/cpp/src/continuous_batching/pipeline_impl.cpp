@@ -182,12 +182,13 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     SchedulerConfig normalized_config = scheduler_config;
     normalized_config.validate();
 
+    // apply LoRA
+    const auto properties_without_adapters = extract_adapters_from_properties(properties, &m_generation_config.adapters);
     // Resolve per-role MODEL_PROPERTIES overlay for the language model and
     // strip the GenAI-only MODEL_PROPERTIES meta key before reaching the OV plugin.
-    const auto language_model_properties = utils::get_model_properties(properties, "language_model", device);
-
-    // apply LoRA
-    auto filtered_properties = extract_adapters_from_properties(language_model_properties, &m_generation_config.adapters);
+    const auto language_model_properties =
+        utils::get_model_properties(*properties_without_adapters, "language_model", device);
+    utils::SharedOptional<const ov::AnyMap> filtered_properties(&language_model_properties);
     if (m_generation_config.adapters) {
         m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
         set_foreign_tensor_name_prefix(*m_generation_config.adapters,

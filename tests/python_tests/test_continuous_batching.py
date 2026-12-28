@@ -1896,6 +1896,15 @@ def test_cb_add_request_accepts_empty_lora_config(model_facebook_opt_125m: OVCon
         pipe.add_request(request_id, "test prompt", generation_config=config)
 
 
+def test_cb_rejects_adapters_for_language_model_role(model_facebook_opt_125m: OVConvertedModelSchema):
+    """LoRA adapters are a pipeline-wide property and can't be set for a single model role."""
+    import openvino_genai as ov_genai
+
+    properties = {"MODEL_PROPERTIES": {"language_model": {"adapters": ov_genai.AdapterConfig()}}}
+    with pytest.raises(RuntimeError, match="LoRA adapters can't be set for a single model role"):
+        ContinuousBatchingPipeline(model_facebook_opt_125m.models_path, SchedulerConfig(), "CPU", properties=properties)
+
+
 @pytest.mark.parametrize("mode_name", ["MODE_AUTO", "MODE_DYNAMIC", "MODE_STATIC_RANK"])
 def test_cb_add_request_rejects_non_empty_unsupported_lora_mode(
     model_tinyllama_1_1b_chat: OVConvertedModelSchema, tinyllama_lora_adapter: Path, mode_name: str
