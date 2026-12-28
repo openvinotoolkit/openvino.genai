@@ -198,6 +198,7 @@ if is_transformers_version("<", "5.0"):
     MODEL_IDS = [
         "optimum-intel-internal-testing/tiny-random-minicpmv-2_6",
         "optimum-intel-internal-testing/tiny-random-internvl2",
+        "optimum-intel-internal-testing/tiny-random-internvl3_5",
         "optimum-intel-internal-testing/tiny-random-llava",
         "optimum-intel-internal-testing/tiny-random-llava-next",
         "optimum-intel-internal-testing/tiny-random-gemma3",
@@ -241,6 +242,7 @@ IMAGE_TAG_GENERATOR_BY_MODEL: dict[str, Callable[[int], str]] = {
     MODEL_GEMMA3N: lambda idx: "<image_soft_token>",
     "optimum-intel-internal-testing/tiny-random-mistral3": lambda idx: "[IMG]",
     "optimum-intel-internal-testing/tiny-random-internvl2": lambda idx: "<image>\n",
+    "optimum-intel-internal-testing/tiny-random-internvl3_5": lambda idx: "<image>\n",
     MODEL_DEEPSEEK_OCR2: lambda idx: "<image>",
     "optimum-intel-internal-testing/tiny-random-minicpmv-2_6": lambda idx: "<image>./</image>\n",
     "optimum-intel-internal-testing/tiny-random-minicpm-v-4_5": lambda idx: "<image>./</image>\n",
@@ -329,6 +331,7 @@ TEST_IMAGE_URLS = {
 
 NPU_UNSUPPORTED_MODELS = {
     "optimum-intel-internal-testing/tiny-random-internvl2",
+    "optimum-intel-internal-testing/tiny-random-internvl3_5",
     MODEL_GEMMA3N,
     VIDEOCHAT_FLASH_QWEN_MODEL_ID,
     "optimum-intel-internal-testing/tiny-random-gemma4",
@@ -496,6 +499,7 @@ def _get_ov_model(model_id: str) -> str:
         return model_dir
 
     def convert_to_temp(temp_dir: Path) -> None:
+        tokenizer = None
         model_cached = retry_request(lambda: snapshot_download(model_id))
         if native_genai_cli_model_type(model_cached) is not None:
             # genai-cli converts the model natively (IRs, tokenizers and processor files) with the transformers
@@ -503,13 +507,28 @@ def _get_ov_model(model_id: str) -> str:
             export_with_genai_cli(model_cached, temp_dir, ["--trust-remote-code"])
             return
         align_with_optimum_cli = {"padding_side": "left", "truncation_side": "left"}
-        processor = retry_request(
-            lambda: transformers.AutoProcessor.from_pretrained(
-                model_cached,
-                trust_remote_code=True,
-                **align_with_optimum_cli,
+        model_config = transformers.AutoConfig.from_pretrained(model_cached, trust_remote_code=True)
+        # processor_config.json of remote-code InternVL (internvl_chat) checkpoints may reference transformers
+        # InternVLProcessor, which requires tokenizer attributes (start_image_token) that the remote-code tokenizer
+        # does not define. Load the tokenizer instead, the image processor is loaded separately below.
+        if model_config.model_type == "internvl_chat":
+            # InternVLProcessor can require token attributes missing from the remote-code tokenizer.
+            tokenizer = retry_request(
+                lambda: transformers.AutoTokenizer.from_pretrained(
+                    model_cached,
+                    trust_remote_code=True,
+                    **align_with_optimum_cli,
+                )
             )
-        )
+            processor = transformers.AutoImageProcessor.from_pretrained(model_cached, trust_remote_code=True)
+        else:
+            processor = retry_request(
+                lambda: transformers.AutoProcessor.from_pretrained(
+                    model_cached,
+                    trust_remote_code=True,
+                    **align_with_optimum_cli,
+                )
+            )
         model = retry_request(
             lambda: OVModelForVisualCausalLM.from_pretrained(
                 model_cached,
@@ -521,6 +540,7 @@ def _get_ov_model(model_id: str) -> str:
                     "optimum-intel-internal-testing/tiny-random-minicpmv-2_6",
                     "optimum-intel-internal-testing/tiny-random-minicpm-v-4_5",
                     "optimum-intel-internal-testing/tiny-random-internvl2",
+                    "optimum-intel-internal-testing/tiny-random-internvl3_5",
                     "optimum-intel-internal-testing/tiny-random-phi3-vision",
                     "optimum-intel-internal-testing/tiny-random-phi-4-multimodal",
                     "qnguyen3/nanoLLaVA",
@@ -531,11 +551,7 @@ def _get_ov_model(model_id: str) -> str:
         )
         if model.config.model_type == "llava-qwen2" or _is_videochat_flash_qwen_model(model_id):
             tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
-        # For tiny-random-internvl2 processor is actually tokenizer
-        elif isinstance(processor, transformers.Qwen2TokenizerFast):
-            tokenizer = processor
-            processor = transformers.AutoImageProcessor.from_pretrained(model_cached, trust_remote_code=True)
-        else:
+        if tokenizer is None:
             tokenizer = processor.tokenizer
             if tokenizer.chat_template is None:
                 tokenizer.chat_template = processor.chat_template
@@ -2030,6 +2046,7 @@ if is_transformers_version("<", "5.0"):
     # internvl_chat architectures are deprecating support for transformers >= v5 by optimum-intel
     IMAGE_ID_IGNORANT_MODELS_TO_TAG += [
         ("optimum-intel-internal-testing/tiny-random-internvl2", "PA"),
+        ("optimum-intel-internal-testing/tiny-random-internvl3_5", "PA"),
     ]
 # Molmo2 is not in TAG_INSERTED_BY_TEMPLATE: its Hugging Face processor (remote code) needs the transformers version
 # genai-cli exports it with. SDPA: PagedAttention restricts the bidirectional attention of image tokens to contiguous
@@ -2582,6 +2599,15 @@ def run_compare_genai_optimum(ov_pipe_model: VlmModelInfo, image, video, audio=N
         preprocess_inputs = MODEL_TYPE_TO_CLS_MAPPING[optimum_model.config.model_type].preprocess_inputs
         logger.debug("video shape: %s", video.shape if video is not None else None)
         inputs = preprocess_inputs(prompt, None, processor, tokenizer, config=optimum_model.config, video=video)
+    elif optimum_model.config.model_type == "internvl_chat":
+        # preprocessor_config.json of remote-code InternVL (internvl_chat) checkpoints may reference transformers
+        # InternVLProcessor, which requires tokenizer attributes (start_image_token) that the remote-code tokenizer
+        # does not define. optimum-intel preprocesses internvl_chat inputs with the tokenizer and config only.
+        tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
+        processor = tokenizer
+        inputs = optimum_model.preprocess_inputs(
+            text=prompt, image=image, video=video, audio=audio, tokenizer=tokenizer, config=optimum_model.config
+        )
     else:
         processor = transformers.AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
         # Gemma3 input_ids has two bos tokens when running with optimum: one in chat template + "add_bos_token" is set to True in tokenizer_config.json
@@ -2591,9 +2617,8 @@ def run_compare_genai_optimum(ov_pipe_model: VlmModelInfo, image, video, audio=N
             processor.tokenizer.add_bos_token = False
         if optimum_model.config.model_type == "gemma4_unified":
             tokenizer = processor.tokenizer
-        if optimum_model.config.model_type in ["internvl_chat", "minicpmv"]:
-            tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
         if optimum_model.config.model_type == "minicpmv":
+            tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
             # optimum 1.27.0 will manually apply chat template if processor.chat_template isn't set.
             # So, make sure we set it here to align with GenAI routines.
             if (
@@ -3552,6 +3577,105 @@ def test_vlm_continuous_batching_generate_vs_add_request_for_videochat(
         assert (
             output.finish_reason == GenerationFinishReason.STOP or output.finish_reason == GenerationFinishReason.LENGTH
         )
+
+
+@pytest.mark.parametrize(
+    "properties",
+    [{}, {"repetition_penalty": 1.1}, {"no_repeat_ngram_size": 2}],
+    ids=["default", "repetition_penalty", "no_repeat_ngram_size"],
+)
+def test_vlm_continuous_batching_echo_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+    properties: dict,
+):
+    config = GenerationConfig(max_new_tokens=2, echo=True, logprobs=1, top_logprobs=1, **properties)
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    output = handle.read_all()[0]
+    assert len(output.generated_ids) == len(output.generated_log_probs) == len(output.top_logprobs)
+    # VideoChat-Flash has no tokens for video embeddings: their positions are negative ids without a log probability.
+    assert any(token < 0 for token in output.generated_ids)
+    for token, log_prob, top in list(zip(output.generated_ids, output.generated_log_probs, output.top_logprobs))[1:]:
+        assert top.logprobs.size == 1
+        if token < 0:
+            assert log_prob == 1.0
+        else:
+            assert log_prob <= top.logprobs[0] <= 0.0
+
+
+@pytest.mark.parametrize("ngram_ban", [{}, {"no_repeat_ngram_size": 1}], ids=["unset", "1"])
+def test_vlm_continuous_batching_beam_search_ngram_ban_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+    ngram_ban: dict,
+):
+    max_new_tokens = 4
+    config = GenerationConfig(max_new_tokens=max_new_tokens, num_beams=2, echo=True, **ngram_ban)
+    # Without the ban the model starts with ".OUT" and repeats it.
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video.OUT", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    for output in handle.read_all():
+        assert output.finish_reason == GenerationFinishReason.LENGTH
+        prompt, generated = output.generated_ids[:-max_new_tokens], output.generated_ids[-max_new_tokens:]
+        # The ban must skip the negative ids of the video embeddings in the prompt.
+        assert any(token < 0 for token in prompt)
+        assert (len(set(generated)) == max_new_tokens) == bool(ngram_ban)
+        assert set(generated).isdisjoint(prompt) == bool(ngram_ban)
+
+
+# The tokens tiny-random-qwen2vl generates for each prompt depend on the prompt tokens.
+PROMPT_DEPENDENT_GENERATION = [
+    # A repetition penalty below 1 favours the prompt tokens.
+    pytest.param(PROMPTS[0], {"repetition_penalty": 0.5}, id="repetition_penalty"),
+    # The model starts its answer about the cat image with "∈" unless the 1-gram ban finds it in the prompt.
+    pytest.param("∈", {"no_repeat_ngram_size": 1}, id="no_repeat_ngram_size"),
+]
+
+
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
+def test_vlm_continuous_batching_echo_keeps_generated_tokens(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
+):
+    max_new_tokens = 8
+    generated = []
+    for echo in [False, True]:
+        config = GenerationConfig(max_new_tokens=max_new_tokens, echo=echo, **properties)
+        handle = ov_continuous_batching_pipe_qwen2vl.add_request(
+            0, prompt, images=[cat_tensor], generation_config=config
+        )
+        while handle.get_status() != GenerationStatus.FINISHED:
+            ov_continuous_batching_pipe_qwen2vl.step()
+        generated.append(handle.read_all()[0].generated_ids[-max_new_tokens:])
+    assert generated[0] == generated[1]
+
+
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
+def test_vlm_continuous_batching_echo_with_chat_history(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
+):
+    history = ChatHistory([{"role": "user", "content": prompt}])
+    texts = []
+    for echo in [False, True]:
+        config = GenerationConfig(max_new_tokens=8, echo=echo, **properties)
+        results = ov_continuous_batching_pipe_qwen2vl.generate(
+            [history], images=[[cat_tensor]], generation_config=[config]
+        )
+        texts.append(results[0].texts[0])
+    assert len(texts[1]) > len(texts[0])
+    assert texts[1].endswith(texts[0])
 
 
 def test_vlm_pipeline_add_extension(cat_tensor, tmp_path: Path) -> None:

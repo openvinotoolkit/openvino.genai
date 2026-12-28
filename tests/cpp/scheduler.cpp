@@ -1589,7 +1589,7 @@ TEST(TestScheduler, hybrid_prefix_caching_chunked_prefill_crossing_interval_adds
     }
 }
 
-TEST(TestScheduler, direct_scheduler_rejects_non_greedy_prefix_verification) {
+TEST(TestScheduler, direct_scheduler_rejects_parallel_sampling_in_prefix_verification) {
     SchedulerConfig scheduler_config;
     scheduler_config.max_num_batched_tokens = 8;
     scheduler_config.num_kv_blocks = 64;
@@ -1601,6 +1601,7 @@ TEST(TestScheduler, direct_scheduler_rejects_non_greedy_prefix_verification) {
 
     auto generation_config = utils::get_greedy_config();
     generation_config.do_sample = true;
+    generation_config.num_return_sequences = 2;
     std::vector<uint64_t> tokens = {0, 1, 2, 3};
     SequenceGroup::Ptr seq_group = std::make_shared<SequenceGroup>(
         0,
@@ -1615,10 +1616,9 @@ TEST(TestScheduler, direct_scheduler_rejects_non_greedy_prefix_verification) {
     seq_group->finish_iteration();
 
     auto running_sequence = seq_group->get_running_sequences()[0];
-    for (size_t token = tokens.size(); token < 62; ++token) {
+    for (size_t token = tokens.size(); token < tokens.size() + 3; ++token) {
         running_sequence->append_token(token, 0.9f);
     }
-    seq_group->update_processed_tokens_num(62);
     seq_group->set_num_validated_tokens(2);
 
     EXPECT_THROW(std::ignore = scheduler.schedule(requests), ov::Exception);

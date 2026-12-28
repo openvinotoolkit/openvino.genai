@@ -115,21 +115,29 @@ def print_video_frames_number_and_convert_to_tensor(func):
 @print_video_frames_number_and_convert_to_tensor
 def make_video_tensor(video_path, decim_frames=None):
     assert os.path.exists(video_path), f"no input video file: {video_path}"
-    cap = cv2.VideoCapture(video_path)
+    cap = cv2.VideoCapture(str(video_path))
 
     output_frames = []
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"Cannot open video: {video_path}")
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
 
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        pil_image = Image.fromarray(frame_rgb)
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            pil_image = Image.fromarray(frame_rgb)
 
-        np_img_array = np.array(pil_image)
-        log.debug(f"Video shape: {np_img_array.shape}")
-        log.debug(f"Video dtype: {np_img_array.dtype}")
-        output_frames.append(np_img_array)
+            np_img_array = np.array(pil_image)
+            log.debug(f"Video shape: {np_img_array.shape}")
+            log.debug(f"Video dtype: {np_img_array.dtype}")
+            output_frames.append(np_img_array)
+    finally:
+        cap.release()
+
+    if not output_frames:
+        raise ValueError(f"No decodable frames in video: {video_path}")
 
     if not decim_frames:
         log.info(f"Video decim: no-set: {decim_frames}: skip")

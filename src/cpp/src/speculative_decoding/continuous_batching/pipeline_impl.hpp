@@ -100,10 +100,6 @@ public:
         return m_scheduler->get_config().enable_prefix_caching;
     }
 
-    bool has_linear_attention_cache() const {
-        return m_scheduler->has_linear_attention_cache();
-    }
-
     bool has_mrope_position_ids() const {
         bool has_mrope_position_ids = false;
         if (m_model_runner) {

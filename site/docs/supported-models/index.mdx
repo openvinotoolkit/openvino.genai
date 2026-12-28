@@ -214,6 +214,10 @@ Qwen3-ASR models require the `qwen-asr` package for export with `optimum-cli`:
 pip install qwen-asr
 ```
 
+Qwen3-ASR streaming (`ASRStreamingSession`) requires the split export (audio encoder, text embeddings and language
+model), which is produced by `optimum-intel>=2.3.0`. Models exported with an older `optimum-intel` use the legacy
+encoder-decoder layout and can transcribe, but cannot stream. Export them again with a newer `optimum-intel`.
+
 Fun-ASR models require the `funasr` package and trusted remote code during export:
 
 ```bash
