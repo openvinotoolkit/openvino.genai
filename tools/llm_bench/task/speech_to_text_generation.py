@@ -235,9 +235,7 @@ def run_speech_2_txt_benchmark(model_path, framework, device, args, num_iters, m
     prompter = BenchPrompter(args).require_active()
 
     if isinstance(args["use_case"], UseCaseVLM):
-        return run_vlm_speech_2_txt_benchmark(
-            model_path, framework, device, args, num_iters, mem_consumption, prompter
-        )
+        return run_vlm_speech_2_txt_benchmark(model_path, framework, device, args, num_iters, mem_consumption, prompter)
 
     speech_idx_list = prompter.active_indices
     speech_list = prompter.active_items
