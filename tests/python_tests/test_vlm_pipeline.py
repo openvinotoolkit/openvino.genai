@@ -3579,6 +3579,105 @@ def test_vlm_continuous_batching_generate_vs_add_request_for_videochat(
         )
 
 
+@pytest.mark.parametrize(
+    "properties",
+    [{}, {"repetition_penalty": 1.1}, {"no_repeat_ngram_size": 2}],
+    ids=["default", "repetition_penalty", "no_repeat_ngram_size"],
+)
+def test_vlm_continuous_batching_echo_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+    properties: dict,
+):
+    config = GenerationConfig(max_new_tokens=2, echo=True, logprobs=1, top_logprobs=1, **properties)
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    output = handle.read_all()[0]
+    assert len(output.generated_ids) == len(output.generated_log_probs) == len(output.top_logprobs)
+    # VideoChat-Flash has no tokens for video embeddings: their positions are negative ids without a log probability.
+    assert any(token < 0 for token in output.generated_ids)
+    for token, log_prob, top in list(zip(output.generated_ids, output.generated_log_probs, output.top_logprobs))[1:]:
+        assert top.logprobs.size == 1
+        if token < 0:
+            assert log_prob == 1.0
+        else:
+            assert log_prob <= top.logprobs[0] <= 0.0
+
+
+@pytest.mark.parametrize("ngram_ban", [{}, {"no_repeat_ngram_size": 1}], ids=["unset", "1"])
+def test_vlm_continuous_batching_beam_search_ngram_ban_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+    ngram_ban: dict,
+):
+    max_new_tokens = 4
+    config = GenerationConfig(max_new_tokens=max_new_tokens, num_beams=2, echo=True, **ngram_ban)
+    # Without the ban the model starts with ".OUT" and repeats it.
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video.OUT", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    for output in handle.read_all():
+        assert output.finish_reason == GenerationFinishReason.LENGTH
+        prompt, generated = output.generated_ids[:-max_new_tokens], output.generated_ids[-max_new_tokens:]
+        # The ban must skip the negative ids of the video embeddings in the prompt.
+        assert any(token < 0 for token in prompt)
+        assert (len(set(generated)) == max_new_tokens) == bool(ngram_ban)
+        assert set(generated).isdisjoint(prompt) == bool(ngram_ban)
+
+
+# The tokens tiny-random-qwen2vl generates for each prompt depend on the prompt tokens.
+PROMPT_DEPENDENT_GENERATION = [
+    # A repetition penalty below 1 favours the prompt tokens.
+    pytest.param(PROMPTS[0], {"repetition_penalty": 0.5}, id="repetition_penalty"),
+    # The model starts its answer about the cat image with "∈" unless the 1-gram ban finds it in the prompt.
+    pytest.param("∈", {"no_repeat_ngram_size": 1}, id="no_repeat_ngram_size"),
+]
+
+
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
+def test_vlm_continuous_batching_echo_keeps_generated_tokens(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
+):
+    max_new_tokens = 8
+    generated = []
+    for echo in [False, True]:
+        config = GenerationConfig(max_new_tokens=max_new_tokens, echo=echo, **properties)
+        handle = ov_continuous_batching_pipe_qwen2vl.add_request(
+            0, prompt, images=[cat_tensor], generation_config=config
+        )
+        while handle.get_status() != GenerationStatus.FINISHED:
+            ov_continuous_batching_pipe_qwen2vl.step()
+        generated.append(handle.read_all()[0].generated_ids[-max_new_tokens:])
+    assert generated[0] == generated[1]
+
+
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
+def test_vlm_continuous_batching_echo_with_chat_history(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
+):
+    history = ChatHistory([{"role": "user", "content": prompt}])
+    texts = []
+    for echo in [False, True]:
+        config = GenerationConfig(max_new_tokens=8, echo=echo, **properties)
+        results = ov_continuous_batching_pipe_qwen2vl.generate(
+            [history], images=[[cat_tensor]], generation_config=[config]
+        )
+        texts.append(results[0].texts[0])
+    assert len(texts[1]) > len(texts[0])
+    assert texts[1].endswith(texts[0])
+
+
 def test_vlm_pipeline_add_extension(cat_tensor, tmp_path: Path) -> None:
     models_path = _get_ov_model(MODEL_IDS[0])
     myadd_model_path = get_extension_model(models_path, tmp_path, "MyAdd")
