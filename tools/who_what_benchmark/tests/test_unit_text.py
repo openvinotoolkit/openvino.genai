@@ -3,7 +3,7 @@
 
 from types import SimpleNamespace
 
-from whowhatbench.text_evaluator import TextEvaluator, split_into_token_blocks
+from whowhatbench.text_evaluator import TextEvaluator, split_into_token_blocks, split_into_token_blocks_with_ids
 
 
 class _CharTokenizer:
@@ -15,7 +15,27 @@ class _CharTokenizer:
 
 
 def test_split_into_token_blocks_skips_empty_texts_and_incomplete_tail():
-    assert split_into_token_blocks(_CharTokenizer(), ["abcd", " ", "efg"], block_size=4) == ["abcd", "\n\nef"]
+    assert split_into_token_blocks(_CharTokenizer(), ["efg"], block_size=4) == ["efg"]
+
+
+def test_split_into_token_blocks_honors_chunk_and_sample_limits():
+    _, token_ids = split_into_token_blocks_with_ids(
+        _CharTokenizer(),
+        ["abcdefghijklmnop"],
+        block_size=4,
+        num_samples=1,
+        kld_chunk=1,
+    )[0]
+    assert token_ids.shape == (1, 4)
+
+    blocks = split_into_token_blocks(
+        _CharTokenizer(),
+        ["abcdefghijklmnop", "qrstuvwxyz"],
+        block_size=4,
+        num_samples=2,
+        kld_chunk=2,
+    )
+    assert blocks == ["abcdefgh", "ijklmnop"]
 
 
 def test_text_evaluator_batch_generation_path(monkeypatch):

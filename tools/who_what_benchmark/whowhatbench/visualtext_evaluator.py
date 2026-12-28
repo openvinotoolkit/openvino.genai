@@ -95,6 +95,8 @@ class VisualTextEvaluator(TextEvaluator):
 
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
+            if Metrics.KL_DIVERGENCY.value in self.metrics_list:
+                predictions = predictions.iloc[: len(self.gt_data)]
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, self.generation_config)
         self.predictions = predictions

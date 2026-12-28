@@ -469,6 +469,12 @@ class LlamaCPPKLDivergencyGeneration(KLDivergencyGeneration):
         if context is not None and context.reference_tokens is not None:
             prompt_input_ids = torch.from_numpy(context.reference_tokens).to(dtype=torch.long)
         else:
+            if use_chat_template:
+                prompt = tokenizer.apply_chat_template(
+                    [{"role": "user", "content": prompt}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
             prompt_ids = model.tokenize(prompt.encode("utf-8"), add_bos=True, special=False)
             prompt_input_ids = torch.tensor([prompt_ids], dtype=torch.long)
 

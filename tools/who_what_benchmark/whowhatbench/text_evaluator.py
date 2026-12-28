@@ -3,6 +3,7 @@
 
 import os
 import yaml
+import numpy as np
 import pandas as pd
 
 from tqdm import tqdm
@@ -20,14 +21,58 @@ PROMPTS_FILE = 'text_prompts.yaml'
 LONG_PROMPTS_FILE = 'text_long_prompts.yaml'
 
 
-def split_into_token_blocks(tokenizer, texts, block_size):
-    """Joins non-empty texts and splits them into blocks of `block_size` tokens, dropping the incomplete tail."""
-    corpus = "\n\n".join(text for text in texts if isinstance(text, str) and text.strip())
-    token_ids = tokenizer(corpus, add_special_tokens=False)["input_ids"]
-    return [
-        tokenizer.decode(token_ids[start:start + block_size], clean_up_tokenization_spaces=False)
-        for start in range(0, len(token_ids) - block_size + 1, block_size)
-    ]
+def split_into_token_blocks_with_ids(tokenizer, texts, block_size, num_samples=None, kld_chunk=1):
+    """Split text incrementally into prompt/ID blocks for KLD evaluation."""
+    target_contexts = num_samples * kld_chunk if num_samples is not None else None
+    contexts = []
+    pending = []
+    first_text = True
+
+    for text in texts:
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if not first_text:
+            separator_ids = tokenizer("\n\n", add_special_tokens=False)["input_ids"]
+            if isinstance(separator_ids[0], list):
+                separator_ids = separator_ids[0]
+            pending.extend(separator_ids)
+        first_text = False
+
+        token_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        if isinstance(token_ids[0], list):
+            token_ids = token_ids[0]
+        pending.extend(token_ids)
+
+        while len(pending) >= block_size:
+            contexts.append(np.asarray(pending[:block_size], dtype=np.int64))
+            del pending[:block_size]
+            if target_contexts is not None and len(contexts) >= target_contexts:
+                break
+        if target_contexts is not None and len(contexts) >= target_contexts:
+            break
+
+    if not contexts and pending:
+        contexts.append(np.asarray(pending, dtype=np.int64))
+
+    samples = []
+    context_count = min(len(contexts), target_contexts) if target_contexts is not None else len(contexts)
+    for start in range(0, context_count, kld_chunk):
+        grouped = contexts[start:start + kld_chunk]
+        if not grouped:
+            break
+        sample_ids = np.concatenate(grouped).reshape(1, -1)
+        sample_text = tokenizer.decode(sample_ids[0].tolist(), clean_up_tokenization_spaces=False)
+        samples.append((sample_text, sample_ids))
+
+    if num_samples is not None:
+        samples = samples[:num_samples]
+    return samples
+
+
+def split_into_token_blocks(tokenizer, texts, block_size, num_samples=None, kld_chunk=1):
+    return [prompt for prompt, _ in split_into_token_blocks_with_ids(
+        tokenizer, texts, block_size, num_samples=num_samples, kld_chunk=kld_chunk
+    )]
 
 
 @register_evaluator("text")
@@ -148,6 +193,8 @@ class TextEvaluator(BaseEvaluator):
     def score(self, model_or_data, gen_answer_fn=None, output_dir="wwb_target", **kwargs):
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
+            if Metrics.KL_DIVERGENCY.value in self.metrics_list:
+                predictions = predictions.iloc[: len(self.gt_data)]
         else:
             reference_token_ids_path = None
             if isinstance(self.gt_data, pd.DataFrame) and "prompt_input_ids_path" in self.gt_data.columns:
@@ -219,6 +266,11 @@ class TextEvaluator(BaseEvaluator):
     ):
         gen_answer_fn = gen_answer_fn or self.generation_strategy.run_generation
 
+        sd_metrics = SDMetricsCollector()
+        artifacts_collector = ArtifactsManager(self.requisted_artifacts, output_dir)
+        generated_token_ids = artifacts_collector.collect_metadata_for_generation(reference_token_ids_path)
+
+        prompt_token_ids = None
         if self.test_data:
             if isinstance(self.test_data, str):
                 data = pd.read_csv(self.test_data)
@@ -229,28 +281,40 @@ class TextEvaluator(BaseEvaluator):
                 else:
                     data = {"prompts": list(self.test_data)}
                 data = pd.DataFrame.from_dict(data)
-            if Metrics.KL_DIVERGENCY.value in self.metrics_list and self.kld_ctx and self.tokenizer is not None:
-                # The dataset is scored as one text split into kld_ctx-token blocks.
-                blocks = split_into_token_blocks(self.tokenizer, data["prompts"], self.kld_ctx)
-                data = pd.DataFrame({"prompts": blocks})
+            if generated_token_ids:
+                data = pd.DataFrame({"prompts": self.gt_data["prompts"].values[: len(generated_token_ids)]})
+            elif Metrics.KL_DIVERGENCY.value in self.metrics_list and self.kld_ctx and self.tokenizer is not None:
+                blocks = split_into_token_blocks_with_ids(
+                    self.tokenizer,
+                    data["prompts"],
+                    self.kld_ctx,
+                    num_samples=self.num_samples,
+                    kld_chunk=self.kld_chunk or 1,
+                )
+                data = pd.DataFrame({"prompts": [prompt for prompt, _ in blocks]})
+                if not self.is_llamacpp:
+                    prompt_token_ids = [token_ids for _, token_ids in blocks]
         else:
             prompts_file_path = LONG_PROMPTS_FILE if self.long_prompt else PROMPTS_FILE
             data_path = files('whowhatbench.prompts').joinpath(prompts_file_path)
             prompt_data = yaml.safe_load(data_path.read_text(encoding='utf-8'))
             data = pd.DataFrame.from_dict(prompt_data[self.language])
 
-        prompt_data = data["prompts"]
-        prompts = prompt_data.values if self.num_samples is None else prompt_data.values[: self.num_samples]
-
-        sd_metrics = SDMetricsCollector()
-        artifacts_collector = ArtifactsManager(self.requisted_artifacts, output_dir)
-        generated_token_ids = artifacts_collector.collect_metadata_for_generation(reference_token_ids_path)
+        if generated_token_ids:
+            prompt_data = data["prompts"]
+            prompts = prompt_data.values[: len(generated_token_ids)]
+            prompt_token_ids = generated_token_ids
+        else:
+            prompt_data = data["prompts"]
+            prompts = prompt_data.values if self.num_samples is None else prompt_data.values[: self.num_samples]
 
         if generation_config is None:
             for sample_idx, p in enumerate(tqdm(prompts, desc="Evaluate pipeline")):
                 reference_tokens = None
                 if generated_token_ids is not None and sample_idx < len(generated_token_ids):
                     reference_tokens = generated_token_ids[sample_idx]
+                elif prompt_token_ids is not None and sample_idx < len(prompt_token_ids):
+                    reference_tokens = prompt_token_ids[sample_idx]
 
                 output = gen_answer_fn(
                     model,
