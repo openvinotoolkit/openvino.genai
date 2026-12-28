@@ -45,14 +45,10 @@ protected:
     void validate_request_config(const GenerationConfig& config) const;
     static GenerationConfig make_draft_generation_config(const GenerationConfig& config);
 
-    // Read from the stateful target, since the core main exposes no linear-attention getter.
-    bool m_target_has_linear_attention = false;
-
 private:
     struct DFlashPipelines {
         std::shared_ptr<ContinuousBatchingImpl> main;
         std::shared_ptr<ContinuousBatchingForDFlashDecodingImpl> draft;
-        bool target_has_linear_attention = false;
     };
 
     explicit DFlashDecodingImpl(DFlashPipelines pipelines);

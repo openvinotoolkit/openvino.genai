@@ -166,11 +166,9 @@ protected:
     public:
         Strategy(std::shared_ptr<MainInstance> main,
                  std::shared_ptr<DraftInstance> draft,
-                 ModelInputType input_type,
-                 bool target_has_linear_attention)
+                 ModelInputType input_type)
             : DFlashDecodingImpl(std::move(main), std::move(draft)) {
             m_model_input_type = input_type;
-            m_target_has_linear_attention = target_has_linear_attention;
         }
 
         DraftPipelineHook& hook() {
@@ -188,11 +186,10 @@ protected:
 
     void build(bool prefix_caching = false,
                const std::vector<int64_t>& candidates = CANDIDATES,
-               ModelInputType input_type = ModelInputType::TOKENS,
-               bool target_has_linear_attention = false) {
+               ModelInputType input_type = ModelInputType::TOKENS) {
         main = std::make_shared<MainInstance>(prefix_caching);
         draft = std::make_shared<DraftInstance>(prefix_caching, candidates);
-        strategy = std::make_shared<Strategy>(main, draft, input_type, target_has_linear_attention);
+        strategy = std::make_shared<Strategy>(main, draft, input_type);
     }
 
     GenerationHandle add(uint64_t request_id, const GenerationConfig& config = make_config()) {
@@ -411,20 +408,14 @@ TEST_F(TestDFlashHook, failed_main_add_discards_the_draft_copy) {
     EXPECT_FALSE(draft->find_awaiting_request(0));
 }
 
-TEST_F(TestDFlashHook, rejects_multinomial_on_a_linear_attention_target_with_prefix_caching) {
-    build(true, CANDIDATES, ModelInputType::TOKENS, true);
+TEST_F(TestDFlashHook, adds_a_draft_for_multinomial_with_prefix_caching) {
+    build(true);
     GenerationConfig config = make_config();
     config.do_sample = true;
 
-    EXPECT_THAT([&] { add(0, config); },
-                testing::ThrowsMessage<ov::Exception>(
-                    testing::HasSubstr("supports greedy decoding only when prefix caching is enabled")));
-    EXPECT_TRUE(main->get_awaiting_requests().empty());
-    EXPECT_TRUE(draft->get_awaiting_requests().empty());
-
-    // Without a draft copy the target samples alone.
-    config.num_assistant_tokens = 0;
     EXPECT_NO_THROW(add(0, config));
+    EXPECT_TRUE(strategy->has_draft(0));
+    EXPECT_TRUE(draft->find_awaiting_request(0));
 }
 
 TEST_F(TestDFlashHook, vlm_prefix_caching_requires_prompt_ids) {

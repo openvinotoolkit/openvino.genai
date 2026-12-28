@@ -64,9 +64,7 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
 }
 
 ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(DFlashPipelines pipelines)
-    : DFlashDecodingImpl(std::move(pipelines.main), std::move(pipelines.draft)) {
-    m_target_has_linear_attention = pipelines.target_has_linear_attention;
-}
+    : DFlashDecodingImpl(std::move(pipelines.main), std::move(pipelines.draft)) {}
 
 ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
     std::shared_ptr<ContinuousBatchingImpl> main,
@@ -97,8 +95,6 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::create_pipelines(const ov::genai
     auto main_model = main_model_desc.model;
     auto draft_model = draft_model_desc.model;
     OPENVINO_ASSERT(main_model && draft_model, "DFlash requires both target and draft models.");
-    // Read before init_speculative_models() converts the target's states to paged inputs.
-    const bool target_has_linear_attention = utils::has_linear_attention_states(main_model);
     OPENVINO_ASSERT(utils::has_input(draft_model, "token_type_ids"),
                     "DFlash draft model has no 'token_type_ids' input. It was exported for the removed stateful "
                     "DFlash draft runner; re-export the draft with the current optimum-intel.");
@@ -220,7 +216,7 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::create_pipelines(const ov::genai
                                                                           rt_info.candidate_position_offset,
                                                                           candidate_selector);
     }
-    return {std::move(main), std::move(draft), target_has_linear_attention};
+    return {std::move(main), std::move(draft)};
 }
 
 void ContinuousBatchingPipeline::DFlashDecodingImpl::validate_request_config(const GenerationConfig& config) const {

@@ -24,6 +24,7 @@
 #include "continuous_batching/step_hook.hpp"
 #include "helper.hpp"
 #include "lm_encoding.hpp"
+#include "lm_extra_inputs/extra_input_fillers.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "openvino/genai/generation_config.hpp"
@@ -229,16 +230,17 @@ protected:
                                          const std::shared_ptr<StepRequestPayload>& request = payload(1)) {
         ov::Tensor inputs(ov::element::f32, {1, 2, 8});
         std::fill_n(inputs.data<float>(), inputs.get_size(), 0.f);
-        StepRequestInputs request_inputs{inputs, token_tensor(prompt, {1, prompt.size()}), {}, std::nullopt};
+        StepRequestInputs request_inputs{inputs, i64_tensor(prompt, {1, prompt.size()}), {}, std::nullopt};
         auto state = step_hook ? step_hook->before_add_request(request_inputs, request) : nullptr;
         const ov::Tensor& ids = *request_inputs.prompt_ids;
         auto group = std::make_shared<SequenceGroup>(0, ids, config);
         group->set_step_state(std::move(state));
         group->set_sampling_overrides(std::move(request_inputs.sampling_overrides));
-        auto mask = token_tensor(std::vector<int64_t>(ids.get_size(), 1), ids.get_shape());
+        auto mask = i64_tensor(std::vector<int64_t>(ids.get_size(), 1), ids.get_shape());
         return get_lm_encoded_results(language, request_inputs.inputs, mask, streamer, sampler, {group},
                                       std::nullopt, cache, embedding, std::nullopt, capacity, false,
-                                      {{"token_type_ids", mask}}, {}, step_hook);
+                                      {{"token_type_ids", mask}}, create_extra_input_fillers(nullptr, nullptr),
+                                      step_hook);
     }
 };
 
@@ -360,7 +362,7 @@ TEST_P(LFM3EmptyHiddenStateTest, rejects_missing_hidden_row_before_frame_decode)
     speech.output_mode = SpeechOutputMode::SPEECH_ONLY;
     data = std::make_shared<LFM3SpeechPayload>(LFM3SpeechRequest(speech, config), guard, nullptr);
     ov::Tensor inputs(ov::element::f32, {1, 2, 8});
-    StepRequestInputs request{inputs, token_tensor({1, 5}, {1, 2}), {}, std::nullopt};
+    StepRequestInputs request{inputs, i64_tensor({1, 5}, {1, 2}), {}, std::nullopt};
     auto state = speech_hook->before_add_request(request, data);
     auto group = std::make_shared<SequenceGroup>(0, *request.prompt_ids, speech_hook->sampling_config(config));
     group->set_step_state(std::move(state));

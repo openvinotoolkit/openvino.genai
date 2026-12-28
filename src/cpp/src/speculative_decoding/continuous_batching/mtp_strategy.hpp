@@ -90,10 +90,6 @@ public:
         return m_scheduler->get_config().enable_prefix_caching;
     }
 
-    bool has_linear_attention_cache() const {
-        return m_scheduler->has_linear_attention_cache();
-    }
-
 protected:
     MainPipeline() = default;
 };
