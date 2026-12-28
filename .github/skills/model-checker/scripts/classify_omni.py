@@ -35,7 +35,12 @@ def main() -> None:
     parser.add_argument("model_dir", type=Path, help="Directory with config.json (HF snapshot or OpenVINO IR)")
     args = parser.parse_args()
 
-    config = json.loads((args.model_dir / "config.json").read_text())
+    config_path = args.model_dir / "config.json"
+    if not config_path.is_file():
+        # Diffusion checkpoints ship model_index.json and no top-level config.json; they are never omni.
+        print("model_type=- omni=False speech=- auto_map=False")
+        return
+    config = json.loads(config_path.read_text())
     line = classify(config)
     out_dir = Path(".model_enabler") / config["model_type"] / "omni_check"
     out_dir.mkdir(parents=True, exist_ok=True)

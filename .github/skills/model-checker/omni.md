@@ -35,7 +35,7 @@ Then classify from the raw `config.json`. Do not use `AutoConfig` here; parse th
 python3 .github/skills/model-checker/scripts/classify_omni.py <SRC_DIR>
 ```
 
-**Omni predicate:** `omni=True` when `config.json` has `talker_config`, `tts_config`, `enable_audio_output: true`, `init_tts: true`, an audio-output token key (`audio_out_token_id`), or a `model_type` containing `omni`. The model-enabler agent uses this predicate in Steps 1 and 3. If `omni=False` and the task is not `any-to-any`, this file does not apply.
+**Omni predicate:** `omni=True` when `config.json` has `talker_config`, `tts_config`, `enable_audio_output: true`, `init_tts: true`, an audio-output token key (`audio_out_token_id`), or a `model_type` containing `omni`. The model-enabler agent uses this predicate in Steps 1 and 3. If `omni=False` and the task is not `any-to-any`, this file does not apply. A checkpoint without a top-level `config.json`, such as a diffusion model with only `model_index.json`, is not omni: the script prints `omni=False`, and a failed `config.json` download means the same.
 
 | Speech path | Signature | Worked example |
 |---|---|---|
