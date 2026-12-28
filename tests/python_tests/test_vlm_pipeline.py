@@ -1413,6 +1413,62 @@ def test_vlm_pipeline_chat_history_multipart_content(
 
 @pytest.mark.parametrize(
     "ov_pipe_model",
+    [("optimum-intel-internal-testing/tiny-random-mistral3", backend) for backend in ATTENTION_BACKEND],
+    ids=lambda p: f"{p[0]}/{p[1]}",
+    indirect=["ov_pipe_model"],
+)
+@pytest.mark.parametrize("first_images", [[], ["cat_tensor"]], ids=["no image", "other image"])
+def test_vlm_pipeline_chat_history_new_image_for_same_message(
+    ov_pipe_model: VlmModelInfo,
+    first_images: list[str],
+    car_tensor: openvino.Tensor,
+    request: pytest.FixtureRequest,
+):
+    """New images replace the images of the last user message, even if a previous call has processed this message."""
+    ov_pipe = ov_pipe_model.pipeline
+    generation_config = _setup_generation_config(ov_pipe, do_sample=False)
+    message = {"role": "user", "content": PROMPTS[0]}
+
+    expected = ov_pipe.generate(ChatHistory([message]), images=[car_tensor], generation_config=generation_config)
+
+    history = ChatHistory([message])
+    images = [request.getfixturevalue(image) for image in first_images]
+    first = ov_pipe.generate(history, images=images, generation_config=generation_config)
+    assert first.texts != expected.texts
+    actual = ov_pipe.generate(history, images=[car_tensor], generation_config=generation_config)
+
+    assert actual.texts == expected.texts
+    assert actual.perf_metrics.get_num_input_tokens() == expected.perf_metrics.get_num_input_tokens()
+
+
+@pytest.mark.parametrize(
+    "ov_pipe_model",
+    [("optimum-intel-internal-testing/tiny-random-mistral3", backend) for backend in ATTENTION_BACKEND],
+    ids=lambda p: f"{p[0]}/{p[1]}",
+    indirect=["ov_pipe_model"],
+)
+def test_vlm_pipeline_chat_history_without_new_user_message(ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor):
+    """The images of the last user message are kept if generate() is called again without a new user message."""
+    ov_pipe = ov_pipe_model.pipeline
+    generation_config = _setup_generation_config(ov_pipe, do_sample=False)
+    user_message = {"role": "user", "content": PROMPTS[0]}
+
+    history = ChatHistory([user_message])
+    expected = ov_pipe.generate(history, images=[cat_tensor], generation_config=generation_config)
+    actual = ov_pipe.generate(history, generation_config=generation_config)
+    assert actual.texts == expected.texts
+
+    assistant_message = {"role": "assistant", "content": actual.texts[0]}
+    history.append(assistant_message)
+    actual = ov_pipe.generate(history, generation_config=generation_config)
+    expected = ov_pipe.generate(
+        ChatHistory([user_message, assistant_message]), images=[cat_tensor], generation_config=generation_config
+    )
+    assert actual.texts == expected.texts
+
+
+@pytest.mark.parametrize(
+    "ov_pipe_model",
     [("optimum-intel-internal-testing/tiny-random-qwen2.5-vl", backend) for backend in ATTENTION_BACKEND],
     ids=lambda p: f"{p[0]}/{p[1]}",
     indirect=["ov_pipe_model"],

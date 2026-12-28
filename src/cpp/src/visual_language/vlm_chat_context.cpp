@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "visual_language/vlm_chat_context.hpp"
+
+#include <algorithm>
+
 #include "continuous_batching/timer.hpp"
 
 namespace ov::genai {
@@ -31,7 +34,13 @@ VLMChatContext::ProcessedChatData VLMChatContext::process(
 ) {
     ProcessedChatData result;
     
-    const size_t matching_history_length = m_history_state->find_matching_history_length(m_history);
+    const size_t last_user_message_index = m_history_state->get_last_user_message_index();
+    size_t matching_history_length = m_history_state->find_matching_history_length(m_history);
+    if (!new_images.empty() || !new_videos.empty() || !new_audios.empty()) {
+        // New media belong to the last user message. If a previous call has already processed that message,
+        // process it again, even if its text is the same.
+        matching_history_length = std::min(matching_history_length, last_user_message_index);
+    }
     const bool history_modified = matching_history_length < m_initial_messages_metadata_count;
 
     if (history_modified) {
@@ -68,26 +77,31 @@ VLMChatContext::ProcessedChatData VLMChatContext::process(
     result.video_sequence = std::move(resolved_visions.video_sequence);
     result.audio_sequence = std::move(resolved_visions.audio_sequence);
 
-    const auto& last_user_message_metadata = m_history_state->get_messages_metadata().at(
-        m_history_state->get_last_user_message_index()
-    );
+    // If a previous call has already processed the last user message, its media are not new:
+    // they are in the KV cache.
+    if (last_user_message_index >= matching_history_length) {
+        const auto& last_user_message_metadata =
+            m_history_state->get_messages_metadata().at(last_user_message_index);
 
-    auto resolved_new_visions = m_history_state->resolve_visions_with_sequence(
-        last_user_message_metadata.image_sequence,
-        last_user_message_metadata.video_sequence,
-        last_user_message_metadata.audio_sequence
-    );
+        auto resolved_new_visions = m_history_state->resolve_visions_with_sequence(
+            last_user_message_metadata.image_sequence,
+            last_user_message_metadata.video_sequence,
+            last_user_message_metadata.audio_sequence
+        );
 
-    result.new_encoded_images = std::move(resolved_new_visions.encoded_images);
-    result.new_encoded_videos = std::move(resolved_new_visions.encoded_videos);
-    result.new_encoded_audios = std::move(resolved_new_visions.encoded_audios);
-    result.new_image_sequence = std::move(resolved_new_visions.image_sequence);
-    result.new_video_sequence = std::move(resolved_new_visions.video_sequence);
-    result.new_audio_sequence = std::move(resolved_new_visions.audio_sequence);
+        result.new_encoded_images = std::move(resolved_new_visions.encoded_images);
+        result.new_encoded_videos = std::move(resolved_new_visions.encoded_videos);
+        result.new_encoded_audios = std::move(resolved_new_visions.encoded_audios);
+        result.new_image_sequence = std::move(resolved_new_visions.image_sequence);
+        result.new_video_sequence = std::move(resolved_new_visions.video_sequence);
+        result.new_audio_sequence = std::move(resolved_new_visions.audio_sequence);
+    }
     
     result.vision_counts = m_history_state->build_vision_counts();
     
-    result.needs_kv_cache_reset = m_initial_messages_metadata_count == 0 || history_modified;
+    // Without new messages there are no new tokens to continue the KV cache with.
+    const bool has_new_messages = matching_history_length < m_history.size();
+    result.needs_kv_cache_reset = m_initial_messages_metadata_count == 0 || history_modified || !has_new_messages;
 
     result.vision_encoding_duration = vision_encoding_timer.get_duration_microsec();
     
