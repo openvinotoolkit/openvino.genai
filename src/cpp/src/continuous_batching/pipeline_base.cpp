@@ -5,6 +5,7 @@
 #include "generation_stream.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "continuous_batching/step_hook.hpp"
@@ -44,6 +45,13 @@ void finish_step_payloads(const std::vector<std::shared_ptr<ov::genai::StepReque
             payload->finish_generation(results.at(i));
         }
     }
+}
+
+// _fill_prompt_log_probs() reads the prompt token ids for echo, the sampler for the repetition penalty and n-gram ban.
+bool reads_prompt_ids(const ov::genai::GenerationConfig& config) {
+    const bool bans_ngrams =
+        config.no_repeat_ngram_size > 0 && config.no_repeat_ngram_size != std::numeric_limits<size_t>::max();
+    return config.echo || config.repetition_penalty != 1.0f || bans_ngrams;
 }
 
 }  // namespace
@@ -599,7 +607,8 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
                                     std::any_of(sampling_params.begin(), sampling_params.end(),
                                                 [](const GenerationConfig& params) {
                                                     return params.return_omni_outputs ||
-                                                           params.is_assisting_generation();
+                                                           params.is_assisting_generation() ||
+                                                           reads_prompt_ids(params);
                                                 });
 
     std::vector<VLMChatContext> chat_contexts;
@@ -826,7 +835,9 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
 
         const auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
             m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
-        const bool capture_prompt_ids = sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation();
+        const bool capture_prompt_ids = sampling_params.is_prompt_lookup() ||
+                                        sampling_params.is_assisting_generation() ||
+                                        reads_prompt_ids(sampling_params);
         const size_t cache_size_before =
             capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
 
