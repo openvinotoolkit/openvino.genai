@@ -42,7 +42,7 @@
 
 /src/cpp/src/automatic_speech_recognition/ @as-suvorov
 /src/cpp/src/continuous_batching/ @as-suvorov
-/src/cpp/src/gguf_utils/ @as-suvorov
+/src/cpp/src/gguf_utils/ @sgonorov
 /src/cpp/src/image_generation/ @likholat
 /src/cpp/src/llm/ @pavel-esir
 /src/cpp/src/lora/ @likholat
