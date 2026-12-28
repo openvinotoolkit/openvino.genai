@@ -99,9 +99,9 @@ See [Supported Models](/docs/supported-models/) for the list of models that supp
     </TabItemCpp>
 </LanguageTabs>
 
-### Migrating VLM Adapter Configuration
+### Using Adapters with VLMPipeline
 
-When creating a `VLMPipeline`, pass `adapters` as a top-level property. If you previously set `adapters` under a model role in `MODEL_PROPERTIES`, move it out of that map. The pipeline applies the adapters to the components they target.
+Pass `adapters` to `VLMPipeline` as a top-level property, in the constructor or in `generate()`. Setting `adapters` for a single model role in `MODEL_PROPERTIES` or for a single device in `DEVICE_PROPERTIES` isn't supported and raises an error. The pipeline applies each adapter tensor to the model component it targets.
 
 <LanguageTabs>
     <TabItemPython>
