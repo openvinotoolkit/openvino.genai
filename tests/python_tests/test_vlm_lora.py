@@ -26,6 +26,7 @@ from test_vlm_pipeline import (
     cat_image,
     cat_tensor,
 )
+from utils.models_map import load_models_map
 
 # Qwen3.5 is multimodal on its own, there is no separate VL line for it.
 VISION_LORA_MODEL_ID = "optimum-intel-internal-testing/tiny-random-qwen3.5"
@@ -216,6 +217,31 @@ def test_vlm_vision_lora_cb_constructors(with_tokenizer, vision_lora, cat_tensor
         PROMPTS[0], images=[cat_tensor], generation_config=GenerationConfig(max_new_tokens=10, do_sample=False)
     )
     assert without_adapters[0].texts[0] == reference_without_adapters.texts[0]
+
+
+def test_vlm_vision_lora_models_map_generation_config(
+    vision_lora, vision_lora_reference, cat_tensor: openvino.Tensor
+) -> None:
+    models_path, adapter = vision_lora
+    backend, without_adapters = vision_lora_reference
+    adapters = AdapterConfig(adapter, 1.0, AdapterConfig.Mode.MODE_DYNAMIC)
+    config = GenerationConfig(max_new_tokens=10, do_sample=False)
+
+    from_path = VLMPipeline(models_path, "CPU", ATTENTION_BACKEND=backend, adapters=adapters)
+    expected = from_path.generate(PROMPTS[0], images=[cat_tensor], generation_config=config).texts[0]
+    assert expected != without_adapters, "Vision LoRA adapter did not affect the generated text"
+
+    # The ModelsMap constructor takes the adapters only from generation_config.
+    config.adapters = adapters
+    from_map = VLMPipeline(
+        load_models_map(models_path),
+        Tokenizer(models_path),
+        models_path,
+        "CPU",
+        generation_config=config,
+        ATTENTION_BACKEND=backend,
+    )
+    assert from_map.generate(PROMPTS[0], images=[cat_tensor]).texts[0] == expected
 
 
 @pytest.fixture(scope="module")

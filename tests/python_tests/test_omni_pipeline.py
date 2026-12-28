@@ -72,6 +72,7 @@ from openvino_genai import (
     VideoMetadata,
 )
 from utils.media_tags import ModalityType, get_universal_tag
+from utils.models_map import load_models_map
 
 FRAME_RESOLUTION = 64
 VIDEO_FRAMES = 4
@@ -1214,27 +1215,6 @@ def optimum_reference(omni_model_path: Path) -> OptimumReference:
     )
 
 
-def _load_models_map(model_dir: Path) -> dict[str, tuple[str, ov.Tensor]]:
-    """Read every exported IR in ``model_dir`` into the ModelsMap form the blob ctors accept.
-
-    Key convention is the one samples/python/visual_language_chat/encrypted_model_vlm.py uses:
-    ``openvino_<name>_model.xml`` -> ``<name>``. A single glob covers both stages — the VLM picks
-    up language/text_embeddings/vision_embeddings*, the talker picks up
-    talker*/code_predictor/code2wav, and each ignores the keys it does not know.
-    """
-    models_map: dict[str, tuple[str, ov.Tensor]] = {}
-    for xml_path in sorted(model_dir.glob("*.xml")):
-        weights_path = xml_path.with_suffix(".bin")
-        if "tokenizer" in xml_path.name or not weights_path.exists():
-            continue
-        name = xml_path.stem.removeprefix("openvino_").removesuffix("_model")
-        models_map[name] = (
-            xml_path.read_text(encoding="utf-8"),
-            ov.Tensor(np.fromfile(weights_path, dtype=np.uint8)),
-        )
-    return models_map
-
-
 @pytest.fixture(scope="module")
 def omni_pipe_from_models_map(omni_model_path: Path) -> ov_genai.OmniPipeline:
     """The same checkpoint as omni_pipe, but with both stages built from in-memory IRs and injected.
@@ -1247,7 +1227,7 @@ def omni_pipe_from_models_map(omni_model_path: Path) -> ov_genai.OmniPipeline:
     get it into a raise instead of a silent SDPA fallback that OmniPipeline would then reject with
     an unrelated-looking "speech output requires the continuous-batching backend".
     """
-    models_map = _load_models_map(omni_model_path)
+    models_map = load_models_map(omni_model_path)
     vlm = ov_genai.VLMPipeline(
         models_map,
         ov_genai.Tokenizer(omni_model_path),
