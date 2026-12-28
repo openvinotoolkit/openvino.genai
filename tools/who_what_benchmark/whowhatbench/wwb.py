@@ -711,7 +711,8 @@ def load_prompts(args):
                 path = base_dir / path
             return str(path)
 
-        prompts = list(df["prompts"])
+        # Read prompts without NaN conversion, otherwise words such as "None" or "NA" become a float
+        prompts = list(pd.read_csv(dataset_path, keep_default_na=False)["prompts"])
         if "videos" in df.columns:
             videos = [_resolve_media(v) for v in df["videos"]]
         else:
