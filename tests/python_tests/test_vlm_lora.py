@@ -413,6 +413,8 @@ def test_vlm_per_model_adapters_rejected(role, backend, vision_lora) -> None:
         pytest.param(("DEVICE_PROPERTIES", "CPU"), id="device"),
         pytest.param(("MODEL_PROPERTIES", "vision_embeddings_merger", "DEVICE_PROPERTIES", "CPU"), id="model-device"),
         pytest.param(("DEVICE_PROPERTIES", "CPU", "MODEL_PROPERTIES", "language_model"), id="device-model"),
+        # ov::device::properties("GPU", ...) in C++ produces this key.
+        pytest.param(("MODEL_PROPERTIES", "vision_embeddings_merger", "DEVICE_PROPERTIES_GPU"), id="model-suffixed-device"),
     ],
 )
 def test_vlm_per_device_adapters_rejected(property_path, with_adapter, backend, vision_lora) -> None:

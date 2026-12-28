@@ -34,19 +34,24 @@ bool update_adapters_from_properties (const AnyMap& properties, std::optional<Ad
 }
 
 void validate_no_nested_adapters(const AnyMap& properties) {
-    for (const std::string& property_name : {utils::PER_MODEL_PROPERTIES, std::string{ov::device::properties.name()}}) {
-        const auto nested_properties = properties.find(property_name);
-        if (nested_properties == properties.end()) {
-            continue;
-        }
-        for (const auto& [target, target_properties] : nested_properties->second.as<AnyMap>()) {
-            const auto& config = target_properties.as<AnyMap>();
-            OPENVINO_ASSERT(config.count(AdaptersProperty::name()) == 0,
-                            "LoRA adapters can't be set for a single ",
-                            property_name == utils::PER_MODEL_PROPERTIES ? "model role" : "device",
-                            " ('", target, "') in ", property_name, ". Pass them as the top-level '",
-                            AdaptersProperty::name(), "' property.");
-            validate_no_nested_adapters(config);
+    const std::string device_properties = ov::device::properties.name();
+    const auto validate_target = [&](const std::string& property_name, const std::string& target, const Any& value) {
+        const auto& config = value.as<AnyMap>();
+        OPENVINO_ASSERT(config.count(AdaptersProperty::name()) == 0,
+                        "LoRA adapters can't be set for a single ",
+                        property_name == utils::PER_MODEL_PROPERTIES ? "model role" : "device",
+                        " ('", target, "') in ", property_name, ". Pass them as the top-level '",
+                        AdaptersProperty::name(), "' property.");
+        validate_no_nested_adapters(config);
+    };
+    for (const auto& [key, value] : properties) {
+        if (key == utils::PER_MODEL_PROPERTIES || key == device_properties) {
+            for (const auto& [target, target_properties] : value.as<AnyMap>()) {
+                validate_target(key, target, target_properties);
+            }
+        } else if (key.starts_with(device_properties + "_")) {
+            // ov::device::properties(device, ...) encodes the device in the key: DEVICE_PROPERTIES_<device>.
+            validate_target(key, key.substr(device_properties.size() + 1), value);
         }
     }
 }
